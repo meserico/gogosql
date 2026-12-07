@@ -2,13 +2,14 @@
 //! columns (or by position), cells that differ are marked, numbers can differ within a
 //! tolerance, and columns can be left out of the comparison.
 
-use super::copy::display;
+use super::copy::{display, full_text};
 use crate::i18n::{t, tf};
 use crate::theme::Palette;
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use gogosql_abstractions::{ResultSet, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// How a row of the comparison came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,24 +75,84 @@ fn exact_number(v: &Value) -> Option<String> {
 
 /// Whether two cells count as equal. With a tolerance, numbers within it; without one,
 /// integers and decimals exactly (never through `f64`), floats by value, anything else by
-/// value or text.
+/// value (blobs byte by byte) or by full text. NaN equals NaN either way.
 pub fn equal(a: &Value, b: &Value, tolerance: f64) -> bool {
     if tolerance > 0.0
         && let (Some(x), Some(y)) = (number(a), number(b))
     {
-        return (x - y).abs() <= tolerance;
+        return (x - y).abs() <= tolerance || (x.is_nan() && y.is_nan());
     }
     if let (Some(x), Some(y)) = (exact_number(a), exact_number(b)) {
         return x == y;
     }
+    match (a, b) {
+        (Value::Bytes(x), Value::Bytes(y)) => return x == y,
+        (Value::Bytes(_), _) | (_, Value::Bytes(_)) => return false,
+        _ => {}
+    }
     match (number(a), number(b)) {
         (Some(x), Some(y)) => x == y || (x.is_nan() && y.is_nan()),
-        _ => a == b || display(a) == display(b),
+        _ => a == b || full_text(a) == full_text(b),
     }
 }
 
-/// Compares two results column by column (matched by name). `keys` are left-column indexes
-/// identifying a row; empty compares by position.
+/// One column of the comparison: the left column and the right column of the same name. Left
+/// columns come first, in order (so a left index is also a pair index), then right-only ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColumnPair {
+    pub name: String,
+    pub left: Option<usize>,
+    pub right: Option<usize>,
+}
+
+/// Pairs the columns of two results by name (case-insensitive).
+pub fn pair_columns(left: &ResultSet, right: &ResultSet) -> Vec<ColumnPair> {
+    let mut pairs: Vec<ColumnPair> = left
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ColumnPair {
+            name: c.name.clone(),
+            left: Some(i),
+            right: right
+                .columns
+                .iter()
+                .position(|r| r.name.eq_ignore_ascii_case(&c.name)),
+        })
+        .collect();
+    for (i, c) in right.columns.iter().enumerate() {
+        if !pairs.iter().any(|p| p.right == Some(i)) {
+            pairs.push(ColumnPair {
+                name: c.name.clone(),
+                left: None,
+                right: Some(i),
+            });
+        }
+    }
+    pairs
+}
+
+/// One cell of a row key, borrowed from the row: blobs by their full bytes, exact numbers
+/// canonically, anything else by its full text (never the shortened display).
+#[derive(Hash, PartialEq, Eq)]
+enum KeyPart<'a> {
+    Null,
+    Bytes(&'a [u8]),
+    Text(String),
+}
+
+fn key_part(v: &Value) -> KeyPart<'_> {
+    match v {
+        Value::Null => KeyPart::Null,
+        Value::Bytes(b) => KeyPart::Bytes(b),
+        v => KeyPart::Text(exact_number(v).or_else(|| full_text(v)).unwrap_or_default()),
+    }
+}
+
+/// Compares two results column by column (matched by name, see [`pair_columns`]). `keys` are
+/// pair indexes of left columns identifying a row; empty compares by position. `ignored` and
+/// the returned `changed` sets are pair indexes too. A column on one side only counts as changed
+/// on every matched row.
 pub fn diff(
     left: &ResultSet,
     right: &ResultSet,
@@ -99,136 +160,126 @@ pub fn diff(
     ignored: &HashSet<usize>,
     tolerance: f64,
 ) -> Vec<DiffRow> {
-    // Left column → right column, by name.
-    let map: Vec<Option<usize>> = left
-        .columns
-        .iter()
-        .map(|c| {
-            right
-                .columns
-                .iter()
-                .position(|r| r.name.eq_ignore_ascii_case(&c.name))
-        })
-        .collect();
+    let pairs = pair_columns(left, right);
     let compare_rows = |l: usize, r: usize| -> HashSet<usize> {
         let lrow = &left.rows.rows[l];
         let rrow = &right.rows.rows[r];
-        (0..left.columns.len())
-            .filter(|c| !ignored.contains(c))
-            .filter(|&c| match map[c] {
-                Some(rc) => !equal(
-                    lrow.get(c).unwrap_or(&Value::Null),
+        pairs
+            .iter()
+            .enumerate()
+            .filter(|(c, _)| !ignored.contains(c))
+            .filter(|(_, pair)| match (pair.left, pair.right) {
+                (Some(lc), Some(rc)) => !equal(
+                    lrow.get(lc).unwrap_or(&Value::Null),
                     rrow.get(rc).unwrap_or(&Value::Null),
                     tolerance,
                 ),
-                None => true,
+                _ => true,
             })
+            .map(|(c, _)| c)
             .collect()
     };
-    let mut out = Vec::new();
-    if keys.is_empty()
-        || keys
-            .iter()
-            .any(|k| map.get(*k).copied().flatten().is_none())
-    {
-        let n = left.rows.rows.len().max(right.rows.rows.len());
-        for i in 0..n {
-            let l = (i < left.rows.rows.len()).then_some(i);
-            let r = (i < right.rows.rows.len()).then_some(i);
-            out.push(match (l, r) {
-                (Some(l), Some(r)) => {
-                    let changed = compare_rows(l, r);
-                    DiffRow {
-                        left: Some(l),
-                        right: Some(r),
-                        kind: if changed.is_empty() {
-                            RowDiff::Same
-                        } else {
-                            RowDiff::Changed
-                        },
-                        changed,
-                    }
-                }
-                (Some(l), None) => DiffRow {
-                    left: Some(l),
-                    right: None,
-                    kind: RowDiff::OnlyLeft,
-                    changed: HashSet::new(),
-                },
-                (None, Some(r)) => DiffRow {
-                    left: None,
-                    right: Some(r),
-                    kind: RowDiff::OnlyRight,
-                    changed: HashSet::new(),
-                },
-                (None, None) => continue,
-            });
+    let matched_row = |l: usize, r: usize| {
+        let changed = compare_rows(l, r);
+        DiffRow {
+            left: Some(l),
+            right: Some(r),
+            kind: if changed.is_empty() {
+                RowDiff::Same
+            } else {
+                RowDiff::Changed
+            },
+            changed,
         }
-        return out;
-    }
-    let key_of = |row: &[Value], cols: &[usize]| -> String {
-        cols.iter()
-            .map(|c| display(row.get(*c).unwrap_or(&Value::Null)))
-            .collect::<Vec<_>>()
-            .join("\u{1}")
     };
-    let right_keys: Vec<usize> = keys.iter().filter_map(|k| map[*k]).collect();
-    let mut right_index: HashMap<String, usize> = HashMap::new();
+    let only = |left: Option<usize>, right: Option<usize>, kind| DiffRow {
+        left,
+        right,
+        kind,
+        changed: HashSet::new(),
+    };
+    let key_columns: Option<Vec<(usize, usize)>> = keys
+        .iter()
+        .map(|k| pairs.get(*k).and_then(|p| Some((p.left?, p.right?))))
+        .collect();
+    let mut out = Vec::new();
+    let key_columns = match key_columns {
+        Some(k) if !k.is_empty() => k,
+        _ => {
+            let n = left.rows.rows.len().max(right.rows.rows.len());
+            for i in 0..n {
+                let l = (i < left.rows.rows.len()).then_some(i);
+                let r = (i < right.rows.rows.len()).then_some(i);
+                out.push(match (l, r) {
+                    (Some(l), Some(r)) => matched_row(l, r),
+                    (l, r) if l.is_some() => only(l, r, RowDiff::OnlyLeft),
+                    (l, r) => only(l, r, RowDiff::OnlyRight),
+                });
+            }
+            return out;
+        }
+    };
+    fn key_of<'a>(
+        row: &'a [Value],
+        columns: &[(usize, usize)],
+        right_side: bool,
+    ) -> Vec<KeyPart<'a>> {
+        columns
+            .iter()
+            .map(|&(l, r)| {
+                key_part(
+                    row.get(if right_side { r } else { l })
+                        .unwrap_or(&Value::Null),
+                )
+            })
+            .collect()
+    }
+    let mut right_index: HashMap<Vec<KeyPart<'_>>, usize> = HashMap::new();
     for (i, row) in right.rows.rows.iter().enumerate() {
-        right_index.entry(key_of(row, &right_keys)).or_insert(i);
+        right_index
+            .entry(key_of(row, &key_columns, true))
+            .or_insert(i);
     }
     let mut matched = HashSet::new();
     for (l, row) in left.rows.rows.iter().enumerate() {
-        match right_index.get(&key_of(row, keys)) {
+        match right_index.get(&key_of(row, &key_columns, false)) {
             Some(&r) => {
                 matched.insert(r);
-                let changed = compare_rows(l, r);
-                out.push(DiffRow {
-                    left: Some(l),
-                    right: Some(r),
-                    kind: if changed.is_empty() {
-                        RowDiff::Same
-                    } else {
-                        RowDiff::Changed
-                    },
-                    changed,
-                });
+                out.push(matched_row(l, r));
             }
-            None => out.push(DiffRow {
-                left: Some(l),
-                right: None,
-                kind: RowDiff::OnlyLeft,
-                changed: HashSet::new(),
-            }),
+            None => out.push(only(Some(l), None, RowDiff::OnlyLeft)),
         }
     }
     for r in 0..right.rows.rows.len() {
         if !matched.contains(&r) {
-            out.push(DiffRow {
-                left: None,
-                right: Some(r),
-                kind: RowDiff::OnlyRight,
-                changed: HashSet::new(),
-            });
+            out.push(only(None, Some(r), RowDiff::OnlyRight));
         }
     }
     out
 }
 
-/// The compare tab.
+/// A finished diff, made on a background thread.
+struct Diffed {
+    rows: Vec<DiffRow>,
+    /// Rows of each kind (Same, Changed, OnlyLeft, OnlyRight).
+    counts: [usize; 4],
+}
+
+/// The compare tab. The diff runs on a background thread (the results are shared, not
+/// copied), so a large comparison never blocks the window.
 pub struct CompareView {
     left: (String, ResultSet),
     right: (String, ResultSet),
+    columns: Vec<ColumnPair>,
     keys: Vec<usize>,
     ignored: HashSet<usize>,
     tolerance: f64,
     only_differences: bool,
     rows: Vec<DiffRow>,
     dirty: bool,
-    /// Rows of each kind (Same, Changed, OnlyLeft, OnlyRight), counted when the diff is made.
     counts: [usize; 4],
-    /// Left column → right column, by name.
-    right_map: Vec<Option<usize>>,
+    /// The diff being made, when one is running.
+    pending: Option<Receiver<Diffed>>,
     /// Indexes into `rows` of the rows shown, and the "only differences" they were taken for.
     shown: (Vec<usize>, bool),
 }
@@ -237,9 +288,11 @@ impl CompareView {
     pub fn new(left: (String, ResultSet), right: (String, ResultSet)) -> Self {
         // The engine's key, when the left result has one, is the natural match.
         let keys = left.1.identity.key_ordinals.clone();
+        let columns = pair_columns(&left.1, &right.1);
         Self {
             left,
             right,
+            columns,
             keys,
             ignored: HashSet::new(),
             tolerance: 0.0,
@@ -247,52 +300,58 @@ impl CompareView {
             rows: Vec::new(),
             dirty: true,
             counts: [0; 4],
-            right_map: Vec::new(),
+            pending: None,
             shown: (Vec::new(), true),
         }
     }
 
-    /// Makes the diff again with the current keys, ignored columns and tolerance, and what the
-    /// view derives from it.
-    fn refresh(&mut self) {
-        self.rows = diff(
-            &self.left.1,
-            &self.right.1,
-            &self.keys,
-            &self.ignored,
-            self.tolerance,
-        );
-        self.counts = [0; 4];
-        for r in &self.rows {
-            self.counts[match r.kind {
-                RowDiff::Same => 0,
-                RowDiff::Changed => 1,
-                RowDiff::OnlyLeft => 2,
-                RowDiff::OnlyRight => 3,
-            }] += 1;
-        }
-        self.right_map = self
-            .left
-            .1
-            .columns
-            .iter()
-            .map(|c| {
-                self.right
-                    .1
-                    .columns
-                    .iter()
-                    .position(|r| r.name.eq_ignore_ascii_case(&c.name))
-            })
-            .collect();
-        self.shown.0.clear();
+    /// Starts the diff again with the current keys, ignored columns and tolerance. A diff
+    /// already running is dropped: its result is never read.
+    fn refresh(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (left, right) = (self.left.1.clone(), self.right.1.clone());
+        let (keys, ignored, tolerance) = (self.keys.clone(), self.ignored.clone(), self.tolerance);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let rows = diff(&left, &right, &keys, &ignored, tolerance);
+            let mut counts = [0; 4];
+            for r in &rows {
+                counts[match r.kind {
+                    RowDiff::Same => 0,
+                    RowDiff::Changed => 1,
+                    RowDiff::OnlyLeft => 2,
+                    RowDiff::OnlyRight => 3,
+                }] += 1;
+            }
+            if tx.send(Diffed { rows, counts }).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+        self.pending = Some(rx);
         self.dirty = false;
+    }
+
+    /// Takes the diff once its thread is done.
+    fn poll(&mut self) {
+        let Some(rx) = &self.pending else { return };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.rows = done.rows;
+                self.counts = done.counts;
+                self.shown.0.clear();
+                self.pending = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => self.pending = None,
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
         if self.dirty {
-            self.refresh();
+            self.refresh(ui.ctx());
         }
+        self.poll();
         let counts = self.counts;
         crate::widgets::toolbar(ui, |ui| {
             ui.label(RichText::new(format!("{}  ⇄  {}", self.left.0, self.right.0)).strong());
@@ -311,7 +370,7 @@ impl CompareView {
                 }
             });
             ui.menu_button(t("Compare_Ignore"), |ui| {
-                for (i, c) in self.left.1.columns.iter().enumerate() {
+                for (i, c) in self.columns.iter().enumerate() {
                     let mut on = self.ignored.contains(&i);
                     if ui.checkbox(&mut on, &c.name).changed() {
                         if on {
@@ -324,20 +383,23 @@ impl CompareView {
                 }
             });
             ui.label(t("Compare_Tolerance"));
-            if crate::widgets::name_field(
+            let r = crate::widgets::name_field(
                 ui.add(
                     egui::DragValue::new(&mut self.tolerance)
                         .speed(0.001)
                         .range(0.0..=f64::MAX),
                 ),
                 &t("Compare_Tolerance"),
-            )
-            .changed()
-            {
+            );
+            // A drag reports a change on every frame: the diff is made once it ends.
+            if r.drag_stopped() || (r.changed() && !r.dragged()) {
                 self.dirty = true;
             }
             ui.checkbox(&mut self.only_differences, t("Compare_OnlyDifferences"));
             crate::widgets::toolbar_separator(ui);
+            if self.pending.is_some() {
+                ui.add(egui::Spinner::new());
+            }
             ui.label(
                 RichText::new(tf(
                     "Compare_Summary",
@@ -348,7 +410,7 @@ impl CompareView {
             );
         });
         if self.dirty {
-            self.refresh();
+            self.refresh(ui.ctx());
         }
         if self.shown.1 != self.only_differences
             || (self.shown.0.is_empty() && !self.rows.is_empty())
@@ -366,8 +428,8 @@ impl CompareView {
         }
         let shown = &self.shown.0;
         let rows = &self.rows;
-        let columns = &self.left.1.columns;
-        let right_map = &self.right_map;
+        let columns = &self.columns;
+        let (left_rows, right_rows) = (&self.left.1.rows.rows, &self.right.1.rows.rows);
         egui::ScrollArea::horizontal()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -401,12 +463,16 @@ impl CompareView {
                             row.col(|ui| {
                                 ui.label(RichText::new(mark).color(color).strong());
                             });
-                            for (c, rc) in right_map.iter().enumerate() {
+                            for (c, pair) in columns.iter().enumerate() {
                                 row.col(|ui| {
-                                    let l = d.left.and_then(|i| self.left.1.rows.rows[i].get(c));
-                                    let r = d.right.and_then(|i| {
-                                        rc.and_then(|rc| self.right.1.rows.rows[i].get(rc))
-                                    });
+                                    let l = d
+                                        .left
+                                        .zip(pair.left)
+                                        .and_then(|(i, lc)| left_rows[i].get(lc));
+                                    let r = d
+                                        .right
+                                        .zip(pair.right)
+                                        .and_then(|(i, rc)| right_rows[i].get(rc));
                                     let text = |v: Option<&Value>| match v {
                                         None => String::new(),
                                         Some(Value::Null) => "NULL".to_string(),
@@ -528,5 +594,66 @@ mod tests {
             &Value::Decimal("10.04".into()),
             0.05
         ));
+    }
+
+    #[test]
+    fn blobs_compare_in_full_and_key_by_full_value() {
+        let mut x = vec![7u8; 100];
+        let mut y = x.clone();
+        y[99] = 8;
+        assert!(!equal(
+            &Value::Bytes(x.clone()),
+            &Value::Bytes(y.clone()),
+            0.0
+        ));
+        assert!(equal(
+            &Value::Bytes(x.clone()),
+            &Value::Bytes(x.clone()),
+            0.0
+        ));
+        let a = set(vec![vec![Value::Int(1), Value::Bytes(x.clone())]]);
+        let b = set(vec![vec![Value::Int(1), Value::Bytes(y.clone())]]);
+        assert_eq!(
+            diff(&a, &b, &[0], &HashSet::new(), 0.0)[0].kind,
+            RowDiff::Changed
+        );
+        // Keyed on a long binary column: rows sharing only a prefix never pair up.
+        x[0] = 1;
+        let a = set(vec![vec![Value::Bytes(x.clone()), Value::Float(1.0)]]);
+        let b = set(vec![vec![Value::Bytes(y), Value::Float(1.0)]]);
+        let kinds: Vec<_> = diff(&a, &b, &[0], &HashSet::new(), 0.0)
+            .iter()
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(kinds, vec![RowDiff::OnlyLeft, RowDiff::OnlyRight]);
+        let c = set(vec![vec![Value::Bytes(x), Value::Float(1.0)]]);
+        assert_eq!(
+            diff(&a, &c, &[0], &HashSet::new(), 0.0)[0].kind,
+            RowDiff::Same
+        );
+    }
+
+    #[test]
+    fn nan_is_equal_with_or_without_tolerance() {
+        assert!(equal(&Value::Float(f64::NAN), &Value::Float(f64::NAN), 0.0));
+        assert!(equal(&Value::Float(f64::NAN), &Value::Float(f64::NAN), 0.5));
+    }
+
+    #[test]
+    fn right_only_columns_are_shown_and_counted() {
+        let a = set(vec![vec![Value::Int(1), Value::Float(1.0)]]);
+        let mut b = set(vec![vec![Value::Int(1), Value::Float(1.0), Value::Int(9)]]);
+        let mut extra = b.columns[0].clone();
+        extra.name = "extra".into();
+        extra.ordinal = 2;
+        b.columns.push(extra);
+        let pairs = pair_columns(&a, &b);
+        assert_eq!(pairs.len(), 3);
+        assert_eq!((pairs[2].left, pairs[2].right), (None, Some(2)));
+        let d = diff(&a, &b, &[0], &HashSet::new(), 0.0);
+        assert_eq!(d[0].kind, RowDiff::Changed);
+        assert!(d[0].changed.contains(&2));
+        let ignored: HashSet<usize> = [2].into();
+        assert_eq!(diff(&a, &b, &[0], &ignored, 0.0)[0].kind, RowDiff::Same);
     }
 }

@@ -137,6 +137,10 @@ impl Dialect for OracleDialect {
         name.to_string()
     }
 
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("TO_CHAR({expr})")
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         match kind {
             InferredColumnType::WholeNumber => "NUMBER(19)",

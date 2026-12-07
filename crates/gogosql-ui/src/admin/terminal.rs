@@ -32,7 +32,7 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
         for (k, v) in &cmd.env {
             c.env(k, v);
         }
-        return c.spawn().map(|_| ()).map_err(|e| e.to_string());
+        return c.spawn().map(super::reap).map_err(|e| e.to_string());
     }
     #[cfg(target_os = "macos")]
     {
@@ -105,7 +105,10 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
                 c.env(k, v);
             }
             match c.spawn() {
-                Ok(_) => return Ok(()),
+                Ok(child) => {
+                    super::reap(child);
+                    return Ok(());
+                }
                 Err(e) => last = format!("{terminal}: {e}"),
             }
         }

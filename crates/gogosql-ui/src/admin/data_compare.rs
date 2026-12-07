@@ -94,7 +94,14 @@ fn compare_rows_with(
         def.columns
             .iter()
             .position(|c| c.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| GgsError::other(format!("Column {name} is not in {}", def.name)))
+            .ok_or_else(|| {
+                GgsError::detailed(
+                    gogosql_abstractions::ErrorDetail::new("Compare_ColumnMissing")
+                        .code("GGS-ADM-0102")
+                        .arg(name)
+                        .arg(&def.name),
+                )
+            })
     };
     let key: Vec<usize> = if options.keys.is_empty() {
         let mut pk: Vec<(Option<u32>, usize)> = def
@@ -429,9 +436,12 @@ impl DataCompare {
         self.outcome = None;
         self.error = None;
         self.loading = Some(state.spawn(descriptor, move |_, cancel| {
-            let def = source
-                .table_definition(&node)?
-                .ok_or_else(|| GgsError::other("The table definition could not be read."))?;
+            let def = source.table_definition(&node)?.ok_or_else(|| {
+                GgsError::detailed(
+                    gogosql_abstractions::ErrorDetail::new("Admin_NoTableDefinition")
+                        .code("GGS-ADM-0101"),
+                )
+            })?;
             compare_rows(
                 &source,
                 &def,
@@ -454,7 +464,7 @@ impl Overlay for DataCompare {
         let mut result = OverlayResult::Keep;
         match take_finished(&mut self.loading) {
             Some(Ok(o)) => self.outcome = Some(Arc::new(o)),
-            Some(Err(e)) => self.error = Some(e.to_string()),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
         if let Some(done) = self.reading.as_ref().and_then(|(_, _, p)| p.poll())
@@ -469,7 +479,7 @@ impl Overlay for DataCompare {
                         open_query(&target, t("Admin_CompareData"), sql, false)
                     }
                 }),
-                Err(e) => self.error = Some(e.to_string()),
+                Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
             }
         }
         let sessions = state.sessions();
@@ -514,8 +524,9 @@ impl Overlay for DataCompare {
                     }
                 });
             crate::widgets::name_combo(&named.response, &t("Transfer_Target"));
-            ui.label(t("Compare_TargetTable"));
-            ui.add(egui::TextEdit::singleline(&mut self.target_table).desired_width(220.0));
+            let label = ui.label(t("Compare_TargetTable"));
+            ui.add(egui::TextEdit::singleline(&mut self.target_table).desired_width(220.0))
+                .labelled_by(label.id);
             if ui
                 .add(
                     AccentButton::new(t("Compare_Run"))

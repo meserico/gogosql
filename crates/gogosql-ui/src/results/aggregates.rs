@@ -6,6 +6,14 @@ use super::grid::compare_values;
 use gogosql_abstractions::Value;
 use std::collections::HashSet;
 
+/// One value as the distinct count tells values apart.
+#[derive(Hash, PartialEq, Eq)]
+enum Distinct<'a> {
+    Bytes(&'a [u8]),
+    Text(&'a str),
+    Other(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Aggregates {
     pub count: usize,
@@ -45,7 +53,12 @@ pub fn compute(values: &[&Value]) -> Aggregates {
             a.nulls += 1;
             continue;
         }
-        distinct.insert(display(v));
+        distinct.insert(match v {
+            // Borrowed and whole: blobs compared byte by byte, text never copied.
+            Value::Bytes(b) => Distinct::Bytes(b),
+            Value::Text(t) => Distinct::Text(t),
+            other => Distinct::Other(display(other)),
+        });
         if let Some(n) = number(v).filter(|_| !matches!(v, Value::Bool(_))) {
             numbers.push(n);
         }
@@ -116,6 +129,16 @@ mod tests {
         assert_eq!(a.median, Some(3.0));
         assert_eq!(a.min.as_deref(), Some("1"));
         assert_eq!(a.max.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn distinct_blobs_count_apart_past_their_prefix() {
+        let a = vec![1u8; 100];
+        let mut b = a.clone();
+        b[99] = 2;
+        let vals = [Value::Bytes(a.clone()), Value::Bytes(b), Value::Bytes(a)];
+        let refs: Vec<&Value> = vals.iter().collect();
+        assert_eq!(compute(&refs).distinct, 2);
     }
 
     #[test]

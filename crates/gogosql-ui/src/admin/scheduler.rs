@@ -40,6 +40,9 @@ struct Running {
 struct Scheduler {
     loaded: bool,
     tasks: Vec<ScheduledTask>,
+    /// The saved exports, read once and kept current by [`save_exports`] and
+    /// [`saved_exports_changed`].
+    saved: Option<Vec<SavedExport>>,
     running: Vec<Running>,
     last_check: Option<Instant>,
     launched_at: Option<DateTime<Utc>>,
@@ -60,6 +63,48 @@ pub fn tasks(state: &AppState) -> Vec<ScheduledTask> {
     s.tasks.clone()
 }
 
+/// The saved exports (read from disk on first use only).
+fn saved_list<'a>(s: &'a mut Scheduler, state: &AppState) -> &'a [SavedExport] {
+    s.saved
+        .get_or_insert_with(|| saved_exports(&state.paths).load())
+}
+
+/// The saved exports, for the task editor.
+pub fn saved(state: &AppState) -> Vec<SavedExport> {
+    saved_list(&mut SCHEDULER.lock(), state).to_vec()
+}
+
+/// Called after another view wrote the saved exports: they are read again on next use.
+pub fn saved_exports_changed() {
+    SCHEDULER.lock().saved = None;
+}
+
+/// Replaces the saved exports and writes them.
+fn save_exports(state: &AppState, list: Vec<SavedExport>) {
+    if let Err(error) = saved_exports(&state.paths).save(&list) {
+        state.report(&error, "Schedule_SaveFailed");
+    }
+    SCHEDULER.lock().saved = Some(list);
+}
+
+/// The tasks that run the saved export `id`.
+fn tasks_using_export(state: &AppState, id: uuid::Uuid) -> Vec<String> {
+    let mut s = SCHEDULER.lock();
+    ensure_loaded(&mut s, state);
+    s.tasks
+        .iter()
+        .filter(
+            |t| matches!(t.action, TaskAction::Export { saved_export_id } if saved_export_id == id),
+        )
+        .map(|t| t.name.clone())
+        .collect()
+}
+
+/// A scheduler failure with its code and localized message.
+fn schedule_error(key: &str, code: &str) -> GgsError {
+    GgsError::detailed(gogosql_abstractions::ErrorDetail::new(key).code(code))
+}
+
 fn ensure_loaded(s: &mut Scheduler, state: &AppState) {
     if !s.loaded {
         s.loaded = true;
@@ -68,12 +113,16 @@ fn ensure_loaded(s: &mut Scheduler, state: &AppState) {
     }
 }
 
-/// Adds or replaces a task.
-pub fn upsert(state: &AppState, task: ScheduledTask) {
+/// Adds or replaces a task. A replaced task keeps its runs as they are now: a run that ended
+/// while the editor was open is not lost.
+pub fn upsert(state: &AppState, mut task: ScheduledTask) {
     let mut s = SCHEDULER.lock();
     ensure_loaded(&mut s, state);
     match s.tasks.iter_mut().find(|t| t.id == task.id) {
-        Some(existing) => *existing = task,
+        Some(existing) => {
+            task.runs = std::mem::take(&mut existing.runs);
+            *existing = task;
+        }
         None => s.tasks.push(task),
     }
     save(state, &s.tasks);
@@ -124,7 +173,7 @@ pub fn tick(state: &mut AppState) {
         let now = Utc::now();
         let (succeeded, log) = match outcome {
             Ok(log) => (true, log),
-            Err(error) => (false, error.to_string()),
+            Err(error) => (false, crate::results::file_io::error_text(&error)),
         };
         if let Some(task) = s.tasks.iter_mut().find(|t| t.id == run.task) {
             if !succeeded {
@@ -182,7 +231,10 @@ pub fn tick(state: &mut AppState) {
                 if let Some(t) = s.tasks.iter_mut().find(|t| t.id == task.id) {
                     state.notify(
                         Notification::new("Schedule_RunFailed", NotificationSeverity::Error)
-                            .message("Schedule_RunFailedMessage", &[&t.name, &error.to_string()]),
+                            .message(
+                                "Schedule_RunFailedMessage",
+                                &[&t.name, &crate::results::file_io::error_text(&error)],
+                            ),
                     );
                     t.record(
                         TaskRun {
@@ -190,7 +242,7 @@ pub fn tick(state: &mut AppState) {
                             finished: Some(now),
                             succeeded: false,
                             was_missed: missed,
-                            log: error.to_string(),
+                            log: crate::results::file_io::error_text(&error),
                         },
                         now,
                     );
@@ -215,7 +267,7 @@ fn descriptor_of(state: &AppState, id: uuid::Uuid) -> GgsResult<ConnectionDescri
         .iter()
         .find(|d| d.id == id)
         .cloned()
-        .ok_or_else(|| GgsError::other("The task's connection no longer exists."))
+        .ok_or_else(|| schedule_error("Schedule_ConnectionGone", "GGS-SCHED-0001"))
 }
 
 /// A private session for a run, closed when the run ends.
@@ -278,32 +330,37 @@ fn start(state: &AppState, task: &ScheduledTask) -> GgsResult<Pending<String>> {
                 };
                 let plan = admin
                     .backup(&session.0.connected_descriptor(), &options)
-                    .ok_or_else(|| GgsError::other("This engine has no backup GoGoSql can run."))?;
-                let log = Arc::new(Mutex::new(Vec::new()));
+                    .ok_or_else(|| schedule_error("Schedule_NoBackup", "GGS-SCHED-0002"))?;
+                let log = Arc::new(Mutex::new(super::run_log::RunLog::default()));
                 match plan {
                     gogosql_data::admin::BackupPlan::Sql(sql) => {
-                        log.lock().push(sql.clone());
-                        session.0.with_connection(|c| c.execute(&sql, &[]))?;
+                        log.lock().push(true, &sql);
+                        session
+                            .0
+                            .with_connection_cancellable(cancel, |c| c.execute(&sql, &[]))?;
                     }
                     gogosql_data::admin::BackupPlan::Command(cmd) => {
                         let code = super::backup::run_native(&cmd, &log, &ctx, cancel)?;
                         if code != 0 {
-                            let text = log.lock().join("\n");
-                            return Err(GgsError::other(format!("Exit code {code}\n{text}")));
+                            let text = log.lock().text();
+                            return Err(GgsError::other(format!(
+                                "{}\n{text}",
+                                tf("Admin_ExitCode", &[&code])
+                            )));
                         }
                     }
                 }
-                let mut text = log.lock().join("\n");
+                let mut text = log.lock().text();
                 text.push_str(&format!("\n→ {}", path.display()));
                 Ok(text)
             }))
         }
         TaskAction::Export { saved_export_id } => {
-            let saved = saved_exports(&state.paths)
-                .load()
-                .into_iter()
+            let saved = saved_list(&mut SCHEDULER.lock(), state)
+                .iter()
                 .find(|s| s.id == saved_export_id)
-                .ok_or_else(|| GgsError::other("The saved export no longer exists."))?;
+                .cloned()
+                .ok_or_else(|| schedule_error("Schedule_ExportGone", "GGS-SCHED-0003"))?;
             let descriptor = descriptor_of(state, saved.entry.connection_id)?;
             let transfer = state.transfer.clone();
             Ok(state.spawn(task_descriptor, move |ctx, cancel| {
@@ -324,61 +381,71 @@ fn start(state: &AppState, task: &ScheduledTask) -> GgsResult<Pending<String>> {
         } => {
             let descriptor = descriptor_of(state, connection_id)?;
             Ok(state.spawn(task_descriptor, move |ctx, cancel| {
-                let text = match path.as_deref().filter(|p| !p.trim().is_empty()) {
-                    Some(p) => std::fs::read_to_string(p)
-                        .map_err(|e| GgsError::other(format!("{p}: {e}")))?,
-                    None => sql,
+                // A file is streamed a window at a time, never read whole.
+                let source = match path.as_deref().filter(|p| !p.trim().is_empty()) {
+                    Some(p) => super::script_stream::ScriptSource::File(p.into()),
+                    None => super::script_stream::ScriptSource::Text(Arc::from(sql)),
                 };
                 let session = open(&registry, &descriptor, cancel)?;
                 if session.0.descriptor().is_read_only {
-                    return Err(GgsError::other("The connection is read-only."));
+                    return Err(schedule_error("Admin_ReadOnlyBlocked", "GGS-SCHED-0004"));
                 }
-                let statements = session.0.dialect().split(&text);
-                let request = gogosql_abstractions::ExecutionRequest {
-                    repeats: Vec::new(),
-                    statements,
-                    options: gogosql_abstractions::ExecutionOptions {
-                        max_rows: 100,
-                        stop_on_error: true,
-                        ..Default::default()
-                    },
-                };
-                let mut log = Vec::new();
+                let mut log = super::run_log::RunLog::default();
+                let mut count = 0usize;
                 let mut failed = None;
-                session.0.execute(&request, ctx, cancel, &mut |r| {
-                    let head: String = r
-                        .statement()
-                        .text
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .chars()
-                        .take(120)
-                        .collect();
-                    let line = match &r {
-                        gogosql_abstractions::StatementResult::Error { error, .. } => {
-                            let text: String = format!("{error:?}").chars().take(400).collect();
-                            format!("✗ {head}: {text}")
+                let progress = super::script_stream::StreamProgress::default();
+                super::script_stream::run(
+                    &session.0,
+                    &source,
+                    true,
+                    ctx,
+                    cancel,
+                    &progress,
+                    &mut |r| {
+                        count += 1;
+                        let head: String = r
+                            .statement()
+                            .text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        let line = match &r {
+                            gogosql_abstractions::StatementResult::Error { error, .. } => {
+                                let text: String = crate::results::cards::coded_error_text(error)
+                                    .chars()
+                                    .take(400)
+                                    .collect();
+                                format!("✗ {head}: {text}")
+                            }
+                            gogosql_abstractions::StatementResult::AffectedRows {
+                                affected_rows,
+                                ..
+                            } => format!("✓ {head} ({affected_rows})"),
+                            _ => format!("✓ {head}"),
+                        };
+                        let ok = !line.starts_with('✗');
+                        if !ok && failed.is_none() {
+                            failed = Some(line.clone());
                         }
-                        gogosql_abstractions::StatementResult::AffectedRows {
-                            affected_rows,
-                            ..
-                        } => {
-                            format!("✓ {head} ({affected_rows})")
-                        }
-                        _ => format!("✓ {head}"),
-                    };
-                    if line.starts_with('✗') && failed.is_none() {
-                        failed = Some(line.clone());
+                        log.push(ok, &line);
+                    },
+                )
+                .map_err(|e| {
+                    if e.is_cancelled() {
+                        e
+                    } else {
+                        GgsError::other(crate::results::file_io::error_text(&e))
                     }
-                    log.push(line);
                 })?;
                 match failed {
                     Some(error) => Err(GgsError::other(error)),
                     None => Ok(format!(
-                        "{} statement(s) run\n{}",
-                        log.len(),
-                        log.join("\n")
+                        "{}\n{}",
+                        tf("Schedule_StatementsRun", &[&count]),
+                        log.text()
                     )),
                 }
             }))
@@ -392,7 +459,7 @@ fn when(at: DateTime<Utc>) -> String {
         .to_string()
 }
 
-fn describe(state: &AppState, action: &TaskAction) -> String {
+fn describe(state: &AppState, saved: &[SavedExport], action: &TaskAction) -> String {
     let connection = |id: uuid::Uuid| {
         state
             .saved_connections
@@ -411,11 +478,10 @@ fn describe(state: &AppState, action: &TaskAction) -> String {
             &[&connection(*connection_id), database],
         ),
         TaskAction::Export { saved_export_id } => {
-            let name = saved_exports(&state.paths)
-                .load()
-                .into_iter()
+            let name = saved
+                .iter()
                 .find(|s| s.id == *saved_export_id)
-                .map(|s| s.name)
+                .map(|s| s.name.clone())
                 .unwrap_or_else(|| "?".into());
             tf("Schedule_DescribeExport", &[&name])
         }
@@ -425,10 +491,17 @@ fn describe(state: &AppState, action: &TaskAction) -> String {
     }
 }
 
-/// The Task Center's section: scheduled tasks, their next and last runs.
+/// What the user asked of a task in the Task Center, done once the list is drawn.
+enum TaskCommand {
+    RunNow(uuid::Uuid),
+    Edit(uuid::Uuid),
+    Delete(uuid::Uuid),
+}
+
+/// The Task Center's section: scheduled tasks, their next and last runs. The tasks are drawn
+/// under the scheduler's lock, borrowed, never cloned per frame.
 pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
-    let tasks = tasks(state);
     ui.horizontal(|ui| {
         ui.label(RichText::new(t("Schedule_Title")).family(theme::semibold_family()));
         if ui
@@ -440,77 +513,116 @@ pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
             )));
         }
     });
-    if tasks.is_empty() {
-        ui.label(RichText::new(t("Schedule_Empty")).size(12.0).color(p.muted));
-        return;
-    }
-    for task in tasks {
-        egui::CollapsingHeader::new(format!(
-            "{} {}",
-            if task.enabled {
-                icons::PLAY
-            } else {
-                icons::STOP
-            },
-            task.name
-        ))
-        .id_salt(("schedule", task.id))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(describe(state, &task.action))
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "{} · {}",
-                    t(&task.recurrence.key()),
-                    task.next_run
-                        .map(|n| tf("Schedule_Next", &[&when(n)]))
-                        .unwrap_or_else(|| t("Schedule_NoNext"))
-                ))
-                .size(12.0),
-            );
-            ui.horizontal(|ui| {
-                let running = is_running(task.id);
-                if ui
-                    .add_enabled(!running, egui::Button::new(t("Schedule_RunNow")))
-                    .clicked()
-                {
-                    run_now(state, task.id);
-                }
-                if running {
-                    ui.spinner();
-                }
-                if ui.button(t("Schedule_Edit")).clicked() {
-                    state.send(crate::commands::AppCommand::ShowOverlay(Box::new(
-                        ScheduleEditor::new(state, Some(task.clone())),
-                    )));
-                }
-                if ui.button(t("Schedule_Delete")).clicked() {
-                    remove(state, task.id);
+    let confirm_id = egui::Id::unique("schedule_confirm_delete");
+    let mut confirming: Option<uuid::Uuid> = ui.data(|d| d.get_temp(confirm_id));
+    let mut command = None;
+    {
+        let mut s = SCHEDULER.lock();
+        ensure_loaded(&mut s, state);
+        saved_list(&mut s, state);
+        let s = &*s;
+        let saved = s.saved.as_deref().unwrap_or_default();
+        if s.tasks.is_empty() {
+            ui.label(RichText::new(t("Schedule_Empty")).size(12.0).color(p.muted));
+            return;
+        }
+        for task in &s.tasks {
+            egui::CollapsingHeader::new(format!(
+                "{} {}",
+                if task.enabled {
+                    icons::PLAY
+                } else {
+                    icons::STOP
+                },
+                task.name
+            ))
+            .id_salt(("schedule", task.id))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(describe(state, saved, &task.action))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        t(&task.recurrence.key()),
+                        task.next_run
+                            .map(|n| tf("Schedule_Next", &[&when(n)]))
+                            .unwrap_or_else(|| t("Schedule_NoNext"))
+                    ))
+                    .size(12.0),
+                );
+                ui.horizontal(|ui| {
+                    let running = s.running.iter().any(|r| r.task == task.id);
+                    if ui
+                        .add_enabled(!running, egui::Button::new(t("Schedule_RunNow")))
+                        .clicked()
+                    {
+                        command = Some(TaskCommand::RunNow(task.id));
+                    }
+                    if running {
+                        ui.spinner();
+                    }
+                    if ui.button(t("Schedule_Edit")).clicked() {
+                        command = Some(TaskCommand::Edit(task.id));
+                    }
+                    // Deleting asks once more: the task and its run history go for good.
+                    if confirming == Some(task.id) {
+                        if ui
+                            .button(RichText::new(t("Schedule_ConfirmDelete")).color(p.danger))
+                            .clicked()
+                        {
+                            command = Some(TaskCommand::Delete(task.id));
+                            confirming = None;
+                        }
+                        if ui.button(t("Common_Cancel")).clicked() {
+                            confirming = None;
+                        }
+                    } else if ui.button(t("Schedule_Delete")).clicked() {
+                        confirming = Some(task.id);
+                    }
+                });
+                for run in &task.runs {
+                    let mark = if run.succeeded { "✓" } else { "✗" };
+                    let color = if run.succeeded { p.success } else { p.danger };
+                    let missed = if run.was_missed {
+                        format!(" ({})", t("Schedule_Missed"))
+                    } else {
+                        String::new()
+                    };
+                    egui::CollapsingHeader::new(
+                        RichText::new(format!("{mark} {}{missed}", when(run.started))).color(color),
+                    )
+                    .id_salt(("schedule_run", task.id, run.started.timestamp_millis()))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&run.log).monospace().size(11.5))
+                                .selectable(true),
+                        );
+                    });
                 }
             });
-            for run in &task.runs {
-                let mark = if run.succeeded { "✓" } else { "✗" };
-                let color = if run.succeeded { p.success } else { p.danger };
-                let missed = if run.was_missed {
-                    format!(" ({})", t("Schedule_Missed"))
-                } else {
-                    String::new()
-                };
-                egui::CollapsingHeader::new(
-                    RichText::new(format!("{mark} {}{missed}", when(run.started))).color(color),
-                )
-                .id_salt(("schedule_run", task.id, run.started.timestamp_millis()))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(&run.log).monospace().size(11.5))
-                            .selectable(true),
-                    );
-                });
+        }
+    }
+    ui.data_mut(|d| match confirming {
+        Some(id) => {
+            d.insert_temp(confirm_id, id);
+        }
+        None => d.remove::<uuid::Uuid>(confirm_id),
+    });
+    match command {
+        Some(TaskCommand::RunNow(id)) => run_now(state, id),
+        Some(TaskCommand::Delete(id)) => remove(state, id),
+        Some(TaskCommand::Edit(id)) => {
+            let task = SCHEDULER.lock().tasks.iter().find(|t| t.id == id).cloned();
+            if let Some(task) = task {
+                state.send(crate::commands::AppCommand::ShowOverlay(Box::new(
+                    ScheduleEditor::new(state, Some(task)),
+                )));
             }
-        });
+        }
+        None => {}
     }
 }
 
@@ -524,7 +636,6 @@ enum ActionKind {
 /// Creates or edits a scheduled task.
 pub struct ScheduleEditor {
     id: Option<uuid::Uuid>,
-    runs: Vec<TaskRun>,
     name: String,
     enabled: bool,
     kind: ActionKind,
@@ -539,16 +650,17 @@ pub struct ScheduleEditor {
     sql: String,
     script_path: String,
     saved: Vec<SavedExport>,
+    /// The saved export whose delete waits for a second click.
+    confirm_delete: Option<uuid::Uuid>,
     error: Option<String>,
 }
 
 impl ScheduleEditor {
     pub fn new(state: &AppState, task: Option<ScheduledTask>) -> Self {
-        let saved = saved_exports(&state.paths).load();
+        let saved = saved(state);
         let start = Local::now() + chrono::Duration::minutes(5);
         let mut editor = Self {
             id: None,
-            runs: Vec::new(),
             name: String::new(),
             enabled: true,
             kind: ActionKind::Backup,
@@ -568,11 +680,11 @@ impl ScheduleEditor {
             sql: String::new(),
             script_path: String::new(),
             saved,
+            confirm_delete: None,
             error: None,
         };
         if let Some(task) = task {
             editor.id = Some(task.id);
-            editor.runs = task.runs;
             editor.name = task.name;
             editor.enabled = task.enabled;
             editor.recurrence = task.recurrence;
@@ -655,7 +767,6 @@ impl ScheduleEditor {
         if let Some(id) = self.id {
             task.id = id;
         }
-        task.runs = self.runs.clone();
         task.enabled = self.enabled;
         Ok(task)
     }
@@ -749,21 +860,38 @@ impl Overlay for ScheduleEditor {
                 for saved in &self.saved {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.saved_export, Some(saved.id), &saved.name);
-                        if ui
+                        if self.confirm_delete == Some(saved.id) {
+                            if ui
+                                .button(RichText::new(t("Schedule_ConfirmDelete")).color(p.danger))
+                                .clicked()
+                            {
+                                delete = Some(saved.id);
+                            }
+                        } else if ui
                             .add(
                                 IconButton::new(icons::DELETE, t("Schedule_Delete")).color(p.muted),
                             )
                             .clicked()
                         {
-                            delete = Some(saved.id);
+                            // An export a task still runs is kept: deleting it would break
+                            // the task silently.
+                            let users = tasks_using_export(state, saved.id);
+                            if users.is_empty() {
+                                self.confirm_delete = Some(saved.id);
+                                self.error = None;
+                            } else {
+                                self.error = Some(tf("Schedule_ExportInUse", &[&users.join(", ")]));
+                            }
                         }
                     });
                 }
                 if let Some(id) = delete {
+                    self.confirm_delete = None;
                     self.saved.retain(|s| s.id != id);
-                    if let Err(error) = saved_exports(&state.paths).save(&self.saved) {
-                        state.report(&error, "Schedule_SaveFailed");
+                    if self.saved_export == Some(id) {
+                        self.saved_export = self.saved.first().map(|s| s.id);
                     }
+                    save_exports(state, self.saved.clone());
                 }
             }
             ActionKind::Script => {

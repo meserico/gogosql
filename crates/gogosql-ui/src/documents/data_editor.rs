@@ -348,7 +348,10 @@ impl DataEditorDocument {
                 match result {
                     StatementResult::ResultSet(mut set) => {
                         self.page = self.loading_page;
-                        let mut rows = set.rows.rows.clone();
+                        // The rows are moved out of the result, copied only if still shared.
+                        let mut rows = Arc::try_unwrap(std::mem::take(&mut set.rows))
+                            .map(|store| store.rows)
+                            .unwrap_or_else(|shared| shared.rows.clone());
                         rows.drain(..self.loading_skip.min(rows.len()));
                         self.has_next = rows.len() > PAGE_SIZE;
                         rows.truncate(PAGE_SIZE);
@@ -581,10 +584,11 @@ impl Document for DataEditorDocument {
                     .clicked()
                 && let Some(g) = &self.grid
             {
-                self.filter = g
+                let grid = g
                     .tools
                     .filter
                     .where_sql(&g.result.columns, Some(self.session.dialect().as_ref()));
+                self.filter = combine_filters(&self.filter, &grid);
                 if let Some(g) = &mut self.grid {
                     g.tools.filter.conditions.clear();
                 }
@@ -915,5 +919,30 @@ mod tests {
         );
         assert_eq!(page_fetch(false, 3, 10), (41, 30));
         assert_eq!(page_fetch(true, 3, 10), (11, 0));
+    }
+}
+
+/// The typed WHERE narrowed by the grid's filter: the grid filtered rows that already matched
+/// the typed one, so both must hold.
+fn combine_filters(typed: &str, grid: &str) -> String {
+    match (typed.trim(), grid.trim()) {
+        ("", g) => g.to_string(),
+        (t, "") => t.to_string(),
+        (t, g) => format!("({t}) AND ({g})"),
+    }
+}
+
+#[cfg(test)]
+mod combine_filter_tests {
+    use super::combine_filters;
+
+    #[test]
+    fn the_grid_filter_narrows_the_typed_where() {
+        assert_eq!(
+            combine_filters("country = 'IT'", "amount > 100"),
+            "(country = 'IT') AND (amount > 100)"
+        );
+        assert_eq!(combine_filters("  ", "amount > 100"), "amount > 100");
+        assert_eq!(combine_filters("a = 1", ""), "a = 1");
     }
 }

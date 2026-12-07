@@ -2261,6 +2261,9 @@ pub fn job_node(
     a.insert("schedule".into(), schedule);
     a.insert("description".into(), job.description.trim().to_string());
     a.insert("body".into(), job.body);
+    if !job.database.is_empty() {
+        a.insert("database".into(), job.database);
+    }
     node
 }
 
@@ -2280,6 +2283,7 @@ pub fn job_of(node: &MetadataNode) -> Option<(crate::jobs::JobFlavour, crate::jo
             schedule: text("schedule"),
             description: text("description"),
             body: text("body"),
+            database: text("database"),
         },
     ))
 }

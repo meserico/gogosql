@@ -93,6 +93,8 @@ pub struct ResultGrid {
     pub result: ResultSet,
     /// The result's columns, shared with the table's drawing code (refreshed with the result).
     pub(crate) columns: Arc<Vec<ResultColumn>>,
+    /// Each column's engine type name lowercased for its header, made with `columns`.
+    pub(crate) type_labels: Arc<Vec<String>>,
     /// How many rows were added in the grid: their cells live in `changes` only (a new row's
     /// untouched cell is NULL), so nothing else is stored for them.
     pub(crate) new_rows: usize,
@@ -142,11 +144,22 @@ pub struct ResultGrid {
     pub(crate) tools: super::grid_tools::GridTools,
 }
 
+/// The header type labels, lowercased once per result rather than once per frame.
+fn type_labels(columns: &[ResultColumn]) -> Arc<Vec<String>> {
+    Arc::new(
+        columns
+            .iter()
+            .map(|c| c.engine_type_name.to_lowercase())
+            .collect(),
+    )
+}
+
 impl ResultGrid {
     pub fn new(id: Id, result: ResultSet) -> Self {
         let mut grid = Self {
             id,
             columns: Arc::new(result.columns.clone()),
+            type_labels: type_labels(&result.columns),
             widths: Vec::new(),
             result,
             new_rows: 0,
@@ -225,6 +238,7 @@ impl ResultGrid {
                 .all(|(a, b)| a.name == b.name);
         self.tools.on_new_result(same_columns);
         self.columns = Arc::new(result.columns.clone());
+        self.type_labels = type_labels(&result.columns);
         self.result = result;
         self.rows_generation = self.rows_generation.wrapping_add(1);
         self.search_text.clear();
@@ -240,6 +254,16 @@ impl ResultGrid {
 
     pub fn is_editable(&self) -> bool {
         self.editing_allowed && self.result.identity.is_editable()
+    }
+
+    /// Whether a cell may be opened in the editor: the grid is editable and not applying, the
+    /// column is writable and the row is not marked deleted (an edit there would be lost, the
+    /// delete wins). The one rule for every way into the editor: keys, double-click and menus.
+    pub(crate) fn can_edit_cell(&self, row: usize, c: usize) -> bool {
+        self.is_editable()
+            && !self.applying
+            && self.result.identity.writable_ordinals.contains(&c)
+            && !self.deleted.contains(&row)
     }
 
     fn originals(&self) -> usize {
@@ -489,12 +513,36 @@ impl ResultGrid {
                 edits.updates.len() + edits.deletes.len() + edits.inserts.len(),
             );
         };
+        let rows = &self.result.rows.rows;
+        let matches = |row: &[Value], key: &[Value]| {
+            keys.len() == key.len() && keys.iter().zip(key).all(|(k, v)| row.get(*k) == Some(v))
+        };
+        // The rows indexed once by their key's sort keys (equal values have equal sort keys), so
+        // each saved edit is found in constant time rather than by a scan of every row. A hit is
+        // confirmed with `==`; the rare values a sort key confuses (1 and 1u) fall back to a scan.
+        let index: HashMap<Vec<SortKey<'_>>, usize> =
+            if edits.updates.is_empty() && edits.deletes.is_empty() {
+                HashMap::new()
+            } else {
+                let mut index = HashMap::with_capacity(rows.len());
+                for (i, row) in rows.iter().enumerate() {
+                    if let Some(key) = keys
+                        .iter()
+                        .map(|k| row.get(*k).map(sort_key))
+                        .collect::<Option<Vec<_>>>()
+                    {
+                        index.entry(key).or_insert(i);
+                    }
+                }
+                index
+            };
         let find = |key: &[Value]| {
-            self.result
-                .rows
-                .rows
-                .iter()
-                .position(|row| keys.iter().zip(key).all(|(k, v)| row.get(*k) == Some(v)))
+            let probe: Vec<SortKey<'_>> = key.iter().map(sort_key).collect();
+            match index.get(&probe) {
+                Some(&i) if matches(&rows[i], key) => Some(i),
+                Some(_) => rows.iter().position(|row| matches(row, key)),
+                None => None,
+            }
         };
         let mut missing = 0;
         let mut rest = PendingEdits {
@@ -654,7 +702,7 @@ impl ResultGrid {
     }
 
     /// Recomputes which rows show, in which order.
-    fn rebuild_view(&mut self) {
+    pub(crate) fn rebuild_view(&mut self) {
         let filter_due = self.applied_filter != self.filter
             && self
                 .filter_edited
@@ -1044,7 +1092,7 @@ impl ResultGrid {
                 self.record_view(ui, editable);
                 self.grid_keys(ui, editable);
             }
-            super::grid_tools::GridMode::Chart => self.show_chart_view(ui, &mut events),
+            super::grid_tools::GridMode::Chart => self.show_chart_view(ui, state, &mut events),
         }
         events
     }
@@ -1103,7 +1151,7 @@ impl ResultGrid {
                 i.consume_shortcut(&gestures::effective_grid(&gestures::GRID_EDIT_CELL))
                     || i.consume_shortcut(&gestures::effective_grid(&gestures::GRID_EDIT_CELL_ALT))
             }) && let Some(row) = self.view.get(r).copied()
-                && self.result.identity.writable_ordinals.contains(&c)
+                && self.can_edit_cell(row, c)
             {
                 let text = copy::full_text(self.value(row, c)).unwrap_or_default();
                 self.editing = Some((row, c, text, true));
@@ -1172,6 +1220,9 @@ impl ResultGrid {
         let p = Palette::of(ui.ctx());
         // Shared, not copied: the table's closures need the columns beside `&mut self`.
         let columns = Arc::clone(&self.columns);
+        let type_labels = Arc::clone(&self.type_labels);
+        // The cells test the find text below: its lowercased form is brought up to date once.
+        self.refresh_find();
         if columns.is_empty() {
             widgets::placeholder(ui, t("Results_SchemaChanged"));
             return;
@@ -1217,7 +1268,7 @@ impl ResultGrid {
                             ui.painter()
                                 .rect_filled(ui.max_rect(), CornerRadius::ZERO, p.card);
                         });
-                        for &c in &visible {
+                        for &c in visible.iter() {
                             let column = &columns[c];
                             header.col(|ui| {
                                 let rect = ui.max_rect();
@@ -1322,7 +1373,7 @@ impl ResultGrid {
                                     ui.painter_at(type_rect).text(
                                         type_rect.right_center(),
                                         Align2::RIGHT_CENTER,
-                                        column.engine_type_name.to_lowercase(),
+                                        type_labels[c].as_str(),
                                         FontId::proportional(10.5),
                                         p.muted,
                                     );
@@ -1582,12 +1633,7 @@ impl ResultGrid {
                                         cell_menu(
                                             ui,
                                             &mut menu_commands,
-                                            editable
-                                                && self
-                                                    .result
-                                                    .identity
-                                                    .writable_ordinals
-                                                    .contains(&c),
+                                            self.can_edit_cell(row, c),
                                             editable,
                                             followable,
                                             (row, c),
@@ -1649,10 +1695,7 @@ impl ResultGrid {
             && let Some(row) = self.view.get(view_row).copied()
         {
             let c = visible.get(dc).copied().unwrap_or(dc);
-            if editable
-                && self.result.identity.writable_ordinals.contains(&c)
-                && !self.deleted.contains(&row)
-            {
+            if self.can_edit_cell(row, c) {
                 let text = copy::full_text(self.value(row, c)).unwrap_or_default();
                 self.editing = Some((row, c, text, true));
             } else {
@@ -1685,10 +1728,11 @@ impl ResultGrid {
                 CellAction::Copy(text) => ui.ctx().copy_text(text),
                 CellAction::ViewValue(row, c) => self.open_value_viewer(state, row, c),
                 CellAction::FollowReference(row, c) => self.follow_reference(state, row, c),
-                CellAction::Edit(row, c) => {
+                CellAction::Edit(row, c) if self.can_edit_cell(row, c) => {
                     let text = copy::full_text(self.value(row, c)).unwrap_or_default();
                     self.editing = Some((row, c, text, true));
                 }
+                CellAction::Edit(..) => {}
                 CellAction::SetNull(row, c) => {
                     self.checkpoint();
                     self.set_value(row, c, Value::Null)
@@ -1867,6 +1911,12 @@ impl PartialEq for TotalF64 {
     }
 }
 impl Eq for TotalF64 {}
+/// Consistent with `Eq`: `total_cmp` calls two floats equal exactly when their bits are.
+impl std::hash::Hash for TotalF64 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
 impl PartialOrd for TotalF64 {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -1882,7 +1932,7 @@ impl Ord for TotalF64 {
 /// bytes), then the value inside its kind. Being a plain lexicographic key, it is a total order
 /// whatever a column mixes (SQLite stores `10`, `'9'` and `9.5` side by side; a float column can
 /// hold NaN), which `slice::sort_by` requires. Text keys are computed once per row by the sort.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SortKey<'a> {
     Null,
     Bool(bool),
@@ -2136,7 +2186,7 @@ mod tests {
     fn a_hidden_key_column_is_not_shown_but_still_keys_the_edit() {
         let mut g = grid(rows());
         g.result.columns[0].hidden = true;
-        assert_eq!(g.visible_columns(), [1]);
+        assert_eq!(&*g.visible_columns(), [1]);
         assert!(!row_search_text(&g.result.columns, &g.result.rows.rows[0]).contains('1'));
         g.set_value(0, 1, Value::Text("z".into()));
         let changes = g.pending_changes();

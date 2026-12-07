@@ -10,9 +10,10 @@ use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
-use crate::tasks::Pending;
+use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, IconButton};
+use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, ExportContent,
@@ -147,76 +148,87 @@ fn saved_connection(
         .cloned()
 }
 
-fn connect(state: &AppState, descriptor: ConnectionDescriptor) -> Pending<Arc<Session>> {
-    let manager = state.connections.clone();
-    let task = BackgroundTaskDescriptor::new("Connection_Opening")
-        .category(BackgroundTaskCategory::Connection)
-        .args(&[&descriptor.display_name]);
-    state.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel))
-}
-
 enum Repeat {
     Export(ExportHistoryEntry),
     Import(ImportHistoryEntry),
 }
 
+/// A repeat waiting for its saved connection to open. The connection is opened by the shell's
+/// own connect (quietly, no editor), so a connection that asks for its password every time
+/// asks for it here too.
+struct Waiting {
+    connection: uuid::Uuid,
+    what: Repeat,
+    /// Whether the shell was seen asking for the password or opening the connection; once it
+    /// is neither, and the connection is not open, the connect was given up or failed (and
+    /// reported).
+    seen: bool,
+    /// Frames waited for the shell to take the connect up.
+    frames: u8,
+}
+
+/// Opens the wizard of a repeated transfer on `session`.
+fn open_wizard(state: &mut AppState, session: Option<Arc<Session>>, what: Repeat) {
+    let wizard: Box<dyn super::Overlay> = match (what, session) {
+        (Repeat::Export(entry), Some(session)) => Box::new(
+            super::export_wizard::ExportWizard::restore(state, session, entry),
+        ),
+        (Repeat::Export(_), None) => return,
+        (Repeat::Import(entry), session) => Box::new(super::import_wizard::ImportWizard::restore(
+            state, session, entry,
+        )),
+    };
+    state.send(AppCommand::ShowOverlay(wizard));
+}
+
 /// Starts repeating a transfer: the wizard opens at once when its connection is open, after the
 /// connection opens when it is only saved. Returns the connect to wait for, if any.
-fn repeat(state: &mut AppState, what: Repeat) -> Option<(Pending<Arc<Session>>, Repeat)> {
-    match what {
-        Repeat::Export(entry) => {
-            if let Some(session) =
-                open_session(state, entry.connection_id, &entry.connection_name, false)
-            {
-                let wizard = super::export_wizard::ExportWizard::restore(state, session, entry);
-                state.send(AppCommand::ShowOverlay(Box::new(wizard)));
-                return None;
-            }
-            match saved_connection(state, entry.connection_id, &entry.connection_name, false) {
-                Some(descriptor) => Some((connect(state, descriptor), Repeat::Export(entry))),
-                None => {
-                    state.notify(
-                        Notification::new(
-                            "ExportHistory_ConnectionGoneTitle",
-                            NotificationSeverity::Warning,
-                        )
-                        .message("ExportHistory_ConnectionGone", &[&entry.connection_name])
-                        .dismiss_after(Duration::from_secs(8)),
-                    );
-                    None
-                }
-            }
+fn repeat(state: &mut AppState, what: Repeat) -> Option<Waiting> {
+    let (id, name, by_name) = match &what {
+        Repeat::Export(e) => (e.connection_id, e.connection_name.clone(), false),
+        Repeat::Import(e) => (e.connection_id, e.connection_name.clone(), true),
+    };
+    if let Some(session) = open_session(state, id, &name, by_name) {
+        open_wizard(state, Some(session), what);
+        return None;
+    }
+    match saved_connection(state, id, &name, by_name) {
+        Some(descriptor) => {
+            let connection = descriptor.id;
+            state.send(wb(W::Reconnect {
+                connections: vec![descriptor],
+                remember: None,
+            }));
+            Some(Waiting {
+                connection,
+                what,
+                seen: false,
+                frames: 0,
+            })
         }
-        Repeat::Import(entry) => {
-            if let Some(session) =
-                open_session(state, entry.connection_id, &entry.connection_name, true)
-            {
-                let wizard =
-                    super::import_wizard::ImportWizard::restore(state, Some(session), entry);
-                state.send(AppCommand::ShowOverlay(Box::new(wizard)));
-                return None;
+        None => {
+            match &what {
+                Repeat::Export(_) => state.notify(
+                    Notification::new(
+                        "ExportHistory_ConnectionGoneTitle",
+                        NotificationSeverity::Warning,
+                    )
+                    .message("ExportHistory_ConnectionGone", &[&name])
+                    .dismiss_after(Duration::from_secs(8)),
+                ),
+                // The rest of the import is still worth having: the wizard opens on the
+                // target, where the user picks the connection to use instead.
+                Repeat::Import(_) => state.notify(
+                    Notification::new(
+                        "ImportHistory_ConnectionNotFoundTitle",
+                        NotificationSeverity::Warning,
+                    )
+                    .message("ImportHistory_ConnectionNotFound", &[&name])
+                    .dismiss_after(Duration::from_secs(10)),
+                ),
             }
-            match saved_connection(state, entry.connection_id, &entry.connection_name, true) {
-                Some(descriptor) => Some((connect(state, descriptor), Repeat::Import(entry))),
-                None => {
-                    // The rest of the import is still worth having: the wizard opens on the
-                    // target, where the user picks the connection to use instead.
-                    state.notify(
-                        Notification::new(
-                            "ImportHistory_ConnectionNotFoundTitle",
-                            NotificationSeverity::Warning,
-                        )
-                        .message(
-                            "ImportHistory_ConnectionNotFound",
-                            &[&entry.connection_name],
-                        )
-                        .dismiss_after(Duration::from_secs(10)),
-                    );
-                    let wizard = super::import_wizard::ImportWizard::restore(state, None, entry);
-                    state.send(AppCommand::ShowOverlay(Box::new(wizard)));
-                    None
-                }
-            }
+            open_wizard(state, None, what);
+            None
         }
     }
 }
@@ -227,64 +239,102 @@ pub enum HistoryKind {
     Import(Vec<ImportHistoryEntry>),
 }
 
+/// One history row as drawn: id, title, details, path. Built when the entries change.
+type Row = (uuid::Uuid, String, String, String);
+
 pub struct TransferHistory {
     kind: HistoryKind,
-    connecting: Option<(Pending<Arc<Session>>, Repeat)>,
+    /// The rows drawn, derived from `kind` whenever it changes rather than every frame.
+    rows: Vec<Row>,
+    /// The history being read from disk when the dialog opens.
+    loading: Option<Pending<HistoryKind>>,
+    waiting: Option<Waiting>,
     dialog: Option<PendingDialog>,
+    /// A `.ggsimport` definition being read.
+    definition: Option<Pending<ImportHistoryEntry>>,
 }
 
 impl TransferHistory {
-    pub fn exports(state: &AppState) -> Self {
-        let entries = state.stores.exports().load().unwrap_or_else(|error| {
-            state.report(&error, "ExportHistory_LoadFailed");
-            Vec::new()
-        });
-        Self {
-            kind: HistoryKind::Export(entries),
-            connecting: None,
+    fn with(state: &AppState, kind: HistoryKind, loading: Pending<HistoryKind>) -> Self {
+        let mut me = Self {
+            kind,
+            rows: Vec::new(),
+            loading: Some(loading),
+            waiting: None,
             dialog: None,
-        }
+            definition: None,
+        };
+        me.rebuild_rows(state);
+        me
+    }
+
+    pub fn exports(state: &AppState) -> Self {
+        let store = state.stores.exports();
+        let task = BackgroundTaskDescriptor::new("ExportHistory_Title")
+            .category(BackgroundTaskCategory::General);
+        let loading = state.spawn(task, move |_, _| store.load().map(HistoryKind::Export));
+        Self::with(state, HistoryKind::Export(Vec::new()), loading)
     }
 
     pub fn imports(state: &AppState) -> Self {
-        let entries = state.stores.imports().load().unwrap_or_else(|error| {
-            state.report(&error, "ImportHistory_LoadFailed");
-            Vec::new()
-        });
-        Self {
-            kind: HistoryKind::Import(entries),
-            connecting: None,
-            dialog: None,
-        }
+        let store = state.stores.imports();
+        let task = BackgroundTaskDescriptor::new("ImportHistory_Title")
+            .category(BackgroundTaskCategory::General);
+        let loading = state.spawn(task, move |_, _| store.load().map(HistoryKind::Import));
+        Self::with(state, HistoryKind::Import(Vec::new()), loading)
     }
 
+    fn rebuild_rows(&mut self, state: &AppState) {
+        self.rows = match &self.kind {
+            HistoryKind::Export(entries) => entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.id,
+                        export_title(e),
+                        export_details(state, e),
+                        e.destination_path.clone(),
+                    )
+                })
+                .collect(),
+            HistoryKind::Import(entries) => entries
+                .iter()
+                .map(|e| {
+                    let file = std::path::Path::new(&e.source_path)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (e.id, file, import_details(state, e), e.source_path.clone())
+                })
+                .collect(),
+        };
+    }
+
+    /// Advances the background work; true when the dialog is done (a wizard opened).
     fn poll(&mut self, state: &mut AppState) -> bool {
-        if let Some((pending, _)) = &self.connecting
-            && let Some(result) = pending.poll()
-        {
-            let (_, what) = self.connecting.take().expect("checked above");
-            // A failure is reported by the task service.
-            if let Ok(session) = result {
-                state.send(AppCommand::Connected {
-                    session: session.clone(),
-                    open_editor: false,
-                });
-                match what {
-                    Repeat::Export(entry) => {
-                        let wizard =
-                            super::export_wizard::ExportWizard::restore(state, session, entry);
-                        state.send(AppCommand::ShowOverlay(Box::new(wizard)));
-                    }
-                    Repeat::Import(entry) => {
-                        let wizard = super::import_wizard::ImportWizard::restore(
-                            state,
-                            Some(session),
-                            entry,
-                        );
-                        state.send(AppCommand::ShowOverlay(Box::new(wizard)));
-                    }
-                }
+        // A failed read is reported by the task service; the list stays empty.
+        if let Some(Ok(kind)) = take_finished(&mut self.loading) {
+            self.kind = kind;
+            self.rebuild_rows(state);
+        }
+        if let Some(waiting) = &mut self.waiting {
+            let connection = waiting.connection;
+            if let Some(session) = state
+                .sessions()
+                .into_iter()
+                .find(|s| s.descriptor().id == connection && s.is_open())
+            {
+                let waiting = self.waiting.take().expect("checked above");
+                open_wizard(state, Some(session), waiting.what);
                 return true;
+            }
+            if state.is_open_or_opening(connection) {
+                waiting.seen = true;
+            } else if waiting.seen || waiting.frames > 2 {
+                self.waiting = None;
+            }
+            if let Some(waiting) = &mut self.waiting {
+                waiting.frames = waiting.frames.saturating_add(1);
             }
         }
         if let Some(dialog) = &self.dialog
@@ -292,16 +342,22 @@ impl TransferHistory {
         {
             self.dialog = None;
             if let Some(path) = answer {
-                match import_definition::read(&path) {
-                    Ok(entry) => {
-                        self.connecting = repeat(state, Repeat::Import(entry));
-                        return self.connecting.is_none();
-                    }
-                    Err(error) => {
-                        state.report(&error.into(), "ImportDefinition_OpenFailed");
-                    }
-                }
+                let task = BackgroundTaskDescriptor::new("ImportDefinition_OpenTitle")
+                    .category(BackgroundTaskCategory::Import);
+                self.definition = Some(state.spawn(task, move |_, _| {
+                    import_definition::read(&path).map_err(Into::into)
+                }));
             }
+        }
+        match take_finished(&mut self.definition) {
+            Some(Ok(entry)) => {
+                self.waiting = repeat(state, Repeat::Import(entry));
+                return self.waiting.is_none();
+            }
+            Some(Err(error)) if !error.is_cancelled() => {
+                state.report(&error, "ImportDefinition_OpenFailed");
+            }
+            _ => {}
         }
         false
     }
@@ -310,15 +366,6 @@ impl TransferHistory {
 impl Overlay for TransferHistory {
     fn width(&self) -> f32 {
         640.0
-    }
-
-    fn cancel(&mut self, state: &mut AppState) -> bool {
-        if let Some((connect, _)) = self.connecting.take() {
-            // A connection that opens after all is closed by the shell.
-            connect.cancel();
-            state.abandoned_connects.push(connect);
-        }
-        true
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
@@ -347,40 +394,19 @@ impl Overlay for TransferHistory {
         widgets::hint(ui, t(intro));
         ui.add_space(8.0);
 
-        let busy = self.connecting.is_some();
+        let busy = self.waiting.is_some() || self.definition.is_some();
         let mut repeat_this = None;
         let mut delete = None;
-        let rows: Vec<(uuid::Uuid, String, String, String)> = match &self.kind {
-            HistoryKind::Export(entries) => entries
-                .iter()
-                .map(|e| {
-                    (
-                        e.id,
-                        export_title(e),
-                        export_details(state, e),
-                        e.destination_path.clone(),
-                    )
-                })
-                .collect(),
-            HistoryKind::Import(entries) => entries
-                .iter()
-                .map(|e| {
-                    let file = std::path::Path::new(&e.source_path)
-                        .file_name()
-                        .map(|f| f.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    (e.id, file, import_details(state, e), e.source_path.clone())
-                })
-                .collect(),
-        };
-        if rows.is_empty() {
+        if self.loading.is_some() {
+            widgets::placeholder(ui, t("Metadata_Loading"));
+        } else if self.rows.is_empty() {
             ui.label(RichText::new(t(empty)).color(p.muted));
         }
         egui::ScrollArea::vertical()
             .id_salt("transfer_history")
             .max_height(420.0)
             .show(ui, |ui| {
-                for (index, (id, title, details, path)) in rows.iter().enumerate() {
+                for (index, (id, title, details, path)) in self.rows.iter().enumerate() {
                     widgets::card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -445,22 +471,25 @@ impl Overlay for TransferHistory {
             if let Err(error) = result {
                 state.report(&error, "ExportHistory_SaveFailed");
             }
+            self.rebuild_rows(state);
         }
         let mut close = false;
         if let Some(index) = repeat_this {
             let what = match &self.kind {
-                HistoryKind::Export(entries) => Repeat::Export(entries[index].clone()),
-                HistoryKind::Import(entries) => Repeat::Import(entries[index].clone()),
+                HistoryKind::Export(entries) => entries.get(index).cloned().map(Repeat::Export),
+                HistoryKind::Import(entries) => entries.get(index).cloned().map(Repeat::Import),
             };
-            self.connecting = repeat(state, what);
-            close = self.connecting.is_none();
+            if let Some(what) = what {
+                self.waiting = repeat(state, what);
+                close = self.waiting.is_none();
+            }
         }
 
         ui.add_space(10.0);
         widgets::hairline(ui);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            let empty = rows.is_empty();
+            let empty = self.rows.is_empty();
             if widgets::button_enabled(
                 ui,
                 !empty && !busy,
@@ -480,6 +509,7 @@ impl Overlay for TransferHistory {
                 if let Err(error) = result {
                     state.report(&error, "ExportHistory_SaveFailed");
                 }
+                self.rebuild_rows(state);
             }
             if matches!(self.kind, HistoryKind::Import(_))
                 && widgets::button_enabled(
@@ -502,11 +532,11 @@ impl Overlay for TransferHistory {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if widgets::button(ui, None, &t("Common_Close")).clicked() {
-                    close = self.cancel(state);
+                    close = true;
                 }
             });
         });
-        if busy || self.dialog.is_some() {
+        if busy || self.dialog.is_some() || self.loading.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         if close {

@@ -27,8 +27,11 @@ pub fn open_table_designer(
     id: DocumentId,
     session: Arc<Session>,
     node: MetadataNode,
+    tab: crate::documents::table_designer::DesignerTab,
 ) -> Phase2Outcome {
-    Phase2Outcome::Document(Box::new(TableDesignerDocument::open(id, session, node)))
+    Phase2Outcome::Document(Box::new(TableDesignerDocument::open(
+        id, session, node, tab,
+    )))
 }
 
 pub fn new_table(

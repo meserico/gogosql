@@ -68,9 +68,11 @@ Copy cells, rows or the selection in the format the destination needs.
 - **How:**
   - Formats: tab-separated text, CSV, JSON, Markdown table, SQL INSERT, HTML, XML, `IN (…)` list.
     In XML a value holding control characters XML cannot carry is written as the hex of its
-    UTF-8 bytes, in an element marked `encoding="hex"`.
+    UTF-8 bytes, in an element marked `encoding="hex"`. In JSON a repeated column name gets a
+    suffix (`id`, `id_2`), so no column is lost.
   - "Advanced copy…": Separator, quote values (When needed, Always, Text only, Never), column
-    names first, row numbers, text for NULL.
+    names first, row numbers, text for NULL. An empty separator quotes only values holding the
+    quote or a line break.
 - "Export…" in the grid opens the export wizard on the result's query (any export format).
 
 ## Record view
@@ -86,6 +88,7 @@ cells.
 
 - **Where:** status line under the grid (count, sum, average) and the side panel's "Selection
   aggregates".
+- **Notes:** Distinct tells values apart by their full content (binary values byte by byte).
 
 ## Column filters and quick filters
 
@@ -97,15 +100,21 @@ Filter rows by conditions on columns.
   - Operators: =, ≠, <, ≤, >, ≥, IN, BETWEEN, LIKE, contains, starts with, ends with, NULL.
   - Several conditions joined by All (AND) or Any (OR); "Preview SQL" shows the WHERE clause.
   - Quick filter from a cell value, "Values from the clipboard" or "Most frequent values"
-    (top 30 of the column).
+    (top 30 of the column, counted again only when the rows shown change). The clipboard is read
+    in the background; when it holds no text the footer says "The clipboard holds no text that
+    could be read". "Paste as new rows" reads it the same way.
   - "Save filter" keeps a named filter per table; "Saved filters" reapplies it.
 - **Notes:** in the results grid filters apply to the rows already read; in the data editor "Use
-  the column filter as WHERE (read on the server)". One rule decides case, in the grid and in the
+  the column filter as WHERE (read on the server)" adds the filter to the WHERE already typed
+  (`(typed) AND (filter)`), so the server returns the rows the grid showed. One rule decides case, in the grid and in the
   WHERE clause alike: on a text column every test (=, ≠, <, ≤, >, ≥, IN, BETWEEN, LIKE, contains,
   starts with, ends with) ignores case and is written `LOWER(column) … LOWER(…)`, so the server
   returns the rows the grid showed; numeric columns compare numbers (a value that is not a plain
   finite number, such as `inf`, is quoted); other columns (dates, times…) compare their text
-  exactly. IN lists are separated by commas; a value holding a comma or a quote is written in
+  exactly; contains, starts with, ends with and LIKE on a column that is not text read it as text
+  first through the engine's cast (`CAST(column AS TEXT)` on PostgreSQL and SQLite, `VARCHAR` on
+  DuckDB, `CHAR` on MySQL, `NVARCHAR(MAX)` on SQL Server, `TO_CHAR` on Oracle). An empty IN list
+  matches nothing (`1 = 0`) and an empty NOT IN every non-NULL value. IN lists are separated by commas; a value holding a comma or a quote is written in
   single quotes (`'a,b'`, `'it''s'`), as "Values from the clipboard" does. A group clicked in
   "Grouping" filters on its full values (NULL as IS NULL). Contains, starts with and
   ends with match their text literally: `%`, `_` (and `[` on SQL Server) are escaped with
@@ -125,7 +134,9 @@ Group the rows by one or more columns with counts and percentages.
 - **Where:** column header menu; Columns manager.
 - **How:**
   - Hide column, Pin to the left / Unpin, move Left / Right, Show all columns; "Columns" lists
-    them with a search box.
+    them with a search box. Left / Right swap the column with its visible neighbour (hidden
+    columns are skipped); a pinned column moves among the pinned ones and never crosses into the
+    unpinned ones.
   - Format: Default, Thousands separated, Percent, Hexadecimal, Unix time (s), Unix time (ms),
     Check boxes for booleans.
 
@@ -135,12 +146,17 @@ Group the rows by one or more columns with counts and percentages.
   Clear colours.
 - **How:** a heatmap shades a numeric column by value; colouring by value tints every row holding
   that value.
+- **Notes:** the heatmap's range is the smallest and largest value of the rows shown, worked out
+  again after every filter, sort or edit.
 
 ## Find and replace in results
 
 - **Where:** "Find and replace (Ctrl+F / Ctrl+H)" in the grid bar.
-- **Notes:** replace works only on editable cells and becomes pending changes. Find next and
-  previous walk the cells from the current match and stop at the next one.
+- **Notes:** replace works only on editable cells of rows not marked for deletion, and becomes
+  pending changes. Replace checks that the current match still matches the find text and options;
+  when it no longer does, it moves to the next match instead of writing, and the next Replace
+  writes that one. Find next and previous walk the cells from the current match and stop at the
+  next one.
 
 ## Value viewer
 
@@ -151,7 +167,9 @@ A cell in full, for what the grid cannot show.
   (formatted), Hex, Image (PNG, JPEG, GIF, WebP, BMP) and Geometry.
 - The views are prepared in the background (the JSON is parsed once). Text, JSON and XML show at
   most the first 1,048,576 characters and Hex the first 64 KiB, with a note when the value is
-  longer; Copy and "Save value to file…" (also in the viewer) always take the whole value.
+  longer; the XML view stops indenting past 64 levels (unclosed HTML tags such as `<br>`). The
+  Tree shows the first 5000 items of an array, then "… N more items"; its search is worked out
+  once per text typed; Copy and "Save value to file…" (also in the viewer) always take the whole value.
 - "Load from file…" and "Save value to file…" for BLOBs and long text. Both run in the
   background (they show in the Task Center); a file larger than 256 MB is refused with the error
   `GGS-GRID-0003`, and a value is saved through a temporary file renamed into place. When the
@@ -165,7 +183,9 @@ A cell in full, for what the grid cannot show.
   `geography` native serialization (geography points are read latitude first), MySQL's internal
   format (SRID prefix + WKB), SpatiaLite blobs (compressed ones too) and GeoPackage blobs. The
   format recognised and the SRID are shown above the drawing. Optional "Map background" draws map
-  tiles behind longitude/latitude shapes.
+  tiles behind longitude/latitude shapes. Points with an infinite or NaN coordinate are left out;
+  vertex dots are drawn for shapes of up to 2000 points, and the projected shape is kept until the
+  viewer is resized.
 - **Notes:** map tiles are off by default; nothing is downloaded until you turn them on and give
   a tile URL. The last 256 tiles are kept in memory; a tile that failed to download is tried
   again after 30 seconds.
@@ -212,18 +232,32 @@ columns that identify a row.
 
 - **Where:** foreign-key cells (marked) and the cell context menu.
 - **How:**
-  - "Show the linked record" shows the referenced row in a small window.
+  - "Show the linked record" shows the referenced row in a small window. The lookup leaves the
+    grid's open cursor alone, so "Load more" still works afterwards.
   - "Open the referenced row's table" opens the data editor already filtered to it.
   - "Rows referencing this one…" lists the tables that point at the row and opens them filtered.
+    Every table of the schema is searched, in the background; closing the window, closing the
+    grid or reading new rows stops the search. A table whose key uses a column the result does
+    not hold is listed greyed out ("The result does not hold every column of this key, so the
+    referencing rows cannot be found"): it is never opened with a partial or empty filter. When
+    the catalogue cannot be read the window says "The referencing tables could not be read".
   - "Next description column" shows a descriptive column of the referenced table beside the id.
-- **Notes:** following a key only reads.
+    Descriptions are read for every distinct key value of the rows, 1,000 values per query, and
+    for the rows "Load more" appends later.
+- **Notes:** following a key only reads. Background reads of the grid (descriptions, referencing
+  tables, foreign keys) stop when the grid closes or gets new rows. A cell of a row marked for
+  deletion cannot be edited, from the keyboard, a double-click or a menu.
 
 ## Compare two results
 
 - **Where:** results tab menu > Compare with.
 - **How:** rows matched by key columns or by position; differences marked; "Numeric tolerance";
   "Ignore columns"; "Only differences"; summary "N same · N changed · N only left · N only right".
-- **Notes:** without a tolerance, integers and decimals compare digit by digit (ids past 2^53 and
+- **Notes:** the comparison runs in the background (a spinner shows meanwhile); dragging the
+  tolerance compares again when the drag ends. Columns are matched by name; a column only the
+  right result has is added at the end and counts as changed on matched rows. Binary values
+  compare byte by byte and keys use the full value, never the shortened text shown. NaN equals
+  NaN with or without a tolerance. Without a tolerance, integers and decimals compare digit by digit (ids past 2^53 and
   decimals with more than 15 digits are told apart; `7.50` equals `7.5`); a tolerance compares
   them as numbers.
 

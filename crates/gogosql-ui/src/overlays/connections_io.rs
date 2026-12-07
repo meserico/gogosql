@@ -6,10 +6,21 @@ use crate::commands::AppCommand;
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::state::AppState;
+use crate::tasks::Pending;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
-use gogosql_abstractions::{ConnectionDescriptor, NotificationSeverity};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, GgsResult,
+    NotificationSeverity,
+};
+
+/// What the background work of the dialog hands back.
+enum Outcome {
+    /// How many connections were written, and where.
+    Exported(usize, std::path::PathBuf),
+    Imported(gogosql_persistence::ConnectionImport),
+}
 
 pub struct ConnectionsIo {
     export: bool,
@@ -18,6 +29,9 @@ pub struct ConnectionsIo {
     encrypt: bool,
     passphrase: String,
     dialog: Option<PendingDialog>,
+    /// The export or import running: the passphrase key derivation and the file are handled
+    /// on the task service, never on the UI thread.
+    working: Option<Pending<Outcome>>,
     message: Option<(bool, String)>,
 }
 
@@ -34,93 +48,128 @@ impl ConnectionsIo {
             encrypt: false,
             passphrase: String::new(),
             dialog: None,
+            working: None,
             message: None,
         }
     }
 
-    fn finish(&mut self, state: &mut AppState, path: std::path::PathBuf) {
+    /// Starts writing or reading the file the user chose.
+    fn start(&mut self, state: &AppState, path: std::path::PathBuf) {
+        self.message = None;
+        let passphrase = self.passphrase.clone();
         if self.export {
-            let chosen: Vec<ConnectionDescriptor> = self
+            let registry = state.registry.clone();
+            let chosen: Vec<(ConnectionDescriptor, Vec<String>)> = self
                 .chosen
                 .iter()
                 .filter(|(_, c)| *c)
-                .map(|(d, _)| d.clone())
+                .map(|(d, _)| (d.clone(), state.stores.secret_names(d, &registry)))
                 .collect();
-            let registry = state.registry.clone();
-            let names = |d: &ConnectionDescriptor| state.stores.secret_names(d, &registry);
-            let passphrase = self.encrypt.then_some(self.passphrase.as_str());
-            match gogosql_persistence::export_connections(
-                &chosen,
-                &names,
-                self.include_secrets,
-                passphrase,
-            )
-            .and_then(|bytes| std::fs::write(&path, bytes).map_err(Into::into))
-            {
-                Ok(()) => {
-                    self.message = Some((
-                        true,
-                        tf("Connections_Exported", &[&chosen.len(), &path.display()]),
-                    ))
-                }
-                Err(e) => self.message = Some((false, e.to_string())),
-            }
+            let include_secrets = self.include_secrets;
+            let encrypt = self.encrypt;
+            let task = BackgroundTaskDescriptor::new("Connections_Export")
+                .category(BackgroundTaskCategory::Export);
+            self.working = Some(state.spawn(task, move |_, _| {
+                let names = |d: &ConnectionDescriptor| {
+                    chosen
+                        .iter()
+                        .find(|(c, _)| c.id == d.id)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_default()
+                };
+                let descriptors: Vec<ConnectionDescriptor> =
+                    chosen.iter().map(|(d, _)| d.clone()).collect();
+                let bytes = gogosql_persistence::export_connections(
+                    &descriptors,
+                    &names,
+                    include_secrets,
+                    encrypt.then_some(passphrase.as_str()),
+                )?;
+                std::fs::write(&path, bytes)?;
+                Ok(Outcome::Exported(descriptors.len(), path))
+            }));
         } else {
             let registry = state.registry.clone();
-            // The engine's own parameters that load code (an ODBC driver by path).
-            let executable = |d: &ConnectionDescriptor| {
-                registry
-                    .find(&d.provider_id)
-                    .map(|p| p.executable_parameters(d))
-                    .unwrap_or_default()
-            };
-            let outcome = std::fs::read(&path).map_err(Into::into).and_then(|bytes| {
+            let task = BackgroundTaskDescriptor::new("Connections_Import")
+                .category(BackgroundTaskCategory::Import);
+            self.working = Some(state.spawn(task, move |_, _| {
+                // The engine's own parameters that load code (an ODBC driver by path).
+                let executable = |d: &ConnectionDescriptor| {
+                    registry
+                        .find(&d.provider_id)
+                        .map(|p| p.executable_parameters(d))
+                        .unwrap_or_default()
+                };
+                let bytes = std::fs::read(&path)?;
                 gogosql_persistence::import_connections(
                     &bytes,
-                    Some(self.passphrase.as_str()),
+                    Some(passphrase.as_str()),
                     &executable,
                 )
-            });
-            match outcome {
-                Ok(import) => {
-                    let mut saved = 0;
-                    for d in &import.connections {
-                        match state.stores.save_connection(d) {
-                            Ok(()) => saved += 1,
-                            Err(error) => {
-                                state.report(&error, "Connection_SaveFailed");
-                            }
+                .map(Outcome::Imported)
+            }));
+        }
+    }
+
+    fn finish(&mut self, state: &mut AppState, outcome: GgsResult<Outcome>) {
+        match outcome {
+            Ok(Outcome::Exported(count, path)) => {
+                self.message = Some((true, tf("Connections_Exported", &[&count, &path.display()])))
+            }
+            Ok(Outcome::Imported(import)) => {
+                let mut saved = 0;
+                for d in &import.connections {
+                    match state.stores.save_connection(d) {
+                        Ok(()) => saved += 1,
+                        Err(error) => {
+                            state.report(&error, "Connection_SaveFailed");
                         }
                     }
-                    state.send(AppCommand::ReloadSavedConnections);
-                    state.notify_simple(
-                        NotificationSeverity::Success,
-                        "Connections_ImportedTitle",
-                        Some("Connections_Imported"),
-                        &[saved.to_string()],
-                    );
-                    let mut text = tf("Connections_Imported", &[&saved]);
-                    if !import.removed.is_empty() {
-                        // Settings that would run a command or SQL on connect are never
-                        // imported; the user is told which connections had them.
-                        let names: Vec<&str> =
-                            import.removed.iter().map(|(n, _)| n.as_str()).collect();
-                        text.push('\n');
-                        text.push_str(&tf(
-                            "Connections_ImportRemovedExecutable",
-                            &[&names.join(", ")],
-                        ));
-                        state.notify_simple(
-                            NotificationSeverity::Warning,
-                            "Connections_ImportedTitle",
-                            Some("Connections_ImportRemovedExecutable"),
-                            &[names.join(", ")],
-                        );
-                    }
-                    self.message = Some((true, text));
                 }
-                Err(e) => self.message = Some((false, e.to_string())),
+                state.send(AppCommand::ReloadSavedConnections);
+                state.notify_simple(
+                    NotificationSeverity::Success,
+                    "Connections_ImportedTitle",
+                    Some("Connections_Imported"),
+                    &[saved.to_string()],
+                );
+                let mut text = tf("Connections_Imported", &[&saved]);
+                if !import.removed.is_empty() {
+                    // Settings that would run a command or SQL on connect are never
+                    // imported; the user is told which connections had them.
+                    let names: Vec<&str> = import.removed.iter().map(|(n, _)| n.as_str()).collect();
+                    text.push('\n');
+                    text.push_str(&tf(
+                        "Connections_ImportRemovedExecutable",
+                        &[&names.join(", ")],
+                    ));
+                    state.notify_simple(
+                        NotificationSeverity::Warning,
+                        "Connections_ImportedTitle",
+                        Some("Connections_ImportRemovedExecutable"),
+                        &[names.join(", ")],
+                    );
+                }
+                self.message = Some((true, text));
             }
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => {
+                let key = if self.export {
+                    "Connections_ExportFailed"
+                } else {
+                    "Connections_ImportFailed"
+                };
+                self.message = Some((false, super::error_message(state, &error, key)));
+            }
+        }
+    }
+}
+
+/// An export or import still running ends with the dialog.
+impl Drop for ConnectionsIo {
+    fn drop(&mut self) {
+        if let Some(working) = &self.working {
+            working.cancel();
         }
     }
 }
@@ -138,8 +187,11 @@ impl Overlay for ConnectionsIo {
         {
             self.dialog = None;
             if let Some(path) = answer {
-                self.finish(state, path);
+                self.start(state, path);
             }
+        }
+        if let Some(outcome) = crate::tasks::take_finished(&mut self.working) {
+            self.finish(state, outcome);
         }
         let title = if self.export {
             "Connections_Export"
@@ -198,7 +250,10 @@ impl Overlay for ConnectionsIo {
                     t("Connections_ImportChoose")
                 };
                 if ui
-                    .add(AccentButton::new(label).enabled(can && self.dialog.is_none()))
+                    .add(
+                        AccentButton::new(label)
+                            .enabled(can && self.dialog.is_none() && self.working.is_none()),
+                    )
                     .clicked()
                 {
                     let filters = vec![(
@@ -225,9 +280,12 @@ impl Overlay for ConnectionsIo {
                 if widgets::button(ui, None, &t("Common_Close")).clicked() {
                     result = OverlayResult::Close;
                 }
+                if self.working.is_some() {
+                    widgets::indeterminate_bar(ui, 80.0, 4.0);
+                }
             },
         );
-        if self.dialog.is_some() {
+        if self.dialog.is_some() || self.working.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(150));
         }

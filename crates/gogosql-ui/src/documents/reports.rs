@@ -999,7 +999,7 @@ impl Document for ReportsDocument {
                             .resizable(true)
                             .default_size(300.0)
                             .show(ui, |ui| {
-                                chart::show_projected(ui, chart_state, 0, || {
+                                chart::show_projected(ui, state, chart_state, 0, || {
                                     gogosql_abstractions::project_shown(
                                         &grid.result.columns,
                                         &grid.result.rows.rows,

@@ -61,8 +61,8 @@ impl PrerequisitesDialog {
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
         self.error = None;
-        self.checking = Some(state.spawn(descriptor, move |_, _| {
-            session.with_connection(|c| prerequisites.check(c))
+        self.checking = Some(state.spawn(descriptor, move |_, cancel| {
+            session.with_connection_cancellable(cancel, |c| prerequisites.check(c))
         }));
     }
 

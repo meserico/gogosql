@@ -36,6 +36,8 @@ pub enum EditorOp {
     ToggleSidePanel,
     ShowStatistics,
     InsertText(String),
+    /// Writes the editor's text to this saved-query file, replacing it (the user confirmed).
+    OverwriteSavedQuery(PathBuf),
 }
 
 pub enum StudioCommand {

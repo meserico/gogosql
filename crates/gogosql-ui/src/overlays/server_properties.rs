@@ -158,6 +158,12 @@ struct ViewRows {
     loading: Option<Pending<gogosql_data::RowSet>>,
     columns: Vec<String>,
     rows: Vec<Vec<String>>,
+    /// Each row's cells lower-cased and joined, built once per read for the filter.
+    haystacks: Vec<String>,
+    /// The rows shown for `shown_for` (the filter they were matched against): matched again
+    /// only when the filter or the rows change, never per frame.
+    shown: Vec<usize>,
+    shown_for: Option<String>,
     started: bool,
     failed: Option<String>,
 }
@@ -169,6 +175,9 @@ impl ViewRows {
             loading: None,
             columns: Vec::new(),
             rows: Vec::new(),
+            haystacks: Vec::new(),
+            shown: Vec::new(),
+            shown_for: None,
             started: false,
             failed: None,
         }
@@ -190,12 +199,18 @@ impl ViewRows {
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(s.id().to_string());
-        self.loading = Some(state.spawn(descriptor, move |_, _| {
-            s.with_connection(|c| c.query(&sql, &[]))
+        self.loading = Some(state.spawn(descriptor, move |_, cancel| {
+            s.with_connection_cancellable(cancel, |c| c.query(&sql, &[]))
         }));
     }
 
-    fn poll(&mut self) {
+    fn cancel(&mut self) {
+        if let Some(loading) = self.loading.take() {
+            loading.cancel();
+        }
+    }
+
+    fn poll(&mut self, state: &AppState) {
         match take_finished(&mut self.loading) {
             Some(Ok((columns, rows))) => {
                 self.failed = None;
@@ -204,15 +219,35 @@ impl ViewRows {
                     .iter()
                     .map(|r| r.iter().map(crate::results::copy::display).collect())
                     .collect();
+                self.haystacks = self
+                    .rows
+                    .iter()
+                    .map(|r| r.join("\u{1f}").to_lowercase())
+                    .collect();
+                self.shown_for = None;
             }
-            Some(Err(e)) if !e.is_cancelled() => self.failed = Some(e.to_string()),
+            Some(Err(e)) if !e.is_cancelled() => {
+                self.failed = Some(super::error_message(state, &e, "Error_MetadataLoadFailed"))
+            }
             _ => {}
         }
     }
 
+    /// The rows whose text contains `filter`, matched again only when it changed.
+    fn refilter(&mut self, filter: &str) {
+        let needle = filter.trim().to_lowercase();
+        if self.shown_for.as_deref() == Some(needle.as_str()) {
+            return;
+        }
+        self.shown = (0..self.rows.len())
+            .filter(|&i| needle.is_empty() || self.haystacks[i].contains(&needle))
+            .collect();
+        self.shown_for = Some(needle);
+    }
+
     /// Draws the rows whose text contains `filter`; answers the index of a clicked row.
     fn table(
-        &self,
+        &mut self,
         ui: &mut Ui,
         session: &Session,
         id: &str,
@@ -233,15 +268,8 @@ impl ViewRows {
             widgets::placeholder(ui, t("Metadata_Loading"));
             return None;
         }
-        let needle = filter.trim().to_lowercase();
-        let shown: Vec<usize> = (0..self.rows.len())
-            .filter(|&i| {
-                needle.is_empty()
-                    || self.rows[i]
-                        .iter()
-                        .any(|c| c.to_lowercase().contains(&needle))
-            })
-            .collect();
+        self.refilter(filter);
+        let shown = &self.shown;
         let mut clicked = None;
         ui.push_id(id, |ui| {
             let mut table = TableBuilder::new(ui)
@@ -295,11 +323,14 @@ pub struct ServerProperties {
     /// The selected variable (row index) and the value typed for it.
     selected: Option<usize>,
     value: String,
+    /// The General tab's rows, built once when the dialog opens.
+    facts: Vec<(String, String)>,
 }
 
 impl ServerProperties {
     pub fn new(session: Arc<Session>) -> Self {
         Self {
+            facts: facts(&session),
             session,
             tab: ServerTab::General,
             variables: ViewRows::new(AdminView::ServerVariables),
@@ -470,9 +501,9 @@ impl Overlay for ServerProperties {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
-        self.variables.poll();
-        self.databases.poll();
-        self.tables.poll();
+        self.variables.poll(state);
+        self.databases.poll(state);
+        self.tables.poll(state);
         match self.tab {
             ServerTab::Variables if !self.variables.started => {
                 self.variables.read(&self.session, state)
@@ -527,7 +558,7 @@ impl Overlay for ServerProperties {
                     .num_columns(2)
                     .spacing([18.0, 6.0])
                     .show(ui, |ui| {
-                        for (label, value) in facts(&self.session) {
+                        for (label, value) in &self.facts {
                             ui.label(RichText::new(label).color(p.muted));
                             ui.label(RichText::new(value).family(theme::semibold_family()));
                             ui.end_row();
@@ -573,6 +604,15 @@ impl Overlay for ServerProperties {
             },
         );
         result
+    }
+}
+
+/// The reads end with the dialog, however it is closed.
+impl Drop for ServerProperties {
+    fn drop(&mut self) {
+        self.variables.cancel();
+        self.databases.cancel();
+        self.tables.cancel();
     }
 }
 

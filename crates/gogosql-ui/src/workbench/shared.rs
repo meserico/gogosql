@@ -37,6 +37,8 @@ pub struct Shared {
     pub goto: Option<(DocumentId, usize, usize)>,
     pub saved_keywords: Vec<SavedKeyword>,
     pub saved_keywords_loaded: bool,
+    /// Bumped whenever `saved_keywords` is replaced, so the editors rebuild their triggers.
+    pub saved_keywords_generation: u64,
     /// A background scan of the saved queries is under way.
     saved_keywords_loading: bool,
 }
@@ -83,11 +85,19 @@ pub fn reload_keywords(user_data_dir: &std::path::Path) {
     let spawned = std::thread::Builder::new()
         .name("gogosql-saved-keywords".into())
         .spawn(move || {
+            // Clears the flag however the scan ends, a panic included, so a later reload runs.
+            struct Loading;
+            impl Drop for Loading {
+                fn drop(&mut self) {
+                    get().saved_keywords_loading = false;
+                }
+            }
+            let _loading = Loading;
             let found = scan_keywords(&dir);
             let mut s = get();
             s.saved_keywords = found;
+            s.saved_keywords_generation += 1;
             s.saved_keywords_loaded = true;
-            s.saved_keywords_loading = false;
         });
     if spawned.is_err() {
         get().saved_keywords_loading = false;

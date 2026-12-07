@@ -125,6 +125,9 @@ pub fn dashboards_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("dashboards")
 }
 
+/// How many rows a table tile shows.
+const TABLE_ROWS: usize = 200;
+
 /// How many points a value tile keeps.
 const HISTORY: usize = 120;
 
@@ -135,6 +138,8 @@ struct TileState {
     error: Option<String>,
     chart: Option<ChartState>,
     history: Vec<f64>,
+    /// A table tile's first rows formatted once per result, not every frame.
+    cells: Vec<Vec<String>>,
     refreshed: Option<chrono::DateTime<chrono::Local>>,
 }
 
@@ -250,19 +255,30 @@ impl DashboardDocument {
         }
     }
 
-    fn session_for(&self, tile: &TileSpec, state: &AppState) -> Option<Arc<Session>> {
-        if let Some(conn) = tile.connection
-            && let Some(s) = state
+    /// The session a tile runs on, or the message its tile shows instead. A tile pinned to a
+    /// connection runs only there: when that connection is not open it says so, and never
+    /// falls back to another connection (its numbers would come from the wrong server).
+    fn session_for(&self, tile: &TileSpec, state: &AppState) -> Result<Arc<Session>, String> {
+        if let Some(conn) = tile.connection {
+            return state
                 .sessions()
                 .into_iter()
-                .find(|s| s.descriptor().id == conn)
-        {
-            return Some(s);
+                .find(|s| s.descriptor().id == conn && s.is_open())
+                .ok_or_else(|| {
+                    let name = state
+                        .saved_connections
+                        .iter()
+                        .find(|d| d.id == conn)
+                        .map(crate::workspace::connection_name)
+                        .unwrap_or_else(|| conn.to_string());
+                    tf("Dashboard_TileConnectionClosed", &[&name])
+                });
         }
         self.session
             .clone()
             .filter(|s| s.is_open())
             .or_else(|| crate::workbench::active_session(state))
+            .ok_or_else(|| t("Execution_NoConnection"))
     }
 
     fn refresh(&mut self, i: usize, state: &AppState) {
@@ -275,9 +291,12 @@ impl DashboardDocument {
         if tile.pending.is_some() || spec.sql.trim().is_empty() {
             return;
         }
-        let Some(session) = self.session_for(&spec, state) else {
-            self.tiles[i].error = Some(t("Execution_NoConnection"));
-            return;
+        let session = match self.session_for(&spec, state) {
+            Ok(session) => session,
+            Err(message) => {
+                self.tiles[i].error = Some(message);
+                return;
+            }
         };
         let dialect = session.dialect();
         let sql = match expand_variables(&spec.sql, &self.spec.variables, Some(dialect.as_ref())) {
@@ -632,6 +651,16 @@ impl DashboardDocument {
                             });
                         }
                     }
+                    tile.cells = if matches!(spec.view.as_str(), "chart" | "value") {
+                        Vec::new()
+                    } else {
+                        set.rows
+                            .rows
+                            .iter()
+                            .take(TABLE_ROWS)
+                            .map(|row| row.iter().map(display).collect())
+                            .collect()
+                    };
                     tile.error = None;
                     tile.result = Some(set);
                 }
@@ -649,7 +678,7 @@ impl DashboardDocument {
         state: &AppState,
     ) -> Option<TileAction> {
         let p = Palette::of(ui.ctx());
-        let spec = self.spec.tiles[i].clone();
+        let spec = &self.spec.tiles[i];
         let mut action = None;
         egui::Frame::new()
             .fill(p.card)
@@ -744,14 +773,14 @@ impl DashboardDocument {
                             ui.painter().text(
                                 rect.left_top(),
                                 egui::Align2::LEFT_TOP,
-                                format!("max {}", crate::results::aggregates::short(hi)),
+                                tf("Dashboard_Max", &[&crate::results::aggregates::short(hi)]),
                                 egui::FontId::proportional(10.0),
                                 p.muted,
                             );
                             ui.painter().text(
                                 rect.left_bottom(),
                                 egui::Align2::LEFT_BOTTOM,
-                                format!("min {}", crate::results::aggregates::short(lo)),
+                                tf("Dashboard_Min", &[&crate::results::aggregates::short(lo)]),
                                 egui::FontId::proportional(10.0),
                                 p.muted,
                             );
@@ -782,9 +811,9 @@ impl DashboardDocument {
                                             ui.strong(&c.name);
                                         }
                                         ui.end_row();
-                                        for row in set.rows.rows.iter().take(200) {
+                                        for row in &tile.cells {
                                             for v in row {
-                                                ui.label(RichText::new(display(v)).size(12.0));
+                                                ui.label(RichText::new(v.as_str()).size(12.0));
                                             }
                                             ui.end_row();
                                         }

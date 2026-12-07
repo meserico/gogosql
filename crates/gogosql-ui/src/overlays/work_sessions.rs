@@ -45,7 +45,7 @@ impl Overlay for ReconnectPrompt {
         ui.add_space(8.0);
         for (descriptor, chosen) in &mut self.connections {
             ui.horizontal(|ui| {
-                ui.checkbox(chosen, "");
+                widgets::name_checkbox(ui, chosen, &crate::workspace::connection_name(descriptor));
                 ui.label(
                     RichText::new(crate::workspace::connection_name(descriptor))
                         .family(theme::semibold_family()),
@@ -84,7 +84,12 @@ impl Overlay for ReconnectPrompt {
                     }));
                     result = OverlayResult::Close;
                 }
-                if widgets::button(ui, None, &t("WorkSession_ReconnectChosen")).clicked() {
+                // A remembered answer is "all" or "none": a choice of connections cannot be
+                // replayed for other work sessions, so the button waits for the box to be cleared.
+                let chosen_button =
+                    widgets::button_enabled(ui, !remember, None, &t("WorkSession_ReconnectChosen"))
+                        .on_disabled_hover_text(t("WorkSession_RememberNotChosen"));
+                if chosen_button.clicked() {
                     state.send(wb(W::Reconnect {
                         connections: chosen,
                         remember: None,

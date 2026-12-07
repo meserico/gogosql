@@ -43,9 +43,12 @@ The plan opens in a Plan tab of the results area with several views.
 - In the Diagram view "Highlight heaviest path" (on by default) outlines in red the root-to-leaf
   chain whose operators cost the most: own time when the plan was run, own cost otherwise.
   "Export SVG…" saves the diagram as it is shown (palette and highlighted path included) to an
-  SVG file; hovering a box in the file shows the operator and its detail.
-- The diagram and the flame graph are laid out once per plan, so large plans (thousands of
-  operators) scroll and zoom without delay; the figures under each operator (time, cost, rows,
+  SVG file, written as a background task shown in the Task Center; hovering a box in the file
+  shows the operator and its detail.
+- The diagram, the flame graph, the Table view's lines and the Compare totals are worked out once
+  per plan, and the diagram paints only the operators in view, so large plans (thousands of
+  operators) scroll and zoom without delay. Text in the SVG that XML cannot carry (control
+  characters) is replaced, so the file always opens; the figures under each operator (time, cost, rows,
   share) are written in the interface language.
 
 ## Copy and open the native plan

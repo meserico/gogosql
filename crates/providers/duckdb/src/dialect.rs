@@ -55,6 +55,10 @@ impl Dialect for DuckDbDialect {
         &self.ddl
     }
 
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("CAST({expr} AS VARCHAR)")
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         match kind {
             InferredColumnType::WholeNumber => "BIGINT",

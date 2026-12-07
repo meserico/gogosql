@@ -880,8 +880,8 @@ impl GoGoSqlApp {
             AppCommand::CopyToClipboard(text) => self.state.ctx.copy_text(text),
 
             // ---- phase 2 -------------------------------------------------------------------
-            AppCommand::OpenTableDesigner { session, node } => {
-                self.phase2(|s, id| phase2::open_table_designer(s, id, session, node))
+            AppCommand::OpenTableDesigner { session, node, tab } => {
+                self.phase2(|s, id| phase2::open_table_designer(s, id, session, node, tab))
             }
             AppCommand::NewTable { session, schema } => {
                 self.phase2(|s, id| phase2::new_table(s, id, session, schema))

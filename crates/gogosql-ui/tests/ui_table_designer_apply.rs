@@ -1,0 +1,276 @@
+//! Headless UI tests of the table designer's Apply on a real SQLite database: after the script
+//! runs, the designer reads the table back under the name the design gave it, so a renamed
+//! table stays readable and a new table switches from CREATE to ALTER for the next Apply.
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use gogosql_abstractions::{ConnectionDescriptor, MetadataNode, MetadataNodeKind, ProviderId};
+use gogosql_data::Session;
+use gogosql_ui::commands::AppCommand;
+use gogosql_ui::documents::Document;
+use gogosql_ui::documents::table_designer::{DesignerTab, TableDesignerDocument};
+use gogosql_ui::overlays::{Overlay, OverlayResult};
+use gogosql_ui::state::AppState;
+use std::sync::Arc;
+use std::time::Duration;
+
+mod common;
+
+fn descriptor(path: &str) -> ConnectionDescriptor {
+    ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: "demo".into(),
+        provider_id: ProviderId::new("sqlite"),
+        parameters: [("DataSource".to_string(), path.to_string())]
+            .into_iter()
+            .collect(),
+        environment: Default::default(),
+        is_read_only: false,
+    }
+}
+
+/// The node of the table called `name`, found through the catalogue as the explorer finds it.
+fn table_node(session: &Session, name: &str) -> MetadataNode {
+    fn walk(session: &Session, node: &MetadataNode, name: &str) -> Option<MetadataNode> {
+        if node.kind == MetadataNodeKind::Table && node.name == name {
+            return Some(node.clone());
+        }
+        if !node.has_children || node.kind == MetadataNodeKind::Table {
+            return None;
+        }
+        session
+            .children(node)
+            .ok()?
+            .iter()
+            .find_map(|c| walk(session, c, name))
+    }
+    session
+        .roots()
+        .unwrap()
+        .iter()
+        .find_map(|r| walk(session, r, name))
+        .expect("the table is in the catalogue")
+}
+
+/// The columns the catalogue reports for `table`.
+fn columns(session: &Session, table: &str) -> usize {
+    // The app drops the cached catalogue when the dialog succeeds; this test has no app loop.
+    session.invalidate(None);
+    session
+        .table_definition(&table_node(session, table))
+        .unwrap()
+        .map(|d| d.columns.len())
+        .unwrap_or(0)
+}
+
+/// Which designer the test opens.
+#[derive(Clone, Copy)]
+enum Start {
+    NewTable,
+    Existing,
+}
+
+struct Screen {
+    dir: tempfile::TempDir,
+    start: Start,
+    app: Option<AppState>,
+    session: Option<Arc<Session>>,
+    document: Option<TableDesignerDocument>,
+    /// The Apply dialog the designer asked for, drawn under the designer.
+    overlay: Option<Box<dyn Overlay>>,
+}
+
+fn harness(start: Start) -> Harness<'static, Screen> {
+    let screen = Screen {
+        dir: tempfile::tempdir().unwrap(),
+        start,
+        app: None,
+        session: None,
+        document: None,
+        overlay: None,
+    };
+    Harness::builder()
+        .with_size([1200.0, 900.0])
+        .build_ui_state(
+            |ui, s: &mut Screen| {
+                if !common::ready(ui) {
+                    return;
+                }
+                if s.app.is_none() {
+                    let paths = gogosql_core::AppPaths::with_user_data_dir(s.dir.path());
+                    let stores =
+                        gogosql_ui::stores::Stores::open(&paths, gogosql_providers::registry());
+                    let app = AppState::new(ui.ctx().clone(), paths, stores);
+                    let db = s.dir.path().join("demo.db");
+                    let session = app
+                        .connections
+                        .connect(&descriptor(&db.to_string_lossy()), &Default::default())
+                        .expect("sqlite opens");
+                    s.document = Some(match s.start {
+                        Start::NewTable => {
+                            TableDesignerDocument::new_table(1, session.clone(), None)
+                        }
+                        Start::Existing => {
+                            session
+                                .with_connection(|c| {
+                                    c.execute("create table t (id integer primary key)", &[])
+                                })
+                                .unwrap();
+                            let node = table_node(&session, "t");
+                            TableDesignerDocument::open(
+                                1,
+                                session.clone(),
+                                node,
+                                DesignerTab::Structure,
+                            )
+                        }
+                    });
+                    s.session = Some(session);
+                    s.app = Some(app);
+                }
+                let app = s.app.as_mut().unwrap();
+                if let Some(overlay) = &mut s.overlay {
+                    let closed = egui::Panel::bottom("apply_dialog")
+                        .exact_size(380.0)
+                        .show(ui, |ui| overlay.ui(ui, app) == OverlayResult::Close)
+                        .inner;
+                    if closed {
+                        s.overlay = None;
+                    }
+                }
+                s.document.as_mut().unwrap().ui(ui, app);
+                for command in app.take_commands() {
+                    if let AppCommand::ShowOverlay(overlay) = command {
+                        s.overlay = Some(overlay);
+                    }
+                }
+            },
+            screen,
+        )
+}
+
+/// Steps until `done` holds, the background work polled once per frame.
+fn wait(h: &mut Harness<'static, Screen>, mut done: impl FnMut(&Harness<'static, Screen>) -> bool) {
+    for _ in 0..500 {
+        h.step();
+        if done(h) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out");
+}
+
+/// Replaces the text of the field named `name` with `text`.
+fn set_text(h: &mut Harness<'static, Screen>, name: &str, text: &str) {
+    let field = h
+        .get_all_by_label(name)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        .expect("the field is there");
+    field.focus();
+    h.run_steps(1);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.run_steps(1);
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(1);
+    h.get_all_by_label(name)
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::TextInput)
+        .unwrap()
+        .type_text(text);
+    h.run_steps(2);
+}
+
+/// Clicks Apply, then Run in the dialog, and waits for the designer to read the table back.
+fn apply(h: &mut Harness<'static, Screen>) {
+    h.get_by_label_contains("Apply").click();
+    h.run_steps(2);
+    assert!(h.state().overlay.is_some(), "Apply opens the dialog");
+    h.get_by_label("Run").click();
+    wait(h, |h| {
+        h.query_by_label_contains("Close").is_some() && h.query_by_label("Run").is_none()
+    });
+    h.state_mut().overlay = None;
+    // The success signal is read on the next frame, the definition then arrives in the
+    // background.
+    wait(h, |h| {
+        h.query_by_label_contains("Loading").is_none()
+            && h.query_by_label_contains("Add column").is_some()
+    });
+}
+
+fn session(h: &Harness<'static, Screen>) -> Arc<Session> {
+    h.state().session.clone().unwrap()
+}
+
+#[test]
+fn a_created_table_is_altered_by_the_next_apply() {
+    let mut h = harness(Start::NewTable);
+    h.run_steps(3);
+    set_text(&mut h, "Table", "fresh");
+    apply(&mut h);
+    let s = session(&h);
+    assert_eq!(columns(&s, "fresh"), 1, "the table was created");
+    assert!(
+        h.query_by_label_contains("cannot describe").is_none(),
+        "the new table is read back"
+    );
+    assert_eq!(
+        h.state().document.as_ref().unwrap().title(),
+        "Design: fresh"
+    );
+    assert!(!h.state().document.as_ref().unwrap().has_unsaved_work());
+
+    h.get_by_label_contains("Add column").click();
+    h.run_steps(2);
+    apply(&mut h);
+    assert_eq!(
+        columns(&s, "fresh"),
+        2,
+        "the second Apply altered the table instead of creating it again"
+    );
+}
+
+#[test]
+fn a_renamed_table_is_read_under_its_new_name() {
+    let mut h = harness(Start::Existing);
+    wait(&mut h, |h| {
+        h.query_by_label_contains("Add column").is_some()
+    });
+    set_text(&mut h, "Table", "renamed");
+    apply(&mut h);
+    assert!(
+        h.query_by_label_contains("cannot describe").is_none(),
+        "the renamed table is read back"
+    );
+    assert_eq!(
+        h.state().document.as_ref().unwrap().title(),
+        "Design: renamed"
+    );
+
+    h.get_by_label_contains("Add column").click();
+    h.run_steps(2);
+    apply(&mut h);
+    let s = session(&h);
+    assert_eq!(
+        columns(&s, "renamed"),
+        2,
+        "the second Apply altered the renamed table"
+    );
+}
+
+#[test]
+fn column_fields_are_named_after_their_header_and_column() {
+    let mut h = harness(Start::NewTable);
+    h.run_steps(3);
+    for name in [
+        "Nullable, column id",
+        "Primary key, column id",
+        "Auto-increment, column id",
+        "Stored (persisted), column id",
+        "Default, column id",
+        "Computed, column id",
+        "Comment, column id",
+    ] {
+        assert!(h.query_by_label(name).is_some(), "{name} is named");
+    }
+}

@@ -557,7 +557,7 @@ impl Document for QueryStoreDocument {
                 .resizable(true)
                 .default_size(320.0)
                 .show(ui, |ui| {
-                    if let Some(sql) = view.show(ui) {
+                    if let Some(sql) = view.show(ui, state) {
                         state.send(crate::commands::AppCommand::NewQuery(
                             crate::commands::EditorRequest {
                                 session: self.session.clone(),

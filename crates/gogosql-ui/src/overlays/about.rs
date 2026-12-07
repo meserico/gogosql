@@ -7,7 +7,7 @@ use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton, paint_gradient, title_bar_stops};
-use egui::{Align2, Color32, FontId, RichText, Sense, Ui, Vec2};
+use egui::{Align2, FontId, RichText, Sense, Ui, Vec2};
 
 #[derive(Default)]
 pub struct About;
@@ -28,7 +28,7 @@ impl Overlay for About {
                 Align2::CENTER_CENTER,
                 icons::APP,
                 FontId::proportional(38.0),
-                Color32::WHITE,
+                theme::ON_TITLE_BAR,
             );
             ui.add_space(10.0);
             ui.label(

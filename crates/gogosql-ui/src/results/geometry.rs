@@ -85,7 +85,20 @@ pub fn decode_bytes(bytes: &[u8], geography: bool) -> Option<Geometry> {
     decoders
         .iter()
         .find_map(|d| d(bytes, geography))
-        .filter(|g| !g.parts.is_empty())
+        .and_then(|mut g| {
+            g.parts = keep_finite(g.parts)?;
+            Some(g)
+        })
+}
+
+/// The parts with every non-finite point (`inf`, NaN) left out, so one bad coordinate cannot
+/// stretch the drawing to nothing; `None` when no point is left.
+fn keep_finite(mut parts: Vec<Vec<(f64, f64)>>) -> Option<Vec<Vec<(f64, f64)>>> {
+    for part in &mut parts {
+        part.retain(|(x, y)| x.is_finite() && y.is_finite());
+    }
+    parts.retain(|p| !p.is_empty());
+    (!parts.is_empty()).then_some(parts)
 }
 
 /// Hex text (`0101…`, `0x0101…`, `\x0101…`) as bytes.
@@ -510,12 +523,26 @@ pub fn parse_wkt(text: &str) -> Option<Vec<Vec<(f64, f64)>>> {
             _ => {}
         }
     }
-    (!parts.is_empty()).then_some(parts)
+    keep_finite(parts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_points_are_left_out() {
+        assert!(parse_wkt("POINT(inf 0)").is_none());
+        assert_eq!(
+            parse_wkt("LINESTRING(0 0, NaN 1, 2 2)").unwrap(),
+            vec![vec![(0.0, 0.0), (2.0, 2.0)]]
+        );
+        // Plain WKB point (little endian) with a NaN coordinate.
+        let mut wkb = vec![1u8, 1, 0, 0, 0];
+        wkb.extend(f64::NAN.to_le_bytes());
+        wkb.extend(1.0f64.to_le_bytes());
+        assert!(decode_bytes(&wkb, false).is_none());
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         decode_hex(s).unwrap()

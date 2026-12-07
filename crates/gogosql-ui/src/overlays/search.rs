@@ -29,15 +29,28 @@ struct Hit {
     detail: String,
 }
 
+/// What a search found so far, shared with the task that fills it.
+#[derive(Default)]
+struct Found {
+    hits: Vec<Hit>,
+    /// Tables whose count query failed (a type that cannot be cast, no permission): they were
+    /// not searched, and the dialog says so.
+    failed: usize,
+}
+
+/// **State** (GoF): the session picked in the combo is only where the next search runs; the
+/// results belong to `searched`, the session they were found on, and open there.
 pub struct SearchOverlay {
     session: Option<Arc<Session>>,
+    /// The session of the results shown; `None` before the first search.
+    searched: Option<Arc<Session>>,
     source: bool,
     text: String,
     schema: String,
     table_filter: String,
     match_case: bool,
     running: Option<Pending<()>>,
-    hits: Arc<Mutex<Vec<Hit>>>,
+    found: Arc<Mutex<Found>>,
     progress: Arc<Mutex<(usize, usize)>>,
     error: Option<String>,
     focus: bool,
@@ -47,13 +60,14 @@ impl SearchOverlay {
     pub fn new(session: Option<Arc<Session>>, source: bool) -> Self {
         Self {
             session,
+            searched: None,
             source,
             text: String::new(),
             schema: String::new(),
             table_filter: String::new(),
             match_case: false,
             running: None,
-            hits: Arc::default(),
+            found: Arc::default(),
             progress: Arc::default(),
             error: None,
             focus: true,
@@ -67,10 +81,11 @@ impl SearchOverlay {
         if self.text.trim().is_empty() {
             return;
         }
-        self.hits.lock().clear();
+        *self.found.lock() = Found::default();
         *self.progress.lock() = (0, 0);
         self.error = None;
-        let hits = self.hits.clone();
+        self.searched = Some(session.clone());
+        let hits = self.found.clone();
         let progress = self.progress.clone();
         let text = self.text.clone();
         let schema = (!self.schema.trim().is_empty()).then(|| self.schema.trim().to_string());
@@ -175,7 +190,7 @@ fn search_data(
     schema: Option<&str>,
     filter: &str,
     match_case: bool,
-    hits: &Mutex<Vec<Hit>>,
+    found: &Mutex<Found>,
     progress: &Mutex<(usize, usize)>,
     ctx: &dyn gogosql_abstractions::TaskContext,
     cancel: &gogosql_abstractions::CancellationToken,
@@ -193,8 +208,14 @@ fn search_data(
         cancel.check()?;
         *progress.lock() = (index, total);
         ctx.report_fraction(index as f64 / total.max(1) as f64, None, &[]);
-        let Ok(Some(definition)) = session.table_definition(&node) else {
-            continue;
+        let definition = match session.table_definition(&node) {
+            Ok(Some(definition)) => definition,
+            Ok(None) => continue,
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => {
+                found.lock().failed += 1;
+                continue;
+            }
         };
         let conditions: Vec<String> = definition
             .columns
@@ -218,13 +239,21 @@ fn search_data(
             .clone()
             .unwrap_or_else(|| dialect.qualified_name(node.schema_name.as_deref(), &node.name));
         let sql = format!("SELECT COUNT(*) FROM {table} WHERE {filter_sql}");
-        let count = session
+        let count = match session
             .with_connection_cancellable(cancel, |conn| conn.query_strings(&sql, &[]))
-            .ok()
-            .and_then(|rows| rows.first().and_then(|v| v.trim().parse::<usize>().ok()))
-            .unwrap_or(0);
+        {
+            Ok(rows) => rows
+                .first()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0),
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => {
+                found.lock().failed += 1;
+                continue;
+            }
+        };
         if count > 0 {
-            hits.lock().push(Hit {
+            found.lock().hits.push(Hit {
                 node,
                 count,
                 detail: filter_sql,
@@ -241,7 +270,7 @@ fn search_source(
     text: &str,
     schema: Option<&str>,
     match_case: bool,
-    hits: &Mutex<Vec<Hit>>,
+    found: &Mutex<Found>,
     progress: &Mutex<(usize, usize)>,
     ctx: &dyn gogosql_abstractions::TaskContext,
     cancel: &gogosql_abstractions::CancellationToken,
@@ -339,7 +368,7 @@ fn search_source(
             }
         }
         if count > 0 {
-            hits.lock().push(Hit {
+            found.lock().hits.push(Hit {
                 node,
                 count,
                 detail: first,
@@ -365,7 +394,7 @@ impl Overlay for SearchOverlay {
                 if let Err(error) = outcome
                     && !error.is_cancelled()
                 {
-                    self.error = Some(error.to_string());
+                    self.error = Some(super::error_message(state, &error, "Search_Failed"));
                 }
                 self.running = None;
             }
@@ -388,24 +417,37 @@ impl Overlay for SearchOverlay {
             .as_ref()
             .map(|s| crate::workspace::connection_name(s.descriptor()))
             .unwrap_or_else(|| t("StatusBar_NoConnection"));
-        let named = egui::ComboBox::from_id_salt("search_session")
-            .selected_text(current)
-            .width(260.0)
-            .show_ui(ui, |ui| {
-                for s in &sessions {
-                    let selected = self.session.as_ref().is_some_and(|c| c.id() == s.id());
-                    if ui
-                        .selectable_label(
-                            selected,
-                            crate::workspace::connection_name(s.descriptor()),
-                        )
-                        .clicked()
-                    {
-                        self.session = Some(s.clone());
+        // The connection cannot change under a running search; picking another one clears the
+        // results, which belong to the connection they were found on.
+        let busy = self.running.is_some();
+        let mut picked = None;
+        ui.add_enabled_ui(!busy, |ui| {
+            let named = egui::ComboBox::from_id_salt("search_session")
+                .selected_text(current)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for s in &sessions {
+                        let selected = self.session.as_ref().is_some_and(|c| c.id() == s.id());
+                        if ui
+                            .selectable_label(
+                                selected,
+                                crate::workspace::connection_name(s.descriptor()),
+                            )
+                            .clicked()
+                            && !selected
+                        {
+                            picked = Some(s.clone());
+                        }
                     }
-                }
-            });
-        crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+                });
+            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+        });
+        if let Some(session) = picked {
+            self.session = Some(session);
+            self.searched = None;
+            *self.found.lock() = Found::default();
+            self.error = None;
+        }
         ui.add_space(6.0);
         let r = crate::workspace::keyboard::named(
             ui.add(
@@ -474,64 +516,72 @@ impl Overlay for SearchOverlay {
             widgets::field_error(ui, error.clone());
         }
         ui.add_space(8.0);
-        let hits = self.hits.lock().clone();
-        if hits.is_empty() && self.running.is_none() && !self.text.is_empty() {
+        // The hits are drawn under the lock (the task only takes it to push one): nothing is
+        // copied per frame, only the hit clicked.
+        let mut clicked: Option<Hit> = None;
+        let found = self.found.lock();
+        if found.hits.is_empty() && self.running.is_none() && self.searched.is_some() {
             ui.label(RichText::new(t("Search_NoResults")).color(p.muted));
+        }
+        if found.failed > 0 {
+            widgets::field_error(ui, tf("Search_TablesFailed", &[&found.failed]));
         }
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
-                for hit in &hits {
+                for hit in &found.hits {
                     let r = widgets::list_row(ui, false, 38.0, &hit.node.name, |ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(
                                 RichText::new(
-                                    hit.node
-                                        .qualified_name
-                                        .clone()
-                                        .unwrap_or(hit.node.name.clone()),
+                                    hit.node.qualified_name.as_deref().unwrap_or(&hit.node.name),
                                 )
                                 .family(theme::semibold_family()),
                             );
-                            let detail = if self.source {
-                                hit.detail.clone()
+                            if self.source {
+                                ui.label(RichText::new(&hit.detail).size(11.5).color(p.muted));
                             } else {
-                                tf("Search_RowsFound", &[&hit.count])
-                            };
-                            ui.label(RichText::new(detail).size(11.5).color(p.muted));
+                                ui.label(
+                                    RichText::new(tf("Search_RowsFound", &[&hit.count]))
+                                        .size(11.5)
+                                        .color(p.muted),
+                                );
+                            }
                         });
                     });
-                    if r.clicked()
-                        && let Some(session) = self.session.clone()
-                    {
-                        if self.source {
-                            let node = hit.node.clone();
-                            let command = match node.kind {
-                                MetadataNodeKind::View => {
-                                    AppCommand::OpenViewEditor { session, node }
-                                }
-                                MetadataNodeKind::Procedure | MetadataNodeKind::Function => {
-                                    AppCommand::OpenRoutineEditor { session, node }
-                                }
-                                _ => AppCommand::Script {
-                                    session,
-                                    node,
-                                    kind: ScriptKind::Create,
-                                },
-                            };
-                            state.send(command);
-                        } else {
-                            state.send(wb(W::OpenDataFiltered {
-                                session,
-                                node: hit.node.clone(),
-                                filter: hit.detail.clone(),
-                            }));
-                        }
-                        result = OverlayResult::Close;
+                    if r.clicked() {
+                        clicked = Some(hit.clone());
                     }
                 }
             });
+        drop(found);
+        if let Some(hit) = clicked
+            && let Some(session) = self.searched.clone()
+        {
+            let command = if self.source {
+                let node = hit.node;
+                match node.kind {
+                    MetadataNodeKind::View => AppCommand::OpenViewEditor { session, node },
+                    MetadataNodeKind::Procedure | MetadataNodeKind::Function => {
+                        AppCommand::OpenRoutineEditor { session, node }
+                    }
+                    _ => AppCommand::Script {
+                        session,
+                        node,
+                        kind: ScriptKind::Create,
+                    },
+                }
+            } else {
+                wb(W::OpenDataFiltered {
+                    session,
+                    node: hit.node,
+                    filter: hit.detail,
+                })
+            };
+            state.send(command);
+            result = OverlayResult::Close;
+        }
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), super::FOOTER_HEIGHT),
@@ -544,12 +594,15 @@ impl Overlay for SearchOverlay {
         );
         result
     }
+}
 
-    fn cancel(&mut self, _state: &mut AppState) -> bool {
+/// A search ends with its dialog, however it is closed (Close, Escape, a result opened, the
+/// shell closing it): the task would otherwise keep querying every table of the database.
+impl Drop for SearchOverlay {
+    fn drop(&mut self) {
         if let Some(p) = &self.running {
             p.cancel();
         }
-        true
     }
 }
 

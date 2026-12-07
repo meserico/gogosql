@@ -1,0 +1,235 @@
+//! Headless UI tests of the overlay dialogs' behaviour: the lock screen checks the PIN off the
+//! UI thread and backs off without sleeping, Preferences never reverts settings changed while it
+//! is open, the data search says "No matches" only after a search ran, a transfer repeated on a
+//! saved connection goes through the shell's connect (and its password prompt), and a password
+//! typed for an "Ask every time" connection is never saved with it.
+
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use gogosql_abstractions::connection_options::PASSWORD_SOURCE;
+use gogosql_abstractions::{ConnectionDescriptor, ExportHistoryEntry, ProviderId};
+use gogosql_ui::commands::AppCommand;
+use gogosql_ui::i18n::t;
+use gogosql_ui::overlays::Overlay;
+use gogosql_ui::state::AppState;
+use gogosql_ui::workspace::WorkbenchCommand as W;
+
+mod common;
+
+type Make = Box<dyn Fn(&AppState) -> Box<dyn Overlay>>;
+type Setup = Box<dyn Fn(&mut AppState)>;
+
+struct Screen {
+    app: Option<AppState>,
+    overlay: Option<Box<dyn Overlay>>,
+    make: Make,
+    setup: Setup,
+    commands: Vec<AppCommand>,
+    dir: tempfile::TempDir,
+}
+
+fn harness(setup: Setup, make: Make) -> Harness<'static, Screen> {
+    let screen = Screen {
+        app: None,
+        overlay: None,
+        make,
+        setup,
+        commands: Vec::new(),
+        dir: tempfile::tempdir().unwrap(),
+    };
+    Harness::builder().with_size([900.0, 700.0]).build_ui_state(
+        |ui, s: &mut Screen| {
+            if !common::ready(ui) {
+                return;
+            }
+            let app = s.app.get_or_insert_with(|| {
+                let paths = gogosql_core::AppPaths::with_user_data_dir(s.dir.path());
+                let stores =
+                    gogosql_ui::stores::Stores::open(&paths, gogosql_providers::registry());
+                let mut app = AppState::new(ui.ctx().clone(), paths, stores);
+                (s.setup)(&mut app);
+                app
+            });
+            let overlay = s.overlay.get_or_insert_with(|| (s.make)(app));
+            overlay.ui(ui, app);
+            s.commands.extend(app.take_commands());
+        },
+        screen,
+    )
+}
+
+/// Runs frames until `done` holds, giving background tasks real time to finish.
+fn run_until(h: &mut Harness<'static, Screen>, done: impl Fn(&Harness<'static, Screen>) -> bool) {
+    for _ in 0..600 {
+        h.run_steps(1);
+        if done(h) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the condition was never met");
+}
+
+#[test]
+fn the_lock_screen_checks_the_pin_without_blocking_the_window() {
+    let mut h = harness(
+        Box::new(|app| {
+            app.settings.ext.lock_pin_hash = gogosql_persistence::salted_hash("2468");
+        }),
+        Box::new(|_| Box::new(gogosql_ui::overlays::lock::LockScreen::default())),
+    );
+    h.run_steps(3);
+    h.get_by_label(&t("Lock_Pin")).type_text("1111");
+    h.run_steps(1);
+    h.get_by_label(&t("Lock_Unlock")).click();
+    // The salted hash is slow on purpose; the frames go on while it runs.
+    let started = std::time::Instant::now();
+    h.run_steps(2);
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "a frame waited for the PIN check"
+    );
+    run_until(&mut h, |h| {
+        h.query_by_label_contains(&t("Lock_Wrong")).is_some()
+    });
+    assert!(
+        !h.state()
+            .commands
+            .iter()
+            .any(|c| matches!(c, AppCommand::Workbench(W::Unlocked)))
+    );
+    // After the back-off the right PIN unlocks.
+    std::thread::sleep(std::time::Duration::from_secs_f64(
+        gogosql_ui::overlays::lock::LockScreen::back_off(1) + 0.05,
+    ));
+    h.run_steps(2);
+    h.get_by_label(&t("Lock_Pin")).type_text("2468");
+    h.run_steps(1);
+    h.get_by_label(&t("Lock_Unlock")).click();
+    run_until(&mut h, |h| {
+        h.state()
+            .commands
+            .iter()
+            .any(|c| matches!(c, AppCommand::Workbench(W::Unlocked)))
+    });
+}
+
+#[test]
+fn preferences_keep_settings_changed_while_open() {
+    let mut h = harness(
+        Box::new(|_| {}),
+        Box::new(|app| Box::new(gogosql_ui::overlays::preferences::Preferences::new(app))),
+    );
+    h.run_steps(3);
+    // A reconnect answer remembered elsewhere while the dialog is open.
+    h.state_mut()
+        .app
+        .as_mut()
+        .unwrap()
+        .settings
+        .ext
+        .reconnect_answer = "all".into();
+    h.run_steps(3);
+    let s = h.state_mut();
+    let (app, overlay) = (s.app.as_mut().unwrap(), s.overlay.as_mut().unwrap());
+    assert_eq!(app.settings.ext.reconnect_answer, "all");
+    // Cancel puts back only what the dialog changed.
+    overlay.cancel(app);
+    assert_eq!(app.settings.ext.reconnect_answer, "all");
+}
+
+#[test]
+fn the_data_search_says_no_matches_only_after_searching() {
+    let mut h = harness(
+        Box::new(|_| {}),
+        Box::new(|_| {
+            Box::new(gogosql_ui::overlays::search::SearchOverlay::new(
+                None, false,
+            ))
+        }),
+    );
+    h.run_steps(3);
+    h.get_by_label(&t("Search_TextPlaceholder"))
+        .type_text("customer");
+    h.run_steps(3);
+    assert!(h.query_by_label(&t("Search_NoResults")).is_none());
+}
+
+/// A saved connection that asks for its password every time.
+fn asking() -> ConnectionDescriptor {
+    ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: "warehouse".into(),
+        provider_id: ProviderId::new("postgresql"),
+        parameters: [
+            ("Host".to_string(), "localhost".to_string()),
+            ("Password".to_string(), "typed-now".to_string()),
+            (PASSWORD_SOURCE.to_string(), "Ask".to_string()),
+        ]
+        .into_iter()
+        .collect(),
+        environment: Default::default(),
+        is_read_only: false,
+    }
+}
+
+#[test]
+fn a_typed_password_of_an_ask_connection_is_never_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+    let stores = gogosql_ui::stores::Stores::open(&paths, gogosql_providers::registry());
+    let d = asking();
+    // Test and Connect use the descriptor as typed: the password is there.
+    assert_eq!(d.parameters["Password"], "typed-now");
+    stores.save_connection(&d).ok();
+    let saved = stores.load_connections().unwrap();
+    let saved = saved.iter().find(|s| s.id == d.id).expect("saved");
+    assert!(!saved.parameters.contains_key("Password"));
+    assert_eq!(saved.parameters[PASSWORD_SOURCE], "Ask");
+    let raw = std::fs::read_to_string(dir.path().join("connections.json")).unwrap();
+    assert!(!raw.contains("typed-now"));
+}
+
+#[test]
+fn repeating_a_transfer_opens_its_connection_through_the_shell() {
+    let mut h = harness(
+        Box::new(|app| {
+            let mut d = asking();
+            d.parameters.remove("Password");
+            std::sync::Arc::make_mut(&mut app.saved_connections).push(d.clone());
+            app.stores
+                .exports()
+                .add(ExportHistoryEntry {
+                    connection_id: d.id,
+                    connection_name: d.display_name.clone(),
+                    destination_path: "/tmp/out.csv".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+        }),
+        Box::new(|app| {
+            Box::new(gogosql_ui::overlays::transfer_history::TransferHistory::exports(app))
+        }),
+    );
+    run_until(&mut h, |h| {
+        h.query_all_by_label_contains(&t("ExportHistory_Repeat"))
+            .next()
+            .is_some()
+    });
+    h.get_by_role_and_label(
+        egui::accesskit::Role::Button,
+        &format!(
+            "{}  {}",
+            gogosql_ui::icons::REFRESH,
+            t("ExportHistory_Repeat")
+        ),
+    )
+    .click();
+    h.run_steps(2);
+    // The shell's own connect (quiet, with its password prompt), not a connect of its own.
+    assert!(h.state().commands.iter().any(|c| matches!(
+        c,
+        AppCommand::Workbench(W::Reconnect { connections, remember: None })
+            if connections.len() == 1 && connections[0].display_name == "warehouse"
+    )));
+}

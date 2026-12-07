@@ -73,7 +73,11 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **Where:** context menu on a schema or database > Backup and restore > Backup, Restore.
 - **How:** choose the file, then Schema only, Data only, Compressed / custom format, and Drop
   objects before creating them (restore: Drop existing objects first). "What will run" shows the
-  command with the password masked; the tool's output streams into the log as it arrives.
+  command with the password masked; the tool's output streams into the log as it arrives, one
+  line per newline or carriage return (a redrawn progress bar gives one line each time), each
+  line cut at 4 KB. When the tool cannot be watched any more the run fails and the tool is
+  stopped, never left running. The SQL Server BACKUP and RESTORE statements stop on Cancel. The
+  log keeps the first 500 and the last 2000 lines.
 - **Engines:**
 
 | Engine | Backup | Restore |
@@ -105,7 +109,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   holds which privilege on which columns of it (Refresh reads it again); choosing a user or
   role that holds some pre-ticks those privileges and columns, and each row's Revoke button
   previews the `REVOKE` of that privilege on those columns (on Oracle, from the whole table).
-  The statements are previewed, then run. Passwords and names are written as literals the way
+  The statements are previewed, then run. In the preview a password is shown as `********`: the
+  text cannot be edited, Copy and Open in editor are disabled ("The text holds a password…"),
+  and the real statement runs as prepared. Passwords and names are written as literals the way
   the connection's dialect writes them (on MySQL a backslash is escaped unless the session runs
   with `NO_BACKSLASH_ESCAPES`), so no character can end the literal early. A password Oracle
   cannot take (one with a double quote) is never changed to fit: no statement is built for it, Preview SQL stays disabled and the form says why.
@@ -132,7 +138,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   connects those not yet open.
 - **How:** tick the open connections, write one statement and Run on N connections. Each server
   runs it on its own thread; the rows come back as one table with a first column naming the
-  server, and a server that failed adds a row with its error. Copy copies the table.
+  server, and a server that failed adds a row with its error. Copy copies the table. Each server
+  returns at most 2000 rows ("Only the first 2000 rows of each server are shown; more rows
+  exist on: …"); Cancel, or closing the dialog, interrupts every server's command.
 - **Notes:** read-only connections refuse statements that change data.
 
 ## Native terminal
@@ -154,7 +162,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **How:** the action is a Backup (connection, database, backup folder), a Saved export, or a SQL
   script (text, or a script file read at each run). Choose the First run (`YYYY-MM-DD HH:MM`) and
   Repeat: Once, Hourly, Daily, Weekly or Monthly. Tasks can be enabled, edited, deleted, or run
-  with Run now; each run keeps its log and a failure raises a notification.
+  with Run now; each run keeps its log and a failure raises a notification. Delete asks for
+  Confirm delete. A saved export that a task runs cannot be deleted ("This saved export is run
+  by: …"). Saving a task in the editor keeps the runs recorded while the editor was open. A
+  script file is read as it runs, a few MB at a time, never whole.
 - **Notes:** a monthly task runs on the First run's day of the month, on the last day of
   shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
   when the clocks go forward runs one hour later. Tasks run only while GoGoSql is open; a run missed while it was closed happens at the
@@ -168,6 +179,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   column types offered, quoted names, statement terminator, row limit syntax). Variables: the
   server variables, editable (see Server variables). Sizes: Database sizes and Table sizes, with
   Filter databases and tables and Refresh now. Each tab is read the first time it opens.
+  Closing the dialog stops reads still running; a failed read shows its coded error in the tab.
 
 ## Scheduled jobs on the server
 
@@ -185,7 +197,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 | Engine | Scheduler | Notes |
 |---|---|---|
-| SQL Server | SQL Server Agent (`msdb` jobs) | one T-SQL step in the current database (editing a job moves its step to the current database); intervals only |
+| SQL Server | SQL Server Agent (`msdb` jobs) | one T-SQL step; the editor shows its **Step database** (the current database for a new job, the step's own database when changing one) and runs the step there; intervals only |
 | PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only, and no name, description or body may contain `$gogosql_job$`; pg_cron: no description, needs a schedule, a rename schedules the job again, Run now runs its command in this session; a job scheduled without a name is listed under its id and is enabled, changed and dropped by it |
 | MySQL, MariaDB | events | needs a schedule (No schedule is refused); Run now runs a single-statement body in this session (a `BEGIN … END` body only runs inside the event) |
 | Oracle | `DBMS_SCHEDULER` | a statement is wrapped in a PL/SQL block; a job without a schedule (new, or after No schedule) is kept disabled and runs with Run now; a rename copies the job under the new name, changes the copy and drops the old job last, so a failure leaves the old job as it was |

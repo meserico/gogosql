@@ -202,6 +202,7 @@ pub fn object_menu(
                     out.push(AppCommand::OpenTableDesigner {
                         session: session.clone(),
                         node: node.clone(),
+                        tab: crate::documents::table_designer::DesignerTab::Structure,
                     });
                 }
             },
@@ -435,6 +436,7 @@ fn constraint_entries(
         out.push(AppCommand::OpenTableDesigner {
             session: session.clone(),
             node: node.clone(),
+            tab: crate::documents::table_designer::DesignerTab::Constraints,
         });
     } else if clicked {
         let (s, n, a) = (session.clone(), node.clone(), admin.clone());

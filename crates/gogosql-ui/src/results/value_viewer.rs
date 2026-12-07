@@ -15,6 +15,7 @@ use crate::theme::Palette;
 use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
 use gogosql_abstractions::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -105,10 +106,15 @@ impl Prepared {
             .as_ref()
             .and_then(|t| serde_json::to_string_pretty(t).ok())
             .map(&mut capped);
+        let mut xml_cut = false;
         let xml = match value {
-            Value::Text(s) => pretty_xml(s).map(&mut capped),
+            Value::Text(s) => pretty_xml(s, MAX_SHOWN_CHARS).map(|(x, was_cut)| {
+                xml_cut = was_cut;
+                x
+            }),
             _ => None,
-        };
+        }
+        .map(&mut capped);
         let hex = match value {
             Value::Bytes(b) => Some(hex_dump(b)),
             Value::Text(s) if !s.is_empty() => Some(hex_dump(s.as_bytes())),
@@ -120,7 +126,7 @@ impl Prepared {
         };
         Self {
             text,
-            text_cut: cut,
+            text_cut: cut || xml_cut,
             chars,
             json,
             tree,
@@ -139,9 +145,13 @@ pub struct ValueViewer {
     preparing: Option<Receiver<Prepared>>,
     prepared: Prepared,
     tree_search: String,
+    /// The tree search's text and the nodes it shows, worked out once per text.
+    tree_matches: Option<(String, HashSet<usize>)>,
     image: Option<ImageState>,
     /// The map settings, read once when the geometry is first shown (not every frame).
     map_prefs: Option<crate::workbench::prefs::Prefs>,
+    /// The geometry projected for the last drawing.
+    geometry_drawing: Option<GeometryDrawing>,
     save_dialog: Option<PendingDialog>,
     saving: Option<Pending<std::path::PathBuf>>,
     message: Option<String>,
@@ -174,8 +184,10 @@ impl ValueViewer {
             preparing: Some(rx),
             prepared: Prepared::default(),
             tree_search: String::new(),
+            tree_matches: None,
             image,
             map_prefs: None,
+            geometry_drawing: None,
             save_dialog: None,
             saving: None,
             message: None,
@@ -450,12 +462,19 @@ impl Overlay for ValueViewer {
             let prefs = self
                 .map_prefs
                 .get_or_insert_with(crate::workbench::prefs::snapshot);
-            geometry_ui(ui, &geometry.parts, prefs, p);
+            geometry_ui(ui, &geometry.parts, &mut self.geometry_drawing, prefs, p);
         } else if self.mode == Mode::Tree
             && let Some(tree) = &self.prepared.tree
         {
             widgets::search_field(ui, &mut self.tree_search, &t("Grid_ValueTreeSearch"), 240.0);
             let needle = self.tree_search.to_lowercase();
+            if needle.is_empty() {
+                self.tree_matches = None;
+            } else if self.tree_matches.as_ref().is_none_or(|(n, _)| *n != needle) {
+                let found = json_matches(tree, &needle);
+                self.tree_matches = Some((needle, found));
+            }
+            let matches = self.tree_matches.as_ref().map(|(_, m)| m);
             egui::Frame::new()
                 .fill(p.surface_alt)
                 .inner_margin(egui::Margin::same(8))
@@ -464,7 +483,7 @@ impl Overlay for ValueViewer {
                         .max_height(420.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            json_node(ui, "$", tree, "$", &needle, p);
+                            json_node(ui, "$", tree, "$", matches, p);
                         });
                 });
         } else {
@@ -528,38 +547,66 @@ impl Overlay for ValueViewer {
     }
 }
 
-/// Whether a JSON subtree mentions the search text (keys or values).
-fn json_mentions(value: &serde_json::Value, needle: &str) -> bool {
-    match value {
-        serde_json::Value::Object(m) => m
-            .iter()
-            .any(|(k, v)| k.to_lowercase().contains(needle) || json_mentions(v, needle)),
-        serde_json::Value::Array(a) => a.iter().any(|v| json_mentions(v, needle)),
-        v => v.to_string().to_lowercase().contains(needle),
+/// The JSON nodes a tree search shows (by address in the parsed tree, which never changes):
+/// a node whose key holds the text or whose subtree mentions it. Worked out in one walk when
+/// the search text changes, never per frame.
+pub(crate) fn json_matches(tree: &serde_json::Value, needle: &str) -> HashSet<usize> {
+    fn walk(key: &str, v: &serde_json::Value, needle: &str, out: &mut HashSet<usize>) -> bool {
+        let mentions = match v {
+            serde_json::Value::Object(m) => {
+                let mut any = false;
+                for (k, c) in m {
+                    let key_hit = k.to_lowercase().contains(needle);
+                    any |= walk(k, c, needle, out) || key_hit;
+                }
+                any
+            }
+            serde_json::Value::Array(a) => {
+                let mut any = false;
+                for (i, c) in a.iter().enumerate() {
+                    any |= walk(&format!("[{i}]"), c, needle, out);
+                }
+                any
+            }
+            leaf => leaf.to_string().to_lowercase().contains(needle),
+        };
+        if mentions || key.to_lowercase().contains(needle) {
+            out.insert(v as *const serde_json::Value as usize);
+        }
+        mentions
     }
+    let mut out = HashSet::new();
+    walk("$", tree, needle, &mut out);
+    out
 }
+
+/// Array items the tree shows; the rest are counted on one last row.
+const MAX_TREE_ITEMS: usize = 5000;
 
 fn json_node(
     ui: &mut Ui,
     key: &str,
     value: &serde_json::Value,
     path: &str,
-    needle: &str,
+    matches: Option<&HashSet<usize>>,
     p: &Palette,
 ) {
-    if !needle.is_empty() && !key.to_lowercase().contains(needle) && !json_mentions(value, needle) {
+    if let Some(m) = matches
+        && !m.contains(&(value as *const serde_json::Value as usize))
+    {
         return;
     }
+    let searching = matches.is_some();
     match value {
         serde_json::Value::Object(map) => {
             egui::CollapsingHeader::new(
                 RichText::new(format!("{key}  {{{}}}", map.len())).monospace(),
             )
             .id_salt(("json", path.to_string()))
-            .default_open(path.matches('.').count() < 2 || !needle.is_empty())
+            .default_open(path.matches('.').count() < 2 || searching)
             .show(ui, |ui| {
                 for (k, v) in map {
-                    json_node(ui, k, v, &format!("{path}.{k}"), needle, p);
+                    json_node(ui, k, v, &format!("{path}.{k}"), matches, p);
                 }
             });
         }
@@ -568,10 +615,23 @@ fn json_node(
                 RichText::new(format!("{key}  [{}]", items.len())).monospace(),
             )
             .id_salt(("json", path.to_string()))
-            .default_open(path.matches('.').count() < 2 || !needle.is_empty())
+            .default_open(path.matches('.').count() < 2 || searching)
             .show(ui, |ui| {
-                for (i, v) in items.iter().enumerate().take(5000) {
-                    json_node(ui, &format!("[{i}]"), v, &format!("{path}[{i}]"), needle, p);
+                for (i, v) in items.iter().enumerate().take(MAX_TREE_ITEMS) {
+                    json_node(
+                        ui,
+                        &format!("[{i}]"),
+                        v,
+                        &format!("{path}[{i}]"),
+                        matches,
+                        p,
+                    );
+                }
+                if items.len() > MAX_TREE_ITEMS {
+                    ui.label(
+                        RichText::new(tf("Grid_ValueTreeMore", &[&(items.len() - MAX_TREE_ITEMS)]))
+                            .color(p.muted),
+                    );
                 }
             });
         }
@@ -594,16 +654,36 @@ fn json_node(
     }
 }
 
-/// XML re-indented, when the text is XML.
-pub fn pretty_xml(text: &str) -> Option<String> {
+/// Deepest indentation `pretty_xml` writes: unclosed HTML tags (`<br>`, `<p>`) would otherwise
+/// make every following line longer than the one before.
+const MAX_XML_DEPTH: usize = 64;
+
+/// XML re-indented, when the text is XML. The output stops at about `max_bytes` (the bool says
+/// it was cut), so the work is linear in the input and the memory bounded whatever the nesting.
+pub fn pretty_xml(text: &str, max_bytes: usize) -> Option<(String, bool)> {
     let trimmed = text.trim();
     if !trimmed.starts_with('<') || !trimmed.ends_with('>') || trimmed.len() < 7 {
         return None;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(trimmed.len().min(max_bytes) + 64);
     let mut depth: usize = 0;
     let mut rest = trimmed;
+    let push = |out: &mut String, depth: usize, piece: &str| {
+        for _ in 0..depth.min(MAX_XML_DEPTH) {
+            out.push_str("  ");
+        }
+        out.push_str(piece);
+        out.push('\n');
+    };
     while !rest.is_empty() {
+        if out.len() > max_bytes {
+            let mut at = max_bytes;
+            while !out.is_char_boundary(at) {
+                at -= 1;
+            }
+            out.truncate(at);
+            return Some((out, true));
+        }
         if let Some(stripped) = rest.strip_prefix('<') {
             let end = stripped.find('>')? + 2;
             let tag = &rest[..end];
@@ -613,9 +693,7 @@ pub fn pretty_xml(text: &str) -> Option<String> {
             if closing {
                 depth = depth.saturating_sub(1);
             }
-            out.push_str(&"  ".repeat(depth));
-            out.push_str(tag);
-            out.push('\n');
+            push(&mut out, depth, tag);
             if !closing && !self_closing {
                 depth += 1;
             }
@@ -624,26 +702,112 @@ pub fn pretty_xml(text: &str) -> Option<String> {
             let end = rest.find('<').unwrap_or(rest.len());
             let content = rest[..end].trim();
             if !content.is_empty() {
-                out.push_str(&"  ".repeat(depth));
-                out.push_str(content);
-                out.push('\n');
+                push(&mut out, depth, content);
             }
             rest = &rest[end..];
         }
     }
-    Some(out.trim_end().to_string())
+    out.truncate(out.trim_end().len());
+    Some((out, false))
 }
 
 pub use super::geometry::parse_wkt;
 
-/// Draws a geometry on a plain plane (no map tiles: they need a tile server).
+/// A geometry projected to the screen, kept while the drawing's rect and background stay the
+/// same, so the vertices are not projected again on every frame.
+struct GeometryDrawing {
+    rect: egui::Rect,
+    tiles: bool,
+    /// Each part in screen points, with runs of points on the same pixel merged.
+    lines: Vec<Vec<egui::Pos2>>,
+    /// Whether vertex dots are drawn: only for small geometries.
+    dots: bool,
+    /// The map projection, when tiles are shown.
+    view: Option<super::map_tiles::MapView>,
+    /// The extent label, on a plain plane.
+    extent: Option<String>,
+}
+
+/// Vertices drawn as dots up to this many points; past it only the lines are drawn.
+const MAX_VERTEX_DOTS: usize = 2_000;
+
+impl GeometryDrawing {
+    fn new(parts: &[Vec<(f64, f64)>], rect: egui::Rect, tiles: bool) -> Self {
+        use super::map_tiles::{self, MapView};
+        let project = |to: &dyn Fn((f64, f64)) -> egui::Pos2| -> Vec<Vec<egui::Pos2>> {
+            parts
+                .iter()
+                .map(|part| {
+                    let mut pts: Vec<egui::Pos2> = Vec::with_capacity(part.len().min(4096));
+                    for c in part {
+                        let pt = to(*c);
+                        // Simplified to the pixel grid: a point on the last one's pixel adds
+                        // nothing to the drawing.
+                        if pts.last().is_none_or(|l: &egui::Pos2| {
+                            (l.x - pt.x).abs() >= 0.5 || (l.y - pt.y).abs() >= 0.5
+                        }) {
+                            pts.push(pt);
+                        }
+                    }
+                    pts
+                })
+                .collect()
+        };
+        let total: usize = parts.iter().map(Vec::len).sum();
+        let dots = total <= MAX_VERTEX_DOTS;
+        if tiles {
+            let merc: Vec<(f64, f64)> = parts
+                .iter()
+                .flatten()
+                .map(|c| map_tiles::mercator(*c))
+                .collect();
+            let view = MapView::fit(&merc, rect);
+            let lines = project(&|c| view.to_screen(map_tiles::mercator(c)));
+            return Self {
+                rect,
+                tiles,
+                lines,
+                dots,
+                view: Some(view),
+                extent: None,
+            };
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        for (x, y) in parts.iter().flatten() {
+            x0 = x0.min(*x);
+            y0 = y0.min(*y);
+            x1 = x1.max(*x);
+            y1 = y1.max(*y);
+        }
+        let span = (x1 - x0).max(y1 - y0).max(1e-9);
+        let inner = rect.shrink(20.0);
+        let scale = (inner.width().min(inner.height()) as f64) / span;
+        let lines = project(&|(x, y)| {
+            egui::pos2(
+                inner.left() + ((x - x0) * scale) as f32,
+                inner.bottom() - ((y - y0) * scale) as f32,
+            )
+        });
+        Self {
+            rect,
+            tiles,
+            lines,
+            dots,
+            view: None,
+            extent: Some(format!("x {x0:.5} … {x1:.5}   y {y0:.5} … {y1:.5}")),
+        }
+    }
+}
+
+/// Draws a geometry on a plain plane, or over map tiles when they are turned on.
 fn geometry_ui(
     ui: &mut Ui,
     parts: &[Vec<(f64, f64)>],
+    cache: &mut Option<GeometryDrawing>,
     prefs: &mut crate::workbench::prefs::Prefs,
     p: &Palette,
 ) {
-    use super::map_tiles::{self, MapView};
+    use super::map_tiles;
     let geographic = map_tiles::looks_geographic(parts);
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 380.0),
@@ -651,31 +815,35 @@ fn geometry_ui(
     );
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 6.0, p.surface_alt);
-    let draw = |to: &dyn Fn((f64, f64)) -> egui::Pos2| {
-        for part in parts {
-            let pts: Vec<egui::Pos2> = part.iter().map(|c| to(*c)).collect();
-            if pts.len() == 1 {
-                painter.circle_filled(pts[0], 4.0, p.accent);
-            } else {
-                painter.add(egui::Shape::line(
-                    pts.clone(),
-                    egui::Stroke::new(2.0, p.accent),
-                ));
-                for pt in pts {
-                    painter.circle_filled(pt, 2.0, p.accent);
-                }
+    let tiles = prefs.map_tiles && geographic && !prefs.map_tile_url.trim().is_empty();
+    if cache
+        .as_ref()
+        .is_none_or(|c| c.rect != rect || c.tiles != tiles)
+    {
+        *cache = Some(GeometryDrawing::new(parts, rect, tiles));
+    }
+    let Some(drawing) = cache.as_ref() else {
+        return;
+    };
+    if let Some(view) = &drawing.view {
+        view.paint_tiles(ui, prefs.map_tile_url.trim());
+    }
+    for pts in &drawing.lines {
+        if pts.len() == 1 {
+            painter.circle_filled(pts[0], 4.0, p.accent);
+            continue;
+        }
+        painter.add(egui::Shape::line(
+            pts.clone(),
+            egui::Stroke::new(2.0, p.accent),
+        ));
+        if drawing.dots {
+            for pt in pts {
+                painter.circle_filled(*pt, 2.0, p.accent);
             }
         }
-    };
-    if prefs.map_tiles && geographic && !prefs.map_tile_url.trim().is_empty() {
-        let merc: Vec<(f64, f64)> = parts
-            .iter()
-            .flatten()
-            .map(|c| map_tiles::mercator(*c))
-            .collect();
-        let view = MapView::fit(&merc, rect);
-        view.paint_tiles(ui, prefs.map_tile_url.trim());
-        draw(&|c| view.to_screen(map_tiles::mercator(c)));
+    }
+    if tiles {
         let attribution = if prefs.map_attribution.trim().is_empty() {
             map_tiles::DEFAULT_ATTRIBUTION
         } else {
@@ -693,28 +861,11 @@ fn geometry_ui(
             crate::theme::MAP_ATTRIBUTION_PLATE,
         );
         painter.galley(at, galley, crate::theme::MAP_ATTRIBUTION_TEXT);
-    } else {
-        let all: Vec<(f64, f64)> = parts.iter().flatten().copied().collect();
-        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-        for (x, y) in &all {
-            x0 = x0.min(*x);
-            y0 = y0.min(*y);
-            x1 = x1.max(*x);
-            y1 = y1.max(*y);
-        }
-        let span = (x1 - x0).max(y1 - y0).max(1e-9);
-        let inner = rect.shrink(20.0);
-        let scale = (inner.width().min(inner.height()) as f64) / span;
-        draw(&|(x, y)| {
-            egui::pos2(
-                inner.left() + ((x - x0) * scale) as f32,
-                inner.bottom() - ((y - y0) * scale) as f32,
-            )
-        });
+    } else if let Some(extent) = &drawing.extent {
         painter.text(
             rect.left_bottom() + egui::vec2(6.0, -6.0),
             egui::Align2::LEFT_BOTTOM,
-            format!("x {x0:.5} … {x1:.5}   y {y0:.5} … {y1:.5}"),
+            extent,
             egui::FontId::proportional(11.0),
             p.muted,
         );
@@ -805,8 +956,8 @@ mod tests {
     #[test]
     fn reads_xml_and_wkt() {
         assert_eq!(
-            pretty_xml("<a><b>x</b></a>").unwrap(),
-            "<a>\n  <b>\n    x\n  </b>\n</a>"
+            pretty_xml("<a><b>x</b></a>", MAX_SHOWN_CHARS).unwrap(),
+            ("<a>\n  <b>\n    x\n  </b>\n</a>".to_string(), false)
         );
         assert_eq!(parse_wkt("POINT (1 2)").unwrap(), vec![vec![(1.0, 2.0)]]);
         assert_eq!(
@@ -814,6 +965,32 @@ mod tests {
             4
         );
         assert!(parse_wkt("hello").is_none());
+    }
+
+    #[test]
+    fn xml_of_unclosed_tags_stays_linear_and_bounded() {
+        let html = format!("<html>{}</html>", "<br>".repeat(100_000));
+        let (out, cut) = pretty_xml(&html, MAX_SHOWN_CHARS).unwrap();
+        assert!(cut);
+        assert!(out.len() <= MAX_SHOWN_CHARS);
+        // Indentation stops growing at the depth cap.
+        let widest = out.lines().map(|l| l.len()).max().unwrap();
+        assert!(widest <= 2 * MAX_XML_DEPTH + "<br>".len());
+        let p = Prepared::build(&Value::Text(html), "text");
+        assert!(p.text_cut && p.xml.is_some_and(|x| x.len() <= MAX_SHOWN_CHARS));
+    }
+
+    #[test]
+    fn tree_search_marks_matching_nodes_once() {
+        let tree: serde_json::Value =
+            serde_json::from_str(r#"{"a":{"Name":1},"b":[2,"xyz"]}"#).unwrap();
+        let m = json_matches(&tree, "name");
+        assert!(m.contains(&(&tree as *const _ as usize)));
+        assert!(m.contains(&(&tree["a"] as *const _ as usize)));
+        assert!(!m.contains(&(&tree["b"] as *const _ as usize)));
+        let m = json_matches(&tree, "xy");
+        assert!(m.contains(&(&tree["b"][1] as *const _ as usize)));
+        assert!(!m.contains(&(&tree["b"][0] as *const _ as usize)));
     }
 
     #[test]

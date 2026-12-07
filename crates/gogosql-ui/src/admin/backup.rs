@@ -6,6 +6,7 @@
 //! dialog's log as it arrives.
 
 use super::apply_sql::ApplySql;
+use super::run_log::RunLog;
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -32,10 +33,19 @@ pub struct BackupDialog {
     options: BackupOptions,
     path_text: String,
     dialog: Option<PendingDialog>,
-    log: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<RunLog>>,
     running: Option<Pending<i32>>,
     finished: Option<Result<i32, String>>,
     acknowledged: bool,
+    /// The plan and its preview, rebuilt only when the options or the path change.
+    plan: Option<CachedPlan>,
+}
+
+struct CachedPlan {
+    options: BackupOptions,
+    path_text: String,
+    plan: Option<BackupPlan>,
+    preview: String,
 }
 
 impl BackupDialog {
@@ -58,10 +68,37 @@ impl BackupDialog {
             },
             path_text: String::new(),
             dialog: None,
-            log: Arc::new(Mutex::new(Vec::new())),
+            log: Arc::new(Mutex::new(RunLog::default())),
             running: None,
             finished: None,
             acknowledged: false,
+            plan: None,
+        }
+    }
+
+    /// The plan for the current options, built on first use after a change.
+    fn refresh_plan(&mut self) {
+        let stale = self
+            .plan
+            .as_ref()
+            .is_none_or(|c| c.options != self.options || c.path_text != self.path_text);
+        if stale {
+            let plan = if self.path_text.trim().is_empty() {
+                None
+            } else {
+                self.plan()
+            };
+            let preview = match &plan {
+                Some(BackupPlan::Sql(sql)) => sql.clone(),
+                Some(BackupPlan::Command(c)) => c.display(),
+                None => t("Admin_ChooseFile"),
+            };
+            self.plan = Some(CachedPlan {
+                options: self.options.clone(),
+                path_text: self.path_text.clone(),
+                plan,
+                preview,
+            });
         }
     }
 
@@ -91,9 +128,10 @@ impl BackupDialog {
         .owner(session.id().to_string());
         self.running = Some(state.spawn(descriptor, move |_, cancel| match plan {
             BackupPlan::Sql(sql) => {
-                log.lock().push(sql.clone());
-                session.with_connection(|c| c.execute(&sql, &[]))?;
-                log.lock().push("✓".into());
+                log.lock().push(true, &sql);
+                // Cancel interrupts the statement through the driver (a long BACKUP DATABASE).
+                session.with_connection_cancellable(cancel, |c| c.execute(&sql, &[]))?;
+                log.lock().push(true, "✓");
                 Ok(0)
             }
             BackupPlan::Command(cmd) => run_native(&cmd, &log, &ctx, cancel),
@@ -104,11 +142,11 @@ impl BackupDialog {
 /// Runs a native tool, streaming stdout and stderr into `log`. Returns the exit code.
 pub(crate) fn run_native(
     cmd: &NativeCommand,
-    log: &Arc<Mutex<Vec<String>>>,
+    log: &Arc<Mutex<RunLog>>,
     ctx: &egui::Context,
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> Result<i32, GgsError> {
-    log.lock().push(format!("$ {}", cmd.display()));
+    log.lock().push(true, &format!("$ {}", cmd.display()));
     let mut c = Command::new(&cmd.program);
     c.args(&cmd.args)
         .stdout(Stdio::piped())
@@ -146,26 +184,74 @@ pub(crate) fn run_native(
                 return Ok(status.code().unwrap_or(-1));
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
-            Err(e) => return Err(GgsError::other(e.to_string())),
+            Err(e) => {
+                // The tool is not left running behind a reported failure (a restore would go
+                // on writing): it is stopped and reaped, and its pipes drained, as on cancel.
+                let _ = child.kill();
+                let _ = child.wait();
+                for r in readers {
+                    let _ = r.join();
+                }
+                return Err(GgsError::other(e.to_string()));
+            }
         }
     }
 }
 
 fn pipe(
     stream: impl std::io::Read + Send + 'static,
-    log: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<RunLog>>,
     ctx: egui::Context,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            let mut l = log.lock();
-            l.push(line);
-            if l.len() > 5000 {
-                l.drain(..1000);
-            }
+        read_bounded_lines(BufReader::new(stream), MAX_LOG_LINE, |line| {
+            log.lock().push(true, &line);
             ctx.request_repaint();
-        }
+        });
     })
+}
+
+/// The longest line kept in a tool's log, in bytes; the rest of a longer line is dropped.
+const MAX_LOG_LINE: usize = 4096;
+
+/// Splits a stream into lines at `\n` or `\r` (a redrawn progress bar gives one line per
+/// redraw), handing each to `on_line`. A line never holds more than `max` bytes in memory: past
+/// that its bytes are skipped up to the end of the line and it is marked cut with `…`. Stops at
+/// the end of the stream or at a read error.
+fn read_bounded_lines(mut reader: impl BufRead, max: usize, mut on_line: impl FnMut(String)) {
+    let mut line: Vec<u8> = Vec::new();
+    let mut cut = false;
+    let mut emit = |line: &mut Vec<u8>, cut: &mut bool| {
+        if !line.is_empty() || *cut {
+            let mut text = String::from_utf8_lossy(line).into_owned();
+            if *cut {
+                text.push('…');
+            }
+            on_line(text);
+        }
+        line.clear();
+        *cut = false;
+    };
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok([]) => break,
+            Ok(buf) => buf,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        let (taken, ended) = match buf.iter().position(|b| *b == b'\n' || *b == b'\r') {
+            Some(i) => (i, true),
+            None => (buf.len(), false),
+        };
+        let room = max.saturating_sub(line.len());
+        line.extend_from_slice(&buf[..taken.min(room)]);
+        cut |= taken > room;
+        reader.consume(if ended { taken + 1 } else { taken });
+        if ended {
+            emit(&mut line, &mut cut);
+        }
+    }
+    emit(&mut line, &mut cut);
 }
 
 impl Overlay for BackupDialog {
@@ -295,23 +381,15 @@ impl Overlay for BackupDialog {
         if self.options.schema_only && self.options.data_only {
             self.options.data_only = false;
         }
-        let plan = if self.path_text.trim().is_empty() {
-            None
-        } else {
-            self.plan()
-        };
+        self.refresh_plan();
+        let has_plan = self.plan.as_ref().is_some_and(|c| c.plan.is_some());
         ui.add_space(8.0);
         ui.label(
             RichText::new(t("Admin_CommandPreview"))
                 .color(p.muted)
                 .size(12.0),
         );
-        let preview = match &plan {
-            Some(BackupPlan::Sql(sql)) => sql.clone(),
-            Some(BackupPlan::Command(c)) => c.display(),
-            None => t("Admin_ChooseFile"),
-        };
-        let mut shown: &str = &preview;
+        let mut shown: &str = self.plan.as_ref().map_or("", |c| c.preview.as_str());
         crate::widgets::name_field(
             ui.add(
                 egui::TextEdit::multiline(&mut shown)
@@ -330,20 +408,7 @@ impl Overlay for BackupDialog {
             ui.label(RichText::new(t("Admin_ReadOnlyBlocked")).color(p.warning));
         }
         ui.add_space(6.0);
-        {
-            let log = self.log.lock();
-            if !log.is_empty() {
-                egui::ScrollArea::vertical()
-                    .max_height(220.0)
-                    .stick_to_bottom(true)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        for line in log.iter() {
-                            ui.label(RichText::new(line).monospace().size(11.5));
-                        }
-                    });
-            }
-        }
+        RunLog::show_shared(&self.log, ui, "backup_log", 220.0);
         if busy {
             widgets::indeterminate_bar(ui, ui.available_width(), 4.0);
         }
@@ -374,10 +439,10 @@ impl Overlay for BackupDialog {
                     .add(
                         AccentButton::new(label)
                             .icon(icons::PLAY)
-                            .enabled(!busy && plan.is_some() && allowed),
+                            .enabled(!busy && has_plan && allowed),
                     )
                     .clicked()
-                    && let Some(plan) = plan
+                    && let Some(plan) = self.plan.as_ref().and_then(|c| c.plan.clone())
                 {
                     self.start(state, plan);
                 }
@@ -400,14 +465,56 @@ impl Overlay for BackupDialog {
     }
 }
 
+/// A script file as the dialog takes it: whole when small enough to edit, else its size and
+/// the start of it (the rest is streamed when run).
+pub enum ReadScript {
+    Whole(String),
+    Large {
+        path: PathBuf,
+        size: u64,
+        preview: String,
+    },
+}
+
+/// Reads `path` for [`ApplySql`]: files up to [`LARGE_SCRIPT_BYTES`] whole, larger ones only
+/// their first [`PREVIEW_BYTES`].
+pub fn read_script(path: &std::path::Path) -> std::io::Result<ReadScript> {
+    use super::script_stream::{LARGE_SCRIPT_BYTES, PREVIEW_BYTES};
+    use std::io::Read;
+    let size = std::fs::metadata(path)?.len();
+    let limit = if size > LARGE_SCRIPT_BYTES as u64 {
+        PREVIEW_BYTES as u64
+    } else {
+        size
+    };
+    let mut bytes = Vec::with_capacity(limit as usize);
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        // A preview may end inside a character: what decodes is kept.
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    Ok(if size > LARGE_SCRIPT_BYTES as u64 {
+        ReadScript::Large {
+            path: path.to_path_buf(),
+            size,
+            preview: text,
+        }
+    } else {
+        ReadScript::Whole(text)
+    })
+}
+
 /// "Run SQL file": a dump read from disk and applied with "continue after errors" on, so a
 /// dump with a few failing statements still loads and the summary lists what failed.
 pub struct RunSqlFile {
     session: Arc<Session>,
     dialog: Option<PendingDialog>,
     opened: bool,
-    /// The chosen file, read on a background task, with its name.
-    reading: Option<(Pending<Vec<u8>>, String)>,
+    /// The chosen file, read (or, when large, previewed) on a background task, with its name.
+    reading: Option<(Pending<ReadScript>, String)>,
     error: Option<String>,
 }
 
@@ -454,11 +561,11 @@ impl Overlay for RunSqlFile {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let pending = crate::results::file_io::spawn_read(
-                        state,
-                        path,
-                        crate::results::file_io::MAX_LOAD_BYTES,
-                    );
+                    let descriptor = BackgroundTaskDescriptor::new("Task_ReadingFile")
+                        .category(BackgroundTaskCategory::Import);
+                    let pending = state.spawn(descriptor, move |_, _| {
+                        read_script(&path).map_err(|e| GgsError::other(e.to_string()))
+                    });
                     self.reading = Some((pending, name));
                 }
             }
@@ -469,23 +576,20 @@ impl Overlay for RunSqlFile {
             let name = name.clone();
             self.reading = None;
             match done {
-                Ok(bytes) => {
-                    let text = match String::from_utf8(bytes) {
-                        Ok(text) => text,
-                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                Ok(script) => {
+                    let title = tf("Admin_RunSqlFileTitle", &[&name]);
+                    let dialog = match script {
+                        ReadScript::Whole(text) => ApplySql::new(self.session.clone(), title, text),
+                        ReadScript::Large {
+                            path,
+                            size,
+                            preview,
+                        } => ApplySql::file(self.session.clone(), title, path, size, preview),
                     };
-                    state.send(
-                        ApplySql::new(
-                            self.session.clone(),
-                            tf("Admin_RunSqlFileTitle", &[&name]),
-                            text,
-                        )
-                        .continue_on_error(true)
-                        .boxed(),
-                    );
+                    state.send(dialog.continue_on_error(true).boxed());
                     return OverlayResult::Close;
                 }
-                Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
+                Err(e) => self.error = Some(e.to_string()),
             }
         }
         if let Some(e) = &self.error {
@@ -497,5 +601,34 @@ impl Overlay for RunSqlFile {
             ui.spinner();
         }
         OverlayResult::Keep
+    }
+}
+
+#[cfg(test)]
+mod line_tests {
+    use super::read_bounded_lines;
+
+    fn lines(input: &[u8], max: usize) -> Vec<String> {
+        let mut out = Vec::new();
+        // A tiny buffer, so lines span many reads.
+        let reader = std::io::BufReader::with_capacity(3, input);
+        read_bounded_lines(reader, max, |l| out.push(l));
+        out
+    }
+
+    #[test]
+    fn splits_on_newlines_and_carriage_returns() {
+        assert_eq!(
+            lines(b"a\r\nbc\n10%\r20%\rdone", 100),
+            ["a", "bc", "10%", "20%", "done"]
+        );
+    }
+
+    #[test]
+    fn a_long_line_is_cut_and_the_next_one_kept() {
+        let mut input = vec![b'x'; 10_000];
+        input.extend_from_slice(b"\nnext\n");
+        let out = lines(&input, 8);
+        assert_eq!(out, ["xxxxxxxx…", "next"]);
     }
 }

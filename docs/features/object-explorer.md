@@ -116,7 +116,13 @@ Creates a table or changes an existing one, and applies the change directly.
   - Tab **Comment and options:** table comment and engine options (storage engine and collation
     on MySQL, tablespace on PostgreSQL and Oracle).
   - The generated script is shown as you edit. **Apply…** runs it after a preview;
-    **Open in editor** copies it to a SQL editor instead.
+    **Open in editor** copies it to a SQL editor instead. Once the script has run, the
+    designer reads the table back under the name the design gives it, so a renamed table
+    stays open under its new name and a new table becomes an existing one: the next Apply
+    alters it instead of creating it again.
+  - Every field and check box of a column row is named for screen readers after its header
+    and the column (for example "Nullable, column id"). Two designers open side by side keep
+    their own drop-downs and scroll positions.
 - **Notes:** the designer explains what an engine cannot express. Column comments are read
   back from the catalogue and written on every engine that keeps them: `COMMENT ON COLUMN` on
   PostgreSQL, Oracle and DuckDB, the `COMMENT` clause of the column on MySQL, and the
@@ -206,7 +212,8 @@ Steps through a stored routine line by line.
 - **How:** Specification and Body are edited side by side. Load reads a package by name, Compile
   writes it: the specification first, and when it fails the body is not sent. The log lists
   each unit and, under "Compilation errors (type, line:column, text):", the engine's errors. Sync body adds a stub for every procedure and function the specification declares
-  and the body lacks.
+  and the body lacks. On a Production connection Compile needs the acknowledgement checkbox;
+  on a read-only connection it is disabled with the reason on hover.
 - **Engines:** Oracle.
 
 ## Sequences and triggers
@@ -219,7 +226,9 @@ Steps through a stored routine line by line.
     preview. New trigger opens a trigger template for the table in a SQL editor.
   - Edit sequence reads the sequence's settings and shows its Last value; change Increment,
     Minimum, Maximum, Cache, Cycle, or type a value in Restart with. The Statement below the form
-    is the ALTER SEQUENCE with only what changed; Preview SQL runs it after confirmation.
+    is the ALTER SEQUENCE with only what changed; Preview SQL runs it after confirmation. A box
+    holding something that is not a number says "A number box holds something that is not a
+    number." instead of a statement.
   - Edit trigger opens the trigger's definition in its own tab. Save (Ctrl+S) shows the
     statements first and runs them after confirmation; a line under the toolbar says how this
     engine replaces the trigger: CREATE OR REPLACE TRIGGER on Oracle (a definition that does not

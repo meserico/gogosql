@@ -10,11 +10,13 @@ One fuzzy search over everything you can open.
 
 - **Where:** View > Open anything… (Ctrl+P).
 - **How:** type part of a name; results are labelled Tab, Command, Connection, Saved query,
-  bookmark or object. Open tabs, application commands, bookmarks, saved connections and saved
-  queries (the `.sql` files of the saved queries folder, shown by their path in it plus their
-  `-- keyword:` when they have one) match at once; the objects of every open connection are
-  searched on the servers in the background ("Searching the servers…"). Enter opens the
-  selected entry; a saved query opens in a new editor on the active connection.
+  bookmark or object. Open tabs, application commands and saved connections match at once;
+  bookmarks and saved queries (the `.sql` files of the saved queries folder, shown by their
+  path in it plus their `-- keyword:` when they have one) join as soon as they are read from
+  disk in the background; the objects of every open connection are searched on the servers in
+  the background ("Searching the servers…"), and those searches stop when the palette closes.
+  Enter opens the selected entry; a saved query opens in a new editor on the active
+  connection.
 
 ## Search in data
 
@@ -24,6 +26,11 @@ Looks for a text in every text-like column of many tables at once.
 - **How:** **Text to find**, optional **Schema (all)** and **Tables containing…** filters,
   **Match case**, then **Search**. The search runs as a cancellable task; each table with
   matches shows how many rows match, and opening it shows the table filtered to those rows.
+  Results belong to the connection they were found on: the connection cannot be changed while
+  a search runs, and choosing another one clears them. **No matches** appears only once a
+  search has finished without any. Tables whose query failed (a column type the engine cannot
+  cast, no permission) are counted and reported under the search. Closing the dialog in any
+  way stops a search still running.
 - **Notes:** needs an open connection; it runs one `LIKE` query per table, so large databases
   take time. The text is matched literally: `%`, `_` and quotes in it are escaped for the
   engine, never read as wildcards or SQL.
@@ -69,7 +76,8 @@ Revisions of a `.sql` file, kept every time it is saved and while it is edited.
 - **Where:** File > Local history (Ctrl+Alt+H), for the editor in front; also in Open anything.
 - **How:** pick a revision to see it beside the current text with the lines added and removed;
   **Copy** or **Restore into editor**. Restoring can be undone and leaves the file untouched
-  until you save. A revision is also kept while you edit, once the text has been left alone
+  until you save; the text it replaces is kept as a revision too (written in the background, a
+  failure reported in a notification). A revision is also kept while you edit, once the text has been left alone
   for 20 seconds after a change (written in the background; a text equal to the newest
   revision is not kept twice). The newest 50 revisions per file are kept in the app data.
 - **Notes:** only for scripts saved to a file.

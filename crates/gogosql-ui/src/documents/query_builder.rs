@@ -1565,7 +1565,12 @@ impl QueryBuilderDocument {
                                     egui::TextEdit::singleline(&mut output.output_alias),
                                 )
                                 .changed();
-                            changed |= ui.checkbox(&mut output.shown, "").changed();
+                            changed |= widgets::name_checkbox(
+                                ui,
+                                &mut output.shown,
+                                &t("Query_Grid_Show"),
+                            )
+                            .changed();
                             changed |= widgets::combo(
                                 ui,
                                 ("qb_agg", index),
@@ -1596,7 +1601,12 @@ impl QueryBuilderDocument {
                                     .changed();
                             });
                             ui.horizontal(|ui| {
-                                changed |= ui.checkbox(&mut output.has_filter, "").changed();
+                                changed |= widgets::name_checkbox(
+                                    ui,
+                                    &mut output.has_filter,
+                                    &t("Query_Grid_Operator"),
+                                )
+                                .changed();
                                 // Choosing a comparison is how a user says they want to filter.
                                 if widgets::combo(
                                     ui,
@@ -1635,7 +1645,9 @@ impl QueryBuilderDocument {
                                 110.0,
                                 |k| t(&k.key()),
                             );
-                            changed |= ui.checkbox(&mut output.is_or, "").changed();
+                            changed |=
+                                widgets::name_checkbox(ui, &mut output.is_or, &t("Query_Grid_Or"))
+                                    .changed();
                             ui.horizontal(|ui| {
                                 if ui
                                     .add(

@@ -43,6 +43,15 @@ impl Default for DelimitedOptions {
     }
 }
 
+/// Whether a delimited field must be quoted: it holds the separator (none when empty), the
+/// quote or a line break.
+fn needs_quotes(s: &str, separator: &str, quote: char) -> bool {
+    (!separator.is_empty() && s.contains(separator))
+        || s.contains(quote)
+        || s.contains('\n')
+        || s.contains('\r')
+}
+
 fn text_of(value: &Value, null: &str) -> String {
     full_text(value).unwrap_or_else(|| null.to_string())
 }
@@ -50,10 +59,7 @@ fn text_of(value: &Value, null: &str) -> String {
 /// Delimited text with the user's separator, quoting, header and NULL text.
 pub fn delimited(columns: &[&ResultColumn], rows: &[Vec<&Value>], o: &DelimitedOptions) -> String {
     let quote = |s: &str, is_text: bool| -> String {
-        let needs = s.contains(o.separator.as_str())
-            || s.contains(o.quote)
-            || s.contains('\n')
-            || s.contains('\r');
+        let needs = needs_quotes(s, &o.separator, o.quote);
         let wrap = match o.quote_mode {
             QuoteMode::Always => true,
             QuoteMode::Never => false,
@@ -97,24 +103,34 @@ pub fn delimited(columns: &[&ResultColumn], rows: &[Vec<&Value>], o: &DelimitedO
     out
 }
 
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+/// Text escaped for HTML, XML and SVG content and attributes, in one pass. A character XML 1.0
+/// forbids even escaped becomes U+FFFD, so the document always opens.
+pub fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c if xml_forbidden(c) => out.push('\u{FFFD}'),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// An HTML table.
 pub fn html(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
     let mut out = String::from("<table>\n  <thead>\n    <tr>");
     for c in columns {
-        out.push_str(&format!("<th>{}</th>", html_escape(&c.name)));
+        out.push_str(&format!("<th>{}</th>", xml_escape(&c.name)));
     }
     out.push_str("</tr>\n  </thead>\n  <tbody>\n");
     for row in rows {
         out.push_str("    <tr>");
         for v in row {
-            out.push_str(&format!("<td>{}</td>", html_escape(&text_of(v, ""))));
+            out.push_str(&format!("<td>{}</td>", xml_escape(&text_of(v, ""))));
         }
         out.push_str("</tr>\n");
     }
@@ -164,7 +180,7 @@ pub fn xml(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
                         gogosql_sql::dialect::hex_upper(text.as_bytes())
                     ));
                 } else {
-                    out.push_str(&format!("<{name}>{}</{name}>", html_escape(&text)));
+                    out.push_str(&format!("<{name}>{}</{name}>", xml_escape(&text)));
                 }
             }
         }
@@ -262,6 +278,69 @@ pub fn fixed_width(columns: &[&ResultColumn], rows: &[Vec<&Value>], null: &str) 
     out
 }
 
+/// Characters the text tab lays out; Copy still takes the whole text.
+pub const MAX_SHOWN_TEXT: usize = super::value_viewer::MAX_SHOWN_CHARS;
+
+/// **State** (GoF): the text of a `/*csv*/`-style hint, written on a background thread from the
+/// result (its rows shared, never copied), then shown.
+pub enum TextResult {
+    Writing(std::sync::mpsc::Receiver<String>),
+    Ready {
+        text: String,
+        /// Byte length of the part shown (all of it unless the text is longer than the cap).
+        shown: usize,
+    },
+}
+
+impl TextResult {
+    /// Starts writing `set` as `hint` asked.
+    pub fn spawn(
+        hint: FormatHint,
+        set: &gogosql_abstractions::ResultSet,
+        dialect: Option<std::sync::Arc<dyn Dialect>>,
+    ) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let columns = set.columns.clone();
+        let rows = set.rows.clone();
+        let table = set
+            .identity
+            .table_name
+            .clone()
+            .unwrap_or_else(|| "result".to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(by_hint(
+                hint,
+                &columns,
+                &rows.rows,
+                &table,
+                dialect.as_deref(),
+            ));
+        });
+        Self::Writing(rx)
+    }
+
+    /// A text already written.
+    pub fn ready(text: String) -> Self {
+        let shown = match text.char_indices().nth(MAX_SHOWN_TEXT) {
+            Some((at, _)) => at,
+            None => text.len(),
+        };
+        Self::Ready { text, shown }
+    }
+
+    /// Takes the text once the thread is done (asking for another frame until then).
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        let Self::Writing(rx) = self else { return };
+        match rx.try_recv() {
+            Ok(text) => *self = Self::ready(text),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50))
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => *self = Self::ready(String::new()),
+        }
+    }
+}
+
 /// A result written in the format a `/*hint*/` asked for.
 pub fn by_hint(
     hint: FormatHint,
@@ -278,10 +357,10 @@ pub fn by_hint(
             source_name: (!table.is_empty()).then(|| table.to_string()),
             ..Default::default()
         };
-        gogosql_transfer::copy_rows_as(id, columns, rows, &context).ok()
+        gogosql_transfer::copy_rows_as(id, columns, rows, &context)
     };
     match hint {
-        FormatHint::Csv => via_transfer("csv").unwrap_or_else(|| {
+        FormatHint::Csv => via_transfer("csv").unwrap_or_else(|_| {
             delimited(
                 &cols,
                 &refs,
@@ -292,7 +371,13 @@ pub fn by_hint(
             )
         }),
         FormatHint::Delimited => delimited(&cols, &refs, &DelimitedOptions::default()),
-        FormatHint::Json => via_transfer("json").unwrap_or_default(),
+        // No other writer for JSON: a failure is said, never an empty text.
+        FormatHint::Json => via_transfer("json").unwrap_or_else(|error| {
+            crate::i18n::tf(
+                "Results_TextFormatFailed",
+                &[&super::file_io::error_text(&error)],
+            )
+        }),
         FormatHint::Insert => super::copy::format_rows(
             super::copy::CopyFormat::SqlInsert,
             &cols,
@@ -311,6 +396,25 @@ pub fn by_hint(
 mod tests {
     use super::*;
     use gogosql_abstractions::ValueKind;
+
+    #[test]
+    fn an_empty_separator_quotes_nothing_extra() {
+        assert!(!needs_quotes("abc", "", '"'));
+        assert!(needs_quotes("a,b", ",", '"'));
+        assert!(needs_quotes("a\"b", "", '"'));
+    }
+
+    #[test]
+    fn long_text_results_show_a_capped_part() {
+        let text = "x".repeat(MAX_SHOWN_TEXT + 5);
+        match TextResult::ready(text) {
+            TextResult::Ready { text, shown } => {
+                assert_eq!(shown, MAX_SHOWN_TEXT);
+                assert_eq!(text.len(), MAX_SHOWN_TEXT + 5);
+            }
+            TextResult::Writing(_) => unreachable!(),
+        }
+    }
 
     fn col(name: &str) -> ResultColumn {
         ResultColumn {
@@ -340,6 +444,14 @@ mod tests {
         let b = Value::Int(1);
         let c = Value::Text("o'k".into());
         assert_eq!(in_list(&[&a, &b, &c], None), "(1, 'o''k')");
+    }
+
+    #[test]
+    fn escape_drops_forbidden_characters() {
+        assert_eq!(
+            xml_escape("a<b>&\"\u{1}c"),
+            "a&lt;b&gt;&amp;&quot;\u{FFFD}c"
+        );
     }
 
     #[test]

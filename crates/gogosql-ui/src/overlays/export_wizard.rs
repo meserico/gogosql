@@ -1709,7 +1709,9 @@ impl Overlay for ExportWizard {
                 name: format!("{name} ({})", session.descriptor().display_name),
                 entry,
             });
-            match store.save(&list) {
+            let saved = store.save(&list);
+            crate::admin::scheduler::saved_exports_changed();
+            match saved {
                 Ok(()) => state.notify_simple(
                     gogosql_abstractions::NotificationSeverity::Success,
                     "Export_TaskSaved",
@@ -1791,17 +1793,19 @@ fn copy_file_to_clipboard(state: &AppState, path: std::path::PathBuf) {
     let ctx = state.ctx.clone();
     let descriptor =
         BackgroundTaskDescriptor::new("Task_ReadingFile").category(BackgroundTaskCategory::Export);
-    // The handle is not kept: the work ends by itself and its failure is reported once.
-    let _ = state.spawn(descriptor, move |_, _| {
-        let bytes = crate::results::file_io::read_limited(&path, CLIPBOARD_LIMIT)?;
-        let text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-        };
-        ctx.copy_text(text);
-        ctx.request_repaint();
-        Ok(())
-    });
+    // Detached: the work ends by itself and its failure is reported once.
+    state
+        .spawn(descriptor, move |_, _| {
+            let bytes = crate::results::file_io::read_limited(&path, CLIPBOARD_LIMIT)?;
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+            };
+            ctx.copy_text(text);
+            ctx.request_repaint();
+            Ok(())
+        })
+        .detach();
 }
 
 #[cfg(test)]

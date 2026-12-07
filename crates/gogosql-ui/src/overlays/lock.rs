@@ -3,16 +3,40 @@
 use super::{Overlay, OverlayResult};
 use crate::i18n::t;
 use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets::AccentButton;
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{RichText, Ui};
+use gogosql_abstractions::BackgroundTaskDescriptor;
 
 #[derive(Default)]
 pub struct LockScreen {
     pin: String,
     wrong: u32,
     focus_done: bool,
+    /// The PIN being checked: the salted hash is slow on purpose, so it runs on the task
+    /// service while the window keeps drawing.
+    checking: Option<Pending<bool>>,
+    /// After a wrong PIN the next try waits until this input time, a little longer each time
+    /// (a deadline, never a sleep on the UI thread).
+    retry_at: f64,
+}
+
+impl LockScreen {
+    /// How long after the `wrong`-th wrong PIN the next try may be made, in seconds.
+    pub fn back_off(wrong: u32) -> f64 {
+        0.15 * f64::from(wrong.min(10))
+    }
+
+    fn check(&mut self, state: &AppState) {
+        let hash = state.settings.ext.lock_pin_hash.clone();
+        let pin = std::mem::take(&mut self.pin);
+        let task = BackgroundTaskDescriptor::new("Lock_Unlock").not_cancellable();
+        self.checking = Some(state.spawn(task, move |_, _| {
+            Ok(gogosql_persistence::verify_salted_hash(&hash, &pin))
+        }));
+    }
 }
 
 impl Overlay for LockScreen {
@@ -65,26 +89,32 @@ impl Overlay for LockScreen {
         }
         ui.add_space(10.0);
         let mut result = OverlayResult::Keep;
+        let now = ui.input(|i| i.time);
+        if let Some(outcome) = take_finished(&mut self.checking) {
+            if matches!(outcome, Ok(true)) {
+                state.send(wb(W::Unlocked));
+                result = OverlayResult::Close;
+            } else {
+                self.wrong += 1;
+                // Each wrong PIN makes the next try wait a little longer.
+                self.retry_at = now + Self::back_off(self.wrong);
+            }
+        }
+        let waiting = self.checking.is_some() || now < self.retry_at;
+        if waiting {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         ui.vertical_centered(|ui| {
-            if ui
-                .add(AccentButton::new(t("Lock_Unlock")).min_width(140.0))
-                .clicked()
-                || enter
-            {
-                if gogosql_persistence::verify_salted_hash(
-                    &state.settings.ext.lock_pin_hash,
-                    &self.pin,
-                ) {
-                    state.send(wb(W::Unlocked));
-                    result = OverlayResult::Close;
-                } else {
-                    self.wrong += 1;
-                    self.pin.clear();
-                    // Each wrong PIN makes the next try wait a little longer.
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        150 * u64::from(self.wrong.min(10)),
-                    ));
-                }
+            let unlock = ui
+                .add(
+                    AccentButton::new(t("Lock_Unlock"))
+                        .min_width(140.0)
+                        .enabled(!waiting),
+                )
+                .clicked();
+            if (unlock || enter) && !waiting && result == OverlayResult::Keep {
+                self.check(state);
             }
         });
         result

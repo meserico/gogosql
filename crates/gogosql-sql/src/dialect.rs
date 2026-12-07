@@ -73,6 +73,11 @@ pub trait Dialect: Send + Sync {
         ('"', '"')
     }
 
+    /// An expression read as text, for text tests (LIKE, contains) on a column of another type.
+    fn cast_to_text(&self, expr: &str) -> String {
+        ansi_cast_to_text(expr)
+    }
+
     /// The characters that act as wildcards inside LIKE, besides the escape character.
     fn like_wildcards(&self) -> &'static str {
         "%_"
@@ -432,6 +437,17 @@ pub trait Dialect: Send + Sync {
     fn split(&self, sql: &str) -> Vec<StatementInfo> {
         splitter::split(sql, self.splitter_options())
     }
+}
+
+/// An identifier in standard double quotes (embedded quotes doubled), used where no engine
+/// dialect is known.
+pub fn ansi_quote_identifier(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The standard cast of an expression to text, used where no engine dialect is known.
+pub fn ansi_cast_to_text(expr: &str) -> String {
+    format!("CAST({expr} AS VARCHAR(4000))")
 }
 
 pub fn append_leading_limit(sql: &mut String, placement: RowLimitPlacement, row_count: u32) {

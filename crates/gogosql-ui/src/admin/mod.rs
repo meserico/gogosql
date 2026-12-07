@@ -14,8 +14,10 @@ pub mod loader;
 pub mod multi_query;
 pub mod package_editor;
 pub mod prerequisites;
+pub mod run_log;
 pub mod scheduler;
 pub mod schema_compare;
+pub mod script_stream;
 pub mod sequence;
 pub mod terminal;
 pub mod transfer;
@@ -30,7 +32,22 @@ pub fn open_path(path: &std::path::Path) {
     } else {
         "xdg-open"
     };
-    if let Err(error) = std::process::Command::new(program).arg(path).spawn() {
-        tracing::warn!(target: "gogosql_ui", "Could not open {}: {error}", path.display());
+    match std::process::Command::new(program).arg(path).spawn() {
+        Ok(child) => reap(child),
+        Err(error) => {
+            tracing::warn!(target: "gogosql_ui", "Could not open {}: {error}", path.display());
+        }
+    }
+}
+
+/// Waits for a detached child on its own thread, so it never lingers as a zombie once it ends.
+pub fn reap(mut child: std::process::Child) {
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(target: "gogosql_ui", "Could not wait for a child process: {error}");
     }
 }

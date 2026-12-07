@@ -248,6 +248,10 @@ impl Dialect for MySqlDialect {
         "ALTER VIEW"
     }
 
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("CAST({expr} AS CHAR)")
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         match kind {
             InferredColumnType::WholeNumber => "BIGINT",

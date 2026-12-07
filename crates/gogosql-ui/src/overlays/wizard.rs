@@ -193,7 +193,9 @@ pub fn format_settings(
                         }
                         FormatSettingKind::Boolean => {
                             let mut on = setting.value.eq_ignore_ascii_case("true");
-                            if ui.checkbox(&mut on, "").changed() {
+                            if widgets::name_checkbox(ui, &mut on, &t(setting.display_name_key))
+                                .changed()
+                            {
                                 setting.value = if on { "True".into() } else { "False".into() };
                             }
                         }

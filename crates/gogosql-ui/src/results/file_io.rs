@@ -46,18 +46,30 @@ pub fn io_error_text(error: std::io::Error) -> String {
     error_text(&GgsError::from(error))
 }
 
-/// Reads a whole file, refusing one larger than `limit` with a coded error.
+/// Reads a whole file, refusing one larger than `limit` with a coded error. The read itself is
+/// bounded: a pipe or device (whose size reads as 0) or a file growing meanwhile never makes it
+/// read more than `limit + 1` bytes.
 pub fn read_limited(path: &Path, limit: u64) -> GgsResult<Vec<u8>> {
-    let len = std::fs::metadata(path)?.len();
-    if len > limit {
-        return Err(GgsError::detailed(
+    use std::io::Read;
+    let too_large = || {
+        GgsError::detailed(
             ErrorDetail::new("Error_FileTooLarge")
                 .code("GGS-GRID-0003")
                 .arg(path.display())
                 .arg(limit / (1024 * 1024)),
-        ));
+        )
+    };
+    let file = std::fs::File::open(path)?;
+    let hint = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if hint > limit {
+        return Err(too_large());
     }
-    Ok(std::fs::read(path)?)
+    let mut bytes = Vec::with_capacity(hint as usize);
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
 }
 
 /// Writes a file as a background task; the result is the path written.
@@ -193,7 +205,8 @@ pub fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
     limits.max_image_height = Some(MAX_IMAGE_SIDE);
     limits.max_alloc = Some(MAX_IMAGE_ALLOC);
     reader.limits(limits);
-    let rgba = reader.decode().ok()?.to_rgba8();
+    // Converted in place when already RGBA8: at most the decoded buffer and the texture's.
+    let rgba = reader.decode().ok()?.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Some(egui::ColorImage::from_rgba_unmultiplied(
         size,
@@ -241,6 +254,15 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_device_reporting_no_size_is_still_bounded() {
+        match read_limited(Path::new("/dev/zero"), 1024) {
+            Err(GgsError::Detailed(d)) => assert_eq!(d.code.as_deref(), Some("GGS-GRID-0003")),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

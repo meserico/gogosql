@@ -109,7 +109,9 @@ impl Rng {
     }
 }
 
-fn value_for(column: &ColumnDefinition, row: usize, rng: &mut Rng) -> Value {
+/// A value for `column` in row `row`; an integer key counts on from `key_base` (the largest key
+/// the table already holds), so generated rows never collide with existing ones.
+fn value_for(column: &ColumnDefinition, row: usize, key_base: i64, rng: &mut Rng) -> Value {
     let name = column.name.to_lowercase();
     let family = family_of(&column.type_name);
     let limit = match family {
@@ -157,7 +159,7 @@ fn value_for(column: &ColumnDefinition, row: usize, rng: &mut Rng) -> Value {
         TypeFamily::SmallInt => Value::Int(rng.below(1000) as i64),
         TypeFamily::Int | TypeFamily::BigInt => {
             if column.is_primary_key {
-                Value::Int(row as i64 + 1)
+                Value::Int(key_base.saturating_add(row as i64 + 1))
             } else {
                 Value::Int(rng.below(100_000) as i64)
             }
@@ -205,7 +207,11 @@ const PARENT_KEYS: usize = 5000;
 /// The key tuples a foreign key may point at: one `SELECT DISTINCT` over all of its referenced
 /// columns, so a composite key always gets a pair (or triple) the parent table really holds.
 /// The read stops after [`PARENT_KEYS`] rows on the driver side.
-fn parent_tuples(session: &Session, fk: &ForeignKeyDefinition) -> GgsResult<ParentKeys> {
+fn parent_tuples(
+    session: &Session,
+    fk: &ForeignKeyDefinition,
+    cancel: &CancellationToken,
+) -> GgsResult<ParentKeys> {
     let d = session.dialect();
     let columns = fk
         .referenced_columns
@@ -221,9 +227,8 @@ fn parent_tuples(session: &Session, fk: &ForeignKeyDefinition) -> GgsResult<Pare
         max_rows: PARENT_KEYS,
         ..CommandOptions::default()
     };
-    let results = session.with_connection(|c| {
-        c.run(&sql, &[], &options, &CancellationToken::none())
-            .map(|(r, _)| r)
+    let results = session.with_connection_cancellable(cancel, |c| {
+        c.run(&sql, &[], &options, cancel).map(|(r, _)| r)
     })?;
     let tuples = results
         .into_iter()
@@ -242,6 +247,60 @@ fn parent_tuples(session: &Session, fk: &ForeignKeyDefinition) -> GgsResult<Pare
     })
 }
 
+/// Whether the database fills the column itself (an identity, a computed value, or a key with
+/// a default such as a sequence): it is left out of the INSERT.
+fn filled_by_database(c: &ColumnDefinition) -> bool {
+    c.identity.is_some()
+        || c.computed_expression.is_some()
+        || (c.is_primary_key && c.default_expression.is_some())
+}
+
+/// Whether generated values of `c` count up as keys.
+fn is_counted_key(c: &ColumnDefinition) -> bool {
+    c.is_primary_key
+        && !filled_by_database(c)
+        && matches!(
+            family_of(&c.type_name),
+            TypeFamily::Int | TypeFamily::BigInt
+        )
+}
+
+/// The largest value of each counted key column (0 for an empty table), read with one
+/// `SELECT MAX(..)` per column.
+fn key_bases(
+    session: &Session,
+    def: &TableDefinition,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<(String, i64)>> {
+    let d = session.dialect();
+    let table = d.qualified_name(def.schema_name.as_deref(), &def.name);
+    let mut out = Vec::new();
+    for c in def.columns.iter().filter(|c| is_counted_key(c)) {
+        let sql = format!("SELECT MAX({}) FROM {table}", d.quote_identifier(&c.name));
+        let results = session.with_connection_cancellable(cancel, |conn| {
+            conn.run(&sql, &[], &CommandOptions::default(), cancel)
+                .map(|(r, _)| r)
+        })?;
+        let max = results
+            .into_iter()
+            .find_map(|r| match r {
+                DriverResult::Rows { rows, .. } => rows.into_iter().next(),
+                _ => None,
+            })
+            .and_then(|row| row.into_iter().next())
+            .and_then(|v| v.to_invariant_string())
+            .and_then(|v| {
+                v.trim()
+                    .split('.')
+                    .next()
+                    .and_then(|n| n.parse::<i64>().ok())
+            })
+            .unwrap_or(0);
+        out.push((c.name.clone(), max));
+    }
+    Ok(out)
+}
+
 /// The rows of a parent table one foreign key can reference.
 struct ParentKeys {
     /// The child columns, in the order of each tuple.
@@ -256,13 +315,23 @@ fn generate(
     def: &TableDefinition,
     count: usize,
     parents: &[ParentKeys],
+    key_bases: &[(String, i64)],
 ) -> Vec<String> {
     let d = dialect;
     let mut rng = Rng::new();
     let cols: Vec<&ColumnDefinition> = def
         .columns
         .iter()
-        .filter(|c| c.identity.is_none() && c.computed_expression.is_none())
+        .filter(|c| !filled_by_database(c))
+        .collect();
+    let bases: Vec<i64> = cols
+        .iter()
+        .map(|c| {
+            key_bases
+                .iter()
+                .find(|(n, _)| *n == c.name)
+                .map_or(0, |(_, b)| *b)
+        })
         .collect();
     let table = d.qualified_name(def.schema_name.as_deref(), &def.name);
     let list = cols
@@ -292,10 +361,11 @@ fn generate(
             let values = cols
                 .iter()
                 .zip(&sources)
-                .map(|(c, source)| match source {
+                .zip(&bases)
+                .map(|((c, source), base)| match source {
                     Some((k, i)) => d.format_literal(&parents[*k].tuples[picked[*k]][*i]),
                     None if c.is_nullable && rng.below(20) == 0 => "NULL".to_string(),
-                    None => d.format_literal(&value_for(c, row, &mut rng)),
+                    None => d.format_literal(&value_for(c, row, *base, &mut rng)),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -343,7 +413,7 @@ impl Overlay for FakeData {
                 );
                 return OverlayResult::Close;
             }
-            Some(Err(e)) => self.error = Some(e.to_string()),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
         ui.label(
@@ -377,16 +447,29 @@ impl Overlay for FakeData {
                     let descriptor = BackgroundTaskDescriptor::new("Admin_FakeData")
                         .category(BackgroundTaskCategory::Metadata)
                         .owner(s.id().to_string());
-                    self.loading = Some(state.spawn(descriptor, move |_, _| {
+                    self.loading = Some(state.spawn(descriptor, move |_, cancel| {
                         let def = s.table_definition(&n)?.ok_or_else(|| {
-                            GgsError::other("The table definition could not be read.")
+                            GgsError::detailed(
+                                gogosql_abstractions::ErrorDetail::new("Admin_NoTableDefinition")
+                                    .code("GGS-ADM-0101"),
+                            )
                         })?;
                         let parents = def
                             .foreign_keys
                             .iter()
-                            .map(|fk| parent_tuples(&s, fk))
+                            .map(|fk| parent_tuples(&s, fk, cancel))
                             .collect::<GgsResult<Vec<_>>>()?;
-                        Ok(generate(s.dialect().as_ref(), &def, count, &parents))
+                        let bases = key_bases(&s, &def, cancel)?;
+                        if cancel.is_cancelled() {
+                            return Err(GgsError::Cancelled);
+                        }
+                        Ok(generate(
+                            s.dialect().as_ref(),
+                            &def,
+                            count,
+                            &parents,
+                            &bases,
+                        ))
                     }));
                 }
                 if ui.button(t("Common_Cancel")).clicked() {
@@ -423,11 +506,37 @@ mod tests {
                 vec![Value::Int(2), Value::Int(20)],
             ],
         }];
-        for sql in generate(dialect.as_ref(), &def, 200, &parents) {
+        for sql in generate(dialect.as_ref(), &def, 200, &parents, &[]) {
             assert!(
                 sql.ends_with("VALUES (10, 1)") || sql.ends_with("VALUES (20, 2)"),
                 "{sql}"
             );
         }
+    }
+
+    #[test]
+    fn integer_keys_count_on_from_the_largest_existing_key() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let mut id = ColumnDefinition::new("id", "integer");
+        id.is_primary_key = true;
+        let mut serial = ColumnDefinition::new("n", "integer");
+        serial.is_primary_key = true;
+        serial.default_expression = Some("nextval('s')".into());
+        let def = TableDefinition {
+            name: "t".into(),
+            columns: vec![id, serial],
+            ..TableDefinition::default()
+        };
+        let rows = generate(dialect.as_ref(), &def, 3, &[], &[("id".into(), 41)]);
+        assert!(
+            rows[0].ends_with("(id) VALUES (42)") || rows[0].contains("VALUES (42)"),
+            "{}",
+            rows[0]
+        );
+        assert!(rows[2].contains("VALUES (44)"), "{}", rows[2]);
+        assert!(
+            !rows[0].contains("\"n\""),
+            "a key with a default is left to the database"
+        );
     }
 }

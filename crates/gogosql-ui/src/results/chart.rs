@@ -1,6 +1,6 @@
 //! Charts from a result: lines, bars (grouped or
 //! stacked), areas, pie and scatter, with the X column and the series chosen by the user, zoom
-//! and pan on the X axis, and export to SVG (written here) or PNG (a screenshot of the chart's
+//! and pan on the X axis, and export to SVG (rendered here) or PNG (a screenshot of the chart's
 //! own pixels).
 //!
 //! **Builder** + **Strategy** (GoF): the chart is first laid out into a [`Scene`] of plain shapes
@@ -9,7 +9,9 @@
 
 use super::aggregates::number;
 use super::copy::display;
+use super::text_formats::xml_escape;
 use crate::i18n::t;
+use crate::state::AppState;
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use gogosql_abstractions::{ResultColumn, Value};
@@ -66,15 +68,25 @@ pub struct ChartState {
     pub zoom: (f64, f64),
     pending_png: Option<crate::file_dialogs::PendingDialog>,
     pending_svg: Option<crate::file_dialogs::PendingDialog>,
-    png_outcome: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    /// The chart's pixels cut from the screenshot, with the path they go to: the screenshot
+    /// callback fills it and the next frame hands it to the file facade.
+    png_pixels: std::sync::Arc<parking_lot::Mutex<Option<PngCapture>>>,
     last_rect: Option<Rect>,
     pub message: Option<String>,
     /// The rows charted, projected once per version of the data (see [`show_projected`]).
     data: Option<ChartData>,
     /// The last layout and what it was made from: laid out again only when one of them changes.
     scene: Option<(SceneKey, Scene)>,
-    /// The SVG export writing in the background.
-    svg_write: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+    /// The SVG or PNG export being written, as a background task (see [`super::file_io`]).
+    write: Option<crate::tasks::Pending<std::path::PathBuf>>,
+}
+
+/// The chart's pixels from a window screenshot, unpremultiplied RGBA, and where they go.
+struct PngCapture {
+    path: std::path::PathBuf,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
 }
 
 /// Rows projected for the chart, with the version of the data they came from.
@@ -101,6 +113,32 @@ struct SceneKey {
 pub const GUESS_ROWS: usize = 20;
 
 impl ChartState {
+    /// Writes the current scene as SVG through the file facade (a Task Center task).
+    fn write_svg(&mut self, app: &AppState, path: std::path::PathBuf, surface: Color32) {
+        if let Some((_, scene)) = &self.scene {
+            let svg = to_svg(scene, surface);
+            self.write = Some(super::file_io::spawn_write_with(app, path, move || {
+                Ok(svg.into_bytes())
+            }));
+        }
+    }
+
+    /// Hands captured PNG pixels to the file facade (encoding is the build step), and shows
+    /// the outcome of a finished write.
+    fn poll_exports(&mut self, app: &AppState) {
+        if let Some(c) = self.png_pixels.lock().take() {
+            self.write = Some(super::file_io::spawn_write_with(app, c.path, move || {
+                super::file_io::encode_png(c.width, c.height, c.rgba)
+            }));
+        }
+        if let Some(written) = crate::tasks::take_finished(&mut self.write) {
+            self.message = Some(match written {
+                Ok(path) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
+                Err(e) => super::file_io::error_text(&e),
+            });
+        }
+    }
+
     /// A first guess from the columns: X is the first non-numeric column, the series every
     /// numeric one.
     pub fn guess(columns: &[ResultColumn], rows: &[Vec<Value>]) -> Self {
@@ -130,12 +168,12 @@ impl ChartState {
             zoom: (0.0, 1.0),
             pending_png: None,
             pending_svg: None,
-            png_outcome: Default::default(),
+            png_pixels: Default::default(),
             last_rect: None,
             message: None,
             data: None,
             scene: None,
-            svg_write: None,
+            write: None,
         }
     }
 
@@ -644,12 +682,6 @@ fn svg_color(c: Color32) -> String {
     }
 }
 
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
 /// Writes a scene as an SVG document.
 pub fn to_svg(scene: &Scene, background: Color32) -> String {
     let mut out = format!(
@@ -734,6 +766,7 @@ pub enum ChartEvent {
 /// so a large result is not copied on every frame.
 pub fn show_projected(
     ui: &mut Ui,
+    app: &AppState,
     state: &mut ChartState,
     version: u64,
     project: impl FnOnce() -> (Vec<ResultColumn>, Vec<Vec<Value>>),
@@ -750,7 +783,7 @@ pub fn show_projected(
             }
         }
     };
-    let event = show(ui, state, &data.columns, &data.rows);
+    let event = show(ui, app, state, &data.columns, &data.rows);
     state.data = Some(data);
     event
 }
@@ -758,6 +791,7 @@ pub fn show_projected(
 /// Draws the chart view: its bar of choices and the chart.
 fn show(
     ui: &mut Ui,
+    app: &AppState,
     state: &mut ChartState,
     columns: &[ResultColumn],
     rows: &[Vec<Value>],
@@ -888,67 +922,43 @@ fn show(
         state.zoom = (0.0, 1.0);
     }
 
-    // SVG: written straight from the scene, on a background thread.
+    // SVG: written straight from the scene, as a background task.
     if let Some(dialog) = &state.pending_svg
         && let Some(answer) = dialog.poll()
     {
         state.pending_svg = None;
-        if let Some(path) = answer
-            && let Some((_, scene)) = &state.scene
-        {
-            let svg = to_svg(scene, p.surface);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let ctx = ui.ctx().clone();
-            std::thread::spawn(move || {
-                let written = gogosql_persistence::write_atomic(&path, svg.as_bytes())
-                    .map(|()| path)
-                    .map_err(super::file_io::io_error_text);
-                let _ = tx.send(written);
-                ctx.request_repaint();
-            });
-            state.svg_write = Some(rx);
+        if let Some(path) = answer {
+            state.write_svg(app, path, p.surface);
         }
     }
-    if let Some(written) = state.svg_write.as_ref().and_then(|rx| rx.try_recv().ok()) {
-        state.svg_write = None;
-        state.message = Some(match written {
-            Ok(path) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
-            Err(e) => e,
-        });
-    }
-    // PNG: a screenshot of the window, cut to the chart.
+    // PNG: a screenshot of the window, cut to the chart; encoded and written next frame.
     if let Some(dialog) = &state.pending_png
         && let Some(answer) = dialog.poll()
     {
         state.pending_png = None;
         if let Some(path) = answer {
             let ppp = ui.ctx().pixels_per_point();
-            let outcome = state.png_outcome.clone();
+            let slot = state.png_pixels.clone();
             let ctx = ui.ctx().clone();
             ui.ctx().request_screenshot(move |image| {
                 let crop = image.region(&rect, Some(ppp));
                 let [w, h] = crop.resolution();
-                let bytes: Vec<u8> = crop
+                let rgba = crop
                     .pixels()
                     .iter()
                     .flat_map(|c| c.to_srgba_unmultiplied())
                     .collect();
-                // Encoded and written off the interface thread.
-                std::thread::spawn(move || {
-                    let saved = super::file_io::encode_png(w as u32, h as u32, bytes)
-                        .and_then(|png| Ok(gogosql_persistence::write_atomic(&path, &png)?));
-                    *outcome.lock() = Some(match saved {
-                        Ok(()) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
-                        Err(e) => super::file_io::error_text(&e),
-                    });
-                    ctx.request_repaint();
+                *slot.lock() = Some(PngCapture {
+                    path,
+                    width: w as u32,
+                    height: h as u32,
+                    rgba,
                 });
+                ctx.request_repaint();
             });
         }
     }
-    if let Some(message) = state.png_outcome.lock().take() {
-        state.message = Some(message);
-    }
+    state.poll_exports(app);
     event
 }
 
@@ -1048,5 +1058,42 @@ mod tests {
         );
         assert!(gridlines(&[Value::Float(1e18), Value::Float(1e18 + 64.0)]) <= MAX_TICKS + 5);
         assert!(gridlines(&[Value::Decimal("1e400".into()), Value::Int(1)]) <= MAX_TICKS + 5);
+    }
+
+    #[test]
+    fn captured_png_pixels_are_encoded_and_written_as_a_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+        let stores = crate::stores::Stores::open(&paths, gogosql_providers::registry());
+        let app = AppState::new(egui::Context::default(), paths, stores);
+        let mut s = ChartState::guess(&cols(), &[]);
+        let path = dir.path().join("chart.png");
+        *s.png_pixels.lock() = Some(PngCapture {
+            path: path.clone(),
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8],
+        });
+        s.poll_exports(&app);
+        assert!(s.png_pixels.lock().is_none() && s.write.is_some());
+        for _ in 0..200 {
+            s.poll_exports(&app);
+            if s.write.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(s.write.is_none(), "the write finished");
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\x89PNG"), "a PNG was written");
+        assert!(
+            s.message
+                .as_deref()
+                .is_some_and(|m| m.contains("chart.png"))
+        );
+        assert!(
+            !app.tasks.completed().is_empty(),
+            "it ran as a Task Center task"
+        );
     }
 }

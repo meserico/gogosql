@@ -12,7 +12,9 @@ be used entirely from the keyboard and with a screen reader.
 - **How:** sections in a sidebar: General, Appearance, Editor, Results, Execution, Safety by
   environment, Keyboard, Privacy and security, Work sessions, and further sections for the
   assistant, MCP, external tools and plugins. **Search settings** filters the sections and
-  highlights the matching options.
+  highlights the matching options. Changes show at once; **Cancel** puts back only what the
+  dialog changed, and **Save** writes only those settings, so a setting changed elsewhere while
+  the dialog is open (a remembered answer, the privacy toggle) is kept.
 
 ## Theme and appearance
 
@@ -135,7 +137,9 @@ reach.
   - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash and checked in constant time. It is a
     convenience lock for an unattended window, not protection of the data: a short PIN read from
     a copied settings file can be found by trying them all.
-  - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed.
+  - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed. The PIN
+    is checked in the background; after a wrong one **Unlock** stays disabled a little longer
+    each time (up to 1.5 seconds), while the window keeps drawing.
   - **Disconnect after idle** (minutes, 0 = never) closes idle connections; their tabs stay open
     and reconnect on use. A connection still running something (a query, a script, an export)
     or holding an open transaction is left open.

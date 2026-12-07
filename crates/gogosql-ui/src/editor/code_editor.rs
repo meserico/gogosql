@@ -130,7 +130,7 @@ type FindCache = (Revision, String, bool, Vec<(usize, usize)>);
 
 /// Identifies one state of the buffer: the view's revision (its own edits and the outside
 /// changes it synced) with the editor's count of outside changes not synced yet.
-type Revision = (u64, u64);
+pub type Revision = (u64, u64);
 
 struct CompletionJob {
     session: Arc<Session>,

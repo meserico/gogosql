@@ -59,6 +59,8 @@ pub struct AppState {
     pub pending_studio: Vec<Pending<crate::workbench::StudioCommand>>,
     /// Saved connections (descriptor ids) the shell is opening right now.
     pub connects_in_flight: std::collections::HashSet<uuid::Uuid>,
+    /// Saved connections whose password the shell is asking for ("Ask every time").
+    pub connects_prompting: std::collections::HashSet<uuid::Uuid>,
     /// Sessions being closed in the background: no view may pick them again.
     pub closing_sessions: std::collections::HashSet<uuid::Uuid>,
     /// Imports, exports and scripts (one service, shared by the wizards and the history).
@@ -113,6 +115,7 @@ impl AppState {
             abandoned_connects: Vec::new(),
             pending_studio: Vec::new(),
             connects_in_flight: Default::default(),
+            connects_prompting: Default::default(),
             closing_sessions: Default::default(),
             transfer: Arc::new(gogosql_transfer::TransferService::new(Arc::new(
                 gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
@@ -159,9 +162,11 @@ impl AppState {
         self.connections.find(id)
     }
 
-    /// Whether a saved connection is open or being opened by the shell.
+    /// Whether a saved connection is open or being opened by the shell (its password asked
+    /// for included).
     pub fn is_open_or_opening(&self, descriptor_id: uuid::Uuid) -> bool {
         self.connects_in_flight.contains(&descriptor_id)
+            || self.connects_prompting.contains(&descriptor_id)
             || self
                 .sessions()
                 .iter()

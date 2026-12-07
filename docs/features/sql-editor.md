@@ -69,6 +69,8 @@ error card that links back to the statement.
 - **Where:** results area under the editor; Query > Run in a new results tab.
 - **How:**
   - A `-- title: Monthly totals` comment above a statement names its result tab.
+  - A messages tab lays out only the lines in view (each on one line, the whole message on
+    hover), so a batch printing tens of thousands of messages stays smooth.
   - "Pin: keep this result on the next run" keeps a tab when the script runs again.
   - "Run in a new results tab" keeps all current tabs and adds the new results beside them.
   - An error card has "Go to the statement (line N)".
@@ -81,7 +83,8 @@ Scripts can hold placeholders that are filled in before the statement reaches th
 - **How:**
   - Recognised forms: `:name`, `?` (numbered in order), `&var` / `&&var`, `${var}`.
   - Each value is written as Text, Number, "SQL as typed" or NULL.
-  - Values are remembered for the next run.
+  - Values are remembered for the next run. Once Run is pressed they are used for that run, a
+    confirmation the connection asks for on the way included: the window is not shown twice.
 - **Notes:** placeholders inside strings, comments and quoted identifiers are left alone.
 
 ## Result format hints in comments
@@ -90,7 +93,10 @@ A comment tells the editor to show a result as text instead of a grid.
 
 - **How:** put `/*csv*/`, `/*json*/`, `/*insert*/`, `/*html*/`, `/*xml*/` or `/*text*/` right
   after SELECT or before the statement; the result opens as text in that format.
-- **Notes:** hints are read from comments only and never change what the engine runs. A
+- **Notes:** the text is written in the background; the tab shows at most the first 1,048,576
+  characters ("Showing the first … characters; Copy takes the whole text") and Copy takes all of
+  it. A `/*json*/` that cannot be written says "The text could not be written: …". Hints are read
+  from comments only and never change what the engine runs. A
   `-- chart:` comment draws a chart instead (see Charts and reports).
 
 ## Completion
@@ -106,8 +112,8 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
 
 ## Hover cards and Ctrl+click
 
-Rest the pointer on a table or view name to see its columns, types, keys and foreign keys;
-Ctrl+click opens the object.
+Rest the pointer on a table or view name to see its kind (Table, View…, in the interface's
+language), columns, types, keys and foreign keys; Ctrl+click opens the object.
 
 - **Where:** editor, while connected.
 
@@ -120,7 +126,10 @@ A statement that fails is underlined with a wavy line; the pointer over it shows
   DuckDB the line and column of its `LINE n:` caret, SQL Server the line (and the name its
   message quotes, such as `Invalid object name 'x'`), MySQL and MariaDB the `near '…' at line n`
   of a syntax error. Otherwise the whole failing statement is marked.
-- **Notes:** the underline clears on the next run or the next edit.
+- **Notes:** the underline clears on the next run or the next edit. The position is mapped back
+  to the text as typed: after parameters were replaced by their values the underline still
+  falls on the right word. A statement of an expanded SQLCMD script, or text edited while the
+  run was going, is not underlined (the error card still shows it).
 
 ## Unknown tables and columns
 
@@ -166,12 +175,18 @@ A side panel with the outline of the script and your library of saved queries.
   - Outline: the script's statements and CTEs; it follows the caret, a click jumps there.
   - Saved: `.sql` files kept in folders (`folder/name`); "Save the editor's text", "Insert at the
     caret", Delete. A `-- keyword: name` line makes the query expand from its name + Tab.
+  - Saving under a name that exists asks "Replace the saved query?" first. A name may only hold
+    plain folder and file names (no drive, `..` or `:`), so it always stays in the saved
+    queries folder; otherwise "Use a plain name, with folders separated by /" is shown.
+  - The folder is listed, and files written, read and deleted, in the background; a failure is
+    reported with code GGS-EDIT-0001.
 
 ## Database and schema switcher
 
 Change the current database or schema of the editor's connection without leaving the keyboard.
 
-- **Where:** Query > Switch database (Ctrl+9), Switch schema (Ctrl+0); editor header menu.
+- **Where:** Query > Switch database (Ctrl+9 by default), Switch schema (Ctrl+0 by default);
+  editor header menu. The menu shows the shortcut as set in Preferences > Keyboard.
 - **Notes:** an engine that cannot switch on an open session says so.
 
 ## Editing aids

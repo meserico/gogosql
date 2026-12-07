@@ -589,6 +589,12 @@ pub fn checkbox(ui: &mut Ui, value: &mut bool, label: impl Into<String>) -> Resp
     ui.checkbox(value, label.into())
 }
 
+/// A check box whose caption is drawn elsewhere (a grid column, a row beside it): no visible
+/// text, `name` as its accessible name.
+pub fn name_checkbox(ui: &mut Ui, value: &mut bool, name: &str) -> Response {
+    name_field(ui.checkbox(value, ""), name)
+}
+
 /// A horizontal hairline in the border colour.
 pub fn hairline(ui: &mut Ui) {
     let p = Palette::of(ui.ctx());

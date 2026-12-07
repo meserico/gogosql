@@ -22,8 +22,13 @@ pub struct Diagnostic {
 /// whole statement when the engine gave no position (`offset` at the statement's start) or one
 /// outside it.
 pub fn error_span(text: &str, statement: (usize, usize), offset: Option<usize>) -> (usize, usize) {
-    let (start, end) = (statement.0.min(text.len()), statement.1.min(text.len()));
-    let Some(at) = offset.filter(|o| *o > start && *o < end && text.is_char_boundary(*o)) else {
+    // Every bound lands on a character boundary, so no slice below can split a character.
+    let end = text.floor_char_boundary(statement.1.min(text.len()));
+    let start = text.floor_char_boundary(statement.0.min(end));
+    let Some(at) = offset
+        .map(|o| text.floor_char_boundary(o.min(text.len())))
+        .filter(|o| *o > start && *o < end)
+    else {
         return (start, end);
     };
     let rest = &text[at..end];
@@ -58,6 +63,14 @@ mod error_span_tests {
         assert_eq!(error_span(text, statement, None), statement);
         assert_eq!(error_span(text, statement, Some(10)), statement);
         assert_eq!(error_span(text, statement, Some(99)), statement);
+        // Bounds inside a multi-byte character are floored, never sliced through.
+        let wide = "SELECT 'èè' FROM nope";
+        let inside = wide.find('è').unwrap() + 1;
+        assert_eq!(error_span(wide, (0, inside), Some(3)), (3, 6));
+        assert_eq!(
+            error_span(wide, (0, wide.len()), Some(inside)).0,
+            inside - 1
+        );
         // A quoted name and a punctuation mark.
         let text = "SELECT \"a b\" , ;";
         assert_eq!(error_span(text, (0, text.len()), Some(7)), (7, 12));

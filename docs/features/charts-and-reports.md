@@ -13,7 +13,7 @@ Any result can be drawn as a chart.
   - Kinds: Lines, Bars (grouped or Stacked), Area, Pie, Scatter.
   - Choose the X column and one or more numeric series.
   - Zoom and pan on the X axis; Reset zoom.
-  - Export as PNG or Export as SVG (written in the background).
+  - Export as PNG or Export as SVG (written as a background task shown in the Task Center).
 - **Notes:** at least one numeric series is needed. The chart is laid out again only when its
   rows, kind, axes, zoom or size change.
 
@@ -61,7 +61,10 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
   dashboard lists the dashboards folder each time the menu opens).
 - **How:**
   - Add tile / Edit tile / Remove tile; each tile has a title, SQL, a view, a Connection (its own
-    or the dashboard's) and can be Full width.
+    or the dashboard's) and can be Full width. A tile pinned to a connection runs only there:
+    when that connection is not open it says "This tile runs on <name>, which is not connected"
+    and never falls back to another one.
+  - A table tile shows its first 200 rows.
   - Refresh: By hand or every N seconds; Pause / Resume.
   - A single-value tile keeps its recent values and draws them as a sparkline, which makes it a
     live monitor.

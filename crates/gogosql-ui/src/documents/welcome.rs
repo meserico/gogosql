@@ -152,7 +152,7 @@ impl Document for WelcomeDocument {
                                             |ui| {
                                                 ui.label(
                                                     widgets::shortcut_text(&gestures::text(
-                                                        &shortcut,
+                                                        &gestures::effective(&shortcut),
                                                     ))
                                                     .color(p.foreground.gamma_multiply(0.85)),
                                                 );

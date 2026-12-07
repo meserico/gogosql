@@ -13,6 +13,8 @@ const MARKERS: [&str; 6] = [
     "named(",
     "accessible_name(",
 ];
+/// The markers that wrap the widget, so they come before it.
+const WRAPPERS: [&str; 2] = ["name_field(", "named("];
 const NEEDLE: &str = "ComboBox::from_id_salt(";
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -73,8 +75,11 @@ fn unnamed(needles: &[&str], scope: &[&str]) -> Vec<String> {
                     .map_or(src.len(), |(i, _)| end + i);
                 // From four lines before (a field wrapped in `named(ui.add(..))`).
                 let start = src[..at].rmatch_indices('\n').nth(4).map_or(0, |(i, _)| i);
-                let span = &src[start..tail_end];
-                if !MARKERS.iter().any(|m| span.contains(m)) {
+                // After the widget, any marker names it; before it, only a call that wraps it
+                // (a `name_combo` there belongs to the widget before).
+                let named_after = MARKERS.iter().any(|m| src[at..tail_end].contains(m));
+                let named_before = WRAPPERS.iter().any(|m| src[start..at].contains(m));
+                if !named_after && !named_before {
                     let line = src[..at].lines().count();
                     unnamed.push(format!(
                         "{}:{line}",
@@ -132,6 +137,46 @@ fn every_slider_has_an_accessible_name() {
     assert!(
         unnamed.is_empty(),
         "Slider without an accessible name (wrap it in widgets::name_field): {unnamed:#?}"
+    );
+}
+
+/// A check box drawn with an empty caption (its text sits in another column) has no name of its
+/// own: `widgets::name_checkbox` (or `widgets::name_field` around it) gives it one.
+#[test]
+fn every_check_box_has_an_accessible_name() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    // The documents are checked too: their check boxes sit in grids with no visible label.
+    for part in FIELD_SCOPE.iter().chain(&["documents"]) {
+        let path = root.join(part);
+        if path.is_dir() {
+            rust_files(&path, &mut files);
+        } else {
+            files.push(path);
+        }
+    }
+    let mut unnamed = Vec::new();
+    for file in files {
+        let src = std::fs::read_to_string(&file).expect("readable source");
+        for (at, _) in src.match_indices(".checkbox(") {
+            let end = statement_end(src.as_bytes(), at + ".checkbox(".len() - 1);
+            let call = &src[at..end.min(src.len())];
+            let args = call.split_once('(').map_or("", |(_, a)| a);
+            // Named where it is built: wrapped in `name_field(..)` on its line or the one before.
+            let before = src[..at].rmatch_indices('\n').nth(1).map_or(0, |(i, _)| i);
+            let named = src[before..at].contains("name_field(");
+            if !named && (args.contains(", \"\")") || args.trim_end().ends_with(", \"\"")) {
+                let line = src[..at].lines().count();
+                unnamed.push(format!(
+                    "{}:{line}",
+                    file.strip_prefix(&root).unwrap_or(&file).display()
+                ));
+            }
+        }
+    }
+    assert!(
+        unnamed.is_empty(),
+        "Check box without a caption or accessible name (use widgets::name_checkbox): {unnamed:#?}"
     );
 }
 

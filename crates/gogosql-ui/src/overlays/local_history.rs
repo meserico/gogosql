@@ -11,6 +11,7 @@ use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{RichText, Ui};
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor};
 use gogosql_persistence::Revision;
 use std::path::PathBuf;
 
@@ -25,23 +26,36 @@ pub struct LocalHistory {
     changes: (usize, usize),
     /// The selected revision, read on a background task.
     reading: Option<Pending<Vec<u8>>>,
+    /// The list of revisions, read on a background task when the dialog opens.
+    listing: Option<Pending<Vec<Revision>>>,
 }
 
 impl LocalHistory {
     pub fn new(state: &AppState, document: DocumentId, path: PathBuf, current: String) -> Self {
-        let revisions = state.stores.local_history.revisions(&path);
-        let mut me = Self {
+        let store = state.stores.local_history.clone();
+        let file = path.clone();
+        let task = BackgroundTaskDescriptor::new("LocalHistory_Title")
+            .category(BackgroundTaskCategory::General);
+        let listing = state.spawn(task, move |_, _| Ok(store.revisions(&file)));
+        Self {
             document,
             path,
             current,
-            revisions,
+            revisions: Vec::new(),
             selected: None,
             text: String::new(),
             changes: (0, 0),
             reading: None,
-        };
-        me.select(state, 0);
-        me
+            listing: Some(listing),
+        }
+    }
+
+    /// Takes the list of revisions once read, and shows the newest.
+    fn poll_listing(&mut self, state: &AppState) {
+        if let Some(listed) = take_finished(&mut self.listing) {
+            self.revisions = listed.unwrap_or_default();
+            self.select(state, 0);
+        }
     }
 
     fn select(&mut self, state: &AppState, index: usize) {
@@ -101,7 +115,12 @@ impl Overlay for LocalHistory {
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        self.poll_listing(state);
         self.poll_reading();
+        if self.listing.is_some() || self.reading.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         ui.label(
@@ -115,7 +134,9 @@ impl Overlay for LocalHistory {
                 .color(p.muted),
         );
         ui.add_space(8.0);
-        if self.revisions.is_empty() {
+        if self.listing.is_some() {
+            widgets::placeholder(ui, t("Metadata_Loading"));
+        } else if self.revisions.is_empty() {
             ui.label(RichText::new(t("LocalHistory_Empty")).color(p.muted));
         }
         let mut chosen = None;
@@ -178,8 +199,15 @@ impl Overlay for LocalHistory {
                     )
                     .clicked()
                 {
-                    // The text being replaced is kept too, so a restore can be undone from here.
-                    let _ = state.stores.local_history.add(&self.path, &self.current);
+                    // The text being replaced is kept too, so a restore can be undone from here;
+                    // written off the UI thread, and a failure is reported by the task service.
+                    let store = state.stores.local_history.clone();
+                    let path = self.path.clone();
+                    let current = self.current.clone();
+                    let task = BackgroundTaskDescriptor::new("LocalHistory_Restore")
+                        .category(BackgroundTaskCategory::General)
+                        .not_cancellable();
+                    let _kept = state.spawn(task, move |_, _| store.add(&path, &current));
                     state.send(wb(W::ReplaceEditorText(self.document, self.text.clone())));
                     result = OverlayResult::Close;
                 }

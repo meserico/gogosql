@@ -1705,7 +1705,11 @@ impl ImportWizard {
                         );
                         ui.end_row();
                         for (index, mapping) in self.model.mappings.iter_mut().enumerate() {
-                            ui.checkbox(&mut mapping.is_included, "");
+                            widgets::name_checkbox(
+                                ui,
+                                &mut mapping.is_included,
+                                &mapping.source_column,
+                            );
                             ui.vertical(|ui| {
                                 ui.label(&mapping.source_column);
                                 ui.label(

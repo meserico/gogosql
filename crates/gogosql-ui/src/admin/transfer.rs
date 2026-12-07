@@ -7,6 +7,7 @@
 //! connection or schema of the explorer) open the dialog with that target chosen: see
 //! [`table_drop_target`].
 
+use super::run_log::RunLog;
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::overlays::{Overlay, OverlayResult};
@@ -24,6 +25,15 @@ use gogosql_transfer::db_copy::{self, CopyOptions, TableMap, TargetMode};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
+/// The statements shown for the selected table, rebuilt only when the target, the table, its
+/// mapping or the mode changes.
+struct DdlPreview {
+    target: uuid::Uuid,
+    mode: TargetMode,
+    map: TableMap,
+    text: String,
+}
+
 pub struct TransferData {
     source: Arc<Session>,
     nodes: Vec<MetadataNode>,
@@ -33,7 +43,9 @@ pub struct TransferData {
     loading: Option<Pending<Vec<TableMap>>>,
     maps: Vec<TableMap>,
     selected: usize,
-    log: Arc<Mutex<Vec<String>>>,
+    log: Arc<Mutex<RunLog>>,
+    /// The DDL preview of the selected table, with what it was generated from.
+    ddl: Option<DdlPreview>,
     running: Option<Pending<u64>>,
     done: Option<Result<u64, String>>,
     acknowledged: bool,
@@ -159,7 +171,8 @@ impl TransferData {
             loading: None,
             maps: Vec::new(),
             selected: 0,
-            log: Arc::new(Mutex::new(Vec::new())),
+            log: Arc::new(Mutex::new(RunLog::default())),
+            ddl: None,
             running: None,
             done: None,
             acknowledged: false,
@@ -189,9 +202,12 @@ impl TransferData {
             .category(BackgroundTaskCategory::Metadata)
             .owner(source.id().to_string());
         self.maps.clear();
-        self.loading = Some(state.spawn(descriptor, move |_, _| {
+        self.loading = Some(state.spawn(descriptor, move |_, cancel| {
             let mut maps = Vec::new();
             for n in &nodes {
+                if cancel.is_cancelled() {
+                    return Err(gogosql_abstractions::GgsError::Cancelled);
+                }
                 if let Some(def) = source.table_definition(n)? {
                     maps.push(db_copy::plan_table(n, def, se, te, schema.clone()));
                 }
@@ -214,30 +230,34 @@ impl TransferData {
         self.running = Some(state.spawn(descriptor, move |_, cancel| {
             let mut total = 0u64;
             for map in &maps {
-                log.lock()
-                    .push(format!("→ {} → {}", map.source.name, map.target_name));
+                log.lock().push(
+                    true,
+                    &format!("→ {} → {}", map.source.name, map.target_name),
+                );
                 ctx.request_repaint();
                 let log2 = log.clone();
                 let ctx2 = ctx.clone();
                 let name = map.target_name.clone();
                 let n = db_copy::copy_table(&source, &target, map, &options, cancel, &mut |w| {
-                    let mut l = log2.lock();
-                    let line = format!("   {name}: {w}");
-                    if l.last()
-                        .is_some_and(|x| x.starts_with(&format!("   {name}: ")))
-                    {
-                        l.pop();
-                    }
-                    l.push(line);
+                    log2.lock()
+                        .push_progress(&format!("   {name}: "), format!("   {name}: {w}"));
                     ctx2.request_repaint();
                 });
                 match n {
                     Ok(n) => {
                         total += n;
-                        log.lock().push(format!("✓ {} ({n})", map.target_name));
+                        log.lock()
+                            .push(true, &format!("✓ {} ({n})", map.target_name));
                     }
                     Err(e) => {
-                        log.lock().push(format!("✗ {}: {e}", map.target_name));
+                        log.lock().push(
+                            false,
+                            &format!(
+                                "✗ {}: {}",
+                                map.target_name,
+                                crate::results::file_io::error_text(&e)
+                            ),
+                        );
                         return Err(e);
                     }
                 }
@@ -456,9 +476,22 @@ impl Overlay for TransferData {
                 }
             });
             if let (Some(target), Some(m)) = (&target, self.maps.get(self.selected)) {
-                let ddl = db_copy::prepare_statements(target, m, self.options.mode).join(";\n");
+                let mode = self.options.mode;
+                let stale = self
+                    .ddl
+                    .as_ref()
+                    .is_none_or(|d| d.target != target.id() || d.mode != mode || d.map != *m);
+                if stale {
+                    self.ddl = Some(DdlPreview {
+                        target: target.id(),
+                        mode,
+                        map: m.clone(),
+                        text: db_copy::prepare_statements(target, m, mode).join(";\n"),
+                    });
+                }
+                let ddl = self.ddl.as_ref().map_or("", |d| d.text.as_str());
                 if !ddl.is_empty() {
-                    let mut shown: &str = &ddl;
+                    let mut shown: &str = ddl;
                     crate::widgets::name_field(
                         ui.add(
                             egui::TextEdit::multiline(&mut shown)
@@ -477,20 +510,7 @@ impl Overlay for TransferData {
             });
         }
 
-        {
-            let log = self.log.lock();
-            if !log.is_empty() {
-                egui::ScrollArea::vertical()
-                    .id_salt("transfer_log")
-                    .max_height(140.0)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for l in log.iter() {
-                            ui.label(RichText::new(l).monospace().size(11.5));
-                        }
-                    });
-            }
-        }
+        RunLog::show_shared(&self.log, ui, "transfer_log", 140.0);
         if self.running.is_some() {
             widgets::indeterminate_bar(ui, ui.available_width(), 4.0);
             ui.ctx()

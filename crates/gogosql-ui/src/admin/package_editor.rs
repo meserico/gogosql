@@ -31,6 +31,10 @@ pub struct PackageEditor {
     error: Option<String>,
     /// Read the package's source on the first frame (opened on an existing package).
     autoload: bool,
+    /// How many declared routines the body lacks; recounted only after spec or body changed.
+    missing: Option<usize>,
+    /// The user confirmed compiling on a Production connection.
+    acknowledged: bool,
 }
 
 impl PackageEditor {
@@ -58,6 +62,8 @@ impl PackageEditor {
             log: Vec::new(),
             error: None,
             autoload: false,
+            missing: None,
+            acknowledged: false,
         }
     }
 
@@ -81,35 +87,38 @@ impl PackageEditor {
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
         self.error = None;
-        self.loading = Some(state.spawn(descriptor, move |_, _| -> GgsResult<Source> {
-            let (_, rows) = session.with_connection(|c| c.query(&sql, &[]))?;
-            let mut spec = String::new();
-            let mut body = String::new();
-            for row in rows {
-                let kind = row
-                    .first()
-                    .and_then(|v| v.to_invariant_string())
-                    .unwrap_or_default();
-                let text = row
-                    .get(1)
-                    .and_then(|v| v.to_invariant_string())
-                    .unwrap_or_default();
-                if kind.eq_ignore_ascii_case("PACKAGE") {
-                    spec.push_str(&text);
-                } else {
-                    body.push_str(&text);
+        self.loading = Some(
+            state.spawn(descriptor, move |_, cancel| -> GgsResult<Source> {
+                let (_, rows) =
+                    session.with_connection_cancellable(cancel, |c| c.query(&sql, &[]))?;
+                let mut spec = String::new();
+                let mut body = String::new();
+                for row in rows {
+                    let kind = row
+                        .first()
+                        .and_then(|v| v.to_invariant_string())
+                        .unwrap_or_default();
+                    let text = row
+                        .get(1)
+                        .and_then(|v| v.to_invariant_string())
+                        .unwrap_or_default();
+                    if kind.eq_ignore_ascii_case("PACKAGE") {
+                        spec.push_str(&text);
+                    } else {
+                        body.push_str(&text);
+                    }
                 }
-            }
-            // ALL_SOURCE starts at "PACKAGE name": the CREATE OR REPLACE is the editor's.
-            let wrap = |text: String| {
-                if text.trim().is_empty() {
-                    String::new()
-                } else {
-                    format!("CREATE OR REPLACE {}", text.trim_end())
-                }
-            };
-            Ok((wrap(spec), wrap(body)))
-        }));
+                // ALL_SOURCE starts at "PACKAGE name": the CREATE OR REPLACE is the editor's.
+                let wrap = |text: String| {
+                    if text.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("CREATE OR REPLACE {}", text.trim_end())
+                    }
+                };
+                Ok((wrap(spec), wrap(body)))
+            }),
+        );
     }
 
     fn compile(&mut self, state: &AppState) {
@@ -127,15 +136,18 @@ impl PackageEditor {
         let body_skipped = t("Package_BodySkipped");
         let errors_header = t("Package_CompileErrors");
         self.log.clear();
-        self.compiling = Some(state.spawn(descriptor, move |_, _| {
+        self.compiling = Some(state.spawn(descriptor, move |_, cancel| {
             let mut log = Vec::new();
-            session.with_connection(|c| {
+            session.with_connection_cancellable(cancel, |c| {
                 for (index, part) in parts.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        return Err(gogosql_abstractions::GgsError::Cancelled);
+                    }
                     // PL/SQL is sent whole: the trailing semicolon belongs to the unit.
                     match c.execute(part, &[]) {
                         Ok(_) => log.push(format!("✓ {}", part.lines().next().unwrap_or(""))),
                         Err(e) => {
-                            log.push(format!("✗ {e}"));
+                            log.push(format!("✗ {}", crate::results::file_io::error_text(&e)));
                             // The body depends on the specification: compiling it after a
                             // failure only adds a confusing dependent error.
                             if index + 1 < parts.len() {
@@ -189,14 +201,17 @@ impl Overlay for PackageEditor {
                 } else {
                     self.spec = spec;
                     self.body = body;
+                    self.missing = None;
                 }
             }
-            Some(Err(e)) => self.error = Some(e.to_string()),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
         match take_finished(&mut self.compiling) {
             Some(Ok(log)) => self.log = log,
-            Some(Err(e)) => self.log = vec![format!("✗ {e}")],
+            Some(Err(e)) => {
+                self.log = vec![format!("✗ {}", crate::results::file_io::error_text(&e))]
+            }
             None => {}
         }
         if self.loading.is_some() || self.compiling.is_some() {
@@ -223,7 +238,10 @@ impl Overlay for PackageEditor {
             {
                 self.load(state);
             }
-            let missing = gogosql_sql::package_sync::missing(&self.spec, &self.body).len();
+            let (spec, body) = (&self.spec, &self.body);
+            let missing = *self
+                .missing
+                .get_or_insert_with(|| gogosql_sql::package_sync::missing(spec, body).len());
             if ui
                 .add_enabled(
                     missing > 0 || self.body.trim().is_empty(),
@@ -237,6 +255,7 @@ impl Overlay for PackageEditor {
                     .dialect()
                     .qualified_name(self.schema.as_deref(), self.name.trim());
                 self.body = gogosql_sql::package_sync::sync_body(&name, &self.spec, &self.body);
+                self.missing = None;
             }
             if self.loading.is_some() || self.compiling.is_some() {
                 ui.spinner();
@@ -245,6 +264,7 @@ impl Overlay for PackageEditor {
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(p.danger));
         }
+        let mut edited = false;
         ui.columns(2, |cols| {
             for (col, (title, text)) in cols.iter_mut().zip([
                 (t("Package_Spec"), &mut self.spec),
@@ -255,7 +275,7 @@ impl Overlay for PackageEditor {
                     .id_salt(format!("package_{title}"))
                     .max_height(420.0)
                     .show(col, |ui| {
-                        crate::widgets::name_field(
+                        edited |= crate::widgets::name_field(
                             ui.add(
                                 egui::TextEdit::multiline(text)
                                     .code_editor()
@@ -263,10 +283,20 @@ impl Overlay for PackageEditor {
                                     .desired_width(f32::INFINITY),
                             ),
                             &title,
-                        );
+                        )
+                        .changed();
                     });
             }
         });
+        if edited {
+            self.missing = None;
+        }
+        // Compiling replaces the package: on Production it asks first, as every change does.
+        let production = self.session.descriptor().environment
+            == gogosql_abstractions::ConnectionEnvironment::Production;
+        if production {
+            ui.checkbox(&mut self.acknowledged, t("Admin_ProductionAck"));
+        }
         if !self.log.is_empty() {
             egui::ScrollArea::vertical()
                 .id_salt("package_log")
@@ -286,15 +316,22 @@ impl Overlay for PackageEditor {
             egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let can = self.compiling.is_none() && !self.session.descriptor().is_read_only;
-                if ui
-                    .add(
-                        AccentButton::new(t("Package_Compile"))
-                            .icon(icons::PLAY)
-                            .enabled(can),
-                    )
-                    .clicked()
-                {
+                let read_only = self.session.descriptor().is_read_only;
+                let can =
+                    self.compiling.is_none() && !read_only && (!production || self.acknowledged);
+                let compile = ui.add(
+                    AccentButton::new(t("Package_Compile"))
+                        .icon(icons::PLAY)
+                        .enabled(can),
+                );
+                let compile = if read_only {
+                    compile.on_disabled_hover_text(t("Admin_ReadOnlyBlocked"))
+                } else if production && !self.acknowledged {
+                    compile.on_disabled_hover_text(t("Admin_ProductionAck"))
+                } else {
+                    compile
+                };
+                if compile.clicked() {
                     self.compile(state);
                 }
                 if ui.button(t("Common_Close")).clicked() {

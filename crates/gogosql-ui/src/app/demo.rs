@@ -162,6 +162,7 @@ impl Demo {
                 Self::node(&session, "orders").map(|node| AppCommand::OpenTableDesigner {
                     session: session.clone(),
                     node,
+                    tab: crate::documents::table_designer::DesignerTab::Structure,
                 })
             }
             "view" => {

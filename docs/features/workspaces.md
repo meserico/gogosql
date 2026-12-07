@@ -82,7 +82,8 @@ The start screen and the place where sessions are managed.
   Don't connect).
 - **How:** when the session you open used connections that are not open, GoGoSql asks:
   **Reconnect all**, **Reconnect selected** (tick the ones you want) or **Don't connect**.
-  **Remember my answer** stores the choice in the preference above.
+  **Remember my answer** stores the choice in the preference above; a remembered answer is all
+  or none, so **Reconnect selected** is disabled while the box is ticked.
 
 ## Unsaved work
 

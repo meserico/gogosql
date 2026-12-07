@@ -38,6 +38,25 @@ pub struct SequenceEditor {
     /// Edit mode: the value the sequence restarts at (empty: no restart).
     restart: String,
     existing: Option<Existing>,
+    /// The statement as built from the form, with the inputs it was built from.
+    preview: Option<(PreviewKey, Preview)>,
+}
+
+/// What the statement is built from.
+#[derive(PartialEq)]
+struct PreviewKey {
+    spec: SequenceSpec,
+    boxes: [String; 4],
+    loaded: bool,
+}
+
+/// The statement the form makes.
+enum Preview {
+    /// A number box holds something that is not a number.
+    Invalid,
+    /// Nothing to run: the engine cannot, or nothing changed.
+    Nothing,
+    Sql(String),
 }
 
 /// An optional number typed in a box: empty is none, anything unreadable is an error.
@@ -68,6 +87,7 @@ impl SequenceEditor {
             cache: String::new(),
             restart: String::new(),
             existing: None,
+            preview: None,
         }
     }
 
@@ -117,6 +137,31 @@ impl SequenceEditor {
         Some(spec)
     }
 
+    /// The statement, rebuilt only when the form changed.
+    fn refresh_preview(&mut self) {
+        let key = PreviewKey {
+            spec: self.spec.clone(),
+            boxes: [
+                self.min.clone(),
+                self.max.clone(),
+                self.cache.clone(),
+                self.restart.clone(),
+            ],
+            loaded: self.existing.as_ref().is_some_and(|e| e.original.is_some()),
+        };
+        if self.preview.as_ref().is_some_and(|(at, _)| *at == key) {
+            return;
+        }
+        let invalid =
+            self.typed().is_none() || (self.existing.is_some() && optional(&self.restart).is_err());
+        let preview = if invalid {
+            Preview::Invalid
+        } else {
+            self.sql().map_or(Preview::Nothing, Preview::Sql)
+        };
+        self.preview = Some((key, preview));
+    }
+
     fn sql(&self) -> Option<String> {
         let spec = self.typed()?;
         let admin = self.session.provider().admin();
@@ -151,8 +196,9 @@ impl SequenceEditor {
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
-        existing.loading = Some(state.spawn(descriptor, move |_, _| {
-            let (_, rows) = session.with_connection(|c| c.query(&query, &[]))?;
+        existing.loading = Some(state.spawn(descriptor, move |_, cancel| {
+            let (_, rows) =
+                session.with_connection_cancellable(cancel, |c| c.query(&query, &[]))?;
             let row: Vec<Option<String>> = rows
                 .first()
                 .map(|r| r.iter().map(|v| v.to_invariant_string()).collect())
@@ -296,19 +342,24 @@ impl Overlay for SequenceEditor {
                 }
             });
         ui.add_space(8.0);
-        let sql = self.sql();
+        self.refresh_preview();
+        let preview = self.preview.as_ref().map(|(_, p)| p);
+        let sql = match preview {
+            Some(Preview::Sql(sql)) => Some(sql.as_str()),
+            _ => None,
+        };
         ui.label(
             RichText::new(t("Sequence_Statement"))
                 .size(12.0)
                 .color(p.muted),
         );
-        let mut preview: &str = sql.as_deref().unwrap_or("");
+        let mut shown: &str = sql.unwrap_or("");
         if sql.is_none() {
             ui.label(
-                RichText::new(if editing {
-                    t("Sequence_NoChanges")
-                } else {
-                    t("Admin_NotSupported")
+                RichText::new(match preview {
+                    Some(Preview::Invalid) => t("Sequence_InvalidNumber"),
+                    _ if editing => t("Sequence_NoChanges"),
+                    _ => t("Admin_NotSupported"),
                 })
                 .size(12.0)
                 .color(p.muted),
@@ -316,7 +367,7 @@ impl Overlay for SequenceEditor {
         } else {
             crate::widgets::name_field(
                 ui.add(
-                    egui::TextEdit::multiline(&mut preview)
+                    egui::TextEdit::multiline(&mut shown)
                         .code_editor()
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
@@ -334,7 +385,9 @@ impl Overlay for SequenceEditor {
                     .clicked()
                     && let Some(sql) = sql
                 {
-                    state.send(ApplySql::new(self.session.clone(), title.clone(), sql).boxed());
+                    state.send(
+                        ApplySql::new(self.session.clone(), title.clone(), sql.to_string()).boxed(),
+                    );
                     result = OverlayResult::Close;
                 }
                 if ui.button(t("Common_Cancel")).clicked() {

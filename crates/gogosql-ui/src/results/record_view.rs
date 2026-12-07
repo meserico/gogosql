@@ -87,11 +87,9 @@ impl ResultGrid {
                     .column(Column::initial(200.0).resizable(true).clip(true))
                     .column(Column::remainder())
                     .body(|mut body| {
-                        for c in visible {
+                        for &c in visible.iter() {
                             let column = &columns[c];
-                            let writable = editable
-                                && self.result.identity.writable_ordinals.contains(&c)
-                                && !self.deleted.contains(&row);
+                            let writable = editable && self.can_edit_cell(row, c);
                             let value = self.value(row, c);
                             let changed =
                                 self.changes.get(&row).is_some_and(|m| m.contains_key(&c));
@@ -119,9 +117,19 @@ impl ResultGrid {
                                     let shown = self.cell_text(row, c);
                                     if writable {
                                         let id = self.id.with(("rec", row, c));
+                                        // The full text is written only once the field has
+                                        // focus (as the grid's editor does); until then a short
+                                        // preview, so a large value is not formatted per frame.
+                                        let focused = ui.memory(|m| m.has_focus(id.with("edit")));
                                         let mut text = ui.data_mut(|d| {
                                             d.get_temp::<String>(id).unwrap_or_else(|| {
-                                                full_text(value).unwrap_or_default()
+                                                if focused {
+                                                    let full = full_text(value).unwrap_or_default();
+                                                    d.insert_temp(id, full.clone());
+                                                    full
+                                                } else {
+                                                    preview(value)
+                                                }
                                             })
                                         });
                                         let r = crate::widgets::name_field(
@@ -157,9 +165,7 @@ impl ResultGrid {
                                             (Value::Null, None) => {
                                                 (t("Results_NullValue"), p.null_text)
                                             }
-                                            (v, None) => {
-                                                (full_text(v).unwrap_or_default(), p.foreground)
-                                            }
+                                            (v, None) => (preview(v), p.foreground),
                                         };
                                         ui.add(
                                             egui::Label::new(RichText::new(text).color(color))
@@ -175,5 +181,39 @@ impl ResultGrid {
         if let Some((c, text)) = commit {
             self.commit_edit(row, c, &text);
         }
+    }
+}
+
+/// Characters a field shows before it is edited: a single line never needs more.
+const PREVIEW_CHARS: usize = 512;
+
+/// A value's text cut to [`PREVIEW_CHARS`] (blobs as their short hex), for a field not being
+/// edited.
+fn preview(value: &Value) -> String {
+    let cut = |text: &str| {
+        text.char_indices()
+            .nth(PREVIEW_CHARS)
+            .map(|(at, _)| format!("{}…", &text[..at]))
+    };
+    match value {
+        // Borrowed: a long text is never copied whole.
+        Value::Text(s) => cut(s).unwrap_or_else(|| s.clone()),
+        v => {
+            let text = super::copy::display(v);
+            cut(&text).unwrap_or(text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn previews_are_short() {
+        let long = Value::Text("é".repeat(10_000));
+        assert_eq!(preview(&long).chars().count(), PREVIEW_CHARS + 1);
+        assert_eq!(preview(&Value::Text("ab".into())), "ab");
+        assert!(preview(&Value::Bytes(vec![1; 10_000])).len() < 200);
     }
 }

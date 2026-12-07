@@ -202,9 +202,11 @@ pub enum AppCommand {
     CopyToClipboard(String),
 
     // ---- phase 2 (routed to crate::phase2) ---------------------------------------------------
+    /// Designs an existing table, opened on `tab`.
     OpenTableDesigner {
         session: Arc<Session>,
         node: MetadataNode,
+        tab: crate::documents::table_designer::DesignerTab,
     },
     NewTable {
         session: Arc<Session>,

@@ -17,10 +17,16 @@ use gogosql_abstractions::UserSettings;
 /// Where the last section and size are kept between openings (egui memory, persisted).
 const MEMORY: &str = "preferences_dialog";
 
+/// **Memento** (GoF): `original` is the settings as the dialog found them and `previewed` what
+/// it last put on show; only the difference between them is ever written over the live
+/// settings, so whatever else changes them while the dialog is open (a remembered answer, the
+/// privacy toggle) is kept by the preview, by Save and by Cancel alike.
 pub struct Preferences {
     original: UserSettings,
     original_culture: String,
     edited: UserSettings,
+    /// What the live settings were last given from `edited`, for the preview.
+    previewed: UserSettings,
     more: pref_sections::PrefView,
     section: Section,
     size: Vec2,
@@ -40,6 +46,7 @@ impl Preferences {
             original: state.settings.clone(),
             original_culture: gogosql_localization::current_culture(),
             edited: state.settings.clone(),
+            previewed: state.settings.clone(),
             more: Default::default(),
             section,
             size,
@@ -49,8 +56,9 @@ impl Preferences {
         }
     }
 
+    /// Puts back what the dialog changed, and only that.
     fn restore(&self, state: &mut AppState) {
-        state.settings = self.original.clone();
+        state.settings = merge_changes(&state.settings, &self.previewed, &self.original);
         gogosql_localization::set_culture(&self.original_culture);
         crate::workspace::prefs::apply(&state.ctx, &state.settings);
     }
@@ -126,8 +134,9 @@ impl Preferences {
     }
 }
 
-/// `current` with every top-level setting that differs between `original` and `edited` taken
-/// from `edited`.
+/// `current` with every setting that differs between `original` and `edited` taken from
+/// `edited`, compared field by field inside nested groups (`ext`), so a change to one
+/// preference never carries its neighbours' old values along.
 pub fn merge_changes(
     current: &UserSettings,
     original: &UserSettings,
@@ -145,12 +154,29 @@ pub fn merge_changes(
     else {
         return edited.clone();
     };
+    merge_objects(&mut merged, &before, after);
+    serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_else(|_| edited.clone())
+}
+
+/// Writes into `merged` every value of `after` that differs from `before`, descending into
+/// objects present on both sides.
+fn merge_objects(
+    merged: &mut serde_json::Map<String, serde_json::Value>,
+    before: &serde_json::Map<String, serde_json::Value>,
+    after: serde_json::Map<String, serde_json::Value>,
+) {
+    use serde_json::Value;
     for (key, value) in after {
-        if before.get(&key) != Some(&value) {
-            merged.insert(key, value);
+        match (before.get(&key), value, merged.get_mut(&key)) {
+            (Some(b), a, _) if *b == a => {}
+            (Some(Value::Object(b)), Value::Object(a), Some(Value::Object(m))) => {
+                merge_objects(m, b, a);
+            }
+            (_, a, _) => {
+                merged.insert(key, a);
+            }
         }
     }
-    serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_else(|_| edited.clone())
 }
 
 /// Keeps values a user typed inside what the application can work with.
@@ -206,12 +232,13 @@ impl Overlay for Preferences {
             },
         );
 
-        // Appearance and keys show at once, so they can be judged before saving.
-        state.settings.ext = self.edited.ext.clone();
-        // Font size and line numbers show at once in open editors.
+        // Appearance, keys, font size and line numbers show at once, so they can be judged
+        // before saving: applied when they change, never copied per frame.
         clamp(&mut self.edited);
-        state.settings.editor_font_size = self.edited.editor_font_size;
-        state.settings.show_line_numbers = self.edited.show_line_numbers;
+        if self.edited != self.previewed {
+            state.settings = merge_changes(&state.settings, &self.previewed, &self.edited);
+            self.previewed.clone_from(&self.edited);
+        }
 
         match decision {
             Some(true) => {
@@ -264,5 +291,21 @@ mod tests {
         let merged = crate::overlays::preferences::merge_changes(&current, &original, &edited);
         assert_eq!(merged.show_line_numbers, edited.show_line_numbers);
         assert_eq!(merged.editor_font_size, current.editor_font_size);
+    }
+
+    #[test]
+    fn saving_keeps_extended_settings_changed_elsewhere() {
+        let original = gogosql_abstractions::UserSettings::default();
+        let mut edited = original.clone();
+        edited.ext.privacy_mode = !original.ext.privacy_mode;
+        let mut current = original.clone();
+        current.ext.reconnect_answer = "all".into();
+        let merged = crate::overlays::preferences::merge_changes(&current, &original, &edited);
+        assert_eq!(merged.ext.privacy_mode, edited.ext.privacy_mode);
+        assert_eq!(merged.ext.reconnect_answer, "all");
+        // Cancel puts back only what the dialog changed.
+        let restored = crate::overlays::preferences::merge_changes(&merged, &edited, &original);
+        assert_eq!(restored.ext.privacy_mode, original.ext.privacy_mode);
+        assert_eq!(restored.ext.reconnect_answer, "all");
     }
 }

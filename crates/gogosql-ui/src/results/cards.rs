@@ -118,21 +118,39 @@ pub fn messages(
                 .size(12.0),
         );
         ui.add_space(6.0);
-        for m in messages {
-            ui.add(
-                egui::Label::new(RichText::new(m).monospace().size(12.5))
-                    .wrap()
-                    .selectable(true),
-            );
-        }
+        // Only the visible messages are laid out: a batch can print tens of thousands.
+        let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 4.0;
+        egui::ScrollArea::vertical()
+            .id_salt("result_messages")
+            .max_height(420.0)
+            .auto_shrink([false, true])
+            .show_rows(ui, row_height, messages.len(), |ui, range| {
+                for m in &messages[range] {
+                    ui.add(
+                        egui::Label::new(RichText::new(m).monospace().size(12.5))
+                            .truncate()
+                            .selectable(true),
+                    )
+                    .on_hover_text(m);
+                }
+            });
         ui.add_space(6.0);
         statement_preview(ui, statement);
     });
 }
 
-/// A result written as text (`/*csv*/`, `/*json*/`…): selectable, with a copy button.
-pub fn text_result(ui: &mut Ui, statement: &StatementInfo, text: &str) {
+/// A result written as text (`/*csv*/`, `/*json*/`…): selectable, with a copy button. The text
+/// shown is capped (laid out per frame); Copy takes all of it.
+pub fn text_result(
+    ui: &mut Ui,
+    statement: &StatementInfo,
+    result: &super::text_formats::TextResult,
+) {
     let p = Palette::of(ui.ctx());
+    let ready = match result {
+        super::text_formats::TextResult::Ready { text, shown } => Some((text, *shown)),
+        super::text_formats::TextResult::Writing(_) => None,
+    };
     crate::widgets::toolbar(ui, |ui| {
         ui.label(
             RichText::new(statement.text.lines().next().unwrap_or_default())
@@ -140,22 +158,40 @@ pub fn text_result(ui: &mut Ui, statement: &StatementInfo, text: &str) {
                 .size(12.0)
                 .color(p.muted),
         );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .add(crate::widgets::IconButton::new(
-                    icons::COPY,
-                    t("Menu_Edit_Copy"),
+        if let Some((text, shown)) = ready
+            && shown < text.len()
+        {
+            ui.label(
+                RichText::new(tf(
+                    "Results_TextCut",
+                    &[&super::text_formats::MAX_SHOWN_TEXT],
                 ))
-                .clicked()
+                .size(12.0)
+                .color(p.warning),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if let Some((text, _)) = ready
+                && ui
+                    .add(crate::widgets::IconButton::new(
+                        icons::COPY,
+                        t("Menu_Edit_Copy"),
+                    ))
+                    .clicked()
             {
-                ui.ctx().copy_text(text.to_string());
+                ui.ctx().copy_text(text.clone());
             }
         });
     });
+    let Some((text, shown)) = ready else {
+        ui.add_space(8.0);
+        crate::widgets::indeterminate_bar(ui, 160.0, 4.0);
+        return;
+    };
     egui::ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let mut shown: &str = text;
+            let mut shown: &str = &text[..shown];
             crate::widgets::name_field(
                 ui.add(
                     egui::TextEdit::multiline(&mut shown)

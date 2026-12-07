@@ -79,6 +79,9 @@ pub struct JobSpec {
     /// The SQL the job runs.
     pub body: String,
     pub description: String,
+    /// The database SQL Server Agent runs the step in (other schedulers ignore it). On a change
+    /// an empty value leaves the step's database as it is.
+    pub database: String,
 }
 
 impl Default for JobSpec {
@@ -89,6 +92,7 @@ impl Default for JobSpec {
             schedule: ScheduleChange::Keep,
             body: String::new(),
             description: String::new(),
+            database: String::new(),
         }
     }
 }
@@ -123,11 +127,13 @@ pub struct Job {
     pub schedule: String,
     pub description: String,
     pub body: String,
+    /// The database the first step runs in (SQL Server Agent only; empty elsewhere).
+    pub database: String,
 }
 
 impl Job {
     /// A row of a flavour's [`JobFlavour::list_query`]: name, enabled, schedule, description,
-    /// body.
+    /// body and, for SQL Server Agent, the first step's database.
     pub fn from_row(row: &[Option<String>]) -> Self {
         let text = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
         Self {
@@ -136,6 +142,7 @@ impl Job {
             schedule: text(2),
             description: text(3),
             body: text(4),
+            database: text(5),
         }
     }
 }
@@ -462,7 +469,7 @@ impl JobFlavour {
     pub fn list_query(self) -> &'static str {
         match self {
             Self::SqlServerAgent => {
-                "SELECT j.name, j.enabled, ISNULL((SELECT TOP (1) CASE s.freq_subday_type WHEN 4 THEN CONCAT('every ', s.freq_subday_interval, ' minutes') WHEN 8 THEN CONCAT('every ', s.freq_subday_interval, ' hours') ELSE CONCAT('every ', s.freq_interval, ' days') END FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id WHERE js.job_id = j.job_id), '') AS schedule, ISNULL(j.description, '') AS description, ISNULL((SELECT TOP (1) st.command FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS body FROM msdb.dbo.sysjobs j ORDER BY j.name"
+                "SELECT j.name, j.enabled, ISNULL((SELECT TOP (1) CASE s.freq_subday_type WHEN 4 THEN CONCAT('every ', s.freq_subday_interval, ' minutes') WHEN 8 THEN CONCAT('every ', s.freq_subday_interval, ' hours') ELSE CONCAT('every ', s.freq_interval, ' days') END FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id WHERE js.job_id = j.job_id), '') AS schedule, ISNULL(j.description, '') AS description, ISNULL((SELECT TOP (1) st.command FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS body, ISNULL((SELECT TOP (1) st.database_name FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS step_database FROM msdb.dbo.sysjobs j ORDER BY j.name"
             }
             Self::PgAgent => {
                 "SELECT j.jobname AS name, j.jobenabled AS enabled, COALESCE((SELECT string_agg(s.jscname, ', ') FROM pgagent.pga_schedule s WHERE s.jscjobid = j.jobid), '') AS schedule, COALESCE(j.jobdesc, '') AS description, COALESCE((SELECT st.jstcode FROM pgagent.pga_jobstep st WHERE st.jstjobid = j.jobid ORDER BY st.jstid LIMIT 1), '') AS body FROM pgagent.pga_job j ORDER BY j.jobname"
@@ -501,13 +508,9 @@ impl JobFlavour {
         Ok(())
     }
 
-    /// The statements creating a job; `database` is where SQL Server Agent runs the step.
-    pub fn create(
-        self,
-        d: &dyn Dialect,
-        spec: &JobSpec,
-        database: &str,
-    ) -> Result<Vec<String>, &'static str> {
+    /// The statements creating a job; [`JobSpec::database`] is where SQL Server Agent runs the
+    /// step.
+    pub fn create(self, d: &dyn Dialect, spec: &JobSpec) -> Result<Vec<String>, &'static str> {
         self.check(spec)?;
         let name = spec.name.trim();
         if spec.schedule.set().is_none() && !self.supports_unscheduled() {
@@ -526,7 +529,7 @@ impl JobFlavour {
                         "EXEC msdb.dbo.sp_add_jobstep @job_name = {}, @step_name = {}, @subsystem = N'TSQL', @database_name = {}, @command = {}",
                         nlit(d, name),
                         nlit(d, name),
-                        nlit(d, database),
+                        nlit(d, spec.database.trim()),
                         nlit(d, &spec.body)
                     ),
                 ];
@@ -594,13 +597,13 @@ impl JobFlavour {
 
     /// The statements changing the job listed as `old` into `spec`: the schedule is kept,
     /// removed or replaced as [`JobSpec::schedule`] says (removing it is refused where the
-    /// scheduler needs one). `database` is where SQL Server Agent runs the step.
+    /// scheduler needs one). SQL Server Agent's step keeps its database unless
+    /// [`JobSpec::database`] names one.
     pub fn alter(
         self,
         d: &dyn Dialect,
         old: &str,
         spec: &JobSpec,
-        database: &str,
     ) -> Result<Vec<String>, &'static str> {
         self.check(spec)?;
         let name = spec.name.trim();
@@ -626,10 +629,10 @@ impl JobFlavour {
                         "EXEC msdb.dbo.sp_update_jobstep @job_name = {}, @step_id = 1, @command = {}{}",
                         nlit(d, name),
                         nlit(d, &spec.body),
-                        if database.trim().is_empty() {
+                        if spec.database.trim().is_empty() {
                             String::new()
                         } else {
-                            format!(", @database_name = {}", nlit(d, database.trim()))
+                            format!(", @database_name = {}", nlit(d, spec.database.trim()))
                         }
                     ),
                 ];
@@ -669,7 +672,7 @@ impl JobFlavour {
                 // pg_cron cannot rename: the job is scheduled again under the new name.
                 spec.schedule.set().ok_or("Jobs_RenameNeedsSchedule")?;
                 let mut out = vec![self.drop(d, old)];
-                out.extend(self.create(d, spec, database)?);
+                out.extend(self.create(d, spec)?);
                 out
             }
             Self::PgCron => {
@@ -831,6 +834,7 @@ mod tests {
             schedule: schedule.map_or(ScheduleChange::Keep, ScheduleChange::Set),
             body: "DELETE FROM log WHERE at < now() - interval '1 day'".into(),
             description: "Prune the log".into(),
+            database: "shop".into(),
         }
     }
 
@@ -851,9 +855,11 @@ mod tests {
             Some("every 5 minutes".into()),
             None,
             Some("SELECT 1".into()),
+            Some("shop".into()),
         ]);
         assert!(job.enabled);
         assert_eq!(job.description, "");
+        assert_eq!(job.database, "shop");
         assert!(!Job::from_row(&[Some("b".into()), Some("0".into())]).enabled);
     }
 
@@ -861,11 +867,7 @@ mod tests {
     fn agent_jobs_get_a_step_a_schedule_and_a_server() {
         let d = AnsiDialect;
         let sql = JobFlavour::SqlServerAgent
-            .create(
-                &d,
-                &spec(Some(Schedule::Every(15, IntervalUnit::Minute))),
-                "shop",
-            )
+            .create(&d, &spec(Some(Schedule::Every(15, IntervalUnit::Minute))))
             .unwrap();
         assert_eq!(sql.len(), 4);
         assert!(sql[0].starts_with("EXEC msdb.dbo.sp_add_job @job_name = N'nightly'"));
@@ -873,7 +875,7 @@ mod tests {
         assert!(sql[2].contains("@freq_subday_type = 4, @freq_subday_interval = 15"));
         assert!(sql[3].contains("sp_add_jobserver"));
         let err = JobFlavour::SqlServerAgent
-            .create(&d, &spec(Some(Schedule::Native("x".into()))), "shop")
+            .create(&d, &spec(Some(Schedule::Native("x".into()))))
             .unwrap_err();
         assert_eq!(err, "Jobs_NativeUnsupported");
     }
@@ -882,18 +884,18 @@ mod tests {
     fn pg_cron_uses_cron_lines_and_needs_a_schedule() {
         let d = AnsiDialect;
         let sql = JobFlavour::PgCron
-            .create(&d, &spec(Some(Schedule::Every(2, IntervalUnit::Hour))), "")
+            .create(&d, &spec(Some(Schedule::Every(2, IntervalUnit::Hour))))
             .unwrap();
         assert_eq!(
             sql[0],
             "SELECT cron.schedule('nightly', '0 */2 * * *', 'DELETE FROM log WHERE at < now() - interval ''1 day''')"
         );
         assert_eq!(
-            JobFlavour::PgCron.create(&d, &spec(None), "").unwrap_err(),
+            JobFlavour::PgCron.create(&d, &spec(None)).unwrap_err(),
             "Jobs_ScheduleRequired"
         );
         let alter = JobFlavour::PgCron
-            .alter(&d, "nightly", &spec(None), "")
+            .alter(&d, "nightly", &spec(None))
             .unwrap();
         assert!(alter[0].starts_with("SELECT cron.alter_job(jobid, command := "));
         assert!(alter[0].contains(
@@ -920,27 +922,33 @@ mod tests {
             ..spec(None)
         };
         let agent = JobFlavour::SqlServerAgent
-            .alter(&d, "nightly", &remove, "shop")
+            .alter(&d, "nightly", &remove)
             .unwrap();
         assert!(agent.iter().any(|s| s.contains("sp_delete_jobschedule")));
         assert!(!agent.iter().any(|s| s.contains("sp_add_jobschedule")));
         assert!(agent[1].contains("@database_name = N'shop'"));
+        let unnamed = JobSpec {
+            database: String::new(),
+            ..spec(None)
+        };
+        let agent = JobFlavour::SqlServerAgent
+            .alter(&d, "nightly", &unnamed)
+            .unwrap();
+        assert!(!agent[1].contains("@database_name"));
         let kept = JobFlavour::SqlServerAgent
-            .alter(&d, "nightly", &spec(None), "shop")
+            .alter(&d, "nightly", &spec(None))
             .unwrap();
         assert!(!kept.iter().any(|s| s.contains("sp_delete_jobschedule")));
-        let pga = JobFlavour::PgAgent
-            .alter(&d, "nightly", &remove, "")
-            .unwrap();
+        let pga = JobFlavour::PgAgent.alter(&d, "nightly", &remove).unwrap();
         assert!(pga[0].contains("DELETE FROM pgagent.pga_schedule WHERE jscjobid = jid;"));
         let ora = JobFlavour::OracleScheduler
-            .alter(&d, "nightly", &remove, "")
+            .alter(&d, "nightly", &remove)
             .unwrap();
         assert!(ora[0].contains("SET_ATTRIBUTE_NULL('nightly', 'repeat_interval')"));
         assert!(ora[0].contains("DBMS_SCHEDULER.DISABLE('nightly')"));
         for f in [JobFlavour::PgCron, JobFlavour::MySqlEvents] {
             assert_eq!(
-                f.alter(&d, "nightly", &remove, "").unwrap_err(),
+                f.alter(&d, "nightly", &remove).unwrap_err(),
                 "Jobs_ScheduleRequired"
             );
         }
@@ -950,7 +958,7 @@ mod tests {
     fn an_oracle_rename_copies_then_drops_the_old_job_last() {
         let d = AnsiDialect;
         let sql = JobFlavour::OracleScheduler
-            .alter(&d, "HR.OLD_JOB", &spec(None), "")
+            .alter(&d, "HR.OLD_JOB", &spec(None))
             .unwrap();
         assert_eq!(sql.len(), 1);
         let block = &sql[0];
@@ -978,7 +986,7 @@ mod tests {
                 s.description = "$gogosql_job$".into();
             }
             assert_eq!(
-                JobFlavour::PgAgent.create(&d, &s, "").unwrap_err(),
+                JobFlavour::PgAgent.create(&d, &s).unwrap_err(),
                 "Jobs_BodyQuote"
             );
         }
@@ -988,11 +996,7 @@ mod tests {
     fn pgagent_schedules_are_boolean_arrays() {
         let d = AnsiDialect;
         let sql = JobFlavour::PgAgent
-            .create(
-                &d,
-                &spec(Some(Schedule::Every(30, IntervalUnit::Minute))),
-                "",
-            )
+            .create(&d, &spec(Some(Schedule::Every(30, IntervalUnit::Minute))))
             .unwrap();
         assert!(sql[0].starts_with("DO $gogosql_job$"));
         let minutes = bool_array(60, |i| i % 30 == 0);
@@ -1000,11 +1004,7 @@ mod tests {
         assert!(minutes.starts_with("'{t,f"));
         assert_eq!(minutes.matches('t').count(), 2);
         let bad = JobFlavour::PgAgent
-            .create(
-                &d,
-                &spec(Some(Schedule::Every(90, IntervalUnit::Minute))),
-                "",
-            )
+            .create(&d, &spec(Some(Schedule::Every(90, IntervalUnit::Minute))))
             .unwrap_err();
         assert_eq!(bad, "Jobs_IntervalOutOfRange");
     }
@@ -1014,7 +1014,7 @@ mod tests {
         let d = AnsiDialect;
         let mut s = spec(Some(Schedule::Every(1, IntervalUnit::Day)));
         s.name = "shop.nightly".into();
-        let sql = JobFlavour::MySqlEvents.create(&d, &s, "").unwrap();
+        let sql = JobFlavour::MySqlEvents.create(&d, &s).unwrap();
         assert!(sql[0].starts_with(
             "CREATE EVENT \"shop\".\"nightly\" ON SCHEDULE EVERY 1 DAY ON COMPLETION PRESERVE ENABLE"
         ));
@@ -1037,16 +1037,14 @@ mod tests {
     fn oracle_wraps_statements_in_a_block() {
         let d = AnsiDialect;
         let sql = JobFlavour::OracleScheduler
-            .create(&d, &spec(Some(Schedule::Every(6, IntervalUnit::Hour))), "")
+            .create(&d, &spec(Some(Schedule::Every(6, IntervalUnit::Hour))))
             .unwrap();
         assert!(sql[0].contains("repeat_interval => 'FREQ=HOURLY;INTERVAL=6'"));
         assert!(sql[0].contains("job_action => 'BEGIN DELETE FROM log"));
-        let unscheduled = JobFlavour::OracleScheduler
-            .create(&d, &spec(None), "")
-            .unwrap();
+        let unscheduled = JobFlavour::OracleScheduler.create(&d, &spec(None)).unwrap();
         assert!(unscheduled[0].contains("enabled => FALSE"));
         let renamed = JobFlavour::OracleScheduler
-            .alter(&d, "old_job", &spec(None), "")
+            .alter(&d, "old_job", &spec(None))
             .unwrap();
         assert!(renamed[0].contains("DROP_JOB(job_name => 'old_job', force => TRUE)"));
         let job = Job {

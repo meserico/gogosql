@@ -146,8 +146,19 @@ pub struct Palette {
     typed_at: f64,
     selected: usize,
     focus: bool,
-    /// Saved queries, listed from disk on a background thread.
-    saved: Option<std::sync::mpsc::Receiver<Vec<(String, std::path::PathBuf)>>>,
+    /// Bookmarks and saved queries, read from disk on a background thread.
+    saved: Option<std::sync::mpsc::Receiver<FromDisk>>,
+    /// The entries matching `query`, best first, as (list, index) into `fixed` (0) and
+    /// `objects` (1): scored again only when the query or the entries change.
+    shown: Vec<(u8, usize)>,
+    /// Whether `shown` needs scoring again.
+    stale: bool,
+}
+
+/// What the palette reads from disk off the UI thread.
+struct FromDisk {
+    bookmarks: Vec<gogosql_persistence::Bookmark>,
+    saved_queries: Vec<(String, std::path::PathBuf)>,
 }
 
 /// The saved queries under `dir` as `(name shown, path)`: the path relative to the folder,
@@ -209,14 +220,6 @@ impl Palette {
                 target: Target::Plugin(o.plugin, o.entry),
             });
         }
-        for b in state.stores.bookmarks.load() {
-            fixed.push(Entry {
-                icon: ph::BOOKMARK_SIMPLE,
-                text: b.label.clone(),
-                detail: b.connection_name.clone(),
-                target: Target::Bookmark(b),
-            });
-        }
         for d in state.saved_connections.iter() {
             fixed.push(Entry {
                 icon: ph::PLUGS_CONNECTED,
@@ -227,8 +230,12 @@ impl Palette {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let dir = crate::workbench::shared::saved_queries_dir(state.paths.user_data_dir());
+        let bookmarks = state.stores.bookmarks.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(saved_query_entries(&dir));
+            let _ = tx.send(FromDisk {
+                bookmarks: bookmarks.load(),
+                saved_queries: saved_query_entries(&dir),
+            });
         });
         Self {
             saved: Some(rx),
@@ -240,6 +247,8 @@ impl Palette {
             typed_at: 0.0,
             selected: 0,
             focus: true,
+            shown: Vec::new(),
+            stale: true,
         }
     }
 
@@ -248,6 +257,7 @@ impl Palette {
             p.cancel();
         }
         self.objects.clear();
+        self.stale = true;
         let text = self.query.trim().to_string();
         self.searched_for = text.clone();
         if text.chars().count() < 2 {
@@ -270,8 +280,16 @@ impl Palette {
             match rx.try_recv() {
                 Ok(found) => {
                     self.saved = None;
+                    self.stale = true;
                     self.fixed
-                        .extend(found.into_iter().map(|(name, path)| Entry {
+                        .extend(found.bookmarks.into_iter().map(|b| Entry {
+                            icon: ph::BOOKMARK_SIMPLE,
+                            text: b.label.clone(),
+                            detail: b.connection_name.clone(),
+                            target: Target::Bookmark(b),
+                        }));
+                    self.fixed
+                        .extend(found.saved_queries.into_iter().map(|(name, path)| Entry {
                             icon: ph::FLOPPY_DISK,
                             text: name,
                             detail: t("Palette_SavedQuery"),
@@ -286,6 +304,7 @@ impl Palette {
         for (index, (session, pending)) in self.searching.iter().enumerate() {
             if let Some(outcome) = pending.poll() {
                 done.push(index);
+                self.stale = true;
                 if let Ok(Some(found)) = outcome {
                     for (node, _) in found {
                         self.objects.push(Entry {
@@ -303,20 +322,33 @@ impl Palette {
         }
     }
 
-    fn matches(&self) -> Vec<Entry> {
+    /// Scores the entries again when the query or the entries changed.
+    fn refresh_matches(&mut self) {
+        if !self.stale {
+            return;
+        }
+        self.stale = false;
         let q = self.query.trim();
-        let mut scored: Vec<(i64, &Entry)> = self
+        let mut scored: Vec<(i64, (u8, usize))> = self
             .fixed
             .iter()
-            .chain(self.objects.iter())
-            .filter_map(|e| fuzzy_score(q, &e.text).map(|s| (s, e)))
+            .enumerate()
+            .map(|(i, e)| ((0u8, i), e))
+            .chain(self.objects.iter().enumerate().map(|(i, e)| ((1u8, i), e)))
+            .filter_map(|(at, e)| fuzzy_score(q, &e.text).map(|s| (s, at)))
             .collect();
         scored.sort_by_key(|s| std::cmp::Reverse(s.0));
-        scored
-            .into_iter()
-            .take(60)
-            .map(|(_, e)| e.clone())
-            .collect()
+        self.shown.clear();
+        self.shown
+            .extend(scored.into_iter().take(60).map(|(_, at)| at));
+    }
+
+    fn entry(&self, (list, index): (u8, usize)) -> &Entry {
+        if list == 0 {
+            &self.fixed[index]
+        } else {
+            &self.objects[index]
+        }
     }
 
     fn choose(entry: Entry, state: &mut AppState) {
@@ -368,6 +400,7 @@ impl Overlay for Palette {
         if response.changed() {
             self.typed_at = now;
             self.selected = 0;
+            self.stale = true;
         }
         // The servers are asked once the typing pauses.
         if self.query.trim() != self.searched_for && now - self.typed_at > 0.35 {
@@ -380,7 +413,8 @@ impl Overlay for Palette {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        let entries = self.matches();
+        self.refresh_matches();
+        let count = self.shown.len();
         let (down, up, enter) = ui.input_mut(|i| {
             (
                 i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
@@ -389,14 +423,14 @@ impl Overlay for Palette {
             )
         });
         if down {
-            self.selected = (self.selected + 1).min(entries.len().saturating_sub(1));
+            self.selected = (self.selected + 1).min(count.saturating_sub(1));
         }
         if up {
             self.selected = self.selected.saturating_sub(1);
         }
         let mut result = OverlayResult::Keep;
-        if enter && let Some(entry) = entries.get(self.selected).cloned() {
-            Self::choose(entry, state);
+        if enter && let Some(&at) = self.shown.get(self.selected) {
+            Self::choose(self.entry(at).clone(), state);
             return OverlayResult::Close;
         }
         ui.add_space(6.0);
@@ -410,10 +444,12 @@ impl Overlay for Palette {
                 );
             });
         }
+        let mut clicked = None;
         egui::ScrollArea::vertical()
             .max_height(420.0)
             .show(ui, |ui| {
-                for (index, entry) in entries.iter().enumerate() {
+                for (index, &at) in self.shown.iter().enumerate() {
+                    let entry = self.entry(at);
                     let selected = index == self.selected;
                     let r = crate::widgets::list_row(ui, selected, 30.0, &entry.text, |ui| {
                         ui.label(RichText::new(entry.icon).color(p.accent));
@@ -426,22 +462,28 @@ impl Overlay for Palette {
                         r.scroll_to_me(None);
                     }
                     if r.clicked() {
-                        Self::choose(entry.clone(), state);
-                        result = OverlayResult::Close;
+                        clicked = Some(at);
                     }
                 }
-                if entries.is_empty() {
+                if count == 0 {
                     ui.label(RichText::new(t("Palette_NoMatch")).color(p.muted));
                 }
             });
+        if let Some(at) = clicked {
+            Self::choose(self.entry(at).clone(), state);
+            result = OverlayResult::Close;
+        }
         result
     }
+}
 
-    fn cancel(&mut self, _state: &mut AppState) -> bool {
+/// Object searches still running end with the palette, however it closes (Escape, Enter, a
+/// click on an entry).
+impl Drop for Palette {
+    fn drop(&mut self) {
         for (_, p) in self.searching.drain(..) {
             p.cancel();
         }
-        true
     }
 }
 

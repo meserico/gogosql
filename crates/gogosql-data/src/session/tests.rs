@@ -799,6 +799,7 @@ fn a_job_node_carries_its_job_back() {
         schedule: "*/5 * * * *".into(),
         description: String::new(),
         body: "SELECT 1".into(),
+        database: "shop".into(),
     };
     let node = super::job_node(&folder, crate::jobs::JobFlavour::PgCron, job.clone());
     assert_eq!(node.kind, MetadataNodeKind::Job);

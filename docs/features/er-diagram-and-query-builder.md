@@ -42,6 +42,8 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
 - **How:** Save layout… and Open layout… store the box positions, notes and colours in a file.
   Add note places a free-text note on the canvas (Delete note removes it). Header colour gives a
   table its own colour; Default colour resets it.
+- **Notes:** notes and colours live only in a layout file: once they differ from the last layout
+  saved or opened, closing the diagram asks first.
 
 ## Edit mode
 
@@ -49,7 +51,12 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 
 - **Where:** the Edit button in the diagram toolbar.
 - **How:**
-  - Drag from one table to another to add a foreign key; each change joins a pending list.
+  - Drag from one table to another to add a foreign key to the target's primary key; each
+    change joins a pending list. An existing column named after the referenced table and key
+    (`customers_id`, `customersid` or the key's own name) is used, otherwise one is added and
+    shown in the box as pending. The script comes from the engine's DDL generator (DuckDB and
+    SQLite rebuild the table). When the engine cannot add the key, or the target has no primary
+    key, the link is refused with a "Foreign key not added" notice that gives the reason.
   - Add column (with a table selected) opens a row above the canvas: Name, Type (the engine's
     types, or any typed), Nullable and Default; Add puts the column in the table's box, marked
     as pending, and its ALTER TABLE in the pending list. A name the table already has is refused.

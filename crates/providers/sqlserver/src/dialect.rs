@@ -116,6 +116,10 @@ impl Dialect for SqlServerDialect {
         "ALTER VIEW"
     }
 
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("CAST({expr} AS NVARCHAR(MAX))")
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         match kind {
             InferredColumnType::WholeNumber => "bigint",

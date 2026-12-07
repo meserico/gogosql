@@ -6,6 +6,7 @@
 use super::plan_graph;
 use crate::i18n::{t, tf};
 use crate::icons;
+use crate::state::AppState;
 use crate::theme::Palette;
 use crate::widgets::IconButton;
 use egui::{RichText, Ui};
@@ -40,35 +41,100 @@ pub struct PlanView {
     heavy: bool,
     /// The "Export SVG…" save dialog, while open.
     svg_dialog: Option<crate::file_dialogs::PendingDialog>,
-    /// The outcome of the last SVG export, written on a background thread.
-    svg_result: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// The SVG export being written, as a background task (see [`super::file_io`]).
+    svg_write: Option<crate::tasks::Pending<std::path::PathBuf>>,
+    /// The outcome of the last SVG export: the path written, or the error text.
     svg_status: Option<Result<String, String>>,
+    /// The table mode's lines, made the first time it is shown.
+    table: Option<PlanTable>,
+    /// This plan's totals, and the pinned plan's last compared (by address), for Compare.
+    totals: Option<Totals>,
+    other_totals: Option<(usize, Totals)>,
 }
 
-/// One operator flattened for the table.
-struct Line<'a> {
+/// One operator flattened for the table: its depth and its path of child indexes from the
+/// roots (the plan is shared, so the table keeps paths rather than references into it).
+struct Line {
     depth: usize,
-    node: &'a ExecutionPlanNode,
+    path: Box<[usize]>,
 }
 
-fn flatten<'a>(nodes: &'a [ExecutionPlanNode], depth: usize, out: &mut Vec<Line<'a>>) {
-    for n in nodes {
-        out.push(Line { depth, node: n });
-        flatten(&n.children, depth + 1, out);
+fn flatten(nodes: &[ExecutionPlanNode], prefix: &mut Vec<usize>, out: &mut Vec<Line>) {
+    for (i, n) in nodes.iter().enumerate() {
+        prefix.push(i);
+        out.push(Line {
+            depth: prefix.len() - 1,
+            path: prefix.as_slice().into(),
+        });
+        flatten(&n.children, prefix, out);
+        prefix.pop();
     }
 }
 
+fn count_nodes(nodes: &[ExecutionPlanNode]) -> usize {
+    nodes.iter().map(|n| 1 + count_nodes(&n.children)).sum()
+}
+
+/// What the table mode shows, worked out once per plan (it never changes).
+struct PlanTable {
+    lines: Vec<Line>,
+    analyzed: bool,
+    /// The sum of the operators' own shares, the base of each one's percentage.
+    total: f64,
+    headers: Vec<String>,
+}
+
+impl PlanTable {
+    fn new(plan: &ExecutionPlan) -> Self {
+        let mut lines = Vec::new();
+        flatten(&plan.roots, &mut Vec::new(), &mut lines);
+        let nodes = || {
+            lines
+                .iter()
+                .filter_map(|l| plan_graph::node_at(&plan.roots, &l.path))
+        };
+        let analyzed = nodes().any(|n| n.actual_time_ms.is_some());
+        let total: f64 = nodes().map(plan_graph::own).sum::<f64>().max(f64::EPSILON);
+        let headers: Vec<String> = if analyzed {
+            vec![
+                t("Plan_Exclusive"),
+                t("Plan_Inclusive"),
+                t("Plan_RowsActual"),
+                t("Plan_RowsEstimated"),
+                t("Plan_Loops"),
+                t("Plan_Operation"),
+            ]
+        } else {
+            vec![
+                t("Plan_ExclusiveCost"),
+                t("Plan_CostHeader"),
+                t("Plan_RowsEstimated"),
+                String::new(),
+                String::new(),
+                t("Plan_Operation"),
+            ]
+        };
+        Self {
+            lines,
+            analyzed,
+            total,
+            headers,
+        }
+    }
+}
+
+/// Totals of a plan for comparisons: operators, cost, time, execution time.
+type Totals = (usize, f64, Option<f64>, Option<f64>);
+
 /// Totals of a plan for comparisons.
-fn totals(plan: &ExecutionPlan) -> (usize, f64, Option<f64>, Option<f64>) {
-    let mut lines = Vec::new();
-    flatten(&plan.roots, 0, &mut lines);
+fn totals(plan: &ExecutionPlan) -> Totals {
     let cost = plan.roots.iter().filter_map(|r| r.estimated_cost).sum();
     let time = plan
         .roots
         .iter()
         .filter_map(|r| r.total_time_ms())
         .reduce(|a, b| a + b);
-    (lines.len(), cost, time, plan.execution_ms)
+    (count_nodes(&plan.roots), cost, time, plan.execution_ms)
 }
 
 impl PlanView {
@@ -87,13 +153,16 @@ impl PlanView {
             compare_with: 0,
             heavy: true,
             svg_dialog: None,
-            svg_result: None,
+            svg_write: None,
             svg_status: None,
+            table: None,
+            totals: None,
+            other_totals: None,
         }
     }
 
     /// Draws the view; returns SQL to open in an editor (the native plan or the statement).
-    pub fn show(&mut self, ui: &mut Ui) -> Option<String> {
+    pub fn show(&mut self, ui: &mut Ui, app: &AppState) -> Option<String> {
         let p = Palette::of(ui.ctx());
         let mut open = None;
         let tree = self.plan.has_tree();
@@ -214,7 +283,7 @@ impl PlanView {
         match self.mode {
             Mode::Table => self.table(ui),
             Mode::Diagram => {
-                self.diagram_bar(ui, p);
+                self.diagram_bar(ui, app, p);
                 let layout = self
                     .layout
                     .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
@@ -253,42 +322,46 @@ impl PlanView {
         open
     }
 
-    /// Above the diagram: the heaviest-path toggle and the SVG export (the file is written on a
-    /// background thread).
-    fn diagram_bar(&mut self, ui: &mut Ui, p: &Palette) {
+    /// Renders the diagram as SVG and writes it through the file facade (a Task Center task).
+    fn export_svg(&mut self, app: &AppState, path: std::path::PathBuf, p: &Palette) {
+        let layout = self
+            .layout
+            .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+        let svg = plan_graph::to_svg(&self.plan, layout, p, self.heavy);
+        self.svg_write = Some(super::file_io::spawn_write_with(app, path, move || {
+            Ok(svg.into_bytes())
+        }));
+    }
+
+    /// Shows the outcome of a finished SVG write.
+    fn poll_svg_write(&mut self) {
+        if let Some(written) = crate::tasks::take_finished(&mut self.svg_write) {
+            self.svg_status = Some(
+                written
+                    .map(|path| path.display().to_string())
+                    .map_err(|e| super::file_io::error_text(&e)),
+            );
+        }
+    }
+
+    /// Above the diagram: the heaviest-path toggle and the SVG export (written through the file
+    /// facade, as a Task Center task).
+    fn diagram_bar(&mut self, ui: &mut Ui, app: &AppState, p: &Palette) {
         use crate::file_dialogs::{self, DialogPurpose};
         if let Some(answer) = self.svg_dialog.as_ref().and_then(|d| d.poll()) {
             self.svg_dialog = None;
             if let Some(path) = answer {
-                let layout = self
-                    .layout
-                    .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
-                let svg = plan_graph::to_svg(&self.plan, layout, p, self.heavy);
-                let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let shown = path.display().to_string();
-                    let _ = tx.send(
-                        gogosql_persistence::write_atomic(&path, svg.as_bytes())
-                            .map(|_| shown)
-                            .map_err(super::file_io::io_error_text),
-                    );
-                    ctx.request_repaint();
-                });
-                self.svg_result = Some(rx);
+                self.export_svg(app, path, p);
             }
         }
-        if let Some(outcome) = self.svg_result.as_ref().and_then(|r| r.try_recv().ok()) {
-            self.svg_result = None;
-            self.svg_status = Some(outcome);
-        }
+        self.poll_svg_write();
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.checkbox(&mut self.heavy, t("Plan_HeaviestPath"))
                 .on_hover_text(t("Plan_HeaviestPathHint"));
             if ui
                 .add_enabled(
-                    self.svg_dialog.is_none() && self.svg_result.is_none(),
+                    self.svg_dialog.is_none() && self.svg_write.is_none(),
                     egui::Button::new(format!(
                         "{}  {}",
                         egui_phosphor::regular::EXPORT,
@@ -327,33 +400,10 @@ impl PlanView {
 
     fn table(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
-        let mut lines = Vec::new();
-        flatten(&self.plan.roots, 0, &mut lines);
-        let analyzed = lines.iter().any(|l| l.node.actual_time_ms.is_some());
-        let total: f64 = lines
-            .iter()
-            .map(|l| plan_graph::own(l.node))
-            .sum::<f64>()
-            .max(f64::EPSILON);
-        let headers: Vec<String> = if analyzed {
-            vec![
-                t("Plan_Exclusive"),
-                t("Plan_Inclusive"),
-                t("Plan_RowsActual"),
-                t("Plan_RowsEstimated"),
-                t("Plan_Loops"),
-                t("Plan_Operation"),
-            ]
-        } else {
-            vec![
-                t("Plan_ExclusiveCost"),
-                t("Plan_CostHeader"),
-                t("Plan_RowsEstimated"),
-                String::new(),
-                String::new(),
-                t("Plan_Operation"),
-            ]
-        };
+        let plan = &self.plan;
+        let table = self.table.get_or_insert_with(|| PlanTable::new(plan));
+        let (lines, analyzed, total, headers) =
+            (&table.lines, table.analyzed, table.total, &table.headers);
         TableBuilder::new(ui)
             .striped(true)
             .resizable(true)
@@ -361,7 +411,7 @@ impl PlanView {
             .columns(Column::initial(90.0), 5)
             .column(Column::remainder().clip(true))
             .header(22.0, |mut h| {
-                for title in &headers {
+                for title in headers {
                     h.col(|ui| {
                         ui.strong(title);
                     });
@@ -370,7 +420,9 @@ impl PlanView {
             .body(|body| {
                 body.rows(22.0, lines.len(), |mut row| {
                     let line = &lines[row.index()];
-                    let n = line.node;
+                    let Some(n) = plan_graph::node_at(&plan.roots, &line.path) else {
+                        return;
+                    };
                     let share = plan_graph::own(n) / total;
                     let tint = plan_graph::heat(share * 2.0);
                     let cell = |row: &mut egui_extras::TableRow,
@@ -469,8 +521,17 @@ impl PlanView {
             }
         });
         let other = &pinned[self.compare_with].1;
-        let (n_a, cost_a, time_a, exec_a) = totals(other);
-        let (n_b, cost_b, time_b, exec_b) = totals(&self.plan);
+        let key = Arc::as_ptr(other) as usize;
+        let (n_a, cost_a, time_a, exec_a) = match self.other_totals {
+            Some((k, t)) if k == key => t,
+            _ => {
+                let t = totals(other);
+                self.other_totals = Some((key, t));
+                t
+            }
+        };
+        let plan = &self.plan;
+        let (n_b, cost_b, time_b, exec_b) = *self.totals.get_or_insert_with(|| totals(plan));
         let delta = |a: Option<f64>, b: Option<f64>| match (a, b) {
             (Some(a), Some(b)) if a > 0.0 => {
                 let d = (b - a) / a * 100.0;

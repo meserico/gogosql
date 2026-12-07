@@ -8,7 +8,6 @@ use gogosql_abstractions::{
     ResultSet, StatementResult,
 };
 use gogosql_data::Session;
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 /// Runs `sql` (split by the session's dialect) on the task service; reads up to `max_rows`.
@@ -34,10 +33,8 @@ pub fn run(
         .owner(session.id().to_string())
         .args(&[&session.descriptor().display_name]);
     state.spawn(descriptor, move |ctx, cancel| {
-        let collected: Arc<Mutex<Vec<StatementResult>>> = Arc::default();
-        let sink = collected.clone();
-        session.execute(&request, ctx, cancel, &mut |r| sink.lock().push(r))?;
-        let out = std::mem::take(&mut *collected.lock());
+        let mut out = Vec::new();
+        session.execute(&request, ctx, cancel, &mut |r| out.push(r))?;
         Ok(out)
     })
 }

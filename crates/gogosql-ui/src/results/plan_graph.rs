@@ -6,13 +6,6 @@ use crate::theme::Palette;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use gogosql_abstractions::{ExecutionPlan, ExecutionPlanNode};
 
-/// The weight of a node: its inclusive time when known, otherwise its cost, otherwise 1.
-pub fn weight(node: &ExecutionPlanNode) -> f64 {
-    node.total_time_ms()
-        .or(node.estimated_cost)
-        .unwrap_or_else(|| 1.0 + node.children.iter().map(weight).sum::<f64>())
-}
-
 /// The node's own share (exclusive), for colouring.
 pub fn own(node: &ExecutionPlanNode) -> f64 {
     node.exclusive_time_ms()
@@ -241,7 +234,11 @@ impl PlanLayout {
     }
 }
 
-fn node_at<'a>(roots: &'a [ExecutionPlanNode], path: &[usize]) -> Option<&'a ExecutionPlanNode> {
+/// The node at a path of child indexes from the roots.
+pub(super) fn node_at<'a>(
+    roots: &'a [ExecutionPlanNode],
+    path: &[usize],
+) -> Option<&'a ExecutionPlanNode> {
     let mut node = roots.get(*path.first()?)?;
     for i in &path[1..] {
         node = node.children.get(*i)?;
@@ -283,14 +280,9 @@ fn tooltip(ui: &mut Ui, n: &ExecutionPlanNode) {
 /// heaviest path outlined when `heavy` is set. **Strategy** (GoF) twin of [`diagram`]: the same
 /// layout, written as markup instead of painted.
 pub fn to_svg(plan: &ExecutionPlan, layout: &PlanLayout, p: &Palette, heavy: bool) -> String {
+    use super::text_formats::xml_escape as esc;
     use crate::theme::css;
     use std::fmt::Write;
-    fn esc(s: &str) -> String {
-        s.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-    }
     let nodes = &layout.nodes;
     let size = layout.size;
     let (w, h) = (size.x + 24.0, size.y + 24.0);
@@ -413,8 +405,12 @@ pub fn diagram(
             let painter = ui.painter_at(rect);
             let to = |r: Rect| Rect::from_min_size(origin + r.min.to_vec2() * z, r.size() * z);
             // Edges first, thicker for more rows.
+            // Only what is on screen is painted and made hoverable: a plan with thousands of
+            // operators costs no more per frame than the part in view.
+            let clip = ui.clip_rect();
             for laid in nodes {
                 if let Some(parent) = laid.parent.map(|i| &nodes[i])
+                    && clip.intersects(to(parent.rect).union(to(laid.rect)))
                     && let Some(n) = node_at(&plan.roots, &laid.path)
                 {
                     let rows = n.actual_rows.or(n.estimated_rows).unwrap_or(1.0);
@@ -434,11 +430,14 @@ pub fn diagram(
                 }
             }
             for laid in nodes {
+                let rect = to(laid.rect);
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
                 let Some(n) = node_at(&plan.roots, &laid.path) else {
                     continue;
                 };
                 let share = laid.share;
-                let rect = to(laid.rect);
                 painter.rect_filled(rect, 6.0 * z, p.card);
                 painter.rect_filled(
                     Rect::from_min_size(rect.min, Vec2::new(5.0 * z, rect.height())),

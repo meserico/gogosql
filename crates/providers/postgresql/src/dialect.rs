@@ -199,6 +199,10 @@ impl Dialect for PostgreSqlDialect {
         &self.ddl
     }
 
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("CAST({expr} AS TEXT)")
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         match kind {
             InferredColumnType::WholeNumber => "bigint",

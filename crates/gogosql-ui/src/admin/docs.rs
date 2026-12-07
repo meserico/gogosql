@@ -19,6 +19,18 @@ fn anchor(t: &TableDefinition) -> String {
         .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
 }
 
+/// A table's opening tag and its header row, the captions escaped.
+fn header_row(captions: &[String]) -> String {
+    let mut row = String::from("<table><tr>");
+    for c in captions {
+        row.push_str("<th>");
+        row.push_str(&esc(c));
+        row.push_str("</th>");
+    }
+    row.push_str("</tr>");
+    row
+}
+
 /// The HTML page for the tables.
 pub fn render(title: &str, tables: &[TableDefinition]) -> String {
     let mut h = String::new();
@@ -45,7 +57,14 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
     h.push_str("</nav>");
     for t in tables {
         h.push_str(&format!("<h2 id=\"{}\">{}</h2>", anchor(t), esc(&t.name)));
-        h.push_str("<table><tr><th>#</th><th>Column</th><th>Type</th><th>Null</th><th>Default</th><th>Comment</th></tr>");
+        h.push_str(&header_row(&[
+            "#".into(),
+            crate::i18n::t("Docs_Column"),
+            crate::i18n::t("Docs_Type"),
+            crate::i18n::t("Docs_Null"),
+            crate::i18n::t("Docs_Default"),
+            crate::i18n::t("Docs_Comment"),
+        ]));
         for (i, c) in t.columns.iter().enumerate() {
             h.push_str(&format!(
                 "<tr><td>{}</td><td{}>{}</td><td><code>{}</code></td><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -60,7 +79,11 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
         }
         h.push_str("</table>");
         if !t.indexes.is_empty() {
-            h.push_str("<table><tr><th>Index</th><th>Columns</th><th>Unique</th></tr>");
+            h.push_str(&header_row(&[
+                crate::i18n::t("Docs_Index"),
+                crate::i18n::t("Docs_Columns"),
+                crate::i18n::t("Docs_Unique"),
+            ]));
             for ix in &t.indexes {
                 h.push_str(&format!(
                     "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
@@ -77,7 +100,11 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
             h.push_str("</table>");
         }
         if !t.foreign_keys.is_empty() {
-            h.push_str("<table><tr><th>Foreign key</th><th>Columns</th><th>References</th></tr>");
+            h.push_str(&header_row(&[
+                crate::i18n::t("Docs_ForeignKey"),
+                crate::i18n::t("Docs_Columns"),
+                crate::i18n::t("Docs_References"),
+            ]));
             for fk in &t.foreign_keys {
                 let target = tables.iter().find(|x| x.name == fk.referenced_table);
                 let reference = match target {
@@ -100,6 +127,24 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
     }
     h.push_str("</body></html>");
     h
+}
+
+/// The page's file name: the title made safe, and the time.
+fn file_name(title: &str) -> String {
+    let safe: String = title
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    format!(
+        "{safe}-{}.html",
+        chrono::Local::now().format("%Y%m%d-%H%M%S")
+    )
 }
 
 /// Reads the tables below `node`, writes the page and opens it.
@@ -127,38 +172,37 @@ pub fn generate_command(session: &Arc<Session>, node: &MetadataNode) -> AppComma
             Ok((title.clone(), render(&title, &defs)))
         },
         move |(title, html), state| {
+            // Written on the task service: a large page never stalls a frame.
             let dir = state.paths.user_data_dir().join("docs");
-            let safe: String = title
-                .chars()
-                .map(|c| {
-                    if c.is_alphanumeric() || c == '-' {
-                        c
-                    } else {
-                        '_'
-                    }
+            let notifications = state.notifications.clone();
+            let descriptor = gogosql_abstractions::BackgroundTaskDescriptor::new("Admin_HtmlDocs")
+                .category(gogosql_abstractions::BackgroundTaskCategory::Export);
+            state
+                .spawn(descriptor, move |_, _| {
+                    let path = dir.join(file_name(&title));
+                    let notification = match std::fs::create_dir_all(&dir)
+                        .and_then(|_| std::fs::write(&path, html))
+                    {
+                        Ok(()) => {
+                            super::open_path(&path);
+                            crate::state::simple_notification(
+                                NotificationSeverity::Success,
+                                "Admin_HtmlDocs",
+                                Some("Admin_SavedTo"),
+                                &[path.display().to_string()],
+                            )
+                        }
+                        Err(e) => crate::state::simple_notification(
+                            NotificationSeverity::Error,
+                            "Admin_HtmlDocs",
+                            Some("Admin_SaveFailed"),
+                            &[e.to_string()],
+                        ),
+                    };
+                    notifications.notify(notification);
+                    Ok(())
                 })
-                .collect();
-            let path = dir.join(format!(
-                "{safe}-{}.html",
-                chrono::Local::now().format("%Y%m%d-%H%M%S")
-            ));
-            match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, html)) {
-                Ok(()) => {
-                    super::open_path(&path);
-                    state.notify_simple(
-                        NotificationSeverity::Success,
-                        "Admin_HtmlDocs",
-                        Some("Admin_SavedTo"),
-                        &[path.display().to_string()],
-                    );
-                }
-                Err(e) => state.notify_simple(
-                    NotificationSeverity::Error,
-                    "Admin_HtmlDocs",
-                    Some("Admin_SaveFailed"),
-                    &[e.to_string()],
-                ),
-            }
+                .detach();
         },
     )
     .boxed()

@@ -40,6 +40,9 @@ pub enum Status {
     Different,
     OnlySource,
     OnlyTarget,
+    /// A definition could not be read (permission, timeout, scripter failure): nothing is
+    /// known about the difference, so the row has no script and is never synchronized.
+    Error,
 }
 
 impl Status {
@@ -49,6 +52,7 @@ impl Status {
             Self::Different => "Compare_Different",
             Self::OnlySource => "Compare_OnlySource",
             Self::OnlyTarget => "Compare_OnlyTarget",
+            Self::Error => "Compare_Unreadable",
         }
     }
 
@@ -59,6 +63,7 @@ impl Status {
             Self::Different => "different",
             Self::OnlySource => "onlyInSource",
             Self::OnlyTarget => "onlyInTarget",
+            Self::Error => "error",
         }
     }
 }
@@ -74,6 +79,29 @@ pub struct Row {
     pub script: Vec<String>,
     /// Checked for the migration script.
     pub include: bool,
+    /// Why a definition could not be read ([`Status::Error`]), localized.
+    pub error: Option<String>,
+}
+
+impl Row {
+    /// A row whose definition could not be read: unchecked, with no statement.
+    fn unreadable(kind: MetadataNodeKind, name: String, error: String) -> Self {
+        Self {
+            kind,
+            name,
+            status: Status::Error,
+            source_ddl: String::new(),
+            target_ddl: String::new(),
+            script: Vec::new(),
+            include: false,
+            error: Some(error),
+        }
+    }
+
+    /// Whether the row may be part of the migration script.
+    pub fn syncable(&self) -> bool {
+        !matches!(self.status, Status::Identical | Status::Error)
+    }
 }
 
 /// What the comparison leaves out or looks past: objects by name, and differences in the
@@ -196,21 +224,7 @@ impl CompareOptions {
         if self.ignore_collation {
             text = strip_collation(&text);
         }
-        for schema in schemas.iter().filter(|s| !s.is_empty()) {
-            let schema = schema.to_ascii_lowercase();
-            for quoted in [
-                format!("\"{schema}\"."),
-                format!("[{schema}]."),
-                format!("`{schema}`."),
-                format!("{schema}."),
-            ] {
-                // Found without case (ASCII, so byte offsets stay put); the rest keeps its case
-                // unless case is ignored.
-                while let Some(at) = text.to_ascii_lowercase().find(&quoted) {
-                    text.replace_range(at..at + quoted.len(), "");
-                }
-            }
-        }
+        text = strip_schema_qualifiers(&text, schemas);
         if self.ignore_case {
             text = text.to_lowercase();
         }
@@ -321,9 +335,23 @@ pub struct SchemaCompare {
     kinds: Vec<MetadataNodeKind>,
     /// The source and target schema of the last comparison, ignored by the DDL diff.
     schemas: [String; 2],
-    /// The side-by-side diff of the selected row, computed once per selection.
-    diff: Option<(usize, Vec<DiffLine>)>,
+    /// The side-by-side diff of the selected row and its script as shown, computed once per
+    /// selection (and target engine).
+    diff: Option<SelectedView>,
+    /// The migration script of the checked rows, rebuilt only when a row, a check or the type
+    /// filter changes.
+    plan: Option<Vec<String>>,
     save_dialog: Option<crate::file_dialogs::PendingDialog>,
+    /// The migration script being written to a file, off the interface thread.
+    saving: Option<Pending<()>>,
+}
+
+/// What the detail pane shows for the selected row, cached with what it was built from.
+struct SelectedView {
+    row: usize,
+    engine: Engine,
+    lines: Vec<DiffLine>,
+    script: String,
 }
 
 /// The kinds the type filter offers, with their labels.
@@ -382,7 +410,9 @@ impl SchemaCompare {
             kinds: FILTER_KINDS.iter().map(|(k, _)| *k).collect(),
             schemas: Default::default(),
             diff: None,
+            plan: None,
             save_dialog: None,
+            saving: None,
         }
     }
 
@@ -405,13 +435,16 @@ impl SchemaCompare {
         self.schemas = [String::new(), container.clone()];
         self.file_skipped = 0;
         // The script is read and parsed on the task too: a large file never stalls a frame.
-        self.loading = Some(state.spawn(descriptor, move |_, _| {
+        self.loading = Some(state.spawn(descriptor, move |_, cancel| {
             let bytes = crate::results::file_io::read_limited(
                 &path,
                 crate::results::file_io::MAX_LOAD_BYTES,
             )?;
             let read = gogosql_sql::ddl_reader::read(&String::from_utf8_lossy(&bytes));
             drop(bytes);
+            if cancel.is_cancelled() {
+                return Err(gogosql_abstractions::GgsError::Cancelled);
+            }
             let skipped = read.skipped_statements;
             let source_defs = read.tables;
             let target_root = find_container(&target, &container)?;
@@ -459,7 +492,7 @@ impl SchemaCompare {
         self.diff = None;
         self.error = None;
         self.schemas = [source_container.clone(), container.clone()];
-        self.loading = Some(state.spawn(descriptor, move |_, _| {
+        self.loading = Some(state.spawn(descriptor, move |_, cancel| {
             let node = match node {
                 Some(node) => node,
                 None => find_container(&source, &source_container)?.ok_or_else(|| {
@@ -469,6 +502,9 @@ impl SchemaCompare {
                     ))
                 })?,
             };
+            if cancel.is_cancelled() {
+                return Err(gogosql_abstractions::GgsError::Cancelled);
+            }
             compare_live_with(
                 &source,
                 &node,
@@ -477,6 +513,7 @@ impl SchemaCompare {
                 include_drops,
                 true,
                 &options,
+                cancel,
             )
             .map(|rows| (rows, 0))
         }));
@@ -505,10 +542,13 @@ pub fn compare_live(
         include_drops,
         objects,
         &CompareOptions::default(),
+        &gogosql_abstractions::CancellationToken::none(),
     )
 }
 
-/// [`compare_live`] with exclusion options.
+/// [`compare_live`] with exclusion options; `cancel` stops it between steps (and between the
+/// objects read by script).
+#[allow(clippy::too_many_arguments)]
 pub fn compare_live_with(
     source: &Session,
     node: &MetadataNode,
@@ -517,7 +557,15 @@ pub fn compare_live_with(
     include_drops: bool,
     objects: bool,
     options: &CompareOptions,
+    cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<Vec<Row>> {
+    let check = || {
+        if cancel.is_cancelled() {
+            Err(gogosql_abstractions::GgsError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
     let kept = |nodes: Vec<MetadataNode>| -> Vec<MetadataNode> {
         nodes
             .into_iter()
@@ -525,11 +573,13 @@ pub fn compare_live_with(
             .collect()
     };
     let source_defs = definitions(source, &kept(collect_tables(source, node)?))?;
+    check()?;
     let target_root = find_container(target, container)?;
     let target_defs = match &target_root {
         Some(n) => definitions(target, &kept(collect_tables(target, n)?))?,
         None => Vec::new(),
     };
+    check()?;
     let mut rows = diff(
         source,
         target,
@@ -547,7 +597,9 @@ pub fn compare_live_with(
             target_root.as_ref(),
             include_drops,
             options,
+            cancel,
         )?);
+        check()?;
         rows.sort_by_key(|a| (a.kind, a.name.to_lowercase()));
     }
     Ok(rows)
@@ -654,19 +706,66 @@ fn routine_header(ddl: &str) -> &str {
 
 /// A script compared without layout, case or the schema it was written in.
 fn normalized(ddl: &str, schemas: &[&str]) -> String {
-    let mut text = ddl.to_lowercase();
-    for schema in schemas.iter().filter(|s| !s.is_empty()) {
-        let schema = schema.to_lowercase();
-        for quoted in [
-            format!("\"{schema}\"."),
-            format!("[{schema}]."),
-            format!("`{schema}`."),
-            format!("{schema}."),
-        ] {
-            text = text.replace(&quoted, "");
-        }
+    strip_schema_qualifiers(&ddl.to_lowercase(), schemas)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `b` can be part of a bare identifier (so a qualifier must not start right after it).
+fn is_identifier_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'#' | b'@') || b >= 0x80
+}
+
+/// The text without the qualifiers `schema.`, `"schema".`, `[schema].` and `` `schema`. `` of
+/// any of `schemas` (ASCII case ignored), removed in one pass and only where a qualifier starts
+/// an identifier: with schema `s`, `items.id` is left alone. The rest keeps its case.
+fn strip_schema_qualifiers(text: &str, schemas: &[&str]) -> String {
+    let schemas: Vec<&[u8]> = schemas
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.as_bytes())
+        .collect();
+    if schemas.is_empty() {
+        return text.to_string();
     }
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let bytes = text.as_bytes();
+    // The length of the qualifier starting at `at`, if one does.
+    let qualifier = |at: usize| -> Option<usize> {
+        let rest = &bytes[at..];
+        let (open, close) = match rest.first()? {
+            b'"' => (1, Some(b'"')),
+            b'[' => (1, Some(b']')),
+            b'`' => (1, Some(b'`')),
+            _ => (0, None),
+        };
+        schemas.iter().find_map(|schema| {
+            let end = open + schema.len();
+            let name = rest.get(open..end)?;
+            if !name.eq_ignore_ascii_case(schema) {
+                return None;
+            }
+            let end = match close {
+                Some(c) => (rest.get(end) == Some(&c)).then_some(end + 1)?,
+                None => end,
+            };
+            (rest.get(end) == Some(&b'.')).then_some(end + 1)
+        })
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let starts = i == 0 || !is_identifier_byte(bytes[i - 1]) && bytes[i - 1] != b'.';
+        if starts && let Some(len) = qualifier(i) {
+            i += len;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // Only whole ASCII qualifiers were removed, at boundaries that are not inside a UTF-8
+    // sequence (the byte before is never a continuation byte, which counts as identifier).
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn diff_objects(
@@ -676,6 +775,7 @@ fn diff_objects(
     target_root: Option<&MetadataNode>,
     include_drops: bool,
     options: &CompareOptions,
+    cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<Vec<Row>> {
     let kept = |nodes: Vec<MetadataNode>| -> Vec<MetadataNode> {
         nodes
@@ -688,9 +788,76 @@ fn diff_objects(
         Some(n) => kept(collect_objects(target, n)?),
         None => Vec::new(),
     };
-    let script = |s: &Session, n: &MetadataNode, kind| s.script(n, kind).ok().flatten();
-    let dialect = target.dialect();
-    let engine = Engine::of(&target.provider().id());
+    // Once cancelled, no more scripts are read (the caller then reports the cancellation).
+    let scripter = |side: Side, n: &MetadataNode, kind| {
+        if cancel.is_cancelled() {
+            return Err(gogosql_abstractions::GgsError::Cancelled);
+        }
+        match side {
+            Side::Source => source.script(n, kind),
+            Side::Target => target.script(n, kind),
+        }
+    };
+    let schemas = [
+        container_schema(node),
+        target_root.map_or("", container_schema),
+    ];
+    Ok(diff_scripted(
+        &left,
+        &right,
+        &scripter,
+        target.dialect().as_ref(),
+        Engine::of(&target.provider().id()),
+        schemas,
+        include_drops,
+        options,
+    ))
+}
+
+/// Reads one object's script on one side.
+type Scripter<'a> = dyn Fn(Side, &MetadataNode, ScriptKind) -> GgsResult<Option<String>> + 'a;
+
+/// The side of the comparison a script is read from.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Source,
+    Target,
+}
+
+/// A script that must exist: `Ok(None)` or an empty text is as unreadable as an error, since
+/// comparing (or dropping) against an empty definition would be wrong.
+fn required_script(
+    scripter: &Scripter,
+    side: Side,
+    node: &MetadataNode,
+    kind: ScriptKind,
+) -> Result<String, String> {
+    let side_label = t(match side {
+        Side::Source => "Compare_Source",
+        Side::Target => "Transfer_Target",
+    });
+    match scripter(side, node, kind) {
+        Ok(Some(ddl)) if !ddl.trim().is_empty() => Ok(ddl),
+        Ok(_) => Err(tf("Compare_NoDefinition", &[&side_label])),
+        Err(e) => Err(tf("Compare_ReadFailed", &[&side_label, &e])),
+    }
+}
+
+/// The views, routines, sequences and triggers of both sides compared by script. **Template
+/// Method** (GoF): the steps are fixed; `scripter` reads each definition (the sessions, or a
+/// stub in tests). A definition that cannot be read makes a [`Status::Error`] row with no
+/// statement: never a DROP against a CREATE that is missing.
+#[allow(clippy::too_many_arguments)]
+fn diff_scripted(
+    left: &[MetadataNode],
+    right: &[MetadataNode],
+    scripter: &Scripter,
+    dialect: &dyn gogosql_sql::Dialect,
+    engine: Engine,
+    schemas: [&str; 2],
+    include_drops: bool,
+    options: &CompareOptions,
+) -> Vec<Row> {
     // A PostgreSQL routine is identified by its arguments too (overloads): the tree's
     // annotation holds `pg_get_function_identity_arguments`.
     let signature = |n: &MetadataNode| -> Option<String> {
@@ -734,25 +901,29 @@ fn diff_objects(
         let candidate = candidates.next()?;
         (lonely_left && candidates.next().is_none()).then_some(candidate)
     };
-    let schemas = [
-        container_schema(node),
-        target_root.map_or("", container_schema),
-    ];
-    let split = |kind, ddl: &str| options.script(batches(engine, dialect.as_ref(), kind, ddl));
+    let split = |kind, ddl: &str| options.script(batches(engine, dialect, kind, ddl));
     // The source's CREATE, written for the target schema.
-    let create = |kind, ddl: &str| {
-        split(
-            kind,
-            &retarget(ddl, schemas[0], schemas[1], dialect.as_ref()),
-        )
-    };
+    let create = |kind, ddl: &str| split(kind, &retarget(ddl, schemas[0], schemas[1], dialect));
+    let read = |side, n, kind| required_script(scripter, side, n, kind);
     let mut rows = Vec::new();
     let mut paired: Vec<&MetadataNode> = Vec::new();
-    for l in &left {
-        let source_ddl = script(source, l, ScriptKind::Create).unwrap_or_default();
+    for l in left {
         let exact = right.iter().find(|r| same(l, r));
-        match exact.or_else(|| renamed(l)) {
-            None => rows.push(Row {
+        let matched = exact.or_else(|| renamed(l));
+        if let Some(r) = matched
+            && exact.is_none()
+        {
+            paired.push(r);
+        }
+        let source_ddl = match read(Side::Source, l, ScriptKind::Create) {
+            Ok(ddl) => ddl,
+            Err(e) => {
+                rows.push(Row::unreadable(l.kind, label(l), e));
+                continue;
+            }
+        };
+        let Some(r) = matched else {
+            rows.push(Row {
                 kind: l.kind,
                 name: label(l),
                 status: Status::OnlySource,
@@ -760,64 +931,92 @@ fn diff_objects(
                 source_ddl,
                 target_ddl: String::new(),
                 include: true,
-            }),
-            Some(r) => {
-                if exact.is_none() {
-                    paired.push(r);
-                }
-                let target_ddl = script(target, r, ScriptKind::Create).unwrap_or_default();
-                let identical = exact.is_some()
-                    && options.normalize(&source_ddl, &schemas)
-                        == options.normalize(&target_ddl, &schemas);
-                let mut statements = Vec::new();
-                if !identical {
-                    // Same signature: PostgreSQL's CREATE OR REPLACE swaps the body in place
-                    // (keeping grants and dependants); anything else is dropped first, or the
-                    // new signature would only add an overload beside the old one.
-                    // CREATE OR REPLACE also refuses a changed result (return type, OUT
-                    // parameters) or renamed parameters, so a changed header drops first too.
-                    let replace = exact.is_some()
-                        && signature(l).is_some()
-                        && normalized(routine_header(&source_ddl), &schemas)
-                            == normalized(routine_header(&target_ddl), &schemas);
-                    if !replace && let Some(drop) = script(target, r, ScriptKind::Drop) {
-                        statements.extend(split(r.kind, &drop));
-                    }
-                    statements.extend(create(l.kind, &source_ddl));
-                }
-                rows.push(Row {
-                    kind: l.kind,
-                    name: label(l),
-                    status: if identical {
-                        Status::Identical
-                    } else {
-                        Status::Different
-                    },
-                    script: statements,
-                    source_ddl,
-                    target_ddl,
-                    include: !identical,
-                });
+                error: None,
+            });
+            continue;
+        };
+        let target_ddl = match read(Side::Target, r, ScriptKind::Create) {
+            Ok(ddl) => ddl,
+            Err(e) => {
+                let mut row = Row::unreadable(l.kind, label(l), e);
+                row.source_ddl = source_ddl;
+                rows.push(row);
+                continue;
             }
+        };
+        let identical = exact.is_some()
+            && options.normalize(&source_ddl, &schemas) == options.normalize(&target_ddl, &schemas);
+        let mut statements = Vec::new();
+        if !identical {
+            // Same signature: PostgreSQL's CREATE OR REPLACE swaps the body in place (keeping
+            // grants and dependants); anything else is dropped first, or the new signature
+            // would only add an overload beside the old one. CREATE OR REPLACE also refuses a
+            // changed result (return type, OUT parameters) or renamed parameters, so a changed
+            // header drops first too.
+            let replace = exact.is_some()
+                && signature(l).is_some()
+                && normalized(routine_header(&source_ddl), &schemas)
+                    == normalized(routine_header(&target_ddl), &schemas);
+            if !replace {
+                match scripter(Side::Target, r, ScriptKind::Drop) {
+                    Ok(Some(drop)) => statements.extend(split(r.kind, &drop)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        let mut row = Row::unreadable(
+                            l.kind,
+                            label(l),
+                            tf("Compare_ReadFailed", &[&t("Transfer_Target"), &e]),
+                        );
+                        row.source_ddl = source_ddl;
+                        row.target_ddl = target_ddl;
+                        rows.push(row);
+                        continue;
+                    }
+                }
+            }
+            statements.extend(create(l.kind, &source_ddl));
         }
+        rows.push(Row {
+            kind: l.kind,
+            name: label(l),
+            status: if identical {
+                Status::Identical
+            } else {
+                Status::Different
+            },
+            script: statements,
+            source_ddl,
+            target_ddl,
+            include: !identical,
+            error: None,
+        });
     }
     for r in right
         .iter()
         .filter(|r| unmatched_left(r) && !paired.iter().any(|p| std::ptr::eq(*p, *r)))
     {
+        let drop = match read(Side::Target, r, ScriptKind::Drop) {
+            Ok(drop) => drop,
+            Err(e) => {
+                rows.push(Row::unreadable(r.kind, label(r), e));
+                continue;
+            }
+        };
         rows.push(Row {
             kind: r.kind,
             name: label(r),
             status: Status::OnlyTarget,
             source_ddl: String::new(),
-            target_ddl: script(target, r, ScriptKind::Create).unwrap_or_default(),
-            script: script(target, r, ScriptKind::Drop)
-                .map(|d| split(r.kind, &d))
+            target_ddl: scripter(Side::Target, r, ScriptKind::Create)
+                .ok()
+                .flatten()
                 .unwrap_or_default(),
+            script: split(r.kind, &drop),
             include: include_drops,
+            error: None,
         });
     }
-    Ok(rows)
+    rows
 }
 
 /// The schema (or database) a container node stands for.
@@ -955,7 +1154,7 @@ fn rank(kind: MetadataNodeKind) -> u8 {
 pub fn sync_statements<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<String> {
     let mut chosen: Vec<&Row> = rows
         .into_iter()
-        .filter(|r| r.include && r.status != Status::Identical)
+        .filter(|r| r.include && r.syncable())
         .collect();
     chosen.sort_by_key(|r| {
         let drop = r.status == Status::OnlyTarget;
@@ -1035,7 +1234,11 @@ pub fn apply_statements(
                 } = r
                     && failure.is_none()
                 {
-                    failure = Some(format!("{}\n=> {error:?}", statement.text));
+                    failure = Some(format!(
+                        "{}\n=> {}",
+                        statement.text,
+                        crate::results::cards::error_text(&error)
+                    ));
                 }
             },
         )
@@ -1231,6 +1434,7 @@ fn diff_with(
                     target_ddl: String::new(),
                     script,
                     include: true,
+                    error: None,
                 });
             }
             Some(existing) => {
@@ -1276,6 +1480,7 @@ fn diff_with(
                     target_ddl,
                     include: !script.is_empty(),
                     script,
+                    error: None,
                 });
             }
         }
@@ -1300,6 +1505,7 @@ fn diff_with(
                 .join(";\n"),
             script: vec![format!("DROP TABLE {name}")],
             include: include_drops,
+            error: None,
         });
     }
     rows.sort_by_key(|a| a.name.to_lowercase());
@@ -1317,9 +1523,10 @@ impl Overlay for SchemaCompare {
         match take_finished(&mut self.loading) {
             Some(Ok((rows, skipped))) => {
                 self.rows = rows;
+                self.plan = None;
                 self.file_skipped = skipped;
             }
-            Some(Err(e)) => self.error = Some(e.to_string()),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
         let sessions = state.sessions();
@@ -1472,6 +1679,7 @@ impl Overlay for SchemaCompare {
             for (kind, key) in FILTER_KINDS {
                 let mut on = self.kinds.contains(&kind);
                 if ui.checkbox(&mut on, t(key)).changed() {
+                    self.plan = None;
                     if on {
                         self.kinds.push(kind);
                     } else {
@@ -1503,7 +1711,16 @@ impl Overlay for SchemaCompare {
                 .size(12.0)
                 .color(p.muted),
             );
+            let unreadable = counts(Status::Error);
+            if unreadable > 0 {
+                ui.label(
+                    RichText::new(tf("Compare_UnreadableCount", &[&unreadable]))
+                        .size(12.0)
+                        .color(p.danger),
+                );
+            }
             let shown: Vec<bool> = self.rows.iter().map(|r| self.shown(r)).collect();
+            let mut checks_changed = false;
             egui::ScrollArea::vertical()
                 .id_salt("compare_rows")
                 .max_height(200.0)
@@ -1513,15 +1730,17 @@ impl Overlay for SchemaCompare {
                             continue;
                         }
                         ui.horizontal(|ui| {
-                            ui.add_enabled(
-                                r.status != Status::Identical,
-                                egui::Checkbox::without_text(&mut r.include),
-                            );
+                            checks_changed |= ui
+                                .add_enabled(
+                                    r.syncable(),
+                                    egui::Checkbox::without_text(&mut r.include),
+                                )
+                                .changed();
                             let color = match r.status {
                                 Status::Identical => p.muted,
                                 Status::Different => p.warning,
                                 Status::OnlySource => p.success,
-                                Status::OnlyTarget => p.danger,
+                                Status::OnlyTarget | Status::Error => p.danger,
                             };
                             ui.label(RichText::new(kind_label(r.kind)).color(p.muted).size(12.0));
                             if ui
@@ -1530,30 +1749,49 @@ impl Overlay for SchemaCompare {
                             {
                                 self.selected = Some(i);
                             }
-                            ui.label(RichText::new(t(r.status.key())).color(color).size(12.0));
+                            let status =
+                                ui.label(RichText::new(t(r.status.key())).color(color).size(12.0));
+                            if let Some(e) = &r.error {
+                                status.on_hover_text(e);
+                            }
                         });
                     }
                 });
+            if checks_changed {
+                self.plan = None;
+            }
             if let Some(i) = self.selected.filter(|i| shown.get(*i) == Some(&true))
                 && let Some(r) = self.rows.get(i)
             {
-                if self.diff.as_ref().is_none_or(|(at, _)| *at != i) {
-                    let schemas = [self.schemas[0].as_str(), self.schemas[1].as_str()];
-                    self.diff = Some((i, line_diff(&r.source_ddl, &r.target_ddl, &schemas)));
-                }
                 let engine = target
                     .as_ref()
                     .map_or(Engine::Generic, |s| Engine::of(&s.provider().id()));
-                let script = render_script(engine, &r.script, false);
-                if let Some((_, lines)) = &self.diff {
-                    ddl_diff(ui, p, lines);
+                if self
+                    .diff
+                    .as_ref()
+                    .is_none_or(|v| v.row != i || v.engine != engine)
+                {
+                    let schemas = [self.schemas[0].as_str(), self.schemas[1].as_str()];
+                    self.diff = Some(SelectedView {
+                        row: i,
+                        engine,
+                        lines: line_diff(&r.source_ddl, &r.target_ddl, &schemas),
+                        script: render_script(engine, &r.script, false),
+                    });
+                }
+                if let Some(e) = &r.error {
+                    ui.label(RichText::new(e).color(p.danger));
+                }
+                let script = self.diff.as_ref().map_or("", |v| v.script.as_str());
+                if let Some(v) = &self.diff {
+                    ddl_diff(ui, p, &v.lines);
                 }
                 ui.label(RichText::new(t("Compare_Script")).size(12.0).color(p.muted));
                 egui::ScrollArea::both()
                     .id_salt("compare_pane_script")
                     .max_height(140.0)
                     .show(ui, |ui| {
-                        let mut shown: &str = &script;
+                        let mut shown: &str = script;
                         crate::widgets::name_field(
                             ui.add(
                                 egui::TextEdit::multiline(&mut shown)
@@ -1572,15 +1810,21 @@ impl Overlay for SchemaCompare {
             if let Some(path) = answer
                 && let Some(target) = &target
             {
-                let statements = sync_statements(self.rows.iter().filter(|r| self.shown_kind(r)));
                 let engine = Engine::of(&target.provider().id());
-                if let Err(e) = std::fs::write(&path, render_script(engine, &statements, true)) {
-                    self.error = Some(e.to_string());
-                }
+                let sql = render_script(engine, self.plan(), true);
+                let descriptor = BackgroundTaskDescriptor::new("Compare_SaveScript")
+                    .category(BackgroundTaskCategory::Export);
+                self.saving = Some(state.spawn(descriptor, move |_, _| {
+                    std::fs::write(&path, sql)
+                        .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))
+                }));
             }
         }
+        if let Some(Err(e)) = take_finished(&mut self.saving) {
+            self.error = Some(e.to_string());
+        }
         ui.add_space(8.0);
-        let statements = sync_statements(self.rows.iter().filter(|r| self.shown_kind(r)));
+        let count = self.plan().len();
         let engine = target
             .as_ref()
             .map_or(Engine::Generic, |s| Engine::of(&s.provider().id()));
@@ -1588,18 +1832,17 @@ impl Overlay for SchemaCompare {
             egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let ready = !statements.is_empty() && target.is_some();
+                let ready = count > 0 && target.is_some();
                 if ui
-                    .add(
-                        AccentButton::new(tf("Compare_Apply", &[&statements.len()])).enabled(ready),
-                    )
+                    .add(AccentButton::new(tf("Compare_Apply", &[&count])).enabled(ready))
                     .clicked()
                     && let Some(target) = &target
                 {
+                    let statements = self.plan().clone();
                     let shown = render_script(engine, &statements, false);
                     state.send(
                         ApplySql::new(target.clone(), t("Compare_Script"), String::new())
-                            .statements(shown, statements.clone())
+                            .statements(shown, statements)
                             .destructive()
                             .boxed(),
                     );
@@ -1609,7 +1852,7 @@ impl Overlay for SchemaCompare {
                     .clicked()
                     && let Some(target) = &target
                 {
-                    let sql = render_script(engine, &statements, true);
+                    let sql = render_script(engine, self.plan(), true);
                     state.send(open_query(target, t("Compare_Script"), sql, false));
                 }
                 if ui
@@ -1662,9 +1905,12 @@ impl SchemaCompare {
         });
     }
 
-    /// Whether a row's kind is in the type filter (what the script is made of).
-    fn shown_kind(&self, row: &Row) -> bool {
-        self.kinds.contains(&row.kind)
+    /// The migration script of the checked rows of the kinds shown, built on first use after
+    /// a change.
+    fn plan(&mut self) -> &Vec<String> {
+        let (rows, kinds) = (&self.rows, &self.kinds);
+        self.plan
+            .get_or_insert_with(|| sync_statements(rows.iter().filter(|r| kinds.contains(&r.kind))))
     }
 }
 
@@ -1717,6 +1963,83 @@ fn ddl_diff(ui: &mut Ui, p: &Palette, lines: &[DiffLine]) {
 mod tests {
     use super::*;
     use gogosql_provider_postgresql::PostgreSqlDialect;
+
+    fn view(name: &str) -> MetadataNode {
+        MetadataNode::new(format!("s/{name}"), name, MetadataNodeKind::View)
+    }
+
+    fn scripted(left: &[MetadataNode], right: &[MetadataNode], scripter: &Scripter) -> Vec<Row> {
+        let dialect = PostgreSqlDialect::instance();
+        diff_scripted(
+            left,
+            right,
+            scripter,
+            dialect.as_ref(),
+            Engine::PostgreSql,
+            ["s", "s"],
+            true,
+            &CompareOptions::default(),
+        )
+    }
+
+    #[test]
+    fn an_unreadable_source_never_drops_the_target_object() {
+        let v = [view("v")];
+        // The source refuses (no grant); the target reads fine.
+        let rows = scripted(&v, &v, &|side, n, kind| match (side, kind) {
+            (Side::Source, _) => Err(gogosql_abstractions::GgsError::other("permission denied")),
+            (Side::Target, ScriptKind::Drop) => Ok(Some(format!("DROP VIEW {}", n.name))),
+            (Side::Target, _) => Ok(Some(format!("CREATE VIEW {} AS SELECT 1", n.name))),
+        });
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.status, Status::Error);
+        assert!(r.script.is_empty() && !r.include && !r.syncable());
+        assert!(r.error.is_some());
+        assert!(sync_statements(&rows).is_empty());
+        // Both sides empty is not "identical" either.
+        let rows = scripted(&v, &v, &|_, _, _| Ok(None));
+        assert_eq!(rows[0].status, Status::Error);
+        // An unreadable target drop leaves the only-in-target row with no statement.
+        let rows = scripted(&[], &v, &|_, _, kind| match kind {
+            ScriptKind::Drop => Err(gogosql_abstractions::GgsError::other("timeout")),
+            _ => Ok(Some("CREATE VIEW v AS SELECT 1".into())),
+        });
+        assert_eq!(rows[0].status, Status::Error);
+        assert!(sync_statements(&rows).is_empty());
+    }
+
+    #[test]
+    fn readable_objects_still_compare() {
+        let v = [view("v")];
+        let rows = scripted(&v, &v, &|side, _, kind| {
+            Ok(Some(match (side, kind) {
+                (_, ScriptKind::Drop) => "DROP VIEW s.v".into(),
+                (Side::Source, _) => "CREATE VIEW s.v AS SELECT 2".into(),
+                (Side::Target, _) => "CREATE VIEW s.v AS SELECT 1".into(),
+            }))
+        });
+        assert_eq!(rows[0].status, Status::Different);
+        assert!(rows[0].include);
+        assert_eq!(rows[0].script.len(), 2, "{:?}", rows[0].script);
+    }
+
+    #[test]
+    fn schema_qualifiers_are_stripped_only_at_identifier_starts() {
+        assert_eq!(
+            strip_schema_qualifiers("select items.id from s.t join \"S\".u", &["s"]),
+            "select items.id from t join u"
+        );
+        assert_eq!(
+            strip_schema_qualifiers("[dbo].[t], DBO.x, xdbo.y", &["dbo"]),
+            "[t], x, xdbo.y"
+        );
+        let o = CompareOptions::default();
+        assert_ne!(
+            o.normalize("select items.id", &["s"]),
+            o.normalize("select itemid", &["s"])
+        );
+    }
 
     #[test]
     fn exclusion_patterns_match_names_without_case() {

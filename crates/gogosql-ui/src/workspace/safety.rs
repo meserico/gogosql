@@ -6,11 +6,13 @@ use crate::commands::{AppCommand, ExecuteScope};
 use crate::i18n::{t, tf};
 use crate::overlays::confirmation::Confirmation;
 use crate::state::AppState;
+use gogosql_abstractions::SplitterOptions;
 use gogosql_abstractions::{
     ConfirmStatements, ConnectionDescriptor, NotificationSeverity, SafetyRules, StatementInfo,
     StatementKind,
 };
 use gogosql_data::Session;
+use gogosql_sql::Dialect;
 use std::sync::Arc;
 
 /// The rules in force for a connection.
@@ -18,21 +20,44 @@ pub fn rules(state: &AppState, descriptor: &ConnectionDescriptor) -> SafetyRules
     state.settings.ext.environments.effective(descriptor)
 }
 
-/// The text with comments and quoted literals blanked, upper-cased: enough to look for words.
-fn words_only(sql: &str) -> String {
+/// The text with comments, quoted literals and quoted names blanked, upper-cased: enough to
+/// look for words. The dialect says whether `[name]` is a quoted name and whether a backslash
+/// escapes the next character inside a literal.
+fn words_only(sql: &str, options: &SplitterOptions) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut chars = sql.chars().peekable();
+    let mut previous = ' ';
     while let Some(c) = chars.next() {
-        match c {
-            '\'' | '"' | '`' => {
-                let close = c;
-                for d in chars.by_ref() {
-                    if d == close {
+        let quote = match c {
+            '\'' | '"' => Some(c),
+            '`' if options.supports_backtick_identifiers => Some(c),
+            '[' if options.supports_bracket_identifiers => Some(']'),
+            _ => None,
+        };
+        if let Some(close) = quote {
+            // Backslashes escape in every literal of the dialect, or only in `E'…'`.
+            let backslash = c == '\''
+                && (options.supports_backslash_escapes
+                    || (options.supports_escape_string_prefix
+                        && previous.eq_ignore_ascii_case(&'e')));
+            while let Some(d) = chars.next() {
+                if backslash && d == '\\' {
+                    chars.next();
+                } else if d == close {
+                    // A doubled quote is an escaped quote, not the end.
+                    if close != ']' && chars.peek() == Some(&close) {
+                        chars.next();
+                    } else {
                         break;
                     }
                 }
-                out.push(' ');
             }
+            out.push(' ');
+            previous = ' ';
+            continue;
+        }
+        previous = c;
+        match c {
             '-' if chars.peek() == Some(&'-') => {
                 for d in chars.by_ref() {
                     if d == '\n' {
@@ -90,8 +115,8 @@ fn top_level_words(text: &str) -> Vec<&str> {
 /// Behind a CTE list (`WITH x AS (...) DELETE ...`) the main verb is the first statement verb
 /// outside the CTE bodies, and only a WHERE outside parentheses counts: a WHERE inside a CTE
 /// or a sub-query does not bound the write, and `FOR UPDATE` on a read is not a write.
-pub fn is_unbounded_write(sql: &str) -> bool {
-    let text = words_only(sql);
+pub fn is_unbounded_write(sql: &str, options: &SplitterOptions) -> bool {
+    let text = words_only(sql, options);
     let words = top_level_words(&text);
     let Some(first) = words.first() else {
         return false;
@@ -118,10 +143,12 @@ pub fn is_unbounded_write(sql: &str) -> bool {
 }
 
 /// The one-based lines of the unbounded writes of a script, for the warning while typing.
-pub fn unbounded_lines(statements: &[StatementInfo]) -> Vec<usize> {
-    statements
+pub fn unbounded_lines(dialect: &dyn Dialect, text: &str) -> Vec<usize> {
+    let options = dialect.splitter_options();
+    dialect
+        .split(text)
         .iter()
-        .filter(|s| is_unbounded_write(&s.text))
+        .filter(|s| is_unbounded_write(&s.text, options))
         .map(|s| s.start_line)
         .collect()
 }
@@ -202,9 +229,11 @@ pub fn approve(
         return true;
     }
     let unbounded: Vec<&StatementInfo> = if state.settings.ext.warn_unbounded_writes {
+        let dialect = session.dialect();
+        let options = dialect.splitter_options();
         statements
             .iter()
-            .filter(|s| is_unbounded_write(&s.text))
+            .filter(|s| is_unbounded_write(&s.text, options))
             .collect()
     } else {
         Vec::new()
@@ -332,7 +361,12 @@ pub fn timeout_seconds(state: &AppState) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::is_unbounded_write as u;
+    use super::is_unbounded_write;
+    use gogosql_abstractions::SplitterOptions;
+
+    fn u(sql: &str) -> bool {
+        is_unbounded_write(sql, &SplitterOptions::ansi())
+    }
 
     #[test]
     fn operations_are_refused_by_the_matching_block() {
@@ -379,5 +413,30 @@ mod tests {
             "WITH x AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM x)"
         ));
         assert!(u("UPDATE t SET a = (SELECT b FROM s WHERE s.id = 1)"));
+        // A bracketed name is a name where the dialect quotes with brackets.
+        let brackets = SplitterOptions {
+            supports_bracket_identifiers: true,
+            ..SplitterOptions::ansi()
+        };
+        assert!(is_unbounded_write("UPDATE t SET [where] = 1", &brackets));
+        assert!(!is_unbounded_write(
+            "UPDATE t SET [a] = 1 WHERE id = 2",
+            &brackets
+        ));
+        // A backslash escape does not end the literal where the dialect honours it.
+        let backslash = SplitterOptions {
+            supports_backslash_escapes: true,
+            ..SplitterOptions::ansi()
+        };
+        assert!(is_unbounded_write(
+            "UPDATE t SET a = 'it\\' where'",
+            &backslash
+        ));
+        assert!(!is_unbounded_write(
+            "UPDATE t SET a = 'it\\'s' WHERE id = 1",
+            &backslash
+        ));
+        // A doubled quote stays inside the literal.
+        assert!(u("UPDATE t SET a = 'it''s where'"));
     }
 }

@@ -108,6 +108,11 @@ Where the password comes from.
 - **How:**
   - **Saved in the keychain**: stored in the system's secure store.
   - **Ask every time**: asked at each connect; used for that connection only, never saved.
+    A password typed in the connection editor is used by **Test** and **Connect** and dropped
+    when the connection is saved; with none typed, Connect asks for it. Every other way of
+    opening the connection (the Connections panel, Open anything, repeating a transfer,
+    reopening a work session) asks too, once: a second connect while the question is open
+    waits for it.
   - **From a command**: the **Password command** runs in the shell and the first line it prints
     is used (handy for short-lived cloud tokens). It gets no input (a command that prompts fails
     at once), Cancel stops it, and one still running after 120 seconds is stopped with an error
@@ -147,7 +152,8 @@ Moves saved connections between machines.
   connections are added as new ones; type the passphrase if the file is encrypted. A file that
   cannot be read gives a coded error (`GGS-IMP-0001` not an encrypted export, `GGS-IMP-0002`
   wrong passphrase or damaged file, `GGS-IMP-0003` passphrase needed, `GGS-IMP-0004` not a
-  connection export).
+  connection export), shown in the dialog with its code. The passphrase key derivation and the
+  file are handled in the background, so the window keeps responding.
 - **Notes:** passwords are left out by default; without encryption they are readable by anyone
   with the file. An export file can come from anyone, so nothing in it runs when you connect:
   on import the **Password command** and the **SQL run after connecting** are removed (a
@@ -190,7 +196,10 @@ Statements that change every row are flagged while you type and again before the
 - **Notes:** `WHERE CURRENT OF` counts as a WHERE. Only a WHERE of the statement itself counts,
   not one inside parentheses (a sub-query or a CTE): `WITH x AS (SELECT … WHERE …) DELETE FROM t`
   is flagged. Behind a `WITH`, the statement's own verb decides: `WITH … SELECT … FOR UPDATE` is
-  a read and is not flagged.
+  a read and is not flagged. Quoted names are not read as words: `[where]` on engines that
+  quote with brackets (SQL Server, SQLite), `` `where` `` on engines that quote with backticks; a
+  backslash-escaped quote (`'it\'s'`) stays inside its literal where the engine honours
+  backslash escapes.
 
 ## History safety and privacy mode
 

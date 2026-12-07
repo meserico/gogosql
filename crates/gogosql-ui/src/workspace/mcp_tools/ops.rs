@@ -888,6 +888,9 @@ fn schema_compare(c: &Ctx) -> Result<Json, String> {
                 "status": r.status.code(),
                 "script": r.script,
             });
+            if let Some(e) = &r.error {
+                o["error"] = json!(e);
+            }
             if c.flag("ddl") {
                 o["sourceDdl"] = json!(r.source_ddl);
                 o["targetDdl"] = json!(r.target_ddl);
@@ -901,6 +904,7 @@ fn schema_compare(c: &Ctx) -> Result<Json, String> {
         "different": count(Status::Different),
         "onlyInSource": count(Status::OnlySource),
         "onlyInTarget": count(Status::OnlyTarget),
+        "unreadable": count(Status::Error),
         "objects": objects,
         "syncScript": script,
     }))

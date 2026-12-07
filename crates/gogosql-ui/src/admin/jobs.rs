@@ -65,10 +65,22 @@ pub struct JobEditor {
     enabled: bool,
     description: String,
     body: String,
+    /// Where SQL Server Agent runs the step: the session's database for a new job, the step's
+    /// own one for a job being changed.
+    database: String,
     mode: ScheduleMode,
     every: u32,
     unit: IntervalUnit,
     native: String,
+    /// The statements and their shown text, with the spec and scheduler they were built for.
+    preview: Option<JobPreview>,
+}
+
+struct JobPreview {
+    spec: JobSpec,
+    flavour: JobFlavour,
+    statements: Result<Vec<String>, &'static str>,
+    shown: String,
 }
 
 impl JobEditor {
@@ -76,7 +88,6 @@ impl JobEditor {
     pub fn create(session: Arc<Session>, flavours: Vec<JobFlavour>) -> Option<Self> {
         let flavour = *flavours.first()?;
         Some(Self {
-            session,
             flavours,
             flavour,
             original: None,
@@ -84,10 +95,16 @@ impl JobEditor {
             enabled: true,
             description: String::new(),
             body: String::new(),
+            database: session
+                .server_info()
+                .map(|i| i.database_name)
+                .unwrap_or_default(),
             mode: ScheduleMode::Every,
             every: 1,
             unit: IntervalUnit::Day,
             native: String::new(),
+            preview: None,
+            session,
         })
     }
 
@@ -101,11 +118,13 @@ impl JobEditor {
             enabled: job.enabled,
             description: job.description.trim().to_string(),
             body: job.body.trim().to_string(),
+            database: job.database.trim().to_string(),
             mode: ScheduleMode::Keep,
             every: 1,
             unit: IntervalUnit::Day,
             native: job.schedule.trim().to_string(),
             original: Some(job),
+            preview: None,
         }
     }
 
@@ -137,26 +156,43 @@ impl JobEditor {
             },
             body: self.body.clone(),
             description: self.description.clone(),
+            database: self.database.trim().to_string(),
         }
+    }
+
+    /// Rebuilds the preview when the spec or the scheduler changed.
+    fn refresh_preview(&mut self) {
+        let spec = self.spec();
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.spec == spec && p.flavour == self.flavour)
+        {
+            return;
+        }
+        let statements = self.statements();
+        let shown = statements
+            .as_ref()
+            .map(|l| l.join(";\n\n"))
+            .unwrap_or_default();
+        self.preview = Some(JobPreview {
+            spec,
+            flavour: self.flavour,
+            statements,
+            shown,
+        });
     }
 
     /// The statements to run, or the localization key of what is wrong.
     pub fn statements(&self) -> Result<Vec<String>, &'static str> {
         let dialect = self.session.dialect();
-        let database = self
-            .session
-            .server_info()
-            .map(|i| i.database_name)
-            .unwrap_or_default();
         let spec = self.spec();
         match &self.original {
             None if self.mode == ScheduleMode::None && !self.flavour.supports_unscheduled() => {
                 Err("Jobs_ScheduleRequired")
             }
-            None => self.flavour.create(dialect.as_ref(), &spec, &database),
-            Some(job) => self
-                .flavour
-                .alter(dialect.as_ref(), &job.name, &spec, &database),
+            None => self.flavour.create(dialect.as_ref(), &spec),
+            Some(job) => self.flavour.alter(dialect.as_ref(), &job.name, &spec),
         }
     }
 }
@@ -388,6 +424,20 @@ impl Overlay for JobEditor {
                 });
                 ui.end_row();
 
+                if self.flavour == JobFlavour::SqlServerAgent {
+                    ui.label(t("Jobs_StepDatabase"));
+                    let r =
+                        ui.add(egui::TextEdit::singleline(&mut self.database).desired_width(300.0));
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::TextInput,
+                            true,
+                            t("Jobs_StepDatabase"),
+                        )
+                    });
+                    ui.end_row();
+                }
+
                 if self.flavour.supports_description() {
                     ui.label(t("Jobs_Description"));
                     let r = ui.add(
@@ -415,11 +465,15 @@ impl Overlay for JobEditor {
             egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, true, t("Jobs_Body"))
         });
         ui.add_space(6.0);
-        let statements = self.statements();
+        self.refresh_preview();
+        let Some(preview) = &self.preview else {
+            return OverlayResult::Keep;
+        };
+        let statements = &preview.statements;
         ui.label(RichText::new(t("Admin_Preview")).color(p.muted));
-        match &statements {
-            Ok(list) => {
-                let mut shown = list.join(";\n\n");
+        match statements {
+            Ok(_) => {
+                let mut shown: &str = &preview.shown;
                 egui::ScrollArea::vertical()
                     .id_salt("job_preview")
                     .max_height(160.0)
@@ -460,7 +514,7 @@ impl Overlay for JobEditor {
                     response
                 };
                 if response.clicked()
-                    && let Ok(list) = statements
+                    && let Ok(list) = statements.clone()
                 {
                     let title = if self.original.is_some() {
                         t("Jobs_EditTitle")

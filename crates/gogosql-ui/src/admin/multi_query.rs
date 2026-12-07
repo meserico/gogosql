@@ -17,11 +17,39 @@ use gogosql_data::Session;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+/// The most rows read from each server: the driver stops there, so a `SELECT *` on a large
+/// table never fills memory.
+const MAX_ROWS_PER_SERVER: usize = 2000;
+
 #[derive(Default, Clone)]
 struct Merged {
     columns: Vec<String>,
     rows: Vec<Vec<String>>,
     errors: Vec<(String, String)>,
+    /// The servers that had more rows than [`MAX_ROWS_PER_SERVER`].
+    truncated: Vec<String>,
+}
+
+/// The first result set of a command's results: columns, rows and whether it was cut.
+type FirstRows = (Vec<String>, Vec<Vec<gogosql_abstractions::Value>>, bool);
+
+fn first_rows(results: Vec<gogosql_data::DriverResult>) -> FirstRows {
+    results
+        .into_iter()
+        .find_map(|r| match r {
+            gogosql_data::DriverResult::Rows {
+                columns,
+                rows,
+                truncated,
+                ..
+            } => Some((
+                columns.into_iter().map(|c| c.name).collect(),
+                rows,
+                truncated,
+            )),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 pub struct MultiQuery {
@@ -157,11 +185,14 @@ impl Overlay for MultiQuery {
                 let sql = self.sql.clone();
                 let descriptor = BackgroundTaskDescriptor::new("Admin_MultiQuery")
                     .category(BackgroundTaskCategory::Query);
-                self.running = Some(state.spawn(descriptor, move |_, _| {
+                self.running = Some(state.spawn(descriptor, move |_, cancel| {
                     let handles: Vec<_> = chosen
                         .into_iter()
                         .map(|s| {
                             let sql = sql.clone();
+                            // Every server's command is interrupted by Cancel or by closing
+                            // the dialog.
+                            let cancel = cancel.clone();
                             std::thread::spawn(move || {
                                 let name = s.descriptor().display_name.clone();
                                 // A read-only connection still runs a SELECT; anything else is
@@ -175,10 +206,17 @@ impl Overlay for MultiQuery {
                                 {
                                     return (name, Err(t("Admin_ReadOnlyBlocked")));
                                 }
+                                let options = gogosql_data::CommandOptions {
+                                    max_rows: MAX_ROWS_PER_SERVER,
+                                    ..Default::default()
+                                };
                                 (
                                     name,
-                                    s.with_connection(|c| c.query(&sql, &[]))
-                                        .map_err(|e| e.to_string()),
+                                    s.with_connection_cancellable(&cancel, |c| {
+                                        c.run(&sql, &[], &options, &cancel).map(|(r, _)| r)
+                                    })
+                                    .map(first_rows)
+                                    .map_err(|e| crate::results::file_io::error_text(&e)),
                                 )
                             })
                         })
@@ -189,11 +227,13 @@ impl Overlay for MultiQuery {
                             continue;
                         };
                         match outcome {
-                            Ok((cols, rows)) => {
+                            Ok((cols, rows, truncated)) => {
+                                if truncated {
+                                    m.truncated.push(name.clone());
+                                }
                                 if m.columns.is_empty() {
-                                    m.columns = std::iter::once(t("Admin_Server"))
-                                        .chain(cols.iter().map(|c| c.name.clone()))
-                                        .collect();
+                                    m.columns =
+                                        std::iter::once(t("Admin_Server")).chain(cols).collect();
                                 }
                                 for r in rows {
                                     let mut line = vec![name.clone()];
@@ -206,11 +246,17 @@ impl Overlay for MultiQuery {
                             Err(e) => m.errors.push((name, e)),
                         }
                     }
+                    if cancel.is_cancelled() {
+                        return Err(gogosql_abstractions::GgsError::Cancelled);
+                    }
                     Ok(m)
                 }));
             }
-            if self.running.is_some() {
+            if let Some(running) = &self.running {
                 ui.spinner();
+                if ui.button(t("Common_Cancel")).clicked() {
+                    running.cancel();
+                }
             }
             if let Some(m) = &self.merged
                 && ui
@@ -229,20 +275,17 @@ impl Overlay for MultiQuery {
             for (server, e) in &m.errors {
                 ui.label(RichText::new(format!("{server}: {e}")).color(p.danger));
             }
-            egui::ScrollArea::both().max_height(320.0).show(ui, |ui| {
-                egui::Grid::new("multi_grid").striped(true).show(ui, |ui| {
-                    for c in &m.columns {
-                        ui.label(RichText::new(c).strong());
-                    }
-                    ui.end_row();
-                    for r in m.rows.iter().take(5000) {
-                        for v in r {
-                            ui.label(v);
-                        }
-                        ui.end_row();
-                    }
-                });
-            });
+            if !m.truncated.is_empty() {
+                ui.label(
+                    RichText::new(tf(
+                        "Admin_MultiTruncated",
+                        &[&MAX_ROWS_PER_SERVER, &m.truncated.join(", ")],
+                    ))
+                    .size(12.0)
+                    .color(p.warning),
+                );
+            }
+            rows_table(ui, m);
         }
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(
@@ -256,6 +299,36 @@ impl Overlay for MultiQuery {
         );
         result
     }
+}
+
+/// The merged rows in a table that lays out only the rows in view.
+fn rows_table(ui: &mut Ui, m: &Merged) {
+    use egui_extras::{Column, TableBuilder};
+    let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+    ui.push_id("multi_grid", |ui| {
+        TableBuilder::new(ui)
+            .striped(true)
+            .max_scroll_height(320.0)
+            .columns(Column::auto().resizable(true).clip(true), m.columns.len())
+            .header(height, |mut header| {
+                for c in &m.columns {
+                    header.col(|ui| {
+                        ui.label(RichText::new(c).strong());
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(height, m.rows.len(), |mut row| {
+                    if let Some(r) = m.rows.get(row.index()) {
+                        for v in r {
+                            row.col(|ui| {
+                                ui.label(v);
+                            });
+                        }
+                    }
+                });
+            });
+    });
 }
 
 #[cfg(test)]

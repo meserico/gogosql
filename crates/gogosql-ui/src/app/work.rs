@@ -600,7 +600,12 @@ fn document_for(
         ),
         DocumentSnapshot::TableDesigner { node, schema, .. } => match node {
             Some(node) => Box::new(
-                crate::documents::table_designer::TableDesignerDocument::open(id, session, node),
+                crate::documents::table_designer::TableDesignerDocument::open(
+                    id,
+                    session,
+                    node,
+                    crate::documents::table_designer::DesignerTab::Structure,
+                ),
             ),
             None => Box::new(
                 crate::documents::table_designer::TableDesignerDocument::new_table(
@@ -888,6 +893,7 @@ pub fn take_quiet(app: &mut GoGoSqlApp, session: &Session) -> bool {
 /// A connect will not happen: the quiet-reconnect marker and the documents a restore deferred
 /// for it go, so a later manual connect opens its editor and nothing pops up unasked.
 pub fn connect_abandoned(app: &mut GoGoSqlApp, connection: uuid::Uuid) {
+    app.state.connects_prompting.remove(&connection);
     if app.work.quiet.remove(&connection) {
         app.work
             .deferred
@@ -907,9 +913,9 @@ pub fn on_connected(app: &mut GoGoSqlApp, session: &Arc<Session>) {
             .category(BackgroundTaskCategory::Connection)
             .owner(session.id().to_string())
             .args(&[&session.descriptor().display_name]);
-        let _ = app
-            .state
-            .spawn(task, move |_, _| worker.set_auto_commit(false));
+        app.state
+            .spawn(task, move |_, _| worker.set_auto_commit(false))
+            .detach();
     }
 }
 
@@ -1026,10 +1032,17 @@ pub fn filter(app: &mut GoGoSqlApp, command: AppCommand) -> Option<AppCommand> {
         );
     };
     match &command {
+        // Its password is being asked for already: the prompt carries on.
+        AppCommand::Connect(descriptor)
+            if app.state.connects_prompting.contains(&descriptor.id) =>
+        {
+            None
+        }
         AppCommand::Connect(descriptor)
             if PasswordSource::of(descriptor) == PasswordSource::Ask
                 && !app.state.is_open_or_opening(descriptor.id) =>
         {
+            app.state.connects_prompting.insert(descriptor.id);
             let now = app.now();
             app.overlays.push(
                 Box::new(crate::overlays::password_prompt::PasswordPrompt::new(
@@ -1257,7 +1270,7 @@ fn unbounded_warning(app: &mut GoGoSqlApp) {
     };
     let lines = match (dialect, app.active_editor()) {
         (Some(dialect), Some(editor)) => {
-            crate::workspace::safety::unbounded_lines(&dialect.split(editor.text()))
+            crate::workspace::safety::unbounded_lines(dialect.as_ref(), editor.text())
         }
         _ => Vec::new(),
     };
@@ -1382,7 +1395,9 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
                 .category(BackgroundTaskCategory::Connection)
                 .owner(session.id().to_string())
                 .args(&[&session.descriptor().display_name]);
-            let _ = app.state.spawn(task, move |_, _| worker.rollback());
+            app.state
+                .spawn(task, move |_, _| worker.rollback())
+                .detach();
             app.state.notify_simple(
                 NotificationSeverity::Warning,
                 "Safety_IdleRollbackTitle",
@@ -1706,7 +1721,10 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             ));
         }
         W::OpenPath(path, line) => app.open_script(path, line),
-        W::ConnectWithPassword(descriptor) => app.connect(descriptor),
+        W::ConnectWithPassword(descriptor) => {
+            app.state.connects_prompting.remove(&descriptor.id);
+            app.connect(descriptor)
+        }
         W::ExportConnections | W::ImportConnections => {
             let export = matches!(command, W::ExportConnections);
             let overlay = crate::overlays::connections_io::ConnectionsIo::new(&app.state, export);

@@ -11,14 +11,12 @@ use crate::tasks::Pending;
 use crate::theme::Palette;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionOptions, ExecutionRequest,
-    FilterOperator, ForeignKeyDefinition, MetadataNode, MetadataNodeKind, QueryFilter, QuerySource,
-    QueryValueKind, ResultIdentity, SelectQuery, StatementInfo, StatementKind, StatementResult,
-    TableDefinition, Value,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, FilterOperator, ForeignKeyDefinition,
+    MetadataNode, MetadataNodeKind, QueryFilter, QuerySource, QueryValueKind, ResultIdentity,
+    SelectQuery, TableDefinition, Value,
 };
-use gogosql_data::Session;
+use gogosql_data::{CommandOptions, DriverResult, Session};
 use gogosql_sql::Dialect;
-use parking_lot::Mutex;
 use std::sync::Arc;
 
 /// A foreign key of the source table whose every column is in the result.
@@ -109,17 +107,26 @@ pub fn lookup_sql(
     gogosql_sql::query_writer::try_write(dialect, &query).ok()
 }
 
-/// Where the background read leaves the statement's outcome.
-type Collector = Arc<Mutex<Vec<StatementResult>>>;
+/// The rows found: the columns' names, then each row's values.
+type Found = (Vec<String>, Vec<Vec<Value>>);
+
+/// The first row set among a statement's outcomes, `None` when it has no row.
+fn first_rows(results: Vec<DriverResult>) -> Option<Found> {
+    results.into_iter().find_map(|r| match r {
+        DriverResult::Rows { columns, rows, .. } if !rows.is_empty() => {
+            Some((columns.into_iter().map(|c| c.name).collect(), rows))
+        }
+        _ => None,
+    })
+}
 
 /// One linked-record window.
 pub struct ReferencedRecord {
     pub table: String,
     pub lookup: String,
     pub sql: String,
-    pending: Option<(Pending<()>, Collector)>,
-    /// The rows found: the columns' names, then each row's values.
-    found: Option<(Vec<String>, Vec<Vec<Value>>)>,
+    pending: Option<Pending<Option<Found>>>,
+    found: Option<Found>,
     message: Option<String>,
 }
 
@@ -141,66 +148,43 @@ impl ReferencedRecord {
             .map(|(c, v)| format!("{c} = {}", crate::results::copy::display(v)))
             .collect::<Vec<_>>()
             .join(", ");
-        let statement = StatementInfo {
-            index: 0,
-            length: sql.len(),
-            text: sql.clone(),
-            start_offset: 0,
-            start_line: 1,
-            kind: StatementKind::Query,
-        };
-        let request = ExecutionRequest {
-            repeats: Vec::new(),
-            statements: vec![statement],
-            options: ExecutionOptions {
-                max_rows: 10,
-                ..Default::default()
-            },
-        };
-        let collector: Arc<Mutex<Vec<StatementResult>>> = Arc::default();
-        let sink = collector.clone();
         let descriptor = BackgroundTaskDescriptor::new("Results_Referenced")
             .category(BackgroundTaskCategory::Query)
             .owner(session.id().to_string());
-        let pending = state.spawn(descriptor, move |ctx, cancel| {
-            session.execute(&request, ctx, cancel, &mut |r| sink.lock().push(r))
+        let query = sql.clone();
+        let pending = state.spawn(descriptor, move |_, cancel| {
+            // A read on the session's connection that leaves its cursors open: the grid the key
+            // was followed from keeps its "Load more".
+            session.with_read_connection(cancel, |conn| {
+                let options = CommandOptions {
+                    max_rows: 10,
+                    timeout_seconds: 30,
+                    in_transaction: session.in_transaction(),
+                    ..CommandOptions::default()
+                };
+                let (results, _) = conn.run(&query, &[], &options, cancel)?;
+                Ok(first_rows(results))
+            })
         });
         Some(Self {
             table: reference.key.referenced_table.clone(),
             lookup,
             sql,
-            pending: Some((pending, collector)),
+            pending: Some(pending),
             found: None,
             message: None,
         })
     }
 
     fn poll(&mut self) {
-        let Some((pending, collector)) = &self.pending else {
+        let Some(outcome) = crate::tasks::take_finished(&mut self.pending) else {
             return;
         };
-        let Some(outcome) = pending.poll() else {
-            return;
-        };
-        let results = std::mem::take(&mut *collector.lock());
-        self.pending = None;
-        if let Err(error) = outcome {
-            if !error.is_cancelled() {
-                self.message = Some(super::file_io::error_text(&error));
-            }
-            return;
-        }
-        match results.into_iter().next() {
-            Some(StatementResult::ResultSet(set)) if !set.rows.rows.is_empty() => {
-                self.found = Some((
-                    set.columns.iter().map(|c| c.name.clone()).collect(),
-                    set.rows.rows.clone(),
-                ));
-            }
-            Some(StatementResult::Error { error, .. }) => {
-                self.message = Some(crate::results::cards::error_text(&error))
-            }
-            _ => self.message = Some(tf("Results_ReferencedMissing", &[&self.table])),
+        match outcome {
+            Ok(Some(found)) => self.found = Some(found),
+            Ok(None) => self.message = Some(tf("Results_ReferencedMissing", &[&self.table])),
+            Err(error) if error.is_cancelled() => {}
+            Err(error) => self.message = Some(super::file_io::error_text(&error)),
         }
     }
 
@@ -218,7 +202,7 @@ impl ReferencedRecord {
         if self.pending.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if !open && let Some((pending, _)) = self.pending.take() {
+        if !open && let Some(pending) = self.pending.take() {
             pending.cancel();
         }
         open
@@ -294,6 +278,23 @@ mod tests {
             on_delete: ForeignKeyAction::NoAction,
             on_update: ForeignKeyAction::NoAction,
         }
+    }
+
+    #[test]
+    fn the_first_row_set_with_rows_is_the_record() {
+        assert!(first_rows(vec![DriverResult::Affected(0)]).is_none());
+        let column =
+            gogosql_data::DriverColumn::new("id", "int", gogosql_abstractions::ValueKind::Int);
+        let found = first_rows(vec![DriverResult::Rows {
+            columns: vec![column],
+            rows: vec![vec![Value::Int(7)]],
+            truncated: false,
+            describes_source: false,
+        }]);
+        assert_eq!(
+            found,
+            Some((vec!["id".to_string()], vec![vec![Value::Int(7)]]))
+        );
     }
 
     #[test]

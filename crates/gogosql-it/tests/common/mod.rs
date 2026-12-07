@@ -857,6 +857,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         schedule: ScheduleChange::Set(Schedule::Every(5, IntervalUnit::Minute)),
         body: case.body.into(),
         description: "it job".into(),
+        database: case.database.into(),
     };
     let run_all = |statements: Vec<String>, what: &str, failures: &mut Failures| {
         for sql in statements {
@@ -867,7 +868,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         }
         true
     };
-    match flavour.create(d, &spec, case.database) {
+    match flavour.create(d, &spec) {
         Ok(s) => {
             if !run_all(s, "create", failures) {
                 return;
@@ -888,15 +889,23 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     if flavour.supports_description() {
         failures.check("listed description", job.description == "it job", &job);
     }
+    if flavour == JobFlavour::SqlServerAgent {
+        failures.check(
+            "listed step database",
+            job.database.eq_ignore_ascii_case(case.database),
+            &job,
+        );
+    }
 
     // Change the description, the body (two rows) and the schedule.
     let changed = JobSpec {
         name: job.name.clone(),
         schedule: ScheduleChange::Set(Schedule::Every(2, IntervalUnit::Hour)),
         description: "changed".into(),
+        database: job.database.clone(),
         ..spec.clone()
     };
-    match flavour.alter(d, &job.name, &changed, case.database) {
+    match flavour.alter(d, &job.name, &changed) {
         Ok(s) => {
             run_all(s, "alter", failures);
         }
@@ -909,6 +918,13 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
                 after.schedule != job.schedule,
                 (&job.schedule, &after.schedule),
             );
+            if flavour == JobFlavour::SqlServerAgent {
+                failures.check(
+                    "step database kept",
+                    after.database == job.database,
+                    (&job.database, &after.database),
+                );
+            }
             if flavour.supports_description() {
                 failures.check(
                     "description changed",

@@ -5,7 +5,11 @@
 //!
 //! - a read-only connection cannot run a change (the button is disabled with the reason);
 //! - a Production connection needs an explicit acknowledgement before the button enables;
-//! - "continue after errors" turns the batch into a dump import that reports every failure.
+//! - "continue after errors" turns the batch into a dump import that reports every failure;
+//! - a script larger than [`LARGE_SCRIPT_BYTES`] is never put in a text box: a read-only preview
+//!   is shown and the script runs a window at a time ([`super::script_stream`]), with progress;
+//! - SQL that holds a secret (a password) is shown masked, cannot be edited, copied or opened in
+//!   an editor, and runs as prepared.
 //!
 //! Command pattern: what to run is data (the SQL text), what to do afterwards is a list of
 //! [`AppCommand`]s sent once the run succeeded.
@@ -26,21 +30,44 @@ use gogosql_abstractions::{
 use gogosql_data::Session;
 use std::sync::Arc;
 
+use super::run_log::RunLog;
+use super::script_stream::{
+    LARGE_SCRIPT_BYTES, PREVIEW_BYTES, ScriptSource, StreamProgress, preview_of,
+};
+
 /// Rebuilds the SQL from what the user typed in the dialog's input (rename, new schema…).
 pub type SqlBuilder = Box<dyn Fn(&str) -> Option<String>>;
 
-/// One line of the run log.
-#[derive(Clone)]
-struct LogLine {
-    ok: bool,
-    text: String,
-}
-
 #[derive(Clone, Default)]
 struct RunOutcome {
-    lines: Vec<LogLine>,
+    log: RunLog,
     failed: usize,
     succeeded: usize,
+}
+
+impl RunOutcome {
+    fn record(&mut self, r: &StatementResult) {
+        let (ok, text) = describe(r);
+        if ok {
+            self.succeeded += 1;
+        } else {
+            self.failed += 1;
+        }
+        self.log.push(ok, &text);
+    }
+
+    fn fail(&mut self, text: &str) {
+        self.failed += 1;
+        self.log.push(false, text);
+    }
+}
+
+/// A script too large for a text box: what the dialog shows of it, and where it runs from.
+struct LargeScript {
+    preview: String,
+    size: u64,
+    /// Streamed when run; `None` when the dialog holds the statements (prepared).
+    source: Option<ScriptSource>,
 }
 
 pub struct ApplySql {
@@ -64,6 +91,12 @@ pub struct ApplySql {
     /// The prepared statements run as one transaction: all of them or none (a trigger replaced
     /// by DROP and CREATE on an engine with transactional DDL).
     atomic: bool,
+    /// Set for a script too large to show whole.
+    large: Option<LargeScript>,
+    /// The shown text is masked: read-only, never copied or opened in an editor.
+    sensitive: bool,
+    /// How far a streamed run got.
+    progress: Option<Arc<StreamProgress>>,
 }
 
 /// Complete statements as an execution request's statement list, unsplit: each is run as one
@@ -92,12 +125,26 @@ pub fn prepared(session: &Session, statements: &[String]) -> Vec<StatementInfo> 
 }
 
 impl ApplySql {
+    /// SQL to show and run; a text larger than [`LARGE_SCRIPT_BYTES`] is kept out of the text
+    /// box and streamed when run.
     pub fn new(session: Arc<Session>, title: impl Into<String>, sql: impl Into<String>) -> Self {
+        let sql: String = sql.into();
+        if sql.len() > LARGE_SCRIPT_BYTES {
+            let preview = preview_of(&sql, PREVIEW_BYTES).to_string();
+            let size = sql.len() as u64;
+            let mut dialog = Self::new(session, title, String::new());
+            dialog.large = Some(LargeScript {
+                preview,
+                size,
+                source: Some(ScriptSource::Text(Arc::from(sql))),
+            });
+            return dialog;
+        }
         Self {
             title: title.into(),
             message: None,
             session,
-            sql: sql.into(),
+            sql,
             input: None,
             read_only_ok: false,
             destructive: false,
@@ -109,7 +156,35 @@ impl ApplySql {
             succeeded: None,
             prepared: None,
             atomic: false,
+            large: None,
+            sensitive: false,
+            progress: None,
         }
+    }
+
+    /// A script file of `size` bytes, run from the file a window at a time; `preview` is its
+    /// start, shown read-only. Smaller files are better given as text, which can be edited.
+    pub fn file(
+        session: Arc<Session>,
+        title: impl Into<String>,
+        path: std::path::PathBuf,
+        size: u64,
+        preview: String,
+    ) -> Self {
+        let mut dialog = Self::new(session, title, String::new());
+        dialog.large = Some(LargeScript {
+            preview,
+            size,
+            source: Some(ScriptSource::File(path)),
+        });
+        dialog
+    }
+
+    /// The shown text holds a secret masked: it cannot be edited (the prepared statements run),
+    /// copied or opened in an editor.
+    pub fn sensitive(mut self) -> Self {
+        self.sensitive = true;
+        self
     }
 
     /// Runs the prepared statements in one transaction, rolled back whole when one fails.
@@ -121,6 +196,13 @@ impl ApplySql {
     /// Runs `statements` one by one, unsplit, while the shown text (`shown`) is left as it is;
     /// an edited text is split by the dialect as usual.
     pub fn statements(mut self, shown: String, statements: Vec<String>) -> Self {
+        if shown.len() > LARGE_SCRIPT_BYTES {
+            self.large = Some(LargeScript {
+                preview: preview_of(&shown, PREVIEW_BYTES).to_string(),
+                size: shown.len() as u64,
+                source: None,
+            });
+        }
         self.sql = shown.clone();
         self.prepared = Some((shown, statements));
         self
@@ -186,13 +268,67 @@ impl ApplySql {
         if self.session.descriptor().is_read_only && !self.read_only_ok {
             return Some(t("Admin_ReadOnlyBlocked"));
         }
-        if self.sql.trim().is_empty() {
+        if self.large.is_none() && self.sql.trim().is_empty() {
             return Some(t("Admin_NothingToRun"));
         }
         None
     }
 
+    /// The text shown, and the statements run as prepared (for tests).
+    #[cfg(test)]
+    pub(crate) fn shown_and_prepared(&self) -> (&str, Option<&[String]>, bool) {
+        (
+            &self.sql,
+            self.prepared.as_ref().map(|(_, s)| s.as_slice()),
+            self.sensitive,
+        )
+    }
+
+    /// Why the text cannot be copied or opened in an editor, if it cannot.
+    fn export_blocked(&self) -> Option<String> {
+        if self.sensitive {
+            Some(t("Admin_SecretHidden"))
+        } else if self.large.as_ref().is_some_and(|l| l.source.is_some()) {
+            Some(t("Admin_ScriptTooLarge"))
+        } else {
+            None
+        }
+    }
+
+    /// Streams a large script: each window's statements run as they are read.
+    fn start_stream(&mut self, state: &AppState, source: ScriptSource) {
+        let session = self.session.clone();
+        let stop_on_error = !self.continue_on_error;
+        let progress = Arc::new(StreamProgress::default());
+        self.progress = Some(progress.clone());
+        let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
+            .category(BackgroundTaskCategory::Ddl)
+            .owner(session.id().to_string());
+        self.outcome = None;
+        self.running = Some(state.spawn(descriptor, move |context, cancel| {
+            let mut out = RunOutcome::default();
+            let result = super::script_stream::run(
+                &session,
+                &source,
+                stop_on_error,
+                context,
+                cancel,
+                &progress,
+                &mut |r| out.record(&r),
+            );
+            if let Err(e) = result {
+                out.fail(&e.to_string());
+            }
+            Ok(out)
+        }));
+    }
+
     fn start(&mut self, state: &AppState) {
+        if let Some(source) = self.large.as_ref().and_then(|l| l.source.clone()) {
+            self.start_stream(state, source);
+            return;
+        }
+        self.progress = None;
         let session = self.session.clone();
         let dialect = session.dialect();
         let statements = match &self.prepared {
@@ -223,21 +359,9 @@ impl ApplySql {
                 run_atomic(&session, &request.statements, cancel, &mut out);
                 return Ok(out);
             }
-            let result = session.execute(&request, context, cancel, &mut |r| {
-                let (ok, text) = describe(&r);
-                if ok {
-                    out.succeeded += 1;
-                } else {
-                    out.failed += 1;
-                }
-                out.lines.push(LogLine { ok, text });
-            });
+            let result = session.execute(&request, context, cancel, &mut |r| out.record(&r));
             if let Err(e) = result {
-                out.failed += 1;
-                out.lines.push(LogLine {
-                    ok: false,
-                    text: e.to_string(),
-                });
+                out.fail(&e.to_string());
             }
             Ok(out)
         }));
@@ -274,18 +398,11 @@ fn run_atomic(
     match result {
         Ok(()) => {
             out.succeeded = ran.len();
-            out.lines = ran
-                .into_iter()
-                .map(|text| LogLine { ok: true, text })
-                .collect();
+            for text in ran {
+                out.log.push(true, &text);
+            }
         }
-        Err(error) => {
-            out.failed = 1;
-            out.lines.push(LogLine {
-                ok: false,
-                text: format!("{error} — {}", t("Admin_RolledBack")),
-            });
-        }
+        Err(error) => out.fail(&format!("{error} — {}", t("Admin_RolledBack"))),
     }
 }
 
@@ -347,9 +464,9 @@ fn describe(r: &StatementResult) -> (bool, String) {
         } => (
             false,
             format!(
-                "✗ {} (line {})\n    {}",
+                "✗ {} ({})\n    {}",
                 first_line(&statement.text),
-                statement.start_line,
+                tf("Admin_AtLine", &[&statement.start_line]),
                 crate::results::cards::error_text(error)
             ),
         ),
@@ -392,14 +509,13 @@ impl Overlay for ApplySql {
                     self.outcome = Some(outcome);
                 }
                 Err(e) => {
-                    self.outcome = Some(RunOutcome {
-                        lines: vec![LogLine {
-                            ok: false,
-                            text: e.to_string(),
-                        }],
-                        failed: 1,
-                        succeeded: 0,
+                    let mut outcome = RunOutcome::default();
+                    outcome.fail(&e.to_string());
+                    // A cancelled or failed run may have changed objects already.
+                    state.send(AppCommand::InvalidateExplorer {
+                        session_id: self.session.id(),
                     });
+                    self.outcome = Some(outcome);
                 }
             }
         }
@@ -444,6 +560,20 @@ impl Overlay for ApplySql {
             });
             ui.add_space(6.0);
         }
+        if let Some(large) = &self.large {
+            ui.label(
+                RichText::new(tf(
+                    "Admin_LargeScript",
+                    &[
+                        &format!("{:.1}", large.size as f64 / (1024.0 * 1024.0)),
+                        &(large.preview.len() / 1024),
+                    ],
+                ))
+                .size(12.0)
+                .color(p.muted),
+            );
+            ui.add_space(4.0);
+        }
         egui::Frame::new()
             .fill(p.surface_alt)
             .stroke(egui::Stroke::new(1.0, p.border))
@@ -455,17 +585,36 @@ impl Overlay for ApplySql {
                     .max_height(260.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        crate::widgets::name_field(
-                            ui.add_enabled(
-                                !busy,
-                                egui::TextEdit::multiline(&mut self.sql)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(6)
-                                    .frame(egui::Frame::NONE),
+                        // A large script shows only its start, a secret its masked text: both
+                        // read-only.
+                        let read_only = match &self.large {
+                            Some(large) => Some(large.preview.as_str()),
+                            None => self.sensitive.then_some(self.sql.as_str()),
+                        };
+                        let name = t("A11y_SqlText");
+                        match read_only {
+                            Some(mut shown) => crate::widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut shown)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(6)
+                                        .frame(egui::Frame::NONE),
+                                ),
+                                &name,
                             ),
-                            &t("A11y_SqlText"),
-                        );
+                            None => crate::widgets::name_field(
+                                ui.add_enabled(
+                                    !busy,
+                                    egui::TextEdit::multiline(&mut self.sql)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .desired_rows(6)
+                                        .frame(egui::Frame::NONE),
+                                ),
+                                &name,
+                            ),
+                        };
                     });
             });
         ui.add_space(8.0);
@@ -495,32 +644,62 @@ impl Overlay for ApplySql {
                     })
                     .family(theme::semibold_family()),
             );
-            egui::ScrollArea::vertical()
-                .id_salt("apply_sql_log")
-                .max_height(200.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for line in &outcome.lines {
-                        ui.label(
-                            RichText::new(&line.text)
-                                .monospace()
-                                .size(12.0)
-                                .color(if line.ok { p.foreground } else { p.danger }),
-                        );
-                    }
-                });
+            outcome.log.show(ui, "apply_sql_log", 200.0);
         } else if busy {
             ui.add_space(8.0);
-            widgets::indeterminate_bar(ui, ui.available_width(), 4.0);
+            match &self.progress {
+                Some(progress) => {
+                    let fraction = progress.fraction();
+                    ui.add(
+                        egui::ProgressBar::new(fraction).text(tf(
+                            "Admin_StreamProgress",
+                            &[
+                                &progress
+                                    .statements
+                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                &((fraction * 100.0).round() as u32),
+                            ],
+                        )),
+                    );
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(200));
+                }
+                None => {
+                    widgets::indeterminate_bar(ui, ui.available_width(), 4.0);
+                }
+            }
         }
 
         ui.add_space(12.0);
         let blocked = self.blocked_reason();
+        let export_blocked = self.export_blocked();
         ui.horizontal(|ui| {
-            if widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy")).clicked() {
+            let copy = ui
+                .add_enabled_ui(export_blocked.is_none(), |ui| {
+                    widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy"))
+                })
+                .inner;
+            let copy = match &export_blocked {
+                Some(reason) => copy.on_disabled_hover_text(reason),
+                None => copy,
+            };
+            if copy.clicked() {
                 ui.ctx().copy_text(self.sql.clone());
             }
-            if widgets::button(ui, Some(icons::NEW_QUERY), &t("Query_OpenInEditor")).clicked() {
+            // Closing the dialog would cancel a run half-way: the editor opens only when idle.
+            let open_blocked = export_blocked
+                .clone()
+                .or_else(|| busy.then(|| t("Admin_WaitForRun")));
+            let open = ui
+                .add_enabled_ui(open_blocked.is_none(), |ui| {
+                    widgets::button(ui, Some(icons::NEW_QUERY), &t("Query_OpenInEditor"))
+                })
+                .inner;
+            let open = match &open_blocked {
+                Some(reason) => open.on_disabled_hover_text(reason),
+                None => open,
+            };
+            if open.clicked() {
                 state.send(AppCommand::NewQuery(EditorRequest {
                     session: Some(self.session.clone()),
                     sql: Some(self.sql.clone()),

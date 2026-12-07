@@ -36,7 +36,7 @@ comment where it is used. Where they are used today:
 | Pattern | Where |
 |---|---|
 | Abstract Factory | one `DatabaseProvider` per engine (`gogosql-data`) |
-| Template Method | object editors, wizards, the history store |
+| Template Method | object editors, wizards, the history store, the schema compare of scripted objects (`diff_scripted`, the definitions read through a supplied scripter) |
 | Adapter | engine drivers, the secret store, the interface's stores, the seekable import file as the Parquet reader's chunk source |
 | Strategy | export formats, query parameters, ER layouts |
 | Builder | the query builder, charts |
@@ -49,6 +49,7 @@ comment where it is used. Where they are used today:
 | Memento | the dock layout, document snapshots, undo of grid edits, the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early) |
 | Facade | `AppState`, the persistence crate |
 | Singleton | localization, fonts, preferences |
+| Iterator | the statements of a large script read a window at a time (`admin::script_stream::StatementStream`) |
 
 ## Rules the code keeps
 

@@ -31,6 +31,19 @@ use grid::{GridEvent, ResultGrid};
 use plan::PlanView;
 use std::time::Duration;
 
+/// The text format a `/*csv*/`-style comment asked for, and the dialect its SQL is written in.
+/// The grid tabs that can be compared, with their captions (written as they are walked).
+fn grids(tabs: &[ResultTab]) -> impl Iterator<Item = (u64, String)> + '_ {
+    tabs.iter()
+        .filter(|t| matches!(t.content, ResultContent::Grid(_)))
+        .map(|t| (t.id, t.title()))
+}
+
+pub type TextHint = (
+    gogosql_sql::directives::FormatHint,
+    Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
+);
+
 /// What one tab shows.
 pub enum ResultContent {
     Grid(Box<ResultGrid>),
@@ -56,7 +69,7 @@ pub enum ResultContent {
     /// A result written as text by a `/*csv*/`-style hint.
     Text {
         statement: StatementInfo,
-        text: String,
+        text: text_formats::TextResult,
     },
     /// Client statistics of the editor's runs.
     Statistics(statistics::StatisticsView),
@@ -284,20 +297,22 @@ impl ResultsPane {
     }
 
     /// Adds one outcome with the extras a script asked for in comments: a tab title, a text
-    /// format, a chart.
+    /// format (written on a background thread), a chart.
     pub fn push_decorated(
         &mut self,
         source: Option<uuid::Uuid>,
         result: StatementResult,
         title: Option<String>,
-        text: Option<String>,
+        hint: Option<TextHint>,
         chart: Option<gogosql_sql::directives::ChartDirective>,
     ) {
         let before = self.next_id;
-        match (result, text) {
-            (StatementResult::ResultSet(set), Some(text)) => {
+        match (result, hint) {
+            (StatementResult::ResultSet(set), Some((hint, dialect))) => {
                 self.source = source;
                 let first_of_run = self.tabs.iter().all(|t| t.pinned);
+                // Written on a background thread: a large result never stalls the window.
+                let text = text_formats::TextResult::spawn(hint, &set, dialect);
                 self.add(
                     ResultContent::Text {
                         statement: set.statement,
@@ -344,15 +359,6 @@ impl ResultsPane {
         if let Some(tab) = self.tabs.last_mut() {
             tab.pinned = true;
         }
-    }
-
-    /// The grids that can be compared, with their captions.
-    fn grids(&self) -> Vec<(u64, String)> {
-        self.tabs
-            .iter()
-            .filter(|t| matches!(t.content, ResultContent::Grid(_)))
-            .map(|t| (t.id, t.title()))
-            .collect()
     }
 
     fn compare(&mut self, a: u64, b: u64) {
@@ -438,7 +444,6 @@ impl ResultsPane {
 
         // ---- the tab strip -------------------------------------------------------------------
         let mut close: Option<u64> = None;
-        let grid_list = self.grids();
         let mut compare_request: Option<(u64, u64)> = None;
         egui::Frame::new()
             .fill(p.chrome)
@@ -456,7 +461,8 @@ impl ResultsPane {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
-                            for tab in &mut self.tabs {
+                            for index in 0..self.tabs.len() {
+                                let tab = &mut self.tabs[index];
                                 let selected = Some(tab.id) == self.selected;
                                 let fill = if selected {
                                     p.surface
@@ -538,24 +544,23 @@ impl ResultsPane {
                                 }
                                 if matches!(tab.content, ResultContent::Grid(_)) {
                                     let this = tab.id;
-                                    // Borrowed, and only walked while the menu is open.
-                                    let grid_list = &grid_list;
+                                    // The other grids' titles are only written while the menu
+                                    // is open, never on every frame.
+                                    let tabs = &self.tabs;
                                     let menu = |ui: &mut Ui| {
                                         ui.label(
                                             RichText::new(t("Compare_With"))
                                                 .color(p.muted)
                                                 .size(12.0),
                                         );
-                                        let mut others = grid_list
-                                            .iter()
-                                            .filter(|(id, _)| *id != this)
-                                            .peekable();
+                                        let mut others =
+                                            grids(tabs).filter(|(id, _)| *id != this).peekable();
                                         if others.peek().is_none() {
                                             ui.label(t("Compare_NoOther"));
                                         }
                                         for (id, title) in others {
                                             if ui.button(title).clicked() {
-                                                compare_request = Some((this, *id));
+                                                compare_request = Some((this, id));
                                                 ui.close();
                                             }
                                         }
@@ -634,11 +639,12 @@ impl ResultsPane {
                 }
             }
             ResultContent::Plan(plan) => {
-                if let Some(sql) = plan.show(ui) {
+                if let Some(sql) = plan.show(ui, state) {
                     events.push(PaneEvent::OpenSql(sql));
                 }
             }
             ResultContent::Text { statement, text } => {
+                text.poll(ui.ctx());
                 cards::text_result(ui, statement, text);
             }
             ResultContent::Statistics(view) => view.show(ui),

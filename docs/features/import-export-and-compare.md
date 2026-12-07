@@ -52,7 +52,10 @@ confirm; transfers and comparisons run in the background with a live log.
 - **Where:** last step of the export wizard > Save as repeatable task; Tools > Recent exports….
 - **How:** a saved export keeps its choices under a name, to run again by hand or from a
   scheduled task (see [Administration](administration.md)). Recent exports lists the exports that
-  ran, newest first; Repeat opens the wizard on its summary with the same choices.
+  ran, newest first; Repeat opens the wizard on its summary with the same choices. When the
+  export's connection is saved but not open, Repeat opens it the usual way (asking for the
+  password of an **Ask every time** connection, without opening an editor) and the wizard
+  follows once it is open; the list itself is read in the background.
 
 ## Import data
 
@@ -132,8 +135,13 @@ Copies tables from one connection to another, of the same engine or a different 
 - **Where:** context menu on a schema or database > Backup and restore > Run SQL file….
 - **How:** runs a script file (for example a dump) on the connection. With "Continue after errors
   and report them" every statement is tried and the dialog ends with "N succeeded, M failed" and
-  the errors.
-- **Notes:** not available on read-only connections.
+  the errors. A file up to 1 MB is shown in the dialog and can be edited before it runs; a
+  larger one shows "Large script (… MB): only the first 64 KB are shown", read-only, and runs
+  straight from the file a few MB at a time, statement by statement, with a progress bar
+  ("N statements run · P%") and Cancel. Copy and Open in editor are disabled for it. In every "run" dialog Open in editor is disabled while the statements run,
+  so the run is never cut half-way.
+- **Notes:** not available on read-only connections. The run log keeps the first 500 and the
+  last 2000 lines, with a line saying how many were left out in between.
 
 ## Compare schemas
 
@@ -152,13 +160,20 @@ Copies tables from one connection to another, of the same engine or a different 
   - Choose the object kinds: tables, views, materialized views, procedures, functions, sequences
     and triggers.
   - Each object is Identical, Different, Only in source or Only in target; Hide identical keeps
-    the list short.
+    the list short. An object whose definition cannot be read on either side (a missing grant,
+    a timeout, an engine that cannot script it) is marked Unreadable, with the reason on hover
+    and in the detail pane: it is never checked and never written in the script, so a definition
+    that could not be read never drops the target's object.
   - Selecting an object shows source and target DDL side by side, differences highlighted, and the
     statements that bring the target in line.
   - Tick the objects to include in the Migration script; "Drop what is only in the target" adds
     the drops. Apply to target, Open in editor or Save script….
 - **Notes:** tables are compared across engines (types translated); other objects are compared by
-  their CREATE scripts and only between connections of the same engine. A DDL file is read for
+  their CREATE scripts and only between connections of the same engine. A schema name is
+  ignored only where it qualifies a name (`s.t`, `"s".t`, `[s].t`), never inside another
+  identifier. Save script… writes the file in the background; Cancel in the Task Center stops a
+  comparison between steps. The MCP `schema_compare` tool reports the unreadable objects with
+  their error. A DDL file is read for
   CREATE TABLE and CREATE INDEX only; other statements are ignored and counted.
 
 ## Compare data
@@ -211,6 +226,7 @@ Collects objects from several connections and deploys them together.
   HTML documentation.
 - **How:** writes one self-contained HTML page listing every table with its columns, keys,
   indexes and foreign keys (linked to the tables they reference), and opens it in the browser.
+  The headers are in the interface language; the page is written in the background.
 
 ## Sample data generator
 
@@ -219,5 +235,8 @@ Collects objects from several connections and deploys them together.
   addresses, cities, phone numbers, dates, numbers, text sized to the column) and draws foreign
   key values from the rows the referenced tables really hold: a foreign key over several columns
   takes all of them from the same parent row, and at most 5000 parent keys are read per foreign
-  key. The INSERTs are previewed, then run.
+  key. An integer primary key counts on from the largest key the table already holds, and a key
+  the database fills (identity, or a default such as a sequence) is left out, so the rows insert
+  next to existing ones. The INSERTs are previewed, then run (more than 1 MB of them as a large
+  script, see Run SQL file).
 - **Notes:** not available on read-only connections.

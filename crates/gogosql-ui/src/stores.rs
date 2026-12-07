@@ -88,6 +88,33 @@ pub struct Stores {
     writer_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     /// The window placement as last written (or read at start).
     placement_written: std::sync::Mutex<Option<WindowPlacement>>,
+    /// The engines, to know which parameter is a connection's password.
+    registry: Arc<ProviderRegistry>,
+}
+
+/// The connection as it is kept: a password typed each time ("Ask every time") or read from a
+/// command is used for the session it opens and never stored. Every save goes through here, so
+/// the editor, Test and Connect can carry the typed password while the store never sees it.
+pub fn kept_descriptor<'a>(
+    registry: &ProviderRegistry,
+    descriptor: &'a ConnectionDescriptor,
+) -> std::borrow::Cow<'a, ConnectionDescriptor> {
+    use gogosql_abstractions::connection_options::PasswordSource;
+    if PasswordSource::of(descriptor) == PasswordSource::Saved {
+        return std::borrow::Cow::Borrowed(descriptor);
+    }
+    let Some(name) = registry
+        .find(&descriptor.provider_id)
+        .and_then(|p| gogosql_data::connection_setup::password_parameter(p.as_ref()))
+    else {
+        return std::borrow::Cow::Borrowed(descriptor);
+    };
+    if !descriptor.parameters.contains_key(name) {
+        return std::borrow::Cow::Borrowed(descriptor);
+    }
+    let mut kept = descriptor.clone();
+    kept.parameters.remove(name);
+    std::borrow::Cow::Owned(kept)
 }
 
 /// **Command** (GoF): one write for the background writer. Sent through a single channel, so a
@@ -151,6 +178,7 @@ impl Stores {
     /// Opens the stores; the password parameters of each engine come from its connection form,
     /// so the files never hold a secret whatever engine is added later.
     pub fn open(paths: &AppPaths, registry: Arc<ProviderRegistry>) -> Self {
+        let registry_for_save = registry.clone();
         let resolver: SecretParameterResolver = Arc::new(move |id: &ProviderId| {
             registry
                 .find(id)
@@ -169,14 +197,15 @@ impl Stores {
                 })
                 .unwrap_or_default()
         });
-        let mut stores = Self::from_persistence(Persistence::open(paths, resolver));
+        let mut stores =
+            Self::from_persistence(Persistence::open(paths, resolver), registry_for_save);
         stores.work = Arc::new(gogosql_persistence::WorkSessionStore::new(paths));
         stores.bookmarks = Arc::new(gogosql_persistence::BookmarkStore::new(paths));
         stores.local_history = Arc::new(gogosql_persistence::LocalHistoryStore::new(paths));
         stores
     }
 
-    fn from_persistence(persistence: Persistence) -> Self {
+    fn from_persistence(persistence: Persistence, registry: Arc<ProviderRegistry>) -> Self {
         let scratch = gogosql_core::AppPaths::with_user_data_dir(
             std::env::temp_dir().join("gogosql-scratch"),
         );
@@ -189,6 +218,7 @@ impl Stores {
             history_written: Arc::default(),
             writer_thread: std::sync::Mutex::new(None),
             placement_written: std::sync::Mutex::new(None),
+            registry,
         }
     }
 
@@ -301,8 +331,10 @@ impl Stores {
     }
 
     /// Saves (or replaces) a connection; the store keeps the password in the secret store only
-    /// when the preference allows it.
+    /// when the preference allows it, and never one typed each time or read from a command
+    /// ([`kept_descriptor`]).
     pub fn save_connection(&self, descriptor: &ConnectionDescriptor) -> GgsResult<()> {
+        let descriptor = &*kept_descriptor(&self.registry, descriptor);
         self.persistence
             .connections
             .save(descriptor)

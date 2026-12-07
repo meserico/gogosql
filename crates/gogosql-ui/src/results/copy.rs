@@ -48,6 +48,23 @@ impl CopyFormat {
     }
 }
 
+/// The columns' names made unique: a repeated name gets `_2`, `_3`… (skipping any taken).
+fn unique_names(columns: &[&ResultColumn]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::with_capacity(columns.len());
+    columns
+        .iter()
+        .map(|c| {
+            let mut name = c.name.clone();
+            let mut n = 2;
+            while !seen.insert(name.clone()) {
+                name = format!("{}_{n}", c.name);
+                n += 1;
+            }
+            name
+        })
+        .collect()
+}
+
 /// How a value reads in a cell and in text formats (NULL is handled by the caller).
 pub fn display(value: &Value) -> String {
     match value {
@@ -137,12 +154,14 @@ pub fn format_rows(
             }
         }
         CopyFormat::Json => {
+            // Duplicate names (`SELECT a.id, b.id`) get a suffix, so no column is lost.
+            let names = unique_names(columns);
             let array: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|row| {
                     let mut object = serde_json::Map::new();
-                    for (c, v) in columns.iter().zip(row) {
-                        object.insert(c.name.clone(), json_value(v));
+                    for (name, v) in names.iter().zip(row) {
+                        object.insert(name.clone(), json_value(v));
                     }
                     serde_json::Value::Object(object)
                 })
@@ -182,7 +201,7 @@ pub fn format_rows(
         CopyFormat::SqlInsert => {
             let quote = |name: &str| match dialect {
                 Some(d) => d.quote_identifier(name),
-                None => format!("\"{}\"", name.replace('"', "\"\"")),
+                None => gogosql_sql::dialect::ansi_quote_identifier(name),
             };
             let target = if table.is_empty() {
                 "table_name".to_string()
@@ -266,6 +285,21 @@ mod tests {
             kind,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn json_keeps_columns_with_the_same_name() {
+        let a = col("id", ValueKind::Int);
+        let b = col("id", ValueKind::Int);
+        let c = col("id_2", ValueKind::Int);
+        let cols = vec![&a, &b, &c];
+        let (x, y, z) = (Value::Int(1), Value::Int(2), Value::Int(3));
+        let rows = vec![vec![&x, &y, &z]];
+        let json = format_rows(CopyFormat::Json, &cols, &rows, true, "", None);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed[0]["id"], 1);
+        assert_eq!(parsed[0]["id_2"], 2);
+        assert_eq!(parsed[0]["id_2_2"], 3);
     }
 
     #[test]

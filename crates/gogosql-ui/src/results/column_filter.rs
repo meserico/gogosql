@@ -327,7 +327,8 @@ impl Condition {
     /// The condition as SQL on `column` (already quoted) of kind `kind`. Every text literal
     /// goes through one quoting rule (the dialect's when given). On a text column every test
     /// compares `LOWER` of both sides, so the server returns the rows the grid's
-    /// case-insensitive test kept.
+    /// case-insensitive test kept. The text tests (LIKE, contains, starts and ends with) read a
+    /// column of another type as text through the dialect's cast first, as the grid does.
     pub fn sql(&self, column: &str, kind: ValueKind, dialect: Option<&dyn Dialect>) -> String {
         let quote = |v: &str| match dialect {
             Some(d) => d.escape_literal(v),
@@ -349,10 +350,18 @@ impl Condition {
             column.to_string()
         };
         let column = compared.as_str();
-        let like = |pattern: &str| format!("LOWER({plain_column}) LIKE LOWER({})", quote(pattern));
+        let as_text = if kind == ValueKind::Text {
+            plain_column.to_string()
+        } else {
+            match dialect {
+                Some(d) => d.cast_to_text(plain_column),
+                None => gogosql_sql::dialect::ansi_cast_to_text(plain_column),
+            }
+        };
+        let like = |pattern: &str| format!("LOWER({as_text}) LIKE LOWER({})", quote(pattern));
         let like_text = |prefix: &str, suffix: &str| {
             format!(
-                "LOWER({plain_column}) LIKE LOWER({}) ESCAPE {}",
+                "LOWER({as_text}) LIKE LOWER({}) ESCAPE {}",
                 quote(&format!(
                     "{prefix}{}{suffix}",
                     escape_like(&self.value, dialect.map_or("%_", |d| d.like_wildcards()))
@@ -369,11 +378,17 @@ impl Condition {
             Operator::Ge => format!("{column} >= {}", lit(&self.value)),
             Operator::In | Operator::NotIn => {
                 let items: Vec<String> = list(&self.value).iter().map(|v| lit(v)).collect();
-                let not = if self.operator == Operator::NotIn {
-                    "NOT "
-                } else {
-                    ""
-                };
+                let not = self.operator == Operator::NotIn;
+                // An empty list: nothing is in it, and every value (never NULL) is not in it,
+                // as the grid's test says; `IN ()` would be a syntax error.
+                if items.is_empty() {
+                    return if not {
+                        format!("{plain_column} IS NOT NULL")
+                    } else {
+                        "1 = 0".to_string()
+                    };
+                }
+                let not = if not { "NOT " } else { "" };
                 format!("{column} {not}IN ({})", items.join(", "))
             }
             Operator::Between => format!(
@@ -440,7 +455,7 @@ impl ColumnFilter {
                 let column = columns.get(c.column)?;
                 let name = match dialect {
                     Some(d) => d.quote_identifier(&column.name),
-                    None => format!("\"{}\"", column.name),
+                    None => gogosql_sql::dialect::ansi_quote_identifier(&column.name),
                 };
                 Some(c.sql(&name, column.kind, dialect))
             })
@@ -589,6 +604,58 @@ mod tests {
         assert_eq!(
             cond(Operator::Eq, "2024-01-02").sql("d", ValueKind::Date, None),
             "d = '2024-01-02'"
+        );
+    }
+
+    #[test]
+    fn text_tests_on_other_kinds_cast_to_text() {
+        for kind in [
+            ValueKind::Date,
+            ValueKind::Int,
+            ValueKind::Float,
+            ValueKind::Bool,
+        ] {
+            let sql = cond(Operator::Contains, "2024").sql("d", kind, None);
+            assert!(
+                sql.starts_with("LOWER(CAST(d AS VARCHAR(4000))) LIKE"),
+                "{kind:?}: {sql}"
+            );
+            let sql = cond(Operator::Like, "2024%").sql("d", kind, None);
+            assert_eq!(sql, "LOWER(CAST(d AS VARCHAR(4000))) LIKE LOWER('2024%')");
+        }
+        let date = Value::Date(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap());
+        assert!(cond(Operator::Contains, "2024").matches(&date));
+    }
+
+    #[test]
+    fn empty_in_lists_write_valid_sql() {
+        assert_eq!(
+            cond(Operator::In, " , ").sql("n", ValueKind::Int, None),
+            "1 = 0"
+        );
+        assert_eq!(
+            cond(Operator::NotIn, "").sql("n", ValueKind::Int, None),
+            "n IS NOT NULL"
+        );
+        assert!(!cond(Operator::In, "").matches(&Value::Int(1)));
+        assert!(cond(Operator::NotIn, "").matches(&Value::Int(1)));
+        assert!(!cond(Operator::NotIn, "").matches(&Value::Null));
+    }
+
+    #[test]
+    fn preview_quotes_names_with_quotes() {
+        let mut f = ColumnFilter::default();
+        f.conditions.push(cond(Operator::IsNull, ""));
+        let column = ResultColumn {
+            ordinal: 0,
+            name: "a\"b".into(),
+            engine_type_name: "int".into(),
+            kind: ValueKind::Int,
+            hidden: false,
+        };
+        assert_eq!(
+            f.where_sql(std::slice::from_ref(&column), None),
+            "\"a\"\"b\" IS NULL"
         );
     }
 

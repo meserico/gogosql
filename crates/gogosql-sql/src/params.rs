@@ -219,7 +219,26 @@ pub fn distinct_names(parameters: &[Parameter]) -> Vec<String> {
 /// `sql` with each parameter replaced by its rendered value; a parameter without a value is left
 /// as written.
 pub fn substitute(sql: &str, parameters: &[Parameter], values: &HashMap<String, String>) -> String {
+    substitute_mapped(sql, parameters, values).0
+}
+
+/// One replaced parameter: the byte range it covers in the executed text and the range of the
+/// reference it replaced in the source text (both relative to the statement).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Splice {
+    pub executed: (usize, usize),
+    pub source: (usize, usize),
+}
+
+/// [`substitute`] together with the splices it made, in order, so a position in the executed
+/// text can be mapped back to the source text ([`source_offset`]).
+pub fn substitute_mapped(
+    sql: &str,
+    parameters: &[Parameter],
+    values: &HashMap<String, String>,
+) -> (String, Vec<Splice>) {
     let mut out = String::with_capacity(sql.len());
+    let mut splices = Vec::new();
     let mut last = 0;
     for p in parameters {
         if p.start < last || p.end > sql.len() {
@@ -227,17 +246,51 @@ pub fn substitute(sql: &str, parameters: &[Parameter], values: &HashMap<String, 
         }
         if let Some(v) = values.get(&p.name) {
             out.push_str(&sql[last..p.start]);
+            let at = out.len();
             out.push_str(v);
+            splices.push(Splice {
+                executed: (at, out.len()),
+                source: (p.start, p.end),
+            });
             last = p.end;
         }
     }
     out.push_str(&sql[last..]);
-    out
+    (out, splices)
+}
+
+/// Maps a byte offset of the executed text back to the source text, given the splices of
+/// [`substitute_mapped`]: an offset inside a replaced value lands on its reference's start.
+pub fn source_offset(splices: &[Splice], executed: usize) -> usize {
+    let mut shift: isize = 0;
+    for s in splices {
+        if executed < s.executed.0 {
+            break;
+        }
+        if executed < s.executed.1 {
+            return s.source.0;
+        }
+        shift = s.source.1 as isize - s.executed.1 as isize;
+    }
+    (executed as isize + shift).max(0) as usize
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn executed_offsets_map_back_to_the_source() {
+        let sql = "SELECT :value, 'èè' FROM nope";
+        let found = find(sql, None);
+        let values = HashMap::from([("value".to_string(), "'x'".to_string())]);
+        let (out, splices) = substitute_mapped(sql, &found, &values);
+        assert_eq!(out, "SELECT 'x', 'èè' FROM nope");
+        let nope = out.find("nope").unwrap();
+        assert_eq!(source_offset(&splices, nope), sql.find("nope").unwrap());
+        assert_eq!(source_offset(&splices, 8), 7);
+        assert_eq!(source_offset(&splices, 2), 2);
+    }
 
     #[test]
     fn finds_every_style_outside_strings_and_comments() {

@@ -188,8 +188,21 @@ pub const MAP_ATTRIBUTION_PLATE: Color32 = Color32::from_rgba_premultiplied(200,
 pub const TEXTURE_TINT: Color32 = Color32::WHITE;
 /// Text and glyphs on a filled danger or accent surface (a hovered danger button).
 pub const ON_DANGER: Color32 = Color32::WHITE;
+/// The app glyph drawn on the title-bar gradient (the About dialog's tile).
+pub const ON_TITLE_BAR: Color32 = Color32::WHITE;
 /// The dot of a chosen radio button, on the accent fill.
 pub const RADIO_DOT: Color32 = Color32::WHITE;
+/// The colours an ER diagram's table header can be given (kept as RGB in the diagram's layout
+/// file, so a saved colour survives a palette change).
+pub const ER_HEADER_SWATCHES: [[u8; 3]; 7] = [
+    [237, 233, 254],
+    [219, 234, 254],
+    [220, 252, 231],
+    [254, 249, 195],
+    [254, 226, 226],
+    [255, 237, 213],
+    [229, 231, 235],
+];
 /// The colour a connection starts with when the user turns its colour on.
 pub const DEFAULT_CONNECTION_COLOR: [u8; 3] = [0x4c, 0x8b, 0xf5];
 /// How many colours a work session can take.

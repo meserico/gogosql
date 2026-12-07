@@ -41,3 +41,13 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [gogosql-data and gogosql-persistence (cycle 3)](2026-12-07-c3-data-persistence.md) | 2 | 6 | 6 | Fixed |
 | [Debugger, jobs, completion, admin (cycle 3)](2026-12-07-c3-debugger-jobs-completion.md) | 1 | 8 | 13 | Fixed |
 | [SQLite, DuckDB, ODBC, SSH tunnel, plugins (cycle 3)](2026-12-07-c3-sqlite-duckdb-odbc-tunnel-plugins.md) | 2 | 5 | 8 | Fixed |
+
+## Cycle 4 (2026-12-07)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: overlays and dialogs (cycle 4)](2026-12-07-c4-ui-overlays.md) | 0 | 9 | 7 | Fixed |
+| [Interface: SQL editor and documents (cycle 4)](2026-12-07-c4-ui-sql-editor-documents.md) | 1 | 12 | 11 | Fixed |
+| [Interface: results grid (cycle 4)](2026-12-07-c4-ui-results-grid.md) | 0 | 4 | 9 | Fixed |
+| [Interface: result viewers, compare, plans, charts (cycle 4)](2026-12-07-c4-ui-results-viewers.md) | 2 | 7 | 13 | Fixed |
+| [Interface: workbench and administration tools (cycle 4)](2026-12-07-c4-ui-workbench-admin.md) | 2 | 8 | 12 | Fixed |

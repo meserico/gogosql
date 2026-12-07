@@ -30,12 +30,104 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Parameter values confirmed in the values window: (scope, buffer revision, values).
+pub(super) type ApprovedValues = (
+    ExecuteScope,
+    crate::editor::code_editor::Revision,
+    HashMap<String, String>,
+);
+
+/// What a saved-query file operation came to.
+enum SavedIo {
+    Saved,
+    /// The file is already there: the user is asked before it is replaced.
+    Exists(PathBuf),
+    Read(String),
+    Deleted,
+}
+
+/// The file a saved-query name stands for inside `dir`: `/` or `\` separate folders, `.sql`
+/// is added when there is no extension. `None` for a name with anything but plain parts (a
+/// drive, a root, `..`, a `:`), which could leave the folder.
+pub(crate) fn saved_query_path(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
+    let name = name.trim().replace('\\', "/");
+    let mut path = dir.to_path_buf();
+    let mut any = false;
+    for part in name.split('/').filter(|p| !p.is_empty()) {
+        let mut components = std::path::Path::new(part).components();
+        match (components.next(), components.next()) {
+            // A `:` is a drive or a stream on Windows: refused everywhere, so a name means the
+            // same file on every system.
+            (Some(std::path::Component::Normal(c)), None) if c == part && !part.contains(':') => {
+                path.push(c)
+            }
+            _ => return None,
+        }
+        any = true;
+    }
+    if !any {
+        return None;
+    }
+    if path.extension().is_none() {
+        path.set_extension("sql");
+    }
+    Some(path)
+}
+
+/// A saved-query file that could not be written, read or deleted (GGS-EDIT-0001).
+fn saved_file_error(
+    path: &std::path::Path,
+    error: std::io::Error,
+) -> gogosql_abstractions::GgsError {
+    gogosql_abstractions::GgsError::detailed(
+        gogosql_abstractions::ErrorDetail::new("Saved_FileFailed")
+            .code("GGS-EDIT-0001")
+            .arg(path.display())
+            .arg(error),
+    )
+}
+
+/// The most hover cards an editor keeps.
+const HOVER_CACHE_LIMIT: usize = 256;
+
+/// The localized name of a kind of catalogue object, as shown on a hover card.
+pub(crate) fn node_kind_label(kind: MetadataNodeKind) -> String {
+    t(match kind {
+        MetadataNodeKind::Folder => "NodeKind_Folder",
+        MetadataNodeKind::Database => "NodeKind_Database",
+        MetadataNodeKind::Schema => "NodeKind_Schema",
+        MetadataNodeKind::Table => "NodeKind_Table",
+        MetadataNodeKind::View => "NodeKind_View",
+        MetadataNodeKind::MaterializedView => "NodeKind_MaterializedView",
+        MetadataNodeKind::Column => "NodeKind_Column",
+        MetadataNodeKind::Index => "NodeKind_Index",
+        MetadataNodeKind::Constraint => "NodeKind_Constraint",
+        MetadataNodeKind::Trigger => "NodeKind_Trigger",
+        MetadataNodeKind::Procedure => "NodeKind_Procedure",
+        MetadataNodeKind::Function => "NodeKind_Function",
+        MetadataNodeKind::Sequence => "NodeKind_Sequence",
+        MetadataNodeKind::User => "NodeKind_User",
+        MetadataNodeKind::Role => "NodeKind_Role",
+        MetadataNodeKind::Job => "NodeKind_Job",
+    })
+}
+
 /// What [`SqlEditorDocument::prepare_run`] hands to the runner.
 pub(super) struct PreparedRun {
     pub statements: Vec<StatementInfo>,
     /// `GO n` batches, repeated by the runner instead of copied.
     pub repeats: Vec<StatementRepeat>,
     pub stop_on_error: bool,
+}
+
+/// What is derived from the whole buffer, for one revision and dialect.
+struct TextCache {
+    /// (buffer revision, dialect identity).
+    key: (crate::editor::code_editor::Revision, usize),
+    statements: Vec<StatementInfo>,
+    parameters: Vec<(usize, usize)>,
+    /// Built when the outline is first shown for this revision.
+    outline: Option<Vec<directives::OutlineItem>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -52,7 +144,7 @@ pub(super) struct ParamsPrompt {
     focus: bool,
 }
 
-/// The database / schema selector (Ctrl+9 / Ctrl+0).
+/// The database / schema selector (`gestures::PICK_DATABASE` / `PICK_SCHEMA`).
 pub(super) struct Picker {
     schema: bool,
     pending: Option<Pending<Vec<String>>>,
@@ -69,20 +161,48 @@ type CursorFetch = (
     Pending<Option<gogosql_data::CursorBatch>>,
 );
 
+impl Studio {
+    /// Keeps a hover card, dropping the oldest past [`HOVER_CACHE_LIMIT`].
+    fn remember_hover(&mut self, word: String, card: Option<String>) {
+        if self.hover_cache.insert(word.clone(), card).is_none() {
+            self.hover_order.push_back(word);
+            while self.hover_order.len() > HOVER_CACHE_LIMIT {
+                if let Some(old) = self.hover_order.pop_front() {
+                    self.hover_cache.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// Another session: the hover cards read from the old catalogue no longer apply.
+    pub(super) fn forget_session_caches(&mut self) {
+        self.hover_cache.clear();
+        self.hover_order.clear();
+        self.hover_pending = None;
+        self.hover_word.clear();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Studio {
     pub sqlcmd: bool,
     pub side: bool,
     side_tab: SideTab,
     params: Option<ParamsPrompt>,
-    /// Values the user confirmed; the next run of the scope uses them.
-    pub(super) approved: Option<HashMap<String, String>>,
+    /// Values the user confirmed, for a scope and buffer revision: every attempt to start that
+    /// run (a confirmation asked on the way included) uses them until the run begins or the
+    /// values window is cancelled.
+    pub(super) approved: Option<ApprovedValues>,
+    /// Where the statements of the current run came from in the buffer.
+    pub(super) sources: super::source_map::RunSources,
     /// The run keeps the tabs already there (run in a new tab).
     pub keep_results: bool,
     stats: Option<RunStatistics>,
     history: Vec<RunStatistics>,
     hover_word: String,
+    /// Hover cards already read, bounded ([`HOVER_CACHE_LIMIT`], oldest dropped first).
     hover_cache: HashMap<String, Option<String>>,
+    hover_order: std::collections::VecDeque<String>,
     hover_pending: Option<(String, Pending<Option<String>>)>,
     ctrl_click: Option<Pending<Option<MetadataNode>>>,
     expand: Option<Pending<Option<(usize, usize, String)>>>,
@@ -96,8 +216,18 @@ pub(super) struct Studio {
     dedicated: Option<Pending<Arc<Session>>>,
     pub owns_session: bool,
     saved: Option<Vec<PathBuf>>,
+    /// The saved-queries folder being listed in the background.
+    saved_listing: Option<Pending<Vec<PathBuf>>>,
+    /// A saved-query file being written, read or deleted in the background.
+    saved_io: Option<Pending<SavedIo>>,
     save_name: String,
     pub diagnostics: Vec<Diagnostic>,
+    /// `diagnostics` or `unknown` changed since the editor's copy was made.
+    pub(super) diagnostics_dirty: bool,
+    /// The buffer split once per change (statement, parameters, outline), never per frame.
+    text_cache: Option<TextCache>,
+    /// (preferences revision, saved-keywords generation) the triggers and macros were built for.
+    triggers_key: Option<(u64, u64)>,
     pub explain_options: Option<PlanOptions>,
     /// Unknown tables and columns found in the text (warnings).
     pub(super) unknown: Vec<Diagnostic>,
@@ -202,10 +332,7 @@ fn hover_card(session: &Session, word: &str) -> GgsResult<Option<String>> {
     if let Some((node, def)) = definition(session, schema.as_deref(), &name)? {
         let mut out = format!(
             "{} {}\n",
-            match node.kind {
-                MetadataNodeKind::View | MetadataNodeKind::MaterializedView => "VIEW",
-                _ => "TABLE",
-            },
+            node_kind_label(node.kind),
             node.qualified_name.clone().unwrap_or(node.name.clone())
         );
         for c in def.columns.iter().take(14) {
@@ -235,8 +362,8 @@ fn hover_card(session: &Session, word: &str) -> GgsResult<Option<String>> {
         .find(|(n, _)| n.name.eq_ignore_ascii_case(&name))
         .map(|(n, path)| {
             format!(
-                "{:?} {}\n{}",
-                n.kind,
+                "{} {}\n{}",
+                node_kind_label(n.kind),
                 n.qualified_name.clone().unwrap_or(n.name.clone()),
                 path.join(" › ")
             )
@@ -471,6 +598,7 @@ impl SqlEditorDocument {
             EditorOp::InsertUuid => self.editor.insert(&uuid::Uuid::new_v4().to_string()),
             EditorOp::DuplicateLine => self.editor.duplicate_line(),
             EditorOp::InsertText(text) => self.editor.insert(&text),
+            EditorOp::OverwriteSavedQuery(path) => self.save_query(path, true, state),
             EditorOp::RunInNewTab => {
                 self.studio.keep_results = true;
                 self.execute(ExecuteScope::Default, false, state);
@@ -628,6 +756,8 @@ impl SqlEditorDocument {
         let mut stop_on_error = snapshot.stop_on_error;
         let mut statements = statements;
         let mut repeats = Vec::new();
+        let revision = self.editor.revision();
+        let mut sources = super::source_map::RunSources::from_buffer(revision, &statements);
         if self.studio.sqlcmd {
             // The expansion reads files, so it runs as a task; when it is done the run starts
             // again and takes the expanded script.
@@ -657,6 +787,8 @@ impl SqlEditorDocument {
             stop_on_error = script.stop_on_error;
             // `GO n`: each batch is split once and kept once; the runner repeats it.
             (statements, repeats) = script.statements(dialect);
+            // The expanded script is not the buffer: its positions map to nothing.
+            sources = super::source_map::RunSources::detached();
         }
         let options = dialect.splitter_options().clone();
         let found: Vec<Vec<params::Parameter>> = statements
@@ -664,7 +796,12 @@ impl SqlEditorDocument {
             .map(|s| params::find(&s.text, Some(&options)))
             .collect();
         if found.iter().any(|f| !f.is_empty()) {
-            let Some(values) = self.studio.approved.take() else {
+            let approved = self
+                .studio
+                .approved
+                .as_ref()
+                .filter(|(s, r, _)| *s == scope && *r == revision);
+            let Some((_, _, values)) = approved else {
                 let mut names = Vec::new();
                 for f in &found {
                     for n in params::distinct_names(f) {
@@ -678,11 +815,14 @@ impl SqlEditorDocument {
             };
             for (s, f) in statements.iter_mut().zip(&found) {
                 if !f.is_empty() {
-                    s.text = params::substitute(&s.text, f, &values);
+                    let (text, splices) = params::substitute_mapped(&s.text, f, values);
+                    s.text = text;
                     s.length = s.text.len();
+                    sources.set_splices(s.index, splices);
                 }
             }
         }
+        self.studio.sources = sources;
         Some(PreparedRun {
             statements,
             repeats,
@@ -798,11 +938,12 @@ impl SqlEditorDocument {
                     );
                 }
             });
-            self.studio.approved = Some(values);
+            self.studio.approved = Some((prompt.scope, self.editor.revision(), values));
             self.execute(prompt.scope, true, state);
-            self.studio.approved = None;
         } else if open && !cancelled {
             self.studio.params = Some(prompt);
+        } else {
+            self.studio.approved = None;
         }
     }
 
@@ -816,69 +957,60 @@ impl SqlEditorDocument {
         if let Some(stats) = &mut self.studio.stats {
             stats.add(&result);
         }
-        let statement = result.statement().clone();
-        let buffer = self.editor.text().to_string();
-        let in_buffer = buffer.get(statement.start_offset..).is_some_and(|rest| {
-            rest.trim_start().starts_with(
-                statement
-                    .text
-                    .trim_start()
-                    .get(..statement.text.trim_start().len().min(20))
-                    .unwrap_or(""),
-            )
-        });
-        if let StatementResult::Error { error, .. } = &result
-            && in_buffer
+        let statement = result.statement();
+        let buffer = self.editor.text();
+        // Only through the run's source map: the executed text may differ from the buffer
+        // (parameters, SQLCMD), and the buffer may have changed since the run started.
+        let (title, chart) = match self
+            .studio
+            .sources
+            .in_buffer(statement, self.editor.revision())
         {
-            // The engine's position when it gave one, the whole statement otherwise.
-            let (start, end) = crate::editor::decorations::error_span(
-                &buffer,
+            Some(span) => {
+                if let StatementResult::Error { error, .. } = &result {
+                    // The engine's position when it gave one, the whole statement otherwise.
+                    let (start, end) = super::source_map::RunSources::error_span(
+                        span,
+                        buffer,
+                        statement,
+                        error.statement_offset,
+                    );
+                    self.studio.diagnostics_dirty = true;
+                    self.studio.diagnostics.push(Diagnostic {
+                        start,
+                        end,
+                        message: crate::results::cards::error_text(error),
+                        error: true,
+                    });
+                }
+                let start = buffer.floor_char_boundary(span.start.min(buffer.len()));
+                let end = buffer
+                    .floor_char_boundary(span.end.min(buffer.len()))
+                    .max(start);
+                let source = &buffer[start..end];
                 (
-                    statement.start_offset,
-                    statement.start_offset + statement.length,
-                ),
-                error.statement_offset,
-            );
-            self.studio.diagnostics.push(Diagnostic {
-                start,
-                end,
-                message: crate::results::cards::error_text(error),
-                error: true,
-            });
-        }
-        let (title, chart) = if in_buffer {
-            (
-                directives::title(&buffer, &statement),
-                directives::chart(&buffer, &statement),
-            )
-        } else {
-            (None, None)
+                    directives::directive(buffer, start, source, "title"),
+                    directives::directive(buffer, start, source, "chart")
+                        .and_then(|t| directives::ChartDirective::parse(&t)),
+                )
+            }
+            None => (None, None),
         };
         let dialect = self.dialect(state);
         let options = dialect.as_ref().map(|d| d.splitter_options().clone());
-        let text = match (
-            &result,
-            directives::format_hint(&statement.text, options.as_ref()),
-        ) {
-            (StatementResult::ResultSet(set), Some(hint)) => {
-                Some(crate::results::text_formats::by_hint(
-                    hint,
-                    &set.columns,
-                    &set.rows.rows,
-                    set.identity.table_name.as_deref().unwrap_or("result"),
-                    dialect.as_deref(),
-                ))
-            }
-            _ => None,
-        };
+        // The results pane writes the hinted text on a background thread.
+        let text = directives::format_hint(&result.statement().text, options.as_ref())
+            .map(|hint| (hint, dialect));
         self.results
             .push_decorated(Some(source), result, title, text, chart);
     }
 
     /// A run starts: statistics, diagnostics and the kept tabs.
     pub(super) fn begin_run(&mut self) {
+        self.studio.approved = None;
         self.studio.stats = Some(RunStatistics::new());
         self.studio.diagnostics.clear();
+        self.studio.diagnostics_dirty = true;
         if std::mem::take(&mut self.studio.keep_results) {
             for tab in &mut self.results.tabs {
                 tab.pinned = true;
@@ -987,6 +1119,7 @@ impl SqlEditorDocument {
             // A result for text that changed since is dropped: a new check is due anyway.
             if self.studio.unknown_due.is_none() {
                 self.studio.unknown = unknown_diagnostics(&outcome.unwrap_or_default());
+                self.studio.diagnostics_dirty = true;
             }
         }
         let Some(due) = self.studio.unknown_due else {
@@ -996,7 +1129,10 @@ impl SqlEditorDocument {
         let text = self.editor.text();
         if !state.settings.ext.flag_unknown_names || session.is_none() || text.len() > 200_000 {
             self.studio.unknown_due = None;
-            self.studio.unknown.clear();
+            if !self.studio.unknown.is_empty() {
+                self.studio.unknown.clear();
+                self.studio.diagnostics_dirty = true;
+            }
             return;
         }
         let idle = due.elapsed();
@@ -1018,6 +1154,7 @@ impl SqlEditorDocument {
 
     pub(super) fn poll_studio(&mut self, state: &mut AppState) {
         self.check_unknown_names(state);
+        self.poll_saved(state);
         if let Some((scope, pending)) = &self.studio.sqlcmd_pending
             && let Some(outcome) = pending.poll()
         {
@@ -1055,7 +1192,7 @@ impl SqlEditorDocument {
             && let Some(outcome) = pending.poll()
         {
             let word = word.clone();
-            self.studio.hover_cache.insert(word, outcome.ok().flatten());
+            self.studio.remember_hover(word, outcome.ok().flatten());
             self.studio.hover_pending = None;
         }
         if let Some(outcome) = take_finished(&mut self.studio.ctrl_click) {
@@ -1190,46 +1327,90 @@ impl SqlEditorDocument {
         self.title()
     }
 
+    /// Splits the buffer and finds its parameters again when the text or the dialect changed.
+    fn refresh_text_cache(&mut self, dialect: Option<&Arc<dyn Dialect>>) {
+        let Some(d) = dialect else {
+            self.studio.text_cache = None;
+            return;
+        };
+        let key = (self.editor.revision(), Arc::as_ptr(d) as *const () as usize);
+        if self
+            .studio
+            .text_cache
+            .as_ref()
+            .is_some_and(|c| c.key == key)
+        {
+            return;
+        }
+        let text = self.editor.text();
+        let parameters = if text.len() < 200_000 {
+            params::find(text, Some(d.splitter_options()))
+                .into_iter()
+                .map(|p| (p.start, p.end))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.studio.text_cache = Some(TextCache {
+            key,
+            statements: d.split(text),
+            parameters,
+            outline: None,
+        });
+    }
+
     /// Lays the decorations out for this frame (current statement, parameters, triggers…).
     pub(super) fn decorate(&mut self, state: &AppState) {
         prefs::ensure(state);
         self.editor.settings = crate::editor::EditorSettings::from_ext(&state.settings.ext);
         let dialect = self.dialect(state);
+        self.refresh_text_cache(dialect.as_ref());
         let mut decorations = std::mem::take(&mut self.editor.decorations);
-        let text = self.editor.text();
         let caret = self.editor.caret_byte();
         decorations.current_statement = None;
-        decorations.parameters.clear();
-        if let Some(d) = &dialect {
-            let all = d.split(text);
-            if all.len() > 1
-                && let Some(s) = crate::editor::text_ops::statement_at(&all, caret)
-            {
-                decorations.current_statement = Some((s.start_offset, s.start_offset + s.length));
+        match &self.studio.text_cache {
+            Some(cache) => {
+                if cache.statements.len() > 1
+                    && let Some(s) = crate::editor::text_ops::statement_at(&cache.statements, caret)
+                {
+                    decorations.current_statement =
+                        Some((s.start_offset, s.start_offset + s.length));
+                }
+                if decorations.parameters != cache.parameters {
+                    decorations.parameters.clone_from(&cache.parameters);
+                }
             }
-            if text.len() < 200_000 {
-                decorations.parameters = params::find(text, Some(d.splitter_options()))
-                    .into_iter()
-                    .map(|p| (p.start, p.end))
-                    .collect();
-            }
+            None => decorations.parameters.clear(),
         }
-        decorations.diagnostics = self.studio.diagnostics.clone();
-        decorations
-            .diagnostics
-            .extend(self.studio.unknown.iter().cloned());
-        let snapshot = prefs::snapshot();
-        decorations.triggers = snapshot
-            .templates
-            .iter()
-            .filter(|t| !t.trigger.trim().is_empty())
-            .map(|t| (t.trigger.trim().to_string(), t.body.clone()))
-            .collect();
-        {
-            let dir = state.paths.user_data_dir().to_path_buf();
-            if !shared::get().saved_keywords_loaded {
-                shared::reload_keywords(&dir);
-            }
+        if std::mem::take(&mut self.studio.diagnostics_dirty) {
+            decorations.diagnostics.clear();
+            decorations
+                .diagnostics
+                .extend(self.studio.diagnostics.iter().cloned());
+            decorations
+                .diagnostics
+                .extend(self.studio.unknown.iter().cloned());
+        }
+        let dir = state.paths.user_data_dir().to_path_buf();
+        if !shared::get().saved_keywords_loaded {
+            shared::reload_keywords(&dir);
+        }
+        let key = (prefs::revision(), shared::get().saved_keywords_generation);
+        if self.studio.triggers_key != Some(key) {
+            self.studio.triggers_key = Some(key);
+            let prefs = prefs::get();
+            decorations.triggers = prefs
+                .templates
+                .iter()
+                .filter(|t| !t.trigger.trim().is_empty())
+                .map(|t| (t.trigger.trim().to_string(), t.body.clone()))
+                .collect();
+            decorations.macros = prefs
+                .templates
+                .iter()
+                .filter_map(|t| Some((templates::parse_shortcut(&t.shortcut)?, t.body.clone())))
+                .collect();
+            drop(prefs);
             // The bodies were read with the keywords: no file is read while the editor draws.
             let shared = shared::get();
             for k in &shared.saved_keywords {
@@ -1245,11 +1426,6 @@ impl SqlEditorDocument {
                     .push((k.keyword.clone(), k.body.clone()));
             }
         }
-        decorations.macros = snapshot
-            .templates
-            .iter()
-            .filter_map(|t| Some((templates::parse_shortcut(&t.shortcut)?, t.body.clone())))
-            .collect();
         decorations.hover = self
             .studio
             .hover_cache
@@ -1265,6 +1441,7 @@ impl SqlEditorDocument {
         if output.changed {
             self.studio.diagnostics.clear();
             self.studio.unknown.clear();
+            self.studio.diagnostics_dirty = true;
             self.studio.unknown_due = Some(std::time::Instant::now());
         }
         let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
@@ -1437,8 +1614,14 @@ impl SqlEditorDocument {
                 let Some(dialect) = self.dialect(state) else {
                     return;
                 };
-                let statements = dialect.split(self.editor.text());
-                let items = directives::outline(&statements, Some(dialect.splitter_options()));
+                self.refresh_text_cache(Some(&dialect));
+                let Some(cache) = self.studio.text_cache.as_mut() else {
+                    return;
+                };
+                let items = cache.outline.get_or_insert_with(|| {
+                    directives::outline(&cache.statements, Some(dialect.splitter_options()))
+                });
+                let items = &*items;
                 let caret = self.editor.caret_byte();
                 let mut go = None;
                 egui::ScrollArea::vertical()
@@ -1447,7 +1630,7 @@ impl SqlEditorDocument {
                         if items.is_empty() {
                             widgets::hint(ui, t("Outline_Empty"));
                         }
-                        for item in &items {
+                        for item in items {
                             let here = caret >= item.start && caret <= item.end;
                             if ui
                                 .selectable_label(here, format!("{}  {}", item.line, item.label))
@@ -1479,8 +1662,12 @@ impl SqlEditorDocument {
             }
             SideTab::Saved => {
                 let dir = shared::saved_queries_dir(state.paths.user_data_dir());
-                if self.studio.saved.is_none() {
-                    self.studio.saved = Some(list_sql_files(&dir));
+                if self.studio.saved.is_none() && self.studio.saved_listing.is_none() {
+                    let folder = dir.clone();
+                    let descriptor = BackgroundTaskDescriptor::new("Saved_Listing")
+                        .category(BackgroundTaskCategory::General);
+                    self.studio.saved_listing =
+                        Some(state.spawn(descriptor, move |_, _| Ok(list_sql_files(&folder))));
                 }
                 ui.horizontal(|ui| {
                     ui.add(
@@ -1493,28 +1680,14 @@ impl SqlEditorDocument {
                         .clicked()
                         && !self.studio.save_name.trim().is_empty()
                     {
-                        let name = self.studio.save_name.trim().replace('\\', "/");
-                        let mut path = dir.clone();
-                        for part in name.split('/').filter(|p| !p.is_empty() && *p != "..") {
-                            path.push(part);
-                        }
-                        if path.extension().is_none() {
-                            path.set_extension("sql");
-                        }
-                        let written = path
-                            .parent()
-                            .map(std::fs::create_dir_all)
-                            .unwrap_or(Ok(()))
-                            .and_then(|_| std::fs::write(&path, self.editor.text()));
-                        match written {
-                            Ok(()) => {
-                                self.studio.save_name.clear();
-                                self.studio.saved = None;
-                                shared::reload_keywords(state.paths.user_data_dir());
-                            }
-                            Err(e) => {
-                                state.add_message(path.display().to_string(), e.to_string(), true)
-                            }
+                        match saved_query_path(&dir, &self.studio.save_name) {
+                            Some(path) => self.save_query(path, false, state),
+                            None => state.notify_simple(
+                                NotificationSeverity::Warning,
+                                "Saved_BadName",
+                                None,
+                                &[],
+                            ),
                         }
                     }
                     if ui
@@ -1531,6 +1704,7 @@ impl SqlEditorDocument {
                         .color(p.muted),
                 );
                 let files = self.studio.saved.clone().unwrap_or_default();
+                let mut action = None;
                 egui::ScrollArea::vertical()
                     .id_salt(("saved", self.id))
                     .show(ui, |ui| {
@@ -1552,21 +1726,92 @@ impl SqlEditorDocument {
                             }
                             r.context_menu(|ui| {
                                 if ui.button(t("Saved_Insert")).clicked() {
-                                    if let Ok(text) = std::fs::read_to_string(&path) {
-                                        self.editor.insert(&text);
-                                    }
+                                    action = Some((path.clone(), false));
                                     ui.close();
                                 }
                                 if ui.button(t("Saved_Delete")).clicked() {
-                                    let _ = std::fs::remove_file(&path);
-                                    self.studio.saved = None;
-                                    shared::reload_keywords(state.paths.user_data_dir());
+                                    action = Some((path.clone(), true));
                                     ui.close();
                                 }
                             });
                         }
                     });
+                if let Some((path, delete)) = action
+                    && self.studio.saved_io.is_none()
+                {
+                    let descriptor = BackgroundTaskDescriptor::new("Saved_Working")
+                        .category(BackgroundTaskCategory::General);
+                    self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| {
+                        if delete {
+                            std::fs::remove_file(&path).map_err(|e| saved_file_error(&path, e))?;
+                            Ok(SavedIo::Deleted)
+                        } else {
+                            std::fs::read_to_string(&path)
+                                .map(SavedIo::Read)
+                                .map_err(|e| saved_file_error(&path, e))
+                        }
+                    }));
+                }
             }
+        }
+    }
+
+    /// Writes the editor's text as a saved query in the background; an existing file is
+    /// replaced only when `overwrite` (otherwise the user is asked first).
+    fn save_query(&mut self, path: PathBuf, overwrite: bool, state: &mut AppState) {
+        if self.studio.saved_io.is_some() {
+            return;
+        }
+        let text = self.editor.text().to_string();
+        let descriptor = BackgroundTaskDescriptor::new("Task_WritingFile")
+            .category(BackgroundTaskCategory::General);
+        self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| {
+            if !overwrite && path.exists() {
+                return Ok(SavedIo::Exists(path));
+            }
+            path.parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|_| gogosql_persistence::write_atomic(&path, text.as_bytes()))
+                .map_err(|e| saved_file_error(&path, e))?;
+            Ok(SavedIo::Saved)
+        }));
+    }
+
+    /// The saved-queries folder listing and file operations, when they finish.
+    fn poll_saved(&mut self, state: &mut AppState) {
+        if let Some(outcome) = take_finished(&mut self.studio.saved_listing) {
+            self.studio.saved = Some(outcome.unwrap_or_default());
+        }
+        let Some(outcome) = take_finished(&mut self.studio.saved_io) else {
+            return;
+        };
+        match outcome {
+            Ok(SavedIo::Exists(path)) => {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                state.send(AppCommand::ShowConfirmation(Box::new(
+                    crate::overlays::confirmation::Confirmation::new(
+                        t("Saved_OverwriteTitle"),
+                        tf("Saved_OverwriteMessage", &[&name]),
+                        t("Saved_Overwrite"),
+                        vec![workbench::op(EditorOp::OverwriteSavedQuery(path))],
+                    ),
+                )));
+            }
+            Ok(SavedIo::Read(text)) => self.editor.insert(&text),
+            Ok(SavedIo::Saved) | Ok(SavedIo::Deleted) => {
+                if matches!(outcome, Ok(SavedIo::Saved)) {
+                    self.studio.save_name.clear();
+                }
+                self.studio.saved = None;
+                shared::reload_keywords(state.paths.user_data_dir());
+            }
+            Err(e) if !e.is_cancelled() => {
+                state.report(&e, "Saved_FileFailed");
+            }
+            Err(_) => {}
         }
     }
 
@@ -1618,12 +1863,33 @@ impl SqlEditorDocument {
                     ui.close();
                 }
                 ui.menu_button(t("Plan_ExplainOptions"), |ui| {
-                    prefs::update(|s| {
-                        ui.checkbox(&mut s.explain_buffers, "BUFFERS");
-                        ui.checkbox(&mut s.explain_verbose, "VERBOSE");
-                        ui.checkbox(&mut s.explain_settings, "SETTINGS");
-                        ui.checkbox(&mut s.explain_wal, "WAL");
-                    });
+                    // A copy of the flags is shown; the preferences are written only on a change.
+                    let mut flags = {
+                        let p = prefs::get();
+                        [
+                            p.explain_buffers,
+                            p.explain_verbose,
+                            p.explain_settings,
+                            p.explain_wal,
+                        ]
+                    };
+                    let mut changed = false;
+                    for (flag, label) in flags
+                        .iter_mut()
+                        .zip(["BUFFERS", "VERBOSE", "SETTINGS", "WAL"])
+                    {
+                        changed |= ui.checkbox(flag, label).changed();
+                    }
+                    if changed {
+                        prefs::update(|p| {
+                            [
+                                p.explain_buffers,
+                                p.explain_verbose,
+                                p.explain_settings,
+                                p.explain_wal,
+                            ] = flags;
+                        });
+                    }
                 });
                 ui.separator();
                 if ui
@@ -1647,7 +1913,11 @@ impl SqlEditorDocument {
                 if ui
                     .add_enabled(
                         connected,
-                        egui::Button::new(format!("{}   Ctrl+9", t("Editor_PickDatabase"))),
+                        egui::Button::new(t("Editor_PickDatabase")).shortcut_text(
+                            crate::gestures::text(&crate::gestures::effective(
+                                &crate::gestures::PICK_DATABASE,
+                            )),
+                        ),
                     )
                     .clicked()
                 {
@@ -1657,7 +1927,11 @@ impl SqlEditorDocument {
                 if ui
                     .add_enabled(
                         connected,
-                        egui::Button::new(format!("{}   Ctrl+0", t("Editor_PickSchema"))),
+                        egui::Button::new(t("Editor_PickSchema")).shortcut_text(
+                            crate::gestures::text(&crate::gestures::effective(
+                                &crate::gestures::PICK_SCHEMA,
+                            )),
+                        ),
                     )
                     .clicked()
                 {
@@ -1761,6 +2035,41 @@ fn kind_label(kind: &ParameterKind) -> String {
     }
 }
 
+/// The statements of grid changes holding SQL expressions, one per change: each expression is
+/// first written as a literal no data can hold (a fresh marker), then that literal is swapped
+/// for the expression inside its own change's statement only, so a key or old value with the
+/// same text as an expression is never touched.
+pub(crate) fn expression_statements(
+    dialect: &dyn Dialect,
+    result: &gogosql_abstractions::ResultSet,
+    changes: &[gogosql_abstractions::RowChange],
+    options: gogosql_data::writer::WriteOptions,
+) -> GgsResult<Vec<String>> {
+    use crate::results::grid_tools::as_expression;
+    use gogosql_abstractions::Value;
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let mut marked = changes.to_vec();
+    let mut swaps: Vec<Vec<(String, String)>> = Vec::with_capacity(changes.len());
+    for (i, change) in marked.iter_mut().enumerate() {
+        let mut own = Vec::new();
+        for (column, value) in change.changed_values.iter_mut() {
+            if let Some(expr) = as_expression(value).map(str::to_string) {
+                let marker = Value::Text(format!("ggs{run}x{i}x{column}"));
+                own.push((dialect.format_literal(&marker), expr));
+                *value = marker;
+            }
+        }
+        swaps.push(own);
+    }
+    let mut statements = gogosql_data::writer::try_preview_with(dialect, result, &marked, options)?;
+    for (statement, own) in statements.iter_mut().zip(&swaps) {
+        for (literal, expr) in own {
+            *statement = statement.replacen(literal.as_str(), expr, 1);
+        }
+    }
+    Ok(statements)
+}
+
 /// Grid changes holding SQL expressions (`\now()`, DEFAULT): the statements are written with
 /// literals, the expression's literal is swapped for the expression, and they run in one
 /// transaction.
@@ -1771,21 +2080,9 @@ pub fn apply_with_expressions(
     options: gogosql_data::writer::WriteOptions,
     limits: gogosql_data::writer::WriteLimits<'_>,
 ) -> GgsResult<gogosql_abstractions::RowChangeResult> {
-    use crate::results::grid_tools::as_expression;
     use gogosql_abstractions::RowChangeKind;
     let dialect = session.dialect();
-    let mut statements =
-        gogosql_data::writer::try_preview_with(dialect.as_ref(), result, changes, options)?;
-    for change in changes {
-        for value in change.changed_values.values() {
-            if let Some(expr) = as_expression(value) {
-                let literal = dialect.format_literal(value);
-                for s in &mut statements {
-                    *s = s.replace(&literal, expr);
-                }
-            }
-        }
-    }
+    let statements = expression_statements(dialect.as_ref(), result, changes, options)?;
     let terminator = dialect.statement_terminator().to_string();
     let command = limits.command();
     session.run_in_transaction(limits.cancel, |conn| {
@@ -1840,5 +2137,35 @@ mod locate_tests {
         assert_eq!(locate_statement(edited, 10, "SELECT 2"), 16);
         // Unknown text: the offset is kept on a character boundary.
         assert_eq!(locate_statement("aè", 2, "zzz"), 1);
+    }
+}
+
+#[cfg(test)]
+mod saved_query_tests {
+    use super::saved_query_path;
+    use std::path::Path;
+
+    #[test]
+    fn a_saved_query_name_stays_in_its_folder() {
+        let dir = Path::new("queries");
+        assert_eq!(
+            saved_query_path(dir, "reports/monthly"),
+            Some(dir.join("reports").join("monthly.sql"))
+        );
+        assert_eq!(
+            saved_query_path(dir, "a\\b.txt"),
+            Some(dir.join("a").join("b.txt"))
+        );
+        for bad in [
+            "",
+            "  ",
+            "../x",
+            "a/../../x",
+            "C:/temp/x",
+            "//server/share/x/..",
+            ".",
+        ] {
+            assert_eq!(saved_query_path(dir, bad), None, "{bad}");
+        }
     }
 }

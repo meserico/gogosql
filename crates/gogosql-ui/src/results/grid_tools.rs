@@ -313,8 +313,20 @@ pub struct GridTools {
     pub order: Vec<usize>,
     pub pinned: Vec<usize>,
     pub heatmap: HashSet<usize>,
+    /// Min and max per heatmap column over the view of `heat_generation`.
     heat_ranges: HashMap<usize, (f64, f64)>,
+    heat_generation: u64,
     pub rules: Vec<ColorRule>,
+    /// The value rules' tint per row, for the rules and view they were matched against.
+    rule_tints: RuleTints,
+    /// The visible columns, for the column choices they were computed from.
+    visible: std::cell::RefCell<Option<VisibleCache>>,
+    /// Which cells match the find text, for the find settings and view they were tested with.
+    find_matches: std::cell::RefCell<FindCache>,
+    /// The "Top values" submenu's values, for the column and view they were counted over.
+    top_values: std::cell::RefCell<Option<((usize, u64), TopValues)>>,
+    /// The clipboard being read in the background, and what its text is for.
+    clipboard_read: Option<(Pending<Option<String>>, ClipboardUse)>,
     pub formats: HashMap<usize, ColumnFormat>,
     pub find: FindReplace,
     /// The selection aggregates and what they were computed for.
@@ -325,8 +337,13 @@ pub struct GridTools {
     pub chart: Option<ChartState>,
     /// Foreign-key description text per column: key value → description.
     pub descriptions: HashMap<usize, HashMap<String, String>>,
-    descriptions_read: Vec<(usize, Pending<HashMap<String, String>>)>,
+    /// Descriptions being read: the column, whether the result replaces what was read (another
+    /// description column was chosen) or adds to it, and the work.
+    descriptions_read: Vec<(usize, bool, Pending<Descriptions>)>,
     descriptions_requested: bool,
+    /// The rows whose key values were already sent for descriptions: rows appended later
+    /// ("Load more") are read on their own.
+    descriptions_rows: usize,
     pub column_search: String,
     pub choose_key: Option<ChooseKey>,
     pub advanced_copy: Option<DelimitedOptions>,
@@ -338,7 +355,7 @@ pub struct GridTools {
     /// The WHERE preview of the column filter, formatted again only when the filter changes.
     where_preview: Option<(ColumnFilter, String)>,
     referencing: Option<Pending<Vec<(MetadataNode, ForeignKeyDefinition)>>>,
-    referencing_found: Option<(Vec<(MetadataNode, ForeignKeyDefinition)>, usize)>,
+    referencing_found: Option<ReferencingFound>,
     /// Rows the next "load more" asks for.
     pub load_limit: usize,
     pub message: Option<String>,
@@ -351,16 +368,69 @@ impl GridTools {
     /// when the columns are the same.
     pub fn on_new_result(&mut self, same_columns: bool) {
         self.history.clear();
-        self.heat_ranges.clear();
         self.descriptions.clear();
+        // Dropping the reads cancels them (`Pending` cancels on drop).
         self.descriptions_read.clear();
         self.descriptions_requested = false;
+        self.descriptions_rows = 0;
+        // The referencing walk was for a row of the old result.
+        self.referencing = None;
+        self.referencing_found = None;
         self.key_checked = false;
         if !same_columns {
             *self = GridTools::default();
         }
     }
 }
+
+/// The "Referencing" window's content: the tables found so far, the row they are for, and
+/// whether the walk failed.
+struct ReferencingFound {
+    tables: Vec<(MetadataNode, ForeignKeyDefinition)>,
+    row: usize,
+    failed: bool,
+}
+
+/// What clipboard text read in the background is for.
+#[derive(Debug, Clone, Copy)]
+enum ClipboardUse {
+    QuickFilter(usize),
+    PasteRows,
+}
+
+/// A column's most frequent values with their counts.
+type TopValues = Arc<Vec<(Value, usize)>>;
+/// Key value → description text.
+type Descriptions = HashMap<String, String>;
+
+/// See `GridTools::visible`.
+struct VisibleCache {
+    columns: usize,
+    table_generation: u32,
+    order: Vec<usize>,
+    pinned: Vec<usize>,
+    hidden: HashSet<usize>,
+    visible: Arc<[usize]>,
+}
+
+/// See `GridTools::rule_tints`.
+#[derive(Default)]
+struct RuleTints {
+    view_generation: u64,
+    rules: Vec<ColorRule>,
+    rows: HashMap<usize, Option<Color32>>,
+}
+
+/// See `GridTools::find_matches`.
+#[derive(Default)]
+struct FindCache {
+    key: (String, bool, bool, u64),
+    cells: HashMap<(usize, usize), bool>,
+}
+
+/// Cached per-cell answers kept for at most this many cells (those scrolled past go first, all
+/// at once): a bound on memory however far the user scrolls.
+const CELL_CACHE_LIMIT: usize = 16_384;
 
 /// What the selection aggregates depend on: selection, view generation, table generation.
 type AggregatesKey = (Option<Selection>, u64, u32);
@@ -430,7 +500,34 @@ pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
 
 impl ResultGrid {
     /// The columns shown, in display order: pinned first, then the chosen order, hidden left out.
-    pub fn visible_columns(&self) -> Vec<usize> {
+    ///
+    /// Computed again only when the column choices or the columns change, not on every call
+    /// (the table, the keys and the aggregates each ask for it every frame).
+    pub fn visible_columns(&self) -> Arc<[usize]> {
+        let n = self.result.columns.len();
+        let t = &self.tools;
+        if let Some(cache) = t.visible.borrow().as_ref()
+            && cache.columns == n
+            && cache.table_generation == self.table_generation
+            && cache.order == t.order
+            && cache.pinned == t.pinned
+            && cache.hidden == t.hidden
+        {
+            return cache.visible.clone();
+        }
+        let visible: Arc<[usize]> = self.compute_visible_columns().into();
+        *t.visible.borrow_mut() = Some(VisibleCache {
+            columns: n,
+            table_generation: self.table_generation,
+            order: t.order.clone(),
+            pinned: t.pinned.clone(),
+            hidden: t.hidden.clone(),
+            visible: visible.clone(),
+        });
+        visible
+    }
+
+    fn compute_visible_columns(&self) -> Vec<usize> {
         let n = self.result.columns.len();
         let mut order: Vec<usize> = if self.tools.order.len() == n {
             self.tools.order.clone()
@@ -505,7 +602,6 @@ impl ResultGrid {
     /// Forgets the undo history (after apply or a new result).
     pub fn forget_history(&mut self) {
         self.tools.history.clear();
-        self.tools.heat_ranges.clear();
     }
 
     /// Shows the rows as the chart a `-- chart:` comment asked for.
@@ -591,6 +687,54 @@ impl ResultGrid {
         a
     }
 
+    /// Moves a column one place left (`d < 0`) or right among the columns shown: it swaps with
+    /// its visible neighbour, never with a hidden column (which would look like nothing moved).
+    /// A pinned column moves among the pinned ones; a column never crosses the pinned edge.
+    pub fn move_column(&mut self, c: usize, d: i32) {
+        let visible = self.visible_columns();
+        let Some(pos) = visible.iter().position(|x| *x == c) else {
+            return;
+        };
+        let Some(&neighbour) = pos
+            .checked_add_signed(d.signum() as isize)
+            .and_then(|to| visible.get(to))
+        else {
+            return;
+        };
+        let pinned = |x: usize| self.tools.pinned.contains(&x);
+        let list = match (pinned(c), pinned(neighbour)) {
+            (true, true) => &mut self.tools.pinned,
+            (false, false) => {
+                let n = self.result.columns.len();
+                if self.tools.order.len() != n {
+                    self.tools.order = (0..n).collect();
+                }
+                &mut self.tools.order
+            }
+            _ => return,
+        };
+        if let (Some(a), Some(b)) = (
+            list.iter().position(|x| *x == c),
+            list.iter().position(|x| *x == neighbour),
+        ) {
+            list.swap(a, b);
+        }
+    }
+
+    /// The "Top values" of a column, counted again only when the column or the view changes:
+    /// the open submenu is redrawn every frame and must not rescan the rows each time.
+    fn top_values_cached(&self, column: usize) -> TopValues {
+        let key = (column, self.view_generation);
+        if let Some((cached, values)) = self.tools.top_values.borrow().as_ref()
+            && *cached == key
+        {
+            return values.clone();
+        }
+        let values = Arc::new(top_values(self, column));
+        *self.tools.top_values.borrow_mut() = Some((key, values.clone()));
+        values
+    }
+
     /// The grouping panel's groups, computed again only when the grouping columns or the view
     /// change.
     fn groups(&mut self) -> Arc<Vec<Group>> {
@@ -639,7 +783,8 @@ impl ResultGrid {
         self.checkpoint();
         let writable: Vec<usize> = self
             .visible_columns()
-            .into_iter()
+            .iter()
+            .copied()
             .filter(|c| self.result.identity.writable_ordinals.contains(c))
             .collect();
         for cells in &rows {
@@ -1207,8 +1352,34 @@ impl ResultGrid {
     }
 
     /// Whether a cell is a find match (painted by the table).
+    ///
+    /// Cached per cell for the find settings and view generation (bumped by every edit): the
+    /// visible cells are not formatted and lowercased again on every frame.
     pub fn is_find_match(&self, row: usize, c: usize) -> bool {
-        self.tools.find.open && self.matches_needle(self.value(row, c))
+        let f = &self.tools.find;
+        if !f.open || f.needle.is_empty() {
+            return false;
+        }
+        let mut cache = self.tools.find_matches.borrow_mut();
+        let k = &cache.key;
+        if k.0 != f.needle
+            || k.1 != f.match_case
+            || k.2 != f.whole_cell
+            || k.3 != self.view_generation
+            || cache.cells.len() >= CELL_CACHE_LIMIT
+        {
+            cache.key = (
+                f.needle.clone(),
+                f.match_case,
+                f.whole_cell,
+                self.view_generation,
+            );
+            cache.cells.clear();
+        }
+        *cache
+            .cells
+            .entry((row, c))
+            .or_insert_with(|| self.matches_needle(self.value(row, c)))
     }
 
     /// Moves to the next (or previous) match, walking the cells from the current one and
@@ -1276,8 +1447,8 @@ impl ResultGrid {
 
     fn replace(&mut self, all: bool) {
         self.refresh_find();
-        let writable = |grid: &Self, r: usize, c: usize| {
-            grid.result.identity.writable_ordinals.contains(&c) && !grid.deleted.contains(&r)
+        let target = |grid: &Self, r: usize, c: usize| {
+            grid.can_edit_cell(r, c) && grid.matches_needle(grid.value(r, c))
         };
         // Only the matching writable cells are kept: no list of every cell is built.
         let targets: Vec<(usize, usize)> = if all {
@@ -1285,15 +1456,27 @@ impl ResultGrid {
             self.view
                 .iter()
                 .flat_map(|&row| visible.iter().map(move |&c| (row, c)))
-                .filter(|&(r, c)| writable(self, r, c) && self.matches_needle(self.value(r, c)))
+                .filter(|&(r, c)| target(self, r, c))
                 .collect()
         } else {
-            self.tools
-                .find
-                .current
-                .into_iter()
-                .filter(|&(r, c)| writable(self, r, c))
-                .collect()
+            // The match remembered from the last Find may no longer match (the text or the
+            // options changed since): it is never written blindly. The next match is shown
+            // instead, and the next Replace writes it.
+            match self.tools.find.current {
+                Some((r, c)) if target(self, r, c) => vec![(r, c)],
+                _ => {
+                    self.find_next(true);
+                    if self
+                        .tools
+                        .find
+                        .current
+                        .is_some_and(|(r, c)| target(self, r, c))
+                    {
+                        return;
+                    }
+                    Vec::new()
+                }
+            }
         };
         if targets.is_empty() {
             self.tools.message = Some(t("Grid_NothingToReplace"));
@@ -1383,12 +1566,40 @@ impl ResultGrid {
     // ---- cell look ------------------------------------------------------------------------------
 
     /// The background a cell gets from the heatmap or a value rule.
+    ///
+    /// Both are cached against the view generation (bumped by every filter, sort and edit): a
+    /// row's rule tint is matched once, not once per frame, and the heatmap's range always
+    /// spans the rows shown.
     pub fn cell_tint(&mut self, row: usize, c: usize, p: &Palette) -> Option<Color32> {
-        for rule in &self.tools.rules {
-            let v = self.value(row, rule.column);
-            if display(v) == rule.value {
-                return Some(rule.color.gamma_multiply(0.22));
+        if !self.tools.rules.is_empty() {
+            let generation = self.view_generation;
+            let tints = &mut self.tools.rule_tints;
+            if tints.view_generation != generation
+                || tints.rules != self.tools.rules
+                || tints.rows.len() >= CELL_CACHE_LIMIT
+            {
+                tints.view_generation = generation;
+                tints.rules.clone_from(&self.tools.rules);
+                tints.rows.clear();
             }
+            let tint = match self.tools.rule_tints.rows.get(&row) {
+                Some(tint) => *tint,
+                None => {
+                    let tint = self.tools.rules.iter().find_map(|rule| {
+                        (display(self.value(row, rule.column)) == rule.value)
+                            .then(|| rule.color.gamma_multiply(0.22))
+                    });
+                    self.tools.rule_tints.rows.insert(row, tint);
+                    tint
+                }
+            };
+            if tint.is_some() {
+                return tint;
+            }
+        }
+        if self.tools.heat_generation != self.view_generation {
+            self.tools.heat_generation = self.view_generation;
+            self.tools.heat_ranges.clear();
         }
         if self.tools.heatmap.contains(&c) {
             let range = match self.tools.heat_ranges.get(&c) {
@@ -1616,7 +1827,8 @@ impl ResultGrid {
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
-                        for (v, count) in top_values(self, c) {
+                        for (v, count) in self.top_values_cached(c).iter() {
+                            let (v, count) = (v.clone(), *count);
                             let label = match &v {
                                 Value::Null => "NULL".to_string(),
                                 v => display(v).chars().take(40).collect(),
@@ -1691,7 +1903,7 @@ impl ResultGrid {
         }
         if editable {
             ui.separator();
-            let writable = self.result.identity.writable_ordinals.contains(&c);
+            let writable = self.can_edit_cell(row, c);
             if writable
                 && ui
                     .button(format!("{}  {}", ph::FOLDER_OPEN, t("Grid_LoadFromFile")))
@@ -1760,22 +1972,7 @@ impl ResultGrid {
         match action {
             ToolAction::QuickFilter(c, op, value) => self.add_condition(c, op, value),
             ToolAction::QuickFilterClipboard(c) => {
-                if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                    let values: Vec<String> = text
-                        .lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    if values.len() > 1 {
-                        self.add_condition(
-                            c,
-                            Operator::In,
-                            super::column_filter::join_list(&values),
-                        );
-                    } else if let Some(v) = values.into_iter().next() {
-                        self.add_condition(c, Operator::Eq, v);
-                    }
-                }
+                self.read_clipboard(state, ClipboardUse::QuickFilter(c));
             }
             ToolAction::FilterColumn(c) => self.add_condition(c, Operator::Eq, String::new()),
             ToolAction::ClearFilter => {
@@ -1807,14 +2004,7 @@ impl ResultGrid {
                 self.selection = None;
             }
             ToolAction::Move(c, d) => {
-                let n = self.result.columns.len();
-                if self.tools.order.len() != n {
-                    self.tools.order = (0..n).collect();
-                }
-                if let Some(pos) = self.tools.order.iter().position(|x| *x == c) {
-                    let to = (pos as i32 + d).clamp(0, n as i32 - 1) as usize;
-                    self.tools.order.swap(pos, to);
-                }
+                self.move_column(c, d);
                 self.table_generation += 1;
                 self.selection = None;
             }
@@ -1822,7 +2012,6 @@ impl ResultGrid {
                 if !self.tools.heatmap.remove(&c) {
                     self.tools.heatmap.insert(c);
                 }
-                self.tools.heat_ranges.clear();
             }
             ToolAction::ColorByValue(c, value) => {
                 let color =
@@ -1841,14 +2030,9 @@ impl ResultGrid {
                 self.tools.formats.insert(c, f);
             }
             ToolAction::DuplicateRows => self.duplicate_selected(),
-            ToolAction::PasteRows => {
-                if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
-                    let n = self.paste_rows(&text);
-                    self.tools.message = Some(tf("Grid_RowsPasted", &[&n]));
-                }
-            }
+            ToolAction::PasteRows => self.read_clipboard(state, ClipboardUse::PasteRows),
             ToolAction::SetValue(v) => self.set_selected(v),
-            ToolAction::MarkExpression(row, c) => {
+            ToolAction::MarkExpression(row, c) if self.can_edit_cell(row, c) => {
                 let current = self.value(row, c);
                 let text = as_expression(current)
                     .map(str::to_string)
@@ -1856,6 +2040,8 @@ impl ResultGrid {
                     .unwrap_or_default();
                 self.editing = Some((row, c, format!("\\{text}"), true));
             }
+            // A deleted row (or a cell no longer writable) is not edited.
+            ToolAction::MarkExpression(..) => {}
             ToolAction::LoadFile(row, c) => {
                 self.tools.file_dialog = Some((
                     file_dialogs::open_file(
@@ -1909,7 +2095,7 @@ impl ResultGrid {
                     .copy_text(text_formats::in_list(&values, dialect.as_deref()));
             }
             ToolAction::ChooseKey => self.open_choose_key(),
-            ToolAction::DescriptionColumn(c) => self.request_description(state, c, true),
+            ToolAction::DescriptionColumn(c) => self.request_description(state, c, true, 0),
         }
     }
 
@@ -2003,8 +2189,18 @@ impl ResultGrid {
         {
             self.tools.message = Some(tf("Grid_FileSaved", &[&path.display()]));
         }
-        if !self.tools.descriptions_requested && !self.references.is_empty() {
+        // Descriptions are read for the rows there, then again for rows appended later.
+        let rows = self.result.rows.rows.len();
+        if !self.references.is_empty()
+            && (!self.tools.descriptions_requested || self.tools.descriptions_rows < rows)
+        {
+            let from = if self.tools.descriptions_requested {
+                self.tools.descriptions_rows
+            } else {
+                0
+            };
             self.tools.descriptions_requested = true;
+            self.tools.descriptions_rows = rows;
             let singles: Vec<usize> = self
                 .references
                 .iter()
@@ -2012,16 +2208,20 @@ impl ResultGrid {
                 .map(|r| r.ordinals[0])
                 .collect();
             for c in singles {
-                self.request_description(state, c, false);
+                self.request_description(state, c, false, from);
             }
         }
         let mut done = Vec::new();
-        for (i, (c, pending)) in self.tools.descriptions_read.iter().enumerate() {
+        for (i, (c, replace, pending)) in self.tools.descriptions_read.iter().enumerate() {
             if let Some(outcome) = pending.poll() {
                 if let Ok(map) = outcome
                     && !map.is_empty()
                 {
-                    self.tools.descriptions.insert(*c, map);
+                    if *replace {
+                        self.tools.descriptions.insert(*c, map);
+                    } else {
+                        self.tools.descriptions.entry(*c).or_default().extend(map);
+                    }
                 }
                 done.push(i);
             }
@@ -2029,20 +2229,71 @@ impl ResultGrid {
         for i in done.into_iter().rev() {
             self.tools.descriptions_read.remove(i);
         }
-        if let Some(Ok(found)) = crate::tasks::take_finished(&mut self.tools.referencing) {
-            let row = self
-                .tools
-                .referencing_found
-                .take()
-                .map(|(_, r)| r)
-                .unwrap_or(0);
-            self.tools.referencing_found = Some((found, row));
+        if let Some(outcome) = crate::tasks::take_finished(&mut self.tools.referencing)
+            && let Some(found) = &mut self.tools.referencing_found
+        {
+            // A failure was reported by the task service; the window says so too rather than
+            // claiming that nothing references the row.
+            match outcome {
+                Ok(tables) => found.tables = tables,
+                Err(_) => found.failed = true,
+            }
+        }
+        if let Some((pending, purpose)) = &self.tools.clipboard_read
+            && let Some(outcome) = pending.poll()
+        {
+            let purpose = *purpose;
+            self.tools.clipboard_read = None;
+            self.use_clipboard(outcome.ok().flatten(), purpose);
+        }
+    }
+
+    /// Reads the clipboard's text on a background task: the system clipboard can make the
+    /// caller wait (on X11 for the selection's owner), which the frame never does. The text is
+    /// used by `use_clipboard` when it lands.
+    fn read_clipboard(&mut self, state: &AppState, purpose: ClipboardUse) {
+        let descriptor = BackgroundTaskDescriptor::new("Grid_ReadingClipboard")
+            .category(BackgroundTaskCategory::General);
+        let pending = state.spawn(descriptor, |_, _| {
+            Ok(arboard::Clipboard::new()
+                .and_then(|mut cb| cb.get_text())
+                .ok())
+        });
+        self.tools.clipboard_read = Some((pending, purpose));
+    }
+
+    /// Uses clipboard text read in the background; no text says so in the footer.
+    fn use_clipboard(&mut self, text: Option<String>, purpose: ClipboardUse) {
+        let Some(text) = text else {
+            self.tools.message = Some(t("Grid_ClipboardUnreadable"));
+            return;
+        };
+        match purpose {
+            ClipboardUse::QuickFilter(c) => {
+                let values: Vec<String> = text
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                if values.len() > 1 {
+                    self.add_condition(c, Operator::In, super::column_filter::join_list(&values));
+                } else if let Some(v) = values.into_iter().next() {
+                    self.add_condition(c, Operator::Eq, v);
+                } else {
+                    self.tools.message = Some(t("Grid_ClipboardUnreadable"));
+                }
+            }
+            ClipboardUse::PasteRows => {
+                let n = self.paste_rows(&text);
+                self.tools.message = Some(tf("Grid_RowsPasted", &[&n]));
+            }
         }
     }
 
     pub fn is_busy(&self) -> bool {
         !self.tools.descriptions_read.is_empty()
             || self.tools.referencing.is_some()
+            || self.tools.clipboard_read.is_some()
             || self.tools.file_dialog.is_some()
             || self.tools.file_load.is_some()
             || self.tools.file_save.is_some()
@@ -2050,7 +2301,10 @@ impl ResultGrid {
 
     /// Reads, for a single-column foreign key, the text of the referenced row (the first text
     /// column of the referenced table, or the one the user chose).
-    fn request_description(&mut self, state: &AppState, c: usize, ask: bool) {
+    ///
+    /// Every distinct key value of the rows from `from` on is read (in batches, by `describe`),
+    /// except those already described; `ask` cycles to the next text column and reads them all.
+    fn request_description(&mut self, state: &AppState, c: usize, ask: bool, from: usize) {
         let Some(reference) = self
             .references
             .iter()
@@ -2062,15 +2316,25 @@ impl ResultGrid {
         let Some(session) = self.session(state) else {
             return;
         };
+        let from = if ask { 0 } else { from };
+        let known = if ask {
+            None
+        } else {
+            self.tools.descriptions.get(&c)
+        };
         let mut values: Vec<Value> = Vec::new();
         let mut seen = HashSet::new();
-        for row in 0..self.result.rows.rows.len().min(5000) {
+        for row in from..self.result.rows.rows.len() {
             let v = self.value(row, c);
-            if !v.is_null() && seen.insert(display(v)) {
-                values.push(v.clone());
+            if v.is_null() {
+                continue;
             }
-            if values.len() >= 1000 {
-                break;
+            let text = display(v);
+            if known.is_some_and(|k| k.contains_key(&text)) {
+                continue;
+            }
+            if seen.insert(text) {
+                values.push(v.clone());
             }
         }
         if values.is_empty() {
@@ -2092,7 +2356,7 @@ impl ResultGrid {
         let pending = state.spawn(descriptor, move |ctx, cancel| {
             describe(&session, &key, values, chosen, cycle, ctx, cancel)
         });
-        self.tools.descriptions_read.push((c, pending));
+        self.tools.descriptions_read.push((c, ask, pending));
     }
 
     fn open_referenced(&mut self, state: &mut AppState, row: usize, c: usize) {
@@ -2151,19 +2415,63 @@ impl ResultGrid {
             return;
         };
         let schema = self.result.identity.schema_name.clone();
-        self.tools.referencing_found = Some((Vec::new(), row));
+        self.tools.referencing_found = Some(ReferencingFound {
+            tables: Vec::new(),
+            row,
+            failed: false,
+        });
         let descriptor = BackgroundTaskDescriptor::new("Grid_FindingReferences")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
+        // Replacing an earlier walk cancels it (`Pending` cancels on drop).
         self.tools.referencing = Some(state.spawn(descriptor, move |_, cancel| {
             referencing_tables(&session, schema.as_deref(), &table, cancel)
         }));
     }
 
+    /// The result's column holding each column `key` references, or `None` when one of them is
+    /// not in the result: the rows referencing this one cannot be told apart then.
+    pub fn referencing_ordinals(&self, key: &ForeignKeyDefinition) -> Option<Vec<usize>> {
+        key.referenced_columns
+            .iter()
+            .map(|referenced| {
+                (0..self.result.columns.len()).find(|&o| {
+                    self.result
+                        .identity
+                        .base_column_name(o)
+                        .is_some_and(|n| n.eq_ignore_ascii_case(referenced))
+                        || self.result.columns[o].name.eq_ignore_ascii_case(referenced)
+                })
+            })
+            .collect()
+    }
+
+    /// The filter selecting the rows of the referencing table that point at `row`, one
+    /// condition per key column; `None` when a key column is not in the result (an empty or
+    /// partial filter would open the wrong rows).
+    pub fn referencing_filter(
+        &self,
+        dialect: &dyn gogosql_sql::Dialect,
+        row: usize,
+        key: &ForeignKeyDefinition,
+    ) -> Option<String> {
+        let ordinals = self.referencing_ordinals(key)?;
+        if ordinals.is_empty() {
+            return None;
+        }
+        let conditions: Vec<String> = key
+            .columns
+            .iter()
+            .zip(ordinals)
+            .map(|(col, o)| key_condition(dialect, col, self.value(row, o)))
+            .collect();
+        Some(conditions.join(" AND "))
+    }
+
     /// The window listing the tables that reference this row.
     pub fn referencing_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
         // Taken out while drawn (not copied every frame), put back below while still open.
-        let Some((found, row)) = self.tools.referencing_found.take() else {
+        let Some(found) = self.tools.referencing_found.take() else {
             return;
         };
         let mut open = true;
@@ -2176,58 +2484,48 @@ impl ResultGrid {
             .show(ctx, |ui| {
                 if self.tools.referencing.is_some() {
                     widgets::indeterminate_bar(ui, 120.0, 4.0);
-                } else if found.is_empty() {
+                } else if found.failed {
+                    ui.label(t("Grid_ReferencingFailed"));
+                } else if found.tables.is_empty() {
                     ui.label(t("Grid_NoReferencing"));
                 }
-                for (i, (node, key)) in found.iter().enumerate() {
+                for (i, (node, key)) in found.tables.iter().enumerate() {
                     let label = format!(
                         "{}  ({})",
-                        node.qualified_name.clone().unwrap_or(node.name.clone()),
+                        node.qualified_name.as_deref().unwrap_or(&node.name),
                         key.columns.join(", ")
                     );
-                    if ui.link(label).clicked() {
-                        chosen = Some(i);
+                    if self.referencing_ordinals(key).is_some() {
+                        if ui.link(label).clicked() {
+                            chosen = Some(i);
+                        }
+                    } else {
+                        ui.add_enabled(false, egui::Label::new(label))
+                            .on_disabled_hover_text(t("Grid_KeyNotInResult"));
                     }
                 }
             });
         if let Some(i) = chosen
-            && let Some((node, key)) = found.get(i)
+            && let Some((node, key)) = found.tables.get(i)
             && let Some(session) = self.session(state)
         {
             let dialect = session.dialect();
-            let conditions: Vec<String> = key
-                .columns
-                .iter()
-                .zip(&key.referenced_columns)
-                .filter_map(|(col, referenced)| {
-                    let ordinal = (0..self.result.columns.len()).find(|&o| {
-                        self.result
-                            .identity
-                            .base_column_name(o)
-                            .is_some_and(|n| n.eq_ignore_ascii_case(referenced))
-                            || self.result.columns[o].name.eq_ignore_ascii_case(referenced)
-                    })?;
-                    Some(key_condition(
-                        dialect.as_ref(),
-                        col,
-                        self.value(row, ordinal),
-                    ))
-                })
-                .collect();
-            state.send(crate::workbench::cmd(
-                crate::workbench::StudioCommand::OpenTableFiltered {
-                    session: session.id(),
-                    node: Box::new(node.clone()),
-                    filter: conditions.join(" AND "),
-                },
-            ));
+            match self.referencing_filter(dialect.as_ref(), found.row, key) {
+                Some(filter) => state.send(crate::workbench::cmd(
+                    crate::workbench::StudioCommand::OpenTableFiltered {
+                        session: session.id(),
+                        node: Box::new(node.clone()),
+                        filter,
+                    },
+                )),
+                None => self.tools.message = Some(t("Grid_KeyNotInResult")),
+            }
         }
         if !open || chosen.is_some() {
-            if let Some(p) = self.tools.referencing.take() {
-                p.cancel();
-            }
+            // Dropping the walk cancels it.
+            self.tools.referencing = None;
         } else {
-            self.tools.referencing_found = Some((found, row));
+            self.tools.referencing_found = Some(found);
         }
     }
 
@@ -2465,7 +2763,9 @@ impl ResultGrid {
                     .show(ui, |ui| {
                         ui.label(t("Copy_Separator"));
                         ui.horizontal(|ui| {
-                            for (label, sep) in [("Tab", "\t"), (",", ","), (";", ";"), ("|", "|")]
+                            let tab = t("Copy_SeparatorTab");
+                            for (label, sep) in
+                                [(tab.as_str(), "\t"), (",", ","), (";", ";"), ("|", "|")]
                             {
                                 if ui.selectable_label(o.separator == sep, label).clicked() {
                                     o.separator = sep.into();
@@ -2622,7 +2922,7 @@ impl ResultGrid {
     }
 
     /// The window of the chart and the record view live in the grid's area.
-    pub fn show_chart_view(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
+    pub fn show_chart_view(&mut self, ui: &mut Ui, app: &AppState, events: &mut Vec<GridEvent>) {
         // Charted as the user sees the rows: pending edits in, internal columns out. The rows
         // are projected again only when the view was rebuilt.
         let chart = self.tools.chart.take();
@@ -2643,7 +2943,8 @@ impl ResultGrid {
                 ChartState::guess(&columns, &rows)
             }
         };
-        let event = super::chart::show_projected(ui, &mut state, self.view_generation, project);
+        let event =
+            super::chart::show_projected(ui, app, &mut state, self.view_generation, project);
         self.tools.chart = Some(state);
         if let Some(super::chart::ChartEvent::SaveToScript(directive)) = event {
             events.push(GridEvent::SaveChart(directive));
@@ -2778,7 +3079,12 @@ pub fn sniff_extension(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// Reads the description of each key value: `SELECT key, text FROM referenced WHERE key IN (…)`.
+/// Key values per `IN (…)` list of one description query: every value is read, in batches the
+/// engines accept.
+const DESCRIPTION_BATCH: usize = 1000;
+
+/// Reads the description of each key value: `SELECT key, text FROM referenced WHERE key IN (…)`,
+/// one query per batch of `DESCRIPTION_BATCH` values.
 fn describe(
     session: &Session,
     key: &ForeignKeyDefinition,
@@ -2837,33 +3143,36 @@ fn describe(
         });
     }
     let table = dialect.qualified_name(node.schema_name.as_deref(), &node.name);
-    let list: Vec<String> = values.iter().map(|v| dialect.format_literal(v)).collect();
-    let sql = format!(
-        "SELECT {k}, {d} FROM {table} WHERE {k} IN ({})",
-        list.join(", "),
-        k = dialect.quote_identifier(&key_column),
-        d = dialect.quote_identifier(&column)
-    );
-    let request = gogosql_abstractions::ExecutionRequest {
-        repeats: Vec::new(),
-        statements: dialect.split(&sql),
-        options: gogosql_abstractions::ExecutionOptions {
-            max_rows: 5000,
-            ..Default::default()
-        },
-    };
+    let k = dialect.quote_identifier(&key_column);
+    let d = dialect.quote_identifier(&column);
     let mut map = HashMap::new();
-    session.execute(&request, ctx, cancel, &mut |r| {
-        if let gogosql_abstractions::StatementResult::ResultSet(set) = r {
-            for row in set.rows.rows.iter() {
-                if let (Some(k), Some(d)) = (row.first(), row.get(1))
-                    && !d.is_null()
-                {
-                    map.insert(display(k), display(d));
+    for batch in values.chunks(DESCRIPTION_BATCH) {
+        cancel.check()?;
+        let list: Vec<String> = batch.iter().map(|v| dialect.format_literal(v)).collect();
+        let sql = format!(
+            "SELECT {k}, {d} FROM {table} WHERE {k} IN ({})",
+            list.join(", ")
+        );
+        let request = gogosql_abstractions::ExecutionRequest {
+            repeats: Vec::new(),
+            statements: dialect.split(&sql),
+            options: gogosql_abstractions::ExecutionOptions {
+                max_rows: batch.len(),
+                ..Default::default()
+            },
+        };
+        session.execute(&request, ctx, cancel, &mut |r| {
+            if let gogosql_abstractions::StatementResult::ResultSet(set) = r {
+                for row in set.rows.rows.iter() {
+                    if let (Some(k), Some(d)) = (row.first(), row.get(1))
+                        && !d.is_null()
+                    {
+                        map.insert(display(k), display(d));
+                    }
                 }
             }
-        }
-    })?;
+        })?;
+    }
     Ok(map)
 }
 
@@ -2876,7 +3185,9 @@ fn referencing_tables(
 ) -> GgsResult<Vec<(MetadataNode, ForeignKeyDefinition)>> {
     let tables = all_tables(session, schema, cancel)?;
     let mut out = Vec::new();
-    for node in tables.into_iter().take(400) {
+    // Every table is searched: the walk runs in the background and stops when cancelled (the
+    // window closed, the grid closed or got new rows).
+    for node in tables {
         cancel.check()?;
         let Ok(Some(definition)) = session.table_definition(&node) else {
             continue;
@@ -3031,5 +3342,127 @@ mod tests {
         ext.date_format = "%d/%m/%Y".into();
         assert!(date_format_valid(&ext.date_format));
         assert_eq!(display_with(&value, &ext), "06/05/2024");
+    }
+
+    /// A one-column (`v`) editable grid over three rows.
+    fn editable() -> ResultGrid {
+        let mut g = super::super::grid::tests_support::grid_of(vec![
+            vec![Value::Text("abc".into())],
+            vec![Value::Text("xyz".into())],
+            vec![Value::Text("abc".into())],
+        ]);
+        g.result.identity = gogosql_abstractions::ResultIdentity {
+            reason: gogosql_abstractions::ResultEditability::Editable,
+            key_ordinals: vec![0],
+            writable_ordinals: vec![0],
+            ..Default::default()
+        };
+        g.rebuild_view();
+        g
+    }
+
+    #[test]
+    fn replace_never_writes_a_match_that_no_longer_matches() {
+        let mut g = editable();
+        g.tools.find.needle = "abc".into();
+        g.find_next(true);
+        assert_eq!(g.tools.find.current, Some((0, 0)));
+        // The needle changes after the Find: the remembered cell is not "abc"-free text any
+        // more, it must not be overwritten.
+        g.tools.find.needle = "xyz".into();
+        g.tools.find.whole_cell = true;
+        g.tools.find.replacement = "R".into();
+        g.replace(false);
+        assert_eq!(
+            g.value(0, 0),
+            &Value::Text("abc".into()),
+            "stale match kept"
+        );
+        assert_eq!(
+            g.tools.find.current,
+            Some((1, 0)),
+            "moved to the real match"
+        );
+        g.replace(false);
+        assert_eq!(g.value(1, 0), &Value::Text("R".into()));
+    }
+
+    #[test]
+    fn a_deleted_row_is_never_edited() {
+        let mut g = editable();
+        assert!(g.can_edit_cell(0, 0));
+        g.deleted.insert(0);
+        assert!(!g.can_edit_cell(0, 0));
+        g.tools.find.needle = "abc".into();
+        g.tools.find.replacement = "R".into();
+        g.replace(true);
+        assert_eq!(
+            g.value(0, 0),
+            &Value::Text("abc".into()),
+            "deleted row untouched"
+        );
+        assert_eq!(g.value(2, 0), &Value::Text("R".into()));
+    }
+
+    #[test]
+    fn referencing_rows_need_every_key_column() {
+        let g = editable();
+        let providers = gogosql_providers::all();
+        let dialect = providers[0].dialect();
+        let mut key = ForeignKeyDefinition {
+            name: "fk".into(),
+            original_name: None,
+            columns: vec!["customer".into()],
+            referenced_schema: None,
+            referenced_table: "t".into(),
+            referenced_columns: vec!["id".into()],
+            on_delete: Default::default(),
+            on_update: Default::default(),
+        };
+        // `id` is not among the result's columns (only `v` is): no partial or empty filter.
+        assert_eq!(g.referencing_filter(dialect.as_ref(), 0, &key), None);
+        key.referenced_columns = vec!["v".into()];
+        let filter = g.referencing_filter(dialect.as_ref(), 0, &key).unwrap();
+        assert!(
+            filter.contains("customer") && filter.contains("'abc'"),
+            "{filter}"
+        );
+        key.columns.push("other".into());
+        key.referenced_columns.push("missing".into());
+        assert_eq!(g.referencing_filter(dialect.as_ref(), 0, &key), None);
+    }
+
+    #[test]
+    fn heat_ranges_and_top_values_follow_the_view() {
+        let mut g = editable();
+        let top = g.top_values_cached(0);
+        assert_eq!(top[0], (Value::Text("abc".into()), 2));
+        assert!(
+            Arc::ptr_eq(&top, &g.top_values_cached(0)),
+            "cached while the view stays"
+        );
+        g.set_value(1, 0, Value::Text("abc".into()));
+        g.rebuild_view();
+        assert_eq!(g.top_values_cached(0)[0], (Value::Text("abc".into()), 3));
+    }
+
+    #[test]
+    fn moving_a_column_skips_hidden_ones() {
+        let mut g = editable();
+        // Three columns: hide the middle one, then move the first right.
+        let mut c = g.result.columns[0].clone();
+        c.name = "b".into();
+        c.ordinal = 1;
+        let mut d = c.clone();
+        d.name = "c".into();
+        d.ordinal = 2;
+        g.result.columns.push(c);
+        g.result.columns.push(d);
+        g.tools.hidden.insert(1);
+        assert_eq!(&*g.visible_columns(), [0, 2]);
+        g.move_column(0, 1);
+        assert_eq!(&*g.visible_columns(), [2, 0]);
+        g.move_column(0, 1);
+        assert_eq!(&*g.visible_columns(), [2, 0], "already last");
     }
 }

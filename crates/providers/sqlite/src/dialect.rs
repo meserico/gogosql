@@ -56,6 +56,10 @@ impl Dialect for SqliteDialect {
         &self.ddl
     }
 
+    fn cast_to_text(&self, expr: &str) -> String {
+        format!("CAST({expr} AS TEXT)")
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         // SQLite has no rigid types, only affinities, and stores a date as text.
         match kind {

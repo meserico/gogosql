@@ -33,6 +33,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod source_map;
 mod studio;
 pub use studio::{apply_with_expressions, list_sql_files, use_statement};
 
@@ -183,7 +184,9 @@ impl SqlEditorDocument {
         self.keywords_for = None;
         // Another catalogue: the names are checked again.
         self.studio.unknown.clear();
+        self.studio.diagnostics_dirty = true;
         self.studio.unknown_due = Some(Instant::now());
+        self.studio.forget_session_caches();
     }
 
     pub fn is_executing(&self) -> bool {
@@ -562,20 +565,27 @@ impl SqlEditorDocument {
         {
             let (tab, count) = (apply.tab, apply.count);
             self.apply = None;
-            if let Some(grid) = self.results.grid_mut(tab) {
+            // The outcome is reported even when its grid is gone (the tab was cleared by a run
+            // the user confirmed meanwhile); only the grid's own state needs the grid.
+            let title = self.title();
+            let grid = self.results.grid_mut(tab);
+            let applied = outcome.is_ok();
+            if let Some(grid) = grid {
                 grid.applying = false;
-                match outcome {
-                    Ok(result) => {
-                        grid.mark_applied(count);
-                        for statement in &result.statements {
-                            state.add_message(self.title(), statement.clone(), false);
-                        }
-                    }
-                    Err(error) if !error.is_cancelled() => {
-                        state.report(&error, "Grid_ApplyFailed");
-                    }
-                    Err(_) => {}
+                if applied {
+                    grid.mark_applied(count);
                 }
+            }
+            match outcome {
+                Ok(result) => {
+                    for statement in result.statements {
+                        state.add_message(title.clone(), statement, false);
+                    }
+                }
+                Err(error) if !error.is_cancelled() => {
+                    state.report(&error, "Grid_ApplyFailed");
+                }
+                Err(_) => {}
             }
         }
         let _ = take_finished(&mut self.transaction);

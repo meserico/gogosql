@@ -92,7 +92,12 @@ pub struct UsersAndRoles {
     prefilled_for: Option<String>,
     /// Whether the objects field had the focus last frame (no reading while typing).
     objects_editing: bool,
+    /// The problem and the preview's readiness, with a hash of the inputs they were built from.
+    checked: Option<(u64, Option<&'static str>, bool)>,
 }
+
+/// What the preview shows in place of a password.
+const PASSWORD_MASK: &str = "********";
 
 /// Splits `a.b."c.d"` into its parts with the quotes removed: the import wizard's reader, the
 /// one place that owns the rule (a doubled closing quote inside quotes stands for one).
@@ -122,6 +127,7 @@ impl UsersAndRoles {
             grants_loading: None,
             prefilled_for: None,
             objects_editing: false,
+            checked: None,
         }
     }
 
@@ -168,7 +174,10 @@ impl UsersAndRoles {
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(s.id().to_string());
-        self.grants_loading = Some(state.spawn(descriptor, move |_, _| {
+        self.grants_loading = Some(state.spawn(descriptor, move |_, cancel| {
+            if cancel.is_cancelled() {
+                return Err(gogosql_abstractions::GgsError::Cancelled);
+            }
             ColumnGrant::read(&s, schema.as_deref(), &table)
         }));
     }
@@ -376,15 +385,85 @@ impl UsersAndRoles {
         me
     }
 
-    fn sql(&self) -> Option<String> {
+    /// A hash of every input the statement is built from.
+    fn inputs_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            self.action.key(),
+            &self.name,
+            &self.password,
+            &self.role,
+            &self.privileges,
+            &self.objects,
+            self.with_grant,
+            &self.columns,
+            &self.columns_text,
+            self.table_columns.len(),
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
+    /// The problem with the form and whether a statement can be built, recomputed only when an
+    /// input changed.
+    fn check(&mut self) -> (Option<&'static str>, bool) {
+        let hash = self.inputs_hash();
+        if let Some((at, problem, ready)) = self.checked
+            && at == hash
+        {
+            return (problem, ready);
+        }
+        let problem = self.problem();
+        let ready = problem.is_none() && self.sql_with(&self.password).is_some();
+        self.checked = Some((hash, problem, ready));
+        (problem, ready)
+    }
+
+    /// Whether the action carries the password typed.
+    fn has_password(&self) -> bool {
+        matches!(
+            self.action,
+            Action::CreateUser | Action::ChangePassword | Action::CopyUser
+        ) && !self.password.is_empty()
+    }
+
+    /// The preview dialog: a statement holding a password is shown with the password masked and
+    /// runs as prepared, never copied or opened in an editor.
+    fn preview(&self) -> Option<ApplySql> {
+        if self.problem().is_some() {
+            return None;
+        }
+        let real = self.sql_with(&self.password)?;
+        let title = t(self.action.key());
+        let mut dialog = if self.has_password() {
+            let masked = self.sql_with(PASSWORD_MASK)?;
+            let statements = self
+                .session
+                .dialect()
+                .split(&real)
+                .into_iter()
+                .map(|s| s.text)
+                .collect();
+            ApplySql::new(self.session.clone(), title, String::new())
+                .statements(masked, statements)
+                .sensitive()
+        } else {
+            ApplySql::new(self.session.clone(), title, real)
+        };
+        if matches!(self.action, Action::DropUser | Action::Revoke) {
+            dialog = dialog.destructive();
+        }
+        Some(dialog)
+    }
+
+    /// The statement for the form, with `password` as the password.
+    fn sql_with(&self, password: &str) -> Option<String> {
         let admin = self.session.provider().admin();
         let d = self.session.dialect();
         let d = d.as_ref();
         let name = self.name.trim();
         if name.is_empty() {
-            return None;
-        }
-        if self.problem().is_some() {
             return None;
         }
         let privileges: Vec<String> = self.privileges.iter().cloned().collect();
@@ -406,9 +485,9 @@ impl UsersAndRoles {
             (!parts.is_empty()).then(|| parts.join(";\n") + ";")
         };
         match self.action {
-            Action::CreateUser => admin.create_user(d, name, &self.password),
+            Action::CreateUser => admin.create_user(d, name, password),
             Action::CreateRole => admin.create_role(d, name),
-            Action::ChangePassword => admin.change_password(d, name, &self.password),
+            Action::ChangePassword => admin.change_password(d, name, password),
             Action::DropUser => admin.drop_user(d, name),
             Action::Grant => per_object(&|o| admin.grant(d, &privileges, o, name, self.with_grant)),
             Action::Revoke => per_object(&|o| admin.revoke(d, &privileges, o, name)),
@@ -416,7 +495,7 @@ impl UsersAndRoles {
             Action::CopyUser => {
                 // A copy is a new login with the source's role memberships: the role field
                 // names the source account, whose roles the new one is granted.
-                let create = admin.create_user(d, name, &self.password)?;
+                let create = admin.create_user(d, name, password)?;
                 let source = self.role.trim();
                 if source.is_empty() {
                     return Some(create);
@@ -448,8 +527,8 @@ impl Overlay for UsersAndRoles {
                 let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
                     .category(BackgroundTaskCategory::Metadata)
                     .owner(s.id().to_string());
-                self.loading = Some(state.spawn(descriptor, move |_, _| {
-                    s.with_connection(|c| c.query_strings(&sql, &[]))
+                self.loading = Some(state.spawn(descriptor, move |_, cancel| {
+                    s.with_connection_cancellable(cancel, |c| c.query_strings(&sql, &[]))
                 }));
             }
         }
@@ -461,7 +540,10 @@ impl Overlay for UsersAndRoles {
             let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
                 .category(BackgroundTaskCategory::Metadata)
                 .owner(s.id().to_string());
-            self.columns_loading = Some(state.spawn(descriptor, move |_, _| {
+            self.columns_loading = Some(state.spawn(descriptor, move |_, cancel| {
+                if cancel.is_cancelled() {
+                    return Err(gogosql_abstractions::GgsError::Cancelled);
+                }
                 Ok(s.table_definition(&node)?
                     .map(|t| t.columns.into_iter().map(|c| c.name).collect())
                     .unwrap_or_default())
@@ -471,7 +553,7 @@ impl Overlay for UsersAndRoles {
             self.table_columns = columns;
         }
         if let Some(read) = take_finished(&mut self.grants_loading) {
-            self.grants = read.map_err(|e| e.to_string());
+            self.grants = read.map_err(|e| crate::results::file_io::error_text(&e));
             self.prefilled_for = None;
         }
         self.load_grants(state);
@@ -618,24 +700,20 @@ impl Overlay for UsersAndRoles {
             }
             self.grants_ui(ui, state, p);
         }
-        if let Some(problem) = self.problem() {
+        let (problem, ready) = self.check();
+        if let Some(problem) = problem {
             ui.label(RichText::new(t(problem)).color(p.warning));
         }
         ui.add_space(12.0);
-        let sql = self.sql();
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if ui
-                    .add(AccentButton::new(t("Admin_Preview")).enabled(sql.is_some()))
+                    .add(AccentButton::new(t("Admin_Preview")).enabled(ready))
                     .clicked()
-                    && let Some(sql) = sql
+                    && let Some(dialog) = self.preview()
                 {
-                    let mut dialog = ApplySql::new(self.session.clone(), t(self.action.key()), sql);
-                    if matches!(self.action, Action::DropUser | Action::Revoke) {
-                        dialog = dialog.destructive();
-                    }
                     state.send(dialog.boxed());
                 }
                 if ui.button(t("Common_Close")).clicked() {
@@ -656,5 +734,35 @@ mod split_tests {
         assert_eq!(split_qualified(r#"s."a""b""#), ["s", r#"a"b"#]);
         assert_eq!(split_qualified("[x]]y].`p``q`"), ["x]y", "p`q"]);
         assert_eq!(split_qualified(r#"a."c.d""#), ["a", "c.d"]);
+    }
+}
+
+#[cfg(test)]
+mod password_tests {
+    use super::*;
+
+    #[test]
+    fn the_preview_masks_the_password_and_runs_the_real_one() {
+        let provider = gogosql_providers::registry()
+            .get_required(&gogosql_abstractions::ProviderId::new("postgresql"))
+            .expect("postgresql provider");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "pg".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("postgresql"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let mut form = UsersAndRoles::new(Arc::new(Session::new(provider, descriptor)));
+        form.name = "alice".into();
+        form.password = "Sup3r-secret!".into();
+        let dialog = form.preview().expect("a statement");
+        let (shown, prepared, sensitive) = dialog.shown_and_prepared();
+        assert!(sensitive);
+        assert!(!shown.contains("Sup3r-secret!"), "{shown}");
+        assert!(shown.contains(PASSWORD_MASK));
+        let prepared = prepared.expect("prepared statements");
+        assert!(prepared.iter().any(|s| s.contains("Sup3r-secret!")));
     }
 }

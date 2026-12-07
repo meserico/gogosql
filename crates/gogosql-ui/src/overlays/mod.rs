@@ -34,6 +34,19 @@ use crate::theme::Palette;
 use egui::epaint::Shadow;
 use egui::{CornerRadius, Id, Margin, Order, Rect, Sense, Stroke, Ui, Vec2};
 
+/// An error as a dialog shows it inline: the translated message with its `GGS-` code.
+pub fn error_message(
+    state: &AppState,
+    error: &gogosql_abstractions::GgsError,
+    fallback_key: &str,
+) -> String {
+    crate::results::cards::coded_error_text(&state.reporter.translate(
+        error,
+        fallback_key,
+        gogosql_abstractions::CorrelationId::new(),
+    ))
+}
+
 /// What a dialog wants after a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverlayResult {

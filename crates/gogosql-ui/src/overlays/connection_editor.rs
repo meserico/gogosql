@@ -211,6 +211,9 @@ impl ConnectionEditor {
         }
     }
 
+    /// The connection as typed, the password included whatever its source: Test and Connect
+    /// use it as is, and the store drops a password that is not to be kept when it is saved
+    /// ([`crate::stores::kept_descriptor`]).
     fn descriptor(&self, state: &AppState) -> Option<ConnectionDescriptor> {
         let provider_id = self.provider.clone()?;
         let name = if self.name.trim().is_empty() {
@@ -218,23 +221,12 @@ impl ConnectionEditor {
         } else {
             self.name.trim().to_string()
         };
-        // A password typed each time or read from a command is never kept with the connection.
-        let mut values = self.values.clone();
-        if values
-            .get(gogosql_abstractions::connection_options::PASSWORD_SOURCE)
-            .is_some_and(|s| !s.is_empty() && s != "Saved")
-            && let Some(name) = state
-                .registry
-                .find(&provider_id)
-                .and_then(|p| gogosql_data::connection_setup::password_parameter(p.as_ref()))
-        {
-            values.remove(name);
-        }
         Some(ConnectionDescriptor {
             id: self.id,
             display_name: name,
             provider_id,
-            parameters: values
+            parameters: self
+                .values
                 .iter()
                 .filter(|(_, v)| !v.is_empty())
                 .map(|(k, v)| (k.clone(), v.clone()))
@@ -285,6 +277,17 @@ impl ConnectionEditor {
             state.send(AppCommand::Connect(descriptor));
             return true;
         }
+        // "Ask every time" with no password typed here: the shell's connect asks for it.
+        if self.asks_password(state, &descriptor) {
+            if self.remember {
+                if let Err(error) = state.stores.save_connection(&descriptor) {
+                    state.report(&error, "Connection_SaveFailed");
+                }
+                state.send(AppCommand::ReloadSavedConnections);
+            }
+            state.send(AppCommand::Connect(descriptor));
+            return true;
+        }
         let manager = state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Opening")
             .category(BackgroundTaskCategory::Connection)
@@ -293,6 +296,17 @@ impl ConnectionEditor {
         self.connect =
             Some(state.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel)));
         false
+    }
+
+    /// Whether the connection asks for its password each time and none was typed in the form.
+    fn asks_password(&self, state: &AppState, descriptor: &ConnectionDescriptor) -> bool {
+        use gogosql_abstractions::connection_options::PasswordSource;
+        PasswordSource::of(descriptor) == PasswordSource::Ask
+            && state
+                .registry
+                .find(&descriptor.provider_id)
+                .and_then(|p| gogosql_data::connection_setup::password_parameter(p.as_ref()))
+                .is_some_and(|name| !descriptor.parameters.contains_key(name))
     }
 
     fn poll(&mut self, state: &mut AppState) -> OverlayResult {
@@ -380,7 +394,6 @@ impl ConnectionEditor {
     }
 
     fn field(&mut self, ui: &mut Ui, parameter: &ConnectionParameter) {
-        let p = Palette::of(ui.ctx());
         let label = if parameter.is_required {
             format!("{} *", t(parameter.display_name_key))
         } else {
@@ -488,7 +501,6 @@ impl ConnectionEditor {
         } else if let Some(key) = parameter.description_key {
             widgets::hint(ui, t(key));
         }
-        let _ = p;
         ui.add_space(8.0);
     }
 

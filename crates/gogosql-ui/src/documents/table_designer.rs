@@ -640,6 +640,22 @@ impl TableDesign {
             .collect();
     }
 
+    /// The catalogue node of the table this design produces: its current schema and name, so
+    /// it stays right after a rename or after the table is created.
+    pub fn target_node(&self, dialect: &dyn Dialect) -> MetadataNode {
+        let schema = self.schema_name.trim();
+        let schema = (!schema.is_empty()).then_some(schema);
+        let name = self.table_name.trim();
+        let mut node = MetadataNode::new(
+            name.to_string(),
+            name.to_string(),
+            gogosql_abstractions::MetadataNodeKind::Table,
+        );
+        node.schema_name = schema.map(str::to_string);
+        node.qualified_name = Some(dialect.qualified_name(schema, name));
+        node
+    }
+
     /// The statements of the comment and the Options tab, through the engine's administration
     /// strategy, and a limitation for each thing the engine cannot do.
     fn extra_statements(
@@ -651,16 +667,7 @@ impl TableDesign {
             return (Vec::new(), Vec::new());
         };
         let admin = EngineAdmin(engine);
-        let schema = self.schema_name.trim();
-        let schema = (!schema.is_empty()).then_some(schema);
-        let name = self.table_name.trim();
-        let mut node = MetadataNode::new(
-            name.to_string(),
-            name.to_string(),
-            gogosql_abstractions::MetadataNodeKind::Table,
-        );
-        node.schema_name = schema.map(str::to_string);
-        node.qualified_name = Some(dialect.qualified_name(schema, name));
+        let node = self.target_node(dialect);
         let mut statements = Vec::new();
         let mut limitations = Vec::new();
         let mut push = |sql: Option<String>, what: &str| match sql {
@@ -719,8 +726,13 @@ pub struct TableDesignerDocument {
 }
 
 impl TableDesignerDocument {
-    /// Designs an existing table; its definition is read in the background.
-    pub fn open(id: DocumentId, session: Arc<Session>, node: MetadataNode) -> Self {
+    /// Designs an existing table, shown on `tab`; its definition is read in the background.
+    pub fn open(
+        id: DocumentId,
+        session: Arc<Session>,
+        node: MetadataNode,
+        tab: DesignerTab,
+    ) -> Self {
         let types = Self::column_types(&session);
         Self {
             id,
@@ -736,7 +748,7 @@ impl TableDesignerDocument {
             renaming: None,
             script_job: None,
             applied: Default::default(),
-            tab: DesignerTab::Structure,
+            tab,
         }
     }
 
@@ -855,11 +867,16 @@ impl TableDesignerDocument {
                 let count = design.columns.len();
                 for (index, column) in design.columns.iter_mut().enumerate() {
                     let before = column.name.clone();
-                    let r =
-                        ui.add_sized([140.0, 24.0], egui::TextEdit::singleline(&mut column.name));
+                    // The captions are the grid header, so each field is named after its
+                    // header and the column's name for a screen reader.
+                    let field = |key: &str| tf("Designer_ColumnField", &[&t(key), &before]);
+                    let r = widgets::name_field(
+                        ui.add_sized([140.0, 24.0], egui::TextEdit::singleline(&mut column.name)),
+                        &field("Query_Grid_Column"),
+                    );
                     if r.gained_focus() {
                         *selected = Some(index);
-                        *renaming = Some((index, before));
+                        *renaming = Some((index, before.clone()));
                     }
                     changed |= r.changed();
                     if r.lost_focus()
@@ -872,51 +889,75 @@ impl TableDesignerDocument {
                     changed |= widgets::editable_combo(
                         ui,
                         ("designer_type", index),
-                        &t("Designer_Type"),
+                        &field("Designer_Type"),
                         &mut column.type_name,
                         types,
                         150.0,
                     );
                     ui.add_enabled_ui(!column.is_primary_key, |ui| {
-                        changed |= ui.checkbox(&mut column.is_nullable, "").changed();
+                        changed |= widgets::name_checkbox(
+                            ui,
+                            &mut column.is_nullable,
+                            &field("Designer_Nullable"),
+                        )
+                        .changed();
                     });
-                    changed |= ui.checkbox(&mut column.is_primary_key, "").changed();
+                    changed |= widgets::name_checkbox(
+                        ui,
+                        &mut column.is_primary_key,
+                        &field("Designer_PrimaryKey"),
+                    )
+                    .changed();
                     ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut column.is_auto_increment, "").changed();
+                        changed |= widgets::name_checkbox(
+                            ui,
+                            &mut column.is_auto_increment,
+                            &field("Designer_AutoIncrement"),
+                        )
+                        .changed();
                         if let Some(problem) = column.auto_increment_problem(ddl) {
                             ui.label(RichText::new(icons::WARNING).color(p.warning))
                                 .on_hover_text(problem);
                         }
                     });
-                    changed |= ui
-                        .add_sized(
+                    changed |= widgets::name_field(
+                        ui.add_sized(
                             [100.0, 24.0],
                             egui::TextEdit::singleline(&mut column.default_expression)
                                 .code_editor(),
-                        )
-                        .changed();
+                        ),
+                        &field("Designer_Default"),
+                    )
+                    .changed();
                     ui.horizontal(|ui| {
-                        changed |= ui
-                            .add_sized(
+                        changed |= widgets::name_field(
+                            ui.add_sized(
                                 [110.0, 24.0],
                                 egui::TextEdit::singleline(&mut column.computed_expression)
                                     .code_editor()
-                                    .hint_text("expr"),
-                            )
-                            .changed();
-                        ui.add_enabled_ui(!column.computed_expression.trim().is_empty(), |ui| {
-                            changed |= ui
-                                .checkbox(&mut column.is_computed_stored, "")
-                                .on_hover_text(t("Designer_Stored"))
-                                .changed();
-                        });
-                    });
-                    changed |= ui
-                        .add_sized(
-                            [140.0, 24.0],
-                            egui::TextEdit::singleline(&mut column.comment),
+                                    .hint_text(t("Designer_ComputedHint")),
+                            ),
+                            &field("Designer_Computed"),
                         )
                         .changed();
+                        ui.add_enabled_ui(!column.computed_expression.trim().is_empty(), |ui| {
+                            changed |= widgets::name_checkbox(
+                                ui,
+                                &mut column.is_computed_stored,
+                                &field("Designer_Stored"),
+                            )
+                            .on_hover_text(t("Designer_Stored"))
+                            .changed();
+                        });
+                    });
+                    changed |= widgets::name_field(
+                        ui.add_sized(
+                            [140.0, 24.0],
+                            egui::TextEdit::singleline(&mut column.comment),
+                        ),
+                        &field("Designer_Comment"),
+                    )
+                    .changed();
                     ui.horizontal(|ui| {
                         if ui
                             .add(
@@ -1019,21 +1060,25 @@ impl TableDesignerDocument {
                 for (index, row) in design.constraints.iter_mut().enumerate() {
                     let kind = if row.is_unique { "UNIQUE" } else { "CHECK" };
                     ui.label(RichText::new(kind).monospace());
-                    changed |= ui
-                        .add(egui::TextEdit::singleline(&mut row.name).desired_width(180.0))
-                        .changed();
+                    changed |= widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(180.0)),
+                        &t("Designer_Constraint_Name"),
+                    )
+                    .changed();
                     let hint = if row.is_unique {
                         t("Designer_UniqueColumnsHint")
                     } else {
                         t("Designer_CheckHint")
                     };
-                    changed |= ui
-                        .add(
+                    changed |= widgets::name_field(
+                        ui.add(
                             egui::TextEdit::singleline(&mut row.body)
                                 .hint_text(hint)
                                 .desired_width(360.0),
-                        )
-                        .changed();
+                        ),
+                        &t("Designer_Constraint_Body"),
+                    )
+                    .changed();
                     if ui
                         .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
                         .clicked()
@@ -1137,9 +1182,11 @@ impl TableDesignerDocument {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(t("Designer_IndexName"));
-                    changed |= ui
-                        .add(egui::TextEdit::singleline(&mut row.name).desired_width(200.0))
-                        .changed();
+                    changed |= widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(200.0)),
+                        &t("Designer_IndexName"),
+                    )
+                    .changed();
                     changed |= ui
                         .checkbox(&mut row.is_unique, t("Designer_Unique"))
                         .changed();
@@ -1234,24 +1281,30 @@ impl TableDesignerDocument {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     ui.label(t("Designer_ForeignKeyName"));
-                    changed |= ui
-                        .add(egui::TextEdit::singleline(&mut key.name).desired_width(180.0))
-                        .changed();
+                    changed |= widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut key.name).desired_width(180.0)),
+                        &t("Designer_ForeignKeyName"),
+                    )
+                    .changed();
                     ui.label(t("Designer_ReferencedTable"));
-                    changed |= ui
-                        .add(
+                    changed |= widgets::name_field(
+                        ui.add(
                             egui::TextEdit::singleline(&mut key.referenced_schema)
                                 .hint_text(t("Designer_Schema"))
                                 .desired_width(90.0),
-                        )
-                        .changed();
+                        ),
+                        &t("Designer_Schema"),
+                    )
+                    .changed();
                     ui.label(".");
-                    changed |= ui
-                        .add(
+                    changed |= widgets::name_field(
+                        ui.add(
                             egui::TextEdit::singleline(&mut key.referenced_table)
                                 .desired_width(140.0),
-                        )
-                        .changed();
+                        ),
+                        &t("Designer_ReferencedTable"),
+                    )
+                    .changed();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(
@@ -1300,13 +1353,15 @@ impl TableDesignerDocument {
                             |c| c.clone(),
                         );
                         ui.label("→");
-                        changed |= ui
-                            .add(
+                        changed |= widgets::name_field(
+                            ui.add(
                                 egui::TextEdit::singleline(referenced)
                                     .hint_text(t("Designer_ReferencedColumn"))
                                     .desired_width(160.0),
-                            )
-                            .changed();
+                            ),
+                            &t("Designer_ReferencedColumn"),
+                        )
+                        .changed();
                         if ui
                             .add(IconButton::new(icons::CLOSE, t("Designer_RemoveColumn")))
                             .clicked()
@@ -1407,14 +1462,18 @@ impl Document for TableDesignerDocument {
         if !std::mem::replace(&mut self.started, true) {
             self.start(state);
         }
-        // The Apply dialog ran the script: the table is read again so the designer shows what
-        // the server now has (and further edits diff against it).
+        // The Apply dialog ran the script: the table is read again, under the name the design
+        // now gives it (a rename or a new table), so the designer shows what the server has
+        // and further edits diff against it instead of creating the table again.
         if self
             .applied
             .swap(false, std::sync::atomic::Ordering::SeqCst)
-            && self.node.is_some()
+            && let Some(design) = self.design.take()
         {
-            self.design = None;
+            self.node = Some(design.target_node(self.session.dialect().as_ref()));
+            self.cannot_read = false;
+            self.selected_column = None;
+            self.renaming = None;
             self.start(state);
         }
         if let Some(result) = take_finished(&mut self.loading) {
@@ -1463,20 +1522,24 @@ impl Document for TableDesignerDocument {
                     .size(12.0)
                     .color(p.muted),
             );
-            changed |= ui
-                .add_enabled(
+            changed |= widgets::name_field(
+                ui.add_enabled(
                     !design.is_existing(),
                     egui::TextEdit::singleline(&mut design.schema_name).desired_width(110.0),
-                )
-                .changed();
+                ),
+                &t("Designer_Schema"),
+            )
+            .changed();
             ui.label(
                 RichText::new(t("Designer_TableName"))
                     .size(12.0)
                     .color(p.muted),
             );
-            changed |= ui
-                .add(egui::TextEdit::singleline(&mut design.table_name).desired_width(200.0))
-                .changed();
+            changed |= widgets::name_field(
+                ui.add(egui::TextEdit::singleline(&mut design.table_name).desired_width(200.0)),
+                &t("Designer_TableName"),
+            )
+            .changed();
             widgets::toolbar_separator(ui);
             if widgets::button(ui, Some(icons::PLUS), &t("Designer_AddColumn")).clicked() {
                 let index = design.add_column(suggested.clone());
@@ -1554,13 +1617,13 @@ impl Document for TableDesignerDocument {
                         });
                 }
                 egui::ScrollArea::both()
-                    .id_salt("designer_script_scroll")
+                    .id_salt(("designer_script_scroll", self.id))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Read-only: the script is generated from the design, edits would be lost.
                         let mut script: &str = &design.script;
                         let script_job = &mut self.script_job;
-                        ui.add(
+                        let response = ui.add(
                             egui::TextEdit::multiline(&mut script)
                                 .code_editor()
                                 .interactive(true)
@@ -1597,6 +1660,7 @@ impl Document for TableDesignerDocument {
                                     },
                                 ),
                         );
+                        widgets::name_field(response, &t("Designer_Script"));
                     });
             });
 
@@ -1615,54 +1679,63 @@ impl Document for TableDesignerDocument {
         let tab = self.tab;
         let option_kinds = self.session.provider().admin().table_option_kinds();
         let unread_reason = self.session.dialect().ddl().unread_constraints_reason();
+        // Every grid, combo box and list below takes its id from this scope, so two designers
+        // docked side by side never share popups or scroll state.
+        let doc = self.id;
         egui::ScrollArea::vertical()
-            .id_salt(("designer_body", self.id))
+            .id_salt(("designer_body", doc))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(Margin::same(10))
-                    .show(ui, |ui| {
-                        if tab == DesignerTab::Constraints {
-                            changed |= Self::constraints_ui(design, ui, unread_reason);
-                            return;
-                        }
-                        if tab == DesignerTab::Options {
-                            changed |= Self::options_ui(design, ui, &option_kinds);
-                            return;
-                        }
-                        if Self::columns_ui(
-                            design,
-                            ui,
-                            &self.types,
-                            dialect.ddl(),
-                            &mut self.selected_column,
-                            &mut self.renaming,
-                        ) {
-                            // The key list follows the key boxes; it only needs rebuilding when they move.
-                            design.sync_key_order();
-                            changed = true;
-                        }
-                        ui.add_space(8.0);
-                        changed |= Self::key_order_ui(design, ui);
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!("{}  {}", icons::INDEX, t("Designer_Indexes")))
+                ui.push_id(doc, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            if tab == DesignerTab::Constraints {
+                                changed |= Self::constraints_ui(design, ui, unread_reason);
+                                return;
+                            }
+                            if tab == DesignerTab::Options {
+                                changed |= Self::options_ui(design, ui, &option_kinds);
+                                return;
+                            }
+                            if Self::columns_ui(
+                                design,
+                                ui,
+                                &self.types,
+                                dialect.ddl(),
+                                &mut self.selected_column,
+                                &mut self.renaming,
+                            ) {
+                                // The key list follows the key boxes; it only needs rebuilding when they move.
+                                design.sync_key_order();
+                                changed = true;
+                            }
+                            ui.add_space(8.0);
+                            changed |= Self::key_order_ui(design, ui);
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  {}",
+                                    icons::INDEX,
+                                    t("Designer_Indexes")
+                                ))
                                 .family(theme::semibold_family())
                                 .size(14.0),
-                        );
-                        changed |= Self::indexes_ui(design, ui);
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "{}  {}",
-                                icons::LINK,
-                                t("Designer_ForeignKeys")
-                            ))
-                            .family(theme::semibold_family())
-                            .size(14.0),
-                        );
-                        changed |= Self::foreign_keys_ui(design, ui);
-                    });
+                            );
+                            changed |= Self::indexes_ui(design, ui);
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  {}",
+                                    icons::LINK,
+                                    t("Designer_ForeignKeys")
+                                ))
+                                .family(theme::semibold_family())
+                                .size(14.0),
+                            );
+                            changed |= Self::foreign_keys_ui(design, ui);
+                        })
+                });
             });
 
         if changed {

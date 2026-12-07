@@ -1740,6 +1740,7 @@ fn context_menu(
                     actions.push(cmd(AppCommand::OpenTableDesigner {
                         session: s.clone(),
                         node: node.clone(),
+                        tab: crate::documents::table_designer::DesignerTab::Structure,
                     }));
                     ui.close();
                 }
