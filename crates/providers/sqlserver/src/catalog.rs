@@ -248,12 +248,14 @@ impl SqlServerCatalog {
 
         let (_, generated) = conn.query(
             "SELECT c.name, CAST(ic.seed_value AS nvarchar(40)), CAST(ic.increment_value AS nvarchar(40)), \
-             cc.definition, cc.is_persisted \
+             cc.definition, cc.is_persisted, CAST(ep.value AS nvarchar(4000)) \
              FROM sys.columns c \
              LEFT JOIN sys.identity_columns ic ON ic.object_id = c.object_id AND ic.column_id = c.column_id \
              LEFT JOIN sys.computed_columns cc ON cc.object_id = c.object_id AND cc.column_id = c.column_id \
+             LEFT JOIN sys.extended_properties ep ON ep.class = 1 AND ep.major_id = c.object_id \
+               AND ep.minor_id = c.column_id AND ep.name = 'MS_Description' \
              WHERE c.object_id = OBJECT_ID(QUOTENAME(@p0) + '.' + QUOTENAME(@p1)) \
-               AND (ic.column_id IS NOT NULL OR cc.column_id IS NOT NULL)",
+               AND (ic.column_id IS NOT NULL OR cc.column_id IS NOT NULL OR ep.value IS NOT NULL)",
             &args,
         )?;
         for row in &generated {
@@ -264,6 +266,8 @@ impl SqlServerCatalog {
             else {
                 continue;
             };
+            // The column's description, kept as the `MS_Description` extended property.
+            column.comment = text(row.get(5)).filter(|c| !c.trim().is_empty());
             let seed = int(row.get(1));
             column.identity = seed.map(|seed| ColumnIdentity {
                 always: true,

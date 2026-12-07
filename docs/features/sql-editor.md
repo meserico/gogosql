@@ -202,7 +202,10 @@ Format SQL lays a statement out one clause per line; its style is configurable.
 - **How:** Keywords (UPPER CASE, lower case, As written), Indent, Commas (Inline, Trailing,
   Leading), with a Before / After preview.
 - **Notes:** only whitespace and keyword case change; literals, comments and identifiers stay as
-  typed.
+  typed. Each statement is laid out on its own, split with the engine's own rules; the lines
+  between statements that only work alone (the `GO` batch separator, Oracle's `/` line, MySQL's
+  `DELIMITER` directive, SQLCMD lines such as `:setvar` and `:r`) are written back exactly as
+  typed, each on its own line.
 
 ## Drag from the object explorer
 
@@ -231,7 +234,16 @@ SQL Server scripts written for sqlcmd run in the editor.
 
 - **Where:** Query > SQLCMD mode (toggle).
 - **How:** `:setvar NAME value`, `$(NAME)`, `:r file`, `:on error exit|ignore` and `GO n` (run a
-  batch n times) are expanded on the client before the script runs.
+  batch n times, at most 10,000) are expanded on the client before the script runs, as a
+  background task ("Expanding the SQLCMD script") because `:r` reads files. `:r` paths are
+  relative to the script's folder; a file that includes itself (under any path) or includes
+  nested more than 32 deep is refused. Any other directive (`:connect`, `:!!`, a misspelt one)
+  is refused rather than sent to the server. Errors carry a code (`GGS-SQLCMD-0001` undefined
+  variable, `0002` include not readable, `0003` include cycle, `0004` includes too deep, `0005`
+  directive not supported, `0006` `GO n` above 10,000). A `GO n` batch is kept once and the
+  runner executes it n times in a row: every execution shows its own result, the progress
+  counts each execution, Stop on error ends the remaining passes at the first failure, and
+  Cancel stops between executions.
 - **Engines:** SQL Server.
 
 ## LISTEN / NOTIFY

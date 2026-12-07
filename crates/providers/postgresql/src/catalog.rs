@@ -632,7 +632,8 @@ pub fn read_table_definition(
                 CASE WHEN a.attgenerated = '' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
                 k.position, a.attidentity::text, \
                 CASE WHEN a.attgenerated = 's' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
-                seq.seqstart, seq.seqincrement, seq.seqstart IS NOT NULL AND a.attidentity = '' \
+                seq.seqstart, seq.seqincrement, seq.seqstart IS NOT NULL AND a.attidentity = '', \
+                pg_catalog.col_description(a.attrelid, a.attnum) \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -747,6 +748,7 @@ pub fn column_from_row(row: &Row) -> ColumnDefinition {
     // The key's own order, not the columns': PRIMARY KEY (b, a) is not (a, b).
     column.is_primary_key = !row.is_null(4);
     column.key_ordinal = row.int(4).map(|p| p as u32);
+    column.comment = row.opt_text(10).filter(|c| !c.trim().is_empty());
     column
 }
 

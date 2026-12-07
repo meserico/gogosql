@@ -100,7 +100,7 @@ pub fn ask(settings: &AiSettings, api_key: &str, system: &str, user: &str) -> Gg
         AiProvider::Anthropic => {
             if api_key.is_empty() {
                 return Err(GgsError::other(
-                    "The assistant needs an API key (Preferences ▸ Assistant).",
+                    "The assistant needs an API key (Preferences > Assistant).",
                 ));
             }
             let body = json!({

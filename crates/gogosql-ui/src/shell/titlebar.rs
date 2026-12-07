@@ -567,10 +567,12 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
     });
 }
 
-/// The drop-downs keep the theme's colours, whatever the bar set for its own headers.
+/// The drop-downs keep the theme's colours, whatever the bar set for its own headers, and draw
+/// their entries without a button frame, as every other menu does.
 fn reset_menu_style(ui: &mut Ui) {
     let global = ui.ctx().global_style();
     *ui.style_mut() = (*global).clone();
+    ui.style_mut().visuals.button_frame = false;
 }
 
 /// The session of the editor in front, else the explorer's, else the first open one.

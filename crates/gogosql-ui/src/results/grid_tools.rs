@@ -181,14 +181,80 @@ pub struct FindReplace {
     pub focus: bool,
     /// (original row, column) of the current match.
     pub current: Option<(usize, usize)>,
+    /// `needle` lowercased, and the needle it was made from: lowercased once per change, not
+    /// once per cell.
+    lower: (String, String),
 }
 
-/// A snapshot of the pending edits.
+impl FindReplace {
+    /// The needle lowercased (kept up to date with `needle`).
+    fn lower_needle(&mut self) -> &str {
+        if self.lower.0 != self.needle {
+            self.lower = (self.needle.clone(), self.needle.to_lowercase());
+        }
+        &self.lower.1
+    }
+}
+
+/// A snapshot of the pending edits (never of the rows), with its size in cells so the history
+/// can be bounded by memory as well as by depth.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Memento {
-    inserted: Vec<Vec<Value>>,
+    new_rows: usize,
     changes: HashMap<usize, BTreeMap<usize, Value>>,
     deleted: HashSet<usize>,
+    weight: usize,
+}
+
+/// The most undo steps kept.
+const UNDO_DEPTH: usize = 200;
+/// The most edited cells (and delete marks) kept across all the undo steps: after a paste of
+/// many rows, older steps go first so the history never holds hundreds of copies of it.
+const UNDO_CELL_BUDGET: usize = 1_000_000;
+
+/// The undo and redo stacks, bounded by [`UNDO_DEPTH`] and [`UNDO_CELL_BUDGET`].
+#[derive(Default)]
+struct History {
+    undo: std::collections::VecDeque<Memento>,
+    redo: Vec<Memento>,
+    /// Sum of the weights of `undo`.
+    weight: usize,
+}
+
+impl History {
+    fn push_undo(&mut self, m: Memento) {
+        self.weight += m.weight;
+        self.undo.push_back(m);
+        // The newest step always stays, however large.
+        while self.undo.len() > 1
+            && (self.undo.len() > UNDO_DEPTH || self.weight > UNDO_CELL_BUDGET)
+        {
+            if let Some(old) = self.undo.pop_front() {
+                self.weight -= old.weight;
+            }
+        }
+    }
+
+    fn pop_undo(&mut self) -> Option<Memento> {
+        let m = self.undo.pop_back()?;
+        self.weight -= m.weight;
+        Some(m)
+    }
+
+    fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.weight = 0;
+    }
+}
+
+/// A cell chosen before something slow (a file dialog, a read): the row id with the generation
+/// of the rows it was taken from, so a result replaced meanwhile is noticed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CellTarget {
+    row: usize,
+    column: usize,
+    generation: u64,
 }
 
 /// "Choose key…": the table to edit and the columns that identify its rows.
@@ -251,8 +317,11 @@ pub struct GridTools {
     pub rules: Vec<ColorRule>,
     pub formats: HashMap<usize, ColumnFormat>,
     pub find: FindReplace,
-    undo: Vec<Memento>,
-    redo: Vec<Memento>,
+    /// The selection aggregates and what they were computed for.
+    aggregates: Option<(AggregatesKey, Arc<aggregates::Aggregates>)>,
+    /// The grouping panel's groups and what they were computed for.
+    groups: Option<(GroupsKey, Arc<Vec<Group>>)>,
+    history: History,
     pub chart: Option<ChartState>,
     /// Foreign-key description text per column: key value → description.
     pub descriptions: HashMap<usize, HashMap<String, String>>,
@@ -261,9 +330,9 @@ pub struct GridTools {
     pub column_search: String,
     pub choose_key: Option<ChooseKey>,
     pub advanced_copy: Option<DelimitedOptions>,
-    file_dialog: Option<(PendingDialog, usize, usize, bool)>,
-    /// "Load from file" reading in the background: the bytes go to (row, column).
-    file_load: Option<(Pending<Vec<u8>>, usize, usize)>,
+    file_dialog: Option<(PendingDialog, CellTarget, bool)>,
+    /// "Load from file" reading in the background: the bytes go to the target cell.
+    file_load: Option<(Pending<Vec<u8>>, CellTarget)>,
     /// "Save to file" writing in the background.
     file_save: Option<Pending<std::path::PathBuf>>,
     /// The WHERE preview of the column filter, formatted again only when the filter changes.
@@ -281,8 +350,7 @@ impl GridTools {
     /// New rows arrived: what was read about the old ones goes; the user's view choices stay
     /// when the columns are the same.
     pub fn on_new_result(&mut self, same_columns: bool) {
-        self.undo.clear();
-        self.redo.clear();
+        self.history.clear();
         self.heat_ranges.clear();
         self.descriptions.clear();
         self.descriptions_read.clear();
@@ -294,39 +362,48 @@ impl GridTools {
     }
 }
 
-/// One group of the grouping panel.
+/// What the selection aggregates depend on: selection, view generation, table generation.
+type AggregatesKey = (Option<Selection>, u64, u32);
+/// What the groups depend on: grouping columns, view generation.
+type GroupsKey = (Vec<usize>, u64);
+
+/// One group of the grouping panel: the full value of each grouping column (`None` for NULL,
+/// never confused with the text "NULL", never cut like the grid's display text).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Group {
-    pub key: Vec<String>,
+    pub key: Vec<Option<String>>,
     pub count: usize,
+}
+
+impl Group {
+    /// The group's label in the panel.
+    pub fn label(&self) -> String {
+        self.key
+            .iter()
+            .map(|v| match v {
+                None => "NULL".to_string(),
+                Some(text) => text.chars().take(64).collect(),
+            })
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
 }
 
 /// Groups the view's rows by the values of `columns`.
 pub fn group_rows(grid: &ResultGrid, columns: &[usize]) -> Vec<Group> {
-    let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
-    let mut order: Vec<Vec<String>> = Vec::new();
+    let mut counts: HashMap<Vec<Option<String>>, usize> = HashMap::new();
     for &row in &grid.view {
-        let key: Vec<String> = columns
+        let key: Vec<Option<String>> = columns
             .iter()
-            .map(|c| match grid.value(row, *c) {
-                Value::Null => "NULL".to_string(),
-                v => display(v),
-            })
+            .map(|c| full_text(grid.value(row, *c)))
             .collect();
-        let entry = counts.entry(key.clone()).or_insert(0);
-        if *entry == 0 {
-            order.push(key);
-        }
-        *entry += 1;
+        *counts.entry(key).or_insert(0) += 1;
     }
-    let mut groups: Vec<Group> = order
+    let mut groups: Vec<Group> = counts
         .into_iter()
-        .map(|key| {
-            let count = counts[&key];
-            Group { key, count }
-        })
+        .map(|(key, count)| Group { key, count })
         .collect();
-    groups.sort_by_key(|g| std::cmp::Reverse(g.count));
+    groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
     groups
 }
 
@@ -378,19 +455,13 @@ impl ResultGrid {
 
     /// Remembers the pending edits before a change.
     pub fn checkpoint(&mut self) {
-        self.tools.undo.push(Memento {
-            inserted: self.inserted.clone(),
-            changes: self.changes.clone(),
-            deleted: self.deleted.clone(),
-        });
-        if self.tools.undo.len() > 200 {
-            self.tools.undo.remove(0);
-        }
-        self.tools.redo.clear();
+        let m = self.snapshot();
+        self.tools.history.push_undo(m);
+        self.tools.history.redo.clear();
     }
 
     fn restore(&mut self, m: Memento) {
-        self.inserted = m.inserted;
+        self.new_rows = m.new_rows;
         self.changes = m.changes;
         self.deleted = m.deleted;
         self.editing = None;
@@ -400,47 +471,46 @@ impl ResultGrid {
 
     fn snapshot(&self) -> Memento {
         Memento {
-            inserted: self.inserted.clone(),
+            new_rows: self.new_rows,
             changes: self.changes.clone(),
             deleted: self.deleted.clone(),
+            weight: 1 + self.deleted.len() + self.changes.values().map(|c| c.len()).sum::<usize>(),
         }
     }
 
     pub fn undo(&mut self) {
-        if let Some(m) = self.tools.undo.pop() {
+        if let Some(m) = self.tools.history.pop_undo() {
             let now = self.snapshot();
-            self.tools.redo.push(now);
+            self.tools.history.redo.push(now);
             self.restore(m);
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some(m) = self.tools.redo.pop() {
+        if let Some(m) = self.tools.history.redo.pop() {
             let now = self.snapshot();
-            self.tools.undo.push(now);
+            self.tools.history.push_undo(now);
             self.restore(m);
         }
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.tools.undo.is_empty()
+        !self.tools.history.undo.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.tools.redo.is_empty()
+        !self.tools.history.redo.is_empty()
     }
 
     /// Forgets the undo history (after apply or a new result).
     pub fn forget_history(&mut self) {
-        self.tools.undo.clear();
-        self.tools.redo.clear();
+        self.tools.history.clear();
         self.tools.heat_ranges.clear();
     }
 
     /// Shows the rows as the chart a `-- chart:` comment asked for.
     pub fn show_chart(&mut self, directive: gogosql_sql::directives::ChartDirective) {
-        let (columns, rows) =
-            gogosql_abstractions::project_shown(&self.result.columns, &self.result.rows.rows);
+        let (columns, rows) = self.chart_sample();
         self.tools.chart = Some(ChartState::from_directive(&directive, &columns, &rows));
         self.tools.mode = GridMode::Chart;
     }
@@ -498,6 +568,43 @@ impl ResultGrid {
         out
     }
 
+    /// The aggregates of the selected cells, computed again only when the selection, the view
+    /// (rebuilt after every edit) or the columns change: a selection of millions of cells is
+    /// not summed on every frame.
+    pub fn selection_aggregates(&mut self) -> Arc<aggregates::Aggregates> {
+        let key = (self.selection, self.view_generation, self.table_generation);
+        if let Some((cached, a)) = &self.tools.aggregates
+            && *cached == key
+        {
+            return a.clone();
+        }
+        let cells = self.selected_cells();
+        let a = if cells.len() > 1 {
+            let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
+            Arc::new(aggregates::compute(&values))
+        } else if let [(r, c)] = cells.as_slice() {
+            Arc::new(aggregates::compute(&[self.value(*r, *c)]))
+        } else {
+            Arc::default()
+        };
+        self.tools.aggregates = Some((key, a.clone()));
+        a
+    }
+
+    /// The grouping panel's groups, computed again only when the grouping columns or the view
+    /// change.
+    fn groups(&mut self) -> Arc<Vec<Group>> {
+        let key = (self.tools.group_columns.clone(), self.view_generation);
+        if let Some((cached, groups)) = &self.tools.groups
+            && *cached == key
+        {
+            return groups.clone();
+        }
+        let groups = Arc::new(group_rows(self, &key.0));
+        self.tools.groups = Some((key, groups.clone()));
+        groups
+    }
+
     // ---- rows ------------------------------------------------------------------------------------
 
     /// Copies the selected rows into new rows (keys left empty so the engine gives new ones).
@@ -512,9 +619,7 @@ impl ResultGrid {
             let values: Vec<Value> = (0..self.result.columns.len())
                 .map(|c| self.value(row, c).clone())
                 .collect();
-            self.inserted
-                .push(vec![Value::Null; self.result.columns.len()]);
-            let new_row = self.total_rows() - 1;
+            let new_row = self.push_new_row();
             for c in &writable {
                 if !values[*c].is_null() {
                     self.set_value(new_row, *c, values[*c].clone());
@@ -538,9 +643,7 @@ impl ResultGrid {
             .filter(|c| self.result.identity.writable_ordinals.contains(c))
             .collect();
         for cells in &rows {
-            self.inserted
-                .push(vec![Value::Null; self.result.columns.len()]);
-            let new_row = self.total_rows() - 1;
+            let new_row = self.push_new_row();
             for (cell, c) in cells.iter().zip(&writable) {
                 let value = super::grid::parse_input(cell, self.result.columns[*c].kind);
                 if !value.is_null() {
@@ -598,7 +701,7 @@ impl ResultGrid {
     /// The filter bar: conditions, AND/OR, SQL preview, saved filters.
     pub fn filter_bar(&mut self, ui: &mut Ui, state: &AppState) {
         let p = Palette::of(ui.ctx());
-        let columns = self.result.columns.clone();
+        let columns = Arc::clone(&self.columns);
         let dialect = self
             .session_id
             .and_then(|id| state.find_session(id))
@@ -612,7 +715,11 @@ impl ResultGrid {
                 ui.set_width(ui.available_width());
                 for (i, cond) in self.tools.filter.conditions.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut cond.enabled, "").changed();
+                        changed |= widgets::name_field(
+                            ui.checkbox(&mut cond.enabled, ""),
+                            &t("Filter_ConditionEnabled"),
+                        )
+                        .changed();
                         let named = egui::ComboBox::from_id_salt((self.id, "fcol", i))
                             .width(140.0)
                             .selected_text(
@@ -643,20 +750,24 @@ impl ResultGrid {
                             });
                         crate::widgets::name_combo(&named.response, &t("A11y_Operator"));
                         if cond.operator.takes_value() {
-                            changed |= ui
-                                .add(
+                            changed |= widgets::name_field(
+                                ui.add(
                                     egui::TextEdit::singleline(&mut cond.value)
                                         .desired_width(140.0),
-                                )
-                                .changed();
+                                ),
+                                &t("Filter_Value"),
+                            )
+                            .changed();
                             if cond.operator == Operator::Between {
                                 ui.label("AND");
-                                changed |= ui
-                                    .add(
+                                changed |= widgets::name_field(
+                                    ui.add(
                                         egui::TextEdit::singleline(&mut cond.value2)
                                             .desired_width(100.0),
-                                    )
-                                    .changed();
+                                    ),
+                                    &t("Filter_UpperValue"),
+                                )
+                                .changed();
                             }
                         }
                         if ui
@@ -693,12 +804,13 @@ impl ResultGrid {
                     widgets::toolbar_separator(ui);
                     // Saved filters for this table.
                     let key = self.table_key();
-                    let saved = prefs::snapshot()
-                        .filters
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or_default();
                     ui.menu_button(t("Filter_Saved"), |ui| {
+                        // Read only while the menu is open, not on every frame.
+                        let saved = prefs::snapshot()
+                            .filters
+                            .get(&key)
+                            .cloned()
+                            .unwrap_or_default();
                         if saved.is_empty() {
                             ui.label(t("Filter_NoneSaved"));
                         }
@@ -710,10 +822,13 @@ impl ResultGrid {
                             }
                         }
                     });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.tools.saved_filter_name)
-                            .hint_text(t("Filter_Name"))
-                            .desired_width(110.0),
+                    widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.tools.saved_filter_name)
+                                .hint_text(t("Filter_Name"))
+                                .desired_width(110.0),
+                        ),
+                        &t("Filter_Name"),
                     );
                     if ui.button(t("Filter_Save")).clicked()
                         && !self.tools.saved_filter_name.trim().is_empty()
@@ -774,9 +889,7 @@ impl ResultGrid {
         match self.tools.side {
             SidePanel::None => {}
             SidePanel::Aggregates => {
-                let cells = self.selected_cells();
-                let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
-                let a = aggregates::compute(&values);
+                let a = self.selection_aggregates();
                 widgets::section_header(ui, t("Agg_Title"));
                 egui::Grid::new((self.id, "agg"))
                     .num_columns(2)
@@ -795,13 +908,13 @@ impl ResultGrid {
                             "Agg_Median",
                             a.median.map(aggregates::short).unwrap_or_default(),
                         );
-                        row("Agg_Min", a.min.unwrap_or_default());
-                        row("Agg_Max", a.max.unwrap_or_default());
+                        row("Agg_Min", a.min.clone().unwrap_or_default());
+                        row("Agg_Max", a.max.clone().unwrap_or_default());
                     });
             }
             SidePanel::Group => {
                 widgets::section_header(ui, t("Group_Title"));
-                let columns = self.result.columns.clone();
+                let columns = Arc::clone(&self.columns);
                 ui.menu_button(t("Group_Columns"), |ui| {
                     for (i, c) in columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
                         let mut on = self.tools.group_columns.contains(&i);
@@ -822,7 +935,7 @@ impl ResultGrid {
                     widgets::hint(ui, t("Group_Pick"));
                     return;
                 }
-                let groups = group_rows(self, &self.tools.group_columns.clone());
+                let groups = self.groups();
                 let total: usize = groups.iter().map(|g| g.count).sum();
                 let shown: Vec<&Group> = groups
                     .iter()
@@ -833,7 +946,7 @@ impl ResultGrid {
                         .size(12.0)
                         .color(p.muted),
                 );
-                let mut filter_to: Option<Vec<String>> = None;
+                let mut filter_to: Option<Vec<Option<String>>> = None;
                 egui::ScrollArea::vertical()
                     .id_salt((self.id, "groups"))
                     .show(ui, |ui| {
@@ -843,7 +956,7 @@ impl ResultGrid {
                             .show(ui, |ui| {
                                 for g in shown.iter().take(1000) {
                                     if ui
-                                        .link(g.key.join(" · "))
+                                        .link(g.label())
                                         .on_hover_text(t("Group_FilterTip"))
                                         .clicked()
                                     {
@@ -863,10 +976,9 @@ impl ResultGrid {
                     });
                 if let Some(key) = filter_to {
                     for (c, v) in self.tools.group_columns.clone().into_iter().zip(key) {
-                        if v == "NULL" {
-                            self.add_condition(c, Operator::IsNull, String::new());
-                        } else {
-                            self.add_condition(c, Operator::Eq, v);
+                        match v {
+                            None => self.add_condition(c, Operator::IsNull, String::new()),
+                            Some(v) => self.add_condition(c, Operator::Eq, v),
                         }
                     }
                 }
@@ -912,10 +1024,18 @@ impl ResultGrid {
                                         .size(11.0)
                                         .color(p.muted),
                                 );
-                                if ui.small_button(ph::ARROW_UP).clicked() && pos > 0 {
+                                if ui
+                                    .add(IconButton::new(ph::ARROW_UP, t("Columns_MoveUp")))
+                                    .clicked()
+                                    && pos > 0
+                                {
                                     swap = Some((pos, pos - 1));
                                 }
-                                if ui.small_button(ph::ARROW_DOWN).clicked() && pos + 1 < n {
+                                if ui
+                                    .add(IconButton::new(ph::ARROW_DOWN, t("Columns_MoveDown")))
+                                    .clicked()
+                                    && pos + 1 < n
+                                {
                                     swap = Some((pos, pos + 1));
                                 }
                                 let pinned = self.tools.pinned.contains(&c);
@@ -979,10 +1099,7 @@ impl ResultGrid {
         {
             self.tools.mode = GridMode::Chart;
             if self.tools.chart.is_none() {
-                let (columns, rows) = gogosql_abstractions::project_shown(
-                    &self.result.columns,
-                    &self.result.rows.rows,
-                );
+                let (columns, rows) = self.chart_sample();
                 self.tools.chart = Some(ChartState::guess(&columns, &rows));
             }
         }
@@ -1063,9 +1180,11 @@ impl ResultGrid {
 
     // ---- find / replace -----------------------------------------------------------------------------
 
+    /// Whether a value matches the find text. `lower_needle` must be current: callers refresh it
+    /// once (`refresh_find`) before testing many cells.
     fn matches_needle(&self, value: &Value) -> bool {
         let f = &self.tools.find;
-        if f.needle.is_empty() {
+        if f.needle.is_empty() || value.is_null() {
             return false;
         }
         let text = full_text(value).unwrap_or_default();
@@ -1073,13 +1192,18 @@ impl ResultGrid {
             if f.match_case {
                 text == f.needle
             } else {
-                text.eq_ignore_ascii_case(&f.needle)
+                text.to_lowercase() == f.lower.1
             }
         } else if f.match_case {
             text.contains(&f.needle)
         } else {
-            text.to_lowercase().contains(&f.needle.to_lowercase())
+            text.to_lowercase().contains(&f.lower.1)
         }
+    }
+
+    /// Brings the lowercased needle up to date with what was typed.
+    pub fn refresh_find(&mut self) {
+        self.tools.find.lower_needle();
     }
 
     /// Whether a cell is a find match (painted by the table).
@@ -1087,35 +1211,45 @@ impl ResultGrid {
         self.tools.find.open && self.matches_needle(self.value(row, c))
     }
 
+    /// Moves to the next (or previous) match, walking the cells from the current one and
+    /// stopping at the first match: nothing is collected, whatever the size of the view.
     fn find_next(&mut self, forward: bool) {
+        self.refresh_find();
         let visible = self.visible_columns();
-        let cells: Vec<(usize, usize, usize)> = self
-            .view
-            .iter()
-            .enumerate()
-            .flat_map(|(vr, &row)| visible.iter().map(move |&c| (vr, row, c)))
-            .collect();
-        let matches: Vec<(usize, usize, usize)> = cells
-            .into_iter()
-            .filter(|(_, row, c)| self.matches_needle(self.value(*row, *c)))
-            .collect();
-        if matches.is_empty() {
+        let width = visible.len();
+        let total = self.view.len() * width;
+        if total == 0 {
             self.tools.find.current = None;
             return;
         }
-        let at = self
-            .tools
-            .find
-            .current
-            .and_then(|cur| matches.iter().position(|(_, r, c)| (*r, *c) == cur));
-        let next = match (at, forward) {
-            (None, _) => 0,
-            (Some(i), true) => (i + 1) % matches.len(),
-            (Some(i), false) => (i + matches.len() - 1) % matches.len(),
+        // The current match as a flat cell index (view row × visible column).
+        let at = self.tools.find.current.and_then(|(row, c)| {
+            let vr = self.view.iter().position(|r| *r == row)?;
+            let dc = visible.iter().position(|x| *x == c)?;
+            Some(vr * width + dc)
+        });
+        let start = match (at, forward) {
+            (None, true) => 0,
+            (None, false) => total - 1,
+            (Some(i), true) => (i + 1) % total,
+            (Some(i), false) => (i + total - 1) % total,
         };
-        let (vr, row, c) = matches[next];
+        let found = (0..total)
+            .map(|step| {
+                if forward {
+                    (start + step) % total
+                } else {
+                    (start + total - step) % total
+                }
+            })
+            .find(|&i| self.matches_needle(self.value(self.view[i / width], visible[i % width])));
+        let Some(i) = found else {
+            self.tools.find.current = None;
+            return;
+        };
+        let (vr, dc) = (i / width, i % width);
+        let (row, c) = (self.view[vr], visible[dc]);
         self.tools.find.current = Some((row, c));
-        let dc = visible.iter().position(|x| *x == c).unwrap_or(0);
         self.selection = Some(Selection {
             anchor: (vr, dc),
             cursor: (vr, dc),
@@ -1141,22 +1275,26 @@ impl ResultGrid {
     }
 
     fn replace(&mut self, all: bool) {
+        self.refresh_find();
+        let writable = |grid: &Self, r: usize, c: usize| {
+            grid.result.identity.writable_ordinals.contains(&c) && !grid.deleted.contains(&r)
+        };
+        // Only the matching writable cells are kept: no list of every cell is built.
         let targets: Vec<(usize, usize)> = if all {
             let visible = self.visible_columns();
             self.view
                 .iter()
                 .flat_map(|&row| visible.iter().map(move |&c| (row, c)))
-                .filter(|(r, c)| self.matches_needle(self.value(*r, *c)))
+                .filter(|&(r, c)| writable(self, r, c) && self.matches_needle(self.value(r, c)))
                 .collect()
         } else {
-            self.tools.find.current.into_iter().collect()
+            self.tools
+                .find
+                .current
+                .into_iter()
+                .filter(|&(r, c)| writable(self, r, c))
+                .collect()
         };
-        let targets: Vec<(usize, usize)> = targets
-            .into_iter()
-            .filter(|(r, c)| {
-                self.result.identity.writable_ordinals.contains(c) && !self.deleted.contains(r)
-            })
-            .collect();
         if targets.is_empty() {
             self.tools.message = Some(t("Grid_NothingToReplace"));
             return;
@@ -1179,11 +1317,15 @@ impl ResultGrid {
         let p = Palette::of(ui.ctx());
         let editable = self.is_editable() && !self.applying;
         widgets::toolbar(ui, |ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.tools.find.needle)
-                    .hint_text(t("Editor_FindPlaceholder"))
-                    .desired_width(180.0),
+            let r = widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.tools.find.needle)
+                        .hint_text(t("Editor_FindPlaceholder"))
+                        .desired_width(180.0),
+                ),
+                &t("Editor_FindPlaceholder"),
             );
+            self.tools.find.lower_needle();
             if std::mem::take(&mut self.tools.find.focus) {
                 r.request_focus();
             }
@@ -1208,10 +1350,13 @@ impl ResultGrid {
             if editable {
                 ui.checkbox(&mut self.tools.find.replace, t("Menu_Edit_Replace"));
                 if self.tools.find.replace {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.tools.find.replacement)
-                            .hint_text(t("Editor_ReplacePlaceholder"))
-                            .desired_width(160.0),
+                    widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.tools.find.replacement)
+                                .hint_text(t("Editor_ReplacePlaceholder"))
+                                .desired_width(160.0),
+                        ),
+                        &t("Editor_ReplacePlaceholder"),
                     );
                     if ui.button(t("Editor_Replace")).clicked() {
                         self.replace(false);
@@ -1238,7 +1383,7 @@ impl ResultGrid {
     // ---- cell look ------------------------------------------------------------------------------
 
     /// The background a cell gets from the heatmap or a value rule.
-    pub fn cell_tint(&mut self, row: usize, c: usize, accent: Color32) -> Option<Color32> {
+    pub fn cell_tint(&mut self, row: usize, c: usize, p: &Palette) -> Option<Color32> {
         for rule in &self.tools.rules {
             let v = self.value(row, rule.column);
             if display(v) == rule.value {
@@ -1265,8 +1410,8 @@ impl ResultGrid {
             {
                 let f = ((n - range.0) / (range.1 - range.0)).clamp(0.0, 1.0) as f32;
                 return Some(crate::theme::lerp_color(
-                    crate::theme::LIGHT.data_bar_low,
-                    accent.gamma_multiply(0.55),
+                    p.data_bar_low,
+                    p.accent.gamma_multiply(0.55),
                     f,
                 ));
             }
@@ -1393,6 +1538,27 @@ impl ResultGrid {
         }
     }
 
+    /// The copy formats built by the tools (advanced copy, HTML, XML, `IN (…)`), listed in the
+    /// cell menu's single "Copy as" submenu after the plain formats.
+    pub fn copy_as_entries(ui: &mut Ui, actions: &mut Vec<ToolAction>) {
+        if ui.button(t("Grid_CopyAdvanced")).clicked() {
+            actions.push(ToolAction::CopyAdvanced);
+            ui.close();
+        }
+        if ui.button("HTML").clicked() {
+            actions.push(ToolAction::CopyHtml);
+            ui.close();
+        }
+        if ui.button("XML").clicked() {
+            actions.push(ToolAction::CopyXml);
+            ui.close();
+        }
+        if ui.button("IN (…)").clicked() {
+            actions.push(ToolAction::CopyIn);
+            ui.close();
+        }
+    }
+
     /// The extra entries of a cell's menu.
     pub fn cell_menu(
         &self,
@@ -1492,24 +1658,6 @@ impl ResultGrid {
                 }
             },
         );
-        ui.menu_button(format!("{}  {}", icons::COPY, t("Grid_CopyMore")), |ui| {
-            if ui.button(t("Grid_CopyAdvanced")).clicked() {
-                actions.push(ToolAction::CopyAdvanced);
-                ui.close();
-            }
-            if ui.button("HTML").clicked() {
-                actions.push(ToolAction::CopyHtml);
-                ui.close();
-            }
-            if ui.button("XML").clicked() {
-                actions.push(ToolAction::CopyXml);
-                ui.close();
-            }
-            if ui.button("IN (…)").clicked() {
-                actions.push(ToolAction::CopyIn);
-                ui.close();
-            }
-        });
         if self.reference_of_pub(c)
             && ui
                 .button(format!(
@@ -1619,7 +1767,11 @@ impl ResultGrid {
                         .filter(|l| !l.is_empty())
                         .collect();
                     if values.len() > 1 {
-                        self.add_condition(c, Operator::In, values.join(", "));
+                        self.add_condition(
+                            c,
+                            Operator::In,
+                            super::column_filter::join_list(&values),
+                        );
                     } else if let Some(v) = values.into_iter().next() {
                         self.add_condition(c, Operator::Eq, v);
                     }
@@ -1712,8 +1864,7 @@ impl ResultGrid {
                         t("Grid_LoadFromFile"),
                         Vec::new(),
                     ),
-                    row,
-                    c,
+                    self.cell_target(row, c),
                     true,
                 ));
             }
@@ -1730,8 +1881,7 @@ impl ResultGrid {
                         format!("{}.{ext}", self.result.columns[c].name),
                         Vec::new(),
                     ),
-                    row,
-                    c,
+                    self.cell_target(row, c),
                     false,
                 ));
             }
@@ -1787,19 +1937,39 @@ impl ResultGrid {
 
     // ---- background work --------------------------------------------------------------------------
 
+    pub(crate) fn cell_target(&self, row: usize, column: usize) -> CellTarget {
+        CellTarget {
+            row,
+            column,
+            generation: self.rows_generation,
+        }
+    }
+
+    /// Whether a cell chosen earlier still names the same cell: same rows read, the row still
+    /// there and not marked deleted.
+    pub(crate) fn target_valid(&self, target: CellTarget) -> bool {
+        target.generation == self.rows_generation
+            && self.row_exists(target.row)
+            && !self.deleted.contains(&target.row)
+            && target.column < self.result.columns.len()
+    }
+
     /// Polls what the tools wait for: file dialogs, descriptions, referencing tables.
     pub fn poll_tools(&mut self, state: &mut AppState) {
-        if let Some((dialog, row, c, load)) = &self.tools.file_dialog
+        if let Some((dialog, target, load)) = &self.tools.file_dialog
             && let Some(answer) = dialog.poll()
         {
-            let (row, c, load) = (*row, *c, *load);
+            let (target, load) = (*target, *load);
             self.tools.file_dialog = None;
             if let Some(path) = answer {
-                if load {
+                if !self.target_valid(target) {
+                    self.tools.message = Some(t("Grid_RowGone"));
+                } else if load {
                     let reading =
                         super::file_io::spawn_read(state, path, super::file_io::MAX_LOAD_BYTES);
-                    self.tools.file_load = Some((reading, row, c));
+                    self.tools.file_load = Some((reading, target));
                 } else {
+                    let (row, c) = (target.row, target.column);
                     // The write runs on a task, which needs its own copy of the cell.
                     let bytes = match self.value(row, c) {
                         Value::Bytes(b) => b.clone(),
@@ -1809,16 +1979,16 @@ impl ResultGrid {
                 }
             }
         }
-        if let Some((reading, row, c)) = &self.tools.file_load
+        if let Some((reading, target)) = &self.tools.file_load
             && let Some(outcome) = reading.poll()
         {
-            let (row, c) = (*row, *c);
+            let target = *target;
+            let (row, c) = (target.row, target.column);
             self.tools.file_load = None;
             // A failure was already reported, with its code, by the task service.
-            if let Ok(bytes) = outcome
-                && row < self.total_rows()
-                && c < self.result.columns.len()
-            {
+            if outcome.is_ok() && !self.target_valid(target) {
+                self.tools.message = Some(t("Grid_RowGone"));
+            } else if let Ok(bytes) = outcome {
                 let value = if self.result.columns[c].kind == ValueKind::Bytes {
                     Value::Bytes(bytes)
                 } else {
@@ -1943,18 +2113,7 @@ impl ResultGrid {
             .referenced_columns
             .iter()
             .zip(&reference.ordinals)
-            .map(|(col, o)| {
-                let v = self.value(row, *o);
-                if v.is_null() {
-                    format!("{} IS NULL", dialect.quote_identifier(col))
-                } else {
-                    format!(
-                        "{} = {}",
-                        dialect.quote_identifier(col),
-                        dialect.format_literal(v)
-                    )
-                }
-            })
+            .map(|(col, o)| key_condition(dialect.as_ref(), col, self.value(row, *o)))
             .collect();
         let mut node = MetadataNode::new(
             format!(
@@ -2003,10 +2162,10 @@ impl ResultGrid {
 
     /// The window listing the tables that reference this row.
     pub fn referencing_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
-        let Some((found, row)) = &self.tools.referencing_found else {
+        // Taken out while drawn (not copied every frame), put back below while still open.
+        let Some((found, row)) = self.tools.referencing_found.take() else {
             return;
         };
-        let (found, row) = (found.clone(), *row);
         let mut open = true;
         let mut chosen = None;
         egui::Window::new(t("Grid_Referencing"))
@@ -2048,10 +2207,10 @@ impl ResultGrid {
                             .is_some_and(|n| n.eq_ignore_ascii_case(referenced))
                             || self.result.columns[o].name.eq_ignore_ascii_case(referenced)
                     })?;
-                    Some(format!(
-                        "{} = {}",
-                        dialect.quote_identifier(col),
-                        dialect.format_literal(self.value(row, ordinal))
+                    Some(key_condition(
+                        dialect.as_ref(),
+                        col,
+                        self.value(row, ordinal),
                     ))
                 })
                 .collect();
@@ -2064,10 +2223,11 @@ impl ResultGrid {
             ));
         }
         if !open || chosen.is_some() {
-            self.tools.referencing_found = None;
             if let Some(p) = self.tools.referencing.take() {
                 p.cancel();
             }
+        } else {
+            self.tools.referencing_found = Some((found, row));
         }
     }
 
@@ -2317,9 +2477,11 @@ impl ResultGrid {
                                 } else {
                                     o.separator.clone()
                                 };
-                            if ui
-                                .add(egui::TextEdit::singleline(&mut custom).desired_width(40.0))
-                                .changed()
+                            if widgets::name_field(
+                                ui.add(egui::TextEdit::singleline(&mut custom).desired_width(40.0)),
+                                &t("Copy_Separator"),
+                            )
+                            .changed()
                                 && !custom.is_empty()
                             {
                                 o.separator = custom;
@@ -2348,7 +2510,10 @@ impl ResultGrid {
                         });
                         ui.end_row();
                         ui.label(t("Copy_NullText"));
-                        ui.text_edit_singleline(&mut o.null_text);
+                        widgets::name_field(
+                            ui.text_edit_singleline(&mut o.null_text),
+                            &t("Copy_NullText"),
+                        );
                         ui.end_row();
                     });
                 ui.checkbox(&mut o.header, t("Copy_Header"));
@@ -2370,10 +2535,8 @@ impl ResultGrid {
     /// The footer's extras: selection aggregates and load more / load all.
     pub fn footer_extras(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
         let p = Palette::of(ui.ctx());
-        let cells = self.selected_cells();
-        if cells.len() > 1 {
-            let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
-            let a = aggregates::compute(&values);
+        let a = self.selection_aggregates();
+        if a.count > 1 {
             let mut parts = vec![tf("Agg_CountShort", &[&a.count])];
             if let Some(sum) = a.sum {
                 parts.push(tf("Agg_SumShort", &[&aggregates::short(sum)]));
@@ -2394,21 +2557,40 @@ impl ResultGrid {
         }
         if self.result.rows.is_truncated && self.show_export {
             let read = self.result.rows.rows.len();
-            let tip = if self.result.rows.cursor.is_some() {
+            let cursor = self.result.rows.cursor.is_some();
+            // Without a cursor the statement runs again and its rows replace these: pending
+            // edits would have nothing left to point at, so the buttons wait for them. Rows
+            // read from a cursor are appended and never move the edits (see `NEW_ROW_BASE`).
+            let blocked = !cursor && (self.pending_count() > 0 || self.new_rows > 0);
+            let tip = if blocked {
+                t("Grid_LoadMoreBlocked")
+            } else if cursor {
                 tf("Grid_LoadMoreCursorTip", &[&read])
             } else {
                 tf("Grid_LoadMoreTip", &[&(read * 2)])
             };
             if ui
-                .small_button(t("Grid_LoadMore"))
-                .on_hover_text(tip)
+                .add_enabled(!blocked, egui::Button::new(t("Grid_LoadMore")).small())
+                .on_hover_text(&tip)
+                .on_disabled_hover_text(&tip)
                 .clicked()
             {
                 events.push(GridEvent::LoadMore(read * 2));
             }
-            if ui.small_button(t("Grid_LoadAll")).clicked() {
+            if ui
+                .add_enabled(!blocked, egui::Button::new(t("Grid_LoadAll")).small())
+                .on_disabled_hover_text(&tip)
+                .clicked()
+            {
                 events.push(GridEvent::LoadMore(0));
             }
+        }
+        // The tools' last message (a file saved, a row gone, edits not kept); the find bar
+        // shows it instead while it is open.
+        if !self.tools.find.open
+            && let Some(m) = &self.tools.message
+        {
+            ui.label(RichText::new(m).size(12.0).color(p.muted));
         }
         if self.tools.filter.is_active() {
             ui.label(
@@ -2423,6 +2605,20 @@ impl ResultGrid {
     /// it only narrows the panel).
     pub fn passes_filter(&self, row: usize, filter: &super::column_filter::CompiledFilter) -> bool {
         filter.matches(|c| self.value(row, c))
+    }
+
+    /// The shown columns and the first rows, which is all a chart's first guess of
+    /// its axes reads: the whole result is projected only when the chart is drawn.
+    fn chart_sample(&self) -> (Vec<gogosql_abstractions::ResultColumn>, Vec<Vec<Value>>) {
+        let shown = self.result.shown_ordinals();
+        // The rows as read (the view may not be built yet when a `-- chart:` comment asks).
+        let rows = self
+            .row_ids()
+            .take(super::chart::GUESS_ROWS)
+            .map(|r| shown.iter().map(|&c| self.value(r, c).clone()).collect())
+            .collect();
+        let columns = gogosql_abstractions::project_shown(&self.result.columns, &[]).0;
+        (columns, rows)
     }
 
     /// The window of the chart and the record view live in the grid's area.
@@ -2443,7 +2639,7 @@ impl ResultGrid {
         let mut state = match chart {
             Some(state) => state,
             None => {
-                let (columns, rows) = project();
+                let (columns, rows) = self.chart_sample();
                 ChartState::guess(&columns, &rows)
             }
         };
@@ -2455,12 +2651,58 @@ impl ResultGrid {
     }
 }
 
+/// A user date format, parsed once.
+type DateItems = std::rc::Rc<[chrono::format::Item<'static>]>;
+
+thread_local! {
+    /// The last date format parsed and its items (`None` when it is not valid), so the grid
+    /// parses the preference once per change, not once per cell per frame.
+    static DATE_FORMAT: std::cell::RefCell<Option<(String, Option<DateItems>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The parsed items of a `strftime` date format, or `None` when it holds an invalid specifier
+/// (`%Q`, a trailing `%` while it is being typed): such a format is never used, since chrono
+/// fails while writing it.
+pub fn date_format_items(format: &str) -> Option<DateItems> {
+    DATE_FORMAT.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((cached, items)) = cache.as_ref()
+            && cached == format
+        {
+            return items.clone();
+        }
+        let items = chrono::format::StrftimeItems::new(format)
+            .parse_to_owned()
+            .ok()
+            .map(DateItems::from);
+        *cache = Some((format.to_string(), items.clone()));
+        items
+    })
+}
+
+/// Whether a date format can be used (the preferences mark it otherwise).
+pub fn date_format_valid(format: &str) -> bool {
+    format.is_empty() || date_format_items(format).is_some()
+}
+
+/// Writes a date with parsed items; `None` when a valid specifier still cannot be written for
+/// this value (a time zone asked of a date without one).
+fn format_date<D: std::fmt::Display>(formatted: D) -> Option<String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    write!(out, "{formatted}").ok().map(|_| out)
+}
+
 /// A cell's text under the user's results preferences (date format, thousands separator).
 pub fn display_with(value: &Value, ext: &gogosql_abstractions::ExtendedSettings) -> String {
-    if !ext.date_format.is_empty() {
+    if !ext.date_format.is_empty()
+        && matches!(value, Value::DateTime(_) | Value::DateTimeTz(_))
+        && let Some(items) = date_format_items(&ext.date_format)
+    {
         let formatted = match value {
-            Value::DateTime(d) => Some(d.format(&ext.date_format).to_string()),
-            Value::DateTimeTz(d) => Some(d.format(&ext.date_format).to_string()),
+            Value::DateTime(d) => format_date(d.format_with_items(items.iter())),
+            Value::DateTimeTz(d) => format_date(d.format_with_items(items.iter())),
             _ => None,
         };
         if let Some(f) = formatted {
@@ -2492,6 +2734,20 @@ pub fn display_with(value: &Value, ext: &gogosql_abstractions::ExtendedSettings)
         }
     }
     display(value)
+}
+
+/// One column of a key matched to a value, for the filters that follow a foreign key in
+/// either direction: `IS NULL` for NULL (`= NULL` never matches).
+fn key_condition(dialect: &dyn gogosql_sql::Dialect, column: &str, value: &Value) -> String {
+    if value.is_null() {
+        format!("{} IS NULL", dialect.quote_identifier(column))
+    } else {
+        format!(
+            "{} = {}",
+            dialect.quote_identifier(column),
+            dialect.format_literal(value)
+        )
+    }
 }
 
 /// The colour of a value by its type.
@@ -2589,6 +2845,7 @@ fn describe(
         d = dialect.quote_identifier(&column)
     );
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: dialect.split(&sql),
         options: gogosql_abstractions::ExecutionOptions {
             max_rows: 5000,
@@ -2723,5 +2980,56 @@ mod tests {
         );
         assert_eq!(as_expression(&expression("now()")), Some("now()"));
         assert_eq!(sniff_extension(&[0x89, b'P', b'N', b'G']), "png");
+    }
+
+    #[test]
+    fn a_null_key_is_matched_with_is_null() {
+        let providers = gogosql_providers::all();
+        let dialect = providers[0].dialect();
+        let c = key_condition(dialect.as_ref(), "k", &Value::Null);
+        assert!(c.ends_with(" IS NULL"), "{c}");
+        let c = key_condition(dialect.as_ref(), "k", &Value::Int(3));
+        assert!(c.ends_with(" = 3"), "{c}");
+    }
+
+    #[test]
+    fn groups_keep_full_values_and_tell_null_from_the_text_null() {
+        let long = "x".repeat(100);
+        let mut g = super::super::grid::tests_support::grid_of(vec![
+            vec![Value::Text("NULL".into())],
+            vec![Value::Null],
+            vec![Value::Text(long.clone())],
+        ]);
+        g.view = vec![0, 1, 2];
+        let groups = group_rows(&g, &[0]);
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().any(|g| g.key == vec![None]));
+        assert!(
+            groups
+                .iter()
+                .any(|g| g.key == vec![Some("NULL".to_string())])
+        );
+        assert!(groups.iter().any(|g| g.key == vec![Some(long.clone())]));
+    }
+
+    #[test]
+    fn an_invalid_date_format_falls_back_instead_of_panicking() {
+        let d = chrono::NaiveDate::from_ymd_opt(2024, 5, 6)
+            .unwrap()
+            .and_hms_opt(7, 8, 9)
+            .unwrap();
+        let value = Value::DateTime(d);
+        let mut ext = gogosql_abstractions::ExtendedSettings::default();
+        for bad in ["%Q", "%Y-%", "%Z"] {
+            ext.date_format = bad.into();
+            // Never panics; an unusable format shows the plain text.
+            let text = display_with(&value, &ext);
+            assert_eq!(text, display(&value), "{bad}");
+        }
+        assert!(!date_format_valid("%Q"));
+        assert!(date_format_valid(""));
+        ext.date_format = "%d/%m/%Y".into();
+        assert!(date_format_valid(&ext.date_format));
+        assert_eq!(display_with(&value, &ext), "06/05/2024");
     }
 }

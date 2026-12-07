@@ -212,9 +212,13 @@ pub fn tab(
                     [LABEL_WIDTH, 20.0],
                     egui::Label::new(t("ConnectionForm_Color")),
                 );
-                let mut rgb = o::parse_hex_color(get(v, o::COLOR)).unwrap_or([0x4c, 0x8b, 0xf5]);
+                let mut rgb = o::parse_hex_color(get(v, o::COLOR))
+                    .unwrap_or(crate::theme::DEFAULT_CONNECTION_COLOR);
                 let mut on = !get(v, o::COLOR).is_empty();
-                if ui.checkbox(&mut on, "").changed() && !on {
+                if crate::widgets::name_field(ui.checkbox(&mut on, ""), &t("ConnectionForm_Color"))
+                    .changed()
+                    && !on
+                {
                     v.remove(o::COLOR);
                 }
                 if on && ui.color_edit_button_srgb(&mut rgb).changed()

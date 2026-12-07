@@ -2,6 +2,7 @@
 //! omits the `COLUMN` keyword when adding, and carries comments in their own statement.
 
 use gogosql_abstractions::{ColumnDefinition, DdlLimitation, TableDefinition};
+use gogosql_sql::ddl::ansi;
 use gogosql_sql::{DdlGenerator, Dialect};
 
 /// Types offered by the designer's type box.
@@ -105,6 +106,25 @@ impl DdlGenerator for OracleDdlGenerator {
         }
     }
 
+    /// Oracle stores an empty comment as none.
+    fn append_comment_removal(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        _before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        statements.push(ansi::comment_on_column_statement(
+            self,
+            dialect,
+            table,
+            &after.name,
+            "''",
+        ));
+    }
+
     fn append_comments(
         &self,
         dialect: &dyn Dialect,
@@ -112,18 +132,7 @@ impl DdlGenerator for OracleDdlGenerator {
         _limitations: &mut Vec<DdlLimitation>,
         table: &TableDefinition,
     ) {
-        for column in table
-            .columns
-            .iter()
-            .filter(|c| !is_blank(c.comment.as_deref()))
-        {
-            statements.push(format!(
-                "COMMENT ON COLUMN {}.{} IS {};",
-                self.qualified_name(dialect, table),
-                dialect.quote_identifier(&column.name),
-                dialect.escape_literal(column.comment.as_deref().unwrap_or_default())
-            ));
-        }
+        ansi::append_comment_on_column_statements(self, dialect, statements, table);
     }
 }
 
@@ -259,6 +268,24 @@ mod tests {
                 .statements
                 .iter()
                 .any(|s| s == "COMMENT ON COLUMN \"person\".\"name\" IS 'it''s the name';")
+        );
+        assert!(script.limitations.is_empty());
+    }
+
+    #[test]
+    fn a_cleared_comment_is_removed() {
+        let d = OracleDialect::instance();
+        let mut original = sample();
+        for c in &mut original.columns {
+            c.original_name = Some(c.name.clone());
+        }
+        original.columns[1].comment = Some("old".into());
+        let mut modified = original.clone();
+        modified.columns[1].comment = None;
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            vec!["COMMENT ON COLUMN \"person\".\"name\" IS '';".to_string()]
         );
         assert!(script.limitations.is_empty());
     }

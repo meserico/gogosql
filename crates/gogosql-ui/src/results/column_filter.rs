@@ -1,13 +1,16 @@
 //! Per-column filters with several conditions joined by AND or OR: =, ≠, <, ≤, >, ≥, IN, BETWEEN, LIKE, contains, starts/ends with, NULL.
 //! The grid evaluates them on the rows it has; the same conditions are written as a WHERE
 //! clause for the SQL preview and for the data editor, and can be saved per table.
+//!
+//! One rule owns case: on a text column every test (=, ≠, <, >, IN, BETWEEN, LIKE, contains,
+//! starts/ends with) ignores case, in the grid and in the SQL (`LOWER` of both sides); numbers
+//! compare as numbers; any other column (dates, times, …) compares its text exactly.
 
 use super::aggregates::number;
 use super::copy::full_text;
-use super::grid::compare_values;
 use crate::i18n::t;
 use crate::workbench::prefs::{SavedCondition, SavedFilter};
-use gogosql_abstractions::{ResultColumn, Value};
+use gogosql_abstractions::{ResultColumn, Value, ValueKind};
 use gogosql_sql::Dialect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -169,38 +172,94 @@ fn escape_like(text: &str, wildcards: &str) -> String {
 /// backslash, which some engines also treat as a string escape.
 const LIKE_ESCAPE: char = '!';
 
-/// The value a typed text means for comparison with `cell`.
-fn typed(text: &str, cell: &Value) -> Value {
-    match cell {
-        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_) => text
-            .trim()
-            .parse::<f64>()
-            .map(Value::Float)
-            .unwrap_or_else(|_| Value::Text(text.to_string())),
-        _ => Value::Text(text.to_string()),
+/// The number a typed text is, when it is a plain finite number (`12`, `-3.5`, `1e3`): `inf`,
+/// `NaN` and the like parse as `f64` but are not numbers SQL can take unquoted.
+fn numeric_literal(text: &str) -> Option<f64> {
+    let t = text.trim();
+    let plain = !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'))
+        && t.chars().any(|c| c.is_ascii_digit());
+    t.parse::<f64>().ok().filter(|n| plain && n.is_finite())
+}
+
+/// Compares a cell with a typed text under the module's case rule.
+fn cmp(cell: &Value, text: &str) -> std::cmp::Ordering {
+    let is_number = matches!(
+        cell,
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_)
+    );
+    if is_number && let (Some(a), Some(b)) = (number(cell), numeric_literal(text)) {
+        return a.total_cmp(&b);
+    }
+    let a = full_text(cell).unwrap_or_default();
+    if matches!(cell, Value::Text(_)) {
+        a.to_lowercase().cmp(&text.to_lowercase())
+    } else {
+        a.as_str().cmp(text)
     }
 }
 
-fn cmp(cell: &Value, text: &str) -> std::cmp::Ordering {
-    let other = typed(text, cell);
-    match (number(cell), number(&other)) {
-        (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
-        _ => {
-            let a = full_text(cell).unwrap_or_default();
-            if matches!(cell, Value::Text(_)) {
-                a.to_lowercase().cmp(&text.to_lowercase())
-            } else {
-                compare_values(cell, &other)
+/// The items of an IN list: separated by commas, each one plain (trimmed) or quoted with `'`
+/// (`''` inside for a quote), so a value holding a comma survives. [`join_list`] writes them.
+pub fn list(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = text.chars().peekable();
+    loop {
+        while chars.next_if(|c| c.is_whitespace()).is_some() {}
+        let Some(&first) = chars.peek() else { break };
+        let mut item = String::new();
+        if first == '\'' {
+            chars.next();
+            while let Some(c) = chars.next() {
+                if c == '\'' {
+                    if chars.next_if_eq(&'\'').is_some() {
+                        item.push('\'');
+                    } else {
+                        break;
+                    }
+                } else {
+                    item.push(c);
+                }
+            }
+            // Anything up to the next comma after the closing quote is ignored.
+            for c in chars.by_ref() {
+                if c == ',' {
+                    break;
+                }
+            }
+            out.push(item);
+        } else {
+            for c in chars.by_ref() {
+                if c == ',' {
+                    break;
+                }
+                item.push(c);
+            }
+            let item = item.trim();
+            if !item.is_empty() {
+                out.push(item.to_string());
             }
         }
     }
+    out
 }
 
-fn list(text: &str) -> Vec<String> {
-    text.split(',')
-        .map(|s| s.trim().trim_matches('\'').to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
+/// Writes values as an IN list [`list`] reads back exactly: plain when they hold no comma,
+/// quote or edge space, quoted otherwise.
+pub fn join_list<S: AsRef<str>>(values: &[S]) -> String {
+    values
+        .iter()
+        .map(|v| {
+            let v = v.as_ref();
+            if v.is_empty() || v.contains([',', '\'']) || v.trim() != v {
+                format!("'{}'", v.replace('\'', "''"))
+            } else {
+                v.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What a condition needs at every row, worked out once when the filter is applied: the
@@ -224,7 +283,7 @@ impl Condition {
         }
     }
 
-    /// Whether a cell passes. Text tests ignore case, as the SQL written from them does.
+    /// Whether a cell passes, under the module's case rule (as the SQL written from it).
     pub fn matches(&self, cell: &Value) -> bool {
         self.matches_prepared(&self.prepare(), cell)
     }
@@ -265,25 +324,35 @@ impl Condition {
         }
     }
 
-    /// The condition as SQL on `column` (already quoted). Every text literal goes through one
-    /// quoting rule (the dialect's when given); the text tests compare `LOWER` of both sides,
-    /// so the server returns the rows the grid's case-insensitive test kept.
-    pub fn sql(&self, column: &str, numeric: bool, dialect: Option<&dyn Dialect>) -> String {
+    /// The condition as SQL on `column` (already quoted) of kind `kind`. Every text literal
+    /// goes through one quoting rule (the dialect's when given). On a text column every test
+    /// compares `LOWER` of both sides, so the server returns the rows the grid's
+    /// case-insensitive test kept.
+    pub fn sql(&self, column: &str, kind: ValueKind, dialect: Option<&dyn Dialect>) -> String {
         let quote = |v: &str| match dialect {
             Some(d) => d.escape_literal(v),
             None => format!("'{}'", v.replace('\'', "''")),
         };
         let lit = |v: &str| {
-            if numeric && v.trim().parse::<f64>().is_ok() {
+            if kind.is_numeric() && numeric_literal(v).is_some() {
                 v.trim().to_string()
+            } else if kind == ValueKind::Text {
+                format!("LOWER({})", quote(v))
             } else {
                 quote(v)
             }
         };
-        let like = |pattern: &str| format!("LOWER({column}) LIKE LOWER({})", quote(pattern));
+        let plain_column = column;
+        let compared = if kind == ValueKind::Text {
+            format!("LOWER({column})")
+        } else {
+            column.to_string()
+        };
+        let column = compared.as_str();
+        let like = |pattern: &str| format!("LOWER({plain_column}) LIKE LOWER({})", quote(pattern));
         let like_text = |prefix: &str, suffix: &str| {
             format!(
-                "LOWER({column}) LIKE LOWER({}) ESCAPE {}",
+                "LOWER({plain_column}) LIKE LOWER({}) ESCAPE {}",
                 quote(&format!(
                     "{prefix}{}{suffix}",
                     escape_like(&self.value, dialect.map_or("%_", |d| d.like_wildcards()))
@@ -316,8 +385,8 @@ impl Condition {
             Operator::Contains => like_text("%", "%"),
             Operator::StartsWith => like_text("", "%"),
             Operator::EndsWith => like_text("%", ""),
-            Operator::IsNull => format!("{column} IS NULL"),
-            Operator::IsNotNull => format!("{column} IS NOT NULL"),
+            Operator::IsNull => format!("{plain_column} IS NULL"),
+            Operator::IsNotNull => format!("{plain_column} IS NOT NULL"),
         }
     }
 }
@@ -373,7 +442,7 @@ impl ColumnFilter {
                     Some(d) => d.quote_identifier(&column.name),
                     None => format!("\"{}\"", column.name),
                 };
-                Some(c.sql(&name, column.kind.is_numeric(), dialect))
+                Some(c.sql(&name, column.kind, dialect))
             })
             .collect::<Vec<_>>()
             .join(joiner)
@@ -448,11 +517,11 @@ mod tests {
     #[test]
     fn writes_sql() {
         assert_eq!(
-            cond(Operator::In, "1,2").sql("\"a\"", true, None),
+            cond(Operator::In, "1,2").sql("\"a\"", ValueKind::Int, None),
             "\"a\" IN (1, 2)"
         );
         assert_eq!(
-            cond(Operator::Contains, "o'k").sql("a", false, None),
+            cond(Operator::Contains, "o'k").sql("a", ValueKind::Text, None),
             "LOWER(a) LIKE LOWER('%o''k%') ESCAPE '!'"
         );
     }
@@ -468,15 +537,15 @@ mod tests {
             .find(|d| d.escape_literal("abc") == "'abc'")
             .expect("a plain dialect");
         assert_eq!(
-            cond(Operator::Eq, "abc").sql("\"n\"", false, Some(d.as_ref())),
-            "\"n\" = 'abc'"
+            cond(Operator::Eq, "abc").sql("\"n\"", ValueKind::Text, Some(d.as_ref())),
+            "LOWER(\"n\") = LOWER('abc')"
         );
         assert_eq!(
-            cond(Operator::Eq, "x' OR 1=1 --").sql("n", false, Some(d.as_ref())),
-            "n = 'x'' OR 1=1 --'"
+            cond(Operator::Eq, "x' OR 1=1 --").sql("n", ValueKind::Text, Some(d.as_ref())),
+            "LOWER(n) = LOWER('x'' OR 1=1 --')"
         );
         assert_eq!(
-            cond(Operator::Like, "a%").sql("n", false, Some(d.as_ref())),
+            cond(Operator::Like, "a%").sql("n", ValueKind::Text, Some(d.as_ref())),
             "LOWER(n) LIKE LOWER('a%')"
         );
         // An engine with a prefix and an extra wildcard: both kept, the bracket escaped.
@@ -486,7 +555,7 @@ mod tests {
             .expect("an engine with bracket wildcards");
         let lit = prefixed.escape_literal("[x");
         assert_eq!(
-            cond(Operator::StartsWith, "[x").sql("n", false, Some(prefixed.as_ref())),
+            cond(Operator::StartsWith, "[x").sql("n", ValueKind::Text, Some(prefixed.as_ref())),
             format!(
                 "LOWER(n) LIKE LOWER({}) ESCAPE {}",
                 prefixed.escape_literal("![x%"),
@@ -499,10 +568,53 @@ mod tests {
     #[test]
     fn text_tests_escape_wildcards() {
         assert_eq!(
-            cond(Operator::Contains, "50%_!").sql("n", false, None),
+            cond(Operator::Contains, "50%_!").sql("n", ValueKind::Text, None),
             "LOWER(n) LIKE LOWER('%50!%!_!!%') ESCAPE '!'"
         );
         assert!(!cond(Operator::Contains, "a_b").matches(&Value::Text("axb".into())));
+    }
+
+    #[test]
+    fn one_case_rule_for_grid_and_sql() {
+        // Text: case ignored on both sides.
+        assert!(cond(Operator::Eq, "abc").matches(&Value::Text("ABC".into())));
+        assert_eq!(
+            cond(Operator::In, "a, b").sql("n", ValueKind::Text, None),
+            "LOWER(n) IN (LOWER('a'), LOWER('b'))"
+        );
+        // Other kinds: exact text, no LOWER (it does not exist for dates on every engine).
+        let date = Value::Date(chrono::NaiveDate::from_ymd_opt(2024, 1, 2).unwrap());
+        assert!(cond(Operator::Eq, "2024-01-02").matches(&date));
+        assert!(cond(Operator::Lt, "2024-02-01").matches(&date));
+        assert_eq!(
+            cond(Operator::Eq, "2024-01-02").sql("d", ValueKind::Date, None),
+            "d = '2024-01-02'"
+        );
+    }
+
+    #[test]
+    fn non_finite_numbers_are_quoted() {
+        assert_eq!(
+            cond(Operator::Eq, "inf").sql("n", ValueKind::Int, None),
+            "n = 'inf'"
+        );
+        assert_eq!(
+            cond(Operator::Eq, "NaN").sql("n", ValueKind::Float, None),
+            "n = 'NaN'"
+        );
+        assert_eq!(
+            cond(Operator::Eq, " 12 ").sql("n", ValueKind::Int, None),
+            "n = 12"
+        );
+    }
+
+    #[test]
+    fn in_lists_keep_commas_and_quotes() {
+        let values = ["a,b", "it's", " x", "plain", ""];
+        let joined = join_list(&values);
+        assert_eq!(list(&joined), values.to_vec());
+        assert_eq!(list("1, 2 ,3"), vec!["1", "2", "3"]);
+        assert!(cond(Operator::In, &joined).matches(&Value::Text("A,B".into())));
     }
 
     #[test]

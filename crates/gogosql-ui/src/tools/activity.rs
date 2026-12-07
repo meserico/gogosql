@@ -157,7 +157,7 @@ pub fn task_center(ui: &mut Ui, state: &mut AppState) {
 
 pub fn notifications(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
-    let history = state.notifications.history();
+    let history = state.notifications.snapshot();
     widgets::toolbar(ui, |ui| {
         if ui
             .add_enabled(

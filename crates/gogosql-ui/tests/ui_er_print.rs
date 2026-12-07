@@ -3,7 +3,7 @@
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use gogosql_abstractions::{ColumnDefinition, TableDefinition};
 use gogosql_ui::documents::er_diagram::ErTable;
 use gogosql_ui::documents::er_print::PrintPanel;
@@ -33,9 +33,13 @@ fn tables() -> Vec<ErTable> {
 }
 
 fn harness(print: bool) -> Harness<'static, Screen> {
+    harness_with(print, tables())
+}
+
+fn harness_with(print: bool, tables: Vec<ErTable>) -> Harness<'static, Screen> {
     let screen = Screen {
-        panel: PrintPanel::new(print),
-        tables: tables(),
+        panel: PrintPanel::new(print, egui::Id::unique("print_test")),
+        tables,
         open: true,
         app: None,
         dir: tempfile::tempdir().unwrap(),
@@ -63,6 +67,14 @@ fn harness(print: bool) -> Harness<'static, Screen> {
 
 fn settle(h: &mut Harness<'_, Screen>) {
     h.run_steps(4);
+    // The fonts are chosen in the background; Export waits for them.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.query_by_label_contains("Checking the fonts").is_some()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.run_steps(1);
+    }
     h.check_accessibility();
 }
 
@@ -130,4 +142,38 @@ fn the_print_dialog_names_its_printer_and_copies_fields() {
         h.query_by_role_and_label(Role::SpinButton, "Copies")
             .is_some()
     );
+}
+
+#[test]
+fn the_dialog_chooses_its_fonts_in_the_background() {
+    // Text beyond Latin-1 makes the dialog choose embedded fonts (reading the installed ones
+    // when the known fonts fall short): that happens off the interface thread, and the dialog
+    // is up, with Export held back, meanwhile.
+    let mut tables = tables();
+    tables[0].definition.columns[0].name = "注文番号".into();
+    let mut h = harness_with(false, tables);
+    h.run_steps(2);
+    let started = std::time::Instant::now();
+    h.run_steps(1);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "a frame of the dialog never waits for the fonts"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while h.query_by_label_contains("Checking the fonts").is_some()
+        && std::time::Instant::now() < deadline
+    {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.run_steps(1);
+    }
+    assert!(h.query_by_label_contains("Checking the fonts").is_none());
+    let export = h.get_by(|n| {
+        n.role() == egui::accesskit::Role::Button
+            && n.label().is_some_and(|l| l.ends_with("Export PDF…"))
+    });
+    assert!(
+        !export.accesskit_node().is_disabled(),
+        "Export is offered once the fonts are chosen"
+    );
+    h.check_accessibility();
 }

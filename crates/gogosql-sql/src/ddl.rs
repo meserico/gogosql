@@ -390,6 +390,44 @@ pub trait DdlGenerator: Send + Sync {
         ansi::append_primary_key_change(self, dialect, statements, limitations, original, modified)
     }
 
+    /// Hook (Template Method): clears the comment of `after`, which `before` had. The base
+    /// reports it as a limitation; engines that can remove a comment override it.
+    fn append_comment_removal(
+        &self,
+        _dialect: &dyn Dialect,
+        _statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        _table: &TableDefinition,
+        _before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        limitations.push(DdlLimitation::new(
+            "Ddl_CommentRemovalUnsupported",
+            &[&after.name],
+        ));
+    }
+
+    /// Hook (Template Method): gives, takes away or changes the identity (auto-increment) of an
+    /// existing column. `restated` says whether the column was already restated whole for
+    /// another change in the same save. The base reports it as a limitation; engines that can do
+    /// it override it.
+    #[allow(clippy::too_many_arguments)]
+    fn append_identity_change(
+        &self,
+        _dialect: &dyn Dialect,
+        _statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        _table: &TableDefinition,
+        _before: &ColumnDefinition,
+        after: &ColumnDefinition,
+        _restated: bool,
+    ) {
+        limitations.push(DdlLimitation::new(
+            "Ddl_IdentityChangeUnsupported",
+            &[&after.name],
+        ));
+    }
+
     /// The statements setting the column comments, when the engine has them.
     fn append_comments(
         &self,
@@ -655,7 +693,7 @@ pub fn columns_match(left: &ColumnDefinition, right: &ColumnDefinition) -> bool 
 }
 
 /// Whether a column gained, lost or changed its identity (auto-increment). Changing one in place
-/// is engine-specific and not generated: it is reported as a limitation instead.
+/// is engine-specific: [`DdlGenerator::append_identity_change`] decides.
 pub fn identities_differ(left: &ColumnDefinition, right: &ColumnDefinition) -> bool {
     left.identity != right.identity
 }
@@ -744,6 +782,50 @@ fn is_blank(value: Option<&str>) -> bool {
 }
 
 /// The default ("base") body of every hook, callable from an override.
+/// The code a SQLite table rebuild fails with when the rebuilt table breaks a foreign key.
+pub const SQLITE_FOREIGN_KEY_VIOLATION: &str = "GGS-SQLITE-0001";
+
+/// How many violating rows the guard's message lists (the count covers them all).
+const SQLITE_VIOLATIONS_LISTED: usize = 20;
+
+/// The statements that end a SQLite rebuild's transaction when the table now breaks a foreign
+/// key, in either direction (its own references, or rows of other tables pointing at it).
+///
+/// `PRAGMA foreign_key_check` only returns the violating rows; nothing would stop the COMMIT
+/// after it. So the rows are inserted into a temporary table whose trigger raises
+/// `RAISE(ROLLBACK, …)`: the whole transaction is undone and the script stops with a message
+/// `GGS-SQLITE-0001|<count>|<rows>` that [`sqlite_foreign_key_violations`] reads back. With no
+/// violation nothing is inserted and the guard is dropped before the commit.
+pub fn sqlite_foreign_key_guard(table: &str) -> Vec<String> {
+    let name = table.replace('\'', "''");
+    vec![
+        "CREATE TEMP TABLE ggs_fk_guard (violations TEXT);".to_string(),
+        format!(
+            "CREATE TEMP TRIGGER ggs_fk_guard_raise BEFORE INSERT ON ggs_fk_guard\nBEGIN\n    \
+             SELECT RAISE(ROLLBACK, '{SQLITE_FOREIGN_KEY_VIOLATION}|' || NEW.violations);\nEND;"
+        ),
+        format!(
+            "WITH v AS (\n    SELECT \"table\" AS child, rowid AS row_id, parent\n    \
+             FROM pragma_foreign_key_check()\n    WHERE \"table\" = '{name}' OR parent = '{name}'\n)\n\
+             INSERT INTO ggs_fk_guard (violations)\n\
+             SELECT (SELECT count(*) FROM v) || '|' || (\n    \
+             SELECT group_concat(child || ' (rowid ' || ifnull(row_id, '?') || ') -> ' || parent, '; ')\n    \
+             FROM (SELECT * FROM v LIMIT {SQLITE_VIOLATIONS_LISTED})\n)\n\
+             WHERE EXISTS (SELECT 1 FROM v);"
+        ),
+        "DROP TABLE temp.ggs_fk_guard;".to_string(),
+    ]
+}
+
+/// Reads the message raised by [`sqlite_foreign_key_guard`]: the number of violating rows and
+/// the first of them, listed. `None` for any other message.
+pub fn sqlite_foreign_key_violations(message: &str) -> Option<(usize, &str)> {
+    let at = message.find(SQLITE_FOREIGN_KEY_VIOLATION)?;
+    let rest = message[at + SQLITE_FOREIGN_KEY_VIOLATION.len()..].strip_prefix('|')?;
+    let (count, rows) = rest.split_once('|')?;
+    Some((count.trim().parse().ok()?, rows.trim()))
+}
+
 pub mod ansi {
     use super::*;
     use std::collections::{HashMap, HashSet};
@@ -870,6 +952,12 @@ pub mod ansi {
         for (column, before) in modified.columns.iter().zip(&sources) {
             let Some(before) = *before else {
                 g.append_add_column(dialect, &mut statements, &mut limitations, modified, column);
+                // A new column's comment goes through the same statements as on creation.
+                if !is_blank(column.comment.as_deref()) {
+                    let mut only = modified.clone();
+                    only.columns = vec![column.clone()];
+                    g.append_comments(dialect, &mut statements, &mut limitations, &only);
+                }
                 continue;
             };
 
@@ -886,6 +974,7 @@ pub mod ansi {
                 );
             }
 
+            let restated_from = statements.len();
             if !columns_match(before, column) {
                 // A computed column is redefined with its expression or not at all; changed like
                 // an ordinary column, engines refuse or turn it into one.
@@ -921,10 +1010,14 @@ pub mod ansi {
                     let (statements_before, limitations_before) =
                         (statements.len(), limitations.len());
                     if is_blank(column.comment.as_deref()) {
-                        limitations.push(DdlLimitation::new(
-                            "Ddl_CommentRemovalUnsupported",
-                            &[&column.name],
-                        ));
+                        g.append_comment_removal(
+                            dialect,
+                            &mut statements,
+                            &mut limitations,
+                            modified,
+                            before,
+                            column,
+                        );
                     } else {
                         g.append_comments(dialect, &mut statements, &mut limitations, &only);
                         if statements.len() == statements_before
@@ -944,10 +1037,16 @@ pub mod ansi {
             }
 
             if identities_differ(before, column) {
-                limitations.push(DdlLimitation::new(
-                    "Ddl_IdentityChangeUnsupported",
-                    &[&column.name],
-                ));
+                let restated = statements.len() > restated_from;
+                g.append_identity_change(
+                    dialect,
+                    &mut statements,
+                    &mut limitations,
+                    modified,
+                    before,
+                    column,
+                    restated,
+                );
             }
         }
 
@@ -1514,10 +1613,7 @@ pub mod ansi {
             statements.push(format!("{view};"));
         }
         if sqlite_foreign_keys {
-            statements.push(format!(
-                "PRAGMA foreign_key_check({});",
-                dialect.quote_identifier(&modified.name)
-            ));
+            statements.extend(super::sqlite_foreign_key_guard(&modified.name));
         }
         statements.push("COMMIT;".to_string());
         if switch_foreign_keys {
@@ -1665,6 +1761,42 @@ pub mod ansi {
         // because the catalogue readers do not report it yet. Saying so is better than emitting
         // a statement with a guessed name in it.
         limitations.push(DdlLimitation::new("Ddl_PrimaryKeyChangeUnsupported", &[]));
+    }
+
+    /// `COMMENT ON COLUMN <table>.<column> IS <value>;`, the standard statement the engines with
+    /// separate comment statements share. `value` is already SQL: a literal, `NULL` or `''`.
+    pub fn comment_on_column_statement<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        column: &str,
+        value: &str,
+    ) -> String {
+        format!(
+            "COMMENT ON COLUMN {}.{} IS {value};",
+            g.qualified_name(dialect, table),
+            dialect.quote_identifier(column)
+        )
+    }
+
+    /// One `COMMENT ON COLUMN` statement for every column of `table` that has a comment.
+    pub fn append_comment_on_column_statements<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        table: &TableDefinition,
+    ) {
+        for column in &table.columns {
+            if let Some(comment) = column.comment.as_deref().filter(|c| !c.trim().is_empty()) {
+                statements.push(comment_on_column_statement(
+                    g,
+                    dialect,
+                    table,
+                    &column.name,
+                    &dialect.escape_literal(comment),
+                ));
+            }
+        }
     }
 
     pub fn append_comments<G: DdlGenerator + ?Sized>(

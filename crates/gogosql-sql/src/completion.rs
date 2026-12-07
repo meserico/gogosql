@@ -230,22 +230,47 @@ fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$' | '#')
 }
 
+/// The statement the caret is in. Only a semicolon outside strings, quoted names and comments
+/// ends one.
 fn statement_around(text: &str, caret: usize) -> &str {
-    // Searched backwards from caret - 1 inclusive.
-    // Only a semicolon outside strings, quoted names and comments ends a statement.
-    let mut start = 0;
-    let mut end = text.len();
-    for token in tokenize(text, None) {
-        if token.kind == TokenKind::Punctuation && token.text == ";" {
-            if token.start < caret {
-                start = token.start + 1;
-            } else {
-                end = token.start;
-                break;
-            }
-        }
-    }
+    let semicolons = semicolons(text);
+    // The first semicolon at or after the caret ends the statement; the one before starts it.
+    let after = semicolons.partition_point(|&at| at < caret);
+    let start = after.checked_sub(1).map_or(0, |k| semicolons[k] + 1);
+    let end = semicolons.get(after).copied().unwrap_or(text.len());
     &text[start.min(end)..end]
+}
+
+/// The offsets of the statement-ending semicolons of `text`, cached for the last buffer seen:
+/// completion asks on every keystroke, and re-tokenizing a multi-megabyte script each time
+/// costs far more than hashing it to recognise it.
+/// The last buffer's hash and length, and its semicolons.
+type SemicolonCache = Option<(u64, usize, std::rc::Rc<[usize]>)>;
+
+fn semicolons(text: &str) -> std::rc::Rc<[usize]> {
+    use std::hash::{Hash, Hasher};
+    thread_local! {
+        static LAST: std::cell::RefCell<SemicolonCache> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    let key = hasher.finish();
+    LAST.with(|last| {
+        if let Some((k, len, found)) = &*last.borrow()
+            && *k == key
+            && *len == text.len()
+        {
+            return found.clone();
+        }
+        let found: std::rc::Rc<[usize]> = tokenize(text, None)
+            .into_iter()
+            .filter(|t| t.kind == TokenKind::Punctuation && t.text == ";")
+            .map(|t| t.start)
+            .collect();
+        *last.borrow_mut() = Some((key, text.len(), found.clone()));
+        found
+    })
 }
 
 #[cfg(test)]

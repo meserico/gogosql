@@ -119,6 +119,7 @@ fn cursor_load_more() {
         "INSERT INTO it.cursor_rows SELECT g, 'v' || g FROM generate_series(1, 30) g",
     );
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: s
             .dialect()
             .split("SELECT * FROM it.cursor_rows ORDER BY id"),
@@ -681,4 +682,12 @@ fn admin_server_properties_views() {
     let mut failures = Failures::default();
     server_properties(&s, &mut failures);
     failures.assert_none("PostgreSQL server properties");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn table_designer_column_comment() {
+    let s = session();
+    table(&s, "commented");
+    designer_column_comment(&s, &node(&s, "commented"));
 }

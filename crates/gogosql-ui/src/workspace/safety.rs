@@ -58,25 +58,63 @@ fn words_only(sql: &str) -> String {
     out
 }
 
-/// Whether a statement is an UPDATE or DELETE that touches every row (no WHERE at all).
+/// The words of a text outside any parentheses, in order.
+fn top_level_words(text: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, c) in text.char_indices() {
+        let word_char = c.is_alphanumeric() || c == '_';
+        if word_char {
+            if start.is_none() && depth == 0 {
+                start = Some(i);
+            }
+            continue;
+        }
+        if let Some(s) = start.take() {
+            words.push(&text[s..i]);
+        }
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        words.push(&text[s..]);
+    }
+    words
+}
+
+/// Whether a statement is an UPDATE or DELETE that touches every row (no WHERE of its own).
+/// Behind a CTE list (`WITH x AS (...) DELETE ...`) the main verb is the first statement verb
+/// outside the CTE bodies, and only a WHERE outside parentheses counts: a WHERE inside a CTE
+/// or a sub-query does not bound the write, and `FOR UPDATE` on a read is not a write.
 pub fn is_unbounded_write(sql: &str) -> bool {
     let text = words_only(sql);
-    let mut words = text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .filter(|w| !w.is_empty());
-    // A CTE in front (WITH x AS (...) DELETE ...): the main verb is the first UPDATE/DELETE.
-    let first = words.next().unwrap_or("");
-    let verb_is_write = matches!(first, "UPDATE" | "DELETE")
-        || (first == "WITH"
-            && text
-                .split_whitespace()
-                .any(|w| w == "UPDATE" || w == "DELETE"));
-    if !verb_is_write {
+    let words = top_level_words(&text);
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let verb_at = if *first == "WITH" {
+        words.iter().position(|w| {
+            matches!(
+                *w,
+                "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "VALUES"
+            )
+        })
+    } else {
+        Some(0)
+    };
+    let Some(verb_at) = verb_at else {
+        return false;
+    };
+    if !matches!(words[verb_at], "UPDATE" | "DELETE") {
         return false;
     }
-    !text
-        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .any(|w| w == "WHERE" || w == "CURRENT")
+    !words[verb_at..]
+        .iter()
+        .any(|w| *w == "WHERE" || *w == "CURRENT")
 }
 
 /// The one-based lines of the unbounded writes of a script, for the warning while typing.
@@ -97,9 +135,23 @@ fn is_write(kind: StatementKind) -> bool {
 
 const BYPASS: &str = "gogosql_safety_bypass";
 
-/// Lets the next run through without asking (the user accepted the confirmation).
-pub fn approve_next_run(ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(BYPASS), true));
+/// What a confirmation approved: the session and the exact statements. A run that does not
+/// match (another connection, other text) is never let through by it.
+pub fn approval_key(session: &Session, statements: &[StatementInfo], scope: ExecuteScope) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    session.id().hash(&mut h);
+    std::mem::discriminant(&scope).hash(&mut h);
+    for s in statements {
+        s.text.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Lets the run with this [`approval_key`] through without asking (the user accepted the
+/// confirmation). Any other run consumes it without being let through.
+pub fn approve_next_run(ctx: &egui::Context, key: u64) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(BYPASS), key));
 }
 
 /// Checks a run against the connection's rules. Returns `false` when the run must not start now:
@@ -112,10 +164,11 @@ pub fn approve(
     scope: ExecuteScope,
     rerun: AppCommand,
 ) -> bool {
+    let key = approval_key(session, statements, scope);
     let bypass = state
         .ctx
-        .data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(BYPASS)))
-        .unwrap_or(false);
+        .data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(BYPASS)))
+        == Some(key);
     let descriptor = session.descriptor();
     let rules = rules(state, descriptor);
     let refuse = |state: &AppState, key: &str| {
@@ -194,7 +247,7 @@ pub fn approve(
         message,
         t("Execution_RunAnyway"),
         vec![
-            crate::workspace::wb(crate::workspace::WorkbenchCommand::ApproveNextRun(scope)),
+            crate::workspace::wb(crate::workspace::WorkbenchCommand::ApproveNextRun(key)),
             rerun,
         ],
     );
@@ -218,5 +271,15 @@ mod tests {
         assert!(!u("UPDATE t SET a = 'where' WHERE id = 1"));
         assert!(!u("SELECT * FROM t"));
         assert!(!u("DELETE FROM t WHERE CURRENT OF c"));
+        // A read behind a CTE that locks its rows is not a write.
+        assert!(!u(
+            "WITH x AS (SELECT id FROM t) SELECT * FROM x FOR UPDATE"
+        ));
+        // A WHERE inside the CTE does not bound the DELETE.
+        assert!(u("WITH x AS (SELECT id FROM t WHERE a = 1) DELETE FROM t"));
+        assert!(!u(
+            "WITH x AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM x)"
+        ));
+        assert!(u("UPDATE t SET a = (SELECT b FROM s WHERE s.id = 1)"));
     }
 }

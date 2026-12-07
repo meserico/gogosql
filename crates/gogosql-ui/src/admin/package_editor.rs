@@ -80,9 +80,6 @@ impl PackageEditor {
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
-        let qualified = session
-            .dialect()
-            .qualified_name(self.schema.as_deref(), self.name.trim());
         self.error = None;
         self.loading = Some(state.spawn(descriptor, move |_, _| -> GgsResult<Source> {
             let (_, rows) = session.with_connection(|c| c.query(&sql, &[]))?;
@@ -111,7 +108,6 @@ impl PackageEditor {
                     format!("CREATE OR REPLACE {}", text.trim_end())
                 }
             };
-            let _ = qualified;
             Ok((wrap(spec), wrap(body)))
         }));
     }
@@ -128,19 +124,32 @@ impl PackageEditor {
         let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
             .category(BackgroundTaskCategory::Ddl)
             .owner(session.id().to_string());
+        let body_skipped = t("Package_BodySkipped");
+        let errors_header = t("Package_CompileErrors");
         self.log.clear();
         self.compiling = Some(state.spawn(descriptor, move |_, _| {
             let mut log = Vec::new();
             session.with_connection(|c| {
-                for part in &parts {
+                for (index, part) in parts.iter().enumerate() {
                     // PL/SQL is sent whole: the trailing semicolon belongs to the unit.
                     match c.execute(part, &[]) {
                         Ok(_) => log.push(format!("✓ {}", part.lines().next().unwrap_or(""))),
-                        Err(e) => log.push(format!("✗ {e}")),
+                        Err(e) => {
+                            log.push(format!("✗ {e}"));
+                            // The body depends on the specification: compiling it after a
+                            // failure only adds a confusing dependent error.
+                            if index + 1 < parts.len() {
+                                log.push(format!("✗ {body_skipped}"));
+                            }
+                            break;
+                        }
                     }
                 }
                 if let Some(sql) = &errors_sql {
                     let (_, rows) = c.query(sql, &[])?;
+                    if !rows.is_empty() {
+                        log.push(errors_header);
+                    }
                     for row in rows {
                         let cells: Vec<String> = row
                             .iter()

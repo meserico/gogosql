@@ -717,10 +717,8 @@ impl ExportWizard {
         };
         let notification = match outcome {
             ExportOutcome::One(result) => {
-                if self.model.copy_to_clipboard
-                    && let Ok(text) = std::fs::read_to_string(&result.destination_path)
-                {
-                    state.ctx.copy_text(text);
+                if self.model.copy_to_clipboard {
+                    copy_file_to_clipboard(state, result.destination_path.clone());
                 }
                 Notification::new("Transfer_ExportDone", NotificationSeverity::Success)
                     .message(
@@ -1676,6 +1674,30 @@ impl Overlay for ExportWizard {
         }
         true
     }
+}
+
+/// The largest export copied to the clipboard: past it the task fails with a coded
+/// "larger than" error instead of doubling a huge file in memory.
+pub const CLIPBOARD_LIMIT: u64 = 32 * 1024 * 1024;
+
+/// Copies a finished export to the clipboard from a background task, so reading the file
+/// never stalls a frame; a file over [`CLIPBOARD_LIMIT`] is refused and reported by the task
+/// service.
+fn copy_file_to_clipboard(state: &AppState, path: std::path::PathBuf) {
+    let ctx = state.ctx.clone();
+    let descriptor =
+        BackgroundTaskDescriptor::new("Task_ReadingFile").category(BackgroundTaskCategory::Export);
+    // The handle is not kept: the work ends by itself and its failure is reported once.
+    let _ = state.spawn(descriptor, move |_, _| {
+        let bytes = crate::results::file_io::read_limited(&path, CLIPBOARD_LIMIT)?;
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        };
+        ctx.copy_text(text);
+        ctx.request_repaint();
+        Ok(())
+    });
 }
 
 #[cfg(test)]

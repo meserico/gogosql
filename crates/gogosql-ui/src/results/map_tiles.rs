@@ -217,12 +217,21 @@ fn tile(ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
     None
 }
 
+/// The host of a tile URL, the only part of it written to the log: user templates often carry
+/// an API key in the path or the query.
+fn tile_host(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    // Credentials written before the host (`user:key@host`) are left out too.
+    host.rsplit('@').next().unwrap_or(host)
+}
+
 fn fetch(url: &str) -> Option<egui::ColorImage> {
     let mut response = agent()
         .get(url)
         .header("User-Agent", concat!("GoGoSql/", env!("CARGO_PKG_VERSION")))
         .call()
-        .map_err(|e| tracing::debug!("map tile {url}: {e}"))
+        .map_err(|e| tracing::debug!("map tile from {}: {e}", tile_host(url)))
         .ok()?;
     let bytes = response
         .body_mut()
@@ -236,6 +245,18 @@ fn fetch(url: &str) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_host_of_a_tile_url_is_logged() {
+        assert_eq!(
+            tile_host("https://k:secret@tiles.example.com/1/2/3.png?apikey=abc"),
+            "tiles.example.com"
+        );
+        assert_eq!(
+            tile_host("tiles.example.com/1/2/3.png"),
+            "tiles.example.com"
+        );
+    }
 
     #[test]
     fn mercator_and_urls() {

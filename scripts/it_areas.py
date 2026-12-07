@@ -94,7 +94,7 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-data/src/connection_setup.rs", ["connect"]),
     ("crates/gogosql-data/src/identity.rs", ["data_edit"]),
     ("crates/gogosql-data/src/writer.rs", ["data_edit"]),
-    ("crates/gogosql-data/src/information_schema.rs", ["metadata", "schema_compare"]),
+    ("crates/gogosql-data/src/information_schema.rs", ["metadata", "ddl", "schema_compare"]),
     ("crates/gogosql-data/src/scripting.rs", ["admin", "schema_compare"]),
     ("crates/gogosql-data/src/admin.rs", ["admin"]),
     ("crates/gogosql-data/src/jobs.rs", ["admin"]),

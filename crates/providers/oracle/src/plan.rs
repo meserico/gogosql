@@ -167,6 +167,16 @@ impl PlanReader for OraclePlanReader {
         }
         let cancel = limits.cancel;
         let opts = limits.options();
+        // The session's own setting, put back afterwards (TYPICAL when it cannot be read).
+        let previous_level = conn
+            .query_strings(
+                "SELECT value FROM v$parameter WHERE name = 'statistics_level'",
+                &[],
+            )
+            .ok()
+            .and_then(|v| v.into_iter().next())
+            .filter(|v| ["ALL", "TYPICAL", "BASIC"].contains(&v.to_ascii_uppercase().as_str()))
+            .unwrap_or_else(|| "TYPICAL".to_string());
         conn.run(
             "ALTER SESSION SET statistics_level = ALL",
             &[],
@@ -222,7 +232,7 @@ impl PlanReader for OraclePlanReader {
             .unwrap_or_default();
         // Restored even after Stop: the setting is this reader's, not the user's statement.
         if let Err(error) = conn.run(
-            "ALTER SESSION SET statistics_level = TYPICAL",
+            &format!("ALTER SESSION SET statistics_level = {previous_level}"),
             &[],
             &CommandOptions::default(),
             &CancellationToken::none(),

@@ -696,3 +696,132 @@ fn lock_blocker_is_ended_from_locks() {
         "the holder's session is gone"
     );
 }
+
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn table_designer_column_comment() {
+    let s = session();
+    table(&s, "commented");
+    designer_column_comment(&s, &node(&s, "commented"));
+}
+
+/// A select list whose last line ends in a `--` comment: the ROWID appended as the key must
+/// not land inside the comment, and the grid saves through it.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn grid_edit_rowid_after_a_line_comment() {
+    let s = session();
+    try_raw(&s, "DROP TABLE nokey_note PURGE");
+    exec_raw(
+        &s,
+        "CREATE TABLE nokey_note (id NUMBER(10), name VARCHAR2(50), qty NUMBER(10))",
+    );
+    for (id, n) in [(1, "one"), (2, "two"), (3, "three")] {
+        exec_raw(
+            &s,
+            &format!("INSERT INTO nokey_note VALUES ({id}, '{n}', {id})"),
+        );
+    }
+    let _ = s.with_connection(|c| c.commit());
+    let select = "SELECT id, name, qty -- every column\nFROM nokey_note ORDER BY id";
+    let rs = result_set(&s, select);
+    assert!(rs.identity.is_editable(), "{:?}", rs.identity);
+    assert_eq!(rs.columns.last().map(|c| c.name.as_str()), Some("ROWID"));
+    assert!(rs.columns[3].hidden, "{:?}", rs.columns);
+    assert_eq!(rs.rows.rows.len(), 3);
+    data_editor(&s, select, "nokey_note", 13);
+}
+
+/// Oracle has no implicit transaction of its own, but manual-commit mode leaves the user's
+/// UPDATE pending: an MCP read, which brackets itself in `SET TRANSACTION READ ONLY` ... `ROLLBACK`,
+/// would roll the user's work back, so it is refused until the user ends the transaction.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn mcp_read_waits_for_a_pending_transaction() {
+    use gogosql_abstractions::{CancellationToken, McpMode};
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let s = session();
+    let t = table(&s, "mcp_pending");
+    let read = |s: &Session| {
+        run_checked(
+            s,
+            &format!("SELECT name FROM {t} WHERE id = 1"),
+            McpGrant {
+                powers: McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    s.set_auto_commit(false).expect("manual commit");
+    run(&s, &format!("UPDATE {t} SET name = 'pending' WHERE id = 1"));
+    assert!(s.in_transaction());
+    let refused = read(&s).unwrap_err();
+    assert!(refused.contains("transaction is open"), "{refused}");
+    assert_eq!(
+        rows(&s, &format!("SELECT name FROM {t} WHERE id = 1")),
+        vec![vec![Some("pending".to_string())]],
+        "the refused read must leave the user's work alone"
+    );
+    s.rollback().expect("rollback");
+    s.set_auto_commit(true).expect("auto commit");
+    assert!(!s.in_transaction());
+    let read_rows = read(&s).expect("a read once the transaction is over");
+    assert!(!read_rows.is_empty());
+    assert!(!s.in_transaction(), "the read's own transaction is over");
+    let names = rows(&s, &format!("SELECT name FROM {t} WHERE id = 1"));
+    assert_eq!(names[0][0].as_deref(), Some("one"));
+}
+
+/// Connecting by instance SID instead of a service name: the container's SID is `FREE`.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn connect_by_sid() {
+    let s = open(
+        provider(),
+        &[
+            ("Host", env("GOGOSQL_IT_ORACLE_HOST", "127.0.0.1")),
+            ("Port", env("GOGOSQL_IT_ORACLE_PORT", "51521")),
+            ("ConnectionType", "Sid".to_string()),
+            ("ServiceName", env("GOGOSQL_IT_ORACLE_SID", "FREE")),
+            ("Username", "system".to_string()),
+            (
+                "Password",
+                env("GOGOSQL_IT_ORACLE_SYSTEM_PASSWORD", "GoGoSql2026"),
+            ),
+        ],
+    );
+    assert_eq!(
+        rows(&s, "SELECT 1 FROM dual"),
+        vec![vec![Some("1".to_string())]]
+    );
+    s.close();
+}
+
+/// An empty service name is sent as `SERVICE_NAME=`: the listener hands the connection to its
+/// default service, which the container's listener has.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn connect_with_an_empty_service_name() {
+    let s = open(
+        provider(),
+        &[
+            ("Host", env("GOGOSQL_IT_ORACLE_HOST", "127.0.0.1")),
+            ("Port", env("GOGOSQL_IT_ORACLE_PORT", "51521")),
+            ("ConnectionType", "ServiceName".to_string()),
+            ("ServiceName", String::new()),
+            ("Username", "system".to_string()),
+            (
+                "Password",
+                env("GOGOSQL_IT_ORACLE_SYSTEM_PASSWORD", "GoGoSql2026"),
+            ),
+        ],
+    );
+    assert_eq!(
+        rows(&s, "SELECT 1 FROM dual"),
+        vec![vec![Some("1".to_string())]]
+    );
+    s.close();
+}

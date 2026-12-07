@@ -38,7 +38,11 @@ a chart or one value.
     missing indexes, cache hit ratio, long-running queries, blocking, waits, index fragmentation,
     tables needing vacuum, top statements.
   - "My reports": New report / Edit report with Name, Folder, the SQL, and "Show as" Table,
-    Chart (with a chart directive) or One value.
+    Chart (with a chart directive) or One value. New report always adds a report; Edit report
+    on a built-in report saves a copy among your reports. A name already used by another of
+    your reports is refused ("A report named … already exists"). Delete is offered only when
+    editing one of your saved reports. Renaming a report keeps its remembered parameter values.
+  - Built-in report names and folders follow the interface language.
   - Parameters: a report's SQL can hold `:name`, `?`, `&name` or `${name}`. Running it opens
     "Parameters of <report>", one row per parameter with its value and its kind (Text, Number,
     Raw SQL, NULL); Run replaces them and runs the report. The values are remembered per report
@@ -53,7 +57,8 @@ a chart or one value.
 
 A canvas of tiles, each running a query and showing a chart, a small table or one value.
 
-- **Where:** Database > New dashboard; saved dashboards reopen from the Reports page.
+- **Where:** Database > New dashboard; saved dashboards reopen from the Reports page (Open
+  dashboard lists the dashboards folder each time the menu opens).
 - **How:**
   - Add tile / Edit tile / Remove tile; each tile has a title, SQL, a view, a Connection (its own
     or the dashboard's) and can be Full width.
@@ -66,7 +71,10 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
     `${name}` or `:name`; choosing another value runs again every tile that names it. A tile
     whose variable has no value says "Choose a value for <name>". The pencil and the cross beside
     a drop-down edit or remove the variable; the choice made is saved with the dashboard.
-- **Notes:** dashboards are saved as JSON files in the profile's `dashboards` folder.
+- **Notes:** dashboards are saved as JSON files in the profile's `dashboards` folder. The
+  first save names the file after the dashboard (letters, digits, `-` and `_`; `dashboard`
+  when nothing is left) and never replaces another dashboard's file: a taken name gets a
+  numeric suffix (`Sales_2026_2.json`).
 
 ## Monitors across connections
 

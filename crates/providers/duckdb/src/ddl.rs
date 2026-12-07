@@ -235,6 +235,36 @@ impl DdlGenerator for DuckDbDdlGenerator {
         }
     }
 
+    /// DuckDB removes a column comment by setting it to NULL.
+    fn append_comment_removal(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        _before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        statements.push(ansi::comment_on_column_statement(
+            self,
+            dialect,
+            table,
+            &after.name,
+            "NULL",
+        ));
+    }
+
+    /// DuckDB has the standard `COMMENT ON COLUMN` statement.
+    fn append_comments(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        ansi::append_comment_on_column_statements(self, dialect, statements, table);
+    }
+
     /// The numbering is the column's default here, so the clause itself says nothing.
     fn identity_clause(&self, _dialect: &dyn Dialect, _identity: &ColumnIdentity) -> String {
         String::new()

@@ -1,7 +1,7 @@
 //! "Copy as…" for grid rows: TSV (what spreadsheets paste), CSV, JSON, a Markdown table and SQL
-//! INSERT statements. `gogosql-transfer` was still a stub when the grid was written, so the
-//! clipboard formats live here; they are small, pure and tested, and the export wizard (phase 2)
-//! uses the transfer formats for files.
+//! INSERT statements. "Copy as" goes through the transfer formats first, so the clipboard
+//! matches an export; these small formats write plain Ctrl+C (bare cells, which the transfer
+//! formats cannot write) and stand in when a transfer format fails.
 
 use gogosql_abstractions::{ResultColumn, Value};
 use gogosql_sql::Dialect;

@@ -19,6 +19,8 @@ struct State {
     unread: usize,
     /// Entries posted since the last [`NotificationService::drain_new`], oldest first.
     fresh: VecDeque<NotificationEntry>,
+    /// The history shared with readers, built on first read after a change.
+    snapshot: Option<Arc<[NotificationEntry]>>,
 }
 
 /// Keeps every notification, newest first, up to a capacity; the UI reads snapshots and shows
@@ -94,6 +96,23 @@ impl NotificationService {
         self.state.lock().entries.iter().cloned().collect()
     }
 
+    /// The history, newest first, shared: built once per change, so a panel drawn every frame
+    /// costs one reference count, not a copy of every entry.
+    pub fn snapshot(&self) -> Arc<[NotificationEntry]> {
+        let mut state = self.state.lock();
+        if let Some(snapshot) = &state.snapshot {
+            return snapshot.clone();
+        }
+        let snapshot: Arc<[NotificationEntry]> = state.entries.iter().cloned().collect();
+        state.snapshot = Some(snapshot.clone());
+        snapshot
+    }
+
+    /// Whether the history holds nothing.
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().entries.is_empty()
+    }
+
     pub fn unread_count(&self) -> usize {
         self.state.lock().unread
     }
@@ -148,6 +167,7 @@ impl NotificationService {
     }
 
     fn changed(&self) {
+        self.state.lock().snapshot = None;
         self.version.fetch_add(1, Ordering::SeqCst);
         let waker = self.waker.lock().clone();
         if let Some(waker) = waker {
@@ -191,9 +211,13 @@ mod tests {
         let service = service(500);
         let entry = service.notify(notification("Notification_Error"));
         service.notify(notification("Other"));
+        let before = service.snapshot();
+        assert!(std::sync::Arc::ptr_eq(&before, &service.snapshot()));
         service.mark_as_read(entry.id);
         service.mark_as_read(entry.id);
         assert_eq!(service.unread_count(), 1);
+        assert!(!before.iter().any(|e| e.is_read));
+        assert!(service.snapshot().iter().any(|e| e.is_read));
         assert!(
             service
                 .history()
@@ -220,6 +244,8 @@ mod tests {
         service.notify(notification("A"));
         service.clear();
         assert!(service.history().is_empty());
+        assert!(service.is_empty());
+        assert!(service.snapshot().is_empty());
         assert_eq!(service.unread_count(), 0);
     }
 

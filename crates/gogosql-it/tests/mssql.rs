@@ -720,3 +720,11 @@ fn admin_server_properties_views() {
     server_properties(&s, &mut failures);
     failures.assert_none("SQL Server server properties");
 }
+
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn table_designer_column_comment() {
+    let s = session();
+    table(&s, "commented");
+    designer_column_comment(&s, &node(&s, "commented"));
+}

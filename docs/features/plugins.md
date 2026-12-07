@@ -52,8 +52,11 @@ The first time a plugin with the `query` permission runs on a connection, GoGoSq
 explicit acknowledgement. The answer is remembered for that plugin and connection;
 **Connections it may query** in the plugin's entry lists them, and **Revoke** asks again next time.
 
-Queries from a plugin run with the connection's own rights, and the app's safety confirmations do
-not apply to them: allow only plugins you trust, on connections where that is acceptable.
+A plugin can only read. Its SQL is classified the way the MCP server classifies it, and anything
+that is not a read (an INSERT, a DROP, a procedure call) is refused, on every connection; reads
+run in a read-only transaction that is rolled back, so a function cannot write either. On a
+connection whose safety rules **Block scripts**, a text with several statements is refused. At
+most 100 000 rows are fetched, and the result grids you have open on the connection stay open.
 
 ## Limits
 

@@ -294,3 +294,44 @@ fn transfer_and_compare_use_the_app_engines() {
     );
     assert!(!cmp["syncScript"].as_array().unwrap().is_empty());
 }
+
+#[test]
+fn export_query_streams_reads_and_refuses_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::Administrator);
+    let a = &h.sessions[0];
+    raw(a, "INSERT INTO t VALUES (1, 'x,y', 1.5), (2, NULL, 2.0)");
+    let path = dir.path().join("out.csv");
+    let done = call(
+        &h,
+        "export_query",
+        json!({"connection": "a", "sql": "SELECT id, name FROM t ORDER BY id",
+               "path": path.display().to_string()}),
+    )
+    .unwrap();
+    assert_eq!(done["rows"], 2, "{done}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("\"x,y\""), "{text}");
+    let e = call(
+        &h,
+        "export_query",
+        json!({"connection": "a", "sql": "DELETE FROM t",
+               "path": path.display().to_string()}),
+    )
+    .unwrap_err();
+    assert!(e.contains("only exports reads"), "{e}");
+    assert_eq!(count(a, "SELECT count(*) FROM t"), "2");
+}
+
+#[test]
+fn run_query_refuses_huge_offsets() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadOnly);
+    let e = call(
+        &h,
+        "run_query",
+        json!({"connection": "a", "sql": "SELECT 1", "offset": u64::MAX}),
+    )
+    .unwrap_err();
+    assert!(e.contains("offset"), "{e}");
+}

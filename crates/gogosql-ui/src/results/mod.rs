@@ -180,7 +180,6 @@ impl ResultsPane {
         self.tabs.is_empty()
     }
 
-    /// Drops every tab that is not pinned; a new run starts its numbering again.
     /// Closes every cursor the grids keep open (the editor is closing).
     pub fn close_cursors(&self, state: &AppState) {
         for tab in &self.tabs {
@@ -188,6 +187,7 @@ impl ResultsPane {
         }
     }
 
+    /// Drops every tab that is not pinned; a new run starts its numbering again.
     pub fn clear_unpinned(&mut self) {
         self.tabs.retain(|t| t.pinned);
         self.next_number = self
@@ -537,22 +537,23 @@ impl ResultsPane {
                                     self.selected = Some(tab.id);
                                 }
                                 if matches!(tab.content, ResultContent::Grid(_)) {
-                                    let others: Vec<(u64, String)> = grid_list
-                                        .iter()
-                                        .filter(|(id, _)| *id != tab.id)
-                                        .cloned()
-                                        .collect();
                                     let this = tab.id;
+                                    // Borrowed, and only walked while the menu is open.
+                                    let grid_list = &grid_list;
                                     let menu = |ui: &mut Ui| {
                                         ui.label(
                                             RichText::new(t("Compare_With"))
                                                 .color(p.muted)
                                                 .size(12.0),
                                         );
-                                        if others.is_empty() {
+                                        let mut others = grid_list
+                                            .iter()
+                                            .filter(|(id, _)| *id != this)
+                                            .peekable();
+                                        if others.peek().is_none() {
                                             ui.label(t("Compare_NoOther"));
                                         }
-                                        for (id, title) in &others {
+                                        for (id, title) in others {
                                             if ui.button(title).clicked() {
                                                 compare_request = Some((this, *id));
                                                 ui.close();

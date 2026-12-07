@@ -12,6 +12,7 @@ use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use gogosql_abstractions::{ExecutionPlan, ExecutionPlanNode};
 use parking_lot::Mutex;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -24,10 +25,13 @@ enum Mode {
 }
 
 /// Plans pinned for comparison, shared by every result pane: (label, plan).
-static PINNED: Mutex<Vec<(String, ExecutionPlan)>> = Mutex::new(Vec::new());
+/// Shared, so pinning and reading the list never copy a plan (nor its native document).
+static PINNED: Mutex<Vec<(String, Arc<ExecutionPlan>)>> = Mutex::new(Vec::new());
 
 pub struct PlanView {
-    pub plan: ExecutionPlan,
+    pub plan: Arc<ExecutionPlan>,
+    /// The diagram's and the flame graph's layout, made once: the plan never changes.
+    layout: Option<plan_graph::PlanLayout>,
     pub statement: String,
     mode: Mode,
     zoom: f32,
@@ -75,7 +79,8 @@ impl PlanView {
             Mode::Text
         };
         Self {
-            plan,
+            plan: Arc::new(plan),
+            layout: None,
             statement,
             mode,
             zoom: 1.0,
@@ -178,7 +183,7 @@ impl PlanView {
                         .take(60)
                         .collect();
                     let mut pinned = PINNED.lock();
-                    pinned.push((label, self.plan.clone()));
+                    pinned.push((label, Arc::clone(&self.plan)));
                     if pinned.len() > 10 {
                         pinned.remove(0);
                     }
@@ -210,9 +215,17 @@ impl PlanView {
             Mode::Table => self.table(ui),
             Mode::Diagram => {
                 self.diagram_bar(ui, p);
-                plan_graph::diagram(ui, &self.plan, &mut self.zoom, self.heavy);
+                let layout = self
+                    .layout
+                    .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+                plan_graph::diagram(ui, &self.plan, layout, &mut self.zoom, self.heavy);
             }
-            Mode::Flame => plan_graph::flame(ui, &self.plan),
+            Mode::Flame => {
+                let layout = self
+                    .layout
+                    .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+                plan_graph::flame(ui, &self.plan, layout);
+            }
             Mode::Compare => self.compare(ui),
             Mode::Tree | Mode::Text => {
                 egui::ScrollArea::both()
@@ -247,7 +260,10 @@ impl PlanView {
         if let Some(answer) = self.svg_dialog.as_ref().and_then(|d| d.poll()) {
             self.svg_dialog = None;
             if let Some(path) = answer {
-                let svg = plan_graph::to_svg(&self.plan, p, self.heavy);
+                let layout = self
+                    .layout
+                    .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+                let svg = plan_graph::to_svg(&self.plan, layout, p, self.heavy);
                 let (tx, rx) = std::sync::mpsc::channel();
                 let ctx = ui.ctx().clone();
                 std::thread::spawn(move || {
@@ -431,6 +447,7 @@ impl PlanView {
 
     fn compare(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
+        // The list of shared plans is copied (cheap) so the lock is not held while drawing.
         let pinned = PINNED.lock().clone();
         if pinned.is_empty() {
             return;
@@ -494,7 +511,7 @@ impl PlanView {
             });
         ui.separator();
         ui.columns(2, |cols| {
-            for (ui, plan) in cols.iter_mut().zip([other, &self.plan]) {
+            for (ui, plan) in cols.iter_mut().zip([other.as_ref(), self.plan.as_ref()]) {
                 egui::ScrollArea::both()
                     .id_salt(ui.scope_id().with("cmp"))
                     .auto_shrink([false, false])

@@ -46,6 +46,7 @@ pub fn open(provider: Arc<dyn DatabaseProvider>, parameters: &[(&str, String)]) 
 pub fn execute(session: &Session, sql: &str) -> Vec<StatementResult> {
     let statements = session.dialect().split(sql);
     let request = ExecutionRequest {
+        repeats: Vec::new(),
         statements,
         options: ExecutionOptions {
             stop_on_error: true,
@@ -601,6 +602,7 @@ pub fn scenario_cursor_load_more(
     reads_keep_cursor: bool,
 ) {
     let request = |sql: &str| ExecutionRequest {
+        repeats: Vec::new(),
         statements: session.dialect().split(sql),
         options: ExecutionOptions {
             max_rows: 10,
@@ -744,6 +746,7 @@ pub fn save_trigger(
         })
         .collect();
     let request = ExecutionRequest {
+        repeats: Vec::new(),
         statements,
         options: ExecutionOptions {
             stop_on_error: true,
@@ -1163,4 +1166,66 @@ pub fn scenario_explain(session: &Session, sql: &str) {
     session
         .explain(sql, &none, 30)
         .expect("the connection still explains after a stop");
+}
+
+/// Table designer: gives the `name` column of `node` a comment, saves, reads it back from the
+/// catalogue, then clears it the same way. The table needs a `name` column (see each engine's
+/// `table`).
+pub fn designer_column_comment(session: &Session, node: &MetadataNode) {
+    let read = || {
+        session.invalidate(None);
+        session
+            .table_definition(node)
+            .expect("table definition")
+            .expect("a definition")
+    };
+    let name_of = |d: &gogosql_abstractions::TableDefinition| {
+        d.columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case("name"))
+            .expect("a name column")
+    };
+    let dialect = session.dialect();
+    let save = |before: &gogosql_abstractions::TableDefinition,
+                after: &gogosql_abstractions::TableDefinition| {
+        let script = dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), before, after);
+        assert!(
+            script.limitations.is_empty(),
+            "limitations: {:?}",
+            script.limitations
+        );
+        assert!(script.has_statements(), "no statements for the comment");
+        for statement in &script.statements {
+            exec_raw(session, statement);
+        }
+        script.statements
+    };
+
+    let original = read();
+    let i = name_of(&original);
+    let mut commented = original.clone();
+    commented.columns[i].comment = Some("the person's name".into());
+    let script = save(&original, &commented);
+    let after = read();
+    assert_eq!(
+        after.columns[name_of(&after)].comment.as_deref(),
+        Some("the person's name"),
+        "comment not read back; script: {script:#?}"
+    );
+    let again = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &after, &after);
+    assert!(!again.has_statements(), "{:?}", again.statements);
+
+    let mut cleared = after.clone();
+    cleared.columns[name_of(&after)].comment = None;
+    let script = save(&after, &cleared);
+    let after = read();
+    assert_eq!(
+        after.columns[name_of(&after)].comment,
+        None,
+        "comment not removed; script: {script:#?}"
+    );
 }

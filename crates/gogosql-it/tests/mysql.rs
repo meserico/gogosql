@@ -543,3 +543,70 @@ fn mcp_read_waits_for_an_implicit_transaction() {
     let names = rows(&s, &format!("SELECT name FROM {t} WHERE id = 1"));
     assert_ne!(names[0][0].as_deref(), Some("pending"));
 }
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn table_designer_column_comment() {
+    let s = session();
+    table(&s, "commented");
+    designer_column_comment(&s, &node(&s, "commented"));
+}
+
+/// An AUTO_INCREMENT column reads as an identity; the designer switches it off and on again,
+/// and the numbering carries on from where it was.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn table_designer_auto_increment_switch() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.numbered");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.numbered (id int NOT NULL AUTO_INCREMENT PRIMARY KEY, name varchar(50))",
+    );
+    exec_raw(&s, "INSERT INTO it.numbered (name) VALUES ('one'), ('two')");
+    let node = node(&s, "numbered");
+    let read = || {
+        s.invalidate(None);
+        s.table_definition(&node)
+            .expect("definition")
+            .expect("a table")
+    };
+    let dialect = s.dialect();
+    let save = |before: &gogosql_abstractions::TableDefinition,
+                after: &gogosql_abstractions::TableDefinition| {
+        let script = dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), before, after);
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        assert!(script.has_statements());
+        for statement in &script.statements {
+            exec_raw(&s, statement);
+        }
+    };
+
+    let numbered = read();
+    assert!(
+        numbered.columns[0].identity.is_some(),
+        "{:?}",
+        numbered.columns[0]
+    );
+
+    let mut plain = numbered.clone();
+    plain.columns[0].identity = None;
+    save(&numbered, &plain);
+    let off = read();
+    assert!(off.columns[0].identity.is_none(), "{:?}", off.columns[0]);
+    assert!(off.columns[0].is_primary_key);
+    exec_raw(&s, "INSERT INTO it.numbered (id, name) VALUES (10, 'ten')");
+
+    let mut again = off.clone();
+    again.columns[0].identity = numbered.columns[0].identity.clone();
+    save(&off, &again);
+    let on = read();
+    assert!(on.columns[0].identity.is_some(), "{:?}", on.columns[0]);
+    exec_raw(&s, "INSERT INTO it.numbered (name) VALUES ('next')");
+    assert_eq!(
+        rows(&s, "SELECT id FROM it.numbered WHERE name = 'next'"),
+        vec![vec![Some("11".to_string())]]
+    );
+}

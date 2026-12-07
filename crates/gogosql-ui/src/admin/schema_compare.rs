@@ -307,7 +307,8 @@ pub struct SchemaCompare {
     target_container: String,
     include_drops: bool,
     hide_identical: bool,
-    loading: Option<Pending<Vec<Row>>>,
+    /// The running comparison: its rows and, for a script, the statements it skipped.
+    loading: Option<Pending<(Vec<Row>, usize)>>,
     rows: Vec<Row>,
     selected: Option<usize>,
     error: Option<String>,
@@ -402,17 +403,17 @@ impl SchemaCompare {
         self.diff = None;
         self.error = None;
         self.schemas = [String::new(), container.clone()];
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) => {
-                self.error = Some(e.to_string());
-                return;
-            }
-        };
-        let read = gogosql_sql::ddl_reader::read(&text);
-        self.file_skipped = read.skipped_statements;
-        let source_defs = read.tables;
+        self.file_skipped = 0;
+        // The script is read and parsed on the task too: a large file never stalls a frame.
         self.loading = Some(state.spawn(descriptor, move |_, _| {
+            let bytes = crate::results::file_io::read_limited(
+                &path,
+                crate::results::file_io::MAX_LOAD_BYTES,
+            )?;
+            let read = gogosql_sql::ddl_reader::read(&String::from_utf8_lossy(&bytes));
+            drop(bytes);
+            let skipped = read.skipped_statements;
+            let source_defs = read.tables;
             let target_root = find_container(&target, &container)?;
             let target_defs = match target_root {
                 Some(n) => definitions(&target, &collect_tables(&target, &n)?)?,
@@ -420,15 +421,18 @@ impl SchemaCompare {
             };
             // A script is written for the target's engine: no type translation.
             let engine = Engine::of(&target.provider().id());
-            Ok(diff_with(
-                target.dialect(),
-                engine,
-                &target,
-                source_defs,
-                target_defs,
-                &container,
-                include_drops,
-                &options,
+            Ok((
+                diff_with(
+                    target.dialect(),
+                    engine,
+                    &target,
+                    source_defs,
+                    target_defs,
+                    &container,
+                    include_drops,
+                    &options,
+                ),
+                skipped,
             ))
         }));
     }
@@ -474,6 +478,7 @@ impl SchemaCompare {
                 true,
                 &options,
             )
+            .map(|rows| (rows, 0))
         }));
     }
 }
@@ -1009,6 +1014,7 @@ pub fn apply_statements(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> Result<(), String> {
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: super::apply_sql::prepared(session, statements),
         options: gogosql_abstractions::ExecutionOptions {
             max_rows: 500,
@@ -1309,7 +1315,10 @@ impl Overlay for SchemaCompare {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         match take_finished(&mut self.loading) {
-            Some(Ok(rows)) => self.rows = rows,
+            Some(Ok((rows, skipped))) => {
+                self.rows = rows;
+                self.file_skipped = skipped;
+            }
             Some(Err(e)) => self.error = Some(e.to_string()),
             None => {}
         }

@@ -21,10 +21,7 @@ fn statement(index: usize, text: &str, kind: StatementKind) -> StatementInfo {
 }
 
 fn request(statements: Vec<StatementInfo>) -> ExecutionRequest {
-    ExecutionRequest {
-        statements,
-        options: ExecutionOptions::default(),
-    }
+    ExecutionRequest::new(statements, ExecutionOptions::default())
 }
 
 fn open(provider: &Arc<FakeProvider>, read_only: bool) -> Session {
@@ -909,4 +906,123 @@ fn the_connected_descriptor_is_the_one_the_driver_used() {
     s.open(&CancellationToken::none()).unwrap();
     assert_eq!(*s.connected_descriptor(), s.effective_descriptor().unwrap());
     s.close();
+}
+
+fn repeated(
+    statements: Vec<StatementInfo>,
+    first: usize,
+    count: usize,
+    times: usize,
+) -> ExecutionRequest {
+    let mut req = request(statements);
+    req.repeats.push(gogosql_abstractions::StatementRepeat {
+        first,
+        count,
+        times,
+    });
+    req
+}
+
+#[test]
+fn a_repeated_batch_runs_n_times_without_copies() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let req = repeated(
+        vec![
+            statement(
+                0,
+                "INSERT INTO t VALUES (1)",
+                StatementKind::DataModification,
+            ),
+            statement(1, "UPDATE t SET v = 2", StatementKind::DataModification),
+            statement(2, "SELECT 9", StatementKind::Query),
+        ],
+        0,
+        2,
+        3,
+    );
+    assert_eq!(req.statements.len(), 3);
+    assert_eq!(req.run_count(), 7);
+    provider.server.log.lock().clear();
+    let (outcome, results) = run(&s, &req);
+    outcome.unwrap();
+    // One outcome per execution, each pass in order, then the statement after the batch.
+    assert_eq!(results.len(), 7);
+    let log = provider.server.log.lock().clone();
+    let ran: Vec<&str> = log
+        .iter()
+        .map(String::as_str)
+        .filter(|l| !matches!(*l, "BEGIN" | "COMMIT" | "ROLLBACK"))
+        .collect();
+    assert_eq!(ran.iter().filter(|l| l.starts_with("INSERT")).count(), 3);
+    assert_eq!(ran.iter().filter(|l| l.starts_with("UPDATE")).count(), 3);
+    assert_eq!(ran.last().copied(), Some("SELECT 9"));
+    assert_eq!(results[0].statement().index, 0);
+    assert_eq!(results[2].statement().index, 0);
+}
+
+#[test]
+fn a_failing_pass_stops_the_repetitions() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let req = repeated(
+        vec![
+            statement(0, "SELECT FAIL", StatementKind::Query),
+            statement(1, "SELECT 3", StatementKind::Query),
+        ],
+        0,
+        1,
+        5,
+    );
+    let (_, results) = run(&s, &req);
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error());
+
+    let mut req = req;
+    req.options.stop_on_error = false;
+    let (_, results) = run(&s, &req);
+    assert_eq!(results.len(), 6);
+    assert_eq!(results.iter().filter(|r| r.is_error()).count(), 5);
+}
+
+#[test]
+fn a_cancelled_run_ends_between_passes() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let req = repeated(
+        vec![statement(0, "SELECT 1", StatementKind::Query)],
+        0,
+        1,
+        10_000,
+    );
+    let cancel = CancellationToken::new();
+    let mut seen = 0;
+    let outcome = s.execute(&req, &NullTaskContext, &cancel, &mut |_| {
+        seen += 1;
+        if seen == 3 {
+            cancel.cancel();
+        }
+    });
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert_eq!(seen, 3);
+}
+
+#[test]
+fn the_run_plan_repeats_only_its_range() {
+    let req = repeated(
+        vec![
+            statement(0, "A", StatementKind::Other),
+            statement(1, "B", StatementKind::Other),
+            statement(2, "C", StatementKind::Other),
+        ],
+        1,
+        1,
+        3,
+    );
+    let order: Vec<(&str, usize)> = req
+        .runs()
+        .map(|r| (r.statement.text.as_str(), r.pass))
+        .collect();
+    assert_eq!(order, [("A", 1), ("B", 1), ("B", 2), ("B", 3), ("C", 1)]);
+    assert_eq!(req.run_count(), order.len());
 }

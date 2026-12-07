@@ -3,6 +3,7 @@
 //! lexical rules), the completion scope, and the generators that write SQL from data (DDL from a
 //! table design, a SELECT from a visually built query).
 
+pub(crate) mod callee;
 pub mod classifier;
 pub mod completion;
 pub mod ddl;

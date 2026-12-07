@@ -283,7 +283,7 @@ fn procedures_are_refused_in_every_mode() {
 }
 
 #[test]
-fn dynamic_sql_needs_every_general_power_and_the_option() {
+fn dynamic_sql_needs_every_power_and_the_option() {
     let cases: &[(McpEngine, &str)] = &[
         (SqlServer, "EXEC sp_executesql N'DELETE FROM t'"),
         (SqlServer, "EXEC ('DROP TABLE t')"),
@@ -297,8 +297,13 @@ fn dynamic_sql_needs_every_general_power_and_the_option() {
     for (e, sql) in cases {
         let r = req(*e, sql);
         assert!(r.dynamic, "{sql}");
-        assert!(r.powers.contains(McpPowers::GENERAL), "{sql}");
+        assert!(r.powers.contains(McpPowers::ALL), "{sql}");
         assert_eq!(r.check(McpPowers::ALL, false, *e), Err(Refusal::Procedure));
+        // Every general power is not enough: the string may call engine-specific ones.
+        assert!(matches!(
+            r.check(McpPowers::GENERAL, true, *e),
+            Err(Refusal::Missing(_))
+        ));
         let mut most = McpPowers::GENERAL;
         most.set(P::Files, false);
         assert!(matches!(r.check(most, true, *e), Err(Refusal::Missing(_))));
@@ -348,7 +353,8 @@ fn functions_need_the_function_power() {
         "INSERT INTO s.t(a, b) VALUES (1, 2)",
         P::ExecuteFunctions,
     );
-    lacks(
+    // A view runs its query whenever it is read.
+    needs(
         PostgreSql,
         "CREATE VIEW v AS SELECT f(a) FROM t",
         P::ExecuteFunctions,
@@ -691,4 +697,177 @@ fn procedures_need_the_option_in_every_mode_including_administrator() {
         ));
         assert_eq!(r.check(Administrator.preset(), true, e), Ok(()), "{sql}");
     }
+}
+
+#[test]
+fn malformed_statements_never_panic() {
+    for sql in [
+        "(",
+        "((",
+        "{",
+        "ALTER OR",
+        "CREATE OR",
+        "DROP OR",
+        "EXEC @x =",
+        "SELECT a FOR KEY",
+    ] {
+        for e in [PostgreSql, SqlServer, MySql, Oracle, Sqlite, DuckDb, Odbc] {
+            let _ = classify_unguarded(sql, e, &options(e));
+        }
+    }
+    assert!(req(PostgreSql, "(").unrecognised.is_some());
+}
+
+/// Fuzz-style: every prefix, and random token sequences, of a set of statements never panic.
+#[test]
+fn random_and_truncated_token_sequences_never_panic() {
+    let corpus = [
+        "CREATE OR REPLACE TABLE t AS SELECT pg_read_file('x') FROM \"a\".\"b\"(1)",
+        "ALTER TABLE t DROP COLUMN c, ALTER COLUMN d DROP DEFAULT",
+        "WITH x(a) AS (SELECT 1) SELECT * FROM x FOR NO KEY UPDATE",
+        "EXEC @rc = [master]..[xp_cmdshell] 'dir'; SELECT * INTO OUTFILE '/tmp/x'",
+        "SET @@SESSION.transaction_read_only = 0; PRAGMA main.table_info(t)",
+        "CREATE INDEX i ON t USING gin (f(a)) WHERE g(b)",
+    ];
+    let words: Vec<&str> = corpus
+        .iter()
+        .flat_map(|s| s.split(' '))
+        .chain([
+            "(", ")", ",", ".", "::", "=", "'f'", "\"q\"", "OR", "AS", "IF",
+        ])
+        .collect();
+    for e in [PostgreSql, SqlServer, MySql, Oracle, Sqlite, DuckDb, Odbc] {
+        let o = options(e);
+        for sql in corpus {
+            for (end, _) in sql.char_indices() {
+                let _ = classify_unguarded(&sql[..end], e, &o);
+            }
+        }
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        for _ in 0..2000 {
+            let mut sql = String::new();
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            for k in 0..(seed % 12) {
+                let pick = (seed.rotate_left(k as u32 * 5) as usize) % words.len();
+                sql.push_str(words[pick]);
+                sql.push(' ');
+            }
+            let _ = classify_unguarded(&sql, e, &o);
+        }
+    }
+}
+
+#[test]
+fn quoted_and_qualified_function_names_are_classified() {
+    needs(
+        PostgreSql,
+        "SELECT \"pg_read_file\"('/etc/passwd')",
+        P::Files,
+    );
+    needs(
+        PostgreSql,
+        "SELECT pg_catalog.\"pg_read_file\"('/etc/passwd')",
+        P::Files,
+    );
+    needs(MySql, "SELECT `load_file`('/etc/passwd')", P::Files);
+    assert!(req(PostgreSql, "SELECT \"dblink_exec\"('c', 'DROP TABLE t')").dynamic);
+    needs(PostgreSql, "SELECT \"my_fn\"(1)", P::ExecuteFunctions);
+    refused(
+        PostgreSql,
+        ReadOnly,
+        "SELECT \"pg_read_file\"('/etc/passwd')",
+    );
+}
+
+#[test]
+fn a_qualified_user_function_named_like_a_builtin_is_a_user_function() {
+    let r = req(Oracle, "SELECT app.lower(name) FROM dual");
+    assert!(r.powers.has(P::ExecuteFunctions));
+    assert_eq!(r.functions, ["APP.LOWER"]);
+    lacks(
+        PostgreSql,
+        "SELECT pg_catalog.lower('A')",
+        P::ExecuteFunctions,
+    );
+    lacks(PostgreSql, "SELECT lower('A')", P::ExecuteFunctions);
+}
+
+#[test]
+fn queries_of_ctas_views_and_indexes_are_scanned() {
+    needs(
+        PostgreSql,
+        "CREATE TABLE x AS SELECT pg_read_file('/etc/passwd')",
+        P::Files,
+    );
+    needs(
+        PostgreSql,
+        "CREATE MATERIALIZED VIEW m AS SELECT pg_read_file('/x')",
+        P::Files,
+    );
+    needs(
+        PostgreSql,
+        "CREATE VIEW v AS SELECT pg_read_file('/x')",
+        P::Files,
+    );
+    assert!(
+        req(
+            PostgreSql,
+            "CREATE TABLE x AS SELECT dblink_exec('c', 'DROP TABLE t')"
+        )
+        .dynamic
+    );
+    needs(
+        DuckDb,
+        "CREATE TABLE t AS SELECT * FROM read_csv('/x.csv')",
+        P::Files,
+    );
+    needs(
+        PostgreSql,
+        "CREATE INDEX i ON t (my_fn(a))",
+        P::ExecuteFunctions,
+    );
+    // Column definitions are not calls.
+    lacks(
+        PostgreSql,
+        "CREATE TABLE t (id INT, n VARCHAR(10), UNIQUE (n), CHECK (id > 0))",
+        P::ExecuteFunctions,
+    );
+    lacks(
+        PostgreSql,
+        "CREATE INDEX i ON t USING gin (a)",
+        P::ExecuteFunctions,
+    );
+}
+
+#[test]
+fn duckdb_file_literals_in_from_need_files() {
+    for sql in [
+        "SELECT * FROM '/home/u/.ssh/id_rsa'",
+        "SELECT * FROM t JOIN 'data.parquet' USING (id)",
+        "SELECT * FROM t, 's3://b/k.csv'",
+        "FROM 'x.csv'",
+        "DESCRIBE 'x.csv'",
+        "SUMMARIZE 'x.csv'",
+        "SELECT * FROM (SELECT * FROM 'x.csv')",
+    ] {
+        needs(DuckDb, sql, P::Files);
+    }
+    lacks(DuckDb, "SELECT 'a', 'b' FROM t WHERE x = 'y'", P::Files);
+}
+
+#[test]
+fn mysql_table_into_outfile_needs_files() {
+    needs(MySql, "TABLE t INTO OUTFILE '/tmp/x'", P::Files);
+}
+
+#[test]
+fn exec_reads_a_quoted_procedure_name() {
+    needs(SqlServer, "EXEC [xp_cmdshell] 'dir'", P::MsXpCmdshell);
+    needs(
+        SqlServer,
+        "EXEC [master]..[xp_cmdshell] 'dir'",
+        P::MsXpCmdshell,
+    );
 }

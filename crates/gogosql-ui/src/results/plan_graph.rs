@@ -1,6 +1,7 @@
 //! Graphic plan views: the operator diagram (boxes joined from the
 //! root down, the costliest in warmer colours) and the flame graph ("top operations": width is time, or cost when the plan was not run).
 
+use crate::i18n::tf;
 use crate::theme::Palette;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 use gogosql_abstractions::{ExecutionPlan, ExecutionPlanNode};
@@ -30,57 +31,214 @@ pub fn heat(f: f64) -> Color32 {
     }
 }
 
-fn total_own(plan: &ExecutionPlan) -> f64 {
-    fn walk(n: &ExecutionPlanNode) -> f64 {
-        own(n) + n.children.iter().map(walk).sum::<f64>()
-    }
-    plan.roots.iter().map(walk).sum::<f64>().max(f64::EPSILON)
-}
-
 const BOX: Vec2 = Vec2::new(170.0, 54.0);
 const GAP: Vec2 = Vec2::new(24.0, 34.0);
 
-/// Lays the tree out top-down; returns each node's box keyed by its path and the total size.
-fn layout(roots: &[ExecutionPlanNode]) -> (Vec<(Vec<usize>, Rect)>, Vec2) {
-    fn leaves(n: &ExecutionPlanNode) -> usize {
-        if n.children.is_empty() {
-            1
-        } else {
-            n.children.iter().map(leaves).sum()
+/// One operator laid out, in pre-order (a parent always comes before its children).
+pub struct LaidNode {
+    /// Child indexes from the roots down to this node.
+    pub path: Vec<usize>,
+    /// The parent's index in [`PlanLayout::nodes`].
+    pub parent: Option<usize>,
+    /// The node's box in the diagram (unzoomed, from the top-left corner).
+    pub rect: Rect,
+    /// Its own (exclusive) share of the plan, for colouring.
+    pub share: f64,
+    /// Its line under the operator: time or cost, rows, share.
+    pub subtitle: String,
+    /// On the heaviest root-to-leaf chain.
+    pub hot: bool,
+    /// Its flame-graph bar: left edge and width as fractions of the graph's width, and level.
+    pub flame: (f32, f32, usize),
+}
+
+/// Everything the diagram, the flame graph and the SVG export draw that depends only on the
+/// plan, computed once in O(nodes × depth): a plan never changes once read, so the views draw
+/// from this every frame instead of walking the tree again.
+pub struct PlanLayout {
+    pub nodes: Vec<LaidNode>,
+    /// The diagram's size.
+    pub size: Vec2,
+    /// The largest row count of any operator, for the edges' thickness.
+    pub max_rows: f64,
+    /// Levels of the flame graph.
+    pub depth: usize,
+}
+
+/// What the layout keeps per node while it is built.
+#[derive(Default)]
+struct Scratch {
+    children: Vec<usize>,
+    /// The weight of the node (its time, its cost, or 1 + its children's weights).
+    weight: f64,
+    /// What its children's bars divide: their weights, or the node's own when larger.
+    child_sum: f64,
+    /// The heaviest chain below: its score (sum of own figures) and the child taken first.
+    score: f64,
+    best_child: Option<usize>,
+}
+
+/// Where a subtree is placed.
+#[derive(Clone, Copy)]
+struct Place {
+    parent: Option<usize>,
+    depth: usize,
+    left: f32,
+}
+
+impl PlanLayout {
+    pub fn new(plan: &ExecutionPlan) -> Self {
+        /// Places a subtree; returns its leaf count. Figures are worked out on the way back up,
+        /// so each node is visited once.
+        fn walk(
+            n: &ExecutionPlanNode,
+            path: Vec<usize>,
+            at: Place,
+            out: &mut PlanLayout,
+            scratch: &mut Vec<Scratch>,
+        ) -> usize {
+            out.depth = out.depth.max(at.depth + 1);
+            out.max_rows = out
+                .max_rows
+                .max(n.actual_rows.or(n.estimated_rows).unwrap_or(0.0));
+            let me = out.nodes.len();
+            out.nodes.push(LaidNode {
+                path: path.clone(),
+                parent: at.parent,
+                rect: Rect::NOTHING,
+                share: own(n),
+                subtitle: String::new(),
+                hot: false,
+                flame: (0.0, 0.0, at.depth),
+            });
+            scratch.push(Scratch::default());
+            let mut leaves = 0;
+            let mut left = at.left;
+            for (i, c) in n.children.iter().enumerate() {
+                let mut p = path.clone();
+                p.push(i);
+                let child = out.nodes.len();
+                scratch[me].children.push(child);
+                let place = Place {
+                    parent: Some(me),
+                    depth: at.depth + 1,
+                    left,
+                };
+                let k = walk(c, p, place, out, scratch);
+                left += k as f32 * (BOX.x + GAP.x);
+                leaves += k;
+            }
+            let leaves = leaves.max(1);
+            let width = leaves as f32 * (BOX.x + GAP.x);
+            out.nodes[me].rect = Rect::from_min_size(
+                Pos2::new(
+                    at.left + width / 2.0 - BOX.x / 2.0,
+                    at.depth as f32 * (BOX.y + GAP.y),
+                ),
+                BOX,
+            );
+            let children_weight: f64 = scratch[me]
+                .children
+                .iter()
+                .map(|&c| scratch[c].weight)
+                .sum();
+            let weight = n
+                .total_time_ms()
+                .or(n.estimated_cost)
+                .unwrap_or(1.0 + children_weight);
+            let best = scratch[me].children.iter().copied().max_by(|&a, &b| {
+                scratch[a]
+                    .score
+                    .total_cmp(&scratch[b].score)
+                    .then(scratch[a].weight.total_cmp(&scratch[b].weight))
+            });
+            let score = own(n) + best.map_or(0.0, |b| scratch[b].score);
+            let s = &mut scratch[me];
+            s.weight = weight;
+            s.child_sum = children_weight.max(weight).max(f64::EPSILON);
+            s.best_child = best;
+            s.score = score;
+            leaves
         }
-    }
-    fn place(
-        n: &ExecutionPlanNode,
-        path: Vec<usize>,
-        depth: usize,
-        left: f32,
-        out: &mut Vec<(Vec<usize>, Rect)>,
-        max_depth: &mut usize,
-    ) {
-        *max_depth = (*max_depth).max(depth);
-        let width = leaves(n) as f32 * (BOX.x + GAP.x);
-        let x = left + width / 2.0 - BOX.x / 2.0;
-        let y = depth as f32 * (BOX.y + GAP.y);
-        out.push((path.clone(), Rect::from_min_size(Pos2::new(x, y), BOX)));
-        let mut l = left;
-        for (i, c) in n.children.iter().enumerate() {
-            let mut p = path.clone();
-            p.push(i);
-            place(c, p, depth + 1, l, out, max_depth);
-            l += leaves(c) as f32 * (BOX.x + GAP.x);
+        let mut out = PlanLayout {
+            nodes: Vec::new(),
+            size: Vec2::ZERO,
+            max_rows: 1.0,
+            depth: 1,
+        };
+        let mut scratch: Vec<Scratch> = Vec::new();
+        let mut left = 0.0;
+        let mut roots = Vec::new();
+        for (i, r) in plan.roots.iter().enumerate() {
+            roots.push(out.nodes.len());
+            let place = Place {
+                parent: None,
+                depth: 0,
+                left,
+            };
+            let k = walk(r, vec![i], place, &mut out, &mut scratch);
+            left += k as f32 * (BOX.x + GAP.x);
         }
+        let levels = out.nodes.iter().map(|n| n.flame.2 + 1).max().unwrap_or(1);
+        out.size = Vec2::new(left, levels as f32 * (BOX.y + GAP.y));
+        // Shares and subtitles, now that the plan's own total is known.
+        let total = out
+            .nodes
+            .iter()
+            .map(|n| n.share)
+            .sum::<f64>()
+            .max(f64::EPSILON);
+        for laid in &mut out.nodes {
+            laid.share /= total;
+            if let Some(n) = node_at(&plan.roots, &laid.path) {
+                laid.subtitle = subtitle(n, laid.share);
+            }
+        }
+        // The heaviest chain, marked from its root down.
+        let mut at = roots.iter().copied().max_by(|&a, &b| {
+            scratch[a]
+                .score
+                .total_cmp(&scratch[b].score)
+                .then(scratch[a].weight.total_cmp(&scratch[b].weight))
+        });
+        while let Some(i) = at {
+            out.nodes[i].hot = true;
+            at = scratch[i].best_child;
+        }
+        // Flame bars, top-down (pre-order puts a parent first): each root by its weight, each
+        // child by its share of what its parent's bar divides.
+        let root_total: f64 = roots
+            .iter()
+            .map(|&r| scratch[r].weight)
+            .sum::<f64>()
+            .max(f64::EPSILON);
+        let mut x = 0.0f32;
+        for &r in &roots {
+            let w = (scratch[r].weight / root_total) as f32;
+            out.nodes[r].flame.0 = x;
+            out.nodes[r].flame.1 = w;
+            x += w;
+        }
+        for j in 0..out.nodes.len() {
+            let (mut cx, pw) = (out.nodes[j].flame.0, out.nodes[j].flame.1);
+            for &c in &scratch[j].children {
+                let w = (scratch[c].weight / scratch[j].child_sum) as f32 * pw;
+                out.nodes[c].flame.0 = cx;
+                out.nodes[c].flame.1 = w;
+                cx += w;
+            }
+        }
+        out
     }
-    let mut out = Vec::new();
-    let mut left = 0.0;
-    let mut max_depth = 0;
-    for (i, r) in roots.iter().enumerate() {
-        place(r, vec![i], 0, left, &mut out, &mut max_depth);
-        left += leaves(r) as f32 * (BOX.x + GAP.x);
+
+    /// The paths of the heaviest chain, root first.
+    pub fn heaviest_path(&self) -> Vec<Vec<usize>> {
+        self.nodes
+            .iter()
+            .filter(|n| n.hot)
+            .map(|n| n.path.clone())
+            .collect()
     }
-    (
-        out,
-        Vec2::new(left, (max_depth + 1) as f32 * (BOX.y + GAP.y)),
-    )
 }
 
 fn node_at<'a>(roots: &'a [ExecutionPlanNode], path: &[usize]) -> Option<&'a ExecutionPlanNode> {
@@ -93,15 +251,18 @@ fn node_at<'a>(roots: &'a [ExecutionPlanNode], path: &[usize]) -> Option<&'a Exe
 
 fn subtitle(n: &ExecutionPlanNode, share: f64) -> String {
     let mut parts = Vec::new();
-    if let Some(t) = n.total_time_ms() {
-        parts.push(format!("{t:.1} ms"));
+    if let Some(ms) = n.total_time_ms() {
+        parts.push(tf("Plan_TimeValue", &[&format!("{ms:.1}")]));
     } else if let Some(c) = n.estimated_cost {
-        parts.push(format!("cost {c:.1}"));
+        parts.push(tf("Plan_CostValue", &[&format!("{c:.1}")]));
     }
     match (n.actual_rows, n.estimated_rows) {
-        (Some(a), Some(e)) => parts.push(format!("{a:.0}/{e:.0} rows")),
-        (Some(a), None) => parts.push(format!("{a:.0} rows")),
-        (None, Some(e)) => parts.push(format!("~{e:.0} rows")),
+        (Some(a), Some(e)) => parts.push(tf(
+            "Plan_RowsVersus",
+            &[&format!("{a:.0}"), &format!("{e:.0}")],
+        )),
+        (Some(a), None) => parts.push(tf("Plan_RowsValue", &[&format!("{a:.0}")])),
+        (None, Some(e)) => parts.push(tf("Plan_RowsApprox", &[&format!("{e:.0}")])),
         _ => {}
     }
     parts.push(format!("{:.0}%", share * 100.0));
@@ -118,48 +279,10 @@ fn tooltip(ui: &mut Ui, n: &ExecutionPlanNode) {
     }
 }
 
-/// The costliest root-to-leaf chain: the path whose operators' own (exclusive) time or cost sums
-/// highest, falling back to inclusive weight when the plan carries no figures. Returns the
-/// paths of its nodes, root first.
-pub fn heaviest_path(roots: &[ExecutionPlanNode]) -> Vec<Vec<usize>> {
-    /// (score, tie-break weight, child indices from this node down).
-    fn best(n: &ExecutionPlanNode) -> (f64, f64, Vec<usize>) {
-        let here = own(n);
-        match n
-            .children
-            .iter()
-            .enumerate()
-            .map(|(i, c)| (i, best(c)))
-            .max_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
-        {
-            Some((i, (score, _, mut tail))) => {
-                tail.insert(0, i);
-                (here + score, weight(n), tail)
-            }
-            None => (here, weight(n), Vec::new()),
-        }
-    }
-    let Some((root, (_, _, tail))) = roots
-        .iter()
-        .enumerate()
-        .map(|(i, r)| (i, best(r)))
-        .max_by(|(_, a), (_, b)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)))
-    else {
-        return Vec::new();
-    };
-    let mut path = vec![root];
-    let mut out = vec![path.clone()];
-    for i in tail {
-        path.push(i);
-        out.push(path.clone());
-    }
-    out
-}
-
 /// The diagram as a standalone SVG document, in the palette given (the one on screen), with the
 /// heaviest path outlined when `heavy` is set. **Strategy** (GoF) twin of [`diagram`]: the same
 /// layout, written as markup instead of painted.
-pub fn to_svg(plan: &ExecutionPlan, p: &Palette, heavy: bool) -> String {
+pub fn to_svg(plan: &ExecutionPlan, layout: &PlanLayout, p: &Palette, heavy: bool) -> String {
     use crate::theme::css;
     use std::fmt::Write;
     fn esc(s: &str) -> String {
@@ -168,15 +291,10 @@ pub fn to_svg(plan: &ExecutionPlan, p: &Palette, heavy: bool) -> String {
             .replace('>', "&gt;")
             .replace('"', "&quot;")
     }
-    let (boxes, size) = layout(&plan.roots);
-    let total = total_own(plan);
-    let hot: std::collections::HashSet<Vec<usize>> = if heavy {
-        heaviest_path(&plan.roots).into_iter().collect()
-    } else {
-        Default::default()
-    };
+    let nodes = &layout.nodes;
+    let size = layout.size;
     let (w, h) = (size.x + 24.0, size.y + 24.0);
-    let mut out = String::with_capacity(512 + boxes.len() * 600);
+    let mut out = String::with_capacity(512 + nodes.len() * 600);
     let _ = writeln!(
         out,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w:.0}\" height=\"{h:.0}\" viewBox=\"0 0 {w:.0} {h:.0}\" font-family=\"Inter, Segoe UI, Helvetica, Arial, sans-serif\">"
@@ -187,14 +305,10 @@ pub fn to_svg(plan: &ExecutionPlan, p: &Palette, heavy: bool) -> String {
         css(p.surface)
     );
     let off = 12.0;
-    for (path, r) in &boxes {
-        if path.len() < 2 {
-            continue;
-        }
-        let parent = &path[..path.len() - 1];
-        if let Some((_, pr)) = boxes.iter().find(|(pp, _)| pp.as_slice() == parent) {
-            let on = hot.contains(path) && hot.contains(parent);
-            let (a, b) = (pr.center_bottom(), r.center_top());
+    for laid in nodes {
+        if let Some(parent) = laid.parent.map(|i| &nodes[i]) {
+            let on = heavy && laid.hot && parent.hot;
+            let (a, b) = (parent.rect.center_bottom(), laid.rect.center_top());
             let mid = (a.y + b.y) / 2.0;
             let _ = writeln!(
                 out,
@@ -212,12 +326,12 @@ pub fn to_svg(plan: &ExecutionPlan, p: &Palette, heavy: bool) -> String {
             );
         }
     }
-    for (path, r) in &boxes {
-        let Some(n) = node_at(&plan.roots, path) else {
+    for laid in nodes {
+        let Some(n) = node_at(&plan.roots, &laid.path) else {
             continue;
         };
-        let share = own(n) / total;
-        let on = hot.contains(path);
+        let (r, share) = (&laid.rect, laid.share);
+        let on = heavy && laid.hot;
         let (x, y) = (r.min.x + off, r.min.y + off);
         let _ = writeln!(
             out,
@@ -266,7 +380,7 @@ pub fn to_svg(plan: &ExecutionPlan, p: &Palette, heavy: bool) -> String {
             x + 10.0,
             y + r.height() - 7.0,
             css(p.accent),
-            esc(&subtitle(n, share))
+            esc(&laid.subtitle)
         );
     }
     out.push_str("</svg>\n");
@@ -274,24 +388,15 @@ pub fn to_svg(plan: &ExecutionPlan, p: &Palette, heavy: bool) -> String {
 }
 
 /// The diagram; `heavy` outlines the heaviest path.
-pub fn diagram(ui: &mut Ui, plan: &ExecutionPlan, zoom: &mut f32, heavy: bool) {
+pub fn diagram(
+    ui: &mut Ui,
+    plan: &ExecutionPlan,
+    layout: &PlanLayout,
+    zoom: &mut f32,
+    heavy: bool,
+) {
     let p = Palette::of(ui.ctx());
-    let (boxes, size) = layout(&plan.roots);
-    let hot: std::collections::HashSet<Vec<usize>> = if heavy {
-        heaviest_path(&plan.roots).into_iter().collect()
-    } else {
-        Default::default()
-    };
-    let total = total_own(plan);
-    let max_rows = {
-        fn walk(n: &ExecutionPlanNode, m: &mut f64) {
-            *m = m.max(n.actual_rows.or(n.estimated_rows).unwrap_or(0.0));
-            n.children.iter().for_each(|c| walk(c, m));
-        }
-        let mut m = 1.0;
-        plan.roots.iter().for_each(|r| walk(r, &mut m));
-        m
-    };
+    let (nodes, size, max_rows) = (&layout.nodes, layout.size, layout.max_rows);
     egui::ScrollArea::both()
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -308,19 +413,15 @@ pub fn diagram(ui: &mut Ui, plan: &ExecutionPlan, zoom: &mut f32, heavy: bool) {
             let painter = ui.painter_at(rect);
             let to = |r: Rect| Rect::from_min_size(origin + r.min.to_vec2() * z, r.size() * z);
             // Edges first, thicker for more rows.
-            for (path, r) in &boxes {
-                if path.len() < 2 {
-                    continue;
-                }
-                let parent = &path[..path.len() - 1];
-                if let Some((_, pr)) = boxes.iter().find(|(pp, _)| pp.as_slice() == parent)
-                    && let Some(n) = node_at(&plan.roots, path)
+            for laid in nodes {
+                if let Some(parent) = laid.parent.map(|i| &nodes[i])
+                    && let Some(n) = node_at(&plan.roots, &laid.path)
                 {
                     let rows = n.actual_rows.or(n.estimated_rows).unwrap_or(1.0);
                     let w = (1.0 + (rows.max(1.0).ln() / max_rows.max(2.0).ln()) as f32 * 5.0) * z;
-                    let on = hot.contains(path) && hot.contains(parent);
-                    let a = to(*pr).center_bottom();
-                    let b = to(*r).center_top();
+                    let on = heavy && laid.hot && parent.hot;
+                    let a = to(parent.rect).center_bottom();
+                    let b = to(laid.rect).center_top();
                     let mid = (a.y + b.y) / 2.0;
                     painter.add(egui::Shape::line(
                         vec![a, Pos2::new(a.x, mid), Pos2::new(b.x, mid), b],
@@ -332,12 +433,12 @@ pub fn diagram(ui: &mut Ui, plan: &ExecutionPlan, zoom: &mut f32, heavy: bool) {
                     ));
                 }
             }
-            for (path, r) in &boxes {
-                let Some(n) = node_at(&plan.roots, path) else {
+            for laid in nodes {
+                let Some(n) = node_at(&plan.roots, &laid.path) else {
                     continue;
                 };
-                let share = own(n) / total;
-                let rect = to(*r);
+                let share = laid.share;
+                let rect = to(laid.rect);
                 painter.rect_filled(rect, 6.0 * z, p.card);
                 painter.rect_filled(
                     Rect::from_min_size(rect.min, Vec2::new(5.0 * z, rect.height())),
@@ -347,7 +448,7 @@ pub fn diagram(ui: &mut Ui, plan: &ExecutionPlan, zoom: &mut f32, heavy: bool) {
                 painter.rect_stroke(
                     rect,
                     6.0 * z,
-                    if hot.contains(path) {
+                    if heavy && laid.hot {
                         Stroke::new(2.5, p.danger)
                     } else {
                         Stroke::new(1.0, p.border)
@@ -375,13 +476,13 @@ pub fn diagram(ui: &mut Ui, plan: &ExecutionPlan, zoom: &mut f32, heavy: bool) {
                 painter.text(
                     rect.left_bottom() + Vec2::new(10.0, -6.0) * z,
                     Align2::LEFT_BOTTOM,
-                    subtitle(n, share),
+                    laid.subtitle.as_str(),
                     FontId::proportional(10.5 * z),
                     p.accent,
                 );
                 let hover = ui.interact(
                     rect,
-                    ui.scope_id().with(("plannode", path.clone())),
+                    ui.scope_id().with(("plannode", &laid.path)),
                     Sense::hover(),
                 );
                 hover.on_hover_ui(|ui| tooltip(ui, n));
@@ -398,79 +499,39 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// The flame graph: the root on top as a full-width bar, children under it sized by weight.
-pub fn flame(ui: &mut Ui, plan: &ExecutionPlan) {
-    let p = Palette::of(ui.ctx());
-    let total = total_own(plan);
-    let depth = {
-        fn d(n: &ExecutionPlanNode) -> usize {
-            1 + n.children.iter().map(d).max().unwrap_or(0)
-        }
-        plan.roots.iter().map(d).max().unwrap_or(1)
-    };
+pub fn flame(ui: &mut Ui, plan: &ExecutionPlan, layout: &PlanLayout) {
     let row = 22.0;
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let width = ui.available_width().max(300.0);
             let (rect, _) = ui.allocate_exact_size(
-                Vec2::new(width, depth as f32 * (row + 2.0) + 8.0),
+                Vec2::new(width, layout.depth as f32 * (row + 2.0) + 8.0),
                 Sense::hover(),
             );
             let painter = ui.painter_at(rect);
-            let root_total: f64 = plan.roots.iter().map(weight).sum::<f64>().max(f64::EPSILON);
-            let mut bars: Vec<(Rect, &ExecutionPlanNode, Vec<usize>)> = Vec::new();
-            /// The flame graph's row height and the top of its first row.
-            #[derive(Clone, Copy)]
-            struct Rows {
-                row: f32,
-                top: f32,
-            }
-            fn walk<'a>(
-                n: &'a ExecutionPlanNode,
-                x: f32,
-                w: f32,
-                level: usize,
-                rows: Rows,
-                path: Vec<usize>,
-                out: &mut Vec<(Rect, &'a ExecutionPlanNode, Vec<usize>)>,
-            ) {
-                out.push((
-                    Rect::from_min_size(
-                        Pos2::new(x, rows.top + level as f32 * (rows.row + 2.0)),
-                        Vec2::new(w.max(1.0), rows.row),
+            let top = rect.top() + 4.0;
+            for laid in &layout.nodes {
+                let (x, w, level) = laid.flame;
+                let r = Rect::from_min_size(
+                    Pos2::new(
+                        rect.left() + x * rect.width(),
+                        top + level as f32 * (row + 2.0),
                     ),
-                    n,
-                    path.clone(),
-                ));
-                let sum: f64 = n
-                    .children
-                    .iter()
-                    .map(weight)
-                    .sum::<f64>()
-                    .max(weight(n))
-                    .max(f64::EPSILON);
-                let mut cx = x;
-                for (i, c) in n.children.iter().enumerate() {
-                    let cw = (weight(c) / sum) as f32 * w;
-                    let mut p = path.clone();
-                    p.push(i);
-                    walk(c, cx, cw, level + 1, rows, p, out);
-                    cx += cw;
+                    Vec2::new((w * rect.width()).max(1.0), row),
+                );
+                // Bars outside the visible part are not painted nor made interactive.
+                if !ui.is_rect_visible(r) {
+                    continue;
                 }
-            }
-            let mut x = rect.left();
-            for (i, r) in plan.roots.iter().enumerate() {
-                let w = (weight(r) / root_total) as f32 * rect.width();
-                let rows = Rows {
-                    row,
-                    top: rect.top() + 4.0,
+                let Some(n) = node_at(&plan.roots, &laid.path) else {
+                    continue;
                 };
-                walk(r, x, w, 0, rows, vec![i], &mut bars);
-                x += w;
-            }
-            for (r, n, path) in bars {
-                let share = own(n) / total;
-                painter.rect_filled(r.shrink(0.5), 2.0, heat(share * 2.0).gamma_multiply(0.85));
+                painter.rect_filled(
+                    r.shrink(0.5),
+                    2.0,
+                    heat(laid.share * 2.0).gamma_multiply(0.85),
+                );
                 if r.width() > 40.0 {
                     let chars = (r.width() / 7.0) as usize;
                     painter.text(
@@ -478,16 +539,16 @@ pub fn flame(ui: &mut Ui, plan: &ExecutionPlan) {
                         Align2::LEFT_CENTER,
                         truncate(&n.operation, chars.max(2)),
                         FontId::proportional(11.5),
-                        Color32::BLACK,
+                        crate::theme::FLAME_LABEL_TEXT,
                     );
                 }
-                let hover = ui.interact(r, ui.scope_id().with(("flame", path)), Sense::hover());
+                let hover =
+                    ui.interact(r, ui.scope_id().with(("flame", &laid.path)), Sense::hover());
                 hover.on_hover_ui(|ui| {
                     tooltip(ui, n);
-                    ui.label(subtitle(n, share));
+                    ui.label(laid.subtitle.as_str());
                 });
             }
-            let _ = p;
         });
 }
 
@@ -511,10 +572,18 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let (boxes, size) = layout(&plan);
+        let layout = PlanLayout::new(&ExecutionPlan {
+            roots: plan,
+            ..Default::default()
+        });
+        let boxes = &layout.nodes;
         assert_eq!(boxes.len(), 3);
-        assert!(boxes[1].1.top() > boxes[0].1.bottom());
-        assert!(size.x >= 2.0 * BOX.x);
+        assert!(boxes[1].rect.top() > boxes[0].rect.bottom());
+        assert_eq!(boxes[1].parent, Some(0));
+        assert!(layout.size.x >= 2.0 * BOX.x);
+        // Two children of equal weight split the root's flame bar.
+        assert!((boxes[1].flame.1 - boxes[2].flame.1).abs() < 1e-6);
+        assert!(boxes[2].flame.0 > boxes[1].flame.0);
     }
 
     fn node(op: &str, cost: f64, children: Vec<ExecutionPlanNode>) -> ExecutionPlanNode {
@@ -541,11 +610,15 @@ mod tests {
                 ),
             ],
         )];
-        assert_eq!(
-            heaviest_path(&plan),
-            vec![vec![0], vec![0, 1], vec![0, 1, 1]]
-        );
-        assert!(heaviest_path(&[]).is_empty());
+        let heaviest = |roots: Vec<ExecutionPlanNode>| {
+            PlanLayout::new(&ExecutionPlan {
+                roots,
+                ..Default::default()
+            })
+            .heaviest_path()
+        };
+        assert_eq!(heaviest(plan), vec![vec![0], vec![0, 1], vec![0, 1, 1]]);
+        assert!(heaviest(Vec::new()).is_empty());
     }
 
     #[test]
@@ -562,11 +635,12 @@ mod tests {
             ..Default::default()
         };
         let p = crate::theme::LIGHT;
-        let svg = to_svg(&plan, &p, true);
+        let layout = PlanLayout::new(&plan);
+        let svg = to_svg(&plan, &layout, &p, true);
         assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
         assert!(svg.contains("Hash &lt;Join&gt;") && svg.contains("Index &amp; Scan"));
         assert_eq!(svg.matches("<rect x=").count(), 6);
         assert!(svg.contains(&crate::theme::css(p.danger)));
-        assert!(!to_svg(&plan, &p, false).contains(&crate::theme::css(p.danger)));
+        assert!(!to_svg(&plan, &layout, &p, false).contains(&crate::theme::css(p.danger)));
     }
 }

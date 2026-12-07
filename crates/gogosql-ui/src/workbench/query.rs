@@ -21,6 +21,7 @@ pub fn run(
 ) -> Pending<Vec<StatementResult>> {
     let statements = session.dialect().split(sql);
     let request = ExecutionRequest {
+        repeats: Vec::new(),
         statements,
         options: ExecutionOptions {
             max_rows: max_rows.max(1),

@@ -81,7 +81,10 @@ With a mode chosen, the app listens on `http://127.0.0.1:7431/mcp` (the port can
 Every request must carry the access token as `Authorization: Bearer <token>`: **Copy access
 token** in the preferences copies it; it is kept in the system keychain. Requests from web pages
 of other sites are refused. **Accept connections from other computers** listens on every network
-interface; leave it off unless you need it.
+interface; leave it off unless you need it. Switching it waits for the old listener to close
+before opening the new one, and a port still held elsewhere is tried again every second.
+At most 32 requests are handled at once (more are answered "503"); the request line and headers
+must fit in 16 KiB and a request must arrive within 30 seconds.
 
 ```
 claude mcp add --transport http gogosql http://127.0.0.1:7431/mcp \
@@ -123,8 +126,9 @@ The destructive commands of each engine are separate powers, off except in Admin
 They can do anything, and GoGoSql cannot see inside them, so they follow one rule in **every**
 mode, Administrator included: while **Allow executing write procedures** is off (the default),
 they are refused. Turning it on grants nothing by itself: a procedure call also needs *execute
-functions*, INSERT, UPDATE and DELETE, and an anonymous block or dynamic SQL needs every general
-power. So Read-only still refuses them all, and Read-write runs procedure calls only.
+functions*, INSERT, UPDATE and DELETE, and an anonymous block or dynamic SQL needs every power,
+the engine-specific ones included (the string may call `xp_cmdshell` or drop a database). So
+Read-only still refuses them all, and Read-write runs procedure calls only.
 
 | Engine | Refused while the option is off |
 |---|---|
@@ -142,7 +146,19 @@ power. So Read-only still refuses them all, and Read-write runs procedure calls 
   connection and reads every word of every statement, so batches without semicolons, CTEs that
   modify data, `EXPLAIN ANALYZE`, `SELECT … INTO`, `INTO OUTFILE`, file-reading functions,
   sequences, comments and string literals are all classified correctly. A statement it does not
-  recognise is refused, and a refusal names the missing power.
+  recognise is refused, and a refusal names the missing power. Input it cannot read at all
+  (a lone bracket, a statement cut short) is refused as well.
+- **Functions are read by their real name.** A call is classified by its unquoted, schema-aware
+  name, so `"pg_read_file"(…)`, `` `load_file`(…) `` and `pg_catalog."pg_read_file"(…)` need the
+  same powers as the bare names. A built-in name counts as built-in only unqualified or qualified
+  by the engine's own schema (`pg_catalog`, `sys`, `main`): `app.lower(x)` is a user function and
+  needs *execute functions*.
+- **Queries inside DDL are read.** The query of `CREATE TABLE … AS`, of a view or a materialized
+  view, and the expressions of an index are classified like any query, so the functions they
+  call need their powers.
+- **DuckDB file sources.** A string in a table position (`FROM 'data.parquet'`, `JOIN 'x.csv'`,
+  `DESCRIBE 'x.csv'`, `SUMMARIZE 'x.csv'`) reads a file and needs the file-access power, like
+  `read_csv(…)`. MySQL's `TABLE t INTO OUTFILE` needs it too.
 - **Reads cannot write behind its back.** A statement that only reads runs in a transaction that
   is rolled back, read-only where the engine allows it. It is refused (`GGS-MCP-0001`) while the
   user has a transaction open on the connection, an implicit one included (MySQL after
@@ -193,12 +209,12 @@ An agent sees only the tools whose powers are granted, and each call is checked 
 | `browse` | metadata | the object tree, one level at a time |
 | `list_objects`, `describe_table`, `object_ddl`, `search_objects` | metadata | objects, definitions, CREATE scripts, search by name |
 | `search_data` | read data | rows where a text column contains a text |
-| `run_query` | read data, plus the powers of each statement | runs SQL, paged with `offset` and `limit` |
+| `run_query` | read data, plus the powers of each statement | runs SQL, paged with `offset` (at most 100 000) and `limit` |
 | `explain` | read data | the execution plan, without running the statement |
 | `classify_sql` | metadata | the powers a SQL text needs, and whether it would run |
 | `apply_ddl` | the powers of each statement | the table designer: preview, then apply |
 | `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply |
-| `export_query` | read data, files | export to CSV or JSON |
+| `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused |
 | `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview, then apply |
 | `schema_compare` | metadata | compares two schemas and returns the synchronisation script, without running it |
 | `data_compare` | read data | compares two tables by key, with numeric tolerance and ignored columns; counts, sample keys and the synchronisation script, without running it |

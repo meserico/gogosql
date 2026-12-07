@@ -278,7 +278,14 @@ impl ConnectionsTool {
         // Looked up once per frame by the caller, not once per row.
         let open = session.is_some();
         let mut connect = false;
-        let response = widgets::list_row(ui, selected, 44.0, |ui| {
+        // Saved rows can be dragged onto a folder (or another row of it); the menu's "Move to
+        // folder" stays for the keyboard.
+        let sense = if saved {
+            egui::Sense::click_and_drag()
+        } else {
+            egui::Sense::click()
+        };
+        let response = widgets::list_row_sensing(ui, selected, 44.0, sense, |ui| {
             let env = p.environment(descriptor.environment);
             // A status dot: green when open, the environment colour otherwise.
             let (dot, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
@@ -351,11 +358,8 @@ impl ConnectionsTool {
             });
         });
         if let Some(folder) = folder {
-            // Saved rows can be dragged onto a folder (or another row of it); the menu's
-            // "Move to folder" stays for the keyboard.
-            let drag = ui.interact(response.rect, response.id.with("drag"), egui::Sense::drag());
-            drag.dnd_set_drag_payload(DraggedConnection(descriptor.id));
-            if drag.dragged() {
+            response.dnd_set_drag_payload(DraggedConnection(descriptor.id));
+            if response.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
             }
             drop_target(ui, &response, state, folder);

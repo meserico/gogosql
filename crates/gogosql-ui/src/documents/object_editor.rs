@@ -61,6 +61,7 @@ impl SaveRun {
     ) {
         let dialect = session.dialect();
         let request = ExecutionRequest {
+            repeats: Vec::new(),
             statements: dialect.split(&script),
             options: ExecutionOptions::default(),
         };
@@ -161,25 +162,50 @@ pub fn view_name_error(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Writes the whole CREATE VIEW again: the name as it is now, the query as it is now; what the
-/// engine wrote around the query (DEFINER, a column list) is carried through untouched.
-pub fn build_view_statement(
+/// The script that saves a view: the replace, or (when `name` differs from `original_name`)
+/// the create under the new name followed by the drop of the old one.
+///
+/// With `parts` (the statement was read), the whole CREATE VIEW is written again: the name as
+/// it is now, `text` as the query, and what the engine wrote around the query (DEFINER, a
+/// column list) carried through. Without them the editor showed the complete statement the
+/// reader could not split, so `text` is sent as written, never wrapped in another CREATE VIEW.
+pub fn view_save_script(
     dialect: &dyn gogosql_sql::Dialect,
     parts: Option<&ViewStatementParts>,
     schema: Option<&str>,
+    original_name: &str,
     name: &str,
-    query: &str,
+    text: &str,
 ) -> String {
-    let qualified = dialect.qualified_name(schema, name);
-    match parts {
-        Some(parts) => view_statement::write(
-            &ViewStatementParts {
-                select: query.to_string(),
-                ..parts.clone()
-            },
-            &qualified,
-        ),
-        None => format!("CREATE VIEW {qualified} AS\n{}", query.trim()),
+    let renaming = name != original_name;
+    let Some(parts) = parts else {
+        let statement = text.trim().to_string();
+        if !renaming {
+            return statement;
+        }
+        let terminator = dialect.statement_terminator();
+        let created = if terminator.is_empty() || statement.ends_with(terminator) {
+            statement
+        } else {
+            statement + terminator
+        };
+        return format!(
+            "{created}{}DROP VIEW {}{terminator}",
+            dialect.script_separator(),
+            dialect.qualified_name(schema, original_name)
+        );
+    };
+    let statement = view_statement::write(
+        &ViewStatementParts {
+            select: text.to_string(),
+            ..parts.clone()
+        },
+        &dialect.qualified_name(schema, name),
+    );
+    if renaming {
+        dialect.write_view_rename(schema, original_name, &statement)
+    } else {
+        dialect.write_view_replace(schema, original_name, &statement)
     }
 }
 
@@ -285,13 +311,19 @@ impl ViewEditorDocument {
         let query = self.editor.text().to_string();
         let renaming = self.is_renaming();
         let schema = self.node.schema_name.as_deref();
-        let statement =
-            build_view_statement(dialect.as_ref(), self.parts.as_ref(), schema, &name, &query);
-        let script = if renaming {
-            dialect.write_view_rename(schema, &self.original_name, &statement)
+        let original_name = if renaming {
+            self.original_name.as_str()
         } else {
-            dialect.write_view_replace(schema, &self.original_name, &statement)
+            name.as_str()
         };
+        let script = view_save_script(
+            dialect.as_ref(),
+            self.parts.as_ref(),
+            schema,
+            original_name,
+            &name,
+            &query,
+        );
         self.save
             .start(state, &self.session, script, "View_Saving", &name);
         self.saving = Some((query, name, renaming));
@@ -467,8 +499,12 @@ impl Document for ViewEditorDocument {
                 self.save.ui(ui);
             });
         let dialect = self.session.dialect();
-        let splitter = dialect.splitter_options().clone();
-        let env = editor_env(&self.keywords, Some(&splitter), &self.session, state);
+        let env = editor_env(
+            &self.keywords,
+            Some(dialect.splitter_options()),
+            &self.session,
+            state,
+        );
         let output = self.editor.show(ui, &env);
         for command in output.commands {
             state.send(command);
@@ -552,6 +588,8 @@ pub struct RoutineEditorDocument {
     definition: Option<RoutineDefinition>,
     parameters: Vec<RoutineParameter>,
     values: Vec<String>,
+    /// The call written for the values typed in; `None` once they or the definition change.
+    call_text: Option<String>,
     editor: CodeEditor,
     keywords: Keywords,
     original: String,
@@ -572,6 +610,7 @@ impl RoutineEditorDocument {
             definition: None,
             parameters: Vec::new(),
             values: Vec::new(),
+            call_text: None,
             editor: CodeEditor::new(Id::unique(("routine_editor", id)), String::new()),
             keywords,
             original: String::new(),
@@ -580,14 +619,21 @@ impl RoutineEditorDocument {
         }
     }
 
-    fn call(&self) -> String {
-        match &self.definition {
-            Some(definition) => self
-                .session
+    /// The call for the values typed in, written again only after they or the definition
+    /// change.
+    fn call(&mut self) -> &str {
+        let (definition, parameters, values, session) = (
+            &self.definition,
+            &self.parameters,
+            &self.values,
+            &self.session,
+        );
+        self.call_text.get_or_insert_with(|| match definition {
+            Some(definition) => session
                 .dialect()
-                .write_routine_call(definition, &call_arguments(&self.parameters, &self.values)),
+                .write_routine_call(definition, &call_arguments(parameters, values)),
             None => String::new(),
-        }
+        })
     }
 
     fn has_changes(&self) -> bool {
@@ -696,11 +742,12 @@ impl RoutineEditorDocument {
         });
     }
 
-    fn open_call(&self, state: &mut AppState, run: bool) {
+    fn open_call(&mut self, state: &mut AppState, run: bool) {
+        let call = self.call().to_string();
         state.send(
             EditorRequest {
                 session: Some(self.session.clone()),
-                sql: Some(self.call()),
+                sql: Some(call),
                 title: Some(self.node.name.clone()),
                 run,
                 path: None,
@@ -709,13 +756,15 @@ impl RoutineEditorDocument {
         );
     }
 
-    fn parameters_ui(&mut self, ui: &mut Ui) {
+    /// The parameters and their values; `true` when a value was changed.
+    fn parameters_ui(&mut self, ui: &mut Ui) -> bool {
         let p = Palette::of(ui.ctx());
         ui.label(RichText::new(t("Routine_Parameters")).family(theme::semibold_family()));
         if self.parameters.is_empty() {
             ui.label(RichText::new(t("Routine_NoParameters")).color(p.muted));
-            return;
+            return false;
         }
+        let mut changed = false;
         egui::Grid::new(("routine_parameters", self.id))
             .num_columns(4)
             .spacing([12.0, 6.0])
@@ -733,26 +782,35 @@ impl RoutineEditorDocument {
                             .color(p.muted)
                             .monospace(),
                     );
-                    let direction = format!("{:?}", parameter.direction);
-                    ui.label(
-                        RichText::new(t(&format!("Enum_RoutineParameterDirection_{direction}")))
-                            .color(p.muted)
-                            .size(12.0),
-                    );
+                    let direction = match parameter.direction {
+                        RoutineParameterDirection::In => "Enum_RoutineParameterDirection_In",
+                        RoutineParameterDirection::Out => "Enum_RoutineParameterDirection_Out",
+                        RoutineParameterDirection::InOut => "Enum_RoutineParameterDirection_InOut",
+                        RoutineParameterDirection::Return => {
+                            "Enum_RoutineParameterDirection_Return"
+                        }
+                    };
+                    ui.label(RichText::new(t(direction)).color(p.muted).size(12.0));
                     let input = matches!(
                         parameter.direction,
                         RoutineParameterDirection::In | RoutineParameterDirection::InOut
                     );
-                    ui.add_enabled(
-                        input,
-                        egui::TextEdit::singleline(value)
-                            .desired_width(220.0)
-                            .hint_text("NULL"),
-                    );
+                    if ui
+                        .add_enabled(
+                            input,
+                            egui::TextEdit::singleline(value)
+                                .desired_width(220.0)
+                                .hint_text("NULL"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
                     ui.end_row();
                 }
             });
         widgets::hint(ui, t("Routine_ValueHint"));
+        changed
     }
 }
 
@@ -791,6 +849,9 @@ impl Document for RoutineEditorDocument {
         if let Some(p) = self.loading.take() {
             p.cancel();
         }
+        if let Some(p) = self.reloading.take() {
+            p.cancel();
+        }
     }
 
     fn on_action(&mut self, action: &str, state: &mut AppState) {
@@ -824,6 +885,7 @@ impl Document for RoutineEditorDocument {
                         self.values = vec![String::new(); self.parameters.len()];
                     }
                     self.definition = definition;
+                    self.call_text = None;
                     self.editor.set_text(source.unwrap_or_default());
                     self.original = self.editor.text().to_string();
                 }
@@ -840,6 +902,7 @@ impl Document for RoutineEditorDocument {
             self.values = carry_values(&self.parameters, &self.values, &parameters);
             self.parameters = parameters;
             self.definition = Some(reloaded);
+            self.call_text = None;
         }
         if self.loading.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -924,7 +987,6 @@ impl Document for RoutineEditorDocument {
             });
         });
 
-        let call = self.call();
         egui::Panel::top(Id::unique(("routine_form", self.id)))
             .resizable(true)
             .frame(egui::Frame::new().inner_margin(Margin::same(10)))
@@ -932,12 +994,15 @@ impl Document for RoutineEditorDocument {
                 egui::ScrollArea::vertical()
                     .max_height(260.0)
                     .show(ui, |ui| {
-                        self.parameters_ui(ui);
+                        if self.parameters_ui(ui) {
+                            self.call_text = None;
+                        }
+                        let call = self.call();
                         ui.add_space(6.0);
                         ui.label(RichText::new(t("Routine_Call")).family(theme::semibold_family()));
                         widgets::card_frame(p).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.add(egui::Label::new(RichText::new(&call).monospace()).wrap());
+                            ui.add(egui::Label::new(RichText::new(call).monospace()).wrap());
                         });
                         ui.add_space(6.0);
                         ui.label(
@@ -948,8 +1013,12 @@ impl Document for RoutineEditorDocument {
                     });
             });
         let dialect = self.session.dialect();
-        let splitter = dialect.splitter_options().clone();
-        let env = editor_env(&self.keywords, Some(&splitter), &self.session, state);
+        let env = editor_env(
+            &self.keywords,
+            Some(dialect.splitter_options()),
+            &self.session,
+            state,
+        );
         let output = self.editor.show(ui, &env);
         for command in output.commands {
             state.send(command);
@@ -1029,13 +1098,33 @@ mod tests {
     fn a_view_statement_keeps_what_the_engine_wrote_around_the_query() {
         let dialect = gogosql_providers::all()[1].dialect();
         let parts = view_statement::try_parse("CREATE VIEW v (a) AS SELECT 1").expect("parsed");
-        let written =
-            build_view_statement(dialect.as_ref(), Some(&parts), Some("s"), "w", "SELECT 2");
+        let written = view_save_script(
+            dialect.as_ref(),
+            Some(&parts),
+            Some("s"),
+            "w",
+            "w",
+            "SELECT 2",
+        );
         assert!(written.contains("SELECT 2"), "{written}");
         assert!(written.contains("(a)"), "{written}");
         assert!(
             written.contains("\"w\"") || written.contains("w"),
             "{written}"
         );
+    }
+
+    #[test]
+    fn a_statement_the_reader_could_not_split_is_saved_as_written() {
+        let text = "/* kept */ CREATE OR REPLACE VIEW v AS SELECT 1";
+        for provider in gogosql_providers::all() {
+            let dialect = provider.dialect();
+            let saved = view_save_script(dialect.as_ref(), None, None, "v", "v", text);
+            assert_eq!(saved, text);
+            let renamed = view_save_script(dialect.as_ref(), None, None, "v", "w", text);
+            assert!(renamed.starts_with(text), "{renamed}");
+            assert_eq!(renamed.matches("CREATE").count(), 1, "{renamed}");
+            assert!(renamed.contains("DROP VIEW"), "{renamed}");
+        }
     }
 }

@@ -17,6 +17,7 @@
 use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -143,7 +144,8 @@ impl FontRole {
 
 /// A font the PDF text is set in, and the glyphs used so far.
 pub struct UnicodeFont {
-    data: Vec<u8>,
+    /// The font file: borrowed for a bundled font, read once for an installed one.
+    data: Cow<'static, [u8]>,
     index: u32,
     outlines: Outlines,
     role: FontRole,
@@ -214,11 +216,16 @@ fn is_fixed_pitch(data: &[u8], index: u32) -> bool {
 }
 
 impl UnicodeFont {
-    pub fn new(data: Vec<u8>, index: u32) -> Option<Self> {
+    pub fn new(data: impl Into<Cow<'static, [u8]>>, index: u32) -> Option<Self> {
         Self::with_role(data, index, FontRole::Regular)
     }
 
-    pub fn with_role(data: Vec<u8>, index: u32, role: FontRole) -> Option<Self> {
+    pub fn with_role(
+        data: impl Into<Cow<'static, [u8]>>,
+        index: u32,
+        role: FontRole,
+    ) -> Option<Self> {
+        let data = data.into();
         let outlines = outlines(&data, index)?;
         Some(Self {
             data,
@@ -563,10 +570,11 @@ enum Source {
 }
 
 impl Source {
-    fn load(&self) -> Option<Vec<u8>> {
+    /// The font file: a bundled one is borrowed, never copied.
+    fn load(&self) -> Option<Cow<'static, [u8]>> {
         match self {
-            Source::Bundled(data) => Some(data.to_vec()),
-            Source::File(path) => std::fs::read(path).ok(),
+            Source::Bundled(data) => Some(Cow::Borrowed(data)),
+            Source::File(path) => std::fs::read(path).ok().map(Cow::Owned),
         }
     }
 }
@@ -577,8 +585,8 @@ fn best_of(
     candidates: impl IntoIterator<Item = Source>,
     chars: &[char],
     accept: &dyn Fn(&[u8]) -> bool,
-) -> (Option<(Source, Vec<u8>)>, usize) {
-    let mut best: Option<(usize, Source, Vec<u8>)> = None;
+) -> Option<Cow<'static, [u8]>> {
+    let mut best: Option<(usize, Cow<'static, [u8]>)> = None;
     for source in candidates {
         let Some(data) = source.load() else {
             continue;
@@ -588,37 +596,99 @@ fn best_of(
         }
         let covered = coverage(&data, 0, chars);
         if covered == chars.len() {
-            return (Some((source, data)), covered);
+            return Some(data);
         }
-        if best.as_ref().is_none_or(|(n, _, _)| covered > *n) {
-            best = Some((covered, source, data));
+        if best.as_ref().is_none_or(|(n, _)| covered > *n) {
+            best = Some((covered, data));
         }
     }
-    match best {
-        Some((n, source, data)) => (Some((source, data)), n),
-        None => (None, 0),
-    }
+    best.map(|(_, data)| data)
 }
 
-/// `best_of` over `known`, then, when that falls short, over every font installed.
-fn choose(
-    known: Vec<Source>,
-    chars: &[char],
-    accept: &dyn Fn(&[u8]) -> bool,
-) -> Option<(Source, Vec<u8>)> {
-    let (found, covered) = best_of(known, chars, accept);
-    if covered == chars.len() && found.is_some() {
-        return found;
+/// A font that may set the text, and which of the text's characters it has (parallel to
+/// [`FontIndex::chars`]). Its data is not kept: only the font finally chosen is read again.
+struct Candidate {
+    source: Source,
+    covers: Vec<bool>,
+}
+
+/// The fonts a PDF may draw from, each file read once: the known ones up front, every
+/// installed one only the first time the known ones fall short. Choosing the regular face and
+/// then each fallback compares the coverage recorded here, without reading files again.
+struct FontIndex {
+    chars: Vec<char>,
+    known: Vec<Candidate>,
+    installed: Option<Vec<Candidate>>,
+}
+
+impl FontIndex {
+    fn new(chars: Vec<char>, known: impl IntoIterator<Item = Source>) -> Self {
+        let mut index = Self {
+            chars,
+            known: Vec::new(),
+            installed: None,
+        };
+        index.known = known
+            .into_iter()
+            .filter_map(|s| index.candidate(s))
+            .collect();
+        index
     }
-    let (scanned, scanned_covered) = best_of(
-        installed_fonts().into_iter().map(Source::File),
-        chars,
-        accept,
-    );
-    if scanned_covered > covered {
-        scanned
-    } else {
-        found
+
+    fn candidate(&self, source: Source) -> Option<Candidate> {
+        let data = source.load()?;
+        let font = FontRef::from_index(&data, 0).ok()?;
+        outlines(&data, 0)?;
+        let map = font.charmap();
+        let covers = self.chars.iter().map(|c| map.map(*c).is_some()).collect();
+        Some(Candidate { source, covers })
+    }
+
+    /// The first candidate having every wanted character, else the one having most; with how
+    /// many it has.
+    fn best<'a>(candidates: &'a [Candidate], wanted: &[bool]) -> Option<(&'a Candidate, usize)> {
+        let need = wanted.iter().filter(|w| **w).count();
+        let mut best: Option<(&Candidate, usize)> = None;
+        for candidate in candidates {
+            let covered = candidate
+                .covers
+                .iter()
+                .zip(wanted)
+                .filter(|(c, w)| **c && **w)
+                .count();
+            if covered == need {
+                return Some((candidate, covered));
+            }
+            if best.is_none_or(|(_, n)| covered > n) {
+                best = Some((candidate, covered));
+            }
+        }
+        best
+    }
+
+    /// The best known font for the `wanted` characters, else, when it falls short, the best
+    /// installed one; `None` when no font has any of them.
+    fn choose(&mut self, wanted: &[bool]) -> Option<&Candidate> {
+        let need = wanted.iter().filter(|w| **w).count();
+        let known = Self::best(&self.known, wanted).map(|(_, n)| n).unwrap_or(0);
+        if known < need {
+            if self.installed.is_none() {
+                let scanned = installed_fonts()
+                    .into_iter()
+                    .filter_map(|p| self.candidate(Source::File(p)))
+                    .collect();
+                self.installed = Some(scanned);
+            }
+            let installed = self.installed.as_deref().unwrap_or_default();
+            if let Some((c, n)) = Self::best(installed, wanted)
+                && n > known
+            {
+                return Some(c);
+            }
+        }
+        Self::best(&self.known, wanted)
+            .filter(|(_, n)| *n > 0 || need == 0)
+            .map(|(c, _)| c)
     }
 }
 
@@ -660,12 +730,25 @@ impl PdfFonts {
         let chars = distinct_chars(texts.iter().chain(mono_texts).map(String::as_str));
         let mut known = vec![Source::Bundled(crate::fonts::INTER_REGULAR)];
         known.extend(SYSTEM_FONTS.iter().map(|p| Source::File(p.into())));
-        let (source, data) = choose(known.clone(), &chars, &|_| true)?;
-        let regular = UnicodeFont::with_role(data, 0, FontRole::Regular)?;
-        let has: Vec<char> = chars
+        let mut index = FontIndex::new(chars, known);
+        let everything = vec![true; index.chars.len()];
+        let (source, regular_covers) = index
+            .choose(&everything)
+            .map(|c| (c.source.clone(), c.covers.clone()))
+            .or_else(|| {
+                // No character wanted: the bundled face still sets the text.
+                index
+                    .known
+                    .first()
+                    .map(|c| (c.source.clone(), c.covers.clone()))
+            })?;
+        let regular = UnicodeFont::with_role(source.load()?, 0, FontRole::Regular)?;
+        let has: Vec<char> = index
+            .chars
             .iter()
-            .copied()
-            .filter(|c| regular.covers(*c))
+            .zip(&regular_covers)
+            .filter(|(_, c)| **c)
+            .map(|(ch, _)| *ch)
             .collect();
 
         let bold_sources = match &source {
@@ -683,34 +766,35 @@ impl PdfFonts {
         let mut mono_known = vec![Source::Bundled(crate::fonts::CASCADIA_MONO)];
         mono_known.extend(MONO_FONTS.iter().map(|p| Source::File(p.into())));
         let mono = best_of(mono_known, &mono_chars, &|d| is_fixed_pitch(d, 0))
-            .0
-            .and_then(|(_, data)| UnicodeFont::with_role(data, 0, FontRole::Mono));
+            .and_then(|data| UnicodeFont::with_role(data, 0, FontRole::Mono));
 
         let mut faces = vec![regular];
         faces.extend(bold);
         faces.extend(mono);
         // Whatever the regular face lacks is drawn from the fonts that have it: the known ones
-        // first, then any installed.
-        let mut lacking: Vec<char> = chars
-            .iter()
-            .copied()
-            .filter(|c| !faces[0].covers(*c))
-            .collect();
+        // first, then any installed. Coverage comes from the index; only the chosen file is
+        // read again.
+        let mut lacking: Vec<bool> = regular_covers.iter().map(|c| !c).collect();
         let mut n = 0;
-        while !lacking.is_empty() && n < MAX_FALLBACKS {
-            let Some((_, data)) = choose(known.clone(), &lacking, &|_| true) else {
+        while lacking.iter().any(|l| *l) && n < MAX_FALLBACKS {
+            let Some(candidate) = index.choose(&lacking) else {
                 break;
             };
-            if coverage(&data, 0, &lacking) == 0 {
+            let covers = candidate.covers.clone();
+            let Some(face) = candidate
+                .source
+                .load()
+                .and_then(|data| UnicodeFont::with_role(data, 0, FontRole::Fallback(n)))
+            else {
                 break;
+            };
+            for (l, c) in lacking.iter_mut().zip(&covers) {
+                *l &= !c;
             }
-            let Some(face) = UnicodeFont::with_role(data, 0, FontRole::Fallback(n)) else {
-                break;
-            };
-            lacking.retain(|c| !face.covers(*c));
             faces.push(face);
             n += 1;
         }
+        let chars = index.chars;
         let mut fonts = Self {
             faces,
             missing: Vec::new(),

@@ -28,7 +28,8 @@ impl ExceptionTranslator for FallbackExceptionTranslator {
     }
 
     fn try_translate(&self, error: &GgsError, correlation: CorrelationId) -> Option<ErrorDetail> {
-        // Timeouts, denied access, I/O failures and exhausted memory get their own descriptions.
+        // Timeouts, denied access and exhausted memory get their own descriptions; any other I/O
+        // failure is left to the caller's fallback key, which says what was being done.
         // I/O errors arrive as text, so the kind is read back from the message `std::io::Error` produces.
         let GgsError::Io(message) = error else {
             return None;
@@ -45,7 +46,7 @@ impl ExceptionTranslator for FallbackExceptionTranslator {
         } else if lower.contains("out of memory") {
             ("Error_OutOfMemory", "GGS-GEN-0004", ErrorSeverity::Fatal)
         } else {
-            ("Error_IoFailure", "GGS-GEN-0003", ErrorSeverity::Error)
+            return None;
         };
         let mut detail = ErrorDetail::new(key)
             .code(code)
@@ -55,6 +56,11 @@ impl ExceptionTranslator for FallbackExceptionTranslator {
         Some(detail)
     }
 }
+
+/// The code of an I/O failure no translator describes.
+pub const FALLBACK_IO_CODE: &str = "GGS-GEN-0003";
+/// The code of any other failure no translator describes.
+pub const FALLBACK_CODE: &str = "GGS-GEN-0000";
 
 /// Logs every failure and, above `Information`, raises a user-visible notification — which is
 /// what makes silent errors impossible by construction.
@@ -108,7 +114,14 @@ impl ErrorReporter {
         if let Some(detail) = self.try_translate(error, correlation) {
             return detail;
         }
+        // The fallback path still carries a code: I/O failures their own, anything else the
+        // generic one.
+        let code = match error {
+            GgsError::Io(_) => FALLBACK_IO_CODE,
+            _ => FALLBACK_CODE,
+        };
         let mut detail = ErrorDetail::new(fallback_key)
+            .code(code)
             .severity(ErrorSeverity::Error)
             .technical(error.to_string());
         detail.correlation_id = correlation;
@@ -171,7 +184,7 @@ impl ErrorReporter {
 
 fn log(detail: &ErrorDetail) {
     let correlation = detail.correlation_id.to_string();
-    let code = detail.code.as_deref().unwrap_or("GGS-0000");
+    let code = detail.code.as_deref().unwrap_or(FALLBACK_CODE);
     let sql_state = detail.sql_state.as_deref().unwrap_or("-");
     let engine = detail.engine_error_code.as_deref().unwrap_or("-");
     let technical = detail.technical_message.as_deref().unwrap_or("");
@@ -234,6 +247,7 @@ mod tests {
         assert_eq!(detail.message_key, "Error_Unexpected");
         assert_eq!(detail.correlation_id, correlation);
         assert_eq!(detail.technical_message.as_deref(), Some("boom"));
+        assert_eq!(detail.code.as_deref(), Some(FALLBACK_CODE));
     }
 
     #[test]
@@ -247,7 +261,9 @@ mod tests {
             "Fallback",
             CorrelationId::new(),
         );
-        assert_eq!(detail.message_key, "Error_IoFailure");
+        // A plain I/O failure keeps the caller's key, which says what was being done.
+        assert_eq!(detail.message_key, "Fallback");
+        assert_eq!(detail.code.as_deref(), Some(FALLBACK_IO_CODE));
     }
 
     #[test]

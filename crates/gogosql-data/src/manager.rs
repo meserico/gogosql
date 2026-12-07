@@ -26,6 +26,8 @@ pub struct ConnectionManager {
     registry: Arc<ProviderRegistry>,
     sessions: RwLock<Vec<Arc<Session>>>,
     listeners: RwLock<Vec<SharedConnectionListener>>,
+    /// Bumped whenever a session is added or removed: observers copy the list only on change.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl ConnectionManager {
@@ -34,7 +36,12 @@ impl ConnectionManager {
             registry,
             sessions: RwLock::new(Vec::new()),
             listeners: RwLock::new(Vec::new()),
+            revision: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+    /// Changes whenever the list of sessions changes.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::SeqCst)
     }
     pub fn registry(&self) -> &Arc<ProviderRegistry> {
         &self.registry
@@ -69,6 +76,8 @@ impl ConnectionManager {
             return Err(error);
         }
         self.sessions.write().push(session.clone());
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         tracing::info!(
             name = %descriptor.display_name,
             provider = %descriptor.provider_id,
@@ -105,7 +114,10 @@ impl ConnectionManager {
             let Some(index) = sessions.iter().position(|s| s.id() == session_id) else {
                 return;
             };
-            sessions.remove(index)
+            let removed = sessions.remove(index);
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            removed
         };
         session.cancel_running();
         session.close();

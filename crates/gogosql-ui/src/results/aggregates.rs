@@ -64,12 +64,21 @@ pub fn compute(values: &[&Value]) -> Aggregates {
         let sum: f64 = numbers.iter().sum();
         a.sum = Some(sum);
         a.avg = Some(sum / numbers.len() as f64);
-        numbers.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        // The median needs only the middle values: a selection, not a full sort, under the
+        // same total order as every other sort (NaN has a place).
         let mid = numbers.len() / 2;
-        a.median = Some(if numbers.len().is_multiple_of(2) {
-            (numbers[mid - 1] + numbers[mid]) / 2.0
+        let even = numbers.len().is_multiple_of(2);
+        let (lower, upper, _) = numbers.select_nth_unstable_by(mid, f64::total_cmp);
+        let upper = *upper;
+        a.median = Some(if even {
+            let below = lower
+                .iter()
+                .copied()
+                .max_by(f64::total_cmp)
+                .unwrap_or(upper);
+            (below + upper) / 2.0
         } else {
-            numbers[mid]
+            upper
         });
     }
     a
@@ -107,5 +116,21 @@ mod tests {
         assert_eq!(a.median, Some(3.0));
         assert_eq!(a.min.as_deref(), Some("1"));
         assert_eq!(a.max.as_deref(), Some("5"));
+    }
+
+    #[test]
+    fn median_is_total_with_nan_and_even_counts() {
+        let vals = [Value::Int(4), Value::Int(1), Value::Int(3), Value::Int(2)];
+        let refs: Vec<&Value> = vals.iter().collect();
+        assert_eq!(compute(&refs).median, Some(2.5));
+        let vals = [
+            Value::Float(f64::NAN),
+            Value::Int(1),
+            Value::Text("9".into()),
+        ];
+        let refs: Vec<&Value> = vals.iter().collect();
+        let a = compute(&refs);
+        assert_eq!(a.numbers, 2);
+        assert!(a.median.is_some_and(f64::is_nan));
     }
 }

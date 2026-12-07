@@ -20,7 +20,8 @@ use crate::workbench::{self, EditorOp, Engine, prefs, shared, templates};
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, GgsResult, MetadataNode, MetadataNodeKind,
-    NotificationSeverity, PlanOptions, StatementInfo, StatementResult, TableDefinition,
+    NotificationSeverity, PlanOptions, StatementInfo, StatementRepeat, StatementResult,
+    TableDefinition,
 };
 use gogosql_data::Session;
 use gogosql_sql::params::{self, ParameterKind, ParameterValue};
@@ -28,6 +29,14 @@ use gogosql_sql::{Dialect, directives, sqlcmd};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// What [`SqlEditorDocument::prepare_run`] hands to the runner.
+pub(super) struct PreparedRun {
+    pub statements: Vec<StatementInfo>,
+    /// `GO n` batches, repeated by the runner instead of copied.
+    pub repeats: Vec<StatementRepeat>,
+    pub stop_on_error: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum SideTab {
@@ -95,6 +104,10 @@ pub(super) struct Studio {
     /// When the text (or the session) last changed without the names being checked since.
     pub(super) unknown_due: Option<std::time::Instant>,
     unknown_pending: Option<Pending<Vec<gogosql_data::completion::UnknownName>>>,
+    /// SQLCMD expansion (it reads `:r` files) running off the interface thread for a run.
+    sqlcmd_pending: Option<(ExecuteScope, Pending<sqlcmd::SqlcmdScript>)>,
+    /// The expanded script the next run of its scope takes.
+    sqlcmd_ready: Option<(ExecuteScope, sqlcmd::SqlcmdScript)>,
 }
 
 impl Studio {
@@ -610,36 +623,40 @@ impl SqlEditorDocument {
         statements: Vec<StatementInfo>,
         dialect: &dyn Dialect,
         state: &mut AppState,
-    ) -> Option<(Vec<StatementInfo>, bool)> {
+    ) -> Option<PreparedRun> {
         let snapshot = prefs::snapshot();
         let mut stop_on_error = snapshot.stop_on_error;
         let mut statements = statements;
+        let mut repeats = Vec::new();
         if self.studio.sqlcmd {
-            let source = statements
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\nGO\n");
-            let base = self
-                .path
-                .as_ref()
-                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-            match sqlcmd::expand(&source, base.as_deref(), &|p| std::fs::read_to_string(p)) {
-                Ok(script) => {
-                    stop_on_error = script.stop_on_error;
-                    statements = dialect.split(&script.text);
-                }
-                Err(e) => {
-                    state.add_message(t("Editor_Sqlcmd"), e.to_string(), true);
-                    state.notify_simple(
-                        NotificationSeverity::Error,
-                        "Editor_SqlcmdFailed",
-                        None,
-                        &[],
-                    );
+            // The expansion reads files, so it runs as a task; when it is done the run starts
+            // again and takes the expanded script.
+            let script = match self.studio.sqlcmd_ready.take() {
+                Some((ready_scope, script)) if ready_scope == scope => script,
+                _ => {
+                    if self.studio.sqlcmd_pending.is_none() {
+                        let source = statements
+                            .iter()
+                            .map(|s| s.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\nGO\n");
+                        let file = self.path.clone();
+                        let descriptor = BackgroundTaskDescriptor::new("Editor_SqlcmdExpanding")
+                            .category(BackgroundTaskCategory::Query);
+                        let pending = state.spawn(descriptor, move |_, _| {
+                            sqlcmd::expand(&source, file.as_deref(), &|p| {
+                                std::fs::read_to_string(p)
+                            })
+                            .map_err(Into::into)
+                        });
+                        self.studio.sqlcmd_pending = Some((scope, pending));
+                    }
                     return None;
                 }
-            }
+            };
+            stop_on_error = script.stop_on_error;
+            // `GO n`: each batch is split once and kept once; the runner repeats it.
+            (statements, repeats) = script.statements(dialect);
         }
         let options = dialect.splitter_options().clone();
         let found: Vec<Vec<params::Parameter>> = statements
@@ -666,7 +683,11 @@ impl SqlEditorDocument {
                 }
             }
         }
-        Some((statements, stop_on_error))
+        Some(PreparedRun {
+            statements,
+            repeats,
+            stop_on_error,
+        })
     }
 
     /// The values window; Run writes the values and starts the run again.
@@ -997,6 +1018,27 @@ impl SqlEditorDocument {
 
     pub(super) fn poll_studio(&mut self, state: &mut AppState) {
         self.check_unknown_names(state);
+        if let Some((scope, pending)) = &self.studio.sqlcmd_pending
+            && let Some(outcome) = pending.poll()
+        {
+            let scope = *scope;
+            self.studio.sqlcmd_pending = None;
+            match outcome {
+                Ok(script) => {
+                    self.studio.sqlcmd_ready = Some((scope, script));
+                    state.send(AppCommand::ExecuteForced(scope));
+                }
+                Err(e) => {
+                    let detail = state.report(&e, "Editor_SqlcmdFailed");
+                    let args: Vec<&dyn ToString> = detail
+                        .message_arguments
+                        .iter()
+                        .map(|a| a as &dyn ToString)
+                        .collect();
+                    state.add_message(t("Editor_Sqlcmd"), tf(&detail.message_key, &args), true);
+                }
+            }
+        }
         if let Some(outcome) = take_finished(&mut self.studio.dedicated) {
             match outcome {
                 Ok(session) => {
@@ -1122,7 +1164,7 @@ impl SqlEditorDocument {
             {
                 Ok(Some(set)) => {
                     if let Some(grid) = self.results.grid_mut(tab) {
-                        grid.set_result(set);
+                        grid.reload_keeping_edits(set);
                     }
                 }
                 Ok(None) => {}
@@ -1628,7 +1670,11 @@ impl SqlEditorDocument {
                     ui.close();
                 }
                 if ui
-                    .button(format!("{}   Ctrl+Shift+D", t("Editor_DuplicateLine")))
+                    .add(egui::Button::new(t("Editor_DuplicateLine")).shortcut_text(
+                        crate::gestures::text(&crate::gestures::effective(
+                            &crate::gestures::DUPLICATE_LINE,
+                        )),
+                    ))
                     .clicked()
                 {
                     self.workbench_op(EditorOp::DuplicateLine, state);
@@ -1688,18 +1734,13 @@ impl SqlEditorDocument {
         }
     }
 
-    /// Keys of the workbench: Ctrl+9 / Ctrl+0.
+    /// Keys of the workbench: the database and schema pickers (`gestures`, rebindable).
     pub(super) fn studio_keys(&mut self, ui: &Ui, state: &mut AppState) {
+        use crate::gestures::{PICK_DATABASE, PICK_SCHEMA, effective};
         let (db, schema) = ui.input_mut(|i| {
             (
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::Num9,
-                )),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    egui::Key::Num0,
-                )),
+                i.consume_shortcut(&effective(&PICK_DATABASE)),
+                i.consume_shortcut(&effective(&PICK_SCHEMA)),
             )
         });
         if db {

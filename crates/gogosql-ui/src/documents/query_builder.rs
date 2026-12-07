@@ -333,6 +333,24 @@ impl QueryDesign {
         }
     }
 
+    /// The query a view saved from the design stores: the preview's row limit is left out (it
+    /// would cap the view for good), and so are the sorts, since a view has no order and SQL
+    /// Server refuses an ORDER BY in one.
+    pub fn view_query(&self) -> SelectQuery {
+        let mut query = self.to_query();
+        query.row_limit = None;
+        query.sorts.clear();
+        query
+    }
+
+    /// The CREATE VIEW for the design, in `dialect`, in the schema of its first table; `None`
+    /// while the design cannot be written.
+    pub fn create_view(&self, dialect: &dyn gogosql_sql::Dialect, name: &str) -> Option<String> {
+        let body = gogosql_sql::query_writer::try_write(dialect, &self.view_query()).ok()?;
+        let schema = self.tables.first().and_then(|t| t.node.schema_name.clone());
+        Some(dialect.write_create_view(schema.as_deref(), name, &body))
+    }
+
     pub fn to_query(&self) -> SelectQuery {
         let Some(first) = self.tables.first() else {
             return SelectQuery::default();
@@ -687,6 +705,38 @@ fn box_rect(table: &QueryTable) -> Rect {
 /// The tables of a statement read back from SQL, with their definitions when they could be read.
 type LoadedTables = Vec<(String, MetadataNode, Option<TableDefinition>)>;
 
+/// The aggregates a HAVING condition can use (every one but "none").
+fn having_aggregates() -> &'static [AggregateFunction] {
+    static LIST: std::sync::LazyLock<Vec<AggregateFunction>> = std::sync::LazyLock::new(|| {
+        AggregateFunction::ALL
+            .into_iter()
+            .filter(|a| *a != AggregateFunction::None)
+            .collect()
+    });
+    &LIST
+}
+
+/// The operators a HAVING condition can use: comparisons only.
+fn having_operators() -> &'static [FilterOperator] {
+    static LIST: std::sync::LazyLock<Vec<FilterOperator>> = std::sync::LazyLock::new(|| {
+        FilterOperator::ALL
+            .into_iter()
+            .filter(|o| {
+                !matches!(
+                    o,
+                    FilterOperator::Contains
+                        | FilterOperator::StartsWith
+                        | FilterOperator::EndsWith
+                        | FilterOperator::IsNull
+                        | FilterOperator::IsNotNull
+                        | FilterOperator::In
+                )
+            })
+            .collect()
+    });
+    &LIST
+}
+
 /// The builder document.
 pub struct QueryBuilderDocument {
     id: DocumentId,
@@ -694,7 +744,14 @@ pub struct QueryBuilderDocument {
     design: QueryDesign,
     catalogue: Option<Pending<Vec<MetadataNode>>>,
     available: Vec<MetadataNode>,
+    /// The lower-cased names of `available`, parallel to it.
+    available_lower: Vec<String>,
+    /// The indexes of `available` matching `filter`, and the filter they were read for.
+    visible: Vec<usize>,
+    visible_for: Option<String>,
     filter: String,
+    /// The HAVING column choices (`("", "")` is `*`), rebuilt when the design changes.
+    having_columns: Vec<(String, String)>,
     adding: Vec<Pending<(MetadataNode, Option<TableDefinition>)>>,
     canvas: Canvas,
     /// The column being dragged towards another box, to join on.
@@ -733,7 +790,11 @@ impl QueryBuilderDocument {
             design: QueryDesign::new(),
             catalogue,
             available: Vec::new(),
+            available_lower: Vec::new(),
+            visible: Vec::new(),
+            visible_for: None,
             filter: String::new(),
+            having_columns: Vec::new(),
             adding: Vec::new(),
             canvas: Canvas::default(),
             dragging: None,
@@ -910,30 +971,9 @@ impl QueryBuilderDocument {
                 changed = true;
             }
         });
-        let mut columns: Vec<(String, String)> = vec![(String::new(), String::new())];
-        for table in &self.design.tables {
-            for column in &table.columns {
-                columns.push((table.alias.clone(), column.name.clone()));
-            }
-        }
-        let aggregates: Vec<AggregateFunction> = AggregateFunction::ALL
-            .into_iter()
-            .filter(|a| *a != AggregateFunction::None)
-            .collect();
-        let operators: Vec<FilterOperator> = FilterOperator::ALL
-            .into_iter()
-            .filter(|o| {
-                !matches!(
-                    o,
-                    FilterOperator::Contains
-                        | FilterOperator::StartsWith
-                        | FilterOperator::EndsWith
-                        | FilterOperator::IsNull
-                        | FilterOperator::IsNotNull
-                        | FilterOperator::In
-                )
-            })
-            .collect();
+        let columns = &self.having_columns;
+        let aggregates = having_aggregates();
+        let operators = having_operators();
         let mut removed = None;
         for (index, row) in self.design.having.iter_mut().enumerate() {
             ui.horizontal_wrapped(|ui| {
@@ -957,7 +997,7 @@ impl QueryBuilderDocument {
                     ("qb_hv_agg", index),
                     &t("A11y_Aggregate"),
                     &mut row.aggregate,
-                    &aggregates,
+                    aggregates,
                     90.0,
                     |a| t(&a.key()),
                 );
@@ -967,7 +1007,7 @@ impl QueryBuilderDocument {
                     ("qb_hv_col", index),
                     &t("Detail_Column"),
                     &mut selected,
-                    &columns,
+                    columns,
                     120.0,
                     |(a, c)| {
                         if c.is_empty() {
@@ -986,7 +1026,7 @@ impl QueryBuilderDocument {
                     ("qb_hv_op", index),
                     &t("A11y_Operator"),
                     &mut row.operator,
-                    &operators,
+                    operators,
                     80.0,
                     |o| t(&o.key()),
                 );
@@ -1069,6 +1109,14 @@ impl QueryBuilderDocument {
         self.sql = gogosql_sql::query_writer::try_write(self.session.dialect().as_ref(), &query)
             .unwrap_or_default();
         self.warnings = self.design.warnings(&query);
+        self.having_columns.clear();
+        self.having_columns.push((String::new(), String::new()));
+        for table in &self.design.tables {
+            for column in &table.columns {
+                self.having_columns
+                    .push((table.alias.clone(), column.name.clone()));
+            }
+        }
     }
 
     fn send_sql(&self, state: &mut AppState, sql: String, run: bool) {
@@ -1094,8 +1142,10 @@ impl QueryBuilderDocument {
             ui.set_width(320.0);
             ui.label(RichText::new(t("Query_SaveAsView")).family(theme::semibold_family()));
             ui.add_space(6.0);
-            ui.label(t("Query_ViewName"));
-            let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+            let label = ui.label(t("Query_ViewName"));
+            let r = ui
+                .add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
+                .labelled_by(label.id);
             r.request_focus();
             let valid = !name.trim().is_empty();
             if !valid {
@@ -1124,17 +1174,10 @@ impl QueryBuilderDocument {
         match done {
             Some(true) => {
                 let name = self.view_name.take().unwrap_or_default();
-                let schema = self
-                    .design
-                    .tables
-                    .first()
-                    .and_then(|t| t.node.schema_name.clone());
-                let statement = self.session.dialect().write_create_view(
-                    schema.as_deref(),
-                    name.trim(),
-                    &self.sql,
-                );
-                self.send_sql(state, statement, false);
+                let dialect = self.session.dialect();
+                if let Some(statement) = self.design.create_view(dialect.as_ref(), name.trim()) {
+                    self.send_sql(state, statement, false);
+                }
             }
             Some(false) => self.view_name = None,
             None => {}
@@ -1154,17 +1197,20 @@ impl QueryBuilderDocument {
         if self.catalogue.is_some() {
             widgets::indeterminate_bar(ui, ui.available_width(), 3.0);
         }
-        let needle = self.filter.trim().to_lowercase();
+        if self.visible_for.as_deref() != Some(self.filter.as_str()) {
+            let needle = self.filter.trim().to_lowercase();
+            self.visible = (0..self.available.len())
+                .filter(|&i| needle.is_empty() || self.available_lower[i].contains(&needle))
+                .collect();
+            self.visible_for = Some(self.filter.clone());
+        }
         let mut chosen = None;
+        let row_height = 24.0 + ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .id_salt(("qb_tables", self.id))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for node in self
-                    .available
-                    .iter()
-                    .filter(|n| needle.is_empty() || n.name.to_lowercase().contains(&needle))
-                {
+            .show_rows(ui, row_height, self.visible.len(), |ui, range| {
+                for node in self.visible[range].iter().map(|&i| &self.available[i]) {
                     let icon = if node.kind == gogosql_abstractions::MetadataNodeKind::Table {
                         icons::TABLE
                     } else {
@@ -1230,16 +1276,17 @@ impl QueryBuilderDocument {
             );
         }
         let zoom = self.canvas.zoom;
-        let mut column_rects: Vec<(String, String, Rect)> = Vec::new();
-        let mut box_rects: Vec<(String, Rect)> = Vec::new();
+        // Borrowed: one rectangle per visible column, no name copied per frame.
+        let mut column_rects: Vec<(&str, &str, Rect)> = Vec::new();
+        let mut box_rects: Vec<(&str, Rect)> = Vec::new();
         for table in &self.design.tables {
             let screen = self.canvas.rect_to_screen(origin, box_rect(table));
-            box_rects.push((table.alias.clone(), screen));
+            box_rects.push((&table.alias, screen));
             for (i, column) in table.columns.iter().take(MAX_ROWS).enumerate() {
                 let top = screen.top() + (HEADER + i as f32 * ROW) * zoom;
                 column_rects.push((
-                    table.alias.clone(),
-                    column.name.clone(),
+                    &table.alias,
+                    &column.name,
                     Rect::from_min_max(
                         pos2(screen.left(), top),
                         pos2(screen.right(), top + ROW * zoom),
@@ -1252,10 +1299,10 @@ impl QueryBuilderDocument {
             let find = |a: &str, c: &str| {
                 column_rects
                     .iter()
-                    .find(|(x, y, _)| x == a && y == c)
+                    .find(|(x, y, _)| *x == a && *y == c)
                     .map(|(_, _, r)| *r)
             };
-            let boxes = |a: &str| box_rects.iter().find(|(x, _)| x == a).map(|(_, r)| *r);
+            let boxes = |a: &str| box_rects.iter().find(|(x, _)| *x == a).map(|(_, r)| *r);
             if let (Some(l), Some(r), Some(lb), Some(rb)) = (
                 find(&join.left_alias, &join.left_column),
                 find(&join.right_alias, &join.right_column),
@@ -1282,6 +1329,13 @@ impl QueryBuilderDocument {
         let mut toggled = None;
         let mut removed = None;
         let generation = self.design.generation;
+        // The outputs as a set, once per frame, instead of a scan per column.
+        let selected_columns: std::collections::HashSet<(&str, &str)> = self
+            .design
+            .outputs
+            .iter()
+            .map(|o| (o.alias.as_str(), o.column.as_str()))
+            .collect();
         for table in &self.design.tables {
             let screen = self.canvas.rect_to_screen(origin, box_rect(table));
             painter.rect(
@@ -1366,7 +1420,8 @@ impl QueryBuilderDocument {
                 if response.hovered() {
                     painter.rect_filled(row, 0.0, p.hover);
                 }
-                let selected = self.design.is_selected(&table.alias, &column.name);
+                let selected =
+                    selected_columns.contains(&(table.alias.as_str(), column.name.as_str()));
                 let check = Rect::from_center_size(
                     row.left_center() + vec2(12.0 * zoom, 0.0),
                     Vec2::splat(11.0 * zoom),
@@ -1388,7 +1443,7 @@ impl QueryBuilderDocument {
                         Align2::CENTER_CENTER,
                         icons::CHECK,
                         FontId::proportional(9.0 * zoom),
-                        Color32::WHITE,
+                        p.on_accent,
                     );
                 }
                 let name = if column.is_key {
@@ -1418,16 +1473,6 @@ impl QueryBuilderDocument {
                 }
             }
         }
-        // The box being moved follows the pointer.
-        if let Some(alias) = &self.moving {
-            let delta = ui.input(|i| i.pointer.delta()) / zoom;
-            if let Some(table) = self.design.tables.iter_mut().find(|t| &t.alias == alias) {
-                table.position += delta;
-            }
-            if !ui.input(|i| i.pointer.primary_down()) {
-                self.moving = None;
-            }
-        }
         // A column being dragged draws a line to the pointer; dropped on another column, it joins.
         if let Some((alias, column)) = self.dragging.clone() {
             let pointer = ui.input(|i| i.pointer.interact_pos());
@@ -1440,16 +1485,28 @@ impl QueryBuilderDocument {
                 painter.line_segment([from.right_center(), pointer], Stroke::new(1.5, p.accent));
             }
             if !ui.input(|i| i.pointer.primary_down()) {
-                if let Some(pointer) = pointer
-                    && let Some((a, c, _)) = column_rects
+                let target = pointer.and_then(|pointer| {
+                    column_rects
                         .iter()
                         .find(|(a, _, r)| r.contains(pointer) && *a != alias)
-                {
-                    changed |= self.design.add_join((&alias, &column), (a, c));
+                        .map(|(a, c, _)| (a.to_string(), c.to_string()))
+                });
+                if let Some((a, c)) = target {
+                    changed |= self.design.add_join((&alias, &column), (&a, &c));
                 }
                 self.dragging = None;
             }
             ui.ctx().request_repaint();
+        }
+        // The box being moved follows the pointer.
+        if let Some(alias) = &self.moving {
+            let delta = ui.input(|i| i.pointer.delta()) / zoom;
+            if let Some(table) = self.design.tables.iter_mut().find(|t| &t.alias == alias) {
+                table.position += delta;
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.moving = None;
+            }
         }
         if self.moving.is_none() && self.dragging.is_none() {
             self.canvas.interact(ui, origin, &background);
@@ -1714,7 +1771,11 @@ impl Document for QueryBuilderDocument {
         let mut changed = false;
         if let Some(result) = take_finished(&mut self.catalogue) {
             match result {
-                Ok(found) => self.available = found,
+                Ok(found) => {
+                    self.available_lower = found.iter().map(|n| n.name.to_lowercase()).collect();
+                    self.available = found;
+                    self.visible_for = None;
+                }
                 Err(error) if !error.is_cancelled() => {
                     state.report(&error, "Query_CatalogueFailed");
                 }
@@ -2026,5 +2087,23 @@ mod tests {
         let dialect = gogosql_providers::all()[0].dialect();
         let sql = gogosql_sql::query_writer::write(dialect.as_ref(), &design.to_query());
         assert!(sql.contains("JOIN") && sql.contains("LIMIT 200"), "{sql}");
+    }
+
+    #[test]
+    fn a_view_keeps_neither_the_preview_limit_nor_the_sorts() {
+        let mut design = two_tables();
+        design.add_join(("t1", "id"), ("t2", "customer_id"));
+        design.toggle_column("t1", "name");
+        design.set_sort(0, SortDirection::Ascending);
+        assert!(design.has_row_limit);
+        for provider in gogosql_providers::all() {
+            let dialect = provider.dialect();
+            let sql = design.create_view(dialect.as_ref(), "v").expect("written");
+            let upper = sql.to_uppercase();
+            assert!(upper.contains("JOIN"), "{sql}");
+            for banned in ["LIMIT", "TOP", "FETCH FIRST", "ORDER BY", "200"] {
+                assert!(!upper.contains(banned), "{banned} in {sql}");
+            }
+        }
     }
 }

@@ -32,6 +32,11 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
         false
     }
 
+    /// DuckDB lists the comment set by `COMMENT ON COLUMN` in its information schema.
+    fn column_comment_expression(&self) -> &'static str {
+        "column_comment"
+    }
+
     fn sequences_query(&self, dialect: &dyn Dialect) -> Option<String> {
         Some(format!(
             "SELECT sequence_name\nFROM duckdb_sequences()\nWHERE schema_name = {} AND database_name = current_database() AND NOT temporary\nORDER BY sequence_name",

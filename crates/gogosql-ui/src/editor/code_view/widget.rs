@@ -39,6 +39,34 @@ pub struct ViewParams<'a> {
     pub scroll_to_caret: bool,
     /// The size the view fills at least.
     pub min_size: Vec2,
+    /// What the highlighting depends on besides the text (theme, font, matches, statement):
+    /// the layout is rebuilt when it or the text's revision changes.
+    pub style_key: u64,
+    /// A counter the owner bumps whenever it replaces the text itself; while it stays the
+    /// same, the text is known not to have changed from outside (no comparison needed).
+    pub outside_edits: u64,
+}
+
+/// What a laid-out text was built from: equal keys give the same galley.
+#[derive(PartialEq)]
+struct LayoutKey {
+    revision: u64,
+    style: u64,
+    wrap: u32,
+    pixels_per_point: u32,
+    hidden: Vec<(usize, usize)>,
+}
+
+/// The galley of the shown text, kept across frames.
+///
+/// **Proxy** (GoF): stands in for laying the text out again; it is used only while its key
+/// matches and egui's text cache still holds `probe` (a cleared cache means the font atlas
+/// was rebuilt and the galley's glyphs point into the old one).
+struct LaidOut {
+    key: LayoutKey,
+    probe: Arc<Galley>,
+    galley: Arc<Galley>,
+    map: DisplayMap,
 }
 
 /// What the view did this frame.
@@ -85,6 +113,16 @@ pub struct CodeView {
     last_interaction: f64,
     /// Time, place and count of the last press (double and triple clicks).
     clicks: (f64, Pos2, u8),
+    /// Bumped on every change of the text, by the view or from outside: the key of every cache
+    /// that depends on the text, so nothing hashes or copies the buffer to learn it changed.
+    revision: u64,
+    /// The owner's outside-edit counter as of the last [`Self::sync`].
+    synced_outside: u64,
+    /// The revision `last_text` holds.
+    last_text_revision: u64,
+    /// The lines of the text at a revision.
+    lines: (u64, Arc<Lines>),
+    laid_out: Option<LaidOut>,
 }
 
 impl CodeView {
@@ -103,7 +141,30 @@ impl CodeView {
             options: None,
             last_interaction: 0.0,
             clicks: (f64::NEG_INFINITY, Pos2::ZERO, 0),
+            revision: 0,
+            synced_outside: 0,
+            last_text_revision: 0,
+            lines: (0, Arc::new(Lines::of(text))),
+            laid_out: None,
         }
+    }
+
+    /// The revision of the text: it changes whenever the text does.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The galley kept from the last frame (read by the tests that check it is reused).
+    pub fn laid_out_galley(&self) -> Option<Arc<Galley>> {
+        self.laid_out.as_ref().map(|l| Arc::clone(&l.galley))
+    }
+
+    /// The lines of `text` (the buffer this view shows), computed once per revision.
+    pub fn lines(&mut self, text: &str) -> Arc<Lines> {
+        if self.lines.0 != self.revision {
+            self.lines = (self.revision, Arc::new(Lines::of(text)));
+        }
+        Arc::clone(&self.lines.1)
     }
 
     pub fn id(&self) -> Id {
@@ -111,13 +172,24 @@ impl CodeView {
     }
 
     /// Records a change made to the text from outside the view (one undo step), keeping the
-    /// folds in step. Called before the outside changes the carets.
-    pub fn sync(&mut self, text: &str, options: Option<&SplitterOptions>, time: f64) {
+    /// folds in step. Called before the outside changes the carets. `outside_edits` is the
+    /// owner's counter of its own changes: the text is compared only when it moved.
+    pub fn sync(
+        &mut self,
+        text: &str,
+        options: Option<&SplitterOptions>,
+        time: f64,
+        outside_edits: u64,
+    ) {
         if self.options.as_ref() != options {
             // Another dialect: its comments, quotes and blocks fold differently.
             self.options = options.cloned();
             self.folding.update(text, options);
         }
+        if outside_edits == self.synced_outside {
+            return;
+        }
+        self.synced_outside = outside_edits;
         if text == self.last_text {
             return;
         }
@@ -137,7 +209,10 @@ impl CodeView {
         self.cursors = after;
         self.ime.clear();
         self.folding.update(text, options);
-        self.last_text = text.to_string();
+        self.revision += 1;
+        self.last_text.clear();
+        self.last_text.push_str(text);
+        self.last_text_revision = self.revision;
     }
 
     /// One caret or selection (anchor, head), replacing every other.
@@ -153,12 +228,12 @@ impl CodeView {
     }
 
     pub fn fold_current(&mut self, text: &str) {
-        let line = Lines::of(text).line_of(self.cursors.primary().head);
+        let line = self.lines(text).line_of(self.cursors.primary().head);
         self.folding.fold_at(line);
     }
 
     pub fn unfold_current(&mut self, text: &str) {
-        let line = Lines::of(text).line_of(self.cursors.primary().head);
+        let line = self.lines(text).line_of(self.cursors.primary().head);
         self.folding.unfold_at(line);
     }
 
@@ -191,6 +266,7 @@ impl CodeView {
             time,
         ) {
             self.folding.on_edit(d.at, &d.removed, &d.inserted);
+            self.revision += 1;
         }
         *text = new_text;
         self.cursors = cursors;
@@ -201,6 +277,7 @@ impl CodeView {
     fn edit_unrecorded(&mut self, text: &mut String, made: (String, Cursors)) {
         if let Some(d) = super::history::diff(text, &made.0) {
             self.folding.on_edit(d.at, &d.removed, &d.inserted);
+            self.revision += 1;
         }
         *text = made.0;
         self.cursors = made.1;
@@ -223,11 +300,11 @@ impl CodeView {
         params: &ViewParams<'_>,
     ) -> ViewOutput {
         let time = ui.input(|i| i.time);
-        self.sync(text, params.splitter, time);
+        self.sync(text, params.splitter, time, params.outside_edits);
         let p = Palette::of(ui.ctx());
         let row_height = ui.fonts_mut(|f| f.row_height(&params.font));
         let char_width = ui.fonts_mut(|f| f.glyph_width(&params.font, ' ')).max(1.0);
-        let lines_count = Lines::of(text).count();
+        let lines_count = self.lines(text).count();
         let numbers_width = if params.show_line_numbers {
             let digits = lines_count.to_string().len().max(3) as f32;
             digits * params.font.size * 0.62 + 10.0
@@ -242,22 +319,49 @@ impl CodeView {
             background: p.surface_alt,
             ..Default::default()
         };
-        let mut layout = |ui: &Ui, text: &str, folding: &Folding| {
-            let map = DisplayMap::new(folding.hidden());
+        let wrap_width = if params.word_wrap {
+            wrap
+        } else {
+            f32::INFINITY
+        };
+        let probe_font = params.font.clone();
+        // Lays the shown text out, or hands back the galley of the last frame when nothing it
+        // depends on changed: no highlighting, copying or hashing of the buffer per frame.
+        let mut layout = |view: &mut Self, ui: &Ui, text: &str| {
+            let key = LayoutKey {
+                revision: view.revision,
+                style: params.style_key,
+                wrap: wrap_width.to_bits(),
+                pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
+                hidden: view.folding.hidden(),
+            };
+            let probe = ui.fonts_mut(|f| {
+                f.layout_no_wrap(" ".to_owned(), probe_font.clone(), Color32::PLACEHOLDER)
+            });
+            if let Some(l) = &view.laid_out
+                && l.key == key
+                && Arc::ptr_eq(&l.probe, &probe)
+            {
+                return (Arc::clone(&l.galley), l.map.clone());
+            }
+            let map = DisplayMap::new(key.hidden.clone());
             let full = highlight(ui, text);
             let mut job = if map.hidden().is_empty() {
                 full
             } else {
                 fold_job(&full, text, map.hidden(), &placeholder)
             };
-            job.wrap.max_width = if params.word_wrap {
-                wrap
-            } else {
-                f32::INFINITY
-            };
-            (ui.fonts_mut(|f| f.layout_job(job)), map)
+            job.wrap.max_width = wrap_width;
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            view.laid_out = Some(LaidOut {
+                key,
+                probe,
+                galley: Arc::clone(&galley),
+                map: map.clone(),
+            });
+            (galley, map)
         };
-        let (mut galley, mut map) = layout(ui, text, &self.folding);
+        let (mut galley, mut map) = layout(self, ui, text);
 
         let mut output = None;
         egui::ScrollArea::both()
@@ -278,6 +382,9 @@ impl CodeView {
                     let origin = rect.min + MARGIN;
                     let mut changed = false;
                     let mut moved = false;
+                    // The revision the fold regions were last read at this frame, so an edit
+                    // already re-read for a relayout is not tokenized a second time.
+                    let mut regions_at = None;
 
                     // ---- pointer ----------------------------------------------------------
                     if response.hovered() || self.drag.is_some() {
@@ -304,32 +411,35 @@ impl CodeView {
                                 },
                             )
                         });
-                        let before = text.clone();
+                        let before = self.revision;
                         let viewport_rows =
                             ((ui.clip_rect().height() / row_height).floor() as usize).max(1);
-                        let mut layout_text = text.clone();
+                        let mut laid_revision = before;
                         let mut relayout = |view: &mut Self, ui: &Ui, text: &str| {
-                            if text != layout_text {
+                            if view.revision != laid_revision {
                                 // An edit earlier this frame: regions first, then the layout.
                                 view.folding.update(text, params.splitter);
-                                let (g, m) = layout(ui, text, &view.folding);
+                                let (g, m) = layout(view, ui, text);
                                 galley = g;
                                 map = m;
-                                layout_text = text.to_string();
+                                laid_revision = view.revision;
                             }
                             (galley.clone(), map.clone())
                         };
                         moved |=
                             self.keyboard(ui, text, params, time, viewport_rows, &mut relayout);
-                        changed = *text != before;
+                        changed = self.revision != before;
+                        if laid_revision != before {
+                            regions_at = Some(laid_revision);
+                        }
                     }
 
                     // ---- after the edits --------------------------------------------------
-                    if changed {
+                    if changed && regions_at != Some(self.revision) {
                         self.folding.update(text, params.splitter);
                     }
-                    let len = text.chars().count();
-                    self.cursors.clamp(len);
+                    let lines = self.lines(text);
+                    self.cursors.clamp(lines.char_count());
                     // A caret never hides inside a fold.
                     let mut revealed = false;
                     for s in self.cursors.all().to_vec() {
@@ -340,11 +450,10 @@ impl CodeView {
                     // whenever the shown text is not the one laid out.
                     let hidden = self.folding.hidden();
                     if changed || revealed || hidden != map.hidden() {
-                        let (g, m) = layout(ui, text, &self.folding);
+                        let (g, m) = layout(self, ui, text);
                         galley = g;
                         map = m;
                     }
-                    let lines = Lines::of(text);
 
                     // ---- painting ---------------------------------------------------------
                     let painter = ui.painter_at(rect);
@@ -502,7 +611,10 @@ impl CodeView {
                     });
                 });
             });
-        self.last_text = text.clone();
+        if self.last_text_revision != self.revision {
+            self.last_text.clone_from(text);
+            self.last_text_revision = self.revision;
+        }
         output.expect("the scroll area always runs its contents")
     }
 
@@ -568,12 +680,14 @@ impl CodeView {
         };
         let at = |pos: Pos2| map.to_buffer(galley.cursor_from_pos(pos - origin).index.0);
         let lines = || Lines::of(text);
-        let chars: Vec<char> = text.chars().collect();
+        // Only the clicks and drags need the chars: collected on first use, not every hover.
+        let chars_cell = std::cell::OnceCell::new();
+        let chars = || -> &[char] { chars_cell.get_or_init(|| text.chars().collect::<Vec<_>>()) };
         let tab = params.tab_width;
         // The visual column under the pointer on `line`: the column of the char there, plus
         // whole spaces past the end of the line.
         let column_of = |line: usize, pos: Pos2| {
-            let lines = Lines::new(&chars);
+            let lines = Lines::new(chars());
             let end = lines.end(line);
             let end_x = galley
                 .pos_from_cursor(CCursor::new(map.to_display(end)))
@@ -581,14 +695,14 @@ impl CodeView {
                 .x
                 + origin.x;
             if pos.x > end_x {
-                edit::visual_column(&chars, &lines, end, tab)
+                edit::visual_column(chars(), &lines, end, tab)
                     + ((pos.x - end_x) / char_width).round() as usize
             } else {
-                edit::visual_column(&chars, &lines, at(pos).clamp(lines.start(line), end), tab)
+                edit::visual_column(chars(), &lines, at(pos).clamp(lines.start(line), end), tab)
             }
         };
         let make_box = |anchor: (usize, f32, usize), head_line: usize, head_pos: Pos2| {
-            let lines = Lines::new(&chars);
+            let lines = Lines::new(chars());
             if params.word_wrap {
                 // Wrapped rows: pick by x on each line's first row.
                 let hx = head_pos.x - origin.x;
@@ -601,7 +715,7 @@ impl CodeView {
             } else {
                 let h_col = column_of(head_line, head_pos);
                 edit::box_selection(
-                    &chars,
+                    chars(),
                     &lines,
                     (anchor.0, anchor.2),
                     (head_line, h_col),
@@ -635,7 +749,7 @@ impl CodeView {
             } else {
                 let selection = match count {
                     2 => {
-                        let (s, e) = edit::word_at(&chars, buffer);
+                        let (s, e) = edit::word_at(chars(), buffer);
                         Selection::new(s, e)
                     }
                     3 => {
@@ -987,6 +1101,8 @@ impl CodeView {
             return false;
         };
         self.folding.on_edit(diff.at, &diff.removed, &diff.inserted);
+        // Undo and redo change the text in place.
+        self.revision += 1;
         cursors.clamp(text.chars().count());
         self.cursors = cursors;
         self.preferred_x = None;

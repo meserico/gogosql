@@ -4,12 +4,14 @@
 //! (`Authorization: Bearer …`, the token lives in the system keychain), and refuses browser
 //! origins other than localhost (DNS rebinding).
 //!
-//! Tools: `list_connections`, `list_objects`, `describe_table`, `run_query`. Reads run directly;
-//! anything else is refused unless the preferences allow writes, and even then waits for the user
+//! The tools (see [`super::mcp_tools`]) are offered according to the powers granted in the
+//! preferences: SQL is classified and refused when it needs a power the user has not granted,
+//! reads run in a rolled-back read-only transaction, and anything that writes waits for the user
 //! to approve it in the app. Every call goes to an activity log shown in the preferences.
 //!
-//! No HTTP framework: one listener thread, one short-lived thread per request, JSON-RPC 2.0 over
-//! `POST /mcp` with `serde_json`.
+//! No HTTP framework: one listener thread, one short-lived thread per request (at most
+//! [`MAX_HANDLERS`] at once), JSON-RPC 2.0 over `POST /mcp` with `serde_json`. Headers are read
+//! within [`HEADER_LIMIT`] bytes and every request within [`REQUEST_DEADLINE`].
 
 use crate::i18n::t;
 use crate::state::AppState;
@@ -30,6 +32,14 @@ use std::time::Duration;
 pub const TOKEN_SECRET: &str = "mcp.token";
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 const LOG_LIMIT: usize = 200;
+/// Requests handled at once; more are answered "503" at once.
+const MAX_HANDLERS: usize = 32;
+/// The request line and headers together, before the token is checked.
+const HEADER_LIMIT: u64 = 16 * 1024;
+/// The longest a request may take to arrive, headers and body.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+/// How often a server that failed to bind tries again.
+const RETRY_EVERY: Duration = Duration::from_secs(1);
 
 /// One line of the activity log.
 #[derive(Clone)]
@@ -65,6 +75,24 @@ struct Running {
     stop: Arc<AtomicBool>,
     bind: (u16, bool),
     error: Option<String>,
+    /// The accept thread: joined on stop, so its listener is gone before a new bind.
+    thread: Option<std::thread::JoinHandle<()>>,
+    /// When a failed bind is tried again.
+    retry_at: Option<std::time::Instant>,
+    /// What the server was last handed: the settings, and the session list's revision.
+    pushed: Option<(McpSettings, u64, usize)>,
+}
+
+impl Running {
+    /// Stops the server and waits for the listener to close (the accept loop polls every
+    /// 100 ms), so the port is free for the next bind.
+    fn shut_down(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        reject_all(&self.shared);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 static SERVER: Mutex<Option<Running>> = Mutex::new(None);
@@ -93,30 +121,42 @@ pub fn token(state: &AppState) -> String {
 /// Called every frame: starts, restarts or stops the server to follow the preferences, hands it
 /// the open sessions and shows the approvals waiting.
 pub fn frame(state: &mut AppState, ctx: &egui::Context) {
-    let settings = state.settings.ext.mcp.clone();
+    let settings = &state.settings.ext.mcp;
     let mut guard = SERVER.lock();
     let bind = (settings.port, settings.allow_remote);
     if !settings.enabled() {
         if let Some(r) = guard.take() {
-            r.stop.store(true, Ordering::SeqCst);
-            reject_all(&r.shared);
+            r.shut_down();
         }
         return;
     }
-    if guard.as_ref().is_some_and(|r| r.bind != bind)
-        && let Some(r) = guard.take()
-    {
-        r.stop.store(true, Ordering::SeqCst);
-        reject_all(&r.shared);
+    let now = std::time::Instant::now();
+    let restart = guard
+        .as_ref()
+        .is_some_and(|r| r.bind != bind || r.retry_at.is_some_and(|at| now >= at));
+    if restart && let Some(r) = guard.take() {
+        r.shut_down();
     }
     if guard.is_none() {
         *guard = Some(start(ctx, settings.clone(), token(state), &state.paths));
     }
-    let Some(running) = guard.as_ref() else {
+    let Some(running) = guard.as_mut() else {
         return;
     };
-    *running.shared.settings.lock() = settings;
-    *running.shared.sessions.lock() = state.sessions();
+    if let Some(at) = running.retry_at {
+        ctx.request_repaint_after(at.saturating_duration_since(now));
+    }
+    // Settings and sessions are handed over only when they change, not every frame.
+    let fingerprint = (state.connections.revision(), state.closing_sessions.len());
+    let changed = running
+        .pushed
+        .as_ref()
+        .is_none_or(|(s, rev, closing)| s != settings || (*rev, *closing) != fingerprint);
+    if changed {
+        *running.shared.settings.lock() = settings.clone();
+        *running.shared.sessions.lock() = state.sessions();
+        running.pushed = Some((settings.clone(), fingerprint.0, fingerprint.1));
+    }
     let shared = running.shared.clone();
     drop(guard);
     approvals_ui(ctx, &shared);
@@ -142,13 +182,23 @@ pub fn status() -> Option<Result<String, String>> {
     })
 }
 
-/// The activity log, newest first.
-pub fn log() -> Vec<LogEntry> {
+/// How many lines the activity log holds.
+pub fn log_len() -> usize {
     SERVER
         .lock()
         .as_ref()
-        .map(|r| r.shared.log.lock().iter().rev().cloned().collect())
-        .unwrap_or_default()
+        .map_or(0, |r| r.shared.log.lock().len())
+}
+
+/// Visits the newest `limit` lines of the activity log, newest first, without copying them.
+pub fn visit_log(limit: usize, mut visit: impl FnMut(&LogEntry)) {
+    let shared = match SERVER.lock().as_ref() {
+        Some(r) => r.shared.clone(),
+        None => return,
+    };
+    for e in shared.log.lock().iter().rev().take(limit) {
+        visit(e);
+    }
 }
 
 /// Replaces the token of a running server (after "regenerate").
@@ -177,17 +227,31 @@ fn start(
     });
     let stop = Arc::new(AtomicBool::new(false));
     let host = if bind.1 { "0.0.0.0" } else { "127.0.0.1" };
+    let mut thread = None;
+    let mut retry_at = None;
     let error = match TcpListener::bind((host, bind.0)) {
         Ok(listener) => {
             let _ = listener.set_nonblocking(true);
             let (shared, stop) = (shared.clone(), stop.clone());
-            std::thread::Builder::new()
+            match std::thread::Builder::new()
                 .name("gogosql-mcp".into())
                 .spawn(move || accept_loop(listener, shared, stop))
-                .err()
-                .map(|e| e.to_string())
+            {
+                Ok(t) => {
+                    thread = Some(t);
+                    None
+                }
+                Err(e) => Some(e.to_string()),
+            }
         }
-        Err(e) => Some(e.to_string()),
+        Err(e) => {
+            // The port may still be held for a moment (another program, or a socket being
+            // released): try again shortly instead of staying down.
+            if e.kind() == std::io::ErrorKind::AddrInUse {
+                retry_at = Some(std::time::Instant::now() + RETRY_EVERY);
+            }
+            Some(e.to_string())
+        }
     };
     if let Some(e) = &error {
         tracing::warn!(target: "gogosql_ui", "The MCP server could not start: {e}");
@@ -197,19 +261,45 @@ fn start(
         stop,
         bind,
         error,
+        thread,
+        retry_at,
+        pushed: None,
+    }
+}
+
+/// Counts a running handler; the count drops when it ends, whatever way.
+struct HandlerSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for HandlerSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, stop: Arc<AtomicBool>) {
+    let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
+                let _ = stream.set_nonblocking(false);
+                if active.fetch_add(1, Ordering::SeqCst) >= MAX_HANDLERS {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                    let _ = respond(&mut stream, "503 Service Unavailable", None);
+                    continue;
+                }
+                let slot = HandlerSlot(active.clone());
                 let shared = shared.clone();
-                std::thread::spawn(move || {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                    let _ = handle(stream, &peer.to_string(), &shared);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("gogosql-mcp-request".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let _ = stream.set_write_timeout(Some(REQUEST_DEADLINE));
+                        let _ = handle(stream, &peer.to_string(), &shared);
+                    });
+                if spawned.is_err() {
+                    tracing::warn!(target: "gogosql_ui", "MCP: no thread for a request");
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(100));
@@ -229,8 +319,33 @@ fn respond(stream: &mut TcpStream, status: &str, body: Option<&Json>) -> std::io
     stream.flush()
 }
 
+/// A request stream that gives up once the request's deadline has passed: each read waits at
+/// most what is left, so a client trickling bytes cannot hold a handler for long.
+struct Deadline {
+    stream: TcpStream,
+    until: std::time::Instant,
+}
+
+impl Read for Deadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
 fn handle(mut stream: TcpStream, peer: &str, shared: &Shared) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
+    let source = Deadline {
+        stream: stream.try_clone()?,
+        until: std::time::Instant::now() + REQUEST_DEADLINE,
+    };
+    // The headers come through a bounded reader: no line or header block grows past the limit.
+    let mut reader = BufReader::new(source).take(HEADER_LIMIT);
     let mut request_line = String::new();
     reader.read_line(&mut request_line)?;
     let mut length = 0usize;
@@ -238,7 +353,13 @@ fn handle(mut stream: TcpStream, peer: &str, shared: &Shared) -> std::io::Result
     let mut origin = String::new();
     loop {
         let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line.trim().is_empty() {
+        if reader.read_line(&mut line)? == 0 {
+            if reader.limit() == 0 {
+                return respond(&mut stream, "431 Request Header Fields Too Large", None);
+            }
+            break;
+        }
+        if line.trim().is_empty() {
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
@@ -279,6 +400,7 @@ fn handle(mut stream: TcpStream, peer: &str, shared: &Shared) -> std::io::Result
     if length > 4 * 1024 * 1024 {
         return respond(&mut stream, "413 Payload Too Large", None);
     }
+    reader.set_limit(length as u64);
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
     let Ok(message) = serde_json::from_slice::<Json>(&body) else {
@@ -438,4 +560,44 @@ fn approvals_ui(ctx: &egui::Context, shared: &Shared) {
 /// The preferences section (kept for the existing caller; the UI lives in `mcp_settings`).
 pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, mcp: &mut McpSettings) {
     super::mcp_settings::mcp_settings_ui(ui, state, mcp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(port: u16, text: &str) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = s.write_all(text.as_bytes());
+        let mut answer = String::new();
+        let _ = s.read_to_string(&mut answer);
+        answer
+    }
+
+    #[test]
+    fn rebinding_to_other_computers_keeps_the_server_up_and_headers_are_bounded() {
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+        let ctx = egui::Context::default();
+        let mut settings = McpSettings {
+            port,
+            ..McpSettings::default()
+        };
+        let local = start(&ctx, settings.clone(), "t".into(), &paths);
+        assert!(local.error.is_none(), "{:?}", local.error);
+        local.shut_down();
+        settings.allow_remote = true;
+        let remote = start(&ctx, settings, "t".into(), &paths);
+        assert!(remote.error.is_none(), "{:?}", remote.error);
+        assert!(request(port, "POST /mcp HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 401"));
+        let huge = format!("POST /mcp HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(64 * 1024));
+        assert!(request(port, &huge).starts_with("HTTP/1.1 431"));
+        remote.shut_down();
+    }
 }

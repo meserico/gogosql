@@ -1900,7 +1900,10 @@ impl Document for ErDiagramDocument {
             )
             .clicked()
             {
-                self.print_panel = Some(super::er_print::PrintPanel::new(false));
+                self.print_panel = Some(super::er_print::PrintPanel::new(
+                    false,
+                    Id::unique(("er_print", self.id)),
+                ));
             }
             if widgets::button_enabled(
                 ui,
@@ -1910,7 +1913,10 @@ impl Document for ErDiagramDocument {
             )
             .clicked()
             {
-                self.print_panel = Some(super::er_print::PrintPanel::new(true));
+                self.print_panel = Some(super::er_print::PrintPanel::new(
+                    true,
+                    Id::unique(("er_print", self.id)),
+                ));
             }
             let busy_files = self.text_dialog.is_some() || self.layout_dialog.is_some();
             ui.add_enabled_ui(!self.tables.is_empty() && !busy_files, |ui| {

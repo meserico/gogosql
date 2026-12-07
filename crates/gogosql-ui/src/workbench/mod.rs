@@ -55,6 +55,11 @@ pub enum StudioCommand {
     NewDashboard,
     /// Reads a dashboard file on a background task; [`StudioCommand::DashboardLoaded`] opens it.
     OpenDashboard(PathBuf),
+    /// A saved query read in the background, ready to open in an editor.
+    SavedQueryLoaded {
+        path: PathBuf,
+        text: String,
+    },
     /// A dashboard file read and parsed in the background, ready to open.
     DashboardLoaded {
         path: PathBuf,
@@ -82,6 +87,7 @@ impl StudioCommand {
             Self::ShowFormatterOptions => "Studio.ShowFormatterOptions",
             Self::ManageTemplates => "Studio.ManageTemplates",
             Self::OpenSavedQuery(_) => "Studio.OpenSavedQuery",
+            Self::SavedQueryLoaded { .. } => "Studio.SavedQueryLoaded",
             Self::OpenTableFiltered { .. } => "Studio.OpenTableFiltered",
             Self::NewDashboard => "Studio.NewDashboard",
             Self::NewMonitor => "Studio.NewMonitor",
@@ -182,19 +188,27 @@ pub fn dispatch(
         StudioCommand::ManageTemplates => {
             Phase2Outcome::Overlay(Box::new(templates::TemplatesOverlay::new(state)))
         }
-        StudioCommand::OpenSavedQuery(path) => match std::fs::read_to_string(&path) {
-            Ok(text) => Phase2Outcome::Editor(EditorRequest {
-                session: active_session(state),
-                sql: Some(text),
-                title: None,
-                run: false,
-                path: Some(path),
-            }),
-            Err(e) => {
-                state.add_message(path.display().to_string(), e.to_string(), true);
-                Phase2Outcome::Nothing
-            }
-        },
+        StudioCommand::OpenSavedQuery(path) => {
+            let descriptor =
+                gogosql_abstractions::BackgroundTaskDescriptor::new("Task_ReadingFile")
+                    .category(gogosql_abstractions::BackgroundTaskCategory::Import);
+            // A read failure is reported by the task service.
+            let pending = state.spawn(descriptor, move |_, _| {
+                use crate::results::file_io;
+                let bytes = file_io::read_limited(&path, file_io::MAX_LOAD_BYTES)?;
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                Ok(StudioCommand::SavedQueryLoaded { path, text })
+            });
+            state.pending_studio.push(pending);
+            Phase2Outcome::Nothing
+        }
+        StudioCommand::SavedQueryLoaded { path, text } => Phase2Outcome::Editor(EditorRequest {
+            session: active_session(state),
+            sql: Some(text),
+            title: None,
+            run: false,
+            path: Some(path),
+        }),
         StudioCommand::OpenTableFiltered {
             session,
             node,

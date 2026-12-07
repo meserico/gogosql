@@ -44,6 +44,9 @@ The plan opens in a Plan tab of the results area with several views.
   chain whose operators cost the most: own time when the plan was run, own cost otherwise.
   "Export SVG…" saves the diagram as it is shown (palette and highlighted path included) to an
   SVG file; hovering a box in the file shows the operator and its detail.
+- The diagram and the flame graph are laid out once per plan, so large plans (thousands of
+  operators) scroll and zoom without delay; the figures under each operator (time, cost, rows,
+  share) are written in the interface language.
 
 ## Copy and open the native plan
 

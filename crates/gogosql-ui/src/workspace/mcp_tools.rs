@@ -723,7 +723,7 @@ pub fn results_json(results: Vec<DriverResult>, offset: usize, limit: usize) -> 
                         "columns": columns.iter().map(|c| json!({"name": c.name, "type": c.engine_type_name})).collect::<Vec<_>>(),
                         "rows": rows.iter().skip(offset).take(limit).map(|r| r.iter().map(value_json).collect::<Vec<_>>()).collect::<Vec<_>>(),
                         "offset": offset,
-                        "more": truncated || total > offset + limit,
+                        "more": truncated || total > offset.saturating_add(limit),
                     })
                 }
                 DriverResult::Affected(n) => json!({"affectedRows": n}),

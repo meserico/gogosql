@@ -77,6 +77,12 @@ pub struct SqliteConnection {
     /// Boxed so its address is stable: the open cursor's statement refers to it.
     connection: Box<Connection>,
     data_source: String,
+    /// `PRAGMA foreign_keys` as it was when the running script started (see
+    /// [`DriverConnection::script_started`]).
+    script_foreign_keys: Option<bool>,
+    /// The `PRAGMA foreign_keys` value to put back once no transaction is open: set when a
+    /// script stopped early with a transaction still open (the pragma is a no-op inside one).
+    restore_foreign_keys: Option<bool>,
 }
 
 /// A prepared query stepped a batch at a time: **Iterator** (GoF) over a result left open on the
@@ -144,6 +150,8 @@ impl SqliteConnection {
             cursor: None,
             connection: Box::new(connection),
             data_source: data_source.to_string(),
+            script_foreign_keys: None,
+            restore_foreign_keys: None,
         })
     }
 
@@ -155,6 +163,36 @@ impl SqliteConnection {
     /// The native connection, for code in this crate that needs more than the adapter offers.
     pub fn native(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Whether foreign keys are enforced on this connection right now.
+    fn foreign_keys(&self) -> Option<bool> {
+        self.connection
+            .query_row("PRAGMA foreign_keys", [], |r| r.get::<_, i64>(0))
+            .ok()
+            .map(|v| v != 0)
+    }
+
+    /// Puts back the foreign-key setting an interrupted script left switched, once the
+    /// connection is out of any transaction (the pragma does nothing inside one).
+    fn settle_foreign_keys(&mut self) {
+        let Some(wanted) = self.restore_foreign_keys else {
+            return;
+        };
+        if !self.connection.is_autocommit() {
+            return;
+        }
+        self.restore_foreign_keys = None;
+        if self.foreign_keys() != Some(wanted) {
+            let sql = if wanted {
+                "PRAGMA foreign_keys = ON;"
+            } else {
+                "PRAGMA foreign_keys = OFF;"
+            };
+            if let Err(error) = self.connection.execute_batch(sql) {
+                tracing::warn!(%error, "restoring PRAGMA foreign_keys failed");
+            }
+        }
     }
 
     /// Reads from the open cursor under a cancel watch; the cursor is closed once exhausted or
@@ -589,6 +627,7 @@ impl DriverConnection for SqliteConnection {
         let watch = CancelWatch::start(cancel, options.timeout_seconds, move || handle.interrupt());
         let outcome = self.run_batch(sql, params, options, on_result);
         let timed_out = watch.finish(cancel);
+        self.settle_foreign_keys();
         if options.timeout_seconds > 0 {
             let _ = self.connection.busy_timeout(DEFAULT_BUSY_TIMEOUT);
         }
@@ -696,11 +735,29 @@ impl DriverConnection for SqliteConnection {
     }
 
     fn commit(&mut self) -> GgsResult<()> {
-        self.connection.execute_batch("COMMIT").map_err(map_error)
+        let outcome = self.connection.execute_batch("COMMIT").map_err(map_error);
+        self.settle_foreign_keys();
+        outcome
     }
 
     fn rollback(&mut self) -> GgsResult<()> {
-        self.connection.execute_batch("ROLLBACK").map_err(map_error)
+        let outcome = self.connection.execute_batch("ROLLBACK").map_err(map_error);
+        self.settle_foreign_keys();
+        outcome
+    }
+
+    /// Remembers `PRAGMA foreign_keys`: a table rebuild switches it off before its transaction
+    /// and back on after it, and must not leave it off when it stops half-way.
+    fn script_started(&mut self) {
+        self.script_foreign_keys = self.restore_foreign_keys.or_else(|| self.foreign_keys());
+    }
+
+    fn script_finished(&mut self, stopped_early: bool) {
+        let saved = self.script_foreign_keys.take();
+        if stopped_early && saved.is_some() {
+            self.restore_foreign_keys = saved;
+            self.settle_foreign_keys();
+        }
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {

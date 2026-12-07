@@ -41,29 +41,39 @@ impl MySqlDdlGenerator {
     }
 }
 
-/// Keeps the attributes that can be written back (AUTO_INCREMENT, ON UPDATE). The marker MySQL
+/// Keeps the attributes that can be written back (ON UPDATE). The marker MySQL
 /// puts on an expression default is not syntax, and VIRTUAL/STORED GENERATED is restated by
 /// [`MySqlDdlGenerator::column_clause`] from the column's generation expression instead.
 pub fn restatable_attributes(attributes: Option<&str>) -> String {
     let Some(attributes) = attributes.filter(|a| !a.trim().is_empty()) else {
         return String::new();
     };
+    if is_generated_attribute(attributes) {
+        return String::new();
+    }
+    // DEFAULT_GENERATED is only a marker; AUTO_INCREMENT is the column's identity, which the
+    // designer decides (restating it would make unticking impossible and ticking say it twice).
+    attributes
+        .split_whitespace()
+        .filter(|word| {
+            !word.eq_ignore_ascii_case("DEFAULT_GENERATED")
+                && !word.eq_ignore_ascii_case("AUTO_INCREMENT")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether the reported attributes mark a generated column (as opposed to the
+/// `DEFAULT_GENERATED` marker of an expression default).
+fn is_generated_attribute(attributes: &str) -> bool {
     let upper = attributes.to_ascii_uppercase();
-    if [
+    [
         "VIRTUAL GENERATED",
         "STORED GENERATED",
         "PERSISTENT GENERATED",
     ]
     .iter()
     .any(|g| upper.contains(g))
-    {
-        return String::new();
-    }
-    let mut out = attributes.to_string();
-    while let Some(at) = out.to_ascii_uppercase().find("DEFAULT_GENERATED") {
-        out.replace_range(at..at + "DEFAULT_GENERATED".len(), "");
-    }
-    out.trim().to_string()
 }
 
 impl DdlGenerator for MySqlDdlGenerator {
@@ -133,9 +143,7 @@ impl DdlGenerator for MySqlDdlGenerator {
             .computed_expression
             .as_deref()
             .is_none_or(str::is_empty)
-            && attributes.to_ascii_uppercase().contains("GENERATED")
-            && restatable_attributes(Some(attributes)).is_empty()
-            && !attributes.trim().eq_ignore_ascii_case("DEFAULT_GENERATED")
+            && is_generated_attribute(attributes)
         {
             // Restated without its expression a generated column would become an ordinary one.
             limitations.push(DdlLimitation::new(
@@ -262,6 +270,36 @@ impl DdlGenerator for MySqlDdlGenerator {
             self.qualified_name(dialect, table),
             dialect.quote_identifier(&constraint.name)
         )
+    }
+
+    /// MODIFY replaces the whole definition: restated without COMMENT, the column loses it.
+    fn append_comment_removal(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        self.append_alter_column(dialect, statements, limitations, table, before, after);
+    }
+
+    /// AUTO_INCREMENT is part of the column definition, so MODIFY gives or takes it away; a
+    /// column already restated for another change carries it already.
+    fn append_identity_change(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+        restated: bool,
+    ) {
+        if !restated {
+            self.append_alter_column(dialect, statements, limitations, table, before, after);
+        }
     }
 
     /// Nothing to do: the comment is already part of every column clause.
@@ -453,5 +491,45 @@ mod tests {
             d.ddl().drop_index_statement(d.as_ref(), &original, &index),
             "DROP INDEX `ix` ON `db2`.`person`;"
         );
+    }
+
+    #[test]
+    fn a_cleared_comment_restates_the_column_without_it() {
+        let d = MySqlDialect::instance();
+        let mut original = sample();
+        original.columns[1].comment = Some("old".into());
+        let mut modified = original.clone();
+        modified.columns[1].comment = None;
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            vec!["ALTER TABLE `person` MODIFY COLUMN `name` VARCHAR(1000) NOT NULL;"]
+        );
+        assert!(script.limitations.is_empty());
+    }
+
+    #[test]
+    fn auto_increment_is_given_and_taken_away_with_modify() {
+        let d = MySqlDialect::instance();
+        let mut original = sample();
+        original.columns[0].engine_attributes = Some("auto_increment".into());
+        let mut modified = original.clone();
+        modified.columns[0].identity = Some(ColumnIdentity::default());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            vec!["ALTER TABLE `person` MODIFY COLUMN `id` BIGINT AUTO_INCREMENT NOT NULL;"]
+        );
+        assert!(script.limitations.is_empty());
+        let script = d.ddl().generate_alter(d.as_ref(), &modified, &original);
+        assert_eq!(
+            script.statements,
+            vec!["ALTER TABLE `person` MODIFY COLUMN `id` BIGINT NOT NULL;"]
+        );
+        // Changed together with the type, the column is restated once.
+        let mut both = modified.clone();
+        both.columns[0].type_name = "INT".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &both);
+        assert_eq!(script.statements.len(), 1, "{:?}", script.statements);
     }
 }

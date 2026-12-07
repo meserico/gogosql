@@ -140,7 +140,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **Engines:** psql (PostgreSQL), mysql (MySQL), sqlcmd (SQL Server), sqlplus (Oracle), sqlite3
   (SQLite), duckdb (DuckDB). The client must be installed.
 - **Notes:** the password is passed in the environment (PGPASSWORD, MYSQL_PWD, SQLCMDPASSWORD),
-  never on the command line.
+  never on the command line. On Windows the client opens in a console of its own, with no
+  command interpreter between, so names holding `&` or `|` are passed literally. On macOS the
+  variables reach Terminal through a script created readable by the user only, which deletes
+  itself when it runs and is removed at once if Terminal cannot be started.
 
 ## Scheduled tasks
 

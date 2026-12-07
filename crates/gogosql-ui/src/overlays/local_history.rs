@@ -6,6 +6,7 @@ use super::{Overlay, OverlayResult};
 use crate::documents::DocumentId;
 use crate::i18n::{t, tf};
 use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
 use crate::workspace::{WorkbenchCommand as W, wb};
@@ -20,6 +21,10 @@ pub struct LocalHistory {
     revisions: Vec<Revision>,
     selected: Option<usize>,
     text: String,
+    /// Lines added and removed against the current text, computed once per revision read.
+    changes: (usize, usize),
+    /// The selected revision, read on a background task.
+    reading: Option<Pending<Vec<u8>>>,
 }
 
 impl LocalHistory {
@@ -32,15 +37,37 @@ impl LocalHistory {
             revisions,
             selected: None,
             text: String::new(),
+            changes: (0, 0),
+            reading: None,
         };
-        me.select(0);
+        me.select(state, 0);
         me
     }
 
-    fn select(&mut self, index: usize) {
+    fn select(&mut self, state: &AppState, index: usize) {
         if let Some(r) = self.revisions.get(index) {
             self.selected = Some(index);
-            self.text = std::fs::read_to_string(&r.file).unwrap_or_default();
+            self.text.clear();
+            self.changes = (0, 0);
+            self.reading = Some(crate::results::file_io::spawn_read(
+                state,
+                r.file.clone(),
+                crate::results::file_io::MAX_LOAD_BYTES,
+            ));
+        }
+    }
+
+    /// Takes the revision once its read has finished.
+    fn poll_reading(&mut self) {
+        if let Some(done) = take_finished(&mut self.reading) {
+            // A failed read is reported by the task service; the pane stays empty.
+            self.text = done
+                .map(|bytes| match String::from_utf8(bytes) {
+                    Ok(text) => text,
+                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                })
+                .unwrap_or_default();
+            self.changes = line_changes(&self.text, &self.current);
         }
     }
 }
@@ -74,6 +101,7 @@ impl Overlay for LocalHistory {
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        self.poll_reading();
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         ui.label(
@@ -111,8 +139,8 @@ impl Overlay for LocalHistory {
                     });
             });
             ui.vertical(|ui| {
-                if self.selected.is_some() {
-                    let (added, removed) = line_changes(&self.text, &self.current);
+                if self.selected.is_some() && self.reading.is_none() {
+                    let (added, removed) = self.changes;
                     ui.label(
                         RichText::new(tf("LocalHistory_Changes", &[&added, &removed]))
                             .size(11.5)
@@ -135,7 +163,7 @@ impl Overlay for LocalHistory {
             });
         });
         if let Some(index) = chosen {
-            self.select(index);
+            self.select(state, index);
         }
         ui.add_space(10.0);
         ui.allocate_ui_with_layout(
@@ -145,7 +173,7 @@ impl Overlay for LocalHistory {
                 if ui
                     .add(
                         AccentButton::new(t("LocalHistory_Restore"))
-                            .enabled(self.selected.is_some()),
+                            .enabled(self.selected.is_some() && self.reading.is_none()),
                     )
                     .clicked()
                 {

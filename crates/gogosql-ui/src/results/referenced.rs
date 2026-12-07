@@ -150,6 +150,7 @@ impl ReferencedRecord {
             kind: StatementKind::Query,
         };
         let request = ExecutionRequest {
+            repeats: Vec::new(),
             statements: vec![statement],
             options: ExecutionOptions {
                 max_rows: 10,
@@ -185,7 +186,7 @@ impl ReferencedRecord {
         self.pending = None;
         if let Err(error) = outcome {
             if !error.is_cancelled() {
-                self.message = Some(error.to_string());
+                self.message = Some(super::file_io::error_text(&error));
             }
             return;
         }

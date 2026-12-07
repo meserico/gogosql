@@ -28,6 +28,11 @@ const REPORT_ROWS: usize = 10_000;
 /// A report: a title, a folder, SQL and how to show it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
+    /// The stable identity: the localization key of a built-in report, the name of a user's
+    /// own. Selection and the remembered parameter values are keyed by it, never by the
+    /// translated title.
+    pub id: String,
+    /// The title shown (translated for a built-in report).
     pub name: String,
     pub folder: String,
     pub sql: String,
@@ -36,10 +41,12 @@ pub struct Report {
     pub user: bool,
 }
 
-fn builtin(name: &str, folder: &str, sql: &str, view: &str, chart: &str) -> Report {
+/// A built-in report: its title and folder are localization keys.
+fn builtin(name_key: &str, folder_key: &str, sql: &str, view: &str, chart: &str) -> Report {
     Report {
-        name: name.into(),
-        folder: folder.into(),
+        id: name_key.into(),
+        name: t(name_key),
+        folder: t(folder_key),
         sql: sql.into(),
         view: view.into(),
         chart: chart.into(),
@@ -52,57 +59,57 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
     match engine {
         Engine::PostgreSql => vec![
             builtin(
-                "Database sizes",
-                "Storage",
+                "Reports_Builtin_DatabaseSizes",
+                "Reports_Folder_Storage",
                 "SELECT datname AS database, pg_database_size(datname) AS bytes, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database WHERE NOT datistemplate ORDER BY 2 DESC",
                 "chart",
                 "bar x=database y=bytes",
             ),
             builtin(
-                "Largest tables",
-                "Storage",
+                "Reports_Builtin_LargestTables",
+                "Reports_Folder_Storage",
                 "SELECT schemaname || '.' || relname AS table_name, pg_total_relation_size(relid) AS total_bytes, pg_size_pretty(pg_total_relation_size(relid)) AS total, pg_size_pretty(pg_relation_size(relid)) AS data, n_live_tup AS live_rows, n_dead_tup AS dead_rows FROM pg_stat_user_tables ORDER BY 2 DESC LIMIT 50",
                 "grid",
                 "",
             ),
             builtin(
-                "Unused indexes",
-                "Indexes",
+                "Reports_Builtin_UnusedIndexes",
+                "Reports_Folder_Indexes",
                 "SELECT s.schemaname, s.relname AS table_name, s.indexrelname AS index_name, s.idx_scan, pg_size_pretty(pg_relation_size(s.indexrelid)) AS size FROM pg_stat_user_indexes s JOIN pg_index i ON i.indexrelid = s.indexrelid WHERE s.idx_scan = 0 AND NOT i.indisunique ORDER BY pg_relation_size(s.indexrelid) DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Cache hit ratio",
-                "Performance",
+                "Reports_Builtin_CacheHitRatio",
+                "Reports_Folder_Performance",
                 "SELECT datname AS database, round(100.0 * blks_hit / nullif(blks_hit + blks_read, 0), 2) AS hit_percent FROM pg_stat_database WHERE datname IS NOT NULL ORDER BY 1",
                 "chart",
                 "bar x=database y=hit_percent",
             ),
             builtin(
-                "Long-running queries",
-                "Activity",
+                "Reports_Builtin_LongRunningQueries",
+                "Reports_Folder_Activity",
                 "SELECT pid, usename, state, now() - query_start AS running_for, wait_event_type, wait_event, left(query, 200) AS query FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid() ORDER BY query_start",
                 "grid",
                 "",
             ),
             builtin(
-                "Blocking locks",
-                "Activity",
+                "Reports_Builtin_BlockingLocks",
+                "Reports_Folder_Activity",
                 "SELECT blocked.pid AS blocked_pid, blocked.usename AS blocked_user, blocking.pid AS blocking_pid, blocking.usename AS blocking_user, left(blocked.query, 120) AS blocked_query, left(blocking.query, 120) AS blocking_query FROM pg_stat_activity blocked JOIN pg_stat_activity blocking ON blocking.pid = ANY(pg_blocking_pids(blocked.pid))",
                 "grid",
                 "",
             ),
             builtin(
-                "Tables needing vacuum",
-                "Maintenance",
+                "Reports_Builtin_TablesNeedingVacuum",
+                "Reports_Folder_Maintenance",
                 "SELECT schemaname || '.' || relname AS table_name, n_dead_tup, n_live_tup, round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_percent, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE n_dead_tup > 0 ORDER BY n_dead_tup DESC LIMIT 50",
                 "grid",
                 "",
             ),
             builtin(
-                "Top statements (pg_stat_statements)",
-                "Performance",
+                "Reports_Builtin_TopStatementsPgStatStatements",
+                "Reports_Folder_Performance",
                 "SELECT left(query, 200) AS query, calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 2) AS mean_ms, rows FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 50",
                 "grid",
                 "",
@@ -110,85 +117,85 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
         ],
         Engine::SqlServer => vec![
             builtin(
-                "Database sizes",
-                "Storage",
+                "Reports_Builtin_DatabaseSizes",
+                "Reports_Folder_Storage",
                 "SELECT DB_NAME(database_id) AS [database], SUM(CAST(size AS bigint)) * 8 / 1024 AS size_mb FROM sys.master_files GROUP BY database_id ORDER BY 2 DESC",
                 "chart",
                 "bar x=database y=size_mb",
             ),
             builtin(
-                "Largest tables",
-                "Storage",
+                "Reports_Builtin_LargestTables",
+                "Reports_Folder_Storage",
                 "SELECT TOP 50 s.name + '.' + t.name AS table_name, SUM(p.rows) AS row_count, SUM(a.total_pages) * 8 / 1024 AS total_mb FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.indexes i ON i.object_id = t.object_id JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id JOIN sys.allocation_units a ON a.container_id = p.partition_id GROUP BY s.name, t.name ORDER BY total_mb DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Top queries by CPU",
-                "Performance",
+                "Reports_Builtin_TopQueriesByCPU",
+                "Reports_Folder_Performance",
                 "SELECT TOP 50 qs.total_worker_time / 1000 AS total_cpu_ms, qs.execution_count, qs.total_elapsed_time / 1000 AS total_elapsed_ms, SUBSTRING(st.text, 1, 300) AS query_text FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) st ORDER BY qs.total_worker_time DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Missing indexes",
-                "Indexes",
+                "Reports_Builtin_MissingIndexes",
+                "Reports_Folder_Indexes",
                 "SELECT TOP 50 d.statement AS table_name, d.equality_columns, d.inequality_columns, d.included_columns, s.user_seeks, s.avg_user_impact FROM sys.dm_db_missing_index_details d JOIN sys.dm_db_missing_index_groups g ON g.index_handle = d.index_handle JOIN sys.dm_db_missing_index_group_stats s ON s.group_handle = g.index_group_handle ORDER BY s.user_seeks * s.avg_user_impact DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Unused indexes",
-                "Indexes",
+                "Reports_Builtin_UnusedIndexes",
+                "Reports_Folder_Indexes",
                 "SELECT OBJECT_SCHEMA_NAME(i.object_id) + '.' + OBJECT_NAME(i.object_id) AS table_name, i.name AS index_name, us.user_seeks, us.user_scans, us.user_lookups, us.user_updates FROM sys.indexes i LEFT JOIN sys.dm_db_index_usage_stats us ON us.object_id = i.object_id AND us.index_id = i.index_id AND us.database_id = DB_ID() WHERE OBJECTPROPERTY(i.object_id, 'IsUserTable') = 1 AND i.type_desc = 'NONCLUSTERED' AND i.is_unique = 0 AND ISNULL(us.user_seeks + us.user_scans + us.user_lookups, 0) = 0 ORDER BY us.user_updates DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Waits",
-                "Performance",
+                "Reports_Builtin_Waits",
+                "Reports_Folder_Performance",
                 "SELECT TOP 20 wait_type, wait_time_ms, waiting_tasks_count FROM sys.dm_os_wait_stats WHERE wait_type NOT LIKE 'SLEEP%' AND wait_type NOT LIKE 'BROKER%' AND wait_type NOT LIKE 'XE%' ORDER BY wait_time_ms DESC",
                 "chart",
                 "bar x=wait_type y=wait_time_ms",
             ),
             builtin(
-                "Blocking",
-                "Activity",
+                "Reports_Builtin_Blocking",
+                "Reports_Folder_Activity",
                 "SELECT r.session_id, r.blocking_session_id, r.wait_type, r.wait_time, r.status, SUBSTRING(t.text, 1, 300) AS query_text FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE r.blocking_session_id <> 0",
                 "grid",
                 "",
             ),
             builtin(
-                "Index fragmentation",
-                "Maintenance",
+                "Reports_Builtin_IndexFragmentation",
+                "Reports_Folder_Maintenance",
                 "SELECT TOP 50 OBJECT_SCHEMA_NAME(ps.object_id) + '.' + OBJECT_NAME(ps.object_id) AS table_name, i.name AS index_name, ps.avg_fragmentation_in_percent, ps.page_count FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ps JOIN sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id WHERE ps.page_count > 100 ORDER BY ps.avg_fragmentation_in_percent DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Query Store: top duration",
-                "Query Store",
+                "Reports_Builtin_QueryStoreTopDuration",
+                "Reports_Folder_QueryStore",
                 "SELECT TOP 50 q.query_id, SUBSTRING(qt.query_sql_text, 1, 300) AS query_text, SUM(rs.count_executions) AS executions, CAST(SUM(rs.avg_duration * rs.count_executions) / 1000.0 AS decimal(18,1)) AS total_duration_ms, CAST(MAX(rs.max_duration) / 1000.0 AS decimal(18,1)) AS max_duration_ms, COUNT(DISTINCT p.plan_id) AS plans FROM sys.query_store_query q JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id JOIN sys.query_store_plan p ON p.query_id = q.query_id JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id GROUP BY q.query_id, qt.query_sql_text ORDER BY total_duration_ms DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Query Store: regressed queries",
-                "Query Store",
+                "Reports_Builtin_QueryStoreRegressedQueries",
+                "Reports_Folder_QueryStore",
                 "WITH s AS (SELECT p.query_id, p.plan_id, AVG(rs.avg_duration) AS avg_duration, MAX(rs.last_execution_time) AS last_run FROM sys.query_store_plan p JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id GROUP BY p.query_id, p.plan_id) SELECT TOP 50 a.query_id, SUBSTRING(qt.query_sql_text, 1, 300) AS query_text, CAST(MIN(a.avg_duration) / 1000.0 AS decimal(18,2)) AS best_plan_ms, CAST(MAX(a.avg_duration) / 1000.0 AS decimal(18,2)) AS worst_plan_ms, COUNT(*) AS plans FROM s a JOIN sys.query_store_query q ON q.query_id = a.query_id JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id GROUP BY a.query_id, qt.query_sql_text HAVING COUNT(*) > 1 ORDER BY MAX(a.avg_duration) / NULLIF(MIN(a.avg_duration), 0) DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Query Store: forced plans",
-                "Query Store",
+                "Reports_Builtin_QueryStoreForcedPlans",
+                "Reports_Folder_QueryStore",
                 "SELECT p.query_id, p.plan_id, p.is_forced_plan, p.force_failure_count, p.last_force_failure_reason_desc, SUBSTRING(qt.query_sql_text, 1, 300) AS query_text FROM sys.query_store_plan p JOIN sys.query_store_query q ON q.query_id = p.query_id JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id WHERE p.is_forced_plan = 1",
                 "grid",
                 "",
             ),
             builtin(
-                "Query Store: status",
-                "Query Store",
+                "Reports_Builtin_QueryStoreStatus",
+                "Reports_Folder_QueryStore",
                 "SELECT actual_state_desc, desired_state_desc, current_storage_size_mb, max_storage_size_mb, query_capture_mode_desc, readonly_reason FROM sys.database_query_store_options",
                 "grid",
                 "",
@@ -196,36 +203,36 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
         ],
         Engine::MySql => vec![
             builtin(
-                "Database sizes",
-                "Storage",
+                "Reports_Builtin_DatabaseSizes",
+                "Reports_Folder_Storage",
                 "SELECT table_schema AS `database`, SUM(data_length + index_length) AS bytes FROM information_schema.tables GROUP BY table_schema ORDER BY bytes DESC",
                 "chart",
                 "bar x=database y=bytes",
             ),
             builtin(
-                "Largest tables",
-                "Storage",
+                "Reports_Builtin_LargestTables",
+                "Reports_Folder_Storage",
                 "SELECT CONCAT(table_schema, '.', table_name) AS table_name, table_rows, data_length, index_length, data_free FROM information_schema.tables WHERE table_type = 'BASE TABLE' ORDER BY data_length + index_length DESC LIMIT 50",
                 "grid",
                 "",
             ),
             builtin(
-                "Unused indexes",
-                "Indexes",
+                "Reports_Builtin_UnusedIndexes",
+                "Reports_Folder_Indexes",
                 "SELECT object_schema, object_name, index_name FROM sys.schema_unused_indexes",
                 "grid",
                 "",
             ),
             builtin(
-                "Process list",
-                "Activity",
+                "Reports_Builtin_ProcessList",
+                "Reports_Folder_Activity",
                 "SELECT id, user, host, db, command, time, state, LEFT(info, 200) AS query FROM information_schema.processlist WHERE command <> 'Sleep' ORDER BY time DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Top statements",
-                "Performance",
+                "Reports_Builtin_TopStatements",
+                "Reports_Folder_Performance",
                 "SELECT LEFT(digest_text, 200) AS query, count_star AS calls, ROUND(sum_timer_wait / 1e9, 1) AS total_ms, ROUND(avg_timer_wait / 1e9, 2) AS mean_ms FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_timer_wait DESC LIMIT 50",
                 "grid",
                 "",
@@ -233,29 +240,29 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
         ],
         Engine::Oracle => vec![
             builtin(
-                "Tablespace usage",
-                "Storage",
+                "Reports_Builtin_TablespaceUsage",
+                "Reports_Folder_Storage",
                 "SELECT tablespace_name, ROUND(used_space * 8192 / 1048576) AS used_mb, ROUND(tablespace_size * 8192 / 1048576) AS size_mb, ROUND(used_percent, 1) AS used_percent FROM dba_tablespace_usage_metrics ORDER BY used_percent DESC",
                 "chart",
                 "bar x=TABLESPACE_NAME y=USED_PERCENT",
             ),
             builtin(
-                "Largest segments",
-                "Storage",
+                "Reports_Builtin_LargestSegments",
+                "Reports_Folder_Storage",
                 "SELECT owner, segment_name, segment_type, ROUND(bytes / 1048576) AS mb FROM dba_segments ORDER BY bytes DESC FETCH FIRST 50 ROWS ONLY",
                 "grid",
                 "",
             ),
             builtin(
-                "Top SQL by elapsed time",
-                "Performance",
+                "Reports_Builtin_TopSQLByElapsedTime",
+                "Reports_Folder_Performance",
                 "SELECT sql_id, executions, ROUND(elapsed_time / 1000) AS elapsed_ms, SUBSTR(sql_text, 1, 200) AS sql_text FROM v$sql ORDER BY elapsed_time DESC FETCH FIRST 50 ROWS ONLY",
                 "grid",
                 "",
             ),
             builtin(
-                "Blocking sessions",
-                "Activity",
+                "Reports_Builtin_BlockingSessions",
+                "Reports_Folder_Activity",
                 "SELECT sid, serial#, username, blocking_session, event, seconds_in_wait FROM v$session WHERE blocking_session IS NOT NULL",
                 "grid",
                 "",
@@ -263,22 +270,22 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
         ],
         Engine::Sqlite => vec![
             builtin(
-                "Objects",
-                "Storage",
+                "Reports_Builtin_Objects",
+                "Reports_Folder_Storage",
                 "SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
                 "grid",
                 "",
             ),
             builtin(
-                "Database file",
-                "Storage",
+                "Reports_Builtin_DatabaseFile",
+                "Reports_Folder_Storage",
                 "SELECT page_count, page_size, page_count * page_size AS bytes, freelist_count FROM pragma_page_count(), pragma_page_size(), pragma_freelist_count()",
                 "grid",
                 "",
             ),
             builtin(
-                "Integrity check",
-                "Maintenance",
+                "Reports_Builtin_IntegrityCheck",
+                "Reports_Folder_Maintenance",
                 "PRAGMA integrity_check",
                 "grid",
                 "",
@@ -286,22 +293,22 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
         ],
         Engine::DuckDb => vec![
             builtin(
-                "Tables",
-                "Storage",
+                "Reports_Builtin_Tables",
+                "Reports_Folder_Storage",
                 "SELECT schema_name, table_name, estimated_size, column_count FROM duckdb_tables() ORDER BY estimated_size DESC",
                 "grid",
                 "",
             ),
             builtin(
-                "Database size",
-                "Storage",
+                "Reports_Builtin_DatabaseSize",
+                "Reports_Folder_Storage",
                 "PRAGMA database_size",
                 "grid",
                 "",
             ),
             builtin(
-                "Settings",
-                "Configuration",
+                "Reports_Builtin_Settings",
+                "Reports_Folder_Configuration",
                 "SELECT name, value, description FROM duckdb_settings()",
                 "grid",
                 "",
@@ -309,6 +316,143 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
         ],
         Engine::Other => Vec::new(),
     }
+}
+
+/// The report in the editor window. `original` names the user report being changed; it is
+/// `None` for a new report and for a copy of a built-in one, which then has nothing to delete.
+struct Editing {
+    report: Report,
+    original: Option<String>,
+    /// Why the last Save was refused.
+    error: Option<String>,
+}
+
+/// Applies the editor's Save (`saved` is `Some`) or Delete (`None`) to the user's reports.
+/// Names are compared trimmed. Saving under the name of another report is refused with that
+/// name, so a report is never overwritten by accident; renaming keeps the report's place.
+pub fn apply_edit(
+    reports: &mut Vec<prefs::UserReport>,
+    original: Option<&str>,
+    saved: Option<prefs::UserReport>,
+) -> Result<(), String> {
+    let at = original.and_then(|name| reports.iter().position(|r| r.name.trim() == name.trim()));
+    let Some(mut saved) = saved else {
+        if let Some(i) = at {
+            reports.remove(i);
+        }
+        return Ok(());
+    };
+    saved.name = saved.name.trim().to_string();
+    let taken = reports
+        .iter()
+        .enumerate()
+        .any(|(i, r)| Some(i) != at && r.name.trim() == saved.name);
+    if taken {
+        return Err(saved.name);
+    }
+    match at {
+        Some(i) => reports[i] = saved,
+        None => reports.push(saved),
+    }
+    Ok(())
+}
+
+/// The report list, cached: rebuilt only when the connection, the preferences or the culture
+/// change, and regrouped only when the filter changes, so a frame allocates nothing.
+#[derive(Default)]
+struct ReportList {
+    key: Option<(Option<uuid::Uuid>, u64, u64)>,
+    reports: Vec<Report>,
+    /// The lower-cased titles, parallel to `reports`.
+    lower: Vec<String>,
+    /// The list labels (icon and title), parallel to `reports`.
+    labels: Vec<String>,
+    filter: String,
+    /// The folders in first-seen order, each with the reports matching the filter.
+    groups: Vec<(String, Vec<usize>)>,
+}
+
+impl ReportList {
+    fn refresh(&mut self, session: Option<&Arc<Session>>, filter: &str) {
+        let key = (
+            session.map(|s| s.id()),
+            prefs::revision(),
+            gogosql_localization::version(),
+        );
+        let stale = self.key != Some(key);
+        if stale {
+            self.key = Some(key);
+            self.reports = session
+                .map(|s| health_reports(workbench::engine_of(s)))
+                .unwrap_or_default();
+            let mine = t("Reports_Mine");
+            self.reports
+                .extend(prefs::get().reports.iter().map(|r| Report {
+                    id: r.name.clone(),
+                    name: r.name.clone(),
+                    folder: if r.folder.is_empty() {
+                        mine.clone()
+                    } else {
+                        r.folder.clone()
+                    },
+                    sql: r.sql.clone(),
+                    view: r.view.clone(),
+                    chart: r.chart.clone(),
+                    user: true,
+                }));
+            self.lower = self.reports.iter().map(|r| r.name.to_lowercase()).collect();
+            self.labels = self
+                .reports
+                .iter()
+                .map(|r| {
+                    let icon = match r.view.as_str() {
+                        "chart" => egui_phosphor::regular::CHART_BAR,
+                        "value" => egui_phosphor::regular::NUMBER_SQUARE_ONE,
+                        _ => icons::TABLE,
+                    };
+                    format!("{icon}  {}", r.name)
+                })
+                .collect();
+        }
+        if stale || self.filter != filter {
+            filter.clone_into(&mut self.filter);
+            let needle = filter.to_lowercase();
+            self.groups.clear();
+            for (i, r) in self.reports.iter().enumerate() {
+                let at = match self.groups.iter().position(|(f, _)| *f == r.folder) {
+                    Some(at) => at,
+                    None => {
+                        self.groups.push((r.folder.clone(), Vec::new()));
+                        self.groups.len() - 1
+                    }
+                };
+                if self.lower[i].contains(&needle) {
+                    self.groups[at].1.push(i);
+                }
+            }
+        }
+    }
+}
+
+/// The saved dashboards in `dir` as `(title, path)`, sorted by title.
+fn list_dashboards(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .map(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                .map(|p| {
+                    let name = p
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (name, p)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    files
 }
 
 enum Shown {
@@ -325,8 +469,11 @@ pub struct ReportsDocument {
     shown: Option<Shown>,
     chart: Option<ChartState>,
     error: Option<String>,
-    editing: Option<Report>,
+    editing: Option<Editing>,
     filter: String,
+    list: ReportList,
+    /// The saved dashboards, listed once when the Open dashboard menu opens.
+    dashboards: Option<Vec<(String, std::path::PathBuf)>>,
     /// The values window of a report with parameters, before it runs.
     prompt: Option<(Report, ParamPrompt)>,
     /// The SQL last run (parameters replaced): what Export and Load more read.
@@ -345,32 +492,11 @@ impl ReportsDocument {
             error: None,
             editing: None,
             filter: String::new(),
+            list: ReportList::default(),
+            dashboards: None,
             prompt: None,
             ran_sql: None,
         }
-    }
-
-    fn reports(&self) -> Vec<Report> {
-        let mut out = self
-            .session
-            .as_ref()
-            .map(|s| health_reports(workbench::engine_of(s)))
-            .unwrap_or_default();
-        for r in prefs::snapshot().reports {
-            out.push(Report {
-                name: r.name,
-                folder: if r.folder.is_empty() {
-                    t("Reports_Mine")
-                } else {
-                    r.folder
-                },
-                sql: r.sql,
-                view: r.view,
-                chart: r.chart,
-                user: true,
-            });
-        }
-        out
     }
 
     /// Runs a report; one with parameters asks for their values first (filled with the ones
@@ -386,7 +512,7 @@ impl ReportsDocument {
         if !names.is_empty() {
             let remembered = prefs::snapshot()
                 .report_params
-                .get(&report.name)
+                .get(&report.id)
                 .cloned()
                 .unwrap_or_default();
             self.prompt = Some((report.clone(), ParamPrompt::new(names, &remembered)));
@@ -444,9 +570,9 @@ impl ReportsDocument {
                         let found = params::find(&report.sql, options.as_ref());
                         let sql = params::substitute(&report.sql, &found, &values);
                         let remembered = prompt.remembered();
-                        let name = report.name.clone();
+                        let id = report.id.clone();
                         prefs::update(|p| {
-                            p.report_params.insert(name, remembered);
+                            p.report_params.insert(id, remembered);
                         });
                         self.start(report, sql, REPORT_ROWS, state);
                     }
@@ -515,13 +641,43 @@ impl ReportsDocument {
         self.shown = Some(Shown::Grid(Box::new(grid)));
     }
 
+    /// Opens the editor on a new report, or on `report` (a user report keeps its name as the
+    /// one Save replaces; a built-in one is saved as a copy).
+    fn edit(&mut self, report: Option<Report>) {
+        let (report, original) = match report {
+            Some(r) if r.user => {
+                let original = Some(r.name.clone());
+                (r, original)
+            }
+            Some(r) => (Report { user: true, ..r }, None),
+            None => (
+                Report {
+                    id: String::new(),
+                    name: String::new(),
+                    folder: String::new(),
+                    sql: String::new(),
+                    view: "grid".into(),
+                    chart: String::new(),
+                    user: true,
+                },
+                None,
+            ),
+        };
+        self.editing = Some(Editing {
+            report,
+            original,
+            error: None,
+        });
+    }
+
     fn editor_window(&mut self, ctx: &egui::Context) {
-        let Some(mut report) = self.editing.take() else {
+        let Some(mut editing) = self.editing.take() else {
             return;
         };
         let mut open = true;
         let mut save = false;
         let mut delete = false;
+        let report = &mut editing.report;
         egui::Window::new(t("Reports_Edit"))
             .id(Id::unique(("report_edit", self.id)))
             .open(&mut open)
@@ -530,11 +686,13 @@ impl ReportsDocument {
                 egui::Grid::new(("report_edit_grid", self.id))
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.label(t("Reports_Name"));
-                        ui.text_edit_singleline(&mut report.name);
+                        let label = ui.label(t("Reports_Name"));
+                        ui.text_edit_singleline(&mut report.name)
+                            .labelled_by(label.id);
                         ui.end_row();
-                        ui.label(t("Reports_Folder"));
-                        ui.text_edit_singleline(&mut report.folder);
+                        let label = ui.label(t("Reports_Folder"));
+                        ui.text_edit_singleline(&mut report.folder)
+                            .labelled_by(label.id);
                         ui.end_row();
                         ui.label(t("Reports_View"));
                         ui.horizontal(|ui| {
@@ -550,21 +708,29 @@ impl ReportsDocument {
                         });
                         ui.end_row();
                         if report.view == "chart" {
-                            ui.label(t("Reports_Chart"));
+                            let label = ui.label(t("Reports_Chart"));
                             ui.add(
                                 egui::TextEdit::singleline(&mut report.chart)
                                     .hint_text("bar x=month y=total"),
-                            );
+                            )
+                            .labelled_by(label.id);
                             ui.end_row();
                         }
                     });
-                ui.label("SQL");
+                let label = ui.label("SQL");
                 ui.add(
                     egui::TextEdit::multiline(&mut report.sql)
                         .code_editor()
                         .desired_rows(8)
                         .desired_width(f32::INFINITY),
-                );
+                )
+                .labelled_by(label.id);
+                if let Some(e) = &editing.error {
+                    ui.colored_label(
+                        Palette::of(ui.ctx()).danger,
+                        format!("{}  {e}", icons::ERROR),
+                    );
+                }
                 ui.horizontal(|ui| {
                     if ui
                         .add(widgets::AccentButton::new(t("Common_Save")))
@@ -573,40 +739,51 @@ impl ReportsDocument {
                     {
                         save = true;
                     }
-                    if report.user && ui.button(t("Saved_Delete")).clicked() {
+                    if editing.original.is_some() && ui.button(t("Saved_Delete")).clicked() {
                         delete = true;
                     }
                 });
             });
-        if save || delete {
-            let original = self
-                .selected
-                .as_ref()
-                .filter(|r| r.user)
-                .map(|r| r.name.clone());
-            prefs::update(|p| {
-                if let Some(name) = &original {
-                    p.reports.retain(|r| &r.name != name);
+        if !(save || delete) {
+            if open {
+                self.editing = Some(editing);
+            }
+            return;
+        }
+        let report = &editing.report;
+        let saved = save.then(|| prefs::UserReport {
+            name: report.name.trim().to_string(),
+            folder: report.folder.clone(),
+            sql: report.sql.clone(),
+            view: report.view.clone(),
+            chart: report.chart.clone(),
+        });
+        let name = report.name.trim().to_string();
+        let original = editing.original.clone();
+        let mut outcome = Ok(());
+        prefs::update(|p| {
+            outcome = apply_edit(&mut p.reports, original.as_deref(), saved);
+            if outcome.is_ok() {
+                // The remembered parameter values follow the report.
+                let values = original.as_ref().and_then(|o| p.report_params.remove(o));
+                if let (true, Some(values)) = (save, values) {
+                    p.report_params.insert(name.clone(), values);
                 }
-                p.reports.retain(|r| r.name != report.name);
-                if save {
-                    p.reports.push(prefs::UserReport {
-                        name: report.name.trim().to_string(),
-                        folder: report.folder.clone(),
-                        sql: report.sql.clone(),
-                        view: report.view.clone(),
-                        chart: report.chart.clone(),
-                    });
-                }
-            });
-            if save {
+            }
+        });
+        match outcome {
+            Err(taken) => {
+                editing.error = Some(tf("Reports_NameTaken", &[&taken]));
+                self.editing = Some(editing);
+            }
+            Ok(()) if save => {
+                let mut report = editing.report;
+                report.name = name.clone();
+                report.id = name;
                 report.user = true;
                 self.selected = Some(report);
-            } else {
-                self.selected = None;
             }
-        } else if open {
-            self.editing = Some(report);
+            Ok(()) => self.selected = None,
         }
     }
 }
@@ -677,14 +854,7 @@ impl Document for ReportsDocument {
                 .add(IconButton::new(icons::PLUS, t("Reports_New")))
                 .clicked()
             {
-                self.editing = Some(Report {
-                    name: String::new(),
-                    folder: String::new(),
-                    sql: String::new(),
-                    view: "grid".into(),
-                    chart: String::new(),
-                    user: true,
-                });
+                self.edit(None);
             }
             if let Some(report) = self.selected.clone() {
                 if ui
@@ -697,7 +867,7 @@ impl Document for ReportsDocument {
                     .add(IconButton::new(icons::EDIT, t("Reports_Edit")))
                     .clicked()
                 {
-                    self.editing = Some(report.clone());
+                    self.edit(Some(report.clone()));
                 }
                 if ui
                     .add_enabled(
@@ -737,35 +907,31 @@ impl Document for ReportsDocument {
             {
                 state.send(workbench::cmd(StudioCommand::NewDashboard));
             }
-            ui.menu_button(t("Dashboard_Open"), |ui| {
-                let dir = super::dashboard::dashboards_dir(state.paths.user_data_dir());
-                let files: Vec<_> = std::fs::read_dir(&dir)
-                    .map(|d| {
-                        d.flatten()
-                            .map(|e| e.path())
-                            .filter(|p| p.extension().is_some_and(|e| e == "json"))
-                            .collect()
-                    })
-                    .unwrap_or_default();
+            let menu = ui.menu_button(t("Dashboard_Open"), |ui| {
+                let files = self.dashboards.get_or_insert_with(|| {
+                    list_dashboards(&super::dashboard::dashboards_dir(
+                        state.paths.user_data_dir(),
+                    ))
+                });
                 if files.is_empty() {
                     ui.label(t("Dashboard_None"));
                 }
-                for path in files {
-                    let name = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    if ui.button(name).clicked() {
+                for (name, path) in files.iter() {
+                    if ui.button(name.as_str()).clicked() {
                         state.send(workbench::cmd(StudioCommand::OpenDashboard(path.clone())));
                         ui.close();
                     }
                 }
             });
+            if menu.inner.is_none() {
+                // Closed: listed again the next time it opens.
+                self.dashboards = None;
+            }
             if self.pending.is_some() {
                 widgets::indeterminate_bar(ui, 60.0, 4.0);
             }
         });
-        let reports = self.reports();
+        self.list.refresh(self.session.as_ref(), &self.filter);
         let mut run = None;
         egui::Panel::left(Id::unique(("reports_list", self.id)))
             .resizable(true)
@@ -777,48 +943,33 @@ impl Document for ReportsDocument {
             )
             .show(ui, |ui| {
                 widgets::search_field(ui, &mut self.filter, &t("Columns_Search"), 220.0);
-                let needle = self.filter.to_lowercase();
+                let list = &self.list;
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    if reports.is_empty() {
+                    if list.reports.is_empty() {
                         widgets::hint(ui, t("Reports_None"));
                     }
-                    let mut folders: Vec<String> = Vec::new();
-                    for r in &reports {
-                        if !folders.contains(&r.folder) {
-                            folders.push(r.folder.clone());
-                        }
-                    }
-                    for folder in folders {
+                    for (folder, members) in &list.groups {
                         egui::CollapsingHeader::new(
-                            RichText::new(&folder).family(crate::theme::semibold_family()),
+                            RichText::new(folder.as_str()).family(crate::theme::semibold_family()),
                         )
-                        .id_salt(("report_folder", self.id, folder.clone()))
+                        .id_salt(("report_folder", self.id, folder.as_str()))
                         .default_open(true)
                         .show(ui, |ui| {
-                            for r in reports.iter().filter(|r| {
-                                r.folder == folder && r.name.to_lowercase().contains(&needle)
-                            }) {
-                                let selected = self
-                                    .selected
-                                    .as_ref()
-                                    .is_some_and(|s| s.name == r.name && s.folder == r.folder);
-                                let icon = match r.view.as_str() {
-                                    "chart" => egui_phosphor::regular::CHART_BAR,
-                                    "value" => egui_phosphor::regular::NUMBER_SQUARE_ONE,
-                                    _ => icons::TABLE,
-                                };
+                            for &i in members {
+                                let r = &list.reports[i];
+                                let selected = self.selected.as_ref().is_some_and(|s| s.id == r.id);
                                 if ui
-                                    .selectable_label(selected, format!("{icon}  {}", r.name))
+                                    .selectable_label(selected, list.labels[i].as_str())
                                     .clicked()
                                 {
-                                    run = Some(r.clone());
+                                    run = Some(i);
                                 }
                             }
                         });
                     }
                 });
             });
-        if let Some(r) = run {
+        if let Some(r) = run.and_then(|i| self.list.reports.get(i).cloned()) {
             self.run(r, state);
         }
         let mut export = false;
@@ -895,6 +1046,53 @@ impl Document for ReportsDocument {
 mod tests {
     use super::*;
 
+    fn user(name: &str) -> prefs::UserReport {
+        prefs::UserReport {
+            name: name.into(),
+            folder: String::new(),
+            sql: "select 1".into(),
+            view: "grid".into(),
+            chart: String::new(),
+        }
+    }
+
+    #[test]
+    fn a_new_report_never_replaces_the_selected_one() {
+        let mut list = vec![user("Sales")];
+        apply_edit(&mut list, None, Some(user("Stock"))).unwrap();
+        let names: Vec<_> = list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Sales", "Stock"]);
+    }
+
+    #[test]
+    fn saving_under_a_taken_name_is_refused_trimmed() {
+        let mut list = vec![user("Sales"), user("Stock")];
+        assert_eq!(
+            apply_edit(&mut list, None, Some(user(" Sales "))),
+            Err("Sales".to_string())
+        );
+        assert_eq!(
+            apply_edit(&mut list, Some("Stock"), Some(user("Sales"))),
+            Err("Sales".to_string())
+        );
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn renaming_keeps_the_place_and_delete_removes_only_the_original() {
+        let mut list = vec![user("Sales"), user("Stock")];
+        apply_edit(&mut list, Some("Sales"), Some(user(" Revenue "))).unwrap();
+        assert_eq!(list[0].name, "Revenue");
+        apply_edit(&mut list, Some("Sales"), Some(user("Sales"))).unwrap();
+        assert_eq!(list.len(), 3);
+        apply_edit(&mut list, Some("Stock"), None).unwrap();
+        let names: Vec<_> = list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Revenue", "Sales"]);
+        // A new report has no original: nothing to delete.
+        apply_edit(&mut list, None, None).unwrap();
+        assert_eq!(list.len(), 2);
+    }
+
     #[test]
     fn every_engine_family_has_health_reports() {
         for e in [
@@ -910,7 +1108,7 @@ mod tests {
         assert!(
             health_reports(Engine::SqlServer)
                 .iter()
-                .any(|r| r.folder == "Query Store")
+                .any(|r| r.id == "Reports_Builtin_QueryStoreStatus")
         );
     }
 }

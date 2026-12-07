@@ -6,8 +6,8 @@
 //! type, defaults, triggers).
 
 use gogosql_abstractions::{
-    ColumnDefinition, ConnectionDescriptor, GgsResult, IndexDefinition, MetadataNode,
-    MetadataNodeKind, ObjectDetail, RoutineDefinition, TableDefinition, Value,
+    ColumnDefinition, ColumnIdentity, ConnectionDescriptor, GgsResult, IndexDefinition,
+    MetadataNode, MetadataNodeKind, ObjectDetail, RoutineDefinition, TableDefinition, Value,
 };
 use gogosql_data::information_schema::{
     self as schema, IndexRow, InformationSchemaHooks, TypeSource, folder, group_indexes, int,
@@ -394,6 +394,11 @@ pub fn design_column_for(
         upper.contains("STORED GENERATED") || upper.contains("PERSISTENT GENERATED");
     // Both are part of the column as MODIFY restates it; left out, a change of type silently
     // dropped AUTO_INCREMENT and wiped the comment.
+    // AUTO_INCREMENT is the column's identity: the designer's field alone decides it, and the
+    // DDL generator leaves the word out of the restated attributes.
+    if upper.split_whitespace().any(|w| w == "AUTO_INCREMENT") {
+        column.identity = Some(ColumnIdentity::default());
+    }
     column.engine_attributes = Some(extra).filter(|e| !e.is_empty());
     column.comment = text(r, 6).filter(|c| !c.is_empty());
     Some(column)
@@ -426,18 +431,21 @@ pub fn default_for(
     // MariaDB already quotes a literal default and reports an expression such as
     // current_timestamp() bare, with no marker; quoting that turned it into a string the engine
     // rejects as a default. MySQL marks an expression default as generated.
-    if is_mariadb
-        || is_expression_default(raw)
-        || raw.starts_with('\'')
-        || extra.to_ascii_uppercase().contains("DEFAULT_GENERATED")
-        || raw.eq_ignore_ascii_case("NULL")
-    {
+    if is_mariadb || extra.to_ascii_uppercase().contains("DEFAULT_GENERATED") {
         return raw.to_string();
     }
+    // MySQL reports a literal bare, so a character default is always quoted back, even one that
+    // reads `NULL` or starts with a quote (a real NULL default arrives as no value at all). Only
+    // a temporal type can hold a time function, which 5.7 reports without the marker.
     match data_type.to_ascii_lowercase().as_str() {
         "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext" | "enum" | "set"
-        | "date" | "datetime" | "timestamp" | "time" | "year" | "binary" | "varbinary" => {
-            dialect.escape_literal(raw)
+        | "binary" | "varbinary" => dialect.escape_literal(raw),
+        "date" | "datetime" | "timestamp" | "time" | "year" => {
+            if is_expression_default(raw) || raw.eq_ignore_ascii_case("NULL") {
+                raw.to_string()
+            } else {
+                dialect.escape_literal(raw)
+            }
         }
         _ => raw.to_string(),
     }
@@ -492,6 +500,24 @@ mod tests {
     }
 
     #[test]
+    fn a_character_default_is_always_quoted_on_mysql() {
+        let d = MySqlDialect::instance();
+        assert_eq!(
+            default_for("NULL", "varchar", "", false, d.as_ref()),
+            "'NULL'"
+        );
+        assert_eq!(default_for("'x", "varchar", "", false, d.as_ref()), "'''x'");
+        assert_eq!(
+            default_for("CURRENT_TIMESTAMP", "varchar", "", false, d.as_ref()),
+            "'CURRENT_TIMESTAMP'"
+        );
+        assert_eq!(
+            default_for("2024-01-01", "date", "", false, d.as_ref()),
+            "'2024-01-01'"
+        );
+    }
+
+    #[test]
     fn the_declared_type_auto_increment_comment_and_generation_are_kept() {
         let d = MySqlDialect::instance();
         let column = design_column(
@@ -512,6 +538,10 @@ mod tests {
         assert_eq!(column.type_name, "int unsigned");
         assert!(!column.is_nullable);
         assert_eq!(column.engine_attributes.as_deref(), Some("auto_increment"));
+        assert!(
+            column.identity.is_some(),
+            "AUTO_INCREMENT is read as the identity"
+        );
         assert_eq!(column.comment.as_deref(), Some("the key"));
         assert_eq!(column.computed_expression, None);
 

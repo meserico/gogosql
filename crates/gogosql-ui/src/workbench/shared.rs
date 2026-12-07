@@ -37,7 +37,13 @@ pub struct Shared {
     pub goto: Option<(DocumentId, usize, usize)>,
     pub saved_keywords: Vec<SavedKeyword>,
     pub saved_keywords_loaded: bool,
+    /// A background scan of the saved queries is under way.
+    saved_keywords_loading: bool,
 }
+
+/// A saved query whose body is larger than this is not offered as a keyword expansion: its
+/// text would be held in memory for the editor.
+const KEYWORD_BODY_LIMIT: u64 = 256 * 1024;
 
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
 
@@ -62,8 +68,46 @@ pub fn keyword_of(text: &str) -> Option<String> {
     })
 }
 
-/// Reads every saved query's keyword again.
+/// Reads every saved query's keyword again, on a background thread: the editor never waits for
+/// the folder walk. The list is swapped in when the scan ends (and the editor repaints then).
+/// Only the first lines of each file are read; a body is read only for a file with a keyword.
 pub fn reload_keywords(user_data_dir: &std::path::Path) {
+    {
+        let mut s = get();
+        if s.saved_keywords_loading {
+            return;
+        }
+        s.saved_keywords_loading = true;
+    }
+    let dir = saved_queries_dir(user_data_dir);
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-saved-keywords".into())
+        .spawn(move || {
+            let found = scan_keywords(&dir);
+            let mut s = get();
+            s.saved_keywords = found;
+            s.saved_keywords_loaded = true;
+            s.saved_keywords_loading = false;
+        });
+    if spawned.is_err() {
+        get().saved_keywords_loading = false;
+    }
+}
+
+/// The first lines of a file, where a `-- keyword:` line may be.
+fn head_lines(path: &std::path::Path) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let mut head = String::new();
+    for line in std::io::BufReader::new(file).lines().take(5) {
+        head.push_str(&line.ok()?);
+        head.push('\n');
+    }
+    Some(head)
+}
+
+/// Walks the saved-queries folder (eight levels at most) for queries with a keyword.
+fn scan_keywords(root: &std::path::Path) -> Vec<SavedKeyword> {
     let mut found = Vec::new();
     fn walk(dir: &std::path::Path, found: &mut Vec<SavedKeyword>, depth: usize) {
         if depth > 8 {
@@ -79,8 +123,11 @@ pub fn reload_keywords(user_data_dir: &std::path::Path) {
             } else if path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
+                && entry
+                    .metadata()
+                    .is_ok_and(|m| m.len() <= KEYWORD_BODY_LIMIT)
+                && let Some(keyword) = head_lines(&path).and_then(|h| keyword_of(&h))
                 && let Ok(text) = std::fs::read_to_string(&path)
-                && let Some(keyword) = keyword_of(&text)
             {
                 let body = text
                     .lines()
@@ -95,23 +142,8 @@ pub fn reload_keywords(user_data_dir: &std::path::Path) {
             }
         }
     }
-    walk(&saved_queries_dir(user_data_dir), &mut found, 0);
-    let mut s = get();
-    s.saved_keywords = found;
-    s.saved_keywords_loaded = true;
-}
-
-/// The saved query a keyword expands to.
-pub fn saved_query_for(user_data_dir: &std::path::Path, keyword: &str) -> Option<String> {
-    if !get().saved_keywords_loaded {
-        reload_keywords(user_data_dir);
-    }
-    // The keyword line is how the query is found, not part of it (left out of the body).
-    get()
-        .saved_keywords
-        .iter()
-        .find(|k| k.keyword.eq_ignore_ascii_case(keyword))
-        .map(|k| k.body.clone())
+    walk(root, &mut found, 0);
+    found
 }
 
 #[cfg(test)]

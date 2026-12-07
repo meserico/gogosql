@@ -219,6 +219,7 @@ impl Overlay for Preferences {
                 // else that moved while it was open (layout, recent files) is kept.
                 state.settings = merge_changes(&state.settings, &self.original, &self.edited);
                 state.save_settings();
+                self.more.commit(state);
                 self.remember(ui.ctx());
                 result = OverlayResult::Close;
             }

@@ -22,7 +22,7 @@ pub mod safety;
 pub mod sessions_view;
 pub mod url;
 
-use crate::commands::{AppCommand, ExecuteScope};
+use crate::commands::AppCommand;
 use crate::documents::DocumentId;
 use gogosql_abstractions::{ConnectionDescriptor, MetadataNode};
 use gogosql_data::Session;
@@ -75,8 +75,8 @@ pub enum WorkbenchCommand {
         to: String,
     },
     TogglePrivacy,
-    /// The user accepted a safety confirmation: the next run is not asked about again.
-    ApproveNextRun(ExecuteScope),
+    /// Lets the run with this approval key through once (see `safety::approval_key`).
+    ApproveNextRun(u64),
 
     // ---- work sessions
     /// Shows the work sessions page in the main area.

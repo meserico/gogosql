@@ -1410,6 +1410,7 @@ fn first_set(
     max_rows: usize,
 ) -> gogosql_abstractions::ResultSet {
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: session.dialect().split(sql),
         options: gogosql_abstractions::ExecutionOptions {
             max_rows,
@@ -1435,6 +1436,7 @@ fn first_set(
 
 fn run_only(session: &gogosql_data::Session, sql: &str) {
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: session.dialect().split(sql),
         options: Default::default(),
     };
@@ -1504,6 +1506,7 @@ fn a_write_is_never_run_through_a_cursor() {
 /// The errors a cursor run reports, with the request's command timeout.
 fn cursor_errors(session: &gogosql_data::Session, sql: &str, timeout: u32) -> Vec<String> {
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: session.dialect().split(sql),
         options: gogosql_abstractions::ExecutionOptions {
             max_rows: 10,
@@ -1553,4 +1556,44 @@ fn the_command_timeout_bounds_opening_a_cursor() {
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].contains("1 seconds"), "{errors:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
+}
+
+#[test]
+fn a_column_comment_is_set_read_back_and_removed() {
+    let mut conn = DuckDbConnection::open_in_memory().unwrap();
+    run(&mut conn, "CREATE TABLE noted (a INTEGER, b VARCHAR)");
+    let dialect = DuckDbDialect::instance();
+    let read = |conn: &mut DuckDbConnection| {
+        let node = find_object(conn, "Metadata_Tables", "noted");
+        catalog::catalog_reader()
+            .table_definition(conn, dialect.as_ref(), &node)
+            .unwrap()
+            .unwrap()
+    };
+    let original = read(&mut conn);
+    let mut commented = original.clone();
+    commented.columns[1].comment = Some("it's b".into());
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &commented);
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    let reread = read(&mut conn);
+    assert_eq!(reread.columns[1].comment.as_deref(), Some("it's b"));
+
+    let mut cleared = reread.clone();
+    cleared.columns[1].comment = None;
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &reread, &cleared);
+    assert_eq!(
+        script.statements,
+        ["COMMENT ON COLUMN \"main\".\"noted\".\"b\" IS NULL;"]
+    );
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    assert_eq!(read(&mut conn).columns[1].comment, None);
 }

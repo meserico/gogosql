@@ -87,6 +87,76 @@ pub const ADD_CURSOR_ABOVE: KeyboardShortcut =
 pub const ADD_CURSOR_BELOW: KeyboardShortcut =
     KeyboardShortcut::new(COMMAND.plus(Modifiers::ALT), Key::ArrowDown);
 pub const ADD_NEXT_OCCURRENCE: KeyboardShortcut = KeyboardShortcut::new(COMMAND, Key::D);
+/// Duplicates the caret's line in the SQL editor.
+pub const DUPLICATE_LINE: KeyboardShortcut =
+    KeyboardShortcut::new(COMMAND.plus(Modifiers::SHIFT), Key::D);
+/// The workbench's database and schema pickers of the SQL editor.
+pub const PICK_DATABASE: KeyboardShortcut = KeyboardShortcut::new(COMMAND, Key::Num9);
+pub const PICK_SCHEMA: KeyboardShortcut = KeyboardShortcut::new(COMMAND, Key::Num0);
+
+/// A key of the result grid. It has its own bindable id, so rebinding the grid's Find never
+/// moves the SQL editor's Find that shares its default (and the other way round). Read it
+/// through [`effective_grid`].
+#[derive(Clone, Copy, Debug)]
+pub struct GridGesture {
+    /// Stable id of the binding in the settings.
+    pub id: &'static str,
+    /// Localization key of its label in Preferences ▸ Keyboard.
+    pub label: &'static str,
+    pub default: KeyboardShortcut,
+}
+
+const fn grid(id: &'static str, label: &'static str, default: KeyboardShortcut) -> GridGesture {
+    GridGesture { id, label, default }
+}
+
+/// The result grid's keys, read by the grid under the pointer while no text field has the
+/// keyboard.
+pub const GRID_UNDO: GridGesture = grid("gridUndo", "Grid_Key_Undo", UNDO);
+pub const GRID_REDO: GridGesture = grid("gridRedo", "Grid_Key_Redo", REDO);
+/// The second Redo key spreadsheets accept.
+pub const GRID_REDO_ALT: GridGesture = grid(
+    "gridRedoAlt",
+    "Grid_Key_RedoAlt",
+    KeyboardShortcut::new(COMMAND, Key::Y),
+);
+pub const GRID_FIND: GridGesture = grid("gridFind", "Grid_Key_Find", FIND);
+pub const GRID_REPLACE: GridGesture = grid("gridReplace", "Grid_Key_Replace", REPLACE);
+/// Switches between the grid and the record view.
+pub const GRID_TOGGLE_RECORD: GridGesture = grid(
+    "gridToggleRecord",
+    "Grid_Key_ToggleRecord",
+    KeyboardShortcut::new(Modifiers::NONE, Key::Tab),
+);
+/// Opens the editor on the cell holding the cursor.
+pub const GRID_EDIT_CELL: GridGesture = grid(
+    "gridEditCell",
+    "Grid_Key_EditCell",
+    KeyboardShortcut::new(Modifiers::NONE, Key::F2),
+);
+pub const GRID_EDIT_CELL_ALT: GridGesture = grid(
+    "gridEditCellAlt",
+    "Grid_Key_EditCellAlt",
+    KeyboardShortcut::new(Modifiers::NONE, Key::Enter),
+);
+/// Marks the selected rows deleted (or brings them back).
+pub const GRID_DELETE_ROWS: GridGesture = grid(
+    "gridDeleteRows",
+    "Grid_Key_DeleteRows",
+    KeyboardShortcut::new(Modifiers::NONE, Key::Delete),
+);
+/// Every grid key, for the keyboard preferences.
+pub const GRID_GESTURES: [GridGesture; 9] = [
+    GRID_UNDO,
+    GRID_REDO,
+    GRID_REDO_ALT,
+    GRID_FIND,
+    GRID_REPLACE,
+    GRID_TOGGLE_RECORD,
+    GRID_EDIT_CELL,
+    GRID_EDIT_CELL_ALT,
+    GRID_DELETE_ROWS,
+];
 
 /// Alt+1 … Alt+9 bring the Nth document tab to the front.
 pub const GO_TO_TAB: [KeyboardShortcut; 9] = [
@@ -105,6 +175,11 @@ pub const GO_TO_TAB: [KeyboardShortcut; 9] = [
 /// when there is one (see [`crate::workspace::keymap`]).
 pub fn effective(default: &KeyboardShortcut) -> KeyboardShortcut {
     crate::workspace::keymap::effective(default)
+}
+
+/// The shortcut in force for a key of the result grid.
+pub fn effective_grid(gesture: &GridGesture) -> KeyboardShortcut {
+    crate::workspace::keymap::effective_grid(gesture)
 }
 
 /// A shortcut written the way the platform writes it (`Ctrl+Shift+N`).

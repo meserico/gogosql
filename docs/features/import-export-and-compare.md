@@ -24,7 +24,8 @@ confirm; transfers and comparisons run in the background with a live log.
     objects the destination is a folder or archive: `{table}` expands to nothing there, the
     other variables as usual (saved and scheduled exports included).
   - Row limit (zero exports every row), skip files that already exist, carry on when one object
-    fails, also copy the file's text to the clipboard.
+    fails, also copy the file's text to the clipboard (read in the background;
+    a file over 32 MB is not copied and the task reports why).
   - The Summary page lists everything before you press Export.
 - **Notes:** rows are read from the server and written in batches on every engine, so a large
   table is never held in memory whole. A file already there is replaced only once the new one is complete. File names for

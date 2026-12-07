@@ -162,18 +162,33 @@ pub trait Dialect: Send + Sync {
 
     /// Replaces a routine whose name is unchanged.
     fn write_routine_replace_in_place(&self, _routine: &RoutineDefinition, body: &str) -> String {
-        let trimmed = body.trim_start();
-        if starts_with_ci(trimmed, "CREATE OR REPLACE") {
+        // Read as words, so any spacing, comments or line breaks between them count the same.
+        let head: Vec<_> = crate::tokenizer::tokenize(body, None)
+            .into_iter()
+            .filter(crate::tokenizer::Token::is_significant)
+            .take(3)
+            .collect();
+        let is = |k: usize, w: &str| {
+            head.get(k).is_some_and(|t| {
+                t.kind == crate::tokenizer::TokenKind::Word && t.text.eq_ignore_ascii_case(w)
+            })
+        };
+        if !is(0, "CREATE") {
+            return body.to_string();
+        }
+        if is(1, "OR") && is(2, "REPLACE") {
             return body.to_string();
         }
         // T-SQL's CREATE OR ALTER is this engine's CREATE OR REPLACE, not a word to keep after it.
-        if starts_with_ci(trimmed, "CREATE OR ALTER") {
-            return format!("CREATE OR REPLACE{}", &trimmed["CREATE OR ALTER".len()..]);
-        }
-        if starts_with_ci(trimmed, "CREATE") {
-            return format!("CREATE OR REPLACE{}", &trimmed["CREATE".len()..]);
-        }
-        body.to_string()
+        let replaced = if is(1, "OR") && is(2, "ALTER") {
+            &head[2]
+        } else {
+            &head[0]
+        };
+        format!(
+            "CREATE OR REPLACE{}",
+            &body[replaced.start + replaced.text.len()..]
+        )
     }
 
     /// Creates the routine under its new name, then drops the old one.
@@ -465,7 +480,13 @@ pub fn format_time_of_day(value: &NaiveTime) -> String {
 }
 
 pub fn hex_upper(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02X}")).collect()
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[usize::from(b >> 4)] as char);
+        out.push(DIGITS[usize::from(b & 0x0F)] as char);
+    }
+    out
 }
 
 pub fn starts_with_ci(text: &str, prefix: &str) -> bool {
@@ -688,6 +709,18 @@ mod tests {
             ansi().write_routine_replace_in_place(&routine, "CREATE OR ALTER PROCEDURE p AS x"),
             "CREATE OR REPLACE PROCEDURE p AS x"
         );
+        for body in [
+            "create  or\n alter PROCEDURE p AS x",
+            "CREATE PROCEDURE p AS x",
+        ] {
+            assert_eq!(
+                ansi().write_routine_replace_in_place(&routine, body),
+                "CREATE OR REPLACE PROCEDURE p AS x",
+                "{body}"
+            );
+        }
+        let kept = "CREATE  OR  REPLACE FUNCTION f() AS x";
+        assert_eq!(ansi().write_routine_replace_in_place(&routine, kept), kept);
     }
 
     #[test]

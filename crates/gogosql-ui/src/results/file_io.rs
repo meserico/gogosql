@@ -25,16 +25,6 @@ pub const MAX_IMAGE_SIDE: u32 = 8192;
 /// The most memory one decode may allocate.
 pub const MAX_IMAGE_ALLOC: u64 = 256 * 1024 * 1024;
 
-/// A coded, localized message for an error shown inline (not through a notification).
-fn coded_text(code: &str, key: &str, technical: &str) -> String {
-    let message = crate::i18n::t(key);
-    if technical.is_empty() {
-        format!("{code}: {message}")
-    } else {
-        format!("{code}: {message} ({technical})")
-    }
-}
-
 /// A failure as a coded, localized message for a view that shows it inline; I/O errors are
 /// classified like every other I/O failure (the error funnel's last link).
 pub fn error_text(error: &GgsError) -> String {
@@ -43,14 +33,12 @@ pub fn error_text(error: &GgsError) -> String {
         GgsError::Detailed(detail) => Some((**detail).clone()),
         _ => gogosql_core::FallbackExceptionTranslator.try_translate(error, CorrelationId::new()),
     };
-    match detail {
-        Some(d) => coded_text(
-            d.code.as_deref().unwrap_or("GGS-GEN-0003"),
-            &d.message_key,
-            d.technical_message.as_deref().unwrap_or_default(),
-        ),
-        None => coded_text("GGS-GEN-0003", "Error_IoFailure", &error.to_string()),
-    }
+    let detail = detail.unwrap_or_else(|| {
+        ErrorDetail::new("Error_IoFailure")
+            .code("GGS-GEN-0003")
+            .technical(error.to_string())
+    });
+    super::cards::coded_error_text(&detail)
 }
 
 /// A file system error as a coded, localized message.
@@ -89,6 +77,83 @@ pub fn spawn_write_with(
         write_atomic(&path, &build()?)?;
         Ok(path)
     })
+}
+
+/// Writes a new file in `dir` named after `name` as a background task, never replacing an
+/// existing one: the name is reduced to letters, digits, `-` and `_` (an empty result becomes
+/// `fallback`), and a numeric suffix is added while the file exists. The file is reserved with
+/// an exclusive create before it is written, so two saves never pick the same name.
+pub fn spawn_write_new(
+    state: &AppState,
+    dir: PathBuf,
+    name: String,
+    fallback: &'static str,
+    extension: &'static str,
+    build: impl FnOnce() -> GgsResult<Vec<u8>> + Send + 'static,
+) -> Pending<PathBuf> {
+    let descriptor =
+        BackgroundTaskDescriptor::new("Task_WritingFile").category(BackgroundTaskCategory::Export);
+    state.spawn(descriptor, move |_, _| {
+        let path = reserve_free_path(&dir, &name, fallback, extension)?;
+        if let Err(e) = write_atomic(&path, &build()?) {
+            let _ = std::fs::remove_file(&path);
+            return Err(e.into());
+        }
+        Ok(path)
+    })
+}
+
+/// File-name stem made of the letters, digits, `-` and `_` of `name`; `fallback` when nothing
+/// but punctuation is left.
+pub fn safe_file_stem(name: &str, fallback: &str) -> String {
+    let stem: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.chars().all(|c| c == '_') {
+        fallback.to_owned()
+    } else {
+        stem
+    }
+}
+
+/// Creates (empty) and returns the first free `dir/<stem>[_n].<extension>`.
+pub fn reserve_free_path(
+    dir: &Path,
+    name: &str,
+    fallback: &str,
+    extension: &str,
+) -> GgsResult<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let stem = safe_file_stem(name, fallback);
+    for n in 1u32.. {
+        let file = if n == 1 {
+            format!("{stem}.{extension}")
+        } else {
+            format!("{stem}_{n}.{extension}")
+        };
+        let path = dir.join(file);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(GgsError::detailed(
+        ErrorDetail::new("Error_IoFailure")
+            .code("GGS-GEN-0003")
+            .technical(format!("{}", dir.display())),
+    ))
 }
 
 /// Encodes RGBA pixels as PNG.
@@ -139,6 +204,29 @@ pub fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_errors_carry_their_code_and_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.bin");
+        std::fs::write(&path, vec![0u8; 2048]).unwrap();
+        let text = error_text(&read_limited(&path, 1024).unwrap_err());
+        assert!(text.starts_with("GGS-GRID-0003: "), "{text}");
+        assert!(!text.contains("{0}") && text.contains("big.bin"), "{text}");
+    }
+
+    #[test]
+    fn new_files_never_replace_existing_ones() {
+        let dir = std::env::temp_dir().join(format!("ggs-free-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = reserve_free_path(&dir, "Sales 2026", "dashboard", "json").unwrap();
+        let b = reserve_free_path(&dir, "Sales/2026", "dashboard", "json").unwrap();
+        assert_eq!(a, dir.join("Sales_2026.json"));
+        assert_eq!(b, dir.join("Sales_2026_2.json"));
+        let c = reserve_free_path(&dir, "!?/", "dashboard", "json").unwrap();
+        assert_eq!(c, dir.join("dashboard.json"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn writes_through_a_temporary_file_and_caps_reads() {

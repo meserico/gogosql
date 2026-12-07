@@ -1355,6 +1355,228 @@ fn a_rebuild_recreates_the_views_and_puts_foreign_keys_back_as_they_were() {
     assert!(conn.execute("INSERT INTO t VALUES (1, 3)", &[]).is_ok());
 }
 
+#[test]
+fn a_rebuild_that_breaks_a_foreign_key_is_rolled_back() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    use gogosql_data::DriverConnection;
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    // An orphan row slipped in while the keys were off: the rebuild must not commit over it.
+    run(
+        &mut conn,
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), qty INT);
+         INSERT INTO parent VALUES (1);
+         INSERT INTO child VALUES (1, 1, 5), (2, 99, 6);
+         PRAGMA foreign_keys = ON;",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "child", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    let mut modified = original.clone();
+    modified.constraints.push(TableConstraintDefinition::unique(
+        "uq_qty",
+        vec!["qty".into()],
+    ));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    // The script is run the way the editor runs it: split, statement by statement, stopping at
+    // the first failure.
+    let mut failure = None;
+    for statement in dialect.split(&script.to_script()) {
+        if let Err(error) = conn.run(
+            &statement.text,
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        ) {
+            failure = Some(error);
+            break;
+        }
+    }
+    let failure = failure.expect("the rebuild must fail");
+    let detail = errors::translator()
+        .try_translate(&failure, gogosql_abstractions::CorrelationId::new())
+        .expect("the guard's error is translated");
+    assert_eq!(detail.code.as_deref(), Some("GGS-SQLITE-0001"));
+    assert_eq!(detail.message_arguments[0], "1");
+    assert!(
+        detail.message_arguments[1].contains("child (rowid 2) -> parent"),
+        "{:?}",
+        detail.message_arguments
+    );
+    // Nothing was committed: the old table is there, without the new constraint, and no
+    // transaction is left open.
+    assert_eq!(
+        conn.query_strings(
+            "SELECT count(*) FROM sqlite_master WHERE name LIKE '%ggs%'",
+            &[]
+        )
+        .unwrap(),
+        ["0"]
+    );
+    run(&mut conn, "INSERT INTO child VALUES (3, 1, 5)");
+    run(&mut conn, "BEGIN; COMMIT;");
+}
+
+#[test]
+fn a_clean_rebuild_drops_its_guard_and_commits() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    use gogosql_data::DriverConnection;
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    run(
+        &mut conn,
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), qty INT);
+         INSERT INTO parent VALUES (1);
+         INSERT INTO child VALUES (1, 1, 5);",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "child", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    let mut modified = original.clone();
+    modified.constraints.push(TableConstraintDefinition::unique(
+        "uq_qty",
+        vec!["qty".into()],
+    ));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    for statement in dialect.split(&script.to_script()) {
+        run(&mut conn, &statement.text);
+    }
+    assert!(
+        conn.execute("INSERT INTO child VALUES (2, 1, 5)", &[])
+            .is_err()
+    );
+    assert_eq!(
+        conn.query_strings("SELECT count(*) FROM temp.sqlite_master", &[])
+            .unwrap(),
+        ["0"]
+    );
+}
+
+// ---- An interrupted script puts PRAGMA foreign_keys back ----------------------------------------
+
+fn file_session(path: &std::path::Path) -> gogosql_data::Session {
+    let session = gogosql_data::Session::new(
+        std::sync::Arc::new(SqliteProvider),
+        descriptor(&[(DATA_SOURCE_PARAMETER, path.to_str().unwrap())], false),
+    );
+    session.open(&CancellationToken::none()).unwrap();
+    session
+}
+
+/// Runs `sql` the way the editor and the designer's Apply do: split, stopping at the first
+/// error. Returns how many statements failed.
+fn run_script(session: &gogosql_data::Session, sql: &str) -> usize {
+    let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
+        statements: session.dialect().split(sql),
+        options: gogosql_abstractions::ExecutionOptions {
+            stop_on_error: true,
+            ..Default::default()
+        },
+    };
+    let mut failed = 0;
+    let _ = session.execute(
+        &request,
+        &gogosql_abstractions::NullTaskContext,
+        &CancellationToken::none(),
+        &mut |r| {
+            if matches!(r, gogosql_abstractions::StatementResult::Error { .. }) {
+                failed += 1;
+            }
+        },
+    );
+    failed
+}
+
+fn session_foreign_keys(session: &gogosql_data::Session) -> Vec<String> {
+    session
+        .with_connection(|conn| conn.query_strings("PRAGMA foreign_keys", &[]))
+        .unwrap()
+}
+
+#[test]
+fn a_failed_rebuild_leaves_foreign_keys_on() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fk.db");
+    let session = file_session(&path);
+    run_script(
+        &session,
+        "PRAGMA foreign_keys = OFF;
+         CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), qty INT);
+         INSERT INTO parent VALUES (1);
+         INSERT INTO child VALUES (1, 1, 5), (2, 99, 6);
+         PRAGMA foreign_keys = ON;",
+    );
+    let dialect = SqliteDialect::instance();
+    // The designer reads the table on its own connection.
+    let mut reader = crate::driver::SqliteConnection::open(
+        path.to_str().unwrap(),
+        crate::driver::OpenMode::ReadWrite,
+    )
+    .unwrap();
+    let node = find(&mut reader, "child", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut reader, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    drop(reader);
+    let mut modified = original.clone();
+    modified.constraints.push(TableConstraintDefinition::unique(
+        "uq_qty",
+        vec!["qty".into()],
+    ));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified)
+        .to_script();
+    assert!(script.contains("PRAGMA foreign_keys = OFF"), "{script}");
+    assert_eq!(run_script(&session, &script), 1);
+    assert_eq!(session_foreign_keys(&session), ["1"]);
+}
+
+#[test]
+fn a_script_stopped_inside_its_transaction_puts_foreign_keys_back_when_it_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = file_session(&dir.path().join("fk.db"));
+    run_script(&session, "CREATE TABLE t (id INTEGER PRIMARY KEY);");
+    assert_eq!(
+        run_script(
+            &session,
+            "PRAGMA foreign_keys = OFF; BEGIN; INSERT INTO missing VALUES (1); COMMIT; PRAGMA foreign_keys = ON;"
+        ),
+        1
+    );
+    // The transaction is still open, where the pragma does nothing; ending it restores it.
+    assert_eq!(session_foreign_keys(&session), ["0"]);
+    run_script(&session, "ROLLBACK;");
+    assert_eq!(session_foreign_keys(&session), ["1"]);
+}
+
+#[test]
+fn a_script_that_runs_to_its_end_keeps_the_setting_it_chose() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = file_session(&dir.path().join("fk.db"));
+    assert_eq!(run_script(&session, "PRAGMA foreign_keys = OFF;"), 0);
+    assert_eq!(session_foreign_keys(&session), ["0"]);
+    // A later failing script started with them off, so off they stay.
+    assert_eq!(run_script(&session, "SELECT * FROM missing;"), 1);
+    assert_eq!(session_foreign_keys(&session), ["0"]);
+}
+
 // ---- "Load more" through a native cursor -------------------------------------------------------
 
 fn cursor_session() -> std::sync::Arc<gogosql_data::Session> {
@@ -1372,6 +1594,7 @@ fn first_set(
     max_rows: usize,
 ) -> gogosql_abstractions::ResultSet {
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: session.dialect().split(sql),
         options: gogosql_abstractions::ExecutionOptions {
             max_rows,
@@ -1397,6 +1620,7 @@ fn first_set(
 
 fn run_only(session: &gogosql_data::Session, sql: &str) {
     let request = gogosql_abstractions::ExecutionRequest {
+        repeats: Vec::new(),
         statements: session.dialect().split(sql),
         options: Default::default(),
     };
@@ -1462,4 +1686,42 @@ fn a_write_is_never_run_through_a_cursor() {
     assert!(session.fetch_cursor(cursor, 5, &none).unwrap().is_none());
     let count = first_set(&session, "SELECT COUNT(*) FROM w", 10);
     assert_eq!(count.rows.rows[0][0], Value::Int(1));
+}
+
+/// SQLCMD `GO n` the editor's way: expanded, split once, repeated by the runner.
+#[test]
+fn sqlcmd_go_n_repeats_a_batch_on_sqlite() {
+    let dir = tempfile::tempdir().unwrap();
+    let session = file_session(&dir.path().join("go.db"));
+    run_script(&session, "CREATE TABLE t (v INT)");
+    let script = gogosql_sql::sqlcmd::expand(
+        "INSERT INTO t VALUES (1);\nINSERT INTO t VALUES (2)\nGO 4\nSELECT count(*) FROM t",
+        None,
+        &|_| Ok(String::new()),
+    )
+    .unwrap();
+    let (statements, repeats) = script.statements(session.dialect().as_ref());
+    assert_eq!(statements.len(), 3);
+    let request = gogosql_abstractions::ExecutionRequest {
+        statements,
+        repeats,
+        options: Default::default(),
+    };
+    let mut outcomes = 0;
+    session
+        .execute(
+            &request,
+            &gogosql_abstractions::NullTaskContext,
+            &CancellationToken::none(),
+            &mut |r| {
+                assert!(!r.is_error());
+                outcomes += 1;
+            },
+        )
+        .unwrap();
+    assert_eq!(outcomes, 9);
+    let count = session
+        .with_connection(|conn| conn.query_strings("SELECT count(*) FROM t", &[]))
+        .unwrap();
+    assert_eq!(count, ["8"]);
 }

@@ -220,6 +220,19 @@ pub trait DriverConnection: Send {
     /// Closes the native cursor, if one is open.
     fn close_row_cursor(&mut self) {}
 
+    /// Called before a script (a batch of statements run one after another) starts: the driver
+    /// takes a **Memento** (GoF) of the connection settings a script may switch off for a
+    /// while and put back at its end (SQLite's `PRAGMA foreign_keys` around a table rebuild).
+    /// The default keeps nothing.
+    fn script_started(&mut self) {}
+
+    /// Called when a script ends. `stopped_early` says it did not reach its last statement (an
+    /// error with "stop on error", a cancel): the settings saved by
+    /// [`DriverConnection::script_started`] are then put back, at once or, when the failure left a
+    /// transaction open, as soon as it ends, so an interrupted script never leaves the
+    /// connection in its temporary state. A script that ran to its end keeps what it set.
+    fn script_finished(&mut self, _stopped_early: bool) {}
+
     /// Whether the connection supports transactions at all (BEGIN/COMMIT/ROLLBACK). An engine or
     /// driver without them gets each statement committed on its own; callers that would wrap
     /// work in a transaction check this first.

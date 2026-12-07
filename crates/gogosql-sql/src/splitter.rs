@@ -513,10 +513,12 @@ fn skip_dollar_quoted(sql: &str, index: usize, tag: &str, line: &mut usize) -> u
 fn try_match_delimiter_directive(sql: &str, index: usize) -> Option<(String, usize)> {
     const WORD: &str = "DELIMITER";
     let bytes = sql.as_bytes();
-    if !is_at_line_start(sql, index)
-        || index + WORD.len() >= bytes.len()
+    // The cheap forward match comes first: the backward line-start walk would otherwise run
+    // at every byte and make a long run of whitespace quadratic.
+    if index + WORD.len() >= bytes.len()
         || !matches_ci_at(sql, index, WORD)
         || !matches!(bytes[index + WORD.len()], b' ' | b'\t')
+        || !is_at_line_start(sql, index)
     {
         return None;
     }
@@ -548,8 +550,10 @@ fn try_match_delimiter_directive(sql: &str, index: usize) -> Option<(String, usi
 }
 
 fn try_match_batch_separator(sql: &str, index: usize, separator: &str) -> Option<usize> {
-    // The separator only counts when it stands alone on its own line.
-    if !is_at_line_start(sql, index) || !matches_ci_at(sql, index, separator) {
+    // The separator only counts when it stands alone on its own line. The forward match is
+    // tested first so the backward line-start walk runs only where the word is, not at every
+    // byte of a long whitespace run.
+    if !matches_ci_at(sql, index, separator) || !is_at_line_start(sql, index) {
         return None;
     }
     let bytes = sql.as_bytes();
@@ -598,6 +602,19 @@ mod tests {
         let started = std::time::Instant::now();
         assert_eq!(ansi(&sql).len(), 20_000);
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_long_whitespace_run_with_a_separator_splits_in_linear_time() {
+        let options = SplitterOptions {
+            batch_separator_word: Some("GO"),
+            supports_delimiter_directive: true,
+            ..SplitterOptions::ansi()
+        };
+        let sql = format!("SELECT 1{}\nGO\nSELECT 2", " ".repeat(400_000));
+        let started = std::time::Instant::now();
+        assert_eq!(split(&sql, &options).len(), 2);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 
     #[test]

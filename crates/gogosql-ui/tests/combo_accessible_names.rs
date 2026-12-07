@@ -97,8 +97,9 @@ fn every_combo_box_has_an_accessible_name() {
 }
 
 /// The folders whose text and number fields are checked.
-const FIELD_SCOPE: [&str; 7] = [
+const FIELD_SCOPE: [&str; 8] = [
     "tools",
+    "results",
     "overlays",
     "admin",
     "workbench",
@@ -122,5 +123,29 @@ fn every_text_and_number_field_has_an_accessible_name() {
     assert!(
         unnamed.is_empty(),
         "Field without an accessible name (use labelled_by or widgets::name_field): {unnamed:#?}"
+    );
+}
+
+#[test]
+fn every_slider_has_an_accessible_name() {
+    let unnamed = unnamed(&["Slider::new("], &FIELD_SCOPE);
+    assert!(
+        unnamed.is_empty(),
+        "Slider without an accessible name (wrap it in widgets::name_field): {unnamed:#?}"
+    );
+}
+
+#[test]
+fn the_custom_radio_button_reports_its_role_and_name() {
+    let src = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/widgets.rs"))
+        .expect("widgets.rs");
+    let start = src.find("pub fn radio(").expect("widgets::radio");
+    let end = src[start + 1..]
+        .find("\npub fn ")
+        .map_or(src.len(), |i| start + 1 + i);
+    let body = &src[start..end];
+    assert!(
+        body.contains("Role::RadioButton"),
+        "widgets::radio must describe itself with WidgetInfo::selected(Role::RadioButton, ..)"
     );
 }

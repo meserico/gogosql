@@ -67,31 +67,19 @@ pub fn expand(body: &str, selection: &str) -> Expanded {
     out
 }
 
-/// Parses `Ctrl+Alt+1` into a shortcut.
+/// Parses `Ctrl+Alt+1` into a template's shortcut: the keymap's own reading
+/// ([`crate::workspace::keymap::parse`]), with at least one modifier, so typing never expands.
 pub fn parse_shortcut(text: &str) -> Option<egui::KeyboardShortcut> {
-    let mut modifiers = egui::Modifiers::NONE;
-    let mut key = None;
-    for part in text.split('+').map(str::trim).filter(|p| !p.is_empty()) {
-        match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" | "cmd" | "command" => {
-                modifiers = modifiers.plus(egui::Modifiers::COMMAND)
-            }
-            "alt" | "option" => modifiers = modifiers.plus(egui::Modifiers::ALT),
-            "shift" => modifiers = modifiers.plus(egui::Modifiers::SHIFT),
-            other => {
-                key = egui::Key::from_name(other)
-                    .or_else(|| egui::Key::from_name(&other.to_uppercase()))
-            }
-        }
-    }
-    let key = key?;
-    (modifiers != egui::Modifiers::NONE).then(|| egui::KeyboardShortcut::new(modifiers, key))
+    crate::workspace::keymap::parse(text).filter(|s| s.modifiers != egui::Modifiers::NONE)
 }
 
 /// Snippet → Manage templates…
 pub struct TemplatesOverlay {
     templates: Vec<UserTemplate>,
     selected: usize,
+    /// The preview of the selected template: the body it was expanded from and the text,
+    /// recomputed only when the body changes.
+    preview: Option<(String, String)>,
 }
 
 impl TemplatesOverlay {
@@ -100,6 +88,7 @@ impl TemplatesOverlay {
         Self {
             templates: prefs::snapshot().templates,
             selected: 0,
+            preview: None,
         }
     }
 }
@@ -208,13 +197,22 @@ impl Overlay for TemplatesOverlay {
                         ),
                         &t("A11y_SqlText"),
                     );
-                    let preview = expand(&template.body, "<selection>");
+                    if self
+                        .preview
+                        .as_ref()
+                        .is_none_or(|(body, _)| *body != template.body)
+                    {
+                        let text =
+                            expand(&template.body, &t("Templates_SelectionPlaceholder")).text;
+                        self.preview = Some((template.body.clone(), text));
+                    }
+                    let preview = self.preview.as_ref().map_or("", |(_, text)| text.as_str());
                     ui.label(
                         RichText::new(t("Templates_Preview"))
                             .color(p.muted)
                             .size(12.0),
                     );
-                    let mut shown: &str = &preview.text;
+                    let mut shown: &str = preview;
                     crate::widgets::name_field(
                         ui.add(
                             egui::TextEdit::multiline(&mut shown)

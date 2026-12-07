@@ -111,6 +111,12 @@ impl TestDialect {
 
     pub fn oracle() -> Self {
         Self {
+            options: SplitterOptions {
+                batch_separator_word: Some("/"),
+                supports_plsql_blocks: true,
+                routine_bodies: gogosql_abstractions::RoutineBodyRule::UntilBatchSeparator,
+                ..SplitterOptions::default()
+            },
             placement: RowLimitPlacement::TrailingFetchFirst,
             terminator: "",
             as_for_table_alias: false,
@@ -223,12 +229,7 @@ fn no_input_makes_a_scanner_panic() {
             routine_bodies: RoutineBodyRule::BeginEnd,
             ..SplitterOptions::default()
         },
-        SplitterOptions {
-            batch_separator_word: Some("/"),
-            supports_plsql_blocks: true,
-            routine_bodies: RoutineBodyRule::UntilBatchSeparator,
-            ..SplitterOptions::default()
-        },
+        TestDialect::oracle().options,
     ];
 
     // A small deterministic generator, so a failure is reproducible.

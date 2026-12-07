@@ -81,6 +81,8 @@ pub const PIN: &str = ph::PUSH_PIN;
 pub const LINK: &str = ph::LINK;
 pub const ENVIRONMENT: &str = ph::CIRCLE;
 pub const CLEAR: &str = ph::BROOM;
+/// Sets a cell to NULL.
+pub const SET_NULL: &str = ph::EMPTY;
 pub const CUT_ICON: &str = ph::SCISSORS;
 pub const PASTE_ICON: &str = ph::CLIPBOARD;
 pub const KEY_WORD: &str = ph::TEXT_AA;

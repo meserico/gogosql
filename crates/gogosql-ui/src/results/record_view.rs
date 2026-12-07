@@ -74,7 +74,7 @@ impl ResultGrid {
             }
         }
         let row = self.view[self.tools.record_row];
-        let columns = self.result.columns.clone();
+        let columns = &self.result.columns;
         let mut commit: Option<(usize, String)> = None;
         let visible = self.visible_columns();
         egui::ScrollArea::vertical()
@@ -92,7 +92,7 @@ impl ResultGrid {
                             let writable = editable
                                 && self.result.identity.writable_ordinals.contains(&c)
                                 && !self.deleted.contains(&row);
-                            let value = self.value(row, c).clone();
+                            let value = self.value(row, c);
                             let changed =
                                 self.changes.get(&row).is_some_and(|m| m.contains_key(&c));
                             body.row(24.0, |mut r| {
@@ -121,28 +121,38 @@ impl ResultGrid {
                                         let id = self.id.with(("rec", row, c));
                                         let mut text = ui.data_mut(|d| {
                                             d.get_temp::<String>(id).unwrap_or_else(|| {
-                                                full_text(&value).unwrap_or_default()
+                                                full_text(value).unwrap_or_default()
                                             })
                                         });
-                                        let r = ui.add(
-                                            egui::TextEdit::singleline(&mut text)
-                                                .id(id.with("edit"))
-                                                .hint_text(if value.is_null() {
-                                                    "NULL"
-                                                } else {
-                                                    ""
-                                                })
-                                                .desired_width(f32::INFINITY),
+                                        let r = crate::widgets::name_field(
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut text)
+                                                    .id(id.with("edit"))
+                                                    .hint_text(if value.is_null() {
+                                                        "NULL"
+                                                    } else {
+                                                        ""
+                                                    })
+                                                    .desired_width(f32::INFINITY),
+                                            ),
+                                            &column.name,
                                         );
                                         if r.changed() {
                                             ui.data_mut(|d| d.insert_temp(id, text.clone()));
                                         }
-                                        if r.lost_focus() {
-                                            ui.data_mut(|d| d.remove::<String>(id));
-                                            commit = Some((c, text));
+                                        // The grid's rule: Escape cancels, anything else commits.
+                                        match super::grid::edit_end(ui, &r) {
+                                            Some(super::grid::EditEnd::Commit) => {
+                                                ui.data_mut(|d| d.remove::<String>(id));
+                                                commit = Some((c, text));
+                                            }
+                                            Some(super::grid::EditEnd::Cancel) => {
+                                                ui.data_mut(|d| d.remove::<String>(id));
+                                            }
+                                            None => {}
                                         }
                                     } else {
-                                        let (text, color) = match (&value, shown) {
+                                        let (text, color) = match (value, shown) {
                                             (_, Some(s)) => (s, p.foreground),
                                             (Value::Null, None) => {
                                                 (t("Results_NullValue"), p.null_text)
@@ -162,16 +172,8 @@ impl ResultGrid {
                         }
                     });
             });
-        if let Some((c, text)) = commit
-            && let Some(value) =
-                super::grid::edited_value(self.value(row, c), &text, columns[c].kind)
-        {
-            self.checkpoint();
-            let value = match text.strip_prefix('\\') {
-                Some(expr) if !expr.is_empty() => super::grid_tools::expression(expr),
-                _ => value,
-            };
-            self.set_value(row, c, value);
+        if let Some((c, text)) = commit {
+            self.commit_edit(row, c, &text);
         }
     }
 }

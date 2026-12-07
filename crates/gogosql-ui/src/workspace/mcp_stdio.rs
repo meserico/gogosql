@@ -3,7 +3,7 @@
 //! (Claude Code, Claude Desktop, an IDE) starts the process and talks to it through its pipes,
 //! so no port is opened and no token is needed.
 //!
-//! Safety follows the preferences of the app (Preferences ▸ Assistant ▸ MCP server):
+//! Safety follows the preferences of the app (Preferences > Assistant > MCP server):
 //! * the mode of the preferences decides the powers; `Disabled` (the default) refuses to start;
 //! * powers that write are dropped unless the command line carries `--allow-writes` (nobody is
 //!   there to approve a write), so the command line can narrow the powers, never widen them;
@@ -246,7 +246,7 @@ pub fn run(args: Vec<String>) -> i32 {
     let settings = options.effective(&stores.current_settings().ext.mcp);
     if !settings.enabled() {
         eprintln!(
-            "gogosql --mcp-stdio: the MCP server is disabled. Choose a mode in Preferences ▸ MCP server."
+            "gogosql --mcp-stdio: the MCP server is disabled. Choose a mode in Preferences > MCP server."
         );
         return 1;
     }

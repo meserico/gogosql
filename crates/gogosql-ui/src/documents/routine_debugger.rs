@@ -48,6 +48,11 @@ pub struct RoutineDebuggerDocument {
     definition: Option<RoutineDefinition>,
     parameters: Vec<RoutineParameter>,
     values: Vec<String>,
+    /// The call written for the values typed in; `None` once they or the definition change.
+    call_text: Option<String>,
+    /// The shown routine's source, tabs expanded, read again only when its text changes:
+    /// `(routine id, source length, lines)`.
+    source_lines: Option<(String, usize, Vec<String>)>,
     load_error: Option<String>,
     snapshot: DebugSnapshot,
     /// The frame whose source is shown (`None`: the innermost).
@@ -321,6 +326,8 @@ impl RoutineDebuggerDocument {
             definition: None,
             parameters: Vec::new(),
             values: Vec::new(),
+            call_text: None,
+            source_lines: None,
             load_error: None,
             snapshot: DebugSnapshot::default(),
             selected_frame: None,
@@ -455,14 +462,21 @@ impl RoutineDebuggerDocument {
         }
     }
 
-    fn call_sql(&self) -> String {
-        match &self.definition {
-            Some(d) => self.session.dialect().write_routine_call(
-                d,
-                &super::object_editor::call_arguments(&self.parameters, &self.values),
-            ),
+    /// The call for the values typed in, written again only after they or the definition
+    /// change.
+    fn call_sql(&mut self) -> &str {
+        let (definition, parameters, values, session) = (
+            &self.definition,
+            &self.parameters,
+            &self.values,
+            &self.session,
+        );
+        self.call_text.get_or_insert_with(|| match definition {
+            Some(d) => session
+                .dialect()
+                .write_routine_call(d, &super::object_editor::call_arguments(parameters, values)),
             None => String::new(),
-        }
+        })
     }
 
     fn start(&mut self, ctx: &egui::Context) {
@@ -476,7 +490,7 @@ impl RoutineDebuggerDocument {
             debugger,
             Box::new(move || session.open_private_connection(&CancellationToken::none())),
             routine,
-            self.call_sql(),
+            self.call_sql().to_string(),
             breakpoints,
             nested,
             Box::new(move || repaint.request_repaint()),
@@ -491,7 +505,15 @@ impl RoutineDebuggerDocument {
     fn poll(&mut self) {
         match &self.stage {
             Some(Stage::Loading(rx)) => {
-                if let Ok(answer) = rx.try_recv() {
+                let answer = match rx.try_recv() {
+                    Ok(answer) => Some(answer),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    // The reading thread died without an answer: say so instead of spinning.
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        Some(Err(t("Debugger_DefinitionLost")))
+                    }
+                };
+                if let Some(answer) = answer {
                     match answer {
                         Ok(definition) => {
                             let parameters: Vec<RoutineParameter> = definition
@@ -515,6 +537,7 @@ impl RoutineDebuggerDocument {
                             };
                             self.parameters = parameters;
                             self.definition = definition;
+                            self.call_text = None;
                         }
                         Err(e) => self.load_error = Some(e),
                     }
@@ -567,6 +590,7 @@ impl RoutineDebuggerDocument {
             {
                 ui.label(RichText::new(t("Routine_NoParameters")).color(p.muted));
             }
+            let mut changed = false;
             egui::Grid::new(("debug_params", self.id))
                 .num_columns(3)
                 .spacing(vec2(12.0, 6.0))
@@ -582,12 +606,20 @@ impl RoutineDebuggerDocument {
                         };
                         ui.label(name);
                         ui.label(RichText::new(&parameter.type_name).color(p.muted));
-                        ui.add(egui::TextEdit::singleline(value).desired_width(260.0));
+                        if ui
+                            .add(egui::TextEdit::singleline(value).desired_width(260.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
                         ui.end_row();
                     }
                 });
             widgets::hint(ui, t("Routine_ValueHint"));
             ui.add_space(8.0);
+            if changed {
+                self.call_text = None;
+            }
             ui.label(RichText::new(self.call_sql()).monospace().color(p.muted));
             ui.add_space(8.0);
             // The remembered breakpoints are set at start, so it waits for them to be read.
@@ -718,11 +750,20 @@ impl RoutineDebuggerDocument {
             widgets::placeholder(ui, t("Debugger_NoSource"));
             return;
         };
-        let source = self
-            .snapshot
-            .source(&routine)
-            .unwrap_or_default()
-            .to_string();
+        let source = self.snapshot.source(&routine).unwrap_or_default();
+        let fresh = self
+            .source_lines
+            .as_ref()
+            .is_some_and(|(r, len, _)| *r == routine && *len == source.len());
+        if !fresh {
+            let lines = source.lines().map(|l| l.replace('\t', "    ")).collect();
+            self.source_lines = Some((routine.clone(), source.len(), lines));
+        }
+        let lines = self
+            .source_lines
+            .as_ref()
+            .map(|(_, _, lines)| lines.as_slice())
+            .unwrap_or_default();
         let breakpoints: Vec<i64> = self
             .snapshot
             .breakpoints
@@ -732,57 +773,60 @@ impl RoutineDebuggerDocument {
             .collect();
         let font = FontId::monospace(13.0);
         let row_height = ui.fonts_mut(|f| f.row_height(&font)) + 2.0;
+        let stride = row_height + ui.spacing().item_spacing.y;
         let mut toggle = None;
-        let scroll_to = self.scroll_to_line.take();
-        egui::ScrollArea::both()
+        let mut area = egui::ScrollArea::both()
             .id_salt(("debug_source", self.id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for (index, text) in source.lines().enumerate() {
-                    let number = index as i64 + 1;
-                    let (rect, _) = ui.allocate_exact_size(
-                        vec2(ui.available_width().max(600.0), row_height),
-                        Sense::hover(),
-                    );
-                    let gutter = egui::Rect::from_min_size(rect.min, vec2(22.0, row_height));
-                    let gutter_response =
-                        ui.interact(gutter, ui.scope_id().with(("bp", number)), Sense::click());
-                    if gutter_response.clicked() {
-                        toggle = Some(number);
-                    }
-                    let painter = ui.painter_at(rect);
-                    if number == line {
-                        painter.rect_filled(rect, 0.0, p.warning.gamma_multiply(0.25));
-                    }
-                    if breakpoints.contains(&number) {
-                        painter.circle_filled(gutter.center(), 5.0, p.danger);
-                    } else if gutter_response.hovered() {
-                        painter.circle_stroke(gutter.center(), 5.0, (1.0, p.danger));
-                    }
-                    painter.text(
-                        rect.min + vec2(26.0, 1.0),
-                        egui::Align2::LEFT_TOP,
-                        format!("{number:>4}"),
-                        font.clone(),
-                        p.muted,
-                    );
-                    let color = if number == line {
-                        p.foreground
-                    } else {
-                        p.foreground.gamma_multiply(0.9)
-                    };
-                    painter.text(
-                        rect.min + vec2(70.0, 1.0),
-                        egui::Align2::LEFT_TOP,
-                        text.replace('\t', "    "),
-                        font.clone(),
-                        color,
-                    );
-                    if scroll_to == Some(number) {
-                        ui.scroll_to_rect(rect, Some(Align::Center));
-                    }
+            .auto_shrink([false, false]);
+        if let Some(target) = self.scroll_to_line.take() {
+            // Only the rows in view are laid out, so the line is reached by its offset.
+            let offset = stride * (target - 1).max(0) as f32 - ui.available_height() / 2.0;
+            area = area.vertical_scroll_offset(offset.max(0.0));
+        }
+        area.show_rows(ui, row_height, lines.len(), |ui, range| {
+            for index in range {
+                let text = lines[index].as_str();
+                let number = index as i64 + 1;
+                let (rect, _) = ui.allocate_exact_size(
+                    vec2(ui.available_width().max(600.0), row_height),
+                    Sense::hover(),
+                );
+                let gutter = egui::Rect::from_min_size(rect.min, vec2(22.0, row_height));
+                let gutter_response =
+                    ui.interact(gutter, ui.scope_id().with(("bp", number)), Sense::click());
+                if gutter_response.clicked() {
+                    toggle = Some(number);
                 }
-            });
+                let painter = ui.painter_at(rect);
+                if number == line {
+                    painter.rect_filled(rect, 0.0, p.warning.gamma_multiply(0.25));
+                }
+                if breakpoints.contains(&number) {
+                    painter.circle_filled(gutter.center(), 5.0, p.danger);
+                } else if gutter_response.hovered() {
+                    painter.circle_stroke(gutter.center(), 5.0, (1.0, p.danger));
+                }
+                painter.text(
+                    rect.min + vec2(26.0, 1.0),
+                    egui::Align2::LEFT_TOP,
+                    format!("{number:>4}"),
+                    font.clone(),
+                    p.muted,
+                );
+                let color = if number == line {
+                    p.foreground
+                } else {
+                    p.foreground.gamma_multiply(0.9)
+                };
+                painter.text(
+                    rect.min + vec2(70.0, 1.0),
+                    egui::Align2::LEFT_TOP,
+                    text,
+                    font.clone(),
+                    color,
+                );
+            }
+        });
         if let Some(number) = toggle {
             self.toggled = Some((routine.clone(), number));
             self.send(DebugCommand::ToggleBreakpoint {
@@ -823,12 +867,22 @@ impl RoutineDebuggerDocument {
             .striped(true)
             .show(ui, |ui| {
                 for (index, variable) in self.snapshot.variables.iter().enumerate() {
-                    let class = match variable.class {
-                        VariableClass::Argument => "arg",
-                        VariableClass::Local => "",
-                        VariableClass::Other => "·",
-                    };
-                    ui.label(format!("{} {class}", variable.name));
+                    ui.horizontal(|ui| {
+                        ui.label(&variable.name);
+                        match variable.class {
+                            VariableClass::Argument => {
+                                ui.label(
+                                    RichText::new(t("Debugger_Argument"))
+                                        .size(11.0)
+                                        .color(p.muted),
+                                );
+                            }
+                            VariableClass::Local => {}
+                            VariableClass::Other => {
+                                ui.label(RichText::new("·").color(p.muted));
+                            }
+                        }
+                    });
                     ui.label(RichText::new(&variable.type_name).color(p.muted));
                     match &mut self.editing {
                         Some((i, text)) if *i == index => {
@@ -919,12 +973,12 @@ impl RoutineDebuggerDocument {
     }
 }
 
-/// A localization key when the text is one, else the text itself.
 /// The shortcut in force for a debugger action, as the platform writes it.
 fn shortcut(default: &egui::KeyboardShortcut) -> String {
     gestures::text(&gestures::effective(default))
 }
 
+/// A localization key when the text is one, else the text itself.
 fn t_or_raw(text: &str) -> String {
     if text.starts_with("Debugger_") {
         t(text)

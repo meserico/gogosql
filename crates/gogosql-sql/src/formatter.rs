@@ -4,8 +4,18 @@
 //! replaces whitespace: literals, comments, quoted identifiers and the case of anything that is
 //! not a keyword are written back exactly as the user typed them.
 
+//!
+//! The buffer is first cut into statements by [`crate::splitter::split`], with the dialect's own
+//! options, and each statement is laid out on its own. Whatever lies between two statements — the
+//! terminator, a batch separator line (`GO`, Oracle's `/`), a `DELIMITER` directive — is written
+//! back exactly as typed, on its own line: those lines only mean something when they stand alone,
+//! and gluing them to the SQL around them would change what runs. SQLCMD lines (`:setvar`, `:r`…)
+//! are kept verbatim the same way where `GO` is the batch separator.
+
 use crate::Dialect;
+use crate::splitter;
 use crate::tokenizer::{Token, TokenKind, tokenize};
+use gogosql_abstractions::SplitterOptions;
 
 const LINE_BREAK_BEFORE: &[&str] = &[
     "SELECT",
@@ -83,11 +93,82 @@ pub fn format(sql: &str, dialect: &dyn Dialect) -> String {
 
 /// [`format`] with the user's options.
 pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) -> String {
+    let splitter_options = dialect.splitter_options();
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut cursor = 0;
+    for statement in splitter::split(sql, splitter_options) {
+        let start = statement.start_offset;
+        push_between(&mut out, &sql[cursor..start]);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        format_statement(
+            &mut out,
+            &statement.text,
+            dialect,
+            splitter_options,
+            options,
+        );
+        cursor = start + statement.length;
+    }
+    push_between(&mut out, &sql[cursor..]);
+
+    let mut result = out.trim_end().to_string();
+    if sql.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+/// Writes back the text between two statements (terminators, separator and directive lines,
+/// comments) exactly as typed, line by line. A terminator on the statement's own line stays
+/// glued to it; anything after a line break keeps its own line.
+fn push_between(out: &mut String, between: &str) {
+    let content = between.trim();
+    if content.is_empty() {
+        return;
+    }
+    let leading = &between[..between.len() - between.trim_start().len()];
+    if leading.contains('\n') && !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    for (n, line) in content.lines().enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        out.push_str(line.trim_end());
+    }
+    out.push('\n');
+}
+
+/// Whether the line holding `start` is a SQLCMD directive: it begins (after indentation) at
+/// `start` with `:` and a letter. Such a line is never T-SQL.
+fn is_sqlcmd_line(sql: &str, start: usize) -> bool {
+    let at_line_start = sql[..start]
+        .bytes()
+        .rev()
+        .find(|b| !matches!(b, b' ' | b'\t'))
+        .is_none_or(|b| b == b'\n' || b == b'\r');
+    at_line_start
+        && sql[start..].starts_with(':')
+        && sql[start + 1..].starts_with(|c: char| c.is_ascii_alphabetic())
+}
+
+/// Lays out one statement into `out`.
+fn format_statement(
+    out: &mut String,
+    sql: &str,
+    dialect: &dyn Dialect,
+    splitter_options: &SplitterOptions,
+    options: &FormatOptions,
+) {
     let indent = options.indent.clamp(1, 12);
     let keywords = dialect.keywords();
     let is_keyword = |word: &str| keywords.iter().any(|k| k.eq_ignore_ascii_case(word));
-
-    let mut out = String::with_capacity(sql.len() + 32);
+    let sqlcmd = splitter_options
+        .batch_separator_word
+        .is_some_and(|w| w.eq_ignore_ascii_case("GO"));
+    let base = out.len();
     let mut depth = 0usize;
     let mut at_line_start = true;
     let mut previous_was_break = false;
@@ -99,8 +180,28 @@ pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) ->
     let mut had_space = false;
     let mut previous: Option<Token<'_>> = None;
 
-    let tokens = tokenize(sql, Some(dialect.splitter_options()));
+    let tokens = tokenize(sql, Some(splitter_options));
+    let mut verbatim_until = 0;
     for (position, token) in tokens.iter().cloned().enumerate() {
+        if token.start < verbatim_until {
+            continue;
+        }
+        if sqlcmd && token.text.starts_with(':') && is_sqlcmd_line(sql, token.start) {
+            let end = sql[token.start..]
+                .find('\n')
+                .map_or(sql.len(), |n| token.start + n);
+            if out.len() > base && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(sql[token.start..end].trim_end());
+            out.push('\n');
+            at_line_start = true;
+            previous_was_break = false;
+            had_space = true;
+            previous = None;
+            verbatim_until = end;
+            continue;
+        }
         if token.kind == TokenKind::Whitespace {
             // Whitespace is the only thing the formatter is free to replace, so it is dropped
             // here and put back where the layout calls for it.
@@ -131,7 +232,7 @@ pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) ->
 
         match (token.kind, token.text) {
             (TokenKind::Comment, text) => {
-                append_break(&mut out, &mut at_line_start, depth, true, indent);
+                append_break(out, &mut at_line_start, depth, true, indent);
                 out.push_str(text);
                 // A line comment swallows whatever follows it on the line, so the newline that
                 // ends it is not the formatter's to remove.
@@ -154,17 +255,11 @@ pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) ->
                     && LINE_BREAK_BEFORE.contains(&upper.as_str());
 
                 if breaks && depth == 0 {
-                    append_break(
-                        &mut out,
-                        &mut at_line_start,
-                        depth,
-                        !previous_was_break,
-                        indent,
-                    );
+                    append_break(out, &mut at_line_start, depth, !previous_was_break, indent);
                 } else if keyword && INDENTED_BREAK_BEFORE.contains(&upper.as_str()) {
-                    append_break(&mut out, &mut at_line_start, depth + 1, true, indent);
+                    append_break(out, &mut at_line_start, depth + 1, true, indent);
                 } else {
-                    append_space(&mut out, &mut at_line_start);
+                    append_space(out, &mut at_line_start);
                 }
 
                 // Only a keyword is rewritten. Anything else may be a name the engine treats as
@@ -178,7 +273,7 @@ pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) ->
                 previous_was_break = breaks;
             }
             (TokenKind::Punctuation, "(") => {
-                append_space(&mut out, &mut at_line_start);
+                append_space(out, &mut at_line_start);
                 out.push('(');
                 depth += 1;
                 previous_was_break = false;
@@ -214,18 +309,15 @@ pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) ->
                 previous_was_break = false;
             }
             (_, text) => {
-                append_space(&mut out, &mut at_line_start);
+                append_space(out, &mut at_line_start);
                 out.push_str(text);
                 previous_was_break = false;
             }
         }
     }
 
-    let mut result = out.trim_end().to_string();
-    if sql.ends_with('\n') {
-        result.push('\n');
-    }
-    result
+    let kept = out.trim_end().len().max(base);
+    out.truncate(kept);
 }
 
 fn append_space(out: &mut String, at_line_start: &mut bool) {
@@ -343,6 +435,43 @@ mod tests {
     #[test]
     fn each_statement_of_a_script_ends_its_own_line() {
         assert_eq!(fmt("select 1; select 2;"), "SELECT 1;\nSELECT 2;");
+    }
+
+    #[test]
+    fn a_go_line_stays_a_separator_of_its_own() {
+        let out = format("select 1\nGO\nselect 2", &TestDialect::sqlserver());
+        assert_eq!(out, "SELECT 1\nGO\nSELECT 2");
+        let out = format(
+            "create procedure p as select 1;\ngo\nexec p",
+            &TestDialect::sqlserver(),
+        );
+        assert!(out.contains("\ngo\n"), "{out}");
+        assert_eq!(format(&out, &TestDialect::sqlserver()), out);
+    }
+
+    #[test]
+    fn a_delimiter_directive_is_written_back_as_typed() {
+        let sql = "DELIMITER $$\ncreate procedure p() begin select 1; select 2; end $$\nDELIMITER ;\nselect 3;";
+        let out = format(sql, &TestDialect::mysql());
+        assert!(out.starts_with("DELIMITER $$\n"), "{out}");
+        assert!(out.contains("$$\nDELIMITER ;\nSELECT 3;"), "{out}");
+        let statements = crate::splitter::split(&out, TestDialect::mysql().splitter_options());
+        assert_eq!(statements.len(), 2, "{out}");
+    }
+
+    #[test]
+    fn an_oracle_slash_line_is_kept_alone() {
+        let sql = "begin null; end;\n/\ncreate table t (a int)";
+        let out = format(sql, &TestDialect::oracle());
+        assert!(out.contains("\n/\nCREATE"), "{out}");
+    }
+
+    #[test]
+    fn sqlcmd_lines_are_kept_verbatim() {
+        let sql = ":setvar DB   sales\nselect * from t\n:r  other.sql\nGO";
+        let out = format(sql, &TestDialect::sqlserver());
+        assert!(out.starts_with(":setvar DB   sales\nSELECT"), "{out}");
+        assert!(out.contains("\n:r  other.sql\nGO"), "{out}");
     }
 
     #[test]

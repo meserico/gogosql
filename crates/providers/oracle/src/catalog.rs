@@ -444,11 +444,12 @@ pub fn read_design_column(row: &[Value]) -> ColumnDefinition {
     column.is_primary_key = int(row.get(7)) == Some(1);
     // The column's place in the key, which is not its place in the table.
     column.key_ordinal = int(row.get(8)).and_then(|k| u32::try_from(k).ok());
+    column.comment = text(row.get(15)).filter(|c| !c.trim().is_empty());
     column
 }
 
 /// The designer's column query; without identity information for servers before 12c. Ordinals
-/// match [`read_design_column`]; 13 and 14 are data_length and char_used.
+/// match [`read_design_column`]; 13 and 14 are data_length and char_used, 15 the comment.
 pub fn design_columns_sql(with_identity: bool) -> String {
     let (identity_select, identity_join) = if with_identity {
         (
@@ -464,9 +465,11 @@ pub fn design_columns_sql(with_identity: bool) -> String {
                 c.nullable, c.data_default, \
                 CASE WHEN k.column_name IS NULL THEN 0 ELSE 1 END, \
                 k.position, \
-                {identity_select}, c.data_length, c.char_used \
+                {identity_select}, c.data_length, c.char_used, cm.comments \
          FROM all_tab_cols c \
          {identity_join}\
+         LEFT JOIN all_col_comments cm \
+           ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name \
          LEFT JOIN ( \
              SELECT cc.column_name, cc.position \
              FROM all_constraints con \
@@ -511,14 +514,17 @@ impl CatalogReader for OracleCatalog {
         gogosql_data::run_find_query(
             conn,
             dialect,
-            "SELECT owner, object_name,\n\
+            // ROWNUM is applied before ORDER BY: the query is sorted inside and cut outside, so
+            // the first names alphabetically are kept (and 11g still runs it).
+            "SELECT * FROM (SELECT owner, object_name,\n\
              CASE object_type WHEN 'VIEW' THEN 'V' WHEN 'MATERIALIZED VIEW' THEN 'M' WHEN 'PROCEDURE' THEN 'P' WHEN 'FUNCTION' THEN 'F' ELSE 'T' END\n\
              FROM all_objects\n\
              WHERE object_type IN ('TABLE', 'VIEW', 'MATERIALIZED VIEW', 'PROCEDURE', 'FUNCTION')\n\
              AND owner NOT IN ('SYS', 'SYSTEM', 'XDB', 'OUTLN', 'DBSNMP', 'APPQOSSYS', 'AUDSYS', 'GSMADMIN_INTERNAL', \n\
                                'ORDSYS', 'MDSYS', 'CTXSYS', 'WMSYS', 'LBACSYS', 'OLAPSYS', 'DVSYS', 'ORDDATA')\n\
-             AND LOWER(object_name) LIKE {p0} ESCAPE '!' AND ROWNUM <= {limit}\n\
-             ORDER BY object_name",
+             AND LOWER(object_name) LIKE {p0} ESCAPE '!'\n\
+             ORDER BY object_name)\n\
+             WHERE ROWNUM <= {limit}",
             text,
             limit,
         )

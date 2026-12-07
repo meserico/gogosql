@@ -90,6 +90,10 @@ struct Popup {
     /// Char index where the replaced word starts.
     replace_from: usize,
     items: Vec<CompletionItem>,
+    /// Each item's text in lower case, made once when the list arrives.
+    lowered: Vec<String>,
+    /// The items matching what is typed, for a revision and caret: filtered once per change.
+    visible: Option<VisibleItems>,
     selected: usize,
     /// The user moved through the list (arrows, or asked for it with Ctrl+Space).
     navigated: bool,
@@ -109,15 +113,24 @@ pub fn completion_takes_key(navigated: bool, typed: &str, item: &str) -> bool {
         && item.to_lowercase().starts_with(&typed)
 }
 
-fn hash_of(text: &str) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    h.finish()
+/// The popup's matching items for a revision and caret.
+type VisibleItems = ((Revision, usize), Arc<[usize]>);
+
+/// What the editor reads from the whole buffer around the caret; see
+/// [`CodeEditor::caret_facts`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaretFacts {
+    chars: usize,
+    line_col: (usize, usize),
+    brackets: Option<(usize, usize)>,
 }
 
-/// (text hash, needle, match case, matches).
-type FindCache = (u64, String, bool, Vec<(usize, usize)>);
+/// (revision, needle, match case, matches).
+type FindCache = (Revision, String, bool, Vec<(usize, usize)>);
+
+/// Identifies one state of the buffer: the view's revision (its own edits and the outside
+/// changes it synced) with the editor's count of outside changes not synced yet.
+type Revision = (u64, u64);
 
 struct CompletionJob {
     session: Arc<Session>,
@@ -174,11 +187,13 @@ pub struct CodeEditor {
     /// The one thread that answers completion requests; it always takes the newest request and
     /// drops the ones typed over, so fast typing never piles up threads.
     completion_worker: Option<std::sync::mpsc::Sender<CompletionJob>>,
-    /// Find matches for (text hash, needle, match case): found once per change, not per call.
+    /// Find matches for (revision, needle, match case): found once per change, not per call.
     find_cache: Option<FindCache>,
-    /// The highlighted layout of the last frame and what it was built from; rebuilt only when
-    /// the text, the matches, the theme or the font change.
-    layout_cache: Option<(u64, egui::text::LayoutJob)>,
+    /// Bumped whenever the editor replaces the text itself (templates, replace, formatting):
+    /// with the view's revision it tells every cache whether the text changed.
+    outside_edits: u64,
+    /// The caret's line and column and the brackets around it, for a revision and caret.
+    caret_facts: Option<(Revision, usize, CaretFacts)>,
     popup: Option<Popup>,
     explicit_request: bool,
     /// What the document lays over the text.
@@ -242,7 +257,8 @@ impl CodeEditor {
             completion_rx: None,
             completion_worker: None,
             find_cache: None,
-            layout_cache: None,
+            outside_edits: 0,
+            caret_facts: None,
             popup: None,
             explicit_request: false,
             decorations: Decorations::default(),
@@ -267,7 +283,7 @@ impl CodeEditor {
         e: usize,
         expanded: &crate::workbench::templates::Expanded,
     ) {
-        self.text = text_ops::replace_range(&self.text, s, e, &expanded.text);
+        self.set_buffer(text_ops::replace_range(&self.text, s, e, &expanded.text));
         self.text_chars = self.text.chars().count();
         self.tab_stops = expanded.stops.iter().map(|(a, b)| (s + a, s + b)).collect();
         self.tab_stop = 0;
@@ -312,14 +328,14 @@ impl CodeEditor {
         }
         let block: String = chars[start..end].iter().collect();
         let insert = format!("\n{block}");
-        self.text = text_ops::replace_range(&self.text, end, end, &insert);
+        self.set_buffer(text_ops::replace_range(&self.text, end, end, &insert));
         let shift = block.chars().count() + 1;
         self.select(s + shift, e + shift);
     }
 
     /// Every match of the find bar's needle, from the cache while text and needle are unchanged.
     fn find_matches(&mut self) -> Vec<(usize, usize)> {
-        let hash = hash_of(&self.text);
+        let hash = self.revision();
         if let Some((h, needle, case, matches)) = &self.find_cache
             && *h == hash
             && *needle == self.find.needle
@@ -337,6 +353,38 @@ impl CodeEditor {
         matches
     }
 
+    /// Replaces the buffer from the editor itself (not through the view): the one way the
+    /// editor writes its text, so the change is counted.
+    fn set_buffer(&mut self, text: String) {
+        self.text = text;
+        self.outside_edits += 1;
+    }
+
+    /// The state of the buffer: different whenever the text may differ.
+    pub fn revision(&self) -> Revision {
+        (self.view.revision(), self.outside_edits)
+    }
+
+    /// The caret's line and column, the char count and the bracket pair beside the caret,
+    /// computed once per change of the text or the caret instead of every frame.
+    fn caret_facts(&mut self) -> CaretFacts {
+        let key = self.revision();
+        let caret = self.selection.1;
+        if let Some((k, c, facts)) = self.caret_facts
+            && k == key
+            && c == caret
+        {
+            return facts;
+        }
+        let facts = CaretFacts {
+            chars: self.text.chars().count(),
+            line_col: text_ops::line_col(&self.text, caret),
+            brackets: super::decorations::matching_bracket(&self.text, self.caret_byte(), None),
+        };
+        self.caret_facts = Some((key, caret, facts));
+        facts
+    }
+
     /// The text widget (carets, folds): read by the UI tests.
     pub fn view(&self) -> &CodeView {
         &self.view
@@ -348,7 +396,7 @@ impl CodeEditor {
 
     /// Replaces the whole text (open file, format); the caret goes to the start.
     pub fn set_text(&mut self, text: String) {
-        self.text = text;
+        self.set_buffer(text);
         self.select(0, 0);
     }
 
@@ -356,7 +404,7 @@ impl CodeEditor {
     pub fn replace_text_keep_caret(&mut self, text: String) {
         let len = text.chars().count();
         let (s, e) = self.selection;
-        self.text = text;
+        self.set_buffer(text);
         self.pending_selection = Some((s.min(len), e.min(len)));
     }
 
@@ -401,7 +449,7 @@ impl CodeEditor {
     /// Inserts text at the caret, replacing the selection.
     pub fn insert(&mut self, insert: &str) {
         let (s, e) = self.selection();
-        self.text = text_ops::replace_range(&self.text, s, e, insert);
+        self.set_buffer(text_ops::replace_range(&self.text, s, e, insert));
         let caret = s + insert.chars().count();
         self.select(caret, caret);
     }
@@ -433,14 +481,14 @@ impl CodeEditor {
             EditorAction::ToggleComment => {
                 let (s, e) = self.selection();
                 let (text, ns, ne) = text_ops::toggle_line_comment(&self.text, s, e);
-                self.text = text;
+                self.set_buffer(text);
                 self.select(ns, ne);
             }
             EditorAction::UpperCase | EditorAction::LowerCase => {
                 let (s, e) = self.selection();
                 let (text, ns, ne) =
                     text_ops::change_case(&self.text, s, e, action == EditorAction::UpperCase);
-                self.text = text;
+                self.set_buffer(text);
                 self.select(ns, ne);
             }
             EditorAction::Complete => {
@@ -545,16 +593,25 @@ impl CodeEditor {
                 self.replace_with_template(start, end, &expanded);
                 output.changed = true;
             }
-            let macros = self.decorations.macros.clone();
-            for (shortcut, body) in macros {
-                if ui.input_mut(|i| i.consume_shortcut(&shortcut)) {
-                    let selected = self.selected_text().unwrap_or_default();
-                    let expanded = crate::workbench::templates::expand(&body, &selected);
-                    self.insert_template(&expanded);
-                    output.changed = true;
-                }
+            // The shortcuts are read first; only the body of a pressed one is copied.
+            let pressed: Vec<usize> = (0..self.decorations.macros.len())
+                .filter(|&k| {
+                    let shortcut = &self.decorations.macros[k].0;
+                    ui.input_mut(|i| i.consume_shortcut(shortcut))
+                })
+                .collect();
+            for k in pressed {
+                let body = self.decorations.macros[k].1.clone();
+                let selected = self.selected_text().unwrap_or_default();
+                let expanded = crate::workbench::templates::expand(&body, &selected);
+                self.insert_template(&expanded);
+                output.changed = true;
             }
-            if ui.input_mut(|i| i.consume_shortcut(&DUPLICATE_LINE)) {
+            if ui.input_mut(|i| {
+                i.consume_shortcut(&crate::gestures::effective(
+                    &crate::gestures::DUPLICATE_LINE,
+                ))
+            }) {
                 self.duplicate_line();
                 output.changed = true;
             }
@@ -602,7 +659,8 @@ impl CodeEditor {
         // A change made from outside (a template, a replace, the formatter) is one undo step,
         // recorded before its selection replaces the carets.
         let time = ui.input(|i| i.time);
-        self.view.sync(&self.text, env.splitter, time);
+        self.view
+            .sync(&self.text, env.splitter, time, self.outside_edits);
         if let Some((s, e)) = self.pending_selection.take() {
             let len = self.text.chars().count();
             self.view.set_selection(s.min(len), e.min(len));
@@ -614,39 +672,31 @@ impl CodeEditor {
         let keywords = env.keywords;
         let splitter = env.splitter;
         let layout_font = font.clone();
-        let mut cache_slot = self.layout_cache.take();
-        let cache = &mut cache_slot;
+        // What the highlighting depends on besides the text; the view keeps the laid-out text
+        // until this or the text's revision changes, so the closure below runs only then.
+        let style_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            highlights.hash(&mut h);
+            current.hash(&mut h);
+            (keywords as *const Keywords as usize).hash(&mut h);
+            splitter
+                .map(|s| s as *const SplitterOptions as usize)
+                .hash(&mut h);
+            layout_font.size.to_bits().hash(&mut h);
+            [p.foreground, p.syntax_keyword, p.syntax_comment, p.warning].hash(&mut h);
+            h.finish()
+        };
         let mut highlight = move |_: &Ui, text: &str| {
-            let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                text.hash(&mut h);
-                highlights.hash(&mut h);
-                current.hash(&mut h);
-                (keywords as *const Keywords as usize).hash(&mut h);
-                splitter
-                    .map(|s| s as *const SplitterOptions as usize)
-                    .hash(&mut h);
-                layout_font.size.to_bits().hash(&mut h);
-                [p.foreground, p.syntax_keyword, p.syntax_comment, p.warning].hash(&mut h);
-                h.finish()
-            };
-            match cache {
-                Some((k, job)) if *k == key => job.clone(),
-                _ => {
-                    let job = layout_job(
-                        text,
-                        keywords,
-                        splitter,
-                        p,
-                        layout_font.clone(),
-                        &highlights,
-                        current,
-                    );
-                    *cache = Some((key, job.clone()));
-                    job
-                }
-            }
+            layout_job(
+                text,
+                keywords,
+                splitter,
+                p,
+                layout_font.clone(),
+                &highlights,
+                current,
+            )
         };
 
         let available = ui.available_size();
@@ -665,6 +715,8 @@ impl CodeEditor {
                 splitter: env.splitter,
                 scroll_to_caret,
                 min_size: Vec2::new(available.x.max(50.0), available.y.max(40.0)),
+                style_key,
+                outside_edits: self.outside_edits,
             };
             let out = self.view.show(ui, &mut self.text, &mut highlight, &params);
             if out.changed {
@@ -676,13 +728,13 @@ impl CodeEditor {
             caret_rect = Some(out.caret_rect);
             text_response = Some(out.response.clone());
         });
-        self.layout_cache = cache_slot;
 
         if let Some(response) = &text_response {
             response.context_menu(|ui| self.context_menu(ui, &mut output));
         }
 
-        let chars = self.text.chars().count();
+        let facts = self.caret_facts();
+        let chars = facts.chars;
         if output.changed && !self.tab_stops.is_empty() {
             // Typing inside a stop grows or shrinks it and moves the stops after it.
             let delta = chars as isize - self.text_chars as isize;
@@ -700,7 +752,7 @@ impl CodeEditor {
             }
         }
         self.text_chars = chars;
-        output.caret = text_ops::line_col(&self.text, self.selection.1);
+        output.caret = facts.line_col;
         if output.changed
             && let Some(popup) = &self.popup
         {
@@ -732,6 +784,7 @@ impl CodeEditor {
         output: &mut EditorOutput,
     ) {
         use super::decorations::{Mark, paint};
+        let brackets = self.caret_facts().brackets;
         let p = Palette::of(ui.ctx());
         let painter = ui.painter_at(out.response.rect);
         let galley = &out.galley;
@@ -780,8 +833,7 @@ impl CodeEditor {
         }
         // The bracket beside the caret and its partner.
         if self.selection.0 == self.selection.1
-            && let Some((open, close)) =
-                super::decorations::matching_bracket(&self.text, self.caret_byte(), None)
+            && let Some((open, close)) = brackets
         {
             for b in [open, close] {
                 let c = to_char(b);
@@ -854,7 +906,7 @@ impl CodeEditor {
                 .input(|i| i.pointer.interact_pos())
                 .and_then(char_at)
                 .unwrap_or(self.selection.1);
-            self.text = text_ops::replace_range(&self.text, at, at, &text);
+            self.set_buffer(text_ops::replace_range(&self.text, at, at, &text));
             let caret = at + text.chars().count();
             self.select(caret, caret);
             output.changed = true;
@@ -943,7 +995,7 @@ impl CodeEditor {
                         &self.find.replacement,
                         self.find.match_case,
                     );
-                    self.text = text;
+                    self.set_buffer(text);
                     self.find.current = None;
                     self.pending_selection = Some((0, 0));
                 }
@@ -998,7 +1050,12 @@ impl CodeEditor {
                 text_ops::find_next(&self.text, &self.find.needle, self.find.match_case, s)
             });
         if let Some((a, b)) = target {
-            self.text = text_ops::replace_range(&self.text, a, b, &self.find.replacement);
+            self.set_buffer(text_ops::replace_range(
+                &self.text,
+                a,
+                b,
+                &self.find.replacement,
+            ));
             let after = a + self.find.replacement.chars().count();
             self.selection = (after, after);
             self.find.current = None;
@@ -1257,9 +1314,12 @@ impl CodeEditor {
         match reply {
             Ok((context, items)) if !items.is_empty() => {
                 let replace_from = text_ops::char_of_byte(&self.text, context.replace_from);
+                let items: Vec<CompletionItem> = items.into_iter().take(200).collect();
                 self.popup = Some(Popup {
                     replace_from,
-                    items: items.into_iter().take(200).collect(),
+                    lowered: items.iter().map(|i| i.text.to_lowercase()).collect(),
+                    visible: None,
+                    items,
                     selected: 0,
                     navigated: self.explicit_request,
                 });
@@ -1274,10 +1334,17 @@ impl CodeEditor {
         }
     }
 
-    fn visible_items(&self) -> Vec<usize> {
-        let Some(popup) = &self.popup else {
-            return Vec::new();
+    /// The indices of the items that start with what is typed of the word.
+    fn visible_items(&mut self) -> Arc<[usize]> {
+        let key = (self.revision(), self.selection.1);
+        let Some(popup) = &mut self.popup else {
+            return Arc::from([]);
         };
+        if let Some((k, visible)) = &popup.visible
+            && *k == key
+        {
+            return Arc::clone(visible);
+        }
         let typed: String = self
             .text
             .chars()
@@ -1285,17 +1352,23 @@ impl CodeEditor {
             .take(self.selection.1.saturating_sub(popup.replace_from))
             .collect::<String>()
             .to_lowercase();
-        popup
-            .items
+        let visible: Arc<[usize]> = popup
+            .lowered
             .iter()
             .enumerate()
-            .filter(|(_, item)| typed.is_empty() || item.text.to_lowercase().starts_with(&typed))
+            .filter(|(_, item)| item.starts_with(&typed))
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        popup.visible = Some((key, Arc::clone(&visible)));
+        visible
     }
 
     /// What has been typed of the word, and the item Enter would put in its place.
-    fn completion_candidate(&self) -> (String, String) {
+    fn completion_candidate(&mut self) -> (String, String) {
+        if self.popup.is_none() {
+            return Default::default();
+        }
+        let visible = self.visible_items();
         let Some(popup) = &self.popup else {
             return Default::default();
         };
@@ -1305,7 +1378,6 @@ impl CodeEditor {
             .skip(popup.replace_from)
             .take(self.selection.1.saturating_sub(popup.replace_from))
             .collect();
-        let visible = self.visible_items();
         let item = visible
             .get(popup.selected.min(visible.len().saturating_sub(1)))
             .map(|i| popup.items[*i].text.clone())
@@ -1323,7 +1395,12 @@ impl CodeEditor {
         };
         let item = &popup.items[*index];
         let end = self.selection.1.max(popup.replace_from);
-        self.text = text_ops::replace_range(&self.text, popup.replace_from, end, &item.text);
+        self.set_buffer(text_ops::replace_range(
+            &self.text,
+            popup.replace_from,
+            end,
+            &item.text,
+        ));
         let caret = popup.replace_from + item.text.chars().count();
         self.selection = (caret, caret);
         self.pending_selection = Some((caret, caret));
@@ -1398,10 +1475,6 @@ impl CodeEditor {
         }
     }
 }
-
-/// Ctrl+Shift+D duplicates the caret's line.
-pub const DUPLICATE_LINE: egui::KeyboardShortcut =
-    egui::KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::D);
 
 /// What dropping an explorer object writes: its qualified name; a routine with its brackets.
 pub fn drop_text(node: &gogosql_abstractions::MetadataNode) -> String {

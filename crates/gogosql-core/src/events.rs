@@ -1,9 +1,9 @@
 //! The application event bus.
 //!
 //! **Observer / Mediator** (GoF): publishers and subscribers know only the event type, never each
-//! other. Subscribers are held weakly so a discarded view cannot keep the bus
-//! alive: the [`Subscription`] guard plays that role — dropping it unsubscribes, and the bus
-//! holds only a weak reference back from the guard.
+//! other. The bus holds each handler strongly until its [`Subscription`] guard is dropped:
+//! dropping the guard unsubscribes. The guard holds only a weak reference to the bus, so a
+//! subscriber never keeps the bus alive.
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;

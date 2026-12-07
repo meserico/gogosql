@@ -335,6 +335,7 @@ fn start(state: &AppState, task: &ScheduledTask) -> GgsResult<Pending<String>> {
                 }
                 let statements = session.0.dialect().split(&text);
                 let request = gogosql_abstractions::ExecutionRequest {
+                    repeats: Vec::new(),
                     statements,
                     options: gogosql_abstractions::ExecutionOptions {
                         max_rows: 100,

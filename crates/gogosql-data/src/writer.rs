@@ -830,6 +830,7 @@ mod tests {
         session
             .execute(
                 &gogosql_abstractions::ExecutionRequest {
+                    repeats: Vec::new(),
                     statements: vec![statement],
                     options: Default::default(),
                 },

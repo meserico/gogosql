@@ -43,7 +43,7 @@ fn decode(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%'
-            && i + 2 < bytes.len()
+            && i + 3 <= bytes.len()
             && let Ok(b) = u8::from_str_radix(text.get(i + 1..i + 3).unwrap_or(""), 16)
         {
             out.push(b);
@@ -323,6 +323,13 @@ pub fn format(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_escapes_are_decoded() {
+        assert_eq!(super::decode("secret%40"), "secret@");
+        assert_eq!(super::decode("/tmp/a%20"), "/tmp/a ");
+        assert_eq!(super::decode("a%4"), "a%4");
+    }
 
     #[test]
     fn urls_round_trip() {

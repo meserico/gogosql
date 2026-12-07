@@ -134,19 +134,19 @@ impl Default for Prefs {
 fn default_templates() -> Vec<UserTemplate> {
     vec![
         UserTemplate {
-            name: "Select from table".into(),
+            name: crate::i18n::t("Templates_DefaultSelect"),
             trigger: "sel".into(),
             body: "SELECT ${columns:*}\nFROM ${table}\nWHERE ${cursor};".into(),
             shortcut: String::new(),
         },
         UserTemplate {
-            name: "Count rows".into(),
+            name: crate::i18n::t("Templates_DefaultCount"),
             trigger: "cnt".into(),
             body: "SELECT COUNT(*) FROM ${table};${cursor}".into(),
             shortcut: String::new(),
         },
         UserTemplate {
-            name: "Wrap in count".into(),
+            name: crate::i18n::t("Templates_DefaultWrapCount"),
             trigger: String::new(),
             body: "SELECT COUNT(*) FROM (\n$SELECTION$\n) t".into(),
             shortcut: "Ctrl+Alt+1".into(),
@@ -191,13 +191,35 @@ fn store() -> &'static Mutex<Store> {
 /// Points the store at the profile folder and loads it (once, from the shell's start).
 pub fn init(user_data_dir: &std::path::Path) {
     let path = user_data_dir.join("workbench.json");
-    let prefs = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<Prefs>(&text).ok())
-        .unwrap_or_default();
+    let prefs = match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Prefs>(&text).unwrap_or_else(|error| {
+            // Kept aside before the defaults are ever written over it: the user's templates,
+            // reports and filters can be recovered from the copy.
+            let aside = path.with_extension("json.bak");
+            if let Err(e) = std::fs::copy(&path, &aside) {
+                tracing::warn!("workbench preferences could not be set aside: {e}");
+            }
+            tracing::warn!(
+                "workbench preferences could not be read ({error}); a copy is in {}",
+                aside.display()
+            );
+            Prefs::default()
+        }),
+        Err(_) => Prefs::default(),
+    };
     let mut s = store().lock();
     s.path = Some(path);
     s.prefs = prefs;
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bumped on every load and save, so views that cache what they read from the preferences can
+/// tell when to read them again without copying them every frame.
+static REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The preferences' revision: it changes whenever they are loaded or saved.
+pub fn revision() -> u64 {
+    REVISION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Makes sure the store was loaded from `state`'s profile.
@@ -213,19 +235,28 @@ pub fn get() -> MappedMutexGuard<'static, Prefs> {
     MutexGuard::map(store().lock(), |s| &mut s.prefs)
 }
 
-/// Writes the preferences back.
+/// Writes the preferences back: serialized under the store's lock, written after it is
+/// released, atomically (a crash mid-write never leaves a truncated file). The writer lock is
+/// taken before the store's is released, so saves land in the order they were made.
 pub fn save() {
-    let s = store().lock();
-    let Some(path) = s.path.clone() else {
-        return;
-    };
-    match serde_json::to_string_pretty(&s.prefs) {
-        Ok(text) => {
-            if let Err(error) = std::fs::write(&path, text) {
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static WRITER: Mutex<()> = Mutex::new(());
+    let (path, text, _writing) = {
+        let s = store().lock();
+        let Some(path) = s.path.clone() else {
+            return;
+        };
+        let text = match serde_json::to_vec_pretty(&s.prefs) {
+            Ok(text) => text,
+            Err(error) => {
                 tracing::warn!("workbench preferences could not be written: {error}");
+                return;
             }
-        }
-        Err(error) => tracing::warn!("workbench preferences could not be written: {error}"),
+        };
+        (path, text, WRITER.lock())
+    };
+    if let Err(error) = gogosql_persistence::write_atomic(&path, &text) {
+        tracing::warn!("workbench preferences could not be written: {error}");
     }
 }
 
@@ -309,7 +340,12 @@ pub struct FormatterOverlay {
     prefs: Prefs,
     sample: String,
     dialect: Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
+    /// The formatted sample and what it was made from (sample, case, indent, commas):
+    /// formatted again only when one of them changes.
+    after: Option<(FormatterInput, String)>,
 }
+
+type FormatterInput = (String, String, usize, String);
 
 impl FormatterOverlay {
     pub fn new(state: &AppState) -> Self {
@@ -321,6 +357,7 @@ impl FormatterOverlay {
             prefs: snapshot(),
             sample: SAMPLE.to_string(),
             dialect,
+            after: None,
         }
     }
 }
@@ -370,14 +407,33 @@ impl Overlay for FormatterOverlay {
             }
         });
         ui.add_space(8.0);
-        let after = match &self.dialect {
-            Some(d) => gogosql_sql::formatter::format_with(
-                &self.sample,
-                d.as_ref(),
-                &self.prefs.format_options(),
-            ),
-            None => self.sample.clone(),
-        };
+        let fresh = self
+            .after
+            .as_ref()
+            .is_some_and(|((sample, case, indent, commas), _)| {
+                *sample == self.sample
+                    && *case == self.prefs.keyword_case
+                    && *indent == self.prefs.indent
+                    && *commas == self.prefs.commas
+            });
+        if !fresh {
+            let text = match &self.dialect {
+                Some(d) => gogosql_sql::formatter::format_with(
+                    &self.sample,
+                    d.as_ref(),
+                    &self.prefs.format_options(),
+                ),
+                None => self.sample.clone(),
+            };
+            let input = (
+                self.sample.clone(),
+                self.prefs.keyword_case.clone(),
+                self.prefs.indent,
+                self.prefs.commas.clone(),
+            );
+            self.after = Some((input, text));
+        }
+        let after = self.after.as_ref().map_or("", |(_, text)| text.as_str());
         ui.columns(2, |cols| {
             cols[0].label(RichText::new(t("Formatter_Before")).color(p.muted));
             egui::ScrollArea::vertical()
@@ -395,7 +451,7 @@ impl Overlay for FormatterOverlay {
                     );
                 });
             cols[1].label(RichText::new(t("Formatter_After")).color(p.muted));
-            let mut shown: &str = &after;
+            let mut shown: &str = after;
             egui::ScrollArea::vertical()
                 .id_salt("fmt_after")
                 .max_height(300.0)

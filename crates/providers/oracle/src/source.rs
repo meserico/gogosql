@@ -41,8 +41,9 @@ pub struct SingleTableSelect {
     pub items: Vec<Item>,
     /// Byte range of an unqualified `*`, which must be qualified before anything is appended.
     pub bare_star: Option<(usize, usize)>,
-    /// Byte offset of the FROM keyword: the end of the select list.
-    pub from_offset: usize,
+    /// Byte offset just past the last token of the select list, before any comment or space
+    /// that precedes FROM: where an appended column goes.
+    pub list_end: usize,
 }
 
 /// What the dictionary says about the table.
@@ -305,7 +306,7 @@ pub fn read(sql: &str) -> Option<SingleTableSelect> {
         qualifier: alias.map_or_else(|| ref_text.to_string(), |(_, text)| text.to_string()),
         items,
         bare_star,
-        from_offset: toks[from].start,
+        list_end: toks[from - 1].start + toks[from - 1].text.len(),
     })
 }
 
@@ -374,12 +375,14 @@ pub fn needs_rowid(select: &SingleTableSelect, info: &TableInfo) -> bool {
 
 /// The query with ROWID appended to its select list.
 pub fn with_rowid(sql: &str, select: &SingleTableSelect) -> String {
-    let (head, tail) = sql.split_at(select.from_offset);
+    // Inserted right after the list's last token: a line comment between it and FROM must not
+    // swallow the appended column.
+    let (head, tail) = sql.split_at(select.list_end);
     let head = match select.bare_star {
         Some((s, e)) => format!("{}{}.*{}", &head[..s], select.qualifier, &head[e..]),
         None => head.to_string(),
     };
-    format!("{}, {}.ROWID {tail}", head.trim_end(), select.qualifier)
+    format!("{head}, {}.ROWID{tail}", select.qualifier)
 }
 
 /// The origin of every result column, matched against the names OCI reported; `None` when the
@@ -549,6 +552,12 @@ mod tests {
         assert_eq!(
             with_rowid("SELECT name FROM t", &s),
             "SELECT name, t.ROWID FROM t"
+        );
+        let commented = "SELECT id, name -- columns\nFROM t";
+        let c = read(commented).unwrap();
+        assert_eq!(
+            with_rowid(commented, &c),
+            "SELECT id, name, t.ROWID -- columns\nFROM t"
         );
         // A key left out is no key: nothing is marked, so the result is not editable.
         let o = origins(&s, &info(true), &cols(&["NAME"]), false).unwrap();

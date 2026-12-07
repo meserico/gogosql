@@ -66,6 +66,10 @@ Reaches a database server through an SSH host.
     is always refused.
 - **Engines:** network engines (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle).
 - **Notes:** a SQL Server named instance (`host\instance`) cannot be tunnelled; use `host,port`.
+- **Connect timeout:** MySQL/MariaDB and Oracle give up on a server that does not answer after
+  15 seconds, rather than waiting for the system's TCP timeout. Oracle's host, port and service
+  (or SID) are sent as a full connect descriptor with `CONNECT_TIMEOUT=15`; a bad port or role in
+  the form is reported as `GGS-ORA-0005`, a call that ran past its timeout as `GGS-ORA-0003`.
 
 ## SOCKS proxy
 
@@ -142,7 +146,9 @@ override them.
   environment** tab of the connection editor (**Environment** and overrides).
 - **How:**
   - **Confirm before running**: Never confirm, Confirm statements that change data, Confirm
-    every statement. The dialog counts the statements and the writes and offers **Run anyway**.
+    every statement. The dialog counts the statements and the writes and offers **Run anyway**,
+    which lets through only the run it was asked about (same connection, same statements): a
+    run that stops before it starts (the parameter window cancelled) leaves nothing approved.
   - **Confirm grid edits** before saving changes made in the data grid.
   - **Auto-commit** default; with it off, the status bar shows "Manual commit on …".
   - **Roll back idle transactions after (s, 0 = never)**: a warning comes first, then the open
@@ -160,7 +166,10 @@ Statements that change every row are flagged while you type and again before the
 - **Where:** status bar badge **UPDATE/DELETE without WHERE** for the editor in front; the
   execution confirmation lists their line numbers.
 - **How:** turned on with Preferences > Execution > **Warn about UPDATE/DELETE without WHERE**.
-- **Notes:** `WHERE CURRENT OF` counts as a WHERE.
+- **Notes:** `WHERE CURRENT OF` counts as a WHERE. Only a WHERE of the statement itself counts,
+  not one inside parentheses (a sub-query or a CTE): `WITH x AS (SELECT … WHERE …) DELETE FROM t`
+  is flagged. Behind a `WITH`, the statement's own verb decides: `WITH … SELECT … FOR UPDATE` is
+  a read and is not flagged.
 
 ## History safety and privacy mode
 

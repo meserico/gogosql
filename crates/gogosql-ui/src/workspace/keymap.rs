@@ -72,6 +72,9 @@ pub fn bindable() -> Vec<(&'static str, &'static str, KeyboardShortcut)> {
             "Editor_AddNextOccurrence",
             g::ADD_NEXT_OCCURRENCE,
         ),
+        ("duplicateLine", "Editor_DuplicateLine", g::DUPLICATE_LINE),
+        ("pickDatabase", "Editor_PickDatabase", g::PICK_DATABASE),
+        ("pickSchema", "Editor_PickSchema", g::PICK_SCHEMA),
         ("openAnything", "Workbench_OpenAnything", g::OPEN_ANYTHING),
         (
             "reopenClosedTab",
@@ -111,11 +114,13 @@ pub fn bindable() -> Vec<(&'static str, &'static str, KeyboardShortcut)> {
             .zip(g::GO_TO_TAB)
             .map(|(&(id, label), shortcut)| (id, label, shortcut)),
     );
+    list.extend(g::GRID_GESTURES.iter().map(|k| (k.id, k.label, k.default)));
     list.sort_by_key(|(id, _, _)| *id);
     list
 }
 
-/// Ready-made sets of bindings, after the clients users come from.
+/// Ready-made sets of bindings, each named by its localization key (the first is the app's own
+/// set, named after the app).
 pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
     let map = |pairs: &[(&str, &str)]| {
         pairs
@@ -126,7 +131,7 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
     vec![
         ("GoGoSql", BTreeMap::new()),
         (
-            "F5 to run",
+            "Keymap_PresetF5",
             map(&[
                 ("execute", "F5"),
                 ("executeSelection", "Ctrl+E"),
@@ -137,7 +142,7 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
             ]),
         ),
         (
-            "Alt+X script",
+            "Keymap_PresetAltX",
             map(&[
                 ("executeCurrent", "Ctrl+Enter"),
                 ("executeScript", "Alt+X"),
@@ -148,7 +153,7 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
             ]),
         ),
         (
-            "Ctrl+Alt+L format",
+            "Keymap_PresetCtrlAltL",
             map(&[
                 ("executeCurrent", "Ctrl+Enter"),
                 ("format", "Ctrl+Alt+L"),
@@ -163,12 +168,18 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
 static OVERRIDES: RwLock<Vec<(KeyboardShortcut, Option<KeyboardShortcut>)>> =
     RwLock::new(Vec::new());
 
+/// The result grid's overrides, keyed by id: the grid's keys share defaults with the editor's
+/// (Find, Undo…), so a default cannot tell them apart.
+static GRID_OVERRIDES: RwLock<Vec<(&'static str, Option<KeyboardShortcut>)>> =
+    RwLock::new(Vec::new());
+
 /// Installs the user's bindings.
 pub fn install(bindings: &BTreeMap<String, String>) {
     let defaults = bindable();
     let mut out = Vec::new();
+    let mut grid = Vec::new();
     for (id, text) in bindings {
-        if let Some((_, _, default)) = defaults.iter().find(|(i, _, _)| i == id) {
+        if let Some((bound_id, _, default)) = defaults.iter().find(|(i, _, _)| i == id) {
             let parsed = if text.trim().is_empty() {
                 None
             } else {
@@ -177,20 +188,43 @@ pub fn install(bindings: &BTreeMap<String, String>) {
                     None => continue,
                 }
             };
-            out.push((*default, parsed));
+            if g::GRID_GESTURES.iter().any(|k| k.id == *bound_id) {
+                grid.push((*bound_id, parsed));
+            } else {
+                out.push((*default, parsed));
+            }
         }
     }
     *OVERRIDES.write() = out;
+    *GRID_OVERRIDES.write() = grid;
+}
+
+/// A shortcut no keyboard sends, for an action the user left unbound.
+fn unbound() -> KeyboardShortcut {
+    KeyboardShortcut::new(
+        Modifiers::CTRL.plus(Modifiers::ALT).plus(Modifiers::SHIFT),
+        Key::F35,
+    )
+}
+
+/// The shortcut in force for a key of the result grid.
+pub fn effective_grid(gesture: &g::GridGesture) -> KeyboardShortcut {
+    match GRID_OVERRIDES
+        .read()
+        .iter()
+        .find(|(id, _)| *id == gesture.id)
+    {
+        Some((_, None)) => unbound(),
+        Some((_, Some(s))) => *s,
+        None => gesture.default,
+    }
 }
 
 /// The shortcut in force for a default one.
 pub fn effective(default: &KeyboardShortcut) -> KeyboardShortcut {
     match OVERRIDES.read().iter().find(|(d, _)| d == default) {
         // An unbound action gets a shortcut no keyboard sends.
-        Some((_, None)) => KeyboardShortcut::new(
-            Modifiers::CTRL.plus(Modifiers::ALT).plus(Modifiers::SHIFT),
-            Key::F35,
-        ),
+        Some((_, None)) => unbound(),
         Some((_, Some(s))) => *s,
         None => *default,
     }
@@ -209,14 +243,16 @@ pub fn parse(text: &str) -> Option<KeyboardShortcut> {
             "alt" | "option" => modifiers = modifiers.plus(Modifiers::ALT),
             "" => key = Some(Key::Plus),
             other => {
-                key = Key::from_name(part).or(match other {
-                    "," => Some(Key::Comma),
-                    "/" => Some(Key::Slash),
-                    "]" => Some(Key::CloseBracket),
-                    "[" => Some(Key::OpenBracket),
-                    "break" | "pause" => Some(Key::F24),
-                    _ => None,
-                });
+                key = Key::from_name(part)
+                    .or_else(|| Key::from_name(&part.to_uppercase()))
+                    .or(match other {
+                        "," => Some(Key::Comma),
+                        "/" => Some(Key::Slash),
+                        "]" => Some(Key::CloseBracket),
+                        "[" => Some(Key::OpenBracket),
+                        "break" | "pause" => Some(Key::F24),
+                        _ => None,
+                    });
                 key?;
             }
         }
@@ -247,5 +283,27 @@ mod tests {
         assert!(s.modifiers.shift && s.modifiers.command);
         assert_eq!(s.logical_key, egui::Key::P);
         assert!(super::parse("Ctrl+Nope").is_none());
+    }
+
+    /// A grid key rebinding is honoured by the grid alone: the editor's Find keeps its key.
+    #[test]
+    fn grid_rebinding_is_honoured_and_separate() {
+        use crate::gestures as g;
+        assert!(super::bindable().iter().any(|(id, _, _)| *id == "gridFind"));
+        let mut b = std::collections::BTreeMap::new();
+        b.insert("gridFind".to_string(), "Ctrl+Shift+G".to_string());
+        b.insert("gridDeleteRows".to_string(), String::new());
+        super::install(&b);
+        let find = super::effective_grid(&g::GRID_FIND);
+        assert_eq!(find.logical_key, egui::Key::G);
+        assert!(find.modifiers.shift);
+        assert_eq!(super::effective(&g::FIND), g::FIND);
+        assert_eq!(
+            super::effective_grid(&g::GRID_DELETE_ROWS).logical_key,
+            egui::Key::F35
+        );
+        assert_eq!(super::effective_grid(&g::GRID_UNDO), g::UNDO);
+        super::install(&std::collections::BTreeMap::new());
+        assert_eq!(super::effective_grid(&g::GRID_FIND), g::FIND);
     }
 }

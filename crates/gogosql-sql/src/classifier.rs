@@ -165,12 +165,10 @@ fn significant_tokens<'a>(text: &'a str, options: Option<&SplitterOptions>) -> V
 
 fn writes_anywhere(tokens: &[Token<'_>]) -> bool {
     for (index, token) in tokens.iter().enumerate() {
-        if token.kind == TokenKind::Word
-            && tokens.get(index + 1).is_some_and(|t| t.text == "(")
-            && contains_ci(
-                WRITING_FUNCTIONS,
-                token.text.rsplit('.').next().unwrap_or(token.text),
-            )
+        // A call read by its unquoted name, as the MCP guard reads it: `"dblink_exec"(…)`
+        // and `` `release_lock`(…) `` are the same functions.
+        if crate::callee::call_at(tokens, index)
+            .is_some_and(|call| contains_ci(WRITING_FUNCTIONS, call.bare()))
         {
             return true;
         }
@@ -478,6 +476,8 @@ mod tests {
         assert!(!safe("SELECT dblink_exec('dbname=x', 'DELETE FROM t')"));
         assert!(!safe("SELECT pg_terminate_backend(42)"));
         assert!(safe("SELECT nextval_count FROM t"));
+        assert!(!safe("SELECT \"dblink_exec\"('x', 'DELETE FROM t')"));
+        assert!(!safe("SELECT pg_catalog.\"setval\"('s', 1)"));
     }
 
     #[test]

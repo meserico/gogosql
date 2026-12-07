@@ -351,6 +351,10 @@ pub fn rename_routine_in_header(body: &str, new_name: &str) -> Option<String> {
         if lexer.try_char('@') {
             lexer.name_part()?;
         }
+        // DEFINER = CURRENT_USER() is valid too.
+        if lexer.try_char('(') {
+            lexer.expect_char(')')?;
+        }
     }
     if lexer
         .peek_word()

@@ -337,7 +337,7 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
     if tokens.get(i).is_some_and(|t| t.is("IF")) {
         i += 3;
     }
-    let (schema, name, used) = read_name(&tokens[i..])?;
+    let (schema, name, used) = read_name(tokens.get(i..)?)?;
     i += used;
     if !tokens.get(i)?.punct("(") {
         return None; // CREATE TABLE ... AS SELECT
@@ -444,17 +444,17 @@ fn read_create_index(tokens: &[Tok], tables: &mut [TableDefinition]) -> bool {
     if tokens.get(name_at).is_some_and(|t| t.is("IF")) {
         name_at += 3;
     }
-    let name = read_name(&tokens[name_at..on])
+    let name = read_name(tokens.get(name_at..on).unwrap_or(&[]))
         .map(|(_, n, _)| n)
         .unwrap_or_default();
-    let Some((schema, table, used)) = read_name(&tokens[on + 1..]) else {
+    let Some((schema, table, used)) = tokens.get(on + 1..).and_then(read_name) else {
         return false;
     };
     let mut at = on + 1 + used;
     if tokens.get(at).is_some_and(|t| t.is("USING")) {
         at += 2;
     }
-    let Some((cols, _)) = name_list(&tokens[at..]) else {
+    let Some((cols, _)) = tokens.get(at..).and_then(name_list) else {
         return false;
     };
     let Some(target) = tables.iter_mut().find(|t| {
@@ -630,6 +630,42 @@ pub fn read_table_constraints(create_sql: &str) -> Vec<TableConstraintDefinition
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every prefix of a script, and random sequences of its words, read without panicking:
+    /// the schema compare loads half-written files.
+    #[test]
+    fn truncated_and_random_statements_never_panic() {
+        let script = "CREATE TABLE IF NOT EXISTS s.t (id int PRIMARY KEY, a varchar(10) DEFAULT 'x' \
+            REFERENCES p(id) ON DELETE SET NULL, b int GENERATED ALWAYS AS (id * 2) STORED, \
+            c int IDENTITY(1, 1), CONSTRAINT u UNIQUE (a), FOREIGN KEY (b) REFERENCES q (x), \
+            KEY k (c), CHECK (id > 0));\n\
+            CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ix ON s.t USING btree (a DESC, b);\n\
+            ALTER TABLE s.t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES p (id);";
+        for (end, _) in script.char_indices() {
+            let _ = read(&script[..end]);
+        }
+        for short in [
+            "CREATE TABLE IF;",
+            "CREATE INDEX IF ON t(a);",
+            "CREATE INDEX i ON t USING",
+            "CREATE INDEX i ON",
+        ] {
+            let _ = read(short);
+        }
+        let words: Vec<&str> = script.split_whitespace().collect();
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..3000 {
+            let mut sql = String::new();
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            for k in 0..(seed % 14) {
+                sql.push_str(words[(seed.rotate_left(k as u32 * 7) as usize) % words.len()]);
+                sql.push(' ');
+            }
+            let _ = read(&sql);
+        }
+    }
 
     #[test]
     fn reads_tables_keys_and_indexes() {

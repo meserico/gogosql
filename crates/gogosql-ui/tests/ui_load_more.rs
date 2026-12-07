@@ -99,3 +99,26 @@ fn load_more_appends_the_rows_read_from_the_cursor() {
     assert!(!h.state().grid.result.rows.is_truncated);
     assert!(h.query_by_label("Load more").is_none());
 }
+
+#[test]
+fn without_a_cursor_load_more_waits_for_pending_edits() {
+    let mut h = harness();
+    // No cursor: reading more runs the statement again and replaces the rows.
+    let mut set = result();
+    Arc::make_mut(&mut set.rows).cursor = None;
+    h.state_mut().grid.set_result(set);
+    h.state_mut().grid.add_row();
+    h.run_steps(4);
+    h.get_by_label("Load more").click();
+    h.run_steps(2);
+    assert!(
+        h.state().events.is_empty(),
+        "a rerun would drop the new row: the button is disabled"
+    );
+    // Once the edits are gone the button works again.
+    h.state_mut().grid.revert();
+    h.run_steps(3);
+    h.get_by_label("Load more").click();
+    h.run_steps(2);
+    assert!(h.state().events.contains(&GridEvent::LoadMore(6)));
+}

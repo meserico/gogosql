@@ -597,11 +597,15 @@ impl Reader {
             current.push(t.clone());
         }
         conditions.push((is_or, current));
+        // Semi-joins are written ANDed after the filters, so EXISTS becomes one only when every
+        // top-level connector is AND; next to an OR it stays unsupported rather than change
+        // the meaning.
+        let all_and = conditions.iter().all(|(is_or, _)| !is_or);
         for (is_or, cond) in conditions {
             if cond.is_empty() {
                 continue;
             }
-            if !is_or && self.semi_join(&cond, &default_alias, query) {
+            if all_and && self.semi_join(&cond, &default_alias, query) {
                 continue;
             }
             match self.condition(&cond, &default_alias) {
@@ -977,5 +981,23 @@ mod tests {
     fn reports_what_it_cannot_read() {
         let read = read("SELECT upper(a.x) FROM t a WHERE (a.y = 1 OR a.z = 2)").unwrap();
         assert_eq!(read.unsupported.len(), 2);
+    }
+
+    #[test]
+    fn exists_next_to_an_or_is_not_turned_into_a_semi_join() {
+        for sql in [
+            "SELECT a.x FROM t a WHERE EXISTS (SELECT 1 FROM u b WHERE b.k = a.k) OR a.y = 1",
+            "SELECT a.x FROM t a WHERE a.y = 1 OR a.z = 2 AND EXISTS (SELECT 1 FROM u b WHERE b.k = a.k)",
+        ] {
+            let read = read(sql).unwrap();
+            assert!(read.query.joins.is_empty(), "{sql}");
+            assert_eq!(read.unsupported.len(), 1, "{sql}: {:?}", read.unsupported);
+        }
+        let read = read(
+            "SELECT a.x FROM t a WHERE a.y = 1 AND EXISTS (SELECT 1 FROM u b WHERE b.k = a.k)",
+        )
+        .unwrap();
+        assert_eq!(read.query.joins[0].kind, JoinKind::Exists);
+        assert!(read.unsupported.is_empty());
     }
 }

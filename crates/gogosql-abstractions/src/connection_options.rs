@@ -221,8 +221,8 @@ impl SshAuth {
     }
 }
 
-/// An SSH tunnel as the form describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An SSH tunnel as the form describes it. `Debug` masks the password and the passphrase.
+#[derive(Clone, PartialEq, Eq)]
 pub struct SshOptions {
     pub host: String,
     /// `None` when the connection does not set one: `~/.ssh/config`'s `Port` applies, else 22.
@@ -236,6 +236,44 @@ pub struct SshOptions {
     pub keep_alive_seconds: u64,
     pub accept_new_host_keys: bool,
     pub use_config: bool,
+}
+
+/// A secret as `Debug` shows it: masked when set.
+fn masked(secret: &str) -> &str {
+    if secret.is_empty() {
+        ""
+    } else {
+        crate::connection::MASKED
+    }
+}
+
+impl std::fmt::Debug for SshOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .field("password", &masked(&self.password))
+            .field("key_file", &self.key_file)
+            .field("key_passphrase", &masked(&self.key_passphrase))
+            .field("jump_host", &self.jump_host)
+            .field("keep_alive_seconds", &self.keep_alive_seconds)
+            .field("accept_new_host_keys", &self.accept_new_host_keys)
+            .field("use_config", &self.use_config)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for ProxyOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyOptions")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &masked(&self.password))
+            .finish()
+    }
 }
 
 impl SshOptions {
@@ -269,8 +307,8 @@ impl SshOptions {
     }
 }
 
-/// A SOCKS5 proxy as the form describes it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A SOCKS5 proxy as the form describes it. `Debug` masks the password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProxyOptions {
     pub host: String,
     pub port: u16,

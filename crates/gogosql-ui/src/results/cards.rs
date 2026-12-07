@@ -156,10 +156,13 @@ pub fn text_result(ui: &mut Ui, statement: &StatementInfo, text: &str) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let mut shown: &str = text;
-            ui.add(
-                egui::TextEdit::multiline(&mut shown)
-                    .code_editor()
-                    .desired_width(f32::INFINITY),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::multiline(&mut shown)
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                ),
+                &t("Results_TextTab"),
             );
         });
 }
@@ -167,6 +170,21 @@ pub fn text_result(ui: &mut Ui, statement: &StatementInfo, text: &str) {
 /// The localized message of an error, with its remediation hints.
 pub fn error_text(error: &ErrorDetail) -> String {
     tf_strings(&error.message_key, &error.message_arguments)
+}
+
+/// The error as one line for a view that shows it inline: its code, the localized message with
+/// its arguments, and the technical detail when it adds something.
+pub fn coded_error_text(error: &ErrorDetail) -> String {
+    let message = error_text(error);
+    let code = error.code.as_deref().unwrap_or("GGS-GEN-0003");
+    match error
+        .technical_message
+        .as_deref()
+        .filter(|m| !m.is_empty() && *m != message)
+    {
+        Some(technical) => format!("{code}: {message} ({technical})"),
+        None => format!("{code}: {message}"),
+    }
 }
 
 pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Option<CardEvent> {

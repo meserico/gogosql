@@ -39,30 +39,35 @@ impl MySqlConnection {
         }
     }
 
-    /// The `sql_mode` of this session, which decides how a backslash in a string is read.
-    pub fn sql_mode(&mut self) -> GgsResult<String> {
-        self.end_cursor();
-        let mode: Option<Option<String>> = self
-            .session
-            .conn()
-            .query_first("SELECT @@SESSION.sql_mode")
-            .map_err(map_error)?;
-        Ok(mode.flatten().unwrap_or_default())
-    }
-
     /// Interrupts the statement running on this connection from a second connection, the only
-    /// way MySQL offers.
+    /// way MySQL offers. Every kill (Stop, timeout, the session's cancel handle, closing a
+    /// cursor) goes through here and raises `killed` first, so a kill that finds the session
+    /// idle is always absorbed before the next command ([`Self::absorb_late_kill`]).
     fn interrupter(&self) -> impl Fn() + Send + Sync + Clone + 'static {
         let opts = self.opts.clone();
         let id = self.connection_id;
-        move || match Conn::new(opts.clone()) {
-            Ok(mut side) => {
-                if let Err(error) = side.query_drop(format!("KILL QUERY {id}")) {
-                    tracing::warn!(%error, "MySQL KILL QUERY failed");
+        let killed = self.killed.clone();
+        move || {
+            killed.store(true, Ordering::SeqCst);
+            match Conn::new(opts.clone()) {
+                Ok(mut side) => {
+                    if let Err(error) = side.query_drop(format!("KILL QUERY {id}")) {
+                        tracing::warn!(%error, "MySQL KILL QUERY failed");
+                    }
                 }
+                Err(error) => tracing::warn!(%error, "MySQL cancel connection failed"),
             }
-            Err(error) => tracing::warn!(%error, "MySQL cancel connection failed"),
         }
+    }
+
+    /// Starts the Stop/timeout watch of one command. A kill still pending from an earlier one
+    /// (it found the session idle) is absorbed first, never just forgotten; with a cursor open
+    /// it is left set, since it was aimed at that cursor's query.
+    fn watch(&mut self, cancel: &CancellationToken, timeout_seconds: u32) -> CancelWatch {
+        if !self.session.has_cursor() {
+            self.absorb_late_kill();
+        }
+        CancelWatch::start(cancel, timeout_seconds, self.interrupter())
     }
 
     /// Closes the open cursor before the connection is used for anything else: MySQL's protocol
@@ -74,31 +79,27 @@ impl MySqlConnection {
             return;
         };
         if cursor.stoppable {
-            self.killed.store(true, Ordering::SeqCst);
             (self.interrupter())();
         }
         drop(cursor);
         self.absorb_late_kill();
     }
 
-    /// Reads up to `limit` rows (all for zero) from the open cursor, under a cancel watch; the
-    /// cursor is closed once exhausted or failed.
+    /// Reads up to `limit` rows (all for zero) from the open cursor under `watch`, which the
+    /// caller started (before the query was sent, for the first read); the cursor is closed
+    /// once exhausted or failed.
     fn read_cursor(
         &mut self,
         limit: usize,
         timeout_seconds: u32,
+        watch: CancelWatch,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<(Vec<Vec<Value>>, bool)>> {
         if !self.session.has_cursor() {
+            watch.finish(cancel);
+            self.absorb_late_kill();
             return Ok(None);
         }
-        self.killed.store(false, Ordering::SeqCst);
-        let killed = self.killed.clone();
-        let interrupt = self.interrupter();
-        let watch = CancelWatch::start(cancel, timeout_seconds, move || {
-            killed.store(true, Ordering::SeqCst);
-            interrupt();
-        });
         let outcome = self
             .session
             .cursor_mut()
@@ -138,11 +139,6 @@ impl MySqlConnection {
         stream: Option<gogosql_data::RowBatcher<'_>>,
     ) -> GgsResult<u16> {
         let interrupt = self.interrupter();
-        let killed = &self.killed;
-        let interrupt = move || {
-            killed.store(true, Ordering::SeqCst);
-            interrupt();
-        };
         if parameters.is_empty() {
             let result = self
                 .session
@@ -282,7 +278,7 @@ struct MySqlCursor {
     /// Borrows the boxed connection of the owning [`session::Session`].
     result: QueryResult<'static, 'static, 'static, mysql::Text>,
     shapes: Vec<ColumnShape>,
-    /// A plain read outside a transaction: closing it early stops it on the server.
+    /// A plain read (no function that may write): closing it early stops it on the server.
     stoppable: bool,
 }
 
@@ -480,13 +476,7 @@ impl DriverConnection for MySqlConnection {
     ) -> GgsResult<()> {
         cancel.check()?;
         self.end_cursor();
-        self.killed.store(false, Ordering::SeqCst);
-        let killed = self.killed.clone();
-        let interrupt = self.interrupter();
-        let watch = CancelWatch::start(cancel, options.timeout_seconds, move || {
-            killed.store(true, Ordering::SeqCst);
-            interrupt();
-        });
+        let watch = self.watch(cancel, options.timeout_seconds);
         let outcome = self.run_inner(sql, parameters, options, cancel, on_result, None);
         let timed_out = watch.finish(cancel);
         self.absorb_late_kill();
@@ -516,13 +506,7 @@ impl DriverConnection for MySqlConnection {
     ) -> GgsResult<()> {
         cancel.check()?;
         self.end_cursor();
-        self.killed.store(false, Ordering::SeqCst);
-        let killed = self.killed.clone();
-        let interrupt = self.interrupter();
-        let watch = CancelWatch::start(cancel, options.timeout_seconds, move || {
-            killed.store(true, Ordering::SeqCst);
-            interrupt();
-        });
+        let watch = self.watch(cancel, options.timeout_seconds);
         let mut row_sets = 0usize;
         let outcome = {
             let mut counting = |batch: &[DriverColumn], rows: Vec<Vec<Value>>| {
@@ -559,8 +543,12 @@ impl DriverConnection for MySqlConnection {
             return Ok(None);
         }
         // A query calling a function that may write is read to the end rather than killed.
-        let stoppable = !options.in_transaction && params::is_plain_read(sql);
-        let Some(driver_columns) = self.session.open(sql, |result| {
+        // Killing a plain read rolls back that statement only, never the transaction around it.
+        let stoppable = params::is_plain_read(sql);
+        // One watch covers sending the query (the server runs it before the result header comes
+        // back) and the first read, so the timeout bounds the execution too.
+        let watch = self.watch(cancel, options.timeout_seconds);
+        let opened = self.session.open(sql, |result| {
             let columns: Vec<mysql::Column> = result.columns().as_ref().to_vec();
             if columns.is_empty() {
                 return None;
@@ -572,13 +560,29 @@ impl DriverConnection for MySqlConnection {
                 .map(|(c, s)| describe(c, s))
                 .collect();
             Some((shapes, stoppable, driver_columns))
-        })?
-        else {
-            // It ran and returned no result set: done, never run again.
-            return Ok(Some(DriverResult::Affected(-1)));
+        });
+        let driver_columns = match opened {
+            Ok(Some(columns)) => columns,
+            Ok(None) => {
+                // It ran and returned no result set: done, never run again.
+                watch.finish(cancel);
+                self.absorb_late_kill();
+                return Ok(Some(DriverResult::Affected(-1)));
+            }
+            Err(error) => {
+                let timed_out = watch.finish(cancel);
+                self.absorb_late_kill();
+                return Err(if timed_out {
+                    timeout_error(options.timeout_seconds)
+                } else if cancel.is_cancelled() {
+                    GgsError::Cancelled
+                } else {
+                    error
+                });
+            }
         };
         let Some((rows, exhausted)) =
-            self.read_cursor(options.max_rows, options.timeout_seconds, cancel)?
+            self.read_cursor(options.max_rows, options.timeout_seconds, watch, cancel)?
         else {
             return Ok(Some(DriverResult::Affected(-1)));
         };
@@ -595,7 +599,10 @@ impl DriverConnection for MySqlConnection {
         rows: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<Vec<Value>>>> {
-        Ok(self.read_cursor(rows, 0, cancel)?.map(|(rows, _)| rows))
+        let watch = self.watch(cancel, 0);
+        Ok(self
+            .read_cursor(rows, 0, watch, cancel)?
+            .map(|(rows, _)| rows))
     }
 
     fn close_row_cursor(&mut self) {

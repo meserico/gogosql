@@ -328,8 +328,11 @@ impl SqlEditorDocument {
         }
         // SQLCMD expanded and parameters replaced (the values window may be asked first).
         crate::workbench::prefs::ensure(state);
-        let Some((statements, stop_on_error)) =
-            self.prepare_run(scope, statements, dialect.as_ref(), state)
+        let Some(studio::PreparedRun {
+            statements,
+            repeats,
+            stop_on_error,
+        }) = self.prepare_run(scope, statements, dialect.as_ref(), state)
         else {
             return;
         };
@@ -355,6 +358,7 @@ impl SqlEditorDocument {
                 commit_every: crate::workbench::prefs::snapshot().commit_every,
                 keep_cursor: true,
             },
+            repeats,
         };
         let collector: Arc<Mutex<Vec<StatementResult>>> = Arc::default();
         let sink = collector.clone();

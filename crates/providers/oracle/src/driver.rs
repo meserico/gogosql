@@ -314,15 +314,25 @@ fn open_query(
 ) -> oracle::Result<OpenedQuery> {
     // A SELECT from one table is described from the dictionary (OCI cannot say where a column
     // comes from); a table without a primary key gets ROWID appended to find rows by.
-    let described = options
-        .describe_source
-        .then(|| source::read(sql))
-        .flatten()
-        .and_then(|select| {
-            let info = table_info(connection, &select).ok().flatten()?;
-            let rowid = source::needs_rowid(&select, &info);
-            Some((select, info, rowid))
-        });
+    // A dictionary lookup that fails only loses the description, but one stopped by Stop
+    // (ORA-01013) or by the call timeout ends here: `bounded` breaks the call once, so the
+    // query must not start after it.
+    let described = match options.describe_source.then(|| source::read(sql)).flatten() {
+        Some(select) => match table_info(connection, &select) {
+            Ok(Some(info)) => {
+                let rowid = source::needs_rowid(&select, &info);
+                Some((select, info, rowid))
+            }
+            Err(error)
+                if error.oci_code() == Some(1013)
+                    || error.dpi_code() == Some(CALL_TIMEOUT_DPI_CODE) =>
+            {
+                return Err(error);
+            }
+            Ok(None) | Err(_) => None,
+        },
+        None => None,
+    };
     let rewritten = described
         .as_ref()
         .filter(|(_, _, rowid)| *rowid)
@@ -734,13 +744,12 @@ impl DriverConnection for OracleConnection {
     }
 
     fn server_info(&mut self) -> GgsResult<ServerInfo> {
-        let (version, banner) = self.connection.server_version().map_err(translate)?;
+        let (version, _) = self.connection.server_version().map_err(translate)?;
         let database = self
             .query_strings("SELECT SYS_CONTEXT('USERENV', 'CON_NAME') FROM dual", &[])
             .ok()
             .and_then(|v| v.into_iter().next())
             .unwrap_or_else(|| self.connect_string.clone());
-        let _ = banner;
         Ok(ServerInfo::new(
             "Oracle Database",
             version.to_string(),

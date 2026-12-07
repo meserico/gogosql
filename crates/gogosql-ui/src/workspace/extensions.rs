@@ -180,6 +180,8 @@ fn execute(
             let _ = input.write_all(text.as_bytes());
         });
     }
+    // Each pipe keeps its first OUTPUT_LIMIT bytes and drains the rest, so a program with more
+    // to say never blocks on a full pipe: its output is cut, not its run.
     let read = |mut pipe: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
@@ -187,7 +189,16 @@ fn execute(
                 .by_ref()
                 .take(OUTPUT_LIMIT as u64)
                 .read_to_end(&mut buffer);
-            String::from_utf8_lossy(&buffer).into_owned()
+            let cut = std::io::copy(&mut pipe, &mut std::io::sink()).unwrap_or(0) > 0;
+            let mut text = String::from_utf8_lossy(&buffer).into_owned();
+            if cut {
+                text.push('\n');
+                text.push_str(&tf_strings(
+                    "Tools_OutputCut",
+                    &[(OUTPUT_LIMIT / (1024 * 1024)).to_string()],
+                ));
+            }
+            text
         })
     };
     let stdout = child.stdout.take().map(|p| read(Box::new(p)));
@@ -329,28 +340,52 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) {
                         ui.ctx().copy_text(text);
                     }
                 });
-                egui::ScrollArea::both()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Grid::new(("tool_grid", grid.id))
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (i, row) in grid.rows.iter().enumerate().take(10_000) {
-                                    for cell in row {
-                                        if i == 0 {
-                                            ui.strong(cell);
-                                        } else {
-                                            ui.label(cell);
-                                        }
-                                    }
-                                    ui.end_row();
-                                }
-                            });
-                    });
+                grid_table(ui, grid);
             });
         grid.open = open;
     }
     runtime.grids.retain(|g| g.open);
+}
+
+/// The rows of a tool's grid window: only the rows in view are laid out each frame.
+fn grid_table(ui: &mut egui::Ui, grid: &GridWindow) {
+    let Some((header, data)) = grid.rows.split_first() else {
+        return;
+    };
+    let width = grid.rows.iter().map(Vec::len).max().unwrap_or(0);
+    if width == 0 {
+        return;
+    }
+    let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+    egui::ScrollArea::horizontal()
+        .id_salt(("tool_grid", grid.id))
+        .show(ui, |ui| {
+            egui_extras::TableBuilder::new(ui)
+                .id_salt(("tool_grid_table", grid.id))
+                .striped(true)
+                .auto_shrink([false, false])
+                .columns(
+                    egui_extras::Column::auto().at_least(40.0).resizable(true),
+                    width,
+                )
+                .header(height, |mut row| {
+                    for i in 0..width {
+                        row.col(|ui| {
+                            ui.strong(header.get(i).map_or("", String::as_str));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(height, data.len(), |mut row| {
+                        let cells = &data[row.index()];
+                        for i in 0..width {
+                            row.col(|ui| {
+                                ui.label(cells.get(i).map_or("", String::as_str));
+                            });
+                        }
+                    });
+                });
+        });
 }
 
 // ---- packs -----------------------------------------------------------------------------------

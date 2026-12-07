@@ -592,9 +592,22 @@ pub fn to_pdf(
     show_schema: bool,
     settings: &PrintSettings,
 ) -> Vec<u8> {
+    let fonts = diagram_fonts(tables, show_schema);
+    to_pdf_with_fonts(tables, relations, show_schema, settings, fonts)
+}
+
+/// [`to_pdf`] with the fonts already chosen by [`diagram_fonts`] (the print dialog works them
+/// out in the background when it opens, and the job reuses them).
+pub fn to_pdf_with_fonts(
+    tables: &[ErTable],
+    relations: &[Relation],
+    show_schema: bool,
+    settings: &PrintSettings,
+    fonts: Option<PdfFonts>,
+) -> Vec<u8> {
     let bounds = diagram_bounds(tables);
     let plan = plan_pages(bounds.width(), bounds.height(), settings);
-    let mut unicode = diagram_fonts(tables, show_schema);
+    let mut unicode = fonts;
     let ops = diagram_ops(tables, relations, show_schema, &mut unicode);
     let (pw, ph) = plan.printable();
     let pages: Vec<String> = plan
@@ -668,6 +681,13 @@ pub fn list_printers() -> Vec<String> {
         }
         _ => Vec::new(),
     }
+}
+
+/// What a spooler that ran and failed leads to: with a printer named, the failure is the
+/// answer (`Some`); with none (no default destination, typically) the next spooler and then
+/// the viewer are tried, since the viewer can still print (`None`).
+pub fn spooler_failure(printer: Option<&str>, spooler: &str, message: &str) -> Option<String> {
+    printer.map(|_| format!("{spooler}: {message}"))
 }
 
 /// The arguments of `lp` (or `lpr`) for a printer (`None`: the default one) and copies.
@@ -790,10 +810,9 @@ fn print_file_inner(path: &Path, printer: Option<&str>, copies: u32) -> Result<P
             match std::process::Command::new(spooler).args(&args).output() {
                 Ok(output) if output.status.success() => return Ok(PrintRoute::Spooled(spooler)),
                 Ok(output) => {
-                    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-                    // `lp` exists but there is no default printer: the viewer can still print.
-                    if spooler == "lpr" || message.is_empty() {
-                        return Err(format!("{spooler}: {message}"));
+                    let message = String::from_utf8_lossy(&output.stderr);
+                    if let Some(error) = spooler_failure(printer, spooler, message.trim()) {
+                        return Err(error);
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -827,7 +846,13 @@ pub struct PrintPanel {
     /// The chosen printer; empty for the default one.
     printer: String,
     copies: u32,
-    /// The characters no font found can draw, worked out when the window first shows.
+    /// Salts the window's and widgets' ids, so two diagrams' dialogs never share state.
+    salt: egui::Id,
+    /// The fonts for the diagram's text, chosen in the background when the window opens
+    /// (reading font files can take seconds): `None` until they arrive, then handed to the job.
+    fonts: Option<Option<PdfFonts>>,
+    fonts_rx: Option<std::sync::mpsc::Receiver<Option<PdfFonts>>>,
+    /// The characters no font found can draw, once the fonts are chosen.
     missing: Option<Vec<char>>,
     /// The PDF being built, written and spooled in the background.
     job: Option<crate::tasks::Pending<JobDone>>,
@@ -845,23 +870,33 @@ struct JobInput {
     relations: Vec<Relation>,
     show_schema: bool,
     settings: PrintSettings,
+    /// The fonts the dialog chose; `None` when it has none, and the job chooses them.
+    fonts: Option<Option<PdfFonts>>,
 }
 
 impl JobInput {
-    fn pdf(&self) -> Vec<u8> {
-        to_pdf(
+    fn pdf(self) -> Vec<u8> {
+        let fonts = self
+            .fonts
+            .unwrap_or_else(|| diagram_fonts(&self.tables, self.show_schema));
+        to_pdf_with_fonts(
             &self.tables,
             &self.relations,
             self.show_schema,
             &self.settings,
+            fonts,
         )
     }
 }
 
 impl PrintPanel {
-    pub fn new(print: bool) -> Self {
+    /// `salt`: the document's id, so each diagram's dialog keeps its own state.
+    pub fn new(print: bool, salt: egui::Id) -> Self {
         Self {
             print,
+            salt,
+            fonts: None,
+            fonts_rx: None,
             settings: PrintSettings::default(),
             percent: 100,
             save_dialog: None,
@@ -880,12 +915,53 @@ impl PrintPanel {
         }
     }
 
-    fn job_input(&self, tables: &[ErTable], relations: &[Relation], show_schema: bool) -> JobInput {
+    fn job_input(
+        &mut self,
+        tables: &[ErTable],
+        relations: &[Relation],
+        show_schema: bool,
+    ) -> JobInput {
         JobInput {
             tables: tables.to_vec(),
             relations: relations.to_vec(),
             show_schema,
             settings: self.settings,
+            fonts: self.fonts.take(),
+        }
+    }
+
+    /// Starts choosing the fonts on the first frame, and takes them when they arrive.
+    fn poll_fonts(&mut self, ctx: &egui::Context, tables: &[ErTable], show_schema: bool) {
+        if self.missing.is_some() {
+            return;
+        }
+        let rx = self.fonts_rx.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let tables = tables.to_vec();
+            std::thread::spawn(move || {
+                let _ = tx.send(diagram_fonts(&tables, show_schema));
+            });
+            rx
+        });
+        match rx.try_recv() {
+            Ok(fonts) => {
+                self.missing = Some(
+                    fonts
+                        .as_ref()
+                        .map(|f| f.missing.clone())
+                        .unwrap_or_default(),
+                );
+                self.fonts = Some(fonts);
+                self.fonts_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            // The thread died: the job chooses the fonts itself.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.missing = Some(Vec::new());
+                self.fonts_rx = None;
+            }
         }
     }
 
@@ -956,6 +1032,7 @@ impl PrintPanel {
                 Err(_) => self.printers_rx = None,
             }
         }
+        self.poll_fonts(ctx, tables, show_schema);
         let mut open = true;
         let mut go = false;
         let title = if self.print {
@@ -964,13 +1041,13 @@ impl PrintPanel {
             t("Er_ExportPdf")
         };
         egui::Window::new(title)
-            .id(egui::Id::unique("er_print_panel"))
+            .id(self.salt.with("er_print_panel"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
             .open(&mut open)
             .show(ctx, |ui| {
-                egui::Grid::new("er_print_grid")
+                egui::Grid::new(self.salt.with("er_print_grid"))
                     .num_columns(2)
                     .spacing(vec2(12.0, 8.0))
                     .show(ui, |ui| {
@@ -1023,7 +1100,7 @@ impl PrintPanel {
                         if self.print {
                             let printer_label = ui.label(t("Er_PrintPrinter"));
                             let default = t("Er_PrintDefaultPrinter");
-                            egui::ComboBox::from_id_salt("er_print_printer")
+                            egui::ComboBox::from_id_salt(self.salt.with("er_print_printer"))
                                 .width(240.0)
                                 .selected_text(if self.printer.is_empty() {
                                     default.clone()
@@ -1059,11 +1136,14 @@ impl PrintPanel {
                         ],
                     ),
                 );
-                let missing = self.missing.get_or_insert_with(|| {
-                    diagram_fonts(tables, show_schema)
-                        .map(|f| f.missing)
-                        .unwrap_or_default()
-                });
+                let checking = self.missing.is_none();
+                if checking {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        widgets::hint(ui, t("Er_PrintCheckingFonts"));
+                    });
+                }
+                let missing = self.missing.as_deref().unwrap_or_default();
                 if !missing.is_empty() {
                     let list: String = missing
                         .iter()
@@ -1089,7 +1169,13 @@ impl PrintPanel {
                 } else {
                     t("Er_ExportPdf")
                 };
-                if widgets::button(ui, Some(crate::icons::EXPORT), &label).clicked() {
+                if ui
+                    .add_enabled_ui(!checking, |ui| {
+                        widgets::button(ui, Some(crate::icons::EXPORT), &label)
+                    })
+                    .inner
+                    .clicked()
+                {
                     go = true;
                 }
             });
@@ -1139,7 +1225,11 @@ fn print_path(stem: &str) -> PathBuf {
             }
         })
         .collect();
-    std::env::temp_dir().join(format!("gogosql-er-{safe}.pdf"))
+    // Unique per process and per print: two prints in a row, or two instances, never write
+    // over (or delete) a file a viewer is still reading.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("gogosql-er-{safe}-{}-{n}.pdf", std::process::id()))
 }
 
 #[cfg(test)]
@@ -1152,6 +1242,23 @@ mod tests {
             orientation,
             fit,
         }
+    }
+
+    #[test]
+    fn without_a_named_printer_a_spooler_failure_falls_through_to_the_viewer() {
+        assert_eq!(
+            spooler_failure(None, "lp", "lp: Error - no default destination available."),
+            None
+        );
+        assert_eq!(
+            spooler_failure(Some("office"), "lpr", "lpr: unknown printer"),
+            Some("lpr: lpr: unknown printer".to_string())
+        );
+    }
+
+    #[test]
+    fn every_print_writes_its_own_file() {
+        assert_ne!(print_path("diagram"), print_path("diagram"));
     }
 
     #[test]

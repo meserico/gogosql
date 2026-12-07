@@ -16,6 +16,9 @@ use gogosql_sql::mcp_guard::McpEngine;
 use serde_json::{Value as Json, json};
 use std::fmt::Write as _;
 
+/// The furthest `run_query` pages: each page refetches the rows before it.
+const MAX_OFFSET: usize = 100_000;
+
 pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
     match name {
         "list_connections" => Ok(Json::Array(c.host.connections())),
@@ -47,7 +50,16 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
             let s = c.session("connection")?;
             let limit = c.int("limit").unwrap_or(c.max_rows()).min(c.max_rows());
             let offset = c.int("offset").unwrap_or(0);
-            let results = c.run_sql(&s, &c.arg("sql"), offset + limit + 1)?;
+            if offset > MAX_OFFSET {
+                return Err(format!(
+                    "The offset may be at most {MAX_OFFSET}: narrow the query (WHERE, ORDER BY with a key) instead of paging that far."
+                ));
+            }
+            let results = c.run_sql(
+                &s,
+                &c.arg("sql"),
+                offset.saturating_add(limit).saturating_add(1),
+            )?;
             Ok(results_json(results, offset, limit))
         }
         "explain" => {
@@ -653,59 +665,93 @@ fn first_rows(results: Vec<DriverResult>) -> Result<(Vec<String>, Vec<Vec<Value>
         .ok_or_else(|| "The statement returned no rows.".to_string())
 }
 
-fn csv_field(v: &str) -> String {
-    if v.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", v.replace('"', "\"\""))
-    } else {
-        v.to_string()
+/// The session seen through a read-only private connection: what [`export_query`] streams from.
+/// An **Adapter** (GoF) over the session's transfer endpoint.
+struct ReadOnlyEndpoint<'a> {
+    session: &'a Session,
+    req: gogosql_sql::mcp_guard::Requirement,
+}
+
+impl gogosql_transfer::TransferEndpoint for ReadOnlyEndpoint<'_> {
+    fn descriptor(&self) -> &gogosql_abstractions::ConnectionDescriptor {
+        self.session.descriptor()
+    }
+    fn dialect(&self) -> std::sync::Arc<dyn gogosql_sql::Dialect> {
+        self.session.dialect()
+    }
+    fn open_connection(
+        &self,
+        cancel: &gogosql_abstractions::CancellationToken,
+    ) -> gogosql_abstractions::GgsResult<Box<dyn gogosql_data::DriverConnection>> {
+        mcp_exec::open_read_only(self.session, &self.req, cancel)
+    }
+    fn table_definition(
+        &self,
+        conn: &mut dyn gogosql_data::DriverConnection,
+        node: &gogosql_abstractions::MetadataNode,
+    ) -> gogosql_abstractions::GgsResult<Option<gogosql_abstractions::TableDefinition>> {
+        gogosql_transfer::TransferEndpoint::table_definition(self.session, conn, node)
+    }
+    fn can_script(
+        &self,
+        node: &gogosql_abstractions::MetadataNode,
+        kind: gogosql_abstractions::ScriptKind,
+    ) -> bool {
+        self.session.can_script(node, kind)
+    }
+    fn script(
+        &self,
+        conn: &mut dyn gogosql_data::DriverConnection,
+        node: &gogosql_abstractions::MetadataNode,
+        kind: gogosql_abstractions::ScriptKind,
+    ) -> gogosql_abstractions::GgsResult<Option<String>> {
+        gogosql_transfer::TransferEndpoint::script(self.session, conn, node, kind)
     }
 }
 
+/// Streams the rows of a read into a CSV or JSON file with the app's export service: batch by
+/// batch from a read-only private connection, never the whole result in memory.
 fn export_query(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
-    let (columns, rows) = first_rows(c.run_sql(&s, &c.arg("sql"), 0)?)?;
-    let path = std::path::PathBuf::from(c.arg("path"));
-    let mut out = String::new();
-    if c.arg("format").eq_ignore_ascii_case("json") {
-        let objects: Vec<Json> = rows
-            .iter()
-            .map(|r| {
-                Json::Object(
-                    columns
-                        .iter()
-                        .cloned()
-                        .zip(r.iter().map(value_json))
-                        .collect(),
-                )
-            })
-            .collect();
-        out = serde_json::to_string_pretty(&objects).unwrap_or_default();
-    } else {
-        let _ = writeln!(
-            out,
-            "{}",
-            columns
-                .iter()
-                .map(|c| csv_field(c))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        for r in &rows {
-            let line: Vec<String> = r
-                .iter()
-                .map(|v| {
-                    if v.is_null() {
-                        String::new()
-                    } else {
-                        csv_field(&v.to_string())
-                    }
-                })
-                .collect();
-            let _ = writeln!(out, "{}", line.join(","));
-        }
+    let sql = c.arg("sql");
+    let req =
+        mcp_exec::check(&s, &sql, c.grant()).map_err(|r| mcp_exec::refusal_text(&r, power_name))?;
+    if !req.is_read() {
+        return Err("Refused: export_query only exports reads.".into());
     }
-    std::fs::write(&path, out).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(json!({"path": path.display().to_string(), "rows": rows.len()}))
+    let path = std::path::PathBuf::from(c.arg("path"));
+    let service = gogosql_transfer::TransferService::new(std::sync::Arc::new(
+        gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
+    ));
+    let id = if c.arg("format").eq_ignore_ascii_case("json") {
+        "json"
+    } else {
+        "csv"
+    };
+    let format = service
+        .registry()
+        .find(id)
+        .ok_or("The export format is not available.")?;
+    let request = gogosql_transfer::ExportRequest::new(
+        gogosql_abstractions::ExportSource::Query {
+            sql,
+            display_name: path
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        },
+        format,
+        &path,
+    );
+    let result = service
+        .export(
+            &ReadOnlyEndpoint { session: &s, req },
+            &request,
+            &gogosql_abstractions::NullTaskContext,
+            &gogosql_abstractions::CancellationToken::new(),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(json!({"path": path.display().to_string(), "rows": result.row_count}))
 }
 
 /// The app's import service (`gogosql_transfer::TransferService`): the CSV reader, column
@@ -1083,11 +1129,24 @@ fn admin_view(c: &Ctx) -> Result<Json, String> {
     let sql = admin::for_provider(&s.provider().id())
         .view_query(view)
         .ok_or("This engine has no such view.")?;
-    // The app's own catalogue query: the tool's power is the gate, and it runs read-only.
-    let (cols, rows) = s
-        .with_connection(|conn| conn.query(&sql, &[]))
-        .map_err(|e| e.to_string())?;
-    let rows: Vec<Vec<Value>> = rows.into_iter().take(c.max_rows()).collect();
+    // The app's own catalogue query: the tool's power is the gate, and it runs through the
+    // guarded path (a read in a rolled-back read-only transaction), at most `max_rows` rows.
+    let req = mcp_exec::classify(&s, &sql);
+    let results = mcp_exec::run(
+        &s,
+        &sql,
+        &req,
+        c.max_rows(),
+        &gogosql_abstractions::CancellationToken::new(),
+    )
+    .map_err(|e| e.to_string())?;
+    let (cols, rows) = results
+        .into_iter()
+        .find_map(|r| match r {
+            DriverResult::Rows { columns, rows, .. } => Some((columns, rows)),
+            DriverResult::Affected(_) => None,
+        })
+        .unwrap_or_default();
     Ok(rowset_json(&cols, &rows))
 }
 
@@ -1278,12 +1337,6 @@ mod engine_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn csv_field_quotes() {
-        assert_eq!(csv_field("x,\"y\""), "\"x,\"\"y\"\"\"");
-        assert_eq!(csv_field("plain"), "plain");
-    }
 
     #[test]
     fn svg_escapes_names() {

@@ -209,6 +209,7 @@ impl ApplySql {
         self.outcome = None;
         self.running = Some(state.spawn(descriptor, move |context, cancel| {
             let request = ExecutionRequest {
+                repeats: Vec::new(),
                 statements,
                 options: ExecutionOptions {
                     max_rows: 500,

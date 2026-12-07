@@ -45,8 +45,8 @@ comment where it is used. Where they are used today:
 | State | open documents, sessions, the quit in progress (`QuitState`) |
 | Chain of Responsibility | translating driver errors into `GgsError` |
 | Decorator | connection setup (startup SQL, keep-alive), the command limits (timeout and Stop) around every driver call (`gogosql_data::cancel::guarded` and `CancelWatch`, shared by PostgreSQL, MySQL, SQLite and DuckDB; Oracle bounds its calls the same way with its call timeout), the import source that replays its type sample |
-| Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache |
-| Memento | the dock layout, document snapshots, undo of grid edits |
+| Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache, the SQL editor's laid-out text (kept per text revision) |
+| Memento | the dock layout, document snapshots, undo of grid edits, the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early) |
 | Facade | `AppState`, the persistence crate |
 | Singleton | localization, fonts, preferences |
 

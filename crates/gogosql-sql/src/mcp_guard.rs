@@ -7,6 +7,11 @@
 //! quoted identifiers are never read as keywords. Anything it does not recognise is refused
 //! (fail closed). Each statement keyword is handled by its own rule: a Chain of Responsibility
 //! keyed on the leading word, re-entered for every statement keyword met inside a statement.
+//!
+//! Function calls are read by their unquoted, schema-aware name ([`crate::callee`]), so a quoted
+//! or qualified name is classified like the bare one; the query of `CREATE TABLE … AS`, a view
+//! or a materialized view and the expressions of an index are read like any query. The guard
+//! never panics: malformed input is classified as needing every power.
 
 use crate::splitter::split;
 use crate::tokenizer::{Token, TokenKind, tokenize};
@@ -128,6 +133,23 @@ impl Requirement {
 
 /// Classifies `sql` (any number of statements) for `engine`.
 pub fn classify(sql: &str, engine: McpEngine, options: &SplitterOptions) -> Requirement {
+    // Fail safe: a bug on hostile input must refuse, never take the process down.
+    std::panic::catch_unwind(|| classify_unguarded(sql, engine, options)).unwrap_or_else(|_| {
+        Requirement {
+            powers: McpPowers::ALL,
+            procedure: true,
+            dynamic: true,
+            unrecognised: Some(sql.chars().take(40).collect()),
+            ..Requirement::default()
+        }
+    })
+}
+
+pub(crate) fn classify_unguarded(
+    sql: &str,
+    engine: McpEngine,
+    options: &SplitterOptions,
+) -> Requirement {
     let mut req = Requirement::default();
     for statement in split(sql, options) {
         let tokens: Vec<Token> = tokenize(&statement.text, Some(options))
@@ -200,10 +222,16 @@ impl<'a> Statement<'a, '_> {
             .get(i)
             .is_some_and(|t| t.kind == TokenKind::Punctuation && t.text == p)
     }
+    /// The word `back` places before `i` (empty before the start).
+    fn wb(&self, i: usize, back: usize) -> &'a str {
+        i.checked_sub(back).map_or("", |k| self.w(k))
+    }
+    /// The words from `from` on (empty past the end).
+    fn words_from(&self, from: usize) -> &'a [String] {
+        self.words.get(from..).unwrap_or(&[])
+    }
     fn has_word(&self, from: usize, w: &str) -> bool {
-        self.words[from.min(self.words.len())..]
-            .iter()
-            .any(|x| x == w)
+        self.words_from(from).iter().any(|x| x == w)
     }
     fn mssql(&self) -> bool {
         self.engine == McpEngine::SqlServer
@@ -215,9 +243,10 @@ impl<'a> Statement<'a, '_> {
             lead += 1;
         }
         if self.w(lead).is_empty() {
+            let text = self.tokens.get(lead).map_or("(", |t| t.text);
             self.req
                 .unrecognised
-                .get_or_insert_with(|| self.tokens[lead].text.to_string());
+                .get_or_insert_with(|| text.to_string());
             return;
         }
         let Some(scan) = self.lead(lead) else {
@@ -372,34 +401,52 @@ impl<'a> Statement<'a, '_> {
     /// clauses and function calls.
     fn scan(&mut self, lead: usize, scan: Scan) {
         let lead_word = self.w(lead).to_string();
-        let ddl = matches!(scan, Scan::Ddl);
+        let (mut ddl, query_at) = match scan {
+            Scan::Full => (false, None),
+            Scan::Ddl { query_at } => (true, query_at),
+        };
+        let duck = self.engine == McpEngine::DuckDb;
+        // DuckDB: inside a FROM list, where a string literal is a file scan.
+        let mut from_list = matches!(lead_word.as_str(), "FROM" | "DESCRIBE" | "SUMMARIZE");
         let mut i = lead + 1;
         while i < self.tokens.len() {
-            let word = self.w(i).to_string();
-            let prev = if i > 0 {
-                self.w(i - 1).to_string()
-            } else {
-                String::new()
-            };
-            match word.as_str() {
-                "" => {}
+            if query_at == Some(i) {
+                ddl = false;
+            }
+            let word = self.w(i);
+            let prev = self.wb(i, 1);
+            if duck {
+                if matches!(word, "FROM" | "JOIN") {
+                    from_list = true;
+                } else if FROM_LIST_ENDS.contains(&word) {
+                    from_list = false;
+                } else if from_list && self.file_literal(i) {
+                    self.req.need(&[P::Files]);
+                }
+            }
+            match word {
+                "" => {
+                    if !ddl && self.punct(i + 1, "(") {
+                        self.function(i);
+                    }
+                }
                 "UPDATE" | "DELETE" if prev == "ON" => {}
                 // Locking reads: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE,
                 // LOCK IN SHARE MODE, T-SQL lock hints.
                 "UPDATE" if prev == "FOR" => self.row_lock(),
-                "UPDATE" if prev == "KEY" && self.w(i - 2) == "NO" && self.w(i - 3) == "FOR" => {
+                "UPDATE" if prev == "KEY" && self.wb(i, 2) == "NO" && self.wb(i, 3) == "FOR" => {
                     self.row_lock()
                 }
                 "SHARE"
                     if prev == "FOR"
-                        || (prev == "KEY" && self.w(i - 2) == "FOR")
-                        || (prev == "IN" && self.w(i - 2) == "LOCK") =>
+                        || (prev == "KEY" && self.wb(i, 2) == "FOR")
+                        || (prev == "IN" && self.wb(i, 2) == "LOCK") =>
                 {
                     self.row_lock()
                 }
                 "UPDLOCK" | "XLOCK" | "TABLOCKX" if self.mssql() => self.row_lock(),
                 "UPDATE" if prev == "DO" || prev == "KEY" => self.req.need(&[P::Merge]),
-                "INTO" => self.into(i, &lead_word, &prev),
+                "INTO" => self.into(i, &lead_word, prev),
                 "IMMEDIATE" if prev == "EXECUTE" => {
                     self.dynamic();
                     return;
@@ -409,13 +456,15 @@ impl<'a> Statement<'a, '_> {
                 {
                     // `GRANT … WITH GRANT OPTION`, `ALTER TABLE … ALTER COLUMN` are the same
                     // statement; anything else starts a new one.
+                    // A statement that runs its query switches function checks back on; one
+                    // never switches them off.
                     match self.lead(i) {
-                        Some(Scan::Full) => {}
-                        Some(Scan::Ddl) => {}
+                        Some(Scan::Full) => ddl = false,
+                        Some(Scan::Ddl { .. }) => {}
                         None => return,
                     }
                 }
-                _ if !ddl && self.punct(i + 1, "(") => self.function(i, &prev),
+                _ if !ddl && self.punct(i + 1, "(") => self.function(i),
                 _ => {}
             }
             i += 1;
@@ -433,7 +482,7 @@ impl<'a> Statement<'a, '_> {
         }
         if !matches!(
             lead,
-            "SELECT" | "WITH" | "FROM" | "VALUES" | "DECLARE" | "IF" | "WHILE"
+            "SELECT" | "WITH" | "FROM" | "VALUES" | "TABLE" | "DECLARE" | "IF" | "WHILE"
         ) && !self.mssql()
         {
             return;
@@ -448,16 +497,34 @@ impl<'a> Statement<'a, '_> {
         }
     }
 
-    fn function(&mut self, i: usize, prev: &str) {
-        let name = self.w(i);
-        let bare = name.rsplit('.').next().unwrap_or(name).to_string();
+    /// DuckDB: a string literal at `i` that names a file to scan.
+    fn file_literal(&self, i: usize) -> bool {
+        let Some(t) = self.tokens.get(i) else {
+            return false;
+        };
+        t.kind == TokenKind::Literal
+            && !t.text.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+            && (matches!(self.wb(i, 1), "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE")
+                || i.checked_sub(1).is_some_and(|k| self.punct(k, ",")))
+    }
+
+    fn function(&mut self, i: usize) {
+        let Some(call) = crate::callee::call_at(self.tokens, i) else {
+            return;
+        };
+        let prev = self.wb(call.start, 1);
         if matches!(
             prev,
-            "INTO" | "TABLE" | "AS" | "REFERENCES" | "INDEX" | "KEY" | "VIEW"
-        ) || self.punct(i.wrapping_sub(1), "::")
+            "INTO" | "TABLE" | "AS" | "REFERENCES" | "INDEX" | "KEY" | "VIEW" | "USING"
+        ) || call
+            .start
+            .checked_sub(1)
+            .is_some_and(|k| self.punct(k, "::"))
         {
             return;
         }
+        let name = call.full();
+        let bare = call.bare();
         // A CTE header `x(a, b) AS (`.
         if let Some(close) = self.matching(i + 1)
             && self.w(close + 1) == "AS"
@@ -465,19 +532,26 @@ impl<'a> Statement<'a, '_> {
         {
             return;
         }
-        if let Some(powers) = special_function(self.engine, &bare, name) {
+        if let Some(powers) = special_function(self.engine, bare, &name) {
             match powers {
                 Special::Dynamic => self.dynamic(),
                 Special::Needs(p) => self.req.need(p),
             }
             return;
         }
-        if BUILTINS.binary_search(&bare.as_str()).is_ok() {
+        // A built-in only when unqualified or qualified by the engine's own schema: `app.upper`
+        // is a user function that happens to share the name.
+        let system = match call.parts.len() {
+            1 => true,
+            2 => SYSTEM_SCHEMAS.contains(&call.parts[0].as_str()),
+            _ => false,
+        };
+        if system && BUILTINS.binary_search(&bare).is_ok() {
             return;
         }
         self.req.need(&[P::ExecuteFunctions]);
-        if !self.req.functions.iter().any(|f| f == name) {
-            self.req.functions.push(name.to_string());
+        if !self.req.functions.contains(&name) {
+            self.req.functions.push(name);
         }
     }
 
@@ -488,7 +562,7 @@ impl<'a> Statement<'a, '_> {
                 match t.text {
                     "(" => depth += 1,
                     ")" => {
-                        depth -= 1;
+                        depth = depth.saturating_sub(1);
                         if depth == 0 {
                             return Some(j);
                         }
@@ -522,7 +596,7 @@ impl<'a> Statement<'a, '_> {
             match self.w(j) {
                 "OR" => {
                     replace = true;
-                    j += 2;
+                    j = (j + 2).min(self.tokens.len());
                 }
                 "TEMP" | "TEMPORARY" | "GLOBAL" | "LOCAL" | "UNIQUE" | "CLUSTERED"
                 | "NONCLUSTERED" | "EDITIONABLE" | "NONEDITIONABLE" | "FORCE" | "NOFORCE"
@@ -532,8 +606,10 @@ impl<'a> Statement<'a, '_> {
                 | "PROCEDURAL" => j += 1,
                 w if w.starts_with('`') || w.starts_with('@') => j += 1,
                 "" if self.punct(j, "=") || self.punct(j, "@") => j += 1,
-                "" if j < self.tokens.len()
-                    && self.tokens[j].kind == TokenKind::QuotedIdentifier =>
+                "" if self
+                    .tokens
+                    .get(j)
+                    .is_some_and(|t| t.kind == TokenKind::QuotedIdentifier) =>
                 {
                     j += 1
                 }
@@ -566,14 +642,53 @@ impl<'a> Statement<'a, '_> {
                 r.need(&[P::ServerConfig]);
                 None
             }
-            _ => Some(Scan::Ddl),
+            "TABLE" | "VIEW" => Some(Scan::Ddl {
+                query_at: self.query_after(j),
+            }),
+            "INDEX" => Some(Scan::Ddl {
+                query_at: self.index_expressions(j),
+            }),
+            _ => Some(Scan::Ddl { query_at: None }),
         }
+    }
+
+    /// The token where the query of `CREATE TABLE … AS`, a view or a materialized view starts:
+    /// the first top-level `AS` followed by a query. That query runs (now, or whenever the
+    /// view is read), so it is scanned like one.
+    fn query_after(&self, from: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for k in from..self.tokens.len() {
+            if self.punct(k, "(") {
+                depth += 1;
+            } else if self.punct(k, ")") {
+                depth = depth.saturating_sub(1);
+            } else if depth == 0
+                && self.w(k) == "AS"
+                && (self.punct(k + 1, "(")
+                    || matches!(
+                        self.w(k + 1),
+                        "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM"
+                    ))
+            {
+                return Some(k + 1);
+            }
+        }
+        None
+    }
+
+    /// The token where an index's key expressions start (after `ON table`): an expression
+    /// index runs its functions when it is built.
+    fn index_expressions(&self, from: usize) -> Option<usize> {
+        let on = (from..self.tokens.len()).find(|&k| self.w(k) == "ON")?;
+        let (_, after) = crate::callee::name_at(self.tokens, on + 1);
+        Some(after)
     }
 
     fn alter(&mut self, i: usize) -> Option<Scan> {
         let (j, _) = self.object(i);
         let obj = self.w(j);
-        let kill = self.words[j..]
+        let kill = self
+            .words_from(j)
             .iter()
             .any(|w| w == "KILL" || w == "DISCONNECT");
         let r = &mut *self.req;
@@ -608,7 +723,7 @@ impl<'a> Statement<'a, '_> {
                 r.need(&[P::Alter]);
                 // `ALTER TABLE … DROP COLUMN/CONSTRAINT/INDEX/PARTITION…` removes something and
                 // also needs DROP; `ALTER COLUMN … DROP DEFAULT/NOT NULL/IDENTITY` does not.
-                let drops = self.words[j..].iter().enumerate().any(|(k, w)| {
+                let drops = self.words_from(j).iter().enumerate().any(|(k, w)| {
                     w == "DROP"
                         && !matches!(
                             self.words.get(j + k + 1).map(String::as_str),
@@ -618,7 +733,7 @@ impl<'a> Statement<'a, '_> {
                 if drops {
                     self.req.need(&[P::Drop]);
                 }
-                Some(Scan::Ddl)
+                Some(Scan::Ddl { query_at: None })
             }
         }
     }
@@ -778,8 +893,10 @@ impl<'a> Statement<'a, '_> {
         if self.w(j).starts_with('@') && self.punct(j + 1, "=") {
             j += 2;
         }
-        let name = self.w(j).to_string();
-        let bare = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        let (parts, _) = crate::callee::name_at(self.tokens, j);
+        let bare = parts
+            .last()
+            .map_or(String::new(), |p| p.to_ascii_lowercase());
         if self.engine == McpEngine::SqlServer {
             if bare == "sp_executesql" {
                 self.dynamic();
@@ -789,7 +906,14 @@ impl<'a> Statement<'a, '_> {
                 self.req.need(&[P::ReadMetadata]);
                 return false;
             }
-            if bare == "sp_configure" && self.tokens[j..].iter().any(|t| t.text == ",") {
+            if bare == "sp_configure"
+                && self
+                    .tokens
+                    .get(j..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|t| t.text == ",")
+            {
                 self.req.need(&[P::ServerConfig, P::MsSpConfigure]);
             } else if bare == "sp_configure" {
                 self.req.need(&[P::ReadMetadata]);
@@ -824,18 +948,48 @@ impl<'a> Statement<'a, '_> {
         self.dynamic();
     }
 
+    /// SQL built from a string may do anything, engine-specific powers included.
     fn dynamic(&mut self) {
         self.req.dynamic = true;
-        self.req.powers = self.req.powers.union(McpPowers::GENERAL);
+        self.req.powers = self.req.powers.union(McpPowers::ALL);
     }
 }
 
 #[derive(Clone, Copy)]
 enum Scan {
     Full,
-    /// DDL: nested DROP/ALTER/CREATE belong to the statement, function calls are not run.
-    Ddl,
+    /// DDL: nested DROP/ALTER/CREATE belong to the statement and function calls in column
+    /// definitions are not run, up to `query_at`, where a query (or index expressions) starts
+    /// and is scanned in full.
+    Ddl {
+        query_at: Option<usize>,
+    },
 }
+
+/// Schemas whose functions are the engine's own: a built-in name qualified by one stays a
+/// built-in.
+const SYSTEM_SCHEMAS: &[&str] = &["PG_CATALOG", "SYS", "MAIN", "SYSIBM"];
+
+/// DuckDB: words that end a FROM list (a string literal after them is not a file scan).
+const FROM_LIST_ENDS: &[&str] = &[
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "OFFSET",
+    "QUALIFY",
+    "WINDOW",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "SELECT",
+    "ON",
+    "USING",
+    "RETURNING",
+    "SET",
+    "VALUES",
+];
 
 enum Special {
     Dynamic,

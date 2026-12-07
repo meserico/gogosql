@@ -180,9 +180,18 @@ pub const CHART_SERIES: [Color32; 8] = [
 /// The map background's attribution: dark text on a translucent white plate, readable over any
 /// tile whatever the theme.
 pub const MAP_ATTRIBUTION_TEXT: Color32 = hex(0x000000);
+/// Operator names written on the flame graph's bars, which are heat colours (light enough for
+/// dark text) in every theme.
+pub const FLAME_LABEL_TEXT: Color32 = hex(0x000000);
 pub const MAP_ATTRIBUTION_PLATE: Color32 = Color32::from_rgba_premultiplied(200, 200, 200, 200);
 /// The neutral tint that draws a texture (map tile, image) with its own colours.
 pub const TEXTURE_TINT: Color32 = Color32::WHITE;
+/// Text and glyphs on a filled danger or accent surface (a hovered danger button).
+pub const ON_DANGER: Color32 = Color32::WHITE;
+/// The dot of a chosen radio button, on the accent fill.
+pub const RADIO_DOT: Color32 = Color32::WHITE;
+/// The colour a connection starts with when the user turns its colour on.
+pub const DEFAULT_CONNECTION_COLOR: [u8; 3] = [0x4c, 0x8b, 0xf5];
 /// How many colours a work session can take.
 pub const SESSION_COLOR_COUNT: u8 = 8;
 /// The work-session colours on light surfaces: blue, teal, green, amber, orange, red, pink,

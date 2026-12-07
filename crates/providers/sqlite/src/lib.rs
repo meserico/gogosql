@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod ddl;
 pub mod dialect;
 pub mod driver;
+pub mod errors;
 pub mod plan;
 pub mod scripter;
 
@@ -58,6 +59,10 @@ impl SqliteProvider {
 }
 
 impl DatabaseProvider for SqliteProvider {
+    fn exception_translators(&self) -> Vec<Arc<dyn gogosql_abstractions::ExceptionTranslator>> {
+        vec![errors::translator()]
+    }
+
     fn id(&self) -> ProviderId {
         ProviderId::new(PROVIDER_KEY)
     }

@@ -37,6 +37,79 @@ impl Default for ExecutionOptions {
 pub struct ExecutionRequest {
     pub statements: Vec<StatementInfo>,
     pub options: ExecutionOptions,
+    /// Runs of consecutive statements executed more than once (SQLCMD `GO n`), in order and
+    /// not overlapping. Empty: every statement runs once. The statements are never copied.
+    pub repeats: Vec<StatementRepeat>,
+}
+
+/// `statements[first..first + count]` run `times` times in a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatementRepeat {
+    pub first: usize,
+    pub count: usize,
+    pub times: usize,
+}
+
+/// One execution in a request's run order: the statement and, for a repeated run, which pass
+/// (one-based) of how many.
+#[derive(Debug, Clone, Copy)]
+pub struct PlannedRun<'a> {
+    pub statement: &'a StatementInfo,
+    pub pass: usize,
+    pub passes: usize,
+}
+
+impl ExecutionRequest {
+    /// A request whose statements each run once.
+    pub fn new(statements: Vec<StatementInfo>, options: ExecutionOptions) -> Self {
+        Self {
+            statements,
+            options,
+            repeats: Vec::new(),
+        }
+    }
+
+    /// How many executions [`ExecutionRequest::runs`] yields.
+    pub fn run_count(&self) -> usize {
+        let extra: usize = self
+            .repeats
+            .iter()
+            .map(|r| r.count.saturating_mul(r.times.saturating_sub(1)))
+            .fold(0, usize::saturating_add);
+        self.statements.len().saturating_add(extra)
+    }
+
+    /// **Iterator** (GoF): the executions in order, repeated runs expanded lazily.
+    pub fn runs(&self) -> impl Iterator<Item = PlannedRun<'_>> + '_ {
+        let mut segments: Vec<(usize, usize, usize)> =
+            Vec::with_capacity(self.repeats.len() * 2 + 1);
+        let mut at = 0;
+        for r in &self.repeats {
+            let first = r.first.clamp(at, self.statements.len());
+            let end = first.saturating_add(r.count).min(self.statements.len());
+            if first > at {
+                segments.push((at, first, 1));
+            }
+            if end > first {
+                segments.push((first, end, r.times.max(1)));
+            }
+            at = end.max(at);
+        }
+        if at < self.statements.len() {
+            segments.push((at, self.statements.len(), 1));
+        }
+        segments.into_iter().flat_map(move |(start, end, passes)| {
+            (1..=passes).flat_map(move |pass| {
+                self.statements[start..end]
+                    .iter()
+                    .map(move |statement| PlannedRun {
+                        statement,
+                        pass,
+                        passes,
+                    })
+            })
+        })
+    }
 }
 
 /// What a statement does, decided from its words, never from what the driver returned.

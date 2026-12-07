@@ -279,3 +279,32 @@ fn ime_composition_commits_once_and_undoes_as_one() {
         "the composition undoes as one edit"
     );
 }
+
+#[test]
+fn an_unchanged_text_reuses_its_layout_and_an_edit_or_undo_lays_out_again() {
+    let mut h = harness("select 1 from t");
+    settle(&mut h);
+    let revision = h.state().revision();
+    let first = h.state().view().laid_out_galley().expect("laid out");
+    settle(&mut h);
+    let again = h.state().view().laid_out_galley().expect("laid out");
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &again),
+        "frames without a change reuse the galley"
+    );
+    assert_eq!(h.state().revision(), revision, "no change, same revision");
+
+    type_text(&mut h, "x");
+    let typed = h.state().view().laid_out_galley().expect("laid out");
+    assert_ne!(h.state().revision(), revision);
+    assert!(!std::sync::Arc::ptr_eq(&first, &typed));
+    assert!(typed.text().contains('x'));
+
+    key(&mut h, Modifiers::COMMAND, Key::Z);
+    let undone = h.state().view().laid_out_galley().expect("laid out");
+    assert_eq!(h.state().text(), "select 1 from t");
+    assert!(
+        !undone.text().contains('x'),
+        "undo, made in place, lays out again"
+    );
+}

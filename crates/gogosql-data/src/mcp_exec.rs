@@ -153,7 +153,7 @@ pub fn run(
     };
     let statements = session.dialect().split(sql);
     let name = session.descriptor().display_name.clone();
-    session.with_connection_cancellable(cancel, |conn| {
+    let work = |conn: &mut dyn DriverConnection| {
         if odbc_read_only {
             let honoured = conn.set_read_only(true).ok().flatten().unwrap_or(false);
             if let Ok(mut m) = odbc_reports().lock() {
@@ -188,7 +188,34 @@ pub fn run(
             }
         }
         outcome.map(|()| out)
-    })
+    };
+    // Reads leave the user's cursors alone; anything else may write, so they close first.
+    if read {
+        session.with_read_connection(cancel, work)
+    } else {
+        session.with_connection_cancellable(cancel, work)
+    }
+}
+
+/// Opens a private connection of the session for a long read (an export) that must not write:
+/// a read-only transaction is opened on it (on ODBC the driver's read-only mode is asked for).
+/// Nothing is ever committed on it: the transaction ends with the connection.
+pub fn open_read_only(
+    session: &Session,
+    req: &Requirement,
+    cancel: &CancellationToken,
+) -> GgsResult<Box<dyn DriverConnection>> {
+    let engine = engine_of(session);
+    let mut conn = session.open_private_connection(cancel)?;
+    if engine == McpEngine::Oracle && !req.functions.is_empty() {
+        refuse_autonomous(conn.as_mut(), &req.functions)?;
+    }
+    if let Some((open, _)) = read_only_wrapper(engine) {
+        conn.run(open, &[], &CommandOptions::default(), cancel)?;
+    } else if engine == McpEngine::Odbc {
+        let _ = conn.set_read_only(true);
+    }
+    Ok(conn)
 }
 
 /// Refuses an Oracle function (or the package it lives in) declared with

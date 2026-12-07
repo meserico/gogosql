@@ -618,6 +618,32 @@ impl Session {
         outcome
     }
 
+    /// Like [`Session::with_connection_cancellable`], for work that only reads (statements a
+    /// classifier accepted as reads, run inside a read-only transaction): the user's open
+    /// cursors stay open unless they live in a transaction the read would end.
+    pub fn with_read_connection<R>(
+        &self,
+        cancel: &CancellationToken,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        self.reopen_if_lost(cancel)?;
+        let mut gate = self.enter(cancel)?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        if self.cursor_transaction.load(Ordering::SeqCst) {
+            let dialect = self.dialect();
+            self.close_all_cursors(conn.as_mut(), dialect.as_ref());
+        }
+        let registration = self.register_cancel(cancel);
+        let outcome = work(conn.as_mut());
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
+        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.check_alive(&mut gate);
+        }
+        outcome
+    }
+
     fn register_cancel(&self, cancel: &CancellationToken) -> Option<u64> {
         let handle = self.running_cancel.lock().clone()?;
         Some(cancel.on_cancel(move || handle()))
@@ -770,9 +796,40 @@ impl Session {
         cancel: &CancellationToken,
         on_result: &mut dyn FnMut(StatementResult),
     ) -> GgsResult<bool> {
-        let total = request.statements.len();
+        conn.script_started();
+        let mut stopped_early = true;
+        let outcome = self.run_statements(
+            conn,
+            dialect,
+            request,
+            context,
+            cancel,
+            on_result,
+            &mut stopped_early,
+        );
+        conn.script_finished(stopped_early || outcome.is_err());
+        outcome
+    }
+
+    /// The statements of [`Session::run_batch`] in order; `stopped_early` is cleared once the
+    /// last one has run (whatever its outcome) or every failure was passed over.
+    #[allow(clippy::too_many_arguments)]
+    fn run_statements(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        request: &ExecutionRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(StatementResult),
+        stopped_early: &mut bool,
+    ) -> GgsResult<bool> {
+        // `GO n` repeats come from the request's plan: each pass runs the same statements, with
+        // stop-on-error and cancel honoured between passes as between statements.
+        let total = request.run_count();
         let mut any_failed = false;
-        for (index, statement) in request.statements.iter().enumerate() {
+        for (index, run) in request.runs().enumerate() {
+            let statement = run.statement;
             cancel.check()?;
             context.report_fraction(
                 index as f64 / total as f64,
@@ -792,11 +849,12 @@ impl Session {
             } else {
                 any_failed = true;
                 // A dead connection cannot run the next statement either.
-                if request.options.stop_on_error || !conn.is_alive() {
+                if !last && (request.options.stop_on_error || !conn.is_alive()) {
                     return Ok(true);
                 }
             }
         }
+        *stopped_early = false;
         context.report_fraction(1.0, None, &[]);
         Ok(any_failed)
     }

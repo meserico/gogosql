@@ -158,16 +158,29 @@ pub fn saved_query_entries(dir: &std::path::Path) -> Vec<(String, std::path::Pat
         .map(|path| {
             let relative = path.strip_prefix(dir).unwrap_or(&path).with_extension("");
             let mut name = relative.to_string_lossy().replace('\\', "/");
-            if let Some(keyword) = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| crate::workbench::shared::keyword_of(&text))
-            {
+            if let Some(keyword) = keyword_of_file(&path) {
                 name.push_str(&format!(" ({keyword})"));
             }
             (name, path)
         })
         .collect()
 }
+
+/// The `-- keyword:` of a saved query, read from its first lines only: a large file is
+/// never read whole.
+fn keyword_of_file(path: &std::path::Path) -> Option<String> {
+    use std::io::BufRead;
+    let file = std::fs::File::open(path).ok()?;
+    let head: Vec<String> = std::io::BufReader::new(file)
+        .lines()
+        .take(KEYWORD_LINES)
+        .map_while(Result::ok)
+        .collect();
+    crate::workbench::shared::keyword_of(&head.join("\n"))
+}
+
+/// How many leading lines may hold the keyword (as `workbench::shared::keyword_of` scans).
+const KEYWORD_LINES: usize = 5;
 
 impl Palette {
     pub fn new(state: &AppState, documents: Vec<(DocumentId, String)>) -> Self {
@@ -440,5 +453,25 @@ mod tests {
     fn fuzzy_prefers_contiguous_matches() {
         assert!(fuzzy_score("cust", "customers") > fuzzy_score("cust", "c_u_s_t"));
         assert!(fuzzy_score("xyz", "customers").is_none());
+    }
+}
+
+#[cfg(test)]
+mod keyword_tests {
+    use super::*;
+
+    #[test]
+    fn keyword_is_read_from_the_first_lines_only() {
+        let dir = std::env::temp_dir().join(format!("ggs-kw-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with = dir.join("a.sql");
+        std::fs::write(&with, "-- note\n-- keyword: daily\nSELECT 1;\n").unwrap();
+        let late = dir.join("b.sql");
+        std::fs::write(&late, "\n\n\n\n\n\n-- keyword: late\nSELECT 1;\n").unwrap();
+        assert_eq!(keyword_of_file(&with).as_deref(), Some("daily"));
+        assert_eq!(keyword_of_file(&late), None);
+        let entries = saved_query_entries(&dir);
+        assert!(entries.iter().any(|(name, _)| name == "a (daily)"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

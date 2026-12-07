@@ -281,7 +281,10 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
         && let (Some(session), Some(connection)) = (&context.session, &connection)
     {
         match consent(state, plugin, connection) {
-            Some(true) => query = Some(Ok(query_fn(session.clone()))),
+            Some(true) => {
+                let rules = crate::workspace::safety::rules(state, session.descriptor());
+                query = Some(Ok(query_fn(session.clone(), rules.block_scripts)));
+            }
             Some(false) => query = Some(Err(())),
             None => {
                 ask_consent(state, &manifest, session, entry);
@@ -390,7 +393,7 @@ fn start_export(
         return;
     };
     let grid: Option<serde_json::Value> = grid.and_then(|g| serde_json::from_str(g).ok());
-    let Some(grid) = grid.filter(|_| manifest.has(Permission::GridRead)) else {
+    let Some(mut grid) = grid.filter(|_| manifest.has(Permission::GridRead)) else {
         state.notify_simple(
             NotificationSeverity::Warning,
             "Plugins_Failed",
@@ -407,8 +410,8 @@ fn start_export(
                 .collect()
         })
         .unwrap_or_default();
-    let rows = match &grid["rows"] {
-        serde_json::Value::Array(rows) => rows.clone(),
+    let rows = match grid["rows"].take() {
+        serde_json::Value::Array(rows) => rows,
         _ => Vec::new(),
     };
     let limit = with_store(state, |s| {
@@ -693,16 +696,53 @@ fn show_dialogs(state: &mut AppState, ctx: &egui::Context, runtime: &mut Runtime
     }
 }
 
-fn query_fn(session: Arc<Session>) -> gogosql_plugins::QueryFn {
-    Box::new(move |sql: &str| {
-        session
-            .with_connection(|c| c.query(sql, &[]))
-            .map(|(columns, rows)| {
-                let names: Vec<String> = columns.into_iter().map(|c| c.name).collect();
-                table_json(&names, &rows)
-            })
-            .map_err(|e| e.to_string())
-    })
+/// What a plugin may run: reads only, whatever the connection allows, so a read-only connection
+/// or a buggy or hostile plugin update can never write.
+fn plugin_grant() -> gogosql_data::mcp_exec::McpGrant {
+    gogosql_data::mcp_exec::McpGrant {
+        powers: gogosql_abstractions::McpMode::ReadOnly.preset(),
+        allow_procedures: false,
+    }
+}
+
+/// Runs one query of a plugin through the guarded path the MCP server uses: the SQL is
+/// classified with the session's dialect, anything but a read is refused, and the read runs in a
+/// read-only transaction that is rolled back, at most [`ROW_LIMIT`] rows fetched. The user's
+/// open result cursors are left alone. `block_scripts` is the connection's safety rule: a
+/// script of several statements is refused. A **Proxy** (GoF) in front of the session.
+pub(crate) fn run_plugin_query(
+    session: &Session,
+    sql: &str,
+    block_scripts: bool,
+) -> Result<String, String> {
+    if block_scripts && session.dialect().split(sql).len() > 1 {
+        return Err(tf_strings(
+            "Safety_BlockedScripts",
+            std::slice::from_ref(&session.descriptor().display_name),
+        ));
+    }
+    let results = gogosql_data::mcp_exec::run_checked(
+        session,
+        sql,
+        plugin_grant(),
+        ROW_LIMIT,
+        &gogosql_abstractions::CancellationToken::new(),
+        crate::workspace::mcp_tools::power_name,
+    )?;
+    let (columns, rows) = results
+        .into_iter()
+        .rev()
+        .find_map(|r| match r {
+            gogosql_data::DriverResult::Rows { columns, rows, .. } => Some((columns, rows)),
+            gogosql_data::DriverResult::Affected(_) => None,
+        })
+        .unwrap_or_default();
+    let names: Vec<String> = columns.into_iter().map(|c| c.name).collect();
+    Ok(table_json(&names, &rows))
+}
+
+fn query_fn(session: Arc<Session>, block_scripts: bool) -> gogosql_plugins::QueryFn {
+    Box::new(move |sql: &str| run_plugin_query(&session, sql, block_scripts))
 }
 
 fn ask_consent(state: &mut AppState, manifest: &Manifest, session: &Arc<Session>, entry: Entry) {
@@ -992,6 +1032,40 @@ fn intern(text: &str) -> &'static str {
     leaked
 }
 
+/// The one-element extension list of a format, leaked once per distinct extension.
+fn intern_extension(ext: &str) -> &'static [&'static str] {
+    static LISTS: Mutex<Vec<&'static [&'static str]>> = Mutex::new(Vec::new());
+    let mut lists = LISTS.lock();
+    if let Some(l) = lists.iter().find(|l| l[0] == ext) {
+        return l;
+    }
+    let leaked: &'static [&'static str] = Box::leak(Box::new([intern(ext)]));
+    lists.push(leaked);
+    leaked
+}
+
+/// A plugin's module and whether it streams, read once per file version: opening the export
+/// wizard again does not read every plugin from disk again.
+fn cached_wasm(path: &std::path::Path) -> Option<(Arc<Vec<u8>>, bool)> {
+    type Entry = (
+        std::path::PathBuf,
+        Option<std::time::SystemTime>,
+        Arc<Vec<u8>>,
+        bool,
+    );
+    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let mut cache = CACHE.lock();
+    if let Some(e) = cache.iter().find(|e| e.0 == path && e.1 == modified) {
+        return Some((e.2.clone(), e.3));
+    }
+    let wasm = Arc::new(std::fs::read(path).ok()?);
+    let streaming = gogosql_plugins::host::supports_streaming(&wasm);
+    cache.retain(|e| e.0 != path);
+    cache.push((path.to_path_buf(), modified, wasm.clone(), streaming));
+    Some((wasm, streaming))
+}
+
 /// The id an export format of a plugin has in the export wizard.
 pub fn format_id(plugin: &str, format: &str) -> String {
     format!("plugin:{plugin}:{format}")
@@ -1024,14 +1098,12 @@ pub fn export_formats(state: &AppState) -> Vec<Arc<dyn gogosql_transfer::format:
             if !m.has(Permission::Export) || m.export_formats.is_empty() {
                 continue;
             }
-            let Ok(wasm) = std::fs::read(&p.path) else {
+            let Some((wasm, streaming)) = cached_wasm(&p.path) else {
                 continue;
             };
-            let streaming = gogosql_plugins::host::supports_streaming(&wasm);
-            let wasm = Arc::new(wasm);
             for f in &m.export_formats {
                 let ext = format!(".{}", f.extension.trim_start_matches('.'));
-                let extensions: &'static [&'static str] = Box::leak(Box::new([intern(&ext)]));
+                let extensions = intern_extension(&ext);
                 out.push(Arc::new(PluginFormat {
                     id: format_id(&m.id, &f.id),
                     title: intern(&format!("{} ({})", f.title, m.name)),
@@ -1226,6 +1298,49 @@ mod tests {
         assert_eq!(v["columns"][1], "b");
         assert_eq!(v["rows"][0][0], "1");
         assert!(v["rows"][0][1].is_null());
+    }
+
+    fn sqlite(dir: &std::path::Path, read_only: bool) -> Arc<Session> {
+        use gogosql_abstractions::{CancellationToken, ConnectionDescriptor, ProviderId};
+        let provider = gogosql_providers::all()
+            .into_iter()
+            .find(|p| p.id() == ProviderId::new("sqlite"))
+            .expect("sqlite provider");
+        let descriptor = ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "ro".into(),
+            provider_id: provider.id(),
+            parameters: [(
+                "DataSource".to_string(),
+                dir.join("p.db").display().to_string(),
+            )]
+            .into(),
+            environment: Default::default(),
+            is_read_only: read_only,
+        };
+        let s = Arc::new(Session::new(provider, descriptor));
+        s.open(&CancellationToken::none()).expect("open");
+        s
+    }
+
+    #[test]
+    fn plugin_queries_only_read_and_respect_the_script_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = sqlite(dir.path(), false);
+        setup
+            .with_connection(|c| {
+                c.execute("CREATE TABLE orders (id INTEGER)", &[])?;
+                c.execute("INSERT INTO orders VALUES (1), (2)", &[])
+            })
+            .unwrap();
+        drop(setup);
+        let s = sqlite(dir.path(), true);
+        assert!(run_plugin_query(&s, "DROP TABLE orders", false).is_err());
+        assert!(run_plugin_query(&s, "DELETE FROM orders", false).is_err());
+        let json = run_plugin_query(&s, "SELECT count(*) AS n FROM orders", false).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["rows"][0][0], "2");
+        assert!(run_plugin_query(&s, "SELECT 1; SELECT 2", true).is_err());
     }
 
     #[test]

@@ -28,8 +28,22 @@ impl Lines {
         }
     }
 
+    /// The lines of `text`, in one pass and without collecting its chars.
     pub fn of(text: &str) -> Self {
-        Self::new(&text.chars().collect::<Vec<_>>())
+        let mut starts = vec![0];
+        let mut len = 0;
+        for (i, c) in text.chars().enumerate() {
+            if c == '\n' {
+                starts.push(i + 1);
+            }
+            len = i + 1;
+        }
+        Self { starts, len }
+    }
+
+    /// The number of chars of the text.
+    pub fn char_count(&self) -> usize {
+        self.len
     }
 
     pub fn count(&self) -> usize {
@@ -65,22 +79,40 @@ impl Lines {
 /// Replaces char ranges (sorted, not overlapping) with new text. Returns the new text and, for
 /// each edit, the offset right after what it inserted.
 pub fn apply(text: &str, edits: &[(usize, usize, String)]) -> (String, Vec<usize>) {
-    let chars: Vec<char> = text.chars().collect();
+    // One walk over the text, char offsets turned into byte offsets on the way: no copy of
+    // the buffer as chars.
     let mut out = String::with_capacity(text.len());
     let mut ends = Vec::with_capacity(edits.len());
-    let mut at = 0usize;
+    let mut walk = text
+        .char_indices()
+        .map(|(b, _)| b)
+        .chain(std::iter::once(text.len()))
+        .skip(1);
+    // (char offset, byte offset) of the walk; it stops at the end of the text.
+    let mut cursor = (0usize, 0usize);
+    let mut seek = |target: usize| -> (usize, usize) {
+        while cursor.0 < target {
+            match walk.next() {
+                Some(b) => cursor = (cursor.0 + 1, b),
+                None => break,
+            }
+        }
+        cursor
+    };
+    let (mut at, mut at_byte) = (0usize, 0usize);
     let mut out_len = 0usize;
     for (start, end, insert) in edits {
-        let start = (*start).clamp(at, chars.len());
-        let end = (*end).clamp(start, chars.len());
-        out.extend(&chars[at..start]);
+        // Clamped like the offsets: never before the last edit, never past the end.
+        let (start, start_byte) = seek((*start).max(at));
+        let (end, end_byte) = seek((*end).max(start));
+        out.push_str(&text[at_byte..start_byte]);
         out_len += start - at;
         out.push_str(insert);
         out_len += insert.chars().count();
         ends.push(out_len);
-        at = end;
+        (at, at_byte) = (end, end_byte);
     }
-    out.extend(&chars[at..]);
+    out.push_str(&text[at_byte..]);
     (out, ends)
 }
 
@@ -672,6 +704,18 @@ mod tests {
 
     fn chars(s: &str) -> Vec<char> {
         s.chars().collect()
+    }
+
+    #[test]
+    fn apply_works_on_char_offsets_and_clamps_them() {
+        let (out, ends) = apply(
+            "àé日x",
+            &[(1, 2, "E".into()), (3, 3, "!".into()), (9, 12, "z".into())],
+        );
+        assert_eq!(out, "àE日!xz");
+        assert_eq!(ends, vec![2, 4, 6]);
+        let (out, ends) = apply("", &[(0, 5, "a".into())]);
+        assert_eq!((out.as_str(), ends), ("a", vec![1]));
     }
 
     #[test]

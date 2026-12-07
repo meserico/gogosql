@@ -324,7 +324,7 @@ impl Widget for IconButton<'_> {
                     fill.gamma_multiply(lit),
                 );
                 if self.danger && hovered {
-                    fg = Color32::WHITE;
+                    fg = theme::ON_DANGER;
                 } else if self.selected {
                     fg = p.accent;
                 }
@@ -412,6 +412,17 @@ pub fn section_header(ui: &mut Ui, text: impl Into<String>) -> Response {
 pub fn hint(ui: &mut Ui, text: impl Into<String>) -> Response {
     let p = Palette::of(ui.ctx());
     ui.add(egui::Label::new(RichText::new(text.into()).size(11.0).color(p.muted)).wrap())
+}
+
+/// Outlines a field whose value is not valid in the danger colour, over its own frame.
+pub fn invalid_outline(ui: &Ui, field: &Response) {
+    let p = Palette::of(ui.ctx());
+    ui.painter().rect_stroke(
+        field.rect,
+        CornerRadius::same(theme::CONTROL_RADIUS),
+        egui::Stroke::new(1.5, p.danger),
+        egui::StrokeKind::Inside,
+    );
 }
 
 /// `TextBlock.FieldError`.
@@ -528,8 +539,21 @@ pub fn row_fill(ui: &Ui, response: &Response, selected: bool) -> Color32 {
 
 /// A selectable row with a hover highlight, used by lists of saved connections and history.
 pub fn list_row(ui: &mut Ui, selected: bool, height: f32, add: impl FnOnce(&mut Ui)) -> Response {
+    list_row_sensing(ui, selected, height, Sense::click(), add)
+}
+
+/// [`list_row`] with its own sense, for a row that is also dragged. The row's sense is
+/// registered before its contents, so the buttons inside stay on top of it for the pointer (a
+/// second widget laid over the row afterwards would take their hover and clicks).
+pub fn list_row_sensing(
+    ui: &mut Ui,
+    selected: bool,
+    height: f32,
+    sense: Sense,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
     let width = ui.available_width();
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
     let fill = row_fill(ui, &response, selected);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(theme::CONTROL_RADIUS), fill);
@@ -586,7 +610,11 @@ pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response 
         diameter + 8.0 + galley.size().x,
         diameter.max(galley.size().y) + 4.0,
     );
+    let name = galley.text().to_string();
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, name.clone())
+    });
     if ui.is_rect_visible(rect) {
         let center = Pos2::new(rect.left() + diameter / 2.0, rect.center().y);
         let hovered = response.hovered() && enabled;
@@ -597,7 +625,7 @@ pub fn radio(ui: &mut Ui, selected: bool, label: impl Into<String>) -> Response 
             ui.painter().circle_filled(
                 center,
                 diameter / 5.0,
-                Color32::WHITE.gamma_multiply(alpha),
+                theme::RADIO_DOT.gamma_multiply(alpha),
             );
         } else {
             ui.painter().circle(

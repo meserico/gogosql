@@ -1,18 +1,29 @@
 //! The value viewer: one cell in full, as text, pretty-printed JSON when it parses as JSON, or a
 //! hex dump for binary — what a grid cell cannot show.
+//!
+//! Everything the modes show is prepared on a background thread (the JSON parsed once, the XML
+//! re-indented, the hex dump), and what a mode shows is capped: Copy and Save to file always
+//! take the whole value.
 
+use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::overlays::{Overlay, OverlayResult};
 use crate::state::AppState;
+use crate::tasks::Pending;
 use crate::theme::Palette;
 use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
 use gogosql_abstractions::Value;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError};
+
+/// The most characters the text modes show; the rest is reached through Copy or Save to file.
+pub const MAX_SHOWN_CHARS: usize = 1 << 20;
 
 /// **State** (GoF): an image cell decodes on a background thread, then shows as a texture.
 enum ImageState {
-    Decoding(std::sync::mpsc::Receiver<Option<egui::ColorImage>>),
+    Decoding(Receiver<Option<egui::ColorImage>>),
     Ready(egui::TextureHandle),
     /// Not decodable, or larger than the viewer's limits.
     Failed,
@@ -20,12 +31,18 @@ enum ImageState {
 
 impl ImageState {
     /// Starts decoding when the bytes start like an image (only the header is read here).
-    fn start(bytes: &[u8]) -> Option<Self> {
+    fn start(value: &Arc<Value>) -> Option<Self> {
+        let Value::Bytes(bytes) = value.as_ref() else {
+            return None;
+        };
         image::guess_format(bytes).ok()?;
-        let bytes = bytes.to_vec();
+        // The thread shares the value: the blob is never copied.
+        let value = value.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(super::file_io::decode_image(&bytes));
+            if let Value::Bytes(bytes) = value.as_ref() {
+                let _ = tx.send(super::file_io::decode_image(bytes));
+            }
         });
         Some(Self::Decoding(rx))
     }
@@ -42,50 +59,109 @@ enum Mode {
     Geometry,
 }
 
-pub struct ValueViewer {
-    column: String,
-    type_name: String,
-    value: Value,
-    mode: Mode,
+/// What the modes show, built off the interface thread.
+#[derive(Default)]
+struct Prepared {
+    /// The value as text, cut at [`MAX_SHOWN_CHARS`].
     text: String,
+    /// Some mode's text was cut.
+    text_cut: bool,
+    /// Characters of a text value.
+    chars: usize,
     json: Option<String>,
-    hex: Option<String>,
     tree: Option<serde_json::Value>,
-    tree_search: String,
+    hex: Option<String>,
     xml: Option<String>,
-    image: Option<ImageState>,
     geometry: Option<super::geometry::Geometry>,
 }
 
-impl ValueViewer {
-    pub fn new(column: String, type_name: String, value: Value) -> Self {
-        let text = super::copy::full_text(&value).unwrap_or_default();
-        let json = pretty_json(&value);
-        let hex = match &value {
+/// `text` cut at `max` characters, and whether it was cut.
+fn cap(text: String, max: usize) -> (String, bool) {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => (text[..at].to_string(), true),
+        None => (text, false),
+    }
+}
+
+impl Prepared {
+    fn build(value: &Value, type_name: &str) -> Self {
+        let blob_cut = matches!(value, Value::Bytes(b) if b.len() > MAX_SHOWN_CHARS / 2);
+        let mut cut = blob_cut;
+        let mut capped = |text: String| {
+            let (text, was_cut) = cap(text, MAX_SHOWN_CHARS);
+            cut |= was_cut;
+            text
+        };
+        let text = match value {
+            // Only the bytes that fit are written as hex, never the whole blob.
+            Value::Bytes(b) if blob_cut => {
+                let shown = Value::Bytes(b[..MAX_SHOWN_CHARS / 2].to_vec());
+                super::copy::full_text(&shown).unwrap_or_default()
+            }
+            v => capped(super::copy::full_text(v).unwrap_or_default()),
+        };
+        let tree = parse_json(value);
+        let json = tree
+            .as_ref()
+            .and_then(|t| serde_json::to_string_pretty(t).ok())
+            .map(&mut capped);
+        let xml = match value {
+            Value::Text(s) => pretty_xml(s).map(&mut capped),
+            _ => None,
+        };
+        let hex = match value {
             Value::Bytes(b) => Some(hex_dump(b)),
             Value::Text(s) if !s.is_empty() => Some(hex_dump(s.as_bytes())),
             _ => None,
         };
-        let tree = match &value {
-            Value::Text(s) if json.is_some() => serde_json::from_str(s).ok(),
-            _ => None,
+        let chars = match value {
+            Value::Text(s) => s.chars().count(),
+            _ => 0,
         };
-        let xml = match &value {
-            Value::Text(s) => pretty_xml(s),
-            _ => None,
-        };
-        let image = match &value {
-            Value::Bytes(b) => ImageState::start(b),
-            _ => None,
-        };
-        let geometry = super::geometry::decode(&value, &type_name);
+        Self {
+            text,
+            text_cut: cut,
+            chars,
+            json,
+            tree,
+            hex,
+            xml,
+            geometry: super::geometry::decode(value, type_name),
+        }
+    }
+}
+
+pub struct ValueViewer {
+    column: String,
+    type_name: String,
+    value: Arc<Value>,
+    mode: Mode,
+    preparing: Option<Receiver<Prepared>>,
+    prepared: Prepared,
+    tree_search: String,
+    image: Option<ImageState>,
+    /// The map settings, read once when the geometry is first shown (not every frame).
+    map_prefs: Option<crate::workbench::prefs::Prefs>,
+    save_dialog: Option<PendingDialog>,
+    saving: Option<Pending<std::path::PathBuf>>,
+    message: Option<String>,
+}
+
+impl ValueViewer {
+    pub fn new(column: String, type_name: String, value: Value) -> Self {
+        let value = Arc::new(value);
+        let image = ImageState::start(&value);
+        let (tx, rx) = std::sync::mpsc::channel();
+        {
+            let value = value.clone();
+            let type_name = type_name.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(Prepared::build(&value, &type_name));
+            });
+        }
         let mode = if image.is_some() {
             Mode::Image
-        } else if geometry.is_some() {
-            Mode::Geometry
-        } else if json.is_some() {
-            Mode::Json
-        } else if matches!(value, Value::Bytes(_)) {
+        } else if matches!(value.as_ref(), Value::Bytes(_)) {
             Mode::Hex
         } else {
             Mode::Text
@@ -95,37 +171,97 @@ impl ValueViewer {
             type_name,
             value,
             mode,
-            text,
-            json,
-            hex,
-            tree,
+            preparing: Some(rx),
+            prepared: Prepared::default(),
             tree_search: String::new(),
-            xml,
             image,
-            geometry,
+            map_prefs: None,
+            save_dialog: None,
+            saving: None,
+            message: None,
+        }
+    }
+
+    /// Takes the prepared modes once the thread is done, and picks the best one to show.
+    fn poll_prepared(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.preparing else { return };
+        match rx.try_recv() {
+            Ok(prepared) => {
+                self.prepared = prepared;
+                self.preparing = None;
+                if self.image.is_none() {
+                    if self.prepared.geometry.is_some() {
+                        self.mode = Mode::Geometry;
+                    } else if self.prepared.json.is_some() {
+                        self.mode = Mode::Json;
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Err(TryRecvError::Disconnected) => self.preparing = None,
         }
     }
 
     fn current(&self) -> &str {
+        let p = &self.prepared;
         match self.mode {
-            Mode::Text => &self.text,
-            Mode::Json => self.json.as_deref().unwrap_or(&self.text),
-            Mode::Hex => self.hex.as_deref().unwrap_or(&self.text),
-            Mode::Xml => self.xml.as_deref().unwrap_or(&self.text),
-            Mode::Tree | Mode::Image | Mode::Geometry => self.json.as_deref().unwrap_or(&self.text),
+            Mode::Text => &p.text,
+            Mode::Json => p.json.as_deref().unwrap_or(&p.text),
+            Mode::Hex => p.hex.as_deref().unwrap_or(&p.text),
+            Mode::Xml => p.xml.as_deref().unwrap_or(&p.text),
+            Mode::Tree | Mode::Image | Mode::Geometry => p.json.as_deref().unwrap_or(&p.text),
+        }
+    }
+
+    /// The whole value for Copy: the mode's text unless it was cut, the full value then.
+    fn full_current(&self) -> String {
+        if self.prepared.text_cut || self.mode == Mode::Hex {
+            super::copy::full_text(&self.value).unwrap_or_default()
+        } else {
+            self.current().to_string()
+        }
+    }
+
+    /// Save to file: asks for a path, then writes the whole value on a background task.
+    fn poll_save(&mut self, state: &AppState) {
+        if let Some(dialog) = &self.save_dialog
+            && let Some(answer) = dialog.poll()
+        {
+            self.save_dialog = None;
+            if let Some(path) = answer {
+                let value = self.value.clone();
+                self.saving = Some(super::file_io::spawn_write_with(state, path, move || {
+                    Ok(match value.as_ref() {
+                        Value::Bytes(b) => b.clone(),
+                        v => super::copy::full_text(v).unwrap_or_default().into_bytes(),
+                    })
+                }));
+            }
+        }
+        if let Some(outcome) = crate::tasks::take_finished(&mut self.saving) {
+            self.message = Some(match outcome {
+                Ok(path) => tf("Grid_FileSaved", &[&path.display()]),
+                Err(e) => super::file_io::error_text(&e),
+            });
         }
     }
 }
 
-/// The value pretty-printed when it is a JSON object or array.
-pub fn pretty_json(value: &Value) -> Option<String> {
+/// The value parsed as JSON when it is a JSON object or array.
+fn parse_json(value: &Value) -> Option<serde_json::Value> {
     let Value::Text(s) = value else { return None };
     let trimmed = s.trim_start();
     if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
         return None;
     }
-    let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
-    serde_json::to_string_pretty(&parsed).ok()
+    serde_json::from_str(s).ok()
+}
+
+/// The value pretty-printed when it is a JSON object or array.
+pub fn pretty_json(value: &Value) -> Option<String> {
+    serde_json::to_string_pretty(&parse_json(value)?).ok()
 }
 
 /// A classic 16-bytes-per-line hex dump with the printable characters beside it.
@@ -158,18 +294,25 @@ impl Overlay for ValueViewer {
         720.0
     }
 
-    fn ui(&mut self, ui: &mut Ui, _state: &mut AppState) -> OverlayResult {
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
+        self.poll_prepared(ui.ctx());
+        self.poll_save(state);
+        if self.saving.is_some() || self.save_dialog.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
         ui.label(
             RichText::new(&self.column)
                 .size(18.0)
                 .family(crate::theme::semibold_family()),
         );
-        let length = match &self.value {
+        let length = match self.value.as_ref() {
             Value::Bytes(b) => tf("Grid_ValueBytes", &[&b.len()]),
             Value::Null => t("Results_NullValue"),
-            _ => tf("Grid_ValueChars", &[&self.text.chars().count()]),
+            Value::Text(_) => tf("Grid_ValueChars", &[&self.prepared.chars]),
+            _ => tf("Grid_ValueChars", &[&self.prepared.text.chars().count()]),
         };
         ui.label(
             RichText::new(format!("{} · {length}", self.type_name))
@@ -183,21 +326,21 @@ impl Overlay for ValueViewer {
                 Mode::Text,
                 format!("{}  {}", icons::TEXT, t("Grid_ValueText")),
             );
-            if self.json.is_some() {
+            if self.prepared.json.is_some() {
                 ui.selectable_value(
                     &mut self.mode,
                     Mode::Json,
                     format!("{}  JSON", icons::SNIPPET),
                 );
             }
-            if self.hex.is_some() {
+            if self.prepared.hex.is_some() {
                 ui.selectable_value(
                     &mut self.mode,
                     Mode::Hex,
                     format!("{}  {}", icons::BINARY, t("Grid_ValueHex")),
                 );
             }
-            if self.tree.is_some() {
+            if self.prepared.tree.is_some() {
                 ui.selectable_value(
                     &mut self.mode,
                     Mode::Tree,
@@ -208,7 +351,7 @@ impl Overlay for ValueViewer {
                     ),
                 );
             }
-            if self.xml.is_some() {
+            if self.prepared.xml.is_some() {
                 ui.selectable_value(
                     &mut self.mode,
                     Mode::Xml,
@@ -226,7 +369,7 @@ impl Overlay for ValueViewer {
                     ),
                 );
             }
-            if self.geometry.is_some() {
+            if self.prepared.geometry.is_some() {
                 ui.selectable_value(
                     &mut self.mode,
                     Mode::Geometry,
@@ -239,7 +382,16 @@ impl Overlay for ValueViewer {
             }
         });
         ui.add_space(6.0);
-        if self.mode == Mode::Image
+        if self.prepared.text_cut {
+            ui.label(
+                RichText::new(tf("Grid_ValueCut", &[&MAX_SHOWN_CHARS]))
+                    .size(12.0)
+                    .color(p.warning),
+            );
+        }
+        if self.preparing.is_some() && !matches!(self.mode, Mode::Image) {
+            ui.spinner();
+        } else if self.mode == Mode::Image
             && let Some(image) = &mut self.image
         {
             if let ImageState::Decoding(rx) = image {
@@ -288,16 +440,19 @@ impl Overlay for ValueViewer {
                 }
             }
         } else if self.mode == Mode::Geometry
-            && let Some(geometry) = &self.geometry
+            && let Some(geometry) = &self.prepared.geometry
         {
             let mut info = geometry.format.label().to_string();
             if let Some(srid) = geometry.srid {
                 info.push_str(&format!("  ·  SRID {srid}"));
             }
             ui.label(RichText::new(info).size(12.0).color(p.muted));
-            geometry_ui(ui, &geometry.parts, p);
+            let prefs = self
+                .map_prefs
+                .get_or_insert_with(crate::workbench::prefs::snapshot);
+            geometry_ui(ui, &geometry.parts, prefs, p);
         } else if self.mode == Mode::Tree
-            && let Some(tree) = &self.tree
+            && let Some(tree) = &self.prepared.tree
         {
             widgets::search_field(ui, &mut self.tree_search, &t("Grid_ValueTreeSearch"), 240.0);
             let needle = self.tree_search.to_lowercase();
@@ -324,12 +479,15 @@ impl Overlay for ValueViewer {
                         .max_height(420.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            ui.add(
-                                egui::TextEdit::multiline(&mut shown)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY)
-                                    .frame(egui::Frame::NONE)
-                                    .interactive(true),
+                            widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut shown)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY)
+                                        .frame(egui::Frame::NONE)
+                                        .interactive(true),
+                                ),
+                                &self.column,
                             );
                         });
                 });
@@ -337,7 +495,25 @@ impl Overlay for ValueViewer {
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy")).clicked() {
-                ui.ctx().copy_text(self.current().to_string());
+                ui.ctx().copy_text(self.full_current());
+            }
+            if !self.value.is_null()
+                && widgets::button(ui, Some(icons::EXPORT), &t("Grid_SaveToFile")).clicked()
+            {
+                let ext = match self.value.as_ref() {
+                    Value::Bytes(b) => super::grid_tools::sniff_extension(b),
+                    _ => "txt",
+                };
+                self.save_dialog = Some(file_dialogs::save_file(
+                    ui.ctx(),
+                    DialogPurpose::Other("value-save".into()),
+                    t("Grid_SaveToFile"),
+                    format!("{}.{ext}", self.column),
+                    Vec::new(),
+                ));
+            }
+            if let Some(m) = &self.message {
+                ui.label(RichText::new(m).size(12.0).color(p.muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -461,9 +637,13 @@ pub fn pretty_xml(text: &str) -> Option<String> {
 pub use super::geometry::parse_wkt;
 
 /// Draws a geometry on a plain plane (no map tiles: they need a tile server).
-fn geometry_ui(ui: &mut Ui, parts: &[Vec<(f64, f64)>], p: &Palette) {
+fn geometry_ui(
+    ui: &mut Ui,
+    parts: &[Vec<(f64, f64)>],
+    prefs: &mut crate::workbench::prefs::Prefs,
+    p: &Palette,
+) {
     use super::map_tiles::{self, MapView};
-    let prefs = crate::workbench::prefs::snapshot();
     let geographic = map_tiles::looks_geographic(parts);
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), 380.0),
@@ -546,7 +726,7 @@ fn geometry_ui(ui: &mut Ui, parts: &[Vec<(f64, f64)>], p: &Palette) {
 /// tile is fetched until the user turns it on.
 fn map_settings_ui(
     ui: &mut Ui,
-    mut prefs: crate::workbench::prefs::Prefs,
+    prefs: &mut crate::workbench::prefs::Prefs,
     geographic: bool,
     p: &Palette,
 ) {
@@ -576,7 +756,10 @@ fn map_settings_ui(
                         ("Map_Attribution", &mut prefs.map_attribution),
                     ] {
                         ui.label(t(key));
-                        let r = ui.add(egui::TextEdit::singleline(value).desired_width(420.0));
+                        let r = widgets::name_field(
+                            ui.add(egui::TextEdit::singleline(value).desired_width(420.0)),
+                            &t(key),
+                        );
                         edited |= r.changed();
                         save |= r.lost_focus();
                         ui.end_row();
@@ -604,6 +787,19 @@ mod tests {
         assert!(pretty_json(&Value::Text("{\"a\":1}".into())).is_some_and(|s| s.contains("\n")));
         assert!(pretty_json(&Value::Text("42".into())).is_none());
         assert!(pretty_json(&Value::Text("{broken".into())).is_none());
+    }
+
+    #[test]
+    fn prepared_modes_are_capped_and_json_parsed_once() {
+        let big = "x".repeat(MAX_SHOWN_CHARS + 10);
+        let p = Prepared::build(&Value::Text(big), "text");
+        assert!(p.text_cut);
+        assert_eq!(p.text.chars().count(), MAX_SHOWN_CHARS);
+        assert_eq!(p.chars, MAX_SHOWN_CHARS + 10);
+        let blob = Prepared::build(&Value::Bytes(vec![0xAB; MAX_SHOWN_CHARS]), "bytea");
+        assert!(blob.text_cut && blob.text.len() <= MAX_SHOWN_CHARS + 2);
+        let json = Prepared::build(&Value::Text("{\"a\":[1,2]}".into()), "json");
+        assert!(json.tree.is_some() && json.json.is_some_and(|j| j.contains('\n')));
     }
 
     #[test]

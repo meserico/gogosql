@@ -406,6 +406,8 @@ pub struct RunSqlFile {
     session: Arc<Session>,
     dialog: Option<PendingDialog>,
     opened: bool,
+    /// The chosen file, read on a background task, with its name.
+    reading: Option<(Pending<Vec<u8>>, String)>,
     error: Option<String>,
 }
 
@@ -415,6 +417,7 @@ impl RunSqlFile {
             session,
             dialog: None,
             opened: false,
+            reading: None,
             error: None,
         }
     }
@@ -446,26 +449,43 @@ impl Overlay for RunSqlFile {
             self.dialog = None;
             match answer {
                 None => return OverlayResult::Close,
-                Some(path) => match std::fs::read(&path) {
-                    Ok(bytes) => {
-                        let text = String::from_utf8_lossy(&bytes).into_owned();
-                        let name = path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        state.send(
-                            ApplySql::new(
-                                self.session.clone(),
-                                tf("Admin_RunSqlFileTitle", &[&name]),
-                                text,
-                            )
-                            .continue_on_error(true)
-                            .boxed(),
-                        );
-                        return OverlayResult::Close;
-                    }
-                    Err(e) => self.error = Some(e.to_string()),
-                },
+                Some(path) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let pending = crate::results::file_io::spawn_read(
+                        state,
+                        path,
+                        crate::results::file_io::MAX_LOAD_BYTES,
+                    );
+                    self.reading = Some((pending, name));
+                }
+            }
+        }
+        if let Some((pending, name)) = &self.reading
+            && let Some(done) = pending.poll()
+        {
+            let name = name.clone();
+            self.reading = None;
+            match done {
+                Ok(bytes) => {
+                    let text = match String::from_utf8(bytes) {
+                        Ok(text) => text,
+                        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                    };
+                    state.send(
+                        ApplySql::new(
+                            self.session.clone(),
+                            tf("Admin_RunSqlFileTitle", &[&name]),
+                            text,
+                        )
+                        .continue_on_error(true)
+                        .boxed(),
+                    );
+                    return OverlayResult::Close;
+                }
+                Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
             }
         }
         if let Some(e) = &self.error {

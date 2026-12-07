@@ -20,11 +20,27 @@ use gogosql_abstractions::{
 pub struct PrefView {
     pin: String,
     api_key: Option<String>,
+    /// Whether the key was edited: it is written with the other settings on Save, never on a
+    /// focus change or on Cancel.
+    api_key_edited: bool,
     capturing: Option<&'static str>,
     message: Option<String>,
     dialog: Option<crate::file_dialogs::PendingDialog>,
     extensions: super::extensions::ExtensionsView,
     plugins: super::plugins::PluginsView,
+}
+
+impl PrefView {
+    /// Writes what the dialog keeps outside the settings file (the assistant's key, in the
+    /// keychain) when the user saves.
+    pub fn commit(&mut self, state: &AppState) {
+        if self.api_key_edited
+            && let Some(key) = &self.api_key
+        {
+            let _ = state.stores.set_app_secret(super::ai::KEY_SECRET, key);
+        }
+        self.api_key_edited = false;
+    }
 }
 
 /// The sections of the dialog, in sidebar order.
@@ -212,7 +228,10 @@ pub fn section_ui(
                 crate::widgets::name_combo(&named.response, &t("Settings_ExplorerLayout"));
             });
             f.row(ui, &t("Settings_UiScale"), |ui| {
-                ui.add(egui::Slider::new(&mut ext.ui_scale, 0.75..=2.0).step_by(0.05));
+                crate::widgets::name_field(
+                    ui.add(egui::Slider::new(&mut ext.ui_scale, 0.75..=2.0).step_by(0.05)),
+                    &t("Settings_UiScale"),
+                );
             });
             f.row(ui, &t("Settings_EditorFontFile"), |ui| {
                 crate::widgets::name_field(
@@ -243,14 +262,23 @@ pub fn section_ui(
         }),
         Section::Results => card(ui, None, |ui| {
             f.row(ui, &t("Settings_DateFormat"), |ui| {
-                crate::widgets::name_field(
+                // An invalid format is shown in the danger colour, with the reason on hover; the
+                // grid keeps the standard format meanwhile.
+                let valid = crate::results::grid_tools::date_format_valid(&ext.date_format);
+                let danger = crate::theme::Palette::of(ui.ctx()).danger;
+                let response = crate::widgets::name_field(
                     ui.add(
                         egui::TextEdit::singleline(&mut ext.date_format)
                             .hint_text("%Y-%m-%d %H:%M:%S")
+                            .text_color_opt((!valid).then_some(danger))
                             .desired_width(200.0),
                     ),
                     &t("Settings_DateFormat"),
                 );
+                if !valid {
+                    crate::widgets::invalid_outline(ui, &response);
+                    response.on_hover_text(t("Settings_DateFormatInvalid"));
+                }
             });
             f.row(ui, &t("Settings_NullText"), |ui| {
                 crate::widgets::name_field(
@@ -416,7 +444,10 @@ fn general(ui: &mut Ui, state: &AppState, edited: &mut UserSettings, f: &mut Fil
 fn editor(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
     card(ui, None, |ui| {
         f.row(ui, &t("Settings_EditorFontSize"), |ui| {
-            ui.add(egui::Slider::new(&mut edited.editor_font_size, 8.0..=32.0).step_by(1.0));
+            crate::widgets::name_field(
+                ui.add(egui::Slider::new(&mut edited.editor_font_size, 8.0..=32.0).step_by(1.0)),
+                &t("Settings_EditorFontSize"),
+            );
         });
         f.check(
             ui,
@@ -446,7 +477,12 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
     card(ui, None, |ui| {
         f.row(ui, &t("Settings_KeymapPreset"), |ui| {
             for (name, map) in super::keymap::presets() {
-                if ui.button(name).clicked() {
+                let label = if name == "GoGoSql" {
+                    name.to_string()
+                } else {
+                    t(name)
+                };
+                if ui.button(label).clicked() {
                     ext.shortcuts = map;
                 }
             }
@@ -622,9 +658,9 @@ fn assistant(
                 ),
                 &t("Settings_AiKey"),
             )
-            .lost_focus()
+            .changed()
             {
-                let _ = state.stores.set_app_secret(super::ai::KEY_SECRET, key);
+                view.api_key_edited = true;
             }
         });
     });

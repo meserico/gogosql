@@ -15,6 +15,8 @@ columns.
 - **How:**
   - "Search the rows shown" filters the rows already read ("N of M rows").
   - Column header menu: Sort ascending, Sort descending, Original order, Size columns to content.
+    The sort orders NULL first, then booleans, numbers, dates and times, intervals, text (ignoring
+    case) and binary values, so a column mixing kinds (SQLite) or holding NaN sorts consistently.
   - The header shows a pencil (editable) or a lock (read-only) and the column's type.
   - "First N rows only" warns when the result was cut at the row limit.
 
@@ -25,7 +27,13 @@ Read more of a result than the row limit allowed.
 - **Where:** bottom of the grid: Load more, Load all.
 - **How:** a single plain query cut at the row limit keeps its result open, and Load more / Load
   all read the next rows from it: the statement does not run again and the rows already shown,
-  and their edits, stay. How the result stays open depends on the engine:
+  and their edits, stay (rows added in the grid keep their place and their values, after the
+  rows read). When the result could not stay open, Load more / Load all run the statement again
+  with a higher limit; that replaces the rows, so the buttons are disabled while edits are
+  pending ("apply or revert the pending changes first"). When an open result was closed meanwhile
+  (another statement ran), the statement runs again and pending edits are carried to the new rows
+  by their key; any that cannot be matched are reported. How the result stays open depends on
+  the engine:
   - PostgreSQL: a `DECLARE … CURSOR`, inside the user's transaction or one of its own.
   - SQL Server: an API cursor (`sp_cursoropen` / `sp_cursorfetch`).
   - Oracle: the statement's result set stays open and is fetched further.
@@ -39,7 +47,8 @@ Read more of a result than the row limit allowed.
   transaction is committed or rolled back. On PostgreSQL, SQL Server, Oracle and SQLite browsing
   the explorer and completion leave it open. MySQL, MariaDB, DuckDB and ODBC can do nothing else
   on the connection while a result is pending, so there those reads close it (a plain read is
-  stopped on the MySQL server rather than sent to the end); on ODBC only reads that reach the
+  stopped on the MySQL server rather than sent to the end, inside a transaction too, where the
+  kill ends that read only); on ODBC only reads that reach the
   driver do, so opening the Tables and Views folders keeps the cursor. The ODBC behaviour is
   checked live through the PostgreSQL ODBC driver.
 - **Limits:** the command timeout and Stop cover opening the result (the server's execution,
@@ -58,6 +67,8 @@ Copy cells, rows or the selection in the format the destination needs.
 - **Where:** cell context menu > Copy value, Copy selection, Copy as.
 - **How:**
   - Formats: tab-separated text, CSV, JSON, Markdown table, SQL INSERT, HTML, XML, `IN (…)` list.
+    In XML a value holding control characters XML cannot carry is written as the hex of its
+    UTF-8 bytes, in an element marked `encoding="hex"`.
   - "Advanced copy…": Separator, quote values (When needed, Always, Text only, Never), column
     names first, row numbers, text for NULL.
 - "Export…" in the grid opens the export wizard on the result's query (any export format).
@@ -89,9 +100,14 @@ Filter rows by conditions on columns.
     (top 30 of the column).
   - "Save filter" keeps a named filter per table; "Saved filters" reapplies it.
 - **Notes:** in the results grid filters apply to the rows already read; in the data editor "Use
-  the column filter as WHERE (read on the server)". Text tests (LIKE, contains, starts with, ends
-  with) ignore case in the grid, and the WHERE clause written from them compares
-  `LOWER(column) LIKE LOWER(…)`, so the server returns the same rows. Contains, starts with and
+  the column filter as WHERE (read on the server)". One rule decides case, in the grid and in the
+  WHERE clause alike: on a text column every test (=, ≠, <, ≤, >, ≥, IN, BETWEEN, LIKE, contains,
+  starts with, ends with) ignores case and is written `LOWER(column) … LOWER(…)`, so the server
+  returns the rows the grid showed; numeric columns compare numbers (a value that is not a plain
+  finite number, such as `inf`, is quoted); other columns (dates, times…) compare their text
+  exactly. IN lists are separated by commas; a value holding a comma or a quote is written in
+  single quotes (`'a,b'`, `'it''s'`), as "Values from the clipboard" does. A group clicked in
+  "Grouping" filters on its full values (NULL as IS NULL). Contains, starts with and
   ends with match their text literally: `%`, `_` (and `[` on SQL Server) are escaped with
   `ESCAPE '!'`; LIKE keeps them as wildcards. Every value is written as one quoted literal of the
   connection's engine.
@@ -123,7 +139,8 @@ Group the rows by one or more columns with counts and percentages.
 ## Find and replace in results
 
 - **Where:** "Find and replace (Ctrl+F / Ctrl+H)" in the grid bar.
-- **Notes:** replace works only on editable cells and becomes pending changes.
+- **Notes:** replace works only on editable cells and becomes pending changes. Find next and
+  previous walk the cells from the current match and stop at the next one.
 
 ## Value viewer
 
@@ -132,9 +149,14 @@ A cell in full, for what the grid cannot show.
 - **Where:** cell context menu > View value.
 - **How:** views Text, JSON (pretty-printed), Tree (JSON with "Search keys and values"), XML
   (formatted), Hex, Image (PNG, JPEG, GIF, WebP, BMP) and Geometry.
+- The views are prepared in the background (the JSON is parsed once). Text, JSON and XML show at
+  most the first 1,048,576 characters and Hex the first 64 KiB, with a note when the value is
+  longer; Copy and "Save value to file…" (also in the viewer) always take the whole value.
 - "Load from file…" and "Save value to file…" for BLOBs and long text. Both run in the
   background (they show in the Task Center); a file larger than 256 MB is refused with the error
-  `GGS-GRID-0003`, and a value is saved through a temporary file renamed into place.
+  `GGS-GRID-0003`, and a value is saved through a temporary file renamed into place. When the
+  rows change while the file is chosen or read (another page, an apply, an undo), nothing is
+  written and the grid says so.
 - Images are decoded in the background, up to 8192 pixels per side; a larger or damaged image
   shows "The image cannot be shown: it is damaged or larger than 8192 pixels per side."
 - Geometry draws WKT shapes (POINT, LINESTRING, POLYGON, MULTI- forms and GEOMETRYCOLLECTION,
@@ -158,7 +180,11 @@ Results of a single table edit in place; changes are held as pending until appli
     a spreadsheet).
   - Set value on many cells: Set to NULL, DEFAULT, NOW(), Empty text.
   - "Write an SQL expression (\func)" stores a SQL expression instead of a literal.
-  - Undo (Ctrl+Z) / Redo (Ctrl+Y) of pending edits; Discard changes.
+  - Undo (Ctrl+Z) / Redo (Ctrl+Y or Ctrl+Shift+Z) of pending edits; Discard changes. The
+    history keeps up to 200 steps and at most a million edited cells across them (the oldest
+    steps go first). The grid's keys (Undo, Redo, Find, Replace, Tab, F2 / Enter to edit,
+    Delete) follow the keyboard preferences.
+  - Escape leaves a cell editor, in the grid or the record view, without keeping what was typed.
   - "Preview SQL" shows the statements; "Apply changes" runs them.
 - **Notes:** a row changed or deleted by someone else since it was read is not overwritten. The
   grid says why a result is read-only (computed columns, several tables, no key, read-only
@@ -193,6 +219,9 @@ columns that identify a row.
 - **Where:** results tab menu > Compare with.
 - **How:** rows matched by key columns or by position; differences marked; "Numeric tolerance";
   "Ignore columns"; "Only differences"; summary "N same · N changed · N only left · N only right".
+- **Notes:** without a tolerance, integers and decimals compare digit by digit (ids past 2^53 and
+  decimals with more than 15 digits are told apart; `7.50` equals `7.5`); a tolerance compares
+  them as numbers.
 
 ## Data editor
 

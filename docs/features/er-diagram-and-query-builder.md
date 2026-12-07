@@ -70,8 +70,12 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
     draw.io (the draw.io file keeps the boxes where you placed them).
   - Print… chooses printer, paper, orientation, copies, and either Fit to one page or a scale
     with tiling over several pages.
-- **Notes:** when no print spooler is found the diagram is opened as a PDF to print from the
-  viewer. Building the PDF, writing the files and sending them to the printer run in the
+- **Notes:** when no print spooler is found, or when the default printer is used and the
+  spooler cannot print (no default destination), the diagram is opened as a PDF to print from
+  the viewer; a failure on a chosen printer is reported. When the dialog opens, the fonts for
+  text beyond Latin-1 are chosen in the background ("Checking the fonts for the diagram's
+  text…"), each installed font read once, and the export or print button waits for them; the
+  job then reuses them. Every print writes its own temporary file. Building the PDF, writing the files and sending them to the printer run in the
   background (they show in the Task Center), so the window stays responsive; a print failure
   carries the code `GGS-ER-0001`, a file that is not a layout `GGS-ER-0002`.
 
@@ -96,6 +100,8 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - Having conditions, Distinct rows only, Limit rows.
   - Combined queries: add UNION / INTERSECT / EXCEPT queries.
   - The Generated SQL updates as you edit; Run, Open in editor or Save as view.
+  - Save as view writes the CREATE VIEW without the Limit rows value (a preview setting) and
+    without the sorts, since a view has no order.
 - **Notes:** warnings point out cross joins, filters or sorts on ungrouped columns, and combined
   queries with a different number of columns. A dark-theme view is in
   [23-query-builder-dark](../screenshots/23-query-builder-dark.png).
@@ -106,4 +112,5 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 - **How:** paste a SELECT: tables, joins, EXISTS, filters, grouping, HAVING, sorting and UNION are
   read back into the builder.
 - **Notes:** parts that cannot be represented are listed and left out; text that is not a SELECT
-  is refused.
+  is refused. An EXISTS becomes a semi-join only when the WHERE joins its conditions with AND
+  alone; next to an OR it is listed as not representable, so the meaning never changes.

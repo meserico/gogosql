@@ -635,3 +635,51 @@ fn live_cursor_interleaved_with_other_calls() {
     assert_eq!(conn.execute("DO 1", &[]).unwrap(), 0);
     assert!(conn.fetch_row_cursor(1, &cancel).unwrap().is_none());
 }
+
+#[test]
+fn a_definer_of_current_user_keeps_the_in_place_replace() {
+    assert_eq!(
+        dialect::rename_routine_in_header(
+            "CREATE DEFINER=CURRENT_USER() PROCEDURE `p`() SELECT 1",
+            "`x`"
+        )
+        .as_deref(),
+        Some("CREATE DEFINER=CURRENT_USER() PROCEDURE `x`() SELECT 1")
+    );
+    assert_eq!(
+        dialect::rename_routine_in_header(
+            "CREATE DEFINER = CURRENT_USER PROCEDURE p() SELECT 1",
+            "x"
+        )
+        .as_deref(),
+        Some("CREATE DEFINER = CURRENT_USER PROCEDURE x() SELECT 1")
+    );
+}
+
+#[test]
+fn auto_increment_is_the_identity_and_never_restated_from_the_attributes() {
+    assert_eq!(
+        ddl::restatable_attributes(Some("auto_increment")),
+        String::new()
+    );
+    assert_eq!(
+        ddl::restatable_attributes(Some("DEFAULT_GENERATED on update CURRENT_TIMESTAMP")),
+        "on update CURRENT_TIMESTAMP"
+    );
+    use gogosql_sql::DdlGenerator;
+    let generator = ddl::MySqlDdlGenerator::new();
+    let d = dialect();
+    let mut column = gogosql_abstractions::ColumnDefinition::new("id", "BIGINT");
+    column.is_nullable = false;
+    column.engine_attributes = Some("auto_increment".into());
+    column.identity = Some(gogosql_abstractions::ColumnIdentity::default());
+    let with = generator.column_clause(d.as_ref(), &column);
+    assert_eq!(with.matches("AUTO_INCREMENT").count(), 1, "{with}");
+    assert!(!with.contains("auto_increment"), "{with}");
+    column.identity = None;
+    let without = generator.column_clause(d.as_ref(), &column);
+    assert!(
+        !without.to_ascii_uppercase().contains("AUTO_INCREMENT"),
+        "{without}"
+    );
+}

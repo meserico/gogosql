@@ -9,6 +9,7 @@
 
 use super::copy::{self, CopyFormat};
 use crate::commands::AppCommand;
+use crate::gestures;
 use crate::i18n::{format_elapsed, t, tf};
 use crate::icons;
 use crate::state::AppState;
@@ -74,11 +75,27 @@ impl Selection {
     }
 }
 
+/// The first row id of the rows added in the grid. Rows read from the engine are addressed by
+/// their position (`0..originals`), new rows by `NEW_ROW_BASE + i`: reading more rows ("Load
+/// more") never moves a new row's id, so its edits, its delete mark, its undo history and an open
+/// editor keep pointing at it. Every map keyed by row (`changes`, `deleted`, mementos, `view`,
+/// `editing`) uses these ids.
+pub(crate) const NEW_ROW_BASE: usize = usize::MAX / 2;
+
+/// Whether a row id names a row added in the grid (not one read from the engine).
+pub(crate) fn is_new_row(row: usize) -> bool {
+    row >= NEW_ROW_BASE
+}
+
 /// One result set in a grid, with its pending edits.
 pub struct ResultGrid {
     pub(crate) id: Id,
     pub result: ResultSet,
-    pub(crate) inserted: Vec<Vec<Value>>,
+    /// The result's columns, shared with the table's drawing code (refreshed with the result).
+    pub(crate) columns: Arc<Vec<ResultColumn>>,
+    /// How many rows were added in the grid: their cells live in `changes` only (a new row's
+    /// untouched cell is NULL), so nothing else is stored for them.
+    pub(crate) new_rows: usize,
     pub(crate) changes: HashMap<usize, BTreeMap<usize, Value>>,
     pub(crate) deleted: HashSet<usize>,
     pub(crate) view: Vec<usize>,
@@ -97,6 +114,9 @@ pub struct ResultGrid {
     /// Bumped each time the view is rebuilt, so caches over the visible rows (the chart) know
     /// when to refresh.
     pub(crate) view_generation: u64,
+    /// Bumped whenever the rows read are replaced (a new result, a page, an apply): a row id
+    /// captured before then no longer names the same row.
+    pub(crate) rows_generation: u64,
     /// "N changes applied", shown until the next edit.
     pub applied_text: Option<String>,
     /// The apply is running; the grid stays read-only meanwhile.
@@ -126,9 +146,10 @@ impl ResultGrid {
     pub fn new(id: Id, result: ResultSet) -> Self {
         let mut grid = Self {
             id,
+            columns: Arc::new(result.columns.clone()),
             widths: Vec::new(),
             result,
-            inserted: Vec::new(),
+            new_rows: 0,
             changes: HashMap::new(),
             deleted: HashSet::new(),
             view: Vec::new(),
@@ -142,6 +163,7 @@ impl ResultGrid {
             editing: None,
             table_generation: 0,
             view_generation: 0,
+            rows_generation: 0,
             applied_text: None,
             applying: false,
             other_pages_pending: 0,
@@ -159,7 +181,6 @@ impl ResultGrid {
         grid
     }
 
-    /// Replaces the rows (a data editor page, a re-run); edits and selection go with the old rows.
     /// Appends the next rows read from the result's server-side cursor ("Load more"), keeping
     /// the rows, edits and selection already there. `more` says whether the cursor has rows left;
     /// when it has none the result is complete.
@@ -174,6 +195,26 @@ impl ResultGrid {
         self.view_dirty = true;
     }
 
+    /// Replaces the rows with the same statement read again with more rows ("Load more" when the
+    /// result could not stay open): the pending edits are carried over by the rows' key values,
+    /// and new rows always. Edits that cannot be carried (no key, or the row is gone) are said.
+    pub fn reload_keeping_edits(&mut self, result: ResultSet) {
+        let had_edits = self.pending_count() > 0 || self.new_rows > 0;
+        let edits = self.export_pending();
+        self.set_result(result);
+        let lost = match edits {
+            Some(edits) => {
+                let (rest, missing) = self.restore_pending(&edits);
+                !rest.is_empty() || missing > 0
+            }
+            None => had_edits,
+        };
+        if lost {
+            self.tools.message = Some(t("Grid_EditsNotKept"));
+        }
+    }
+
+    /// Replaces the rows (a data editor page, a re-run); edits and selection go with the old rows.
     pub fn set_result(&mut self, result: ResultSet) {
         let same_columns = self.result.columns.len() == result.columns.len()
             && self
@@ -183,7 +224,9 @@ impl ResultGrid {
                 .zip(&result.columns)
                 .all(|(a, b)| a.name == b.name);
         self.tools.on_new_result(same_columns);
+        self.columns = Arc::new(result.columns.clone());
         self.result = result;
+        self.rows_generation = self.rows_generation.wrapping_add(1);
         self.search_text.clear();
         self.revert();
         self.selection = None;
@@ -204,7 +247,28 @@ impl ResultGrid {
     }
 
     pub fn total_rows(&self) -> usize {
-        self.originals() + self.inserted.len()
+        self.originals() + self.new_rows
+    }
+
+    /// The id of the `i`-th new row.
+    pub(crate) fn new_row_id(i: usize) -> usize {
+        NEW_ROW_BASE + i
+    }
+
+    /// The ids of the new rows, in the order they were added.
+    pub(crate) fn new_row_ids(&self) -> std::ops::Range<usize> {
+        NEW_ROW_BASE..NEW_ROW_BASE + self.new_rows
+    }
+
+    /// Every row id: the rows read, then the new rows.
+    pub(crate) fn row_ids(&self) -> impl Iterator<Item = usize> + use<> {
+        (0..self.originals()).chain(self.new_row_ids())
+    }
+
+    /// Adds an empty new row and returns its id.
+    pub(crate) fn push_new_row(&mut self) -> usize {
+        self.new_rows += 1;
+        Self::new_row_id(self.new_rows - 1)
     }
 
     /// The value shown for a row (original index or inserted) and column, edits included.
@@ -213,14 +277,24 @@ impl ResultGrid {
         if let Some(v) = self.changes.get(&row).and_then(|c| c.get(&col)) {
             return v;
         }
-        let originals = self.originals();
-        if row < originals {
-            self.result.rows.rows[row].get(col).unwrap_or(&NULL)
+        if is_new_row(row) {
+            &NULL
         } else {
-            self.inserted
-                .get(row - originals)
+            self.result
+                .rows
+                .rows
+                .get(row)
                 .and_then(|r| r.get(col))
                 .unwrap_or(&NULL)
+        }
+    }
+
+    /// Whether a row id names a row of the grid now (a new row undone or applied does not).
+    pub(crate) fn row_exists(&self, row: usize) -> bool {
+        if is_new_row(row) {
+            row - NEW_ROW_BASE < self.new_rows
+        } else {
+            row < self.originals()
         }
     }
 
@@ -229,7 +303,7 @@ impl ResultGrid {
     }
 
     fn is_dirty(&self, row: usize) -> bool {
-        row >= self.originals()
+        is_new_row(row)
             || self.deleted.contains(&row)
             || self.changes.get(&row).is_some_and(|c| !c.is_empty())
     }
@@ -238,7 +312,7 @@ impl ResultGrid {
     pub fn set_value(&mut self, row: usize, col: usize, value: Value) {
         self.applied_text = None;
         let unchanged =
-            self.original_value(row, col).is_some_and(|o| *o == value) && row < self.originals();
+            !is_new_row(row) && self.original_value(row, col).is_some_and(|o| *o == value);
         let entry = self.changes.entry(row).or_default();
         if unchanged {
             entry.remove(&col);
@@ -254,10 +328,8 @@ impl ResultGrid {
     /// Adds an empty row at the end and starts editing its first writable cell.
     pub fn add_row(&mut self) {
         self.applied_text = None;
-        self.inserted
-            .push(vec![Value::Null; self.result.columns.len()]);
+        let row = self.push_new_row();
         self.view_dirty = true;
-        let row = self.total_rows() - 1;
         self.rebuild_view();
         if let Some(view_row) = self.view.iter().position(|r| *r == row) {
             let col = self
@@ -296,7 +368,7 @@ impl ResultGrid {
 
     /// New rows added, filled in or not.
     pub fn inserted_count(&self) -> usize {
-        self.inserted.len()
+        self.new_rows
     }
 
     /// The pending edits keyed by the rows' key values (with the rows as read, for the writer's
@@ -306,15 +378,14 @@ impl ResultGrid {
     pub fn export_pending(&self) -> Option<crate::documents::snapshot::PendingEdits> {
         use crate::documents::snapshot::{PendingEdits, PendingOriginal, PendingUpdate};
         let keys = self.result.identity.key_ordinals.clone();
-        if self.pending_count() == 0 && self.inserted.is_empty() {
+        if self.pending_count() == 0 && self.new_rows == 0 {
             return None;
         }
-        let originals = self.originals();
-        let existing_edited = self.deleted.iter().any(|r| *r < originals)
+        let existing_edited = self.deleted.iter().any(|r| !is_new_row(*r))
             || self
                 .changes
                 .iter()
-                .any(|(r, c)| *r < originals && !c.is_empty());
+                .any(|(r, c)| !is_new_row(*r) && !c.is_empty());
         if keys.is_empty() && existing_edited {
             return None;
         }
@@ -344,7 +415,7 @@ impl ResultGrid {
             .deleted
             .iter()
             .copied()
-            .filter(|r| *r < originals)
+            .filter(|r| !is_new_row(*r))
             .collect();
         deleted.sort_unstable();
         for row in &deleted {
@@ -358,7 +429,7 @@ impl ResultGrid {
             .changes
             .keys()
             .copied()
-            .filter(|r| *r < originals && !self.deleted.contains(r))
+            .filter(|r| !is_new_row(*r) && !self.deleted.contains(r))
             .collect();
         updated.sort_unstable();
         for row in updated {
@@ -377,7 +448,7 @@ impl ResultGrid {
                 });
             }
         }
-        for row in originals..self.total_rows() {
+        for row in self.new_row_ids() {
             if self.deleted.contains(&row) {
                 continue;
             }
@@ -456,9 +527,7 @@ impl ResultGrid {
         }
         self.deleted.extend(deletes);
         for cells in &edits.inserts {
-            self.inserted
-                .push(vec![Value::Null; self.result.columns.len()]);
-            let row = self.total_rows() - 1;
+            let row = self.push_new_row();
             for (name, value) in cells {
                 match column(name) {
                     Some(col) => {
@@ -478,7 +547,7 @@ impl ResultGrid {
 
     /// Forgets every pending edit.
     pub fn revert(&mut self) {
-        self.inserted.clear();
+        self.new_rows = 0;
         self.changes.clear();
         self.deleted.clear();
         self.editing = None;
@@ -507,8 +576,7 @@ impl ResultGrid {
                 });
             }
         }
-        for i in 0..self.inserted.len() {
-            let row = originals + i;
+        for row in self.new_row_ids() {
             if self.deleted.contains(&row) {
                 continue;
             }
@@ -529,15 +597,15 @@ impl ResultGrid {
 
     /// How many changes `pending_changes` would return, without cloning any row.
     pub fn pending_count(&self) -> usize {
-        let originals = self.originals();
         let changed = |row: &usize| self.changes.get(row).is_some_and(|c| !c.is_empty());
         let updates = self
             .changes
             .keys()
-            .filter(|r| **r < originals && !self.deleted.contains(r) && changed(r))
+            .filter(|r| !is_new_row(**r) && !self.deleted.contains(r) && changed(r))
             .count();
-        let deletes = self.deleted.iter().filter(|r| **r < originals).count();
-        let inserts = (originals..self.total_rows())
+        let deletes = self.deleted.iter().filter(|r| !is_new_row(**r)).count();
+        let inserts = self
+            .new_row_ids()
             .filter(|r| !self.deleted.contains(r) && changed(r))
             .count();
         updates + deletes + inserts
@@ -545,13 +613,12 @@ impl ResultGrid {
 
     /// The changes were written: they become the rows, and nothing is pending any more.
     pub fn mark_applied(&mut self, count: usize) {
-        let originals = self.originals();
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(self.total_rows());
-        for row in 0..self.total_rows() {
+        for row in self.row_ids() {
             if self.deleted.contains(&row) {
                 continue;
             }
-            if row >= originals && !self.changes.contains_key(&row) {
+            if is_new_row(row) && !self.changes.contains_key(&row) {
                 // An inserted row nobody filled in was never written.
                 continue;
             }
@@ -568,6 +635,7 @@ impl ResultGrid {
             is_truncated: truncated,
             cursor,
         });
+        self.rows_generation = self.rows_generation.wrapping_add(1);
         self.search_text.clear();
         self.revert();
         self.forget_history();
@@ -602,11 +670,12 @@ impl ResultGrid {
         let needle = self.applied_filter.trim().to_lowercase();
         let originals = self.originals();
         if !needle.is_empty() && self.search_text.len() != originals {
-            self.search_text = vec![None; originals];
+            // Rows read later ("Load more") only add entries: the cached ones stay valid.
+            self.search_text.resize(originals, None);
         }
         let mut view: Vec<usize> = Vec::with_capacity(self.total_rows());
         let column_filter = self.tools.filter.compile();
-        for row in 0..self.total_rows() {
+        for row in self.row_ids() {
             // A row being changed always stays visible: hiding it because the edit no longer
             // matches the search would make the change look lost. Clean rows hold their original
             // values, so their cached text is always current.
@@ -624,10 +693,12 @@ impl ResultGrid {
             }
         }
         if let Some((col, ascending)) = self.sort {
-            view.sort_by(|a, b| {
-                let ord = compare_values(self.value(*a, col), self.value(*b, col));
-                if ascending { ord } else { ord.reverse() }
-            });
+            // Each row's key is computed once (text lowercased once, not per comparison).
+            if ascending {
+                view.sort_by_cached_key(|r| sort_key(self.value(*r, col)));
+            } else {
+                view.sort_by_cached_key(|r| std::cmp::Reverse(sort_key(self.value(*r, col))));
+            }
         }
         self.view = view;
         self.view_generation = self.view_generation.wrapping_add(1);
@@ -707,7 +778,6 @@ impl ResultGrid {
         ))
     }
 
-    /// Draws the grid with its toolbar and footer.
     /// Reads, once, which columns are foreign keys of the table the rows came from.
     fn poll_references(&mut self, state: &AppState) {
         if !self.references_requested {
@@ -772,6 +842,7 @@ impl ResultGrid {
         }
     }
 
+    /// Draws the grid with its toolbar and footer.
     pub fn show(&mut self, ui: &mut Ui, state: &mut AppState) -> Vec<GridEvent> {
         let mut events = Vec::new();
         self.poll_references(state);
@@ -1028,14 +1099,18 @@ impl ResultGrid {
         }
         if editable {
             let c = visible.get(c).copied().unwrap_or(c);
-            if ui.input(|i| i.key_pressed(Key::F2) || i.key_pressed(Key::Enter))
-                && let Some(row) = self.view.get(r).copied()
+            if ui.input_mut(|i| {
+                i.consume_shortcut(&gestures::effective_grid(&gestures::GRID_EDIT_CELL))
+                    || i.consume_shortcut(&gestures::effective_grid(&gestures::GRID_EDIT_CELL_ALT))
+            }) && let Some(row) = self.view.get(r).copied()
                 && self.result.identity.writable_ordinals.contains(&c)
             {
                 let text = copy::full_text(self.value(row, c)).unwrap_or_default();
                 self.editing = Some((row, c, text, true));
             }
-            if ui.input(|i| i.key_pressed(Key::Delete)) {
+            if ui.input_mut(|i| {
+                i.consume_shortcut(&gestures::effective_grid(&gestures::GRID_DELETE_ROWS))
+            }) {
                 self.checkpoint();
                 self.toggle_delete_selected();
             }
@@ -1050,27 +1125,16 @@ impl ResultGrid {
             return;
         }
         let (undo, redo, find, replace, tab) = ui.input_mut(|i| {
+            let mut take =
+                |g: &gestures::GridGesture| i.consume_shortcut(&gestures::effective_grid(g));
+            // Redo first: its keys hold Undo's plus Shift, and shortcuts match ignoring Shift.
+            let redo = take(&gestures::GRID_REDO) || take(&gestures::GRID_REDO_ALT);
             (
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    Key::Z,
-                )),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    Key::Y,
-                )) || i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND.plus(egui::Modifiers::SHIFT),
-                    Key::Z,
-                )),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    Key::F,
-                )),
-                i.consume_shortcut(&egui::KeyboardShortcut::new(
-                    egui::Modifiers::COMMAND,
-                    Key::H,
-                )),
-                i.consume_key(egui::Modifiers::NONE, Key::Tab),
+                take(&gestures::GRID_UNDO),
+                redo,
+                take(&gestures::GRID_FIND),
+                take(&gestures::GRID_REPLACE),
+                take(&gestures::GRID_TOGGLE_RECORD),
             )
         });
         if editable && undo {
@@ -1106,14 +1170,16 @@ impl ResultGrid {
         events: &mut Vec<GridEvent>,
     ) {
         let p = Palette::of(ui.ctx());
-        let columns = self.result.columns.clone();
+        // Shared, not copied: the table's closures need the columns beside `&mut self`.
+        let columns = Arc::clone(&self.columns);
         if columns.is_empty() {
             widgets::placeholder(ui, t("Results_SchemaChanged"));
             return;
         }
         let visible = self.visible_columns();
         let shown = visible.len();
-        let ext = state.settings.ext.clone();
+        // Borrowed: the state is not needed again until the table is drawn.
+        let ext = &state.settings.ext;
         let mut tool_actions: Vec<super::grid_tools::ToolAction> = Vec::new();
         let row_height = 24.0;
         let number_width =
@@ -1270,7 +1336,7 @@ impl ResultGrid {
                             let view_row = table_row.index();
                             let row = self.view[view_row];
                             let deleted = self.deleted.contains(&row);
-                            let inserted = row >= self.result.rows.rows.len();
+                            let inserted = is_new_row(row);
                             let row_fill = if deleted {
                                 Some(p.deleted_row)
                             } else if inserted {
@@ -1326,7 +1392,7 @@ impl ResultGrid {
                                             p.pending_row,
                                         );
                                     }
-                                    if let Some(tint) = self.cell_tint(row, c, p.accent) {
+                                    if let Some(tint) = self.cell_tint(row, c, p) {
                                         ui.painter().rect_filled(rect, CornerRadius::ZERO, tint);
                                     }
                                     if self.is_find_match(row, c) {
@@ -1362,30 +1428,30 @@ impl ResultGrid {
                                         && *er == row
                                         && *ec == c
                                     {
-                                        let r = ui.add(
-                                            egui::TextEdit::singleline(text)
-                                                .desired_width(rect.width() - 4.0)
-                                                .margin(egui::Margin::symmetric(4, 2)),
-                                        );
-                                        // Screen readers name the editor by its cell (it had
-                                        // no name).
+                                        // Screen readers name the editor by its cell.
                                         let name = format!(
                                             "{}, {} {}",
                                             columns[c].name,
                                             t("Grid_RowWord"),
                                             view_row + 1
                                         );
-                                        ui.ctx()
-                                            .accesskit_node_builder(r.id, |b| b.set_label(name));
+                                        let r = widgets::name_field(
+                                            ui.add(
+                                                egui::TextEdit::singleline(text)
+                                                    .desired_width(rect.width() - 4.0)
+                                                    .margin(egui::Margin::symmetric(4, 2)),
+                                            ),
+                                            &name,
+                                        );
                                         if std::mem::take(focus) {
                                             r.request_focus();
                                         }
-                                        if r.lost_focus() {
-                                            if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                                cancel_edit = true;
-                                            } else {
-                                                commit_edit = Some((row, c, text.clone()));
+                                        match edit_end(ui, &r) {
+                                            Some(EditEnd::Cancel) => cancel_edit = true,
+                                            Some(EditEnd::Commit) => {
+                                                commit_edit = Some((row, c, text.clone()))
                                             }
+                                            None => {}
                                         }
                                         return;
                                     }
@@ -1426,7 +1492,7 @@ impl ResultGrid {
                                             p.null_text,
                                         ),
                                         (v, None) => (
-                                            super::grid_tools::display_with(v, &ext),
+                                            super::grid_tools::display_with(v, ext),
                                             if ext.color_by_type {
                                                 super::grid_tools::type_color(v, p)
                                             } else {
@@ -1448,21 +1514,21 @@ impl ResultGrid {
                                                 | Value::Decimal(_)
                                         );
                                     // Screen readers announce the column, the row and the value.
+                                    // The text is formatted only when accessibility asks for it.
                                     {
-                                        let spoken = format!(
-                                            "{}, {} {}: {}",
-                                            columns[c].name,
-                                            t("Grid_RowWord"),
-                                            view_row + 1,
-                                            text
-                                        );
                                         let selected_cell = selected;
-                                        response.widget_info(move || {
+                                        let column = &columns[c].name;
+                                        let shown = &text;
+                                        response.widget_info(|| {
                                             egui::WidgetInfo::selected(
                                                 egui::Role::Label,
                                                 true,
                                                 selected_cell,
-                                                spoken.clone(),
+                                                format!(
+                                                    "{column}, {} {}: {shown}",
+                                                    t("Grid_RowWord"),
+                                                    view_row + 1,
+                                                ),
                                             )
                                         });
                                     }
@@ -1524,8 +1590,8 @@ impl ResultGrid {
                                                     .contains(&c),
                                             editable,
                                             followable,
-                                            row,
-                                            c,
+                                            (row, c),
+                                            &mut tool_actions,
                                         );
                                         self.cell_menu(ui, row, c, editable, &mut tool_actions);
                                     });
@@ -1548,19 +1614,7 @@ impl ResultGrid {
             self.editing = None;
         } else if let Some((row, c, text)) = commit_edit {
             self.editing = None;
-            // A text starting with a backslash (`\\now()` typed as \now()) is SQL written as is.
-            let expression = text
-                .strip_prefix('\\')
-                .filter(|e| !e.trim().is_empty())
-                .map(super::grid_tools::expression);
-            let value = match expression {
-                Some(e) => (self.value(row, c) != &e).then_some(e),
-                None => edited_value(self.value(row, c), &text, self.result.columns[c].kind),
-            };
-            if let Some(value) = value {
-                self.checkpoint();
-                self.set_value(row, c, value);
-            }
+            self.commit_edit(row, c, &text);
         }
         if let Some(c) = sort_clicked {
             self.sort = match self.sort {
@@ -1663,6 +1717,24 @@ impl ResultGrid {
         let _ = events;
     }
 
+    /// Writes what was typed into a cell (grid or record view), as one undo step, when it
+    /// changes the value. A text starting with a backslash (`\\now()` typed as \now()) is SQL
+    /// written as is.
+    pub(crate) fn commit_edit(&mut self, row: usize, c: usize, text: &str) {
+        let expression = text
+            .strip_prefix('\\')
+            .filter(|e| !e.trim().is_empty())
+            .map(super::grid_tools::expression);
+        let value = match expression {
+            Some(e) => (self.value(row, c) != &e).then_some(e),
+            None => edited_value(self.value(row, c), text, self.result.columns[c].kind),
+        };
+        if let Some(value) = value {
+            self.checkpoint();
+            self.set_value(row, c, value);
+        }
+    }
+
     fn open_value_viewer(&self, state: &mut AppState, row: usize, c: usize) {
         let column = &self.result.columns[c];
         let viewer = super::value_viewer::ValueViewer::new(
@@ -1672,6 +1744,26 @@ impl ResultGrid {
         );
         state.send(AppCommand::ShowOverlay(Box::new(viewer)));
     }
+}
+
+/// How a cell editor ended this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EditEnd {
+    Commit,
+    Cancel,
+}
+
+/// The one rule for ending a cell edit, shared by the grid and the record view: losing the
+/// focus commits, unless Escape took it (then the typed text is dropped).
+pub(crate) fn edit_end(ui: &Ui, editor: &egui::Response) -> Option<EditEnd> {
+    if !editor.lost_focus() {
+        return None;
+    }
+    Some(if ui.input(|i| i.key_pressed(Key::Escape)) {
+        EditEnd::Cancel
+    } else {
+        EditEnd::Commit
+    })
 }
 
 enum CellAction {
@@ -1696,8 +1788,8 @@ fn cell_menu(
     cell_writable: bool,
     editable: bool,
     followable: bool,
-    row: usize,
-    c: usize,
+    (row, c): (usize, usize),
+    tool_actions: &mut Vec<super::grid_tools::ToolAction>,
 ) {
     if ui
         .button(format!("{}  {}", icons::COPY, t("Grid_CopyCell")))
@@ -1720,6 +1812,8 @@ fn cell_menu(
                 ui.close();
             }
         }
+        ui.separator();
+        ResultGrid::copy_as_entries(ui, tool_actions);
     });
     ui.separator();
     if ui
@@ -1745,7 +1839,10 @@ fn cell_menu(
             actions.push(CellAction::Edit(row, c));
             ui.close();
         }
-        if ui.button(t("Grid_SetNull")).clicked() {
+        if ui
+            .button(format!("{}  {}", icons::SET_NULL, t("Grid_SetNull")))
+            .clicked()
+        {
             actions.push(CellAction::SetNull(row, c));
             ui.close();
         }
@@ -1760,40 +1857,80 @@ fn cell_menu(
     }
 }
 
-/// Orders values for the client-side sort: NULL first, numbers by value, the rest as text.
-pub fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    fn number(v: &Value) -> Option<f64> {
-        match v {
-            Value::Int(i) => Some(*i as f64),
-            Value::UInt(u) => Some(*u as f64),
-            Value::Float(f) => Some(*f),
-            Value::Decimal(d) => d.parse().ok(),
-            Value::Interval(i) => Some(i.approx_micros()),
-            _ => None,
-        }
+/// An `f64` ordered by [`f64::total_cmp`], so NaN and the infinities have a place.
+#[derive(Debug, Clone, Copy)]
+pub struct TotalF64(pub f64);
+
+impl PartialEq for TotalF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
     }
-    match (a, b) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        (Value::Date(x), Value::Date(y)) => x.cmp(y),
-        (Value::DateTime(x), Value::DateTime(y)) => x.cmp(y),
-        (Value::DateTimeTz(x), Value::DateTimeTz(y)) => x.cmp(y),
-        (Value::Time(x), Value::Time(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        _ => match (number(a), number(b)) {
-            (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
-            _ => copy::display(a)
-                .to_lowercase()
-                .cmp(&copy::display(b).to_lowercase()),
-        },
+}
+impl Eq for TotalF64 {}
+impl PartialOrd for TotalF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for TotalF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
     }
 }
 
-/// Turns what was typed into a cell into a value of the column's kind. An empty cell is NULL;
-/// text that does not parse as the column's kind is kept as text and the
-/// engine decides.
+/// What a value sorts by: kinds first (NULL, booleans, numbers, dates and times, intervals, text,
+/// bytes), then the value inside its kind. Being a plain lexicographic key, it is a total order
+/// whatever a column mixes (SQLite stores `10`, `'9'` and `9.5` side by side; a float column can
+/// hold NaN), which `slice::sort_by` requires. Text keys are computed once per row by the sort.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SortKey<'a> {
+    Null,
+    Bool(bool),
+    /// The number as `f64`, then exact tie-breaks: integers (by their exact value) before floats
+    /// before decimals (by their text), so values the `f64` cannot tell apart keep an order.
+    Number(TotalF64, u8, i128, &'a str),
+    Date(chrono::NaiveDate),
+    DateTime(chrono::NaiveDateTime),
+    DateTimeTz(chrono::DateTime<chrono::FixedOffset>),
+    Time(chrono::NaiveTime),
+    Interval(TotalF64),
+    /// Lowercased text, then the text itself.
+    Text(String, std::borrow::Cow<'a, str>),
+    Bytes(&'a [u8]),
+}
+
+/// The key a value sorts by: the one rule every client-side ordering of values uses.
+pub fn sort_key(v: &Value) -> SortKey<'_> {
+    match v {
+        Value::Null => SortKey::Null,
+        Value::Bool(b) => SortKey::Bool(*b),
+        Value::Int(i) => SortKey::Number(TotalF64(*i as f64), 0, *i as i128, ""),
+        Value::UInt(u) => SortKey::Number(TotalF64(*u as f64), 0, *u as i128, ""),
+        Value::Float(f) => SortKey::Number(TotalF64(*f), 1, 0, ""),
+        Value::Decimal(d) => match d.trim().parse::<f64>() {
+            Ok(f) => SortKey::Number(TotalF64(f), 2, 0, d.as_str()),
+            Err(_) => SortKey::Text(d.to_lowercase(), std::borrow::Cow::Borrowed(d)),
+        },
+        Value::Date(d) => SortKey::Date(*d),
+        Value::DateTime(d) => SortKey::DateTime(*d),
+        Value::DateTimeTz(d) => SortKey::DateTimeTz(*d),
+        Value::Time(t) => SortKey::Time(*t),
+        Value::Interval(i) => SortKey::Interval(TotalF64(i.approx_micros())),
+        Value::Text(s) => SortKey::Text(s.to_lowercase(), std::borrow::Cow::Borrowed(s)),
+        Value::Bytes(b) => SortKey::Bytes(b),
+        other => {
+            let text = copy::display(other);
+            SortKey::Text(text.to_lowercase(), std::borrow::Cow::Owned(text))
+        }
+    }
+}
+
+/// Orders values for the client-side sort and the aggregates' minimum and maximum: a total
+/// order, see [`SortKey`].
+pub fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
+    sort_key(a).cmp(&sort_key(b))
+}
+
 /// The value an edit leaves in a cell, or `None` when it changed nothing: a cell opened and
 /// closed without touching its text is not an edit, even when reading the text back would give
 /// another representation of the same value (a date, a decimal, a timestamp) — the phase-1 grid
@@ -1806,6 +1943,8 @@ pub fn edited_value(current: &Value, text: &str, kind: ValueKind) -> Option<Valu
     (*current != value).then_some(value)
 }
 
+/// Turns what was typed into a cell into a value of the column's kind. An empty cell is NULL;
+/// text that does not parse as the column's kind is kept as text and the engine decides.
 pub fn parse_input(text: &str, kind: ValueKind) -> Value {
     if text.is_empty() {
         return Value::Null;
@@ -1900,6 +2039,41 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+/// A one-column (text) grid over the rows given, for the tests of the grid's tools.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    pub(crate) fn grid_of(rows: Vec<Vec<Value>>) -> ResultGrid {
+        let result = ResultSet {
+            statement: gogosql_abstractions::StatementInfo {
+                index: 0,
+                text: "select".into(),
+                start_offset: 0,
+                length: 6,
+                start_line: 1,
+                kind: gogosql_abstractions::StatementKind::Query,
+            },
+            elapsed: std::time::Duration::ZERO,
+            result_set_index: 0,
+            columns: vec![ResultColumn {
+                ordinal: 0,
+                name: "v".into(),
+                engine_type_name: "text".into(),
+                kind: ValueKind::Text,
+                hidden: false,
+            }],
+            rows: Arc::new(RowStore {
+                rows,
+                is_truncated: false,
+                cursor: None,
+            }),
+            identity: Default::default(),
+        };
+        ResultGrid::new(Id::unique("test grid"), result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1988,7 +2162,7 @@ mod tests {
         g.set_value(1, 1, Value::Text("x".into()));
         g.deleted.insert(0);
         g.add_row();
-        g.set_value(2, 1, Value::Text("new".into()));
+        g.set_value(NEW_ROW_BASE, 1, Value::Text("new".into()));
         let changes = g.pending_changes();
         assert_eq!(changes.len(), 3);
         assert_eq!(changes[0].kind, RowChangeKind::Delete);
@@ -2022,7 +2196,7 @@ mod tests {
     fn a_deleted_new_row_is_nothing() {
         let mut g = grid(rows());
         g.add_row();
-        g.deleted.insert(2);
+        g.deleted.insert(NEW_ROW_BASE);
         assert!(g.pending_changes().is_empty());
     }
 
@@ -2043,7 +2217,7 @@ mod tests {
         g.set_value(0, 1, Value::Text("q".into()));
         g.add_row();
         g.add_row();
-        g.set_value(3, 0, Value::Int(9));
+        g.set_value(NEW_ROW_BASE + 1, 0, Value::Int(9));
         g.selection = Some(Selection {
             anchor: (1, 0),
             cursor: (1, 0),
@@ -2148,7 +2322,7 @@ mod tests {
         page1.deleted.insert(0);
         page1.add_row();
         page1.add_row();
-        page1.set_value(3, 1, Value::Text("new".into()));
+        page1.set_value(NEW_ROW_BASE + 1, 1, Value::Text("new".into()));
         let edits = page1.export_pending().unwrap();
         assert_eq!(edits.columns, ["id", "name"]);
         assert_eq!(edits.original(&[Value::Int(2)]), Some(&rows()[1][..]));
@@ -2176,12 +2350,148 @@ mod tests {
         let mut g = grid(rows());
         g.result.identity.key_ordinals.clear();
         g.add_row();
-        g.set_value(2, 1, Value::Text("n".into()));
+        g.set_value(NEW_ROW_BASE, 1, Value::Text("n".into()));
         let edits = g.export_pending().unwrap();
         assert!(edits.key_columns.is_empty());
         assert_eq!(edits.inserts.len(), 1);
         // An edit of an existing row cannot be told apart without a key.
         g.set_value(0, 1, Value::Text("z".into()));
         assert!(g.export_pending().is_none());
+    }
+
+    #[test]
+    fn reading_more_rows_never_moves_a_new_row() {
+        let mut g = grid(rows());
+        g.add_row();
+        let new = NEW_ROW_BASE;
+        g.set_value(new, 1, Value::Text("typed".into()));
+        assert!(matches!(g.editing, Some((r, ..)) if r == new));
+        // "Load more" appends rows read from the cursor after the new row was added.
+        g.append_rows(
+            vec![
+                vec![Value::Int(3), Value::Text("c".into())],
+                vec![Value::Int(4), Value::Text("d".into())],
+            ],
+            false,
+        );
+        let changes = g.pending_changes();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].kind, RowChangeKind::Insert);
+        assert_eq!(
+            changes[0].changed_values.get(&1),
+            Some(&Value::Text("typed".into()))
+        );
+        // The rows read stay untouched and the new row still shows what was typed.
+        assert_eq!(g.value(2, 1), &Value::Text("c".into()));
+        assert_eq!(g.value(new, 1), &Value::Text("typed".into()));
+        g.rebuild_view();
+        assert_eq!(g.view, vec![0, 1, 2, 3, new]);
+        // Undo history also keeps addressing it.
+        g.checkpoint();
+        g.set_value(new, 0, Value::Int(9));
+        g.undo();
+        assert_eq!(g.value(new, 0), &Value::Null);
+        assert_eq!(g.pending_count(), 1);
+    }
+
+    #[test]
+    fn the_sort_is_a_total_order_on_mixed_and_nan_values() {
+        let mut values = vec![
+            Value::Int(10),
+            Value::Text("9".into()),
+            Value::Int(9),
+            Value::Float(f64::NAN),
+            Value::Null,
+            Value::Text("a".into()),
+            Value::Float(9.0),
+            Value::Bool(true),
+        ];
+        // Transitive on every triple: the property `sort_by` relies on.
+        for a in &values {
+            for b in &values {
+                for c in &values {
+                    if compare_values(a, b).is_le() && compare_values(b, c).is_le() {
+                        assert!(compare_values(a, c).is_le(), "{a:?} {b:?} {c:?}");
+                    }
+                }
+                assert_eq!(compare_values(a, b), compare_values(b, a).reverse());
+            }
+        }
+        values.sort_by(compare_values);
+        assert_eq!(values[0], Value::Null);
+        let mut g = grid(
+            [Value::Int(10), Value::Text("9".into()), Value::Int(9)]
+                .into_iter()
+                .map(|v| vec![v, Value::Null])
+                .collect(),
+        );
+        g.sort = Some((0, true));
+        g.rebuild_view();
+        assert_eq!(g.view, vec![2, 0, 1]);
+        g.sort = Some((0, false));
+        g.view_dirty = true;
+        g.rebuild_view();
+        assert_eq!(g.view, vec![1, 0, 2]);
+        // Integers past 2^53 keep their order.
+        assert!(
+            compare_values(
+                &Value::Int(9_007_199_254_740_993),
+                &Value::Int(9_007_199_254_740_992)
+            )
+            .is_gt()
+        );
+    }
+
+    #[test]
+    fn undo_history_is_bounded_by_cells() {
+        let mut g = grid(rows());
+        for i in 0..300 {
+            g.checkpoint();
+            g.set_value(0, 1, Value::Text(i.to_string()));
+        }
+        // Depth bound: the oldest steps went.
+        let mut steps = 0;
+        while g.can_undo() {
+            g.undo();
+            steps += 1;
+        }
+        assert_eq!(steps, 200);
+    }
+
+    #[test]
+    fn a_cell_chosen_before_the_rows_changed_is_refused() {
+        let mut g = grid(rows());
+        g.add_row();
+        let target = g.cell_target(NEW_ROW_BASE, 1);
+        assert!(g.target_valid(target));
+        // Undone: the new row is gone.
+        g.revert();
+        assert!(!g.target_valid(target));
+        let target = g.cell_target(1, 1);
+        g.set_result(g.result.clone());
+        assert!(!g.target_valid(target));
+    }
+
+    #[test]
+    fn a_rerun_carries_pending_edits_by_key() {
+        let mut g = grid(rows());
+        g.set_value(1, 1, Value::Text("x".into()));
+        g.add_row();
+        g.set_value(NEW_ROW_BASE, 1, Value::Text("new".into()));
+        // The statement read again with more rows, in another order.
+        let mut more = g.result.clone();
+        more.rows = Arc::new(RowStore {
+            rows: vec![
+                vec![Value::Int(3), Value::Text("c".into())],
+                vec![Value::Int(2), Value::Text("b".into())],
+                vec![Value::Int(1), Value::Text("a".into())],
+            ],
+            is_truncated: false,
+            cursor: None,
+        });
+        g.reload_keeping_edits(more);
+        assert_eq!(g.value(1, 1), &Value::Text("x".into()));
+        assert_eq!(g.pending_count(), 2);
+        assert!(g.tools.message.is_none());
     }
 }

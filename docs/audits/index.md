@@ -17,3 +17,16 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [gogosql-data (full read)](2026-12-07-data-deep.md) | 3 | 6 | 4 | Fixed |
 | [Providers: all seven (full read)](2026-12-07-providers-deep.md) | 1 | 4 | 3 | Fixed |
 | [Scripts, CI, installers, docs](2026-12-07-scripts-ci-docs.md) | 0 | 6 | 9 | Fixed |
+
+## Cycle 2 (2026-12-07)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: tools, overlays, admin (cycle 2)](2026-12-07-c2-ui-tools-overlays-admin.md) | 0 | 4 | 3 | Fixed |
+| [gogosql-sql formatter, splitter, SQLite rebuild (cycle 2)](2026-12-07-c2-formatter-splitter-rebuild.md) | 1 | 1 | 1 | Fixed |
+| [MCP guard, SQL readers, core, abstractions (cycle 2)](2026-12-07-c2-mcp-guard-readers-core.md) | 6 | 7 | 5 | Fixed |
+| [Interface: workspace, MCP server, workbench, widgets (cycle 2)](2026-12-07-c2-ui-workspace-workbench.md) | 1 | 15 | 8 | Fixed |
+| [Interface: documents and editor (cycle 2)](2026-12-07-c2-ui-documents-editor.md) | 1 | 1 | 3 | Fixed |
+| [Interface: query builder, debugger, object editor, reports, printing (cycle 2)](2026-12-07-c2-ui-documents-large.md) | 3 | 7 | 8 | Fixed |
+| [Interface: results grid, charts, plans (cycle 2)](2026-12-07-c2-ui-results.md) | 4 | 8 | 14 | Fixed |
+| [Providers: Oracle and MySQL full read (cycle 2)](2026-12-07-c2-oracle-mysql.md) | 0 | 8 | 4 | Fixed |

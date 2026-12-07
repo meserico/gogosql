@@ -59,8 +59,9 @@ impl ConnectionEnvironment {
     }
 }
 
-/// Everything needed to open one connection. Immutable once built and cheap to clone.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Everything needed to open one connection. Immutable once built and cheap to clone. Its
+/// `Debug` masks every secret parameter, so a stray `?descriptor` in a log leaks nothing.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConnectionDescriptor {
     pub id: uuid::Uuid,
     pub display_name: String,
@@ -71,6 +72,52 @@ pub struct ConnectionDescriptor {
     pub environment: ConnectionEnvironment,
     #[serde(default)]
     pub is_read_only: bool,
+}
+
+/// What a masked value prints as.
+pub const MASKED: &str = "***";
+
+/// Whether a parameter name holds a secret (a password, a passphrase, a token…). Errs on the
+/// side of masking: it only decides what `Debug` prints.
+pub fn is_secret_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "password",
+        "passphrase",
+        "pwd",
+        "secret",
+        "token",
+        "credential",
+        "apikey",
+        "api_key",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+impl std::fmt::Debug for ConnectionDescriptor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parameters: BTreeMap<&str, &str> = self
+            .parameters
+            .iter()
+            .map(|(k, v)| {
+                let shown = if is_secret_name(k) && !v.is_empty() {
+                    MASKED
+                } else {
+                    v.as_str()
+                };
+                (k.as_str(), shown)
+            })
+            .collect();
+        f.debug_struct("ConnectionDescriptor")
+            .field("id", &self.id)
+            .field("display_name", &self.display_name)
+            .field("provider_id", &self.provider_id)
+            .field("parameters", &parameters)
+            .field("environment", &self.environment)
+            .field("is_read_only", &self.is_read_only)
+            .finish()
+    }
 }
 
 impl ConnectionDescriptor {
@@ -248,5 +295,32 @@ mod version_tests {
         assert_eq!(parse_version("PostgreSQL 16.2 on x86"), Some((16, 2, 0)));
         assert_eq!(parse_version("12..3"), Some((12, 0, 0)));
         assert_eq!(parse_version("8.0.36-log"), Some((8, 0, 36)));
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::*;
+
+    #[test]
+    fn debug_masks_secrets() {
+        let mut parameters = BTreeMap::new();
+        parameters.insert("Password".to_string(), "hunter2".to_string());
+        parameters.insert("SshKeyPassphrase".to_string(), "pp".to_string());
+        parameters.insert("Host".to_string(), "db".to_string());
+        let d = ConnectionDescriptor {
+            id: uuid::Uuid::nil(),
+            display_name: "x".into(),
+            provider_id: ProviderId("sqlite".into()),
+            parameters,
+            environment: ConnectionEnvironment::Development,
+            is_read_only: false,
+        };
+        let text = format!("{d:?}");
+        assert!(
+            !text.contains("hunter2") && !text.contains("\"pp\""),
+            "{text}"
+        );
+        assert!(text.contains("db"));
     }
 }

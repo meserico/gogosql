@@ -46,6 +46,8 @@ be used entirely from the keyboard and with a screen reader.
   **Thousands separator**, **Alternate row shading**, **Colour values by type**, **Maximum rows
   per result** (only the rows fetched are capped; the statement runs as written; each SQL editor
   can override it from its header).
+- **Notes:** a Date format with an invalid specifier (`%Q`, a lone `%`) is shown in red, in a red outline, with the
+  reason on hover, and dates keep the standard format until it is fixed.
 
 ## Execution
 
@@ -60,12 +62,46 @@ Every main command can be rebound, starting from a preset.
 - **Where:** Preferences > Keyboard.
 - **How:**
   - **Preset**: GoGoSql (the defaults), "F5 to run", "Alt+X script", "Ctrl+Alt+L format".
+  - The editor's **Switch database** (Ctrl+9), **Switch schema** (Ctrl+0) and **Duplicate line**
+    (Ctrl+Shift+D) are rebindable like the other commands.
+  - The result grid's keys have their own entries, from "Grid: undo" to "Grid: delete rows"
+    (undo, redo and its second key Ctrl+Y, find, replace, Tab for the record view, F2 and Enter
+    to edit a cell, Delete for rows). Rebinding them never changes the SQL editor's keys that
+    share the same default, and the other way round.
   - Each command shows its key; click it and **Press keys…** to record a new one, or **Reset**
     to go back to the default. A command can be left **(none)**.
   - Menus show the keys in force.
   - When one shortcut contains another (Ctrl+Alt+L and Ctrl+L), the one with more modifiers
     wins: Ctrl+Alt+L locks, it never runs Explain.
 - **Notes:** on macOS Ctrl is Cmd and Alt is Option.
+
+## External tools
+
+Programs of your own, started from the editor with the connection and the text in front.
+
+- **Where:** Preferences > **Extensions**; the **Extensions** menu runs them and **Configure
+  tools…** opens this section.
+- **How:**
+  - **Add tool**, then **Name**, **Program**, **Arguments (one per line)** and **Working
+    folder**. The program is started directly, never through a shell. In the arguments
+    `${connection}`, `${provider}`, `${host}`, `${port}`, `${database}`, `${user}`,
+    `${selection}` (the selection, or the whole text), `${text}` and `${file}` are replaced.
+    Passwords are never offered.
+  - **Send the selection to standard input** writes the selection to the program.
+  - **Output**: **SQL editor** (a new editor with the output), **Grid (CSV)** (a window with the
+    output read as CSV: comma, semicolon or tab, quoted fields; only the rows in view are drawn,
+    and **Copy all** copies it as tab-separated text) or **Notification**.
+- **Notes:** a program running longer than 300 s is stopped. Output beyond 16 MiB is cut, with
+  "[Output cut at 16 MiB]" at its end; the program still runs to its end. **Remove tool** deletes
+  one.
+
+## Packs
+
+- **Where:** Preferences > **Extensions**: **Export pack…** and **Import pack…**.
+- **How:** a pack is a `*.gogosql-pack.json` file with the external tools, the editor templates
+  and the user reports. Importing merges by name: an item with the same name is replaced, the
+  others are added ("{0} items imported."). A file that is not a pack is refused with "The file
+  is not a GoGoSql extension pack.".
 
 ## Export and import of settings
 

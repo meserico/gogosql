@@ -228,13 +228,12 @@ fn status_ui(ui: &mut egui::Ui, state: &AppState, danger: egui::Color32) {
             mcp::set_token(&fresh);
         }
     });
-    let entries = mcp::log();
-    let title = crate::i18n::tf_strings("Mcp_Activity", &[entries.len().to_string()]);
+    let title = crate::i18n::tf_strings("Mcp_Activity", &[mcp::log_len().to_string()]);
     crate::accordion::Accordion::new("mcp_activity").section(ui, 0, &title, None, |ui| {
         egui::ScrollArea::vertical()
             .max_height(200.0)
             .show(ui, |ui| {
-                for e in entries.iter().take(100) {
+                mcp::visit_log(100, |e| {
                     ui.label(
                         egui::RichText::new(format!(
                             "{}  {}  {}  {}  → {}",
@@ -247,7 +246,7 @@ fn status_ui(ui: &mut egui::Ui, state: &AppState, danger: egui::Color32) {
                         .monospace()
                         .small(),
                     );
-                }
+                });
             });
     });
 }

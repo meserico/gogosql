@@ -1669,7 +1669,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             app.state.settings.ext.privacy_mode = !app.state.settings.ext.privacy_mode;
             app.state.save_settings();
         }
-        W::ApproveNextRun(_) => crate::workspace::safety::approve_next_run(&app.state.ctx),
+        W::ApproveNextRun(key) => crate::workspace::safety::approve_next_run(&app.state.ctx, key),
         W::ShowWorkSessions => {
             save(app);
             app.work.page = Some(crate::shell::sessions_page::SessionsPage::opening());

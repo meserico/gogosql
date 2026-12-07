@@ -213,30 +213,25 @@ impl DashboardDocument {
     /// Starts writing the dashboard in the background; it counts as saved once written (a
     /// failure is reported, with its code, by the task service).
     fn save(&mut self, state: &AppState) {
-        let path = match &self.path {
-            Some(p) => p.clone(),
-            None => {
-                let name: String = self
-                    .spec
-                    .name
-                    .chars()
-                    .map(|c| {
-                        if c.is_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                dashboards_dir(state.paths.user_data_dir()).join(format!("{name}.json"))
-            }
-        };
         let spec = self.spec.clone();
         let written = spec.clone();
-        let job = crate::results::file_io::spawn_write_with(state, path, move || {
+        let build = move || {
             serde_json::to_vec_pretty(&written)
                 .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))
-        });
+        };
+        use crate::results::file_io;
+        // A dashboard saved for the first time never replaces another one's file.
+        let job = match &self.path {
+            Some(p) => file_io::spawn_write_with(state, p.clone(), build),
+            None => file_io::spawn_write_new(
+                state,
+                dashboards_dir(state.paths.user_data_dir()),
+                self.spec.name.clone(),
+                "dashboard",
+                "json",
+                build,
+            ),
+        };
         self.saving = Some((job, spec));
     }
 

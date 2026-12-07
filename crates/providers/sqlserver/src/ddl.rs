@@ -38,6 +38,29 @@ fn is_blank(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim().is_empty())
 }
 
+/// The three levels (schema, table, column) every extended-property procedure takes. A table
+/// designed without a schema lives in `dbo`, the default schema of a new table.
+fn column_levels(dialect: &dyn Dialect, table: &TableDefinition, column: &str) -> String {
+    format!(
+        "@level0type = N'SCHEMA', @level0name = {}, @level1type = N'TABLE', @level1name = {}, \
+         @level2type = N'COLUMN', @level2name = {}",
+        dialect.escape_literal(table.schema_name.as_deref().unwrap_or("dbo")),
+        dialect.escape_literal(&table.name),
+        dialect.escape_literal(column)
+    )
+}
+
+/// Whether the column already has its `MS_Description` property, as a T-SQL condition.
+fn description_exists(dialect: &dyn Dialect, table: &TableDefinition, column: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM sys.fn_listextendedproperty(N'MS_Description', N'SCHEMA', {}, \
+         N'TABLE', {}, N'COLUMN', {}))",
+        dialect.escape_literal(table.schema_name.as_deref().unwrap_or("dbo")),
+        dialect.escape_literal(&table.name),
+        dialect.escape_literal(column)
+    )
+}
+
 impl DdlGenerator for SqlServerDdlGenerator {
     fn column_types(&self) -> &[&'static str] {
         COLUMN_TYPES
@@ -132,6 +155,48 @@ impl DdlGenerator for SqlServerDdlGenerator {
             limitations.push(DdlLimitation::new(
                 "Ddl_SqlServerDefaultChangeUnsupported",
                 &[&after.name],
+            ));
+        }
+    }
+
+    /// A column comment is the `MS_Description` extended property: it is dropped when present.
+    fn append_comment_removal(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        _before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        statements.push(format!(
+            "IF {} EXEC sp_dropextendedproperty @name = N'MS_Description', {};",
+            description_exists(dialect, table, &after.name),
+            column_levels(dialect, table, &after.name)
+        ));
+    }
+
+    /// A column comment is the `MS_Description` extended property, updated when the column
+    /// already has one and added otherwise, so one statement serves a new and a changed comment.
+    fn append_comments(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        for column in &table.columns {
+            let Some(comment) = column.comment.as_deref().filter(|c| !c.trim().is_empty()) else {
+                continue;
+            };
+            let arguments = format!(
+                "@name = N'MS_Description', @value = {}, {}",
+                dialect.escape_literal(comment),
+                column_levels(dialect, table, &column.name)
+            );
+            statements.push(format!(
+                "IF {} EXEC sp_updateextendedproperty {arguments} ELSE EXEC sp_addextendedproperty {arguments};",
+                description_exists(dialect, table, &column.name)
             ));
         }
     }
@@ -365,5 +430,30 @@ mod tests {
             script.limitations[0].message_key,
             "Ddl_SqlServerDefaultChangeUnsupported"
         );
+    }
+
+    #[test]
+    fn a_column_comment_is_its_ms_description_property() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut commented = original.clone();
+        commented.columns[1].comment = Some("the name".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &commented);
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        assert_eq!(script.statements.len(), 1);
+        let set = &script.statements[0];
+        assert!(set.starts_with("IF EXISTS (SELECT 1 FROM sys.fn_listextendedproperty("));
+        assert!(set.contains("EXEC sp_updateextendedproperty @name = N'MS_Description'"));
+        assert!(set.contains("ELSE EXEC sp_addextendedproperty"));
+        assert!(set.contains("@value = N'the name'"));
+        assert!(set.contains("@level0name = N'dbo'") && set.contains("@level2name = N'name'"));
+
+        let script = d.ddl().generate_alter(d.as_ref(), &commented, &original);
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        assert!(script.statements[0].contains("EXEC sp_dropextendedproperty"));
+
+        let created = d.ddl().generate_create(d.as_ref(), &commented);
+        assert_eq!(created.statements.len(), 2);
+        assert!(created.statements[1].contains("sp_addextendedproperty"));
     }
 }

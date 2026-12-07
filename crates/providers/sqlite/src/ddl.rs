@@ -39,7 +39,8 @@ impl DdlGenerator for SqliteDdlGenerator {
     }
 
     /// The rebuild: create, copy, drop, rename, in one transaction, with foreign keys switched
-    /// off around it and checked before commit.
+    /// off around it and checked before commit: a violation rolls the transaction back
+    /// (`GGS-SQLITE-0001`).
     fn rebuild_table(
         &self,
         dialect: &dyn Dialect,

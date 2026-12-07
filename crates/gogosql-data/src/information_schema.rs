@@ -214,6 +214,12 @@ pub trait InformationSchemaHooks: Send + Sync {
         "data_type".into()
     }
 
+    /// The SQL expression reading a column's comment in `information_schema.columns`, which
+    /// the standard does not define: `NULL` for an engine without one.
+    fn column_comment_expression(&self) -> &'static str {
+        "NULL"
+    }
+
     /// The object's own definition, when the engine can report one.
     fn read_source(
         &self,
@@ -936,10 +942,11 @@ pub fn read_design_columns<H: InformationSchemaHooks + ?Sized>(
     )?;
     let sql = format!(
         "SELECT column_name, data_type, is_nullable, column_default,\n       \
-         character_maximum_length, numeric_precision, numeric_scale, datetime_precision, {}\n\
+         character_maximum_length, numeric_precision, numeric_scale, datetime_precision, {}, {}\n\
          FROM information_schema.columns\n\
          WHERE table_schema = {} AND table_name = {}{filter}\nORDER BY ordinal_position",
         hooks.type_expression(TypeSource::Column),
+        hooks.column_comment_expression(),
         hooks.parameter_name(dialect, 0),
         hooks.parameter_name(dialect, 1)
     );
@@ -965,6 +972,7 @@ pub fn read_design_columns<H: InformationSchemaHooks + ?Sized>(
             let mut c = ColumnDefinition::new(text(r, 0)?, type_name);
             c.is_nullable = text(r, 2).is_some_and(|v| v.eq_ignore_ascii_case("YES"));
             c.default_expression = text(r, 3);
+            c.comment = text(r, 9).filter(|c| !c.trim().is_empty());
             // The name it was loaded under: without it a rename in the designer reads as a drop
             // and an add, and the column's data is lost.
             c.original_name = Some(c.name.clone());

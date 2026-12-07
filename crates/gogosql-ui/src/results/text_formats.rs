@@ -139,6 +139,12 @@ fn xml_name(name: &str) -> String {
     s
 }
 
+/// A character XML 1.0 does not allow in a document: the C0 controls but tab, LF and CR, and the
+/// non-characters U+FFFE and U+FFFF.
+fn xml_forbidden(c: char) -> bool {
+    (c < ' ' && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
 /// An XML document, one element per row.
 pub fn xml(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n");
@@ -149,10 +155,17 @@ pub fn xml(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
             if v.is_null() {
                 out.push_str(&format!("<{name} null=\"true\"/>"));
             } else {
-                out.push_str(&format!(
-                    "<{name}>{}</{name}>",
-                    html_escape(&text_of(v, ""))
-                ));
+                let text = text_of(v, "");
+                if text.chars().any(xml_forbidden) {
+                    // XML 1.0 cannot carry these characters even escaped: the value goes as the
+                    // hex of its UTF-8 bytes, marked so a reader can decode it.
+                    out.push_str(&format!(
+                        "<{name} encoding=\"hex\">{}</{name}>",
+                        gogosql_sql::dialect::hex_upper(text.as_bytes())
+                    ));
+                } else {
+                    out.push_str(&format!("<{name}>{}</{name}>", html_escape(&text)));
+                }
             }
         }
         out.push_str("</row>\n");
@@ -327,5 +340,16 @@ mod tests {
         let b = Value::Int(1);
         let c = Value::Text("o'k".into());
         assert_eq!(in_list(&[&a, &b, &c], None), "(1, 'o''k')");
+    }
+
+    #[test]
+    fn xml_never_carries_forbidden_characters() {
+        let c = col("a");
+        let bad = Value::Text("x\u{1}y".into());
+        let ok = Value::Text("t\tn".into());
+        let xml = xml(&[&c], &[vec![&bad], vec![&ok]]);
+        assert!(!xml.contains('\u{1}'));
+        assert!(xml.contains("<a encoding=\"hex\">780179</a>"));
+        assert!(xml.contains("<a>t\tn</a>"));
     }
 }

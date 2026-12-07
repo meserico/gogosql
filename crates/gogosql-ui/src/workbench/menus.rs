@@ -7,10 +7,15 @@ use crate::state::AppState;
 use egui::Ui;
 use gogosql_abstractions::PlanOptions;
 
-fn entry(ui: &mut Ui, label: String, shortcut: Option<&str>, enabled: bool) -> bool {
+fn entry(
+    ui: &mut Ui,
+    label: String,
+    shortcut: Option<&egui::KeyboardShortcut>,
+    enabled: bool,
+) -> bool {
     let mut button = egui::Button::new(label);
     if let Some(s) = shortcut {
-        button = button.shortcut_text(s);
+        button = button.shortcut_text(crate::gestures::text(&crate::gestures::effective(s)));
     }
     let clicked = ui.add_enabled(enabled, button).clicked();
     if clicked {
@@ -56,10 +61,20 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
         state.send(op(EditorOp::ToggleSqlcmd));
     }
     ui.separator();
-    if entry(ui, t("Editor_PickDatabase"), Some("Ctrl+9"), editor) {
+    if entry(
+        ui,
+        t("Editor_PickDatabase"),
+        Some(&crate::gestures::PICK_DATABASE),
+        editor,
+    ) {
         state.send(op(EditorOp::PickDatabase));
     }
-    if entry(ui, t("Editor_PickSchema"), Some("Ctrl+0"), editor) {
+    if entry(
+        ui,
+        t("Editor_PickSchema"),
+        Some(&crate::gestures::PICK_SCHEMA),
+        editor,
+    ) {
         state.send(op(EditorOp::PickSchema));
     }
     if entry(ui, t("Editor_ExpandStar"), None, editor) {
@@ -71,7 +86,12 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
     if entry(ui, t("Editor_InsertUuid"), None, editor) {
         state.send(op(EditorOp::InsertUuid));
     }
-    if entry(ui, t("Editor_DuplicateLine"), Some("Ctrl+Shift+D"), editor) {
+    if entry(
+        ui,
+        t("Editor_DuplicateLine"),
+        Some(&crate::gestures::DUPLICATE_LINE),
+        editor,
+    ) {
         state.send(op(EditorOp::DuplicateLine));
     }
     if entry(ui, t("Editor_SidePanel"), None, editor) {

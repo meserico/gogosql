@@ -315,6 +315,7 @@ impl DataEditorDocument {
             kind: StatementKind::Query,
         };
         let request = ExecutionRequest {
+            repeats: Vec::new(),
             statements: vec![statement],
             options: ExecutionOptions {
                 max_rows,

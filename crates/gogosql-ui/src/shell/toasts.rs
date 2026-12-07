@@ -150,7 +150,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
             queue.push(entry, now);
         }
         // The history was cleared: what floats over the workspace refers to nothing any more.
-        if state.notifications.history().is_empty() {
+        if state.notifications.is_empty() {
             queue.dismiss_all(now);
         }
     }

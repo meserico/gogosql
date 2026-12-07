@@ -53,10 +53,13 @@ pub struct Endpoint {
 fn configuration_error(message: impl Into<String>) -> GgsError {
     GgsError::detailed(
         ErrorDetail::new("Error_InvalidConnectionSettings")
-            .code("GGS-ORA-0003")
+            .code("GGS-ORA-0005")
             .technical(message),
     )
 }
+
+/// Seconds a connection attempt waits for the server before giving up.
+const CONNECT_TIMEOUT_SECONDS: u32 = 15;
 
 impl Endpoint {
     pub fn from_descriptor(descriptor: &ConnectionDescriptor) -> GgsResult<Self> {
@@ -79,18 +82,20 @@ impl Endpoint {
                 .parameter(SERVICE_NAME_PARAMETER, "")
                 .trim()
                 .to_string();
-            if descriptor
+            // The full descriptor (no tnsnames.ora needed on the client) carries a connect
+            // timeout, so an unreachable host fails in seconds rather than after the system's
+            // TCP timeout; Easy Connect takes one only from 19c clients on.
+            let target = if descriptor
                 .parameter(CONNECTION_TYPE_PARAMETER, SERVICE_NAME_TYPE)
                 .eq_ignore_ascii_case(SID_TYPE)
             {
-                // Easy Connect has no form for a SID, so the full descriptor is written out.
-                format!(
-                    "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={port}))(CONNECT_DATA=(SID={service})))"
-                )
+                "SID"
             } else {
-                // The Easy Connect form avoids requiring a tnsnames.ora on the client machine.
-                format!("{host}:{port}/{service}")
-            }
+                "SERVICE_NAME"
+            };
+            format!(
+                "(DESCRIPTION=(CONNECT_TIMEOUT={CONNECT_TIMEOUT_SECONDS})(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={port}))(CONNECT_DATA=({target}={service})))"
+            )
         } else {
             tns
         };
@@ -356,7 +361,12 @@ mod tests {
             (PASSWORD_PARAMETER, "tiger"),
         ]);
         let text = OracleProvider.describe_connection(&d);
-        assert!(text.contains("ora.example.com:1522/ORCLPDB1"), "{text}");
+        assert!(
+            text.contains("(HOST=ora.example.com)(PORT=1522)")
+                && text.contains("(SERVICE_NAME=ORCLPDB1)")
+                && text.contains("(CONNECT_TIMEOUT=15)"),
+            "{text}"
+        );
         assert!(!text.contains("tiger"));
     }
 

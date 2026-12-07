@@ -10,7 +10,7 @@ use crate::state::AppState;
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton, paint_gradient, paint_shadow, title_bar_stops};
 use egui::epaint::Shadow;
-use egui::{Align, Align2, Color32, CornerRadius, FontId, Layout, RichText, Sense, Stroke, Vec2};
+use egui::{Align, Align2, CornerRadius, FontId, Layout, RichText, Sense, Stroke, Vec2};
 
 pub struct WelcomeDocument {
     id: DocumentId,
@@ -70,7 +70,7 @@ impl Document for WelcomeDocument {
                         Align2::CENTER_CENTER,
                         icons::APP,
                         FontId::proportional(50.0),
-                        Color32::WHITE,
+                        theme::TITLE_BAR_TEXT,
                     );
 
                     ui.add_space(18.0);
