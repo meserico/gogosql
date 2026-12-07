@@ -67,7 +67,7 @@ pub fn affected_rows(
     let title = if affected >= 0 {
         tf("Results_AffectedRows", &[&affected])
     } else {
-        t("Results_SchemaChanged")
+        t("Results_SchemaChanged").to_string()
     };
     card(ui, p.success, icons::SUCCESS, &title, |ui| {
         ui.label(
@@ -86,7 +86,7 @@ pub fn schema_change(ui: &mut Ui, statement: &StatementInfo, elapsed: std::time:
         ui,
         p.success,
         icons::SUCCESS,
-        &t("Results_SchemaChanged"),
+        t("Results_SchemaChanged"),
         |ui| {
             ui.label(
                 RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
@@ -111,7 +111,7 @@ pub fn messages(
     messages: &[String],
 ) {
     let p = Palette::of(ui.ctx());
-    card(ui, p.accent, icons::MESSAGES, &t("Panel_Messages"), |ui| {
+    card(ui, p.accent, icons::MESSAGES, t("Panel_Messages"), |ui| {
         ui.label(
             RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
                 .color(p.muted)
@@ -198,7 +198,7 @@ pub fn text_result(
                         .code_editor()
                         .desired_width(f32::INFINITY),
                 ),
-                &t("Results_TextTab"),
+                t("Results_TextTab"),
             );
         });
 }
@@ -226,7 +226,7 @@ pub fn coded_error_text(error: &ErrorDetail) -> String {
 pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Option<CardEvent> {
     let p = Palette::of(ui.ctx());
     let mut event = None;
-    card(ui, p.danger, icons::ERROR, &t("Results_Failed"), |ui| {
+    card(ui, p.danger, icons::ERROR, t("Results_Failed"), |ui| {
         ui.add(
             egui::Label::new(RichText::new(error_text(error)).color(p.foreground))
                 .wrap()
@@ -279,7 +279,7 @@ pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Opt
             {
                 event = Some(go_to(statement, error.statement_offset));
             }
-            if widgets::button(ui, Some(icons::COPY), &t("Common_CopyDiagnostics")).clicked() {
+            if widgets::button(ui, Some(icons::COPY), t("Common_CopyDiagnostics")).clicked() {
                 let mut text = error_text(error);
                 if let Some(technical) = &error.technical_message {
                     text.push_str(&format!("\n{technical}"));

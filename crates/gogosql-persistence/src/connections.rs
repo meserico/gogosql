@@ -7,7 +7,6 @@
 //! untouched rather than having them silently dropped on the next save.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use gogosql_abstractions::{
@@ -16,7 +15,7 @@ use gogosql_abstractions::{
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::json::{set_aside, write_atomic};
+use crate::json::JsonFile;
 use crate::{PersistenceError, SecretStore, SettingsStore};
 
 /// Names the password-kind parameters of a provider (from its `ConnectionParameter` list); an
@@ -27,7 +26,7 @@ pub type SecretParameterResolver = Arc<dyn Fn(&ProviderId) -> Vec<String> + Send
 pub const FILE_NAME: &str = "connections.json";
 
 pub struct ConnectionStore {
-    path: PathBuf,
+    file: JsonFile,
     gate: Mutex<()>,
     secret_parameters: SecretParameterResolver,
     secrets: Arc<dyn SecretStore>,
@@ -42,7 +41,7 @@ impl ConnectionStore {
         settings: Arc<SettingsStore>,
     ) -> Self {
         Self {
-            path: paths.user_data_dir().join(FILE_NAME),
+            file: JsonFile::new(paths.user_data_dir().join(FILE_NAME)),
             gate: Mutex::new(()),
             secret_parameters,
             secrets,
@@ -163,31 +162,14 @@ impl ConnectionStore {
     }
 
     fn read_file(&self) -> GgsResult<Vec<StoredConnection>> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            // One that cannot be opened right now — a sharing violation, an antivirus or a sync
-            // client holding it — is fine and is left alone: the error goes to the caller, and a
-            // save does not write over it.
-            Err(error) => return Err(error.into()),
-        };
-        match serde_json::from_slice::<Option<Vec<StoredConnection>>>(strip_bom(&bytes)) {
-            Ok(list) => Ok(list.unwrap_or_default()),
-            Err(error) => {
-                // A damaged file must not stop the application from starting, but it must not
-                // vanish either: it is moved aside before anything is written over it.
-                tracing::error!(target: "gogosql_persistence", "The saved connections in {} could not be read: {error}", self.path.display());
-                set_aside(&self.path);
-                Ok(Vec::new())
-            }
-        }
+        // One that cannot be opened right now (a sharing violation, an antivirus or a sync
+        // client holding it) gives the error to the caller and is never saved over; a damaged
+        // one is set aside: see [`JsonFile`].
+        Ok(self.file.try_load()?.unwrap_or_default())
     }
 
     fn write_file(&self, connections: &[StoredConnection]) -> GgsResult<()> {
-        let bytes =
-            serde_json::to_vec_pretty(connections).map_err(|e| GgsError::other(e.to_string()))?;
-        write_atomic(&self.path, &bytes)?;
-        Ok(())
+        self.file.save(connections)
     }
 }
 
@@ -292,6 +274,7 @@ mod tests {
     use super::*;
     use crate::MemorySecretStore;
     use gogosql_core::AppPaths;
+    use std::path::PathBuf;
 
     struct Fixture {
         _dir: tempfile::TempDir,

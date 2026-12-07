@@ -672,7 +672,7 @@ pub fn foreign_key_statements(
             })
             .collect();
         return Err(if reasons.is_empty() {
-            t("Er_LinkNotSupported")
+            t("Er_LinkNotSupported").to_string()
         } else {
             reasons.join(" ")
         });
@@ -701,7 +701,7 @@ pub fn table_announcement(table: &ErTable) -> String {
         .map(|c| {
             let mut parts = vec![format!("{} {}", c.name, c.type_name.to_lowercase())];
             if c.is_primary_key {
-                parts.push(t("Er_A11yPrimaryKey"));
+                parts.push(t("Er_A11yPrimaryKey").to_string());
             }
             if let Some(fk) = d
                 .foreign_keys
@@ -711,7 +711,7 @@ pub fn table_announcement(table: &ErTable) -> String {
                 parts.push(tf("Er_A11yReferences", &[&fk.referenced_table]));
             }
             if c.is_nullable {
-                parts.push(t("Er_A11yNullable"));
+                parts.push(t("Er_A11yNullable").to_string());
             }
             parts.join(", ")
         })
@@ -1049,7 +1049,7 @@ impl ErDiagramDocument {
             widgets::editable_combo(
                 ui,
                 ("er_column_type", id),
-                &t("Er_ColumnType"),
+                t("Er_ColumnType"),
                 &mut form.type_name,
                 &form.types,
                 140.0,
@@ -1058,7 +1058,7 @@ impl ErDiagramDocument {
             let label = ui.label(t("Er_ColumnDefault"));
             ui.add(egui::TextEdit::singleline(&mut form.default).desired_width(120.0))
                 .labelled_by(label.id);
-            if widgets::button(ui, Some(icons::CHECK), &t("Er_AddColumnConfirm")).clicked() {
+            if widgets::button(ui, Some(icons::CHECK), t("Er_AddColumnConfirm")).clicked() {
                 add = true;
             }
             if ui
@@ -1292,7 +1292,7 @@ impl ErDiagramDocument {
         self.svg_dialog = Some(file_dialogs::save_file(
             ctx,
             DialogPurpose::Other("er-svg".into()),
-            t("Er_ExportSvg"),
+            t("Er_ExportSvg").to_string(),
             name,
             vec![("SVG".into(), vec!["svg".into()])],
         ));
@@ -1303,7 +1303,7 @@ impl ErDiagramDocument {
         self.export_dialog = Some(file_dialogs::save_file(
             ctx,
             DialogPurpose::Other("er-png".into()),
-            t("Er_ExportPng"),
+            t("Er_ExportPng").to_string(),
             name,
             vec![("PNG".into(), vec!["png".into()])],
         ));
@@ -1940,11 +1940,11 @@ impl Document for ErDiagramDocument {
                 widgets::indeterminate_bar(ui, 80.0, 4.0);
             }
             widgets::toolbar_separator(ui);
-            if widgets::button(ui, Some(icons::DIAGRAM), &t("Er_AutoLayout")).clicked() {
+            if widgets::button(ui, Some(icons::DIAGRAM), t("Er_AutoLayout")).clicked() {
                 auto_layout(&mut self.tables);
                 self.fit_pending = true;
             }
-            if widgets::button(ui, Some(icons::MAXIMIZE), &t("Er_Fit")).clicked() {
+            if widgets::button(ui, Some(icons::MAXIMIZE), t("Er_Fit")).clicked() {
                 self.fit_pending = true;
             }
             let center = self.canvas_rect.center();
@@ -1970,7 +1970,7 @@ impl Document for ErDiagramDocument {
                 ui,
                 self.loading.is_none(),
                 Some(icons::REFRESH),
-                &t("Er_Refresh"),
+                t("Er_Refresh"),
             )
             .clicked()
             {
@@ -1980,7 +1980,7 @@ impl Document for ErDiagramDocument {
                 ui,
                 !self.tables.is_empty() && self.export_path.is_none(),
                 Some(icons::EXPORT),
-                &t("Er_ExportPng"),
+                t("Er_ExportPng"),
             )
             .clicked()
             {
@@ -1990,7 +1990,7 @@ impl Document for ErDiagramDocument {
                 ui,
                 !self.tables.is_empty() && self.svg_dialog.is_none(),
                 Some(icons::EXPORT),
-                &t("Er_ExportSvg"),
+                t("Er_ExportSvg"),
             )
             .clicked()
             {
@@ -2000,7 +2000,7 @@ impl Document for ErDiagramDocument {
                 ui,
                 !self.tables.is_empty() && self.print_panel.is_none(),
                 Some(egui_phosphor::regular::FILE_PDF),
-                &t("Er_ExportPdf"),
+                t("Er_ExportPdf"),
             )
             .clicked()
             {
@@ -2013,7 +2013,7 @@ impl Document for ErDiagramDocument {
                 ui,
                 !self.tables.is_empty() && self.print_panel.is_none(),
                 Some(egui_phosphor::regular::PRINTER),
-                &t("Er_Print"),
+                t("Er_Print"),
             )
             .clicked()
             {
@@ -2085,7 +2085,7 @@ impl Document for ErDiagramDocument {
                         file_dialogs::save_file(
                             ui.ctx(),
                             DialogPurpose::Other("er-layout".into()),
-                            t("Er_SaveLayout"),
+                            t("Er_SaveLayout").to_string(),
                             format!("{}.ggser", self.file_stem()),
                             vec![("GoGoSql ER".into(), vec!["ggser".into()])],
                         ),
@@ -2101,7 +2101,7 @@ impl Document for ErDiagramDocument {
                         file_dialogs::open_file(
                             ui.ctx(),
                             DialogPurpose::Other("er-layout".into()),
-                            t("Er_OpenLayout"),
+                            t("Er_OpenLayout").to_string(),
                             vec![("GoGoSql ER".into(), vec!["ggser".into()])],
                         ),
                         true,
@@ -2119,7 +2119,7 @@ impl Document for ErDiagramDocument {
                     self.notes.push(crate::admin::er_export::ErNote {
                         x: at.x,
                         y: at.y,
-                        text: t("Er_NewNote"),
+                        text: t("Er_NewNote").to_string(),
                     });
                     self.editing_note = Some(self.notes.len() - 1);
                     ui.close();
@@ -2139,7 +2139,7 @@ impl Document for ErDiagramDocument {
                 self.edit_mode = !self.edit_mode;
             }
             if self.edit_mode {
-                if widgets::button(ui, Some(icons::TABLE), &t("Explorer_NewTable")).clicked() {
+                if widgets::button(ui, Some(icons::TABLE), t("Explorer_NewTable")).clicked() {
                     let schema = match &self.scope {
                         ErScope::Schema(s) => s.clone(),
                         ErScope::Tables(n) => n.first().and_then(|n| n.schema_name.clone()),
@@ -2151,8 +2151,7 @@ impl Document for ErDiagramDocument {
                 }
                 if let Some(i) = self.selected
                     && let Some(table) = self.tables.get(i)
-                    && widgets::button(ui, Some(icons::DESIGN), &t("Explorer_DesignTable"))
-                        .clicked()
+                    && widgets::button(ui, Some(icons::DESIGN), t("Explorer_DesignTable")).clicked()
                 {
                     let d = &table.definition;
                     let qualified = self
@@ -2176,7 +2175,7 @@ impl Document for ErDiagramDocument {
                     ui,
                     self.selected.is_some() && self.column_form.is_none(),
                     Some(icons::PLUS),
-                    &t("Er_AddColumn"),
+                    t("Er_AddColumn"),
                 )
                 .on_hover_text(t("Er_AddColumnHint"))
                 .clicked()

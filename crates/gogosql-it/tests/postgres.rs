@@ -391,7 +391,7 @@ fn routine_keys_survive_drop_and_recreate() {
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
 fn concurrent_change_is_a_conflict() {
     use gogosql_abstractions::{GgsError, RowChange, RowChangeKind, Value};
-    use gogosql_data::writer::{WriteOptions, apply_with};
+    use gogosql_data::writer::WriteOptions;
     use std::collections::BTreeMap;
 
     let s = session();
@@ -451,7 +451,7 @@ fn concurrent_change_is_a_conflict() {
     assert_eq!(rows(&s, "SELECT id FROM it.occ WHERE id = 2").len(), 1);
 
     // Without detection the key alone finds the row and the other change is overwritten.
-    let applied = gogosql_data::writer::apply(&s, &rs, &[update(1, "due")]).expect("by key");
+    let applied = apply_grid(&s, &rs, &[update(1, "due")]).expect("by key");
     assert_eq!(applied.affected_rows, 1);
     assert_eq!(
         rows(&s, "SELECT name FROM it.occ WHERE id = 2"),
@@ -690,4 +690,79 @@ fn table_designer_column_comment() {
     let s = session();
     table(&s, "commented");
     designer_column_comment(&s, &node(&s, "commented"));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn metadata_routines_after_an_aborted_transaction() {
+    // The version gates must not fall back to the pre-10 catalogue after a failed transaction.
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE FUNCTION it.f_after_abort() RETURNS integer LANGUAGE sql AS 'SELECT 1'",
+    );
+    exec_raw(&s, "BEGIN");
+    try_raw(&s, "SELECT 1/0");
+    // A catalogue read inside the failed transaction fails like any statement would.
+    s.invalidate(None);
+    if let Ok(roots) = s.roots() {
+        for r in &roots {
+            let _ = s.children(r);
+        }
+    }
+    exec_raw(&s, "ROLLBACK");
+    s.invalidate(None);
+    let found = walk(&s, 6)
+        .into_iter()
+        .any(|n| n.kind == MetadataNodeKind::Function && n.name.contains("f_after_abort"));
+    assert!(found, "the function is listed after the rollback");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn connect_money_follows_the_session_locale() {
+    let s = session();
+    // Whatever lc_monetary the server runs with, money reads as the server's own numeric text.
+    let r = rows(&s, "SELECT 1234.5::money, (1234.5::money)::numeric::text");
+    assert_eq!(r[0][0], r[0][1]);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn connect_listener_notify_sends_the_payload_verbatim() {
+    let descriptor = gogosql_abstractions::ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: "it".into(),
+        provider_id: provider().id(),
+        parameters: parameters()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        environment: Default::default(),
+        is_read_only: false,
+    };
+    let listener = pg::listener::PgListener::start(&descriptor, || {}).expect("listener");
+    listener.listen("it_notify");
+    let payload = r"it's \' a \\ test";
+    // Give the LISTEN its turn before the notification is sent.
+    std::thread::sleep(Duration::from_millis(500));
+    listener.notify("it_notify", payload);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let shared = listener.shared.lock();
+            assert_eq!(shared.error, None);
+            if let Some(n) = shared.notifications().iter().next() {
+                assert_eq!(n.channel, "it_notify");
+                assert_eq!(n.payload, payload);
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no notification arrived"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }

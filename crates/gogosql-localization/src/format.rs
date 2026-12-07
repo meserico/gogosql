@@ -52,7 +52,11 @@ fn style(culture: &str) -> NumberStyle {
 /// Besides the plain placeholders, a template can choose its words by the count an argument
 /// holds with a plural placeholder, `{0, plural, one {# row} other {# rows}}`: see
 /// [`crate::plural`] for the categories each culture uses.
-pub fn format_composite(template: &str, args: &[String], culture: &str) -> Option<String> {
+pub fn format_composite<S: AsRef<str>>(
+    template: &str,
+    args: &[S],
+    culture: &str,
+) -> Option<String> {
     let mut out = String::with_capacity(template.len() + 16);
     write_composite(template, args, culture, None, &mut out)?;
     Some(out)
@@ -60,9 +64,9 @@ pub fn format_composite(template: &str, args: &[String], culture: &str) -> Optio
 
 /// Appends a formatted template to `out`. `count` is the argument a plural branch is being
 /// written for: inside a branch `#` stands for it.
-fn write_composite(
+fn write_composite<S: AsRef<str>>(
     template: &str,
-    args: &[String],
+    args: &[S],
     culture: &str,
     count: Option<&str>,
     out: &mut String,
@@ -107,7 +111,16 @@ fn write_composite(
                     return None;
                 }
             }
-            '#' if count.is_some() => out.push_str(count.unwrap_or_default()),
+            // `#` is the count, grouped the way `{0:N0}` groups it; a count that is not an
+            // integer is written as it came.
+            '#' if count.is_some() => {
+                let count = count.unwrap_or_default();
+                if count.parse::<i64>().is_ok() {
+                    out.push_str(&format_value(count, "N0", culture));
+                } else {
+                    out.push_str(count);
+                }
+            }
             other => out.push(other),
         }
     }
@@ -124,15 +137,15 @@ fn plural_parts(body: &str) -> Option<(&str, &str)> {
 
 /// Writes the branch of a plural placeholder that matches its argument: an exact `=N` branch
 /// first, then the culture's category, then `other`, which every plural placeholder must have.
-fn write_plural(
+fn write_plural<S: AsRef<str>>(
     index: &str,
     branches: &str,
-    args: &[String],
+    args: &[S],
     culture: &str,
     out: &mut String,
 ) -> Option<()> {
     let index: usize = index.trim().parse().ok()?;
-    let argument = args.get(index)?;
+    let argument = args.get(index)?.as_ref();
     let parsed = parse_branches(branches)?;
     let exact = parsed.iter().find(|(selector, _)| {
         selector
@@ -186,7 +199,7 @@ fn parse_branches(branches: &str) -> Option<Vec<(&str, &str)>> {
         .then_some(parsed)
 }
 
-fn render_placeholder(body: &str, args: &[String], culture: &str) -> Option<String> {
+fn render_placeholder<S: AsRef<str>>(body: &str, args: &[S], culture: &str) -> Option<String> {
     let (head, spec) = match body.split_once(':') {
         Some((head, spec)) => (head, spec),
         None => (body, ""),
@@ -196,9 +209,9 @@ fn render_placeholder(body: &str, args: &[String], culture: &str) -> Option<Stri
         None => (head, None),
     };
     let index: usize = index.trim().parse().ok()?;
-    let argument = args.get(index)?;
+    let argument = args.get(index)?.as_ref();
     let text = if spec.is_empty() {
-        argument.clone()
+        argument.to_owned()
     } else {
         format_value(argument, spec, culture)
     };
@@ -449,7 +462,7 @@ mod tests {
         // `#` outside a plural branch stays literal.
         assert_eq!(f("# {0}", &["1"], "en").unwrap(), "# 1");
         // "many" falls back to "other" when a template has no such branch.
-        assert_eq!(f(rows, &["1000000"], "it").unwrap(), "1000000 rows");
+        assert_eq!(f(rows, &["1000000"], "it").unwrap(), "1.000.000 rows");
         assert_eq!(
             f(
                 "{0, plural, one {a} many {m} other {o}}",

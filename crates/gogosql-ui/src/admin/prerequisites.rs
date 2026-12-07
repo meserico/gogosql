@@ -69,7 +69,7 @@ impl PrerequisitesDialog {
     fn open_view(&self, state: &mut AppState) {
         state.send(open_query(
             &self.session,
-            t(self.view.label_key()),
+            t(self.view.label_key()).to_string(),
             self.sql.clone(),
             true,
         ));
@@ -151,7 +151,7 @@ impl Overlay for PrerequisitesDialog {
                                 .wrap(),
                             );
                             if s.optional && !s.met {
-                                widgets::soft_badge(ui, &t("Prereq_Optional"), p.warning);
+                                widgets::soft_badge(ui, t("Prereq_Optional"), p.warning);
                             }
                         });
                         if s.met {
@@ -161,10 +161,9 @@ impl Overlay for PrerequisitesDialog {
                             ui.horizontal(|ui| {
                                 ui.add_space(24.0);
                                 ui.label(RichText::new(&s.run_sql).monospace().size(12.0));
-                                if widgets::button(ui, Some(icons::PLAY), &t("Prereq_Fix"))
-                                    .clicked()
+                                if widgets::button(ui, Some(icons::PLAY), t("Prereq_Fix")).clicked()
                                 {
-                                    fix = Some((t(s.label_key), s.run_sql.clone()));
+                                    fix = Some((t(s.label_key).to_string(), s.run_sql.clone()));
                                 }
                             });
                         }
@@ -174,7 +173,7 @@ impl Overlay for PrerequisitesDialog {
                                 ui.label(
                                     RichText::new(t("Prereq_Manual")).size(12.0).color(p.muted),
                                 );
-                                if widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy"))
+                                if widgets::button(ui, Some(icons::COPY), t("Menu_Edit_Copy"))
                                     .clicked()
                                 {
                                     ui.ctx().copy_text(manual.clone());
@@ -199,7 +198,7 @@ impl Overlay for PrerequisitesDialog {
                                                 .desired_rows(1)
                                                 .desired_width(f32::INFINITY),
                                         ),
-                                        &t("A11y_Preview"),
+                                        t("A11y_Preview"),
                                     );
                                 });
                         }
@@ -235,7 +234,7 @@ impl Overlay for PrerequisitesDialog {
                     ui,
                     self.checking.is_none(),
                     Some(icons::REFRESH),
-                    &t("Prereq_CheckAgain"),
+                    t("Prereq_CheckAgain"),
                 )
                 .clicked()
                 {

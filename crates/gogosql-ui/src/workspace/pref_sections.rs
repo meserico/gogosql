@@ -212,16 +212,16 @@ pub fn section_ui(
     let ext: &mut ExtendedSettings = &mut edited.ext;
     match section {
         Section::Appearance => card(ui, None, |ui| {
-            f.row(ui, &t("Settings_Theme"), |ui| {
+            f.row(ui, t("Settings_Theme"), |ui| {
                 for c in ThemeChoice::ALL {
                     if ui.selectable_label(ext.theme == c, t(c.key())).clicked() {
                         ext.theme = c;
                     }
                 }
             });
-            f.check(ui, &mut ext.high_contrast, &t("Settings_HighContrast"));
-            f.check(ui, &mut ext.reduce_motion, &t("Settings_ReduceMotion"));
-            f.row(ui, &t("Settings_ExplorerLayout"), |ui| {
+            f.check(ui, &mut ext.high_contrast, t("Settings_HighContrast"));
+            f.check(ui, &mut ext.reduce_motion, t("Settings_ReduceMotion"));
+            f.row(ui, t("Settings_ExplorerLayout"), |ui| {
                 let named = egui::ComboBox::from_id_salt("pref_explorer_layout")
                     .selected_text(t(ext.explorer_layout.key()))
                     .show_ui(ui, |ui| {
@@ -229,43 +229,43 @@ pub fn section_ui(
                             ui.selectable_value(&mut ext.explorer_layout, l, t(l.key()));
                         }
                     });
-                crate::widgets::name_combo(&named.response, &t("Settings_ExplorerLayout"));
+                crate::widgets::name_combo(&named.response, t("Settings_ExplorerLayout"));
             });
-            f.row(ui, &t("Settings_UiScale"), |ui| {
+            f.row(ui, t("Settings_UiScale"), |ui| {
                 crate::widgets::name_field(
                     ui.add(egui::Slider::new(&mut ext.ui_scale, 0.75..=2.0).step_by(0.05)),
-                    &t("Settings_UiScale"),
+                    t("Settings_UiScale"),
                 );
             });
-            f.row(ui, &t("Settings_EditorFontFile"), |ui| {
+            f.row(ui, t("Settings_EditorFontFile"), |ui| {
                 crate::widgets::name_field(
                     ui.add(
                         egui::TextEdit::singleline(&mut ext.editor_font_file)
                             .hint_text("MyFont.ttf")
                             .desired_width(260.0),
                     ),
-                    &t("Settings_EditorFontFile"),
+                    t("Settings_EditorFontFile"),
                 );
             });
         }),
         Section::Editor => card(ui, None, |ui| {
-            f.row(ui, &t("Settings_TabWidth"), |ui| {
+            f.row(ui, t("Settings_TabWidth"), |ui| {
                 crate::widgets::name_field(
                     ui.add(egui::DragValue::new(&mut ext.tab_width).range(1..=16)),
-                    &t("Settings_TabWidth"),
+                    t("Settings_TabWidth"),
                 );
             });
-            f.check(ui, &mut ext.insert_spaces, &t("Settings_InsertSpaces"));
-            f.check(ui, &mut ext.word_wrap, &t("Settings_WordWrap"));
-            f.check(ui, &mut ext.auto_complete, &t("Settings_AutoComplete"));
+            f.check(ui, &mut ext.insert_spaces, t("Settings_InsertSpaces"));
+            f.check(ui, &mut ext.word_wrap, t("Settings_WordWrap"));
+            f.check(ui, &mut ext.auto_complete, t("Settings_AutoComplete"));
             f.check(
                 ui,
                 &mut ext.flag_unknown_names,
-                &t("Settings_FlagUnknownNames"),
+                t("Settings_FlagUnknownNames"),
             );
         }),
         Section::Results => card(ui, None, |ui| {
-            f.row(ui, &t("Settings_DateFormat"), |ui| {
+            f.row(ui, t("Settings_DateFormat"), |ui| {
                 // An invalid format is shown in the danger colour, with the reason on hover; the
                 // grid keeps the standard format meanwhile.
                 let valid = crate::results::grid_tools::date_format_valid(&ext.date_format);
@@ -277,46 +277,46 @@ pub fn section_ui(
                             .text_color_opt((!valid).then_some(danger))
                             .desired_width(200.0),
                     ),
-                    &t("Settings_DateFormat"),
+                    t("Settings_DateFormat"),
                 );
                 if !valid {
                     crate::widgets::invalid_outline(ui, &response);
                     response.on_hover_text(t("Settings_DateFormatInvalid"));
                 }
             });
-            f.row(ui, &t("Settings_NullText"), |ui| {
+            f.row(ui, t("Settings_NullText"), |ui| {
                 crate::widgets::name_field(
                     ui.add(
                         egui::TextEdit::singleline(&mut ext.null_text)
                             .hint_text("NULL")
                             .desired_width(120.0),
                     ),
-                    &t("Settings_NullText"),
+                    t("Settings_NullText"),
                 );
             });
             f.check(
                 ui,
                 &mut ext.thousands_separator,
-                &t("Settings_ThousandsSeparator"),
+                t("Settings_ThousandsSeparator"),
             );
-            f.check(ui, &mut ext.zebra_rows, &t("Settings_ZebraRows"));
-            f.check(ui, &mut ext.color_by_type, &t("Settings_ColorByType"));
+            f.check(ui, &mut ext.zebra_rows, t("Settings_ZebraRows"));
+            f.check(ui, &mut ext.color_by_type, t("Settings_ColorByType"));
         }),
         Section::Execution => card(ui, None, |ui| {
-            f.row(ui, &t("Settings_StatementTimeout"), |ui| {
+            f.row(ui, t("Settings_StatementTimeout"), |ui| {
                 crate::widgets::name_field(
                     ui.add(
                         egui::DragValue::new(&mut ext.statement_timeout_seconds)
                             .range(0..=86_400)
                             .suffix(" s"),
                     ),
-                    &t("Settings_StatementTimeout"),
+                    t("Settings_StatementTimeout"),
                 );
             });
             f.check(
                 ui,
                 &mut ext.warn_unbounded_writes,
-                &t("Settings_WarnUnbounded"),
+                t("Settings_WarnUnbounded"),
             );
         }),
         Section::Safety => {
@@ -343,31 +343,31 @@ pub fn section_ui(
                         .num_columns(2)
                         .spacing([24.0, 6.0])
                         .show(ui, |ui| {
-                            f.check(ui, &mut r.confirm_grid_edits, &t("Settings_ConfirmGrid"));
-                            f.check(ui, &mut r.auto_commit, &t("Settings_AutoCommit"));
+                            f.check(ui, &mut r.confirm_grid_edits, t("Settings_ConfirmGrid"));
+                            f.check(ui, &mut r.auto_commit, t("Settings_AutoCommit"));
                             ui.end_row();
-                            f.check(ui, &mut r.block_data_edit, &t("Settings_BlockData"));
-                            f.check(ui, &mut r.block_structure, &t("Settings_BlockStructure"));
+                            f.check(ui, &mut r.block_data_edit, t("Settings_BlockData"));
+                            f.check(ui, &mut r.block_structure, t("Settings_BlockStructure"));
                             ui.end_row();
-                            f.check(ui, &mut r.block_scripts, &t("Settings_BlockScripts"));
-                            f.check(ui, &mut r.block_import, &t("Settings_BlockImport"));
+                            f.check(ui, &mut r.block_scripts, t("Settings_BlockScripts"));
+                            f.check(ui, &mut r.block_import, t("Settings_BlockImport"));
                             ui.end_row();
                             f.check(
                                 ui,
                                 &mut r.detect_concurrent_changes,
-                                &t("Settings_DetectConcurrent"),
+                                t("Settings_DetectConcurrent"),
                             )
                             .on_hover_text(t("Settings_DetectConcurrentTip"));
                             ui.end_row();
                         });
-                    f.row(ui, &t("Settings_IdleTransaction"), |ui| {
+                    f.row(ui, t("Settings_IdleTransaction"), |ui| {
                         crate::widgets::name_field(
                             ui.add(
                                 egui::DragValue::new(&mut r.idle_transaction_seconds)
                                     .range(0..=86_400)
                                     .suffix(" s"),
                             ),
-                            &t("Settings_IdleTransaction"),
+                            t("Settings_IdleTransaction"),
                         );
                     });
                 });
@@ -376,7 +376,7 @@ pub fn section_ui(
         Section::Keyboard => keyboard(ui, ext, view, f),
         Section::Privacy => privacy(ui, ext, view, f),
         Section::Sessions => card(ui, None, |ui| {
-            f.row(ui, &t("Settings_ReconnectAnswer"), |ui| {
+            f.row(ui, t("Settings_ReconnectAnswer"), |ui| {
                 for (value, key) in [
                     ("", "Settings_ReconnectAsk"),
                     ("all", "WorkSession_ReconnectAll"),
@@ -413,20 +413,20 @@ fn general(ui: &mut Ui, state: &AppState, edited: &mut UserSettings, f: &mut Fil
             .iter()
             .find(|(c, _)| *c == current)
             .map(|(_, key)| t(key))
-            .unwrap_or(current.clone());
+            .unwrap_or(current);
         let mut chosen = None;
-        f.row(ui, &t("Menu_Language"), |ui| {
+        f.row(ui, t("Menu_Language"), |ui| {
             let named = egui::ComboBox::from_id_salt("pref_language")
                 .selected_text(current_name)
                 .width(220.0)
                 .show_ui(ui, |ui| {
-                    for (code, key) in &cultures {
+                    for (code, key) in cultures {
                         if ui.selectable_label(*code == current, t(key)).clicked() {
                             chosen = Some(code.to_string());
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Menu_Language"));
+            crate::widgets::name_combo(&named.response, t("Menu_Language"));
         });
         if let Some(code) = chosen {
             // Applied at once, so the dialog itself shows the choice.
@@ -438,7 +438,7 @@ fn general(ui: &mut Ui, state: &AppState, edited: &mut UserSettings, f: &mut Fil
         f.check(
             ui,
             &mut edited.remember_passwords,
-            &t("Settings_RememberPasswords"),
+            t("Settings_RememberPasswords"),
         );
         crate::widgets::hint(ui, t("Info_Settings_RememberPasswords"));
         crate::widgets::hint(ui, t(&state.stores.secret_location_key()));
@@ -447,30 +447,30 @@ fn general(ui: &mut Ui, state: &AppState, edited: &mut UserSettings, f: &mut Fil
 
 fn editor(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
     card(ui, None, |ui| {
-        f.row(ui, &t("Settings_EditorFontSize"), |ui| {
+        f.row(ui, t("Settings_EditorFontSize"), |ui| {
             crate::widgets::name_field(
                 ui.add(egui::Slider::new(&mut edited.editor_font_size, 8.0..=32.0).step_by(1.0)),
-                &t("Settings_EditorFontSize"),
+                t("Settings_EditorFontSize"),
             );
         });
         f.check(
             ui,
             &mut edited.show_line_numbers,
-            &t("Settings_ShowLineNumbers"),
+            t("Settings_ShowLineNumbers"),
         );
     });
 }
 
 fn results(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
     card(ui, None, |ui| {
-        f.row(ui, &t("Settings_RowLimit"), |ui| {
+        f.row(ui, t("Settings_RowLimit"), |ui| {
             crate::widgets::name_field(
                 ui.add(
                     egui::DragValue::new(&mut edited.result_row_limit)
                         .range(1..=1_000_000)
                         .speed(50.0),
                 ),
-                &t("Settings_RowLimit"),
+                t("Settings_RowLimit"),
             );
         });
         crate::widgets::hint(ui, t("Info_Settings_RowLimit"));
@@ -479,12 +479,12 @@ fn results(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
 
 fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut Filter) {
     card(ui, None, |ui| {
-        f.row(ui, &t("Settings_KeymapPreset"), |ui| {
+        f.row(ui, t("Settings_KeymapPreset"), |ui| {
             for (name, map) in super::keymap::presets() {
                 let label = if name == "GoGoSql" {
                     name.to_string()
                 } else {
-                    t(name)
+                    t(name).to_string()
                 };
                 if ui.button(label).clicked() {
                     ext.shortcuts = map;
@@ -532,16 +532,12 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
             .show(ui, |ui| {
                 for (id, label, default) in super::keymap::bindable() {
                     let label = t(label);
-                    f.frame(ui, &label, |ui| ui.label(&label));
-                    let current = match ext.shortcuts.get(id) {
-                        Some(s) if s.is_empty() => t("Settings_Unbound"),
-                        Some(s) => s.clone(),
-                        None => gestures::text(&default),
-                    };
-                    let text = if view.capturing == Some(id) {
-                        t("Settings_PressKeys")
-                    } else {
-                        current
+                    f.frame(ui, label, |ui| ui.label(label));
+                    let text: std::borrow::Cow<str> = match ext.shortcuts.get(id) {
+                        _ if view.capturing == Some(id) => t("Settings_PressKeys").into(),
+                        Some(s) if s.is_empty() => t("Settings_Unbound").into(),
+                        Some(s) => s.as_str().into(),
+                        None => gestures::text(&default).into(),
                     };
                     if ui.button(text).clicked() {
                         view.capturing = Some(id);
@@ -562,12 +558,12 @@ fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut
         f.check(
             ui,
             &mut ext.history_skip_secrets,
-            &t("Settings_HistorySkipSecrets"),
+            t("Settings_HistorySkipSecrets"),
         );
-        f.check(ui, &mut ext.privacy_mode, &t("Settings_PrivacyMode"));
+        f.check(ui, &mut ext.privacy_mode, t("Settings_PrivacyMode"));
     });
-    card(ui, Some(&t("Settings_Lock")), |ui| {
-        f.frame(ui, &t("Settings_Lock"), |ui| {
+    card(ui, Some(t("Settings_Lock")), |ui| {
+        f.frame(ui, t("Settings_Lock"), |ui| {
             ui.horizontal(|ui| {
                 crate::widgets::name_field(
                     ui.add(
@@ -576,39 +572,44 @@ fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut
                             .hint_text(t("Lock_Pin"))
                             .desired_width(120.0),
                     ),
-                    &t("Settings_Lock"),
+                    t("Settings_Lock"),
                 );
                 if ui
                     .add_enabled(view.pin.len() >= 4, egui::Button::new(t("Settings_SetPin")))
                     .clicked()
                 {
-                    ext.lock_pin_hash = gogosql_persistence::salted_hash(&view.pin);
+                    view.message = Some(match gogosql_persistence::salted_hash(&view.pin) {
+                        Ok(hash) => {
+                            ext.lock_pin_hash = hash;
+                            t("Settings_PinSet").to_string()
+                        }
+                        Err(error) => crate::results::file_io::error_text(&error),
+                    });
                     view.pin.clear();
-                    view.message = Some(t("Settings_PinSet"));
                 }
                 if !ext.lock_pin_hash.is_empty() && ui.button(t("Settings_ClearPin")).clicked() {
                     ext.lock_pin_hash.clear();
                 }
             });
         });
-        f.row(ui, &t("Settings_LockAfter"), |ui| {
+        f.row(ui, t("Settings_LockAfter"), |ui| {
             crate::widgets::name_field(
                 ui.add(
                     egui::DragValue::new(&mut ext.lock_after_minutes)
                         .range(0..=1440)
                         .suffix(" min"),
                 ),
-                &t("Settings_LockAfter"),
+                t("Settings_LockAfter"),
             );
         });
-        f.row(ui, &t("Settings_DisconnectAfter"), |ui| {
+        f.row(ui, t("Settings_DisconnectAfter"), |ui| {
             crate::widgets::name_field(
                 ui.add(
                     egui::DragValue::new(&mut ext.disconnect_after_minutes)
                         .range(0..=1440)
                         .suffix(" min"),
                 ),
-                &t("Settings_DisconnectAfter"),
+                t("Settings_DisconnectAfter"),
             );
         });
     });
@@ -623,7 +624,7 @@ fn assistant(
 ) {
     let ai = &mut ext.ai;
     card(ui, None, |ui| {
-        f.check(ui, &mut ai.enabled, &t("Settings_AiEnabled"));
+        f.check(ui, &mut ai.enabled, t("Settings_AiEnabled"));
         crate::widgets::hint(ui, t("Settings_AiHint"));
     });
     card(ui, None, |ui| {
@@ -636,20 +637,20 @@ fn assistant(
                 }
             }
         });
-        f.row(ui, &t("Settings_AiUrl"), |ui| {
+        f.row(ui, t("Settings_AiUrl"), |ui| {
             crate::widgets::name_field(
                 ui.add(egui::TextEdit::singleline(&mut ai.base_url).desired_width(260.0)),
-                &t("Settings_AiUrl"),
+                t("Settings_AiUrl"),
             );
         });
-        f.row(ui, &t("Settings_AiModel"), |ui| {
+        f.row(ui, t("Settings_AiModel"), |ui| {
             crate::widgets::name_field(
                 ui.add(
                     egui::TextEdit::singleline(&mut ai.model)
                         .hint_text(super::ai::default_model(ai.provider))
                         .desired_width(200.0),
                 ),
-                &t("Settings_AiModel"),
+                t("Settings_AiModel"),
             );
         });
         let key = view.api_key.get_or_insert_with(|| {
@@ -658,14 +659,14 @@ fn assistant(
                 .app_secret(super::ai::KEY_SECRET)
                 .unwrap_or_default()
         });
-        f.row(ui, &t("Settings_AiKey"), |ui| {
+        f.row(ui, t("Settings_AiKey"), |ui| {
             if crate::widgets::name_field(
                 ui.add(
                     egui::TextEdit::singleline(key)
                         .password(true)
                         .desired_width(260.0),
                 ),
-                &t("Settings_AiKey"),
+                t("Settings_AiKey"),
             )
             .changed()
             {
@@ -674,8 +675,8 @@ fn assistant(
         });
     });
     card(ui, None, |ui| {
-        f.check(ui, &mut ai.send_schema, &t("Settings_AiSendSchema"));
-        f.check(ui, &mut ai.auto_run_reads, &t("Settings_AiAutoRun"));
+        f.check(ui, &mut ai.send_schema, t("Settings_AiSendSchema"));
+        f.check(ui, &mut ai.auto_run_reads, t("Settings_AiAutoRun"));
     });
 }
 
@@ -792,7 +793,7 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
             view.dialog = Some(crate::file_dialogs::save_file(
                 ui.ctx(),
                 DialogPurpose::Other("settings_export".into()),
-                t("Settings_Export"),
+                t("Settings_Export").to_string(),
                 "gogosql-settings.json".into(),
                 json_filter(),
             ));
@@ -804,7 +805,7 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
             view.dialog = Some(crate::file_dialogs::open_file(
                 ui.ctx(),
                 DialogPurpose::Other("settings_import".into()),
-                t("Settings_Import"),
+                t("Settings_Import").to_string(),
                 json_filter(),
             ));
         }
@@ -846,12 +847,12 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
     if let Some(done) = view.file_job.as_ref().and_then(|j| j.poll()) {
         view.file_job = None;
         view.message = Some(match done {
-            SettingsIo::Exported(Ok(())) => t("Settings_Exported"),
+            SettingsIo::Exported(Ok(())) => t("Settings_Exported").to_string(),
             SettingsIo::Imported(Ok(file)) => {
                 let (applied, held) = imported_from(*file, edited);
                 *edited = applied;
                 view.held = held;
-                t("Settings_Imported")
+                t("Settings_Imported").to_string()
             }
             SettingsIo::Exported(Err(e)) | SettingsIo::Imported(Err(e)) => e,
         });

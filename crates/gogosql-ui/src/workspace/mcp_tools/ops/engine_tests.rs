@@ -375,7 +375,7 @@ fn library_tools_follow_the_allow_list() {
     let dir = tempfile::tempdir().unwrap();
     let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
     paths.ensure_created().unwrap();
-    let library = crate::workspace::mcp_tools::Library::open(&paths);
+    let library = crate::stores::Stores::open(&paths, gogosql_providers::registry()).library();
     let (dev, prod) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     for (id, name, sql) in [
         (dev, "Dev", "SELECT 1"),

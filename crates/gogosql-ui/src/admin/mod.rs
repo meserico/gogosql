@@ -1,4 +1,4 @@
-//! Object, data and server administration (parity plan, phases 6–9): the dialogs started from
+//! Object, data and server administration: the dialogs started from
 //! the explorer's context menus. Each engine difference is asked of the provider's
 //! [`gogosql_data::admin::ObjectAdmin`] strategy; these modules only present and run.
 

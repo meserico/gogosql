@@ -38,7 +38,7 @@ pub fn export_title(entry: &ExportHistoryEntry) -> String {
         )
         .collect();
     if names.is_empty() {
-        return t("Wizard_Export_FromQuery");
+        return t("Wizard_Export_FromQuery").to_string();
     }
     let mut title = names
         .iter()
@@ -68,7 +68,7 @@ fn format_name(state: &AppState, id: Option<&str>) -> String {
             .transfer
             .registry()
             .find(id)
-            .map(|f| t(f.display_name_key()))
+            .map(|f| t(f.display_name_key()).to_string())
             .unwrap_or_else(|| id.to_string()),
         None => "-".into(),
     }
@@ -76,8 +76,8 @@ fn format_name(state: &AppState, id: Option<&str>) -> String {
 
 fn export_details(state: &AppState, entry: &ExportHistoryEntry) -> String {
     let what = match entry.content {
-        ExportContent::Structure => t("Wizard_Export_ContentStructure"),
-        ExportContent::StructureAndData => t("Wizard_Export_ContentStructureAndData"),
+        ExportContent::Structure => t("Wizard_Export_ContentStructure").to_string(),
+        ExportContent::StructureAndData => t("Wizard_Export_ContentStructureAndData").to_string(),
         ExportContent::Data => format_name(state, entry.format_id.as_deref()),
     };
     let mut parts = vec![entry.connection_name.clone(), what, when(entry.exported_at)];
@@ -441,7 +441,7 @@ impl Overlay for TransferHistory {
                                         ui,
                                         !busy,
                                         Some(icons::REFRESH),
-                                        &t("ExportHistory_Repeat"),
+                                        t("ExportHistory_Repeat"),
                                     )
                                     .clicked()
                                     {
@@ -494,7 +494,7 @@ impl Overlay for TransferHistory {
                 ui,
                 !empty && !busy,
                 Some(icons::CLEAR),
-                &t("ExportHistory_Clear"),
+                t("ExportHistory_Clear"),
             )
             .clicked()
             {
@@ -516,14 +516,14 @@ impl Overlay for TransferHistory {
                     ui,
                     !busy && self.dialog.is_none(),
                     Some(icons::OPEN),
-                    &t("ImportHistory_OpenDefinition"),
+                    t("ImportHistory_OpenDefinition"),
                 )
                 .clicked()
             {
                 self.dialog = Some(file_dialogs::open_file(
                     ui.ctx(),
                     DialogPurpose::Other("open-import-definition".into()),
-                    t("ImportDefinition_OpenTitle"),
+                    t("ImportDefinition_OpenTitle").to_string(),
                     vec![("GoGoSql".into(), vec![import_definition::EXTENSION.into()])],
                 ));
             }
@@ -531,7 +531,7 @@ impl Overlay for TransferHistory {
                 widgets::indeterminate_bar(ui, 80.0, 4.0);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if widgets::button(ui, None, &t("Common_Close")).clicked() {
+                if widgets::button(ui, None, t("Common_Close")).clicked() {
                     close = true;
                 }
             });

@@ -233,6 +233,16 @@ pub trait DriverConnection: Send {
     /// connection in its temporary state. A script that ran to its end keeps what it set.
     fn script_finished(&mut self, _stopped_early: bool) {}
 
+    /// What the server says about the session's transaction right now, asked after every batch
+    /// by an engine whose sessions can hold a transaction without a BEGIN (MySQL's
+    /// `autocommit = 0`, SQL Server's `IMPLICIT_TRANSACTIONS ON`), so Commit, the quit warning
+    /// and idle disconnect see work the statements alone do not show (a mode set by a procedure
+    /// or the connection's init command). `None`: the engine has no such mode, or cannot be asked
+    /// now (a streaming result holds the connection); the state read from the statements stands.
+    fn transaction_status(&mut self) -> Option<GgsResult<ServerTransaction>> {
+        None
+    }
+
     /// Whether the connection supports transactions at all (BEGIN/COMMIT/ROLLBACK). An engine or
     /// driver without them gets each statement committed on its own; callers that would wrap
     /// work in a transaction check this first.
@@ -327,6 +337,16 @@ pub trait DriverConnection: Send {
             .filter_map(|r| r.into_iter().next().and_then(|v| v.to_invariant_string()))
             .collect())
     }
+}
+
+/// The session's transaction as the server reports it ([`DriverConnection::transaction_status`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerTransaction {
+    /// The session keeps a transaction open after every statement until a COMMIT or ROLLBACK.
+    pub implicit_mode: bool,
+    /// Whether a transaction is open now; `None` when the engine cannot say (MySQL), and the
+    /// statements run since the last COMMIT or ROLLBACK decide.
+    pub open: Option<bool>,
 }
 
 /// The columns and rows of one row set.

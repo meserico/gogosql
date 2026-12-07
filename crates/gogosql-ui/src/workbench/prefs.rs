@@ -134,19 +134,19 @@ impl Default for Prefs {
 fn default_templates() -> Vec<UserTemplate> {
     vec![
         UserTemplate {
-            name: crate::i18n::t("Templates_DefaultSelect"),
+            name: crate::i18n::t("Templates_DefaultSelect").to_string(),
             trigger: "sel".into(),
             body: "SELECT ${columns:*}\nFROM ${table}\nWHERE ${cursor};".into(),
             shortcut: String::new(),
         },
         UserTemplate {
-            name: crate::i18n::t("Templates_DefaultCount"),
+            name: crate::i18n::t("Templates_DefaultCount").to_string(),
             trigger: "cnt".into(),
             body: "SELECT COUNT(*) FROM ${table};${cursor}".into(),
             shortcut: String::new(),
         },
         UserTemplate {
-            name: crate::i18n::t("Templates_DefaultWrapCount"),
+            name: crate::i18n::t("Templates_DefaultWrapCount").to_string(),
             trigger: String::new(),
             body: "SELECT COUNT(*) FROM (\n$SELECTION$\n) t".into(),
             shortcut: "Ctrl+Alt+1".into(),
@@ -304,7 +304,7 @@ impl Overlay for RunOptionsOverlay {
             ui.label(t("RunOptions_CommitEvery"));
             crate::widgets::name_field(
                 ui.add(egui::DragValue::new(&mut prefs.commit_every).range(0..=100_000)),
-                &t("RunOptions_CommitEvery"),
+                t("RunOptions_CommitEvery"),
             );
         });
         ui.label(
@@ -391,7 +391,7 @@ impl Overlay for FormatterOverlay {
             ui.label(t("Formatter_Indent"));
             crate::widgets::name_field(
                 ui.add(egui::DragValue::new(&mut self.prefs.indent).range(1..=12)),
-                &t("Formatter_Indent"),
+                t("Formatter_Indent"),
             );
         });
         ui.horizontal(|ui| {
@@ -447,7 +447,7 @@ impl Overlay for FormatterOverlay {
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(14),
                         ),
-                        &t("A11y_SqlText"),
+                        t("A11y_SqlText"),
                     );
                 });
             cols[1].label(RichText::new(t("Formatter_After")).color(p.muted));
@@ -463,7 +463,7 @@ impl Overlay for FormatterOverlay {
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(14),
                         ),
-                        &t("A11y_Preview"),
+                        t("A11y_Preview"),
                     );
                 });
         });

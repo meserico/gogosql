@@ -17,10 +17,23 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "ViewModel",
     "System.Text.Json",
     "0.1.x",
+    "CLR",
+    "CultureInfo",
+    "Serilog",
+    "TimeSpan",
+    "SqlClient",
+    "MySqlConnector",
 ];
 
 /// Matched in any case, as whole words.
-const FORBIDDEN_WORDS: &[&str] = &["csharp", "dotnet", "legacy", "ported", "avalonia"];
+const FORBIDDEN_WORDS: &[&str] = &[
+    "csharp",
+    "dotnet",
+    "legacy",
+    "ported",
+    "avalonia",
+    "parity plan",
+];
 
 /// The file types checked.
 const EXTENSIONS: &[&str] = &["md", "rs", "py", "json", "toml", "yml", "yaml", "iss"];

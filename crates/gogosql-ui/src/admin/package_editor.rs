@@ -79,7 +79,7 @@ impl PackageEditor {
     fn load(&mut self, state: &AppState) {
         let admin = self.session.provider().admin();
         let Some(sql) = admin.package_source_query(self.schema.as_deref(), self.name.trim()) else {
-            self.error = Some(t("Admin_NotSupported"));
+            self.error = Some(t("Admin_NotSupported").to_string());
             return;
         };
         let session = self.session.clone();
@@ -160,7 +160,7 @@ impl PackageEditor {
                 if let Some(sql) = &errors_sql {
                     let (_, rows) = c.query(sql, &[])?;
                     if !rows.is_empty() {
-                        log.push(errors_header);
+                        log.push(errors_header.to_string());
                     }
                     for row in rows {
                         let cells: Vec<String> = row
@@ -227,7 +227,7 @@ impl Overlay for PackageEditor {
             ui.label(t("Package_Name"));
             crate::widgets::name_field(
                 ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0)),
-                &t("Package_Name"),
+                t("Package_Name"),
             );
             if ui
                 .add_enabled(
@@ -270,7 +270,7 @@ impl Overlay for PackageEditor {
                 (t("Package_Spec"), &mut self.spec),
                 (t("Package_Body"), &mut self.body),
             ]) {
-                col.label(RichText::new(title.as_str()).color(p.muted));
+                col.label(RichText::new(title).color(p.muted));
                 egui::ScrollArea::both()
                     .id_salt(format!("package_{title}"))
                     .max_height(420.0)
@@ -282,7 +282,7 @@ impl Overlay for PackageEditor {
                                     .desired_rows(24)
                                     .desired_width(f32::INFINITY),
                             ),
-                            &title,
+                            title,
                         )
                         .changed();
                     });

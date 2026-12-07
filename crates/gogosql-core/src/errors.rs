@@ -29,24 +29,24 @@ impl ExceptionTranslator for FallbackExceptionTranslator {
 
     fn try_translate(&self, error: &GgsError, correlation: CorrelationId) -> Option<ErrorDetail> {
         // Timeouts, denied access and exhausted memory get their own descriptions; any other I/O
-        // failure is left to the caller's fallback key, which says what was being done.
-        // I/O errors arrive as text, so the kind is read back from the message `std::io::Error` produces.
-        let GgsError::Io(message) = error else {
+        // failure is left to the caller's fallback key, which says what was being done. The
+        // decision is made on the error's kind, never on its (localized) text.
+        let GgsError::Io { kind, message, .. } = error else {
             return None;
         };
-        let lower = message.to_lowercase();
-        let (key, code, severity) = if lower.contains("timed out") || lower.contains("timeout") {
-            (
+        let (key, code, severity) = match kind {
+            std::io::ErrorKind::TimedOut => (
                 "Error_OperationTimedOut",
                 "GGS-GEN-0001",
                 ErrorSeverity::Error,
-            )
-        } else if lower.contains("denied") || lower.contains("permission") {
-            ("Error_AccessDenied", "GGS-GEN-0002", ErrorSeverity::Error)
-        } else if lower.contains("out of memory") {
-            ("Error_OutOfMemory", "GGS-GEN-0004", ErrorSeverity::Fatal)
-        } else {
-            return None;
+            ),
+            std::io::ErrorKind::PermissionDenied => {
+                ("Error_AccessDenied", "GGS-GEN-0002", ErrorSeverity::Error)
+            }
+            std::io::ErrorKind::OutOfMemory => {
+                ("Error_OutOfMemory", "GGS-GEN-0004", ErrorSeverity::Fatal)
+            }
+            _ => return None,
         };
         let mut detail = ErrorDetail::new(key)
             .code(code)
@@ -117,7 +117,7 @@ impl ErrorReporter {
         // The fallback path still carries a code: I/O failures their own, anything else the
         // generic one.
         let code = match error {
-            GgsError::Io(_) => FALLBACK_IO_CODE,
+            GgsError::Io { .. } => FALLBACK_IO_CODE,
             _ => FALLBACK_CODE,
         };
         let mut detail = ErrorDetail::new(fallback_key)
@@ -256,14 +256,41 @@ mod tests {
         let error: GgsError = std::io::Error::from(std::io::ErrorKind::PermissionDenied).into();
         let detail = reporter.translate(&error, "Fallback", CorrelationId::new());
         assert_eq!(detail.code.as_deref(), Some("GGS-GEN-0002"));
-        let detail = reporter.translate(
-            &GgsError::Io("disk full".into()),
-            "Fallback",
-            CorrelationId::new(),
-        );
+        let detail =
+            reporter.translate(&GgsError::io("disk full"), "Fallback", CorrelationId::new());
         // A plain I/O failure keeps the caller's key, which says what was being done.
         assert_eq!(detail.message_key, "Fallback");
         assert_eq!(detail.code.as_deref(), Some(FALLBACK_IO_CODE));
+    }
+
+    /// The kind decides, not the text: a denied access in another language is still recognised,
+    /// and an English word in an unrelated message is not taken for one.
+    #[test]
+    fn io_errors_are_classified_by_kind_not_text() {
+        let (reporter, _) = reporter();
+        let denied: GgsError = std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Accesso negato. (os error 5)",
+        )
+        .into();
+        let detail = reporter.translate(&denied, "Fallback", CorrelationId::new());
+        assert_eq!(detail.message_key, "Error_AccessDenied");
+        let timed_out: GgsError =
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "Zeitüberschreitung").into();
+        let detail = reporter.translate(&timed_out, "Fallback", CorrelationId::new());
+        assert_eq!(detail.message_key, "Error_OperationTimedOut");
+        let unrelated: GgsError =
+            std::io::Error::other("cannot read permissions.csv: timeout denied").into();
+        let detail = reporter.translate(&unrelated, "Fallback", CorrelationId::new());
+        assert_eq!(detail.message_key, "Fallback");
+        let os: GgsError = std::io::Error::from_raw_os_error(2).into();
+        assert!(matches!(
+            os,
+            GgsError::Io {
+                os_code: Some(2),
+                ..
+            }
+        ));
     }
 
     #[test]

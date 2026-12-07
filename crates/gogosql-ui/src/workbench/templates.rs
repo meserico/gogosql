@@ -136,7 +136,7 @@ impl Overlay for TemplatesOverlay {
                         .clicked()
                     {
                         self.templates.push(UserTemplate {
-                            name: t("Templates_NewName"),
+                            name: t("Templates_NewName").to_string(),
                             body: "${cursor}".into(),
                             ..Default::default()
                         });
@@ -163,13 +163,13 @@ impl Overlay for TemplatesOverlay {
                             ui.label(t("Templates_Name"));
                             crate::widgets::name_field(
                                 ui.text_edit_singleline(&mut template.name),
-                                &t("Templates_Name"),
+                                t("Templates_Name"),
                             );
                             ui.end_row();
                             ui.label(t("Templates_Trigger"));
                             crate::widgets::name_field(
                                 ui.text_edit_singleline(&mut template.trigger),
-                                &t("Templates_Trigger"),
+                                t("Templates_Trigger"),
                             );
                             ui.end_row();
                             ui.label(t("Templates_Shortcut"));
@@ -178,7 +178,7 @@ impl Overlay for TemplatesOverlay {
                                     egui::TextEdit::singleline(&mut template.shortcut)
                                         .hint_text("Ctrl+Alt+1"),
                                 ),
-                                &t("Templates_Shortcut"),
+                                t("Templates_Shortcut"),
                             );
                             ui.end_row();
                         });
@@ -195,15 +195,14 @@ impl Overlay for TemplatesOverlay {
                                 .desired_rows(12)
                                 .desired_width(f32::INFINITY),
                         ),
-                        &t("A11y_SqlText"),
+                        t("A11y_SqlText"),
                     );
                     if self
                         .preview
                         .as_ref()
                         .is_none_or(|(body, _)| *body != template.body)
                     {
-                        let text =
-                            expand(&template.body, &t("Templates_SelectionPlaceholder")).text;
+                        let text = expand(&template.body, t("Templates_SelectionPlaceholder")).text;
                         self.preview = Some((template.body.clone(), text));
                     }
                     let preview = self.preview.as_ref().map_or("", |(_, text)| text.as_str());
@@ -220,7 +219,7 @@ impl Overlay for TemplatesOverlay {
                                 .desired_rows(4)
                                 .desired_width(f32::INFINITY),
                         ),
-                        &t("A11y_Preview"),
+                        t("A11y_Preview"),
                     );
                 } else {
                     widgets::placeholder(ui, t("Templates_None"));

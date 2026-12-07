@@ -476,7 +476,7 @@ impl Overlay for DataCompare {
                         .destructive()
                         .boxed(),
                     ScriptUse::OpenInEditor => {
-                        open_query(&target, t("Admin_CompareData"), sql, false)
+                        open_query(&target, t("Admin_CompareData").to_string(), sql, false)
                     }
                 }),
                 Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
@@ -523,7 +523,7 @@ impl Overlay for DataCompare {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Transfer_Target"));
+            crate::widgets::name_combo(&named.response, t("Transfer_Target"));
             let label = ui.label(t("Compare_TargetTable"));
             ui.add(egui::TextEdit::singleline(&mut self.target_table).desired_width(220.0))
                 .labelled_by(label.id);

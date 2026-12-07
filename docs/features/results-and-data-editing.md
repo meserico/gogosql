@@ -19,6 +19,8 @@ columns.
     case) and binary values, so a column mixing kinds (SQLite) or holding NaN sorts consistently.
   - The header shows a pencil (editable) or a lock (read-only) and the column's type.
   - "First N rows only" warns when the result was cut at the row limit.
+  - PostgreSQL `money` is shown with the number of decimals of the session's `lc_monetary`
+    (none for yen, three for the Bahraini dinar), asked for each result that holds money.
 
 ## Load more rows
 

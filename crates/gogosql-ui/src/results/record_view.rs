@@ -163,7 +163,7 @@ impl ResultGrid {
                                         let (text, color) = match (value, shown) {
                                             (_, Some(s)) => (s, p.foreground),
                                             (Value::Null, None) => {
-                                                (t("Results_NullValue"), p.null_text)
+                                                (t("Results_NullValue").to_string(), p.null_text)
                                             }
                                             (v, None) => (preview(v), p.foreground),
                                         };

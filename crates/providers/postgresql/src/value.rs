@@ -123,9 +123,12 @@ fn epoch() -> NaiveDateTime {
 
 /// Decodes one binary column value. Anything malformed or unknown falls back to text (or bytes
 /// when it is not text), so a strange value never fails a whole result.
-pub fn decode(ty: &Type, raw: Option<&[u8]>) -> Value {
+///
+/// `money_scale` is the number of decimals of the session's `lc_monetary` (see
+/// [`uses_money`]): a `money` value travels as an integer count of the currency's smallest unit.
+pub fn decode(ty: &Type, raw: Option<&[u8]>, money_scale: u32) -> Value {
     let Some(raw) = raw else { return Value::Null };
-    decode_value(ty, raw).unwrap_or_else(|| fallback(raw))
+    decode_value(ty, raw, money_scale).unwrap_or_else(|| fallback(raw))
 }
 
 fn fallback(raw: &[u8]) -> Value {
@@ -155,15 +158,15 @@ fn text(raw: &[u8]) -> Option<Value> {
     Some(Value::Text(String::from_utf8_lossy(raw).into_owned()))
 }
 
-fn decode_value(ty: &Type, raw: &[u8]) -> Option<Value> {
+fn decode_value(ty: &Type, raw: &[u8], money_scale: u32) -> Option<Value> {
     match ty.kind() {
-        Kind::Domain(base) => return decode_value(base, raw),
+        Kind::Domain(base) => return decode_value(base, raw, money_scale),
         Kind::Enum(_) => return text(raw),
-        Kind::Array(element) => return Some(Value::Text(decode_array(element, raw)?)),
-        Kind::Range(subtype) => return Some(Value::Text(decode_range(subtype, raw)?)),
+        Kind::Array(element) => return Some(Value::Text(decode_array(element, raw, money_scale)?)),
+        Kind::Range(subtype) => return Some(Value::Text(decode_range(subtype, raw, money_scale)?)),
         Kind::Composite(fields) => {
             let types: Vec<Type> = fields.iter().map(|f| f.type_().clone()).collect();
-            return Some(Value::Text(decode_composite(&types, raw)?));
+            return Some(Value::Text(decode_composite(&types, raw, money_scale)?));
         }
         _ => {}
     }
@@ -181,14 +184,7 @@ fn decode_value(ty: &Type, raw: &[u8]) -> Option<Value> {
         }
         Type::FLOAT8 => Value::Float(f64::from_be_bytes(raw.get(0..8)?.try_into().ok()?)),
         Type::NUMERIC => decode_numeric(raw)?,
-        Type::MONEY => {
-            // The server's lc_monetary decides the scale; two places is what every locale with a
-            // cent uses, and what Npgsql assumed as well.
-            let cents = be_i64(raw, 0)?;
-            let sign = if cents < 0 { "-" } else { "" };
-            let abs = cents.unsigned_abs();
-            Value::Decimal(format!("{sign}{}.{:02}", abs / 100, abs % 100))
-        }
+        Type::MONEY => Value::Decimal(money_text(be_i64(raw, 0)?, money_scale)),
         Type::BYTEA => Value::Bytes(raw.to_vec()),
         Type::CHAR => Value::Text((*raw.first()? as char).to_string()),
         Type::DATE => {
@@ -372,8 +368,8 @@ fn decode_bits(raw: &[u8]) -> Option<String> {
 }
 
 /// An element as it appears inside an array, range or row literal.
-fn element_text(ty: &Type, raw: Option<&[u8]>, quote_special: &[char]) -> String {
-    let value = decode(ty, raw);
+fn element_text(ty: &Type, raw: Option<&[u8]>, quote_special: &[char], money_scale: u32) -> String {
+    let value = decode(ty, raw, money_scale);
     let text = match &value {
         Value::Null => return "NULL".into(),
         Value::Bytes(b) => format!(
@@ -408,7 +404,7 @@ fn read_element(raw: &[u8], at: usize) -> Option<(Option<&[u8]>, usize)> {
 }
 
 /// A (possibly multi-dimensional) array in PostgreSQL's own text form: `{1,2,NULL}`.
-pub fn decode_array(element: &Type, raw: &[u8]) -> Option<String> {
+pub fn decode_array(element: &Type, raw: &[u8], money_scale: u32) -> Option<String> {
     let ndim = usize::try_from(be_i32(raw, 0)?).ok()?;
     if ndim == 0 {
         return Some("{}".into());
@@ -431,7 +427,7 @@ pub fn decode_array(element: &Type, raw: &[u8]) -> Option<String> {
     let mut items = Vec::with_capacity(total.min(raw.len() / 4));
     for _ in 0..total {
         let (value, next) = read_element(raw, at)?;
-        items.push(element_text(element, value, &[',', '{', '}']));
+        items.push(element_text(element, value, &[',', '{', '}'], money_scale));
         at = next;
     }
     fn nest(items: &[String], dims: &[usize]) -> String {
@@ -459,7 +455,7 @@ pub fn decode_array(element: &Type, raw: &[u8]) -> Option<String> {
     Some(format!("{prefix}{}", nest(&items, &dims)))
 }
 
-fn decode_range(subtype: &Type, raw: &[u8]) -> Option<String> {
+fn decode_range(subtype: &Type, raw: &[u8], money_scale: u32) -> Option<String> {
     let flags = *raw.first()?;
     if flags & 0x01 != 0 {
         return Some("empty".into());
@@ -469,19 +465,19 @@ fn decode_range(subtype: &Type, raw: &[u8]) -> Option<String> {
     let mut upper = String::new();
     if flags & 0x08 == 0 {
         let (v, next) = read_element(raw, at)?;
-        lower = element_text(subtype, v, &[',', '(', ')', '[', ']']);
+        lower = element_text(subtype, v, &[',', '(', ')', '[', ']'], money_scale);
         at = next;
     }
     if flags & 0x10 == 0 {
         let (v, _) = read_element(raw, at)?;
-        upper = element_text(subtype, v, &[',', '(', ')', '[', ']']);
+        upper = element_text(subtype, v, &[',', '(', ')', '[', ']'], money_scale);
     }
     let open = if flags & 0x02 != 0 { '[' } else { '(' };
     let close = if flags & 0x04 != 0 { ']' } else { ')' };
     Some(format!("{open}{lower},{upper}{close}"))
 }
 
-fn decode_composite(types: &[Type], raw: &[u8]) -> Option<String> {
+fn decode_composite(types: &[Type], raw: &[u8], money_scale: u32) -> Option<String> {
     let count = usize::try_from(be_i32(raw, 0)?).ok()?;
     let mut at = 4;
     let mut parts = Vec::with_capacity(count);
@@ -490,11 +486,39 @@ fn decode_composite(types: &[Type], raw: &[u8]) -> Option<String> {
         at = next;
         parts.push(match (value, types.get(i)) {
             (None, _) => String::new(),
-            (Some(v), Some(ty)) => element_text(ty, Some(v), &[',', '(', ')']),
+            (Some(v), Some(ty)) => element_text(ty, Some(v), &[',', '(', ')'], money_scale),
             (Some(v), None) => String::from_utf8_lossy(v).into_owned(),
         });
     }
     Some(format!("({})", parts.join(",")))
+}
+
+/// A `money` amount from its count of the smallest currency unit and the locale's decimals.
+fn money_text(units: i64, scale: u32) -> String {
+    let sign = if units < 0 { "-" } else { "" };
+    let abs = units.unsigned_abs();
+    match 10u64.checked_pow(scale) {
+        Some(divisor) if scale > 0 => format!(
+            "{sign}{}.{:0width$}",
+            abs / divisor,
+            abs % divisor,
+            width = scale as usize
+        ),
+        _ => format!("{sign}{abs}"),
+    }
+}
+
+/// Whether a value of this type holds `money` anywhere (itself, a domain over it, or an
+/// element of an array, range or row), so the session's money scale must be known to decode it.
+pub fn uses_money(ty: &Type) -> bool {
+    if *ty == Type::MONEY {
+        return true;
+    }
+    match ty.kind() {
+        Kind::Domain(inner) | Kind::Array(inner) | Kind::Range(inner) => uses_money(inner),
+        Kind::Composite(fields) => fields.iter().any(|f| uses_money(f.type_())),
+        _ => false,
+    }
 }
 
 /// Decodes the text a simple-protocol query returned; it carries no type, so it stays text.
@@ -505,6 +529,35 @@ pub fn simple_text(value: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The decoder with the usual two-decimal money scale.
+    fn decode(ty: &Type, raw: Option<&[u8]>) -> Value {
+        super::decode(ty, raw, 2)
+    }
+
+    #[test]
+    fn money_follows_the_locale_scale() {
+        let raw = 1000i64.to_be_bytes();
+        assert_eq!(
+            super::decode(&Type::MONEY, Some(&raw), 0),
+            Value::Decimal("1000".into())
+        );
+        assert_eq!(
+            super::decode(&Type::MONEY, Some(&raw), 2),
+            Value::Decimal("10.00".into())
+        );
+        assert_eq!(
+            super::decode(&Type::MONEY, Some(&raw), 3),
+            Value::Decimal("1.000".into())
+        );
+        let raw = (-5i64).to_be_bytes();
+        assert_eq!(
+            super::decode(&Type::MONEY, Some(&raw), 3),
+            Value::Decimal("-0.005".into())
+        );
+        assert!(uses_money(&Type::MONEY_ARRAY));
+        assert!(!uses_money(&Type::NUMERIC));
+    }
 
     fn numeric(ndigits: i16, weight: i16, sign: u16, dscale: u16, digits: &[i16]) -> Vec<u8> {
         let mut v = Vec::new();
@@ -535,13 +588,13 @@ mod tests {
             raw.extend_from_slice(&i32::MAX.to_be_bytes());
             raw.extend_from_slice(&1i32.to_be_bytes());
         }
-        assert_eq!(decode_array(&Type::INT4, &raw), None);
+        assert_eq!(decode_array(&Type::INT4, &raw, 2), None);
         // A dimension count far beyond the buffer.
         let mut raw = Vec::new();
         for v in [i32::MAX, 0, 23] {
             raw.extend_from_slice(&v.to_be_bytes());
         }
-        assert_eq!(decode_array(&Type::INT4, &raw), None);
+        assert_eq!(decode_array(&Type::INT4, &raw, 2), None);
     }
 
     #[test]

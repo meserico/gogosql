@@ -43,7 +43,7 @@ pub fn provider() -> Arc<dyn DatabaseProvider> {
     Arc::new(MySqlProvider::new())
 }
 
-/// The TLS modes of the connection form, named as MySqlConnector named them so saved
+/// The TLS modes of the connection form, named as earlier versions stored them so saved
 /// connections keep their meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
@@ -69,7 +69,7 @@ impl SslMode {
     }
 
     /// The TLS options the mode asks for. Preferred and Required are deliberately encryption-only:
-    /// they accept any certificate, as MySqlConnector did and as libpq's `require` does, which
+    /// they accept any certificate, as libpq's `require` does, which
     /// guards against eavesdropping but not against an active man in the middle. Only VerifyCa
     /// (chain checked, host name not) and VerifyFull (chain and host name) authenticate the
     /// server, and they must never be relaxed.
@@ -155,8 +155,8 @@ impl MySqlProvider {
             .write_timeout(Some(HANDSHAKE_TIMEOUT))
             .connect_attrs(Some(attributes))
             .ssl_opts(ssl)
-            // Affected rows count the rows a statement matched, not only those it changed, as
-            // MySqlConnector reported them: an UPDATE that rewrites a row with its own values
+            // Affected rows count the rows a statement matched, not only those it changed:
+            // an UPDATE that rewrites a row with its own values
             // still says 1, so the grid's save does not mistake it for a lost row.
             .additional_capabilities(mysql::consts::CapabilityFlags::CLIENT_FOUND_ROWS)
             .into()
@@ -168,7 +168,7 @@ impl MySqlProvider {
         match connect_live(opts.clone()) {
             Ok(conn) => Ok((conn, opts)),
             // Preferred means "encrypt when the server can": a server without TLS is still
-            // reached, in the clear, as MySqlConnector did.
+            // reached, in the clear.
             Err(mysql::Error::DriverError(DriverError::TlsNotSupported))
                 if mode == SslMode::Preferred =>
             {

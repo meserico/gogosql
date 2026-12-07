@@ -220,12 +220,12 @@ impl BackgroundTaskService {
         TaskHandle { shared, slot }
     }
 
-    /// Snapshots of the running tasks, in start order.
     /// How many tasks are running, without snapshotting them (cheap enough for every frame).
     pub fn active_count(&self) -> usize {
         self.inner.lists.lock().active.len()
     }
 
+    /// Snapshots of the running tasks, in start order.
     pub fn active(&self) -> Vec<TaskSnapshot> {
         let tasks: Vec<_> = self.inner.lists.lock().active.clone();
         tasks.iter().map(|task| task.snapshot()).collect()

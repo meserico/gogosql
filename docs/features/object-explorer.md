@@ -165,6 +165,8 @@ Creates a table or changes an existing one, and applies the change directly.
   on a schema > New routine… (a function or a procedure).
 - **How:** edit the definition and Save (Ctrl+S) to write it to the database. The Parameters
   form builds a call from the values you type: Open the call in an editor, or Run it there.
+  A function returning a value is called with `SELECT f(…)`; on SQL Server a table-valued
+  function is read with `SELECT * FROM f(…)`.
 - **Notes:** saving on a production connection asks first; a read-only connection refuses.
 
 ## Routine debugger

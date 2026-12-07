@@ -152,7 +152,7 @@ pub fn run(
         }
         let options = CommandOptions {
             max_rows,
-            timeout_seconds: 120,
+            timeout_seconds: COMMAND_TIMEOUT_SECONDS,
             in_transaction: in_transaction || wrapper.is_some(),
             ..CommandOptions::default()
         };
@@ -186,11 +186,12 @@ pub fn run(
                 return Err(error);
             }
         }
-        if odbc_read_only {
-            // Back to read-write for the app's own work on this connection.
-            let restored = conn.set_read_only(false);
+        if odbc_read_only && let Err(error) = conn.set_read_only(false) {
+            // Left read-only, the user's connection would refuse the user's next write for no
+            // visible reason: it is never reused, whatever the read's outcome.
+            session.discard_connection();
             if outcome.is_ok() {
-                restored?;
+                return Err(error);
             }
         }
         outcome.map(|()| out)
@@ -202,6 +203,9 @@ pub fn run(
         session.with_connection_cancellable(cancel, work)
     }
 }
+
+/// How long one statement an MCP client asked for may run (SQL, grid writes).
+pub const COMMAND_TIMEOUT_SECONDS: u32 = 120;
 
 /// How long the statement that ends a wrapper may take.
 const CLOSE_TIMEOUT_SECONDS: u32 = 10;

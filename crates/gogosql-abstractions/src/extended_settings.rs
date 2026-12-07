@@ -1,4 +1,4 @@
-//! The preferences added with the parity plan, kept in one nested object of the settings file so
+//! The preferences beyond the original five, kept in one nested object of the settings file so
 //! the original five keep their place and an older build ignores the rest.
 
 use crate::connection_options::EnvironmentRules;

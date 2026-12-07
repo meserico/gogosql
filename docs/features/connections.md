@@ -144,7 +144,9 @@ Options applied to every new connection to the server.
   - **When the connection drops**: Never reconnect, Reconnect, or Reconnect and retry the
     statement.
 - **Notes:** if the connection drops with a transaction open, GoGoSql says the server rolled it
-  back and reopens the connection on the next command.
+  back and reopens the connection on the next command. A dropped connection found by "Load
+  more" is noticed there too. Reconnecting is done once at a time, and Disconnect wins over a
+  reconnect still under way: the new connection (and its tunnel) is closed, never left open.
 
 ## Import and export of connections
 
@@ -156,7 +158,9 @@ Moves saved connections between machines.
   connections are added as new ones; type the passphrase if the file is encrypted. A file that
   cannot be read gives a coded error (`GGS-IMP-0001` not an encrypted export, `GGS-IMP-0002`
   wrong passphrase or damaged file, `GGS-IMP-0003` passphrase needed, `GGS-IMP-0004` not a
-  connection export), shown in the dialog with its code. The passphrase key derivation and the
+  connection export); writing an export can fail with `GGS-IMP-0005` (the connections could not
+  be written), `GGS-SEC-0003` (no random bytes for the salt) or `GGS-SEC-0004` (encryption
+  failed), shown in the dialog with its code. The passphrase key derivation and the
   file are handled in the background, so the window keeps responding.
 - **Notes:** passwords are left out by default; without encryption they are readable by anyone
   with the file. An export file can come from anyone, so nothing in it runs when you connect:

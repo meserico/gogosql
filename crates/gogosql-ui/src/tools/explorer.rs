@@ -177,7 +177,7 @@ impl ExplorerPrefs {
         let path = Self::path(state);
         state.stores.write_file("explorer preferences", move || {
             gogosql_persistence::write_atomic(&path, &json)
-                .map_err(|e| gogosql_abstractions::GgsError::Io(e.to_string()))
+                .map_err(gogosql_abstractions::GgsError::from)
         });
     }
 }
@@ -365,7 +365,7 @@ pub fn kind_icon(kind: MetadataNodeKind) -> &'static str {
 /// The caption of a node: folders and other fixed nodes carry a localization key.
 pub fn node_caption(node: &MetadataNode) -> String {
     match &node.display_name_key {
-        Some(key) if !key.is_empty() => t(key),
+        Some(key) if !key.is_empty() => t(key).to_string(),
         _ => node.name.clone(),
     }
 }
@@ -463,7 +463,7 @@ impl ExplorerTool {
                 Some(Err(error)) => {
                     if !error.is_cancelled() {
                         tree.errors
-                            .insert(key.clone(), t("Error_MetadataLoadFailed"));
+                            .insert(key.clone(), t("Error_MetadataLoadFailed").to_string());
                     }
                     if key == ROOT {
                         tree.roots.get_or_insert_with(Vec::new);
@@ -512,7 +512,7 @@ impl ExplorerTool {
             let label = current
                 .as_ref()
                 .map(|s| crate::workspace::connection_name(s.descriptor()))
-                .unwrap_or_else(|| t("Connection_None"));
+                .unwrap_or_else(|| t("Connection_None").to_string());
             let combo = egui::ComboBox::from_id_salt("explorer_session")
                 .selected_text(format!("{}  {label}", icons::DATABASE))
                 .width((ui.available_width() - 70.0).max(80.0))
@@ -530,7 +530,7 @@ impl ExplorerTool {
                         }
                     }
                 });
-            crate::widgets::name_combo(&combo.response, &t("Explorer_ConnectionPicker"));
+            crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
             if ui
                 .add(
                     IconButton::new(icons::REFRESH, t("Menu_Database_Refresh"))
@@ -622,7 +622,7 @@ impl ExplorerTool {
                             .hint_text("tmp_*, *_old")
                             .desired_width(220.0),
                     ),
-                    &t("Explorer_HiddenPatterns"),
+                    t("Explorer_HiddenPatterns"),
                 );
                 if r.changed() {
                     let list: Vec<String> = self
@@ -671,7 +671,7 @@ impl ExplorerTool {
                 .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     let width = ui.available_width();
-                    widgets::search_field(ui, &mut self.filter, &t("Explorer_Filter"), width);
+                    widgets::search_field(ui, &mut self.filter, t("Explorer_Filter"), width);
                 });
             return;
         };
@@ -682,7 +682,7 @@ impl ExplorerTool {
                     let width =
                         ui.available_width() - if self.filter.is_empty() { 0.0 } else { 60.0 };
                     let field =
-                        widgets::search_field(ui, &mut self.filter, &t("Explorer_Filter"), width);
+                        widgets::search_field(ui, &mut self.filter, t("Explorer_Filter"), width);
                     let entered =
                         field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if !self.filter.is_empty() {
@@ -761,8 +761,8 @@ impl ExplorerTool {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         let caption = match found {
-                            None => t("Explorer_FindUnsupported"),
-                            Some(nodes) if nodes.is_empty() => t("Explorer_NoMatches"),
+                            None => t("Explorer_FindUnsupported").to_string(),
+                            Some(nodes) if nodes.is_empty() => t("Explorer_NoMatches").to_string(),
                             Some(nodes) => tf("Explorer_FoundOnServer", &[&nodes.len()]),
                         };
                         ui.add(

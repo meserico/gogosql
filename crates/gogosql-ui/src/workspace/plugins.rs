@@ -390,7 +390,7 @@ fn start_export(
             NotificationSeverity::Warning,
             "Plugins_Failed",
             Some("Tools_FailedText"),
-            &[manifest.name.clone(), t("Plugins_NoGrid")],
+            &[manifest.name.clone(), t("Plugins_NoGrid").to_string()],
         );
         return;
     };
@@ -428,8 +428,8 @@ fn start_export(
         let dialog = Dialog::for_settings(
             &spec.title,
             &spec.settings,
-            &t("Common_Ok"),
-            &t("Common_Cancel"),
+            t("Common_Ok"),
+            t("Common_Cancel"),
         );
         runtime.open(dialog, Waiter::ExportSettings(request));
     }
@@ -504,7 +504,7 @@ pub fn panel_title(plugin: &str) -> Option<String> {
     let guard = RUNTIME.lock();
     let panel = guard.as_ref()?.panels.iter().find(|p| p.plugin == plugin)?;
     Some(if panel.dialog.title.is_empty() {
-        t("Plugins_Title")
+        t("Plugins_Title").to_string()
     } else {
         panel.dialog.title.clone()
     })
@@ -652,7 +652,7 @@ pub fn dialog_ui(
     ui.horizontal(|ui| {
         for b in &dialog.buttons {
             let label = match b.label.as_str() {
-                "" if b.id == gogosql_plugins::ui::DEFAULT_BUTTON_ID => t("Common_Ok"),
+                "" if b.id == gogosql_plugins::ui::DEFAULT_BUTTON_ID => t("Common_Ok").to_string(),
                 "" => b.id.clone(),
                 label => label.to_string(),
             };
@@ -674,7 +674,7 @@ fn show_dialogs(state: &mut AppState, ctx: &egui::Context, runtime: &mut Runtime
         let mut open = true;
         let mut pressed = None;
         let title = if d.dialog.title.is_empty() {
-            t("Plugins_Title")
+            t("Plugins_Title").to_string()
         } else {
             d.dialog.title.clone()
         };
@@ -770,7 +770,7 @@ fn ask_consent(state: &mut AppState, manifest: &Manifest, session: &Arc<Session>
     );
     if production {
         message.push_str("\n\n");
-        message.push_str(&t("Plugins_ConsentProduction"));
+        message.push_str(t("Plugins_ConsentProduction"));
     }
     let consent = |allow: bool, entry: Option<Entry>| {
         wb(W::PluginConsent {
@@ -985,7 +985,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
                                     .range(0..=1_048_576)
                                     .suffix(" MiB"),
                             ),
-                            &t("Plugins_ExportLimit"),
+                            t("Plugins_ExportLimit"),
                         )
                         .changed();
                     });
@@ -1016,8 +1016,8 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
         view.dialog = Some(file_dialogs::open_file(
             ui.ctx(),
             DialogPurpose::Other("plugin_install".into()),
-            t("Plugins_Install"),
-            vec![(t("Plugins_File"), vec!["wasm".to_string()])],
+            t("Plugins_Install").to_string(),
+            vec![(t("Plugins_File").to_string(), vec!["wasm".to_string()])],
         ));
     }
     let answer = view.dialog.as_ref().and_then(|d| d.poll());
@@ -1243,7 +1243,7 @@ impl PluginSink {
         }
         self.output
             .write_all(bytes)
-            .map_err(|e| gogosql_abstractions::GgsError::Io(e.to_string()))
+            .map_err(gogosql_abstractions::GgsError::from)
     }
 }
 
@@ -1312,7 +1312,7 @@ impl gogosql_transfer::format::DataSink for PluginSink {
         use std::io::Write;
         self.output
             .flush()
-            .map_err(|e| gogosql_abstractions::GgsError::Io(e.to_string()))
+            .map_err(gogosql_abstractions::GgsError::from)
     }
 }
 

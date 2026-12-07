@@ -55,7 +55,7 @@ impl Overlay for PasswordPrompt {
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(8, 5)),
             ),
-            &crate::i18n::t("Connection_Password"),
+            crate::i18n::t("Connection_Password"),
         );
         if std::mem::take(&mut self.focus) {
             response.request_focus();
@@ -77,7 +77,7 @@ impl Overlay for PasswordPrompt {
                     state.send(wb(W::ConnectWithPassword(d)));
                     result = OverlayResult::Close;
                 }
-                if widgets::button(ui, None, &t("Common_Cancel")).clicked() {
+                if widgets::button(ui, None, t("Common_Cancel")).clicked() {
                     state.send(wb(W::ConnectAbandoned(self.descriptor.id)));
                     result = OverlayResult::Close;
                 }

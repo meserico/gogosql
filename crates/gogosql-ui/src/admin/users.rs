@@ -277,7 +277,7 @@ impl UsersAndRoles {
                             );
                             let mut r = ui.button(t("Admin_User_ColumnGrantRevoke"));
                             r = r.on_hover_text(if whole_table {
-                                t("Admin_User_NoColumnRevoke")
+                                t("Admin_User_NoColumnRevoke").to_string()
                             } else {
                                 name.clone()
                             });
@@ -579,7 +579,7 @@ impl Overlay for UsersAndRoles {
                 ui.label(t("Admin_User_Name"));
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(240.0))
-                        .widget_info(|| named(t("Admin_User_Name")));
+                        .widget_info(|| named(t("Admin_User_Name").to_string()));
                     if !self.accounts.is_empty() {
                         let named = egui::ComboBox::from_id_salt("users_pick")
                             .selected_text("…")
@@ -590,7 +590,7 @@ impl Overlay for UsersAndRoles {
                                     }
                                 }
                             });
-                        crate::widgets::name_combo(&named.response, &t("Admin_User_Name"));
+                        crate::widgets::name_combo(&named.response, t("Admin_User_Name"));
                     }
                 });
                 ui.end_row();
@@ -604,7 +604,7 @@ impl Overlay for UsersAndRoles {
                             .password(true)
                             .desired_width(240.0),
                     )
-                    .widget_info(|| named(t("Connection_Password")));
+                    .widget_info(|| named(t("Connection_Password").to_string()));
                     ui.end_row();
                 }
                 if matches!(self.action, Action::GrantRole | Action::CopyUser) {
@@ -615,7 +615,7 @@ impl Overlay for UsersAndRoles {
                     });
                     ui.horizontal(|ui| {
                         ui.add(egui::TextEdit::singleline(&mut self.role).desired_width(240.0))
-                            .widget_info(|| named(t("Admin_User_Role")));
+                            .widget_info(|| named(t("Admin_User_Role").to_string()));
                         if !self.accounts.is_empty() {
                             let named = egui::ComboBox::from_id_salt("roles_pick")
                                 .selected_text("…")
@@ -626,7 +626,7 @@ impl Overlay for UsersAndRoles {
                                         }
                                     }
                                 });
-                            crate::widgets::name_combo(&named.response, &t("Admin_User_Role"));
+                            crate::widgets::name_combo(&named.response, t("Admin_User_Role"));
                         }
                     });
                     ui.end_row();
@@ -638,7 +638,7 @@ impl Overlay for UsersAndRoles {
                             .hint_text(t("Admin_User_ObjectsHint"))
                             .desired_width(360.0),
                     );
-                    r.widget_info(|| named(t("Admin_User_Objects")));
+                    r.widget_info(|| named(t("Admin_User_Objects").to_string()));
                     self.objects_editing = r.has_focus();
                     ui.end_row();
                 }

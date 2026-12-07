@@ -911,12 +911,12 @@ impl ExportWizard {
         let model = &self.model;
         let name = model.suggested_name();
         self.dialog = Some(if model.uses_folder() {
-            file_dialogs::pick_folder(ctx, purpose, t("Wizard_Export_ChooseFolder"))
+            file_dialogs::pick_folder(ctx, purpose, t("Wizard_Export_ChooseFolder").to_string())
         } else if !model.is_single() && model.layout == ExportLayout::FilePerObjectInZip {
             file_dialogs::save_file(
                 ctx,
                 purpose,
-                t("Wizard_Export_Destination"),
+                t("Wizard_Export_Destination").to_string(),
                 format!("{name}.zip"),
                 vec![("ZIP".into(), vec!["zip".into()])],
             )
@@ -924,7 +924,7 @@ impl ExportWizard {
             file_dialogs::save_file(
                 ctx,
                 purpose,
-                t("Wizard_Export_Destination"),
+                t("Wizard_Export_Destination").to_string(),
                 format!("{name}.sql"),
                 vec![("SQL".into(), vec!["sql".into()])],
             )
@@ -937,9 +937,9 @@ impl ExportWizard {
             file_dialogs::save_file(
                 ctx,
                 purpose,
-                t("Wizard_Export_Destination"),
+                t("Wizard_Export_Destination").to_string(),
                 format!("{name}{}", format.default_extension()),
-                vec![(t(format.display_name_key()), extensions)],
+                vec![(t(format.display_name_key()).to_string(), extensions)],
             )
         } else {
             return;
@@ -993,8 +993,7 @@ impl ExportWizard {
             t("Wizard_Connection"),
             errors
                 .contains(&"Validation_ChooseConnection")
-                .then(|| t("Validation_ChooseConnection"))
-                .as_deref(),
+                .then(|| t("Validation_ChooseConnection")),
             |ui| {
                 let current = self.session.as_ref().map(|s| s.id());
                 let label = self
@@ -1019,7 +1018,7 @@ impl ExportWizard {
                             }
                         }
                     });
-                crate::widgets::name_combo(&named.response, &t("Wizard_Connection"));
+                crate::widgets::name_combo(&named.response, t("Wizard_Connection"));
             },
         );
         if let Some(s) = new_session {
@@ -1079,7 +1078,7 @@ impl ExportWizard {
                         .desired_width(f32::INFINITY)
                         .hint_text("SELECT …"),
                 ),
-                &t("A11y_SqlText"),
+                t("A11y_SqlText"),
             );
             widgets::hint(ui, t("Hint_Export_Query"));
             if errors.contains(&"Validation_QueryRequired") {
@@ -1092,7 +1091,7 @@ impl ExportWizard {
             widgets::search_field(
                 ui,
                 &mut self.model.filter,
-                &t("Wizard_Export_FilterObjects"),
+                t("Wizard_Export_FilterObjects"),
                 260.0,
             );
             if ui.small_button(t("Wizard_Export_SelectAll")).clicked() {
@@ -1183,31 +1182,26 @@ impl ExportWizard {
         let names: Vec<(String, String)> = self
             .formats
             .iter()
-            .map(|f| (f.id().0, t(f.display_name_key())))
+            .map(|f| (f.id().0, t(f.display_name_key()).to_string()))
             .collect();
         let mut chosen = self.model.format_id.clone().unwrap_or_default();
-        let changed = widgets::field(
-            ui,
-            t("Wizard_Format"),
-            errors.first().map(|k| t(k)).as_deref(),
-            |ui| {
-                widgets::combo(
-                    ui,
-                    "export_format",
-                    &t("Wizard_Format"),
-                    &mut chosen,
-                    &ids,
-                    260.0,
-                    |id| {
-                        names
-                            .iter()
-                            .find(|(i, _)| i == id)
-                            .map(|(_, n)| n.clone())
-                            .unwrap_or_else(|| id.clone())
-                    },
-                )
-            },
-        );
+        let changed = widgets::field(ui, t("Wizard_Format"), errors.first().map(|k| t(k)), |ui| {
+            widgets::combo(
+                ui,
+                "export_format",
+                t("Wizard_Format"),
+                &mut chosen,
+                &ids,
+                260.0,
+                |id| {
+                    names
+                        .iter()
+                        .find(|(i, _)| i == id)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| id.clone())
+                },
+            )
+        });
         if changed {
             // The settings belong to the format, so switching format replaces them wholesale.
             if let Some(format) = self.formats.iter().find(|f| f.id().0 == chosen) {
@@ -1303,7 +1297,7 @@ impl ExportWizard {
         widgets::field(
             ui,
             t(self.model.destination_label_key()),
-            path_error.as_deref(),
+            path_error,
             |ui| {
                 ui.horizontal(|ui| {
                     crate::widgets::name_field(
@@ -1311,7 +1305,7 @@ impl ExportWizard {
                             egui::TextEdit::singleline(&mut self.model.destination)
                                 .desired_width(480.0),
                         ),
-                        &t(self.model.destination_label_key()),
+                        t(self.model.destination_label_key()),
                     );
                     if ui
                         .add_enabled(
@@ -1339,12 +1333,12 @@ impl ExportWizard {
             let error = errors
                 .contains(&"Validation_WholeNumber")
                 .then(|| t("Validation_WholeNumber"));
-            widgets::field(ui, t("Wizard_Export_MaxRows"), error.as_deref(), |ui| {
+            widgets::field(ui, t("Wizard_Export_MaxRows"), error, |ui| {
                 crate::widgets::name_field(
                     ui.add(
                         egui::TextEdit::singleline(&mut self.model.max_rows).desired_width(120.0),
                     ),
-                    &t("Wizard_Export_MaxRows"),
+                    t("Wizard_Export_MaxRows"),
                 );
                 widgets::hint(
                     ui,
@@ -1379,37 +1373,54 @@ impl ExportWizard {
             } else {
                 "Wizard_Export_Summary_No"
             })
+            .to_string()
         };
         lines.push((
-            t("Wizard_Connection"),
+            t("Wizard_Connection").to_string(),
             self.session
                 .as_ref()
                 .map(|s| crate::workspace::connection_name(s.descriptor()))
                 .unwrap_or_else(|| "-".into()),
         ));
         lines.push((
-            t("Wizard_Export_Content"),
+            t("Wizard_Export_Content").to_string(),
             t(match m.content {
                 ExportContent::Structure => "Wizard_Export_ContentStructure",
                 ExportContent::StructureAndData => "Wizard_Export_ContentStructureAndData",
                 ExportContent::Data => "Wizard_Export_ContentData",
-            }),
+            })
+            .to_string(),
         ));
         if m.exports_objects {
-            lines.push((t("Wizard_Export_Summary_Objects"), m.names_text()));
+            lines.push((
+                t("Wizard_Export_Summary_Objects").to_string(),
+                m.names_text(),
+            ));
         } else {
-            lines.push((t("Wizard_Export_FromQuery"), m.query.trim().to_string()));
+            lines.push((
+                t("Wizard_Export_FromQuery").to_string(),
+                m.query.trim().to_string(),
+            ));
         }
         if m.is_script() {
-            lines.push((t("Wizard_Export_IncludeDrop"), yes_no(m.include_drop)));
-            lines.push((t("Wizard_Export_IncludeIndexes"), yes_no(m.include_indexes)));
             lines.push((
-                t("Wizard_Export_IncludeForeignKeys"),
-                yes_no(m.include_foreign_keys),
+                t("Wizard_Export_IncludeDrop").to_string(),
+                yes_no(m.include_drop).to_string(),
+            ));
+            lines.push((
+                t("Wizard_Export_IncludeIndexes").to_string(),
+                yes_no(m.include_indexes).to_string(),
+            ));
+            lines.push((
+                t("Wizard_Export_IncludeForeignKeys").to_string(),
+                yes_no(m.include_foreign_keys).to_string(),
             ));
         } else {
             if let Some(format) = self.format() {
-                lines.push((t("Wizard_Format"), t(format.display_name_key())));
+                lines.push((
+                    t("Wizard_Format").to_string(),
+                    t(format.display_name_key()).to_string(),
+                ));
             }
             for setting in &m.options.settings {
                 if !setting.value.trim().is_empty() {
@@ -1418,50 +1429,53 @@ impl ExportWizard {
                     } else {
                         setting.value.clone()
                     };
-                    lines.push((t(setting.display_name_key), value));
+                    lines.push((t(setting.display_name_key).to_string(), value));
                 }
             }
         }
         if !m.is_single() {
             lines.push((
-                t("Wizard_Export_Layout"),
+                t("Wizard_Export_Layout").to_string(),
                 t(match m.layout {
                     ExportLayout::FilePerObjectInZip => "Wizard_Export_LayoutZip",
                     ExportLayout::SingleFile => "Wizard_Export_LayoutSingleFile",
                     ExportLayout::FilePerObjectInFolder => "Wizard_Export_LayoutFolder",
-                }),
+                })
+                .to_string(),
             ));
         }
         lines.push((
-            t(m.destination_label_key()),
+            t(m.destination_label_key()).to_string(),
             m.destination.trim().to_string(),
         ));
         if m.shows_item_policies() {
             if m.uses_folder() {
                 lines.push((
-                    t("Wizard_Export_Summary_ExistingFiles"),
+                    t("Wizard_Export_Summary_ExistingFiles").to_string(),
                     t(if m.skip_existing_files {
                         "Wizard_Export_Summary_Kept"
                     } else {
                         "Wizard_Export_Summary_Replaced"
-                    }),
+                    })
+                    .to_string(),
                 ));
             }
             lines.push((
-                t("Wizard_Export_Summary_OnError"),
+                t("Wizard_Export_Summary_OnError").to_string(),
                 t(if m.continue_on_error {
                     "Wizard_Export_Summary_Continue"
                 } else {
                     "Wizard_Export_Summary_Stop"
-                }),
+                })
+                .to_string(),
             ));
         }
         if m.shows_row_limit() {
             let cap = m.row_cap();
             lines.push((
-                t("Wizard_Export_MaxRows"),
+                t("Wizard_Export_MaxRows").to_string(),
                 if cap == 0 {
-                    t("Wizard_Export_Summary_AllRows")
+                    t("Wizard_Export_Summary_AllRows").to_string()
                 } else {
                     tf(
                         if m.is_single() {
@@ -1701,7 +1715,7 @@ impl Overlay for ExportWizard {
                 .objects
                 .first()
                 .map(|o| o.name.clone())
-                .unwrap_or_else(|| t("Export_SavedQuery"));
+                .unwrap_or_else(|| t("Export_SavedQuery").to_string());
             let store = gogosql_persistence::scheduler::saved_exports(&state.paths);
             let mut list = store.load();
             list.push(gogosql_persistence::scheduler::SavedExport {

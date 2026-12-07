@@ -28,7 +28,7 @@ impl Document for WelcomeDocument {
     }
 
     fn title(&self) -> String {
-        t("Document_Welcome")
+        t("Document_Welcome").to_string()
     }
 
     fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {

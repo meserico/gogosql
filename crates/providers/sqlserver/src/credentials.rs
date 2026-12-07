@@ -11,6 +11,16 @@ use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::sync::Arc;
 
+/// The longest lifetime an answer is believed: the authority is configurable, and an absurd
+/// `expires_in` must neither overflow the clock nor keep a token past any real lifetime.
+const MAX_TOKEN_LIFETIME_SECS: u64 = 24 * 60 * 60;
+
+/// When a token living `lifetime` seconds from `now` expires, capped at a day.
+fn token_expiry(now: std::time::Instant, lifetime: u64) -> std::time::Instant {
+    let lifetime = std::time::Duration::from_secs(lifetime.min(MAX_TOKEN_LIFETIME_SECS));
+    now.checked_add(lifetime).unwrap_or(now)
+}
+
 /// The scope of an Azure SQL access token.
 pub const AZURE_SQL_SCOPE: &str = "https://database.windows.net/.default";
 /// The default Entra ID authority host (public cloud).
@@ -308,7 +318,7 @@ pub fn read_token_response(
             .unwrap_or(DEFAULT_TOKEN_LIFETIME_SECS);
         return Ok(AccessToken {
             token: token.to_string(),
-            expires_at: now + std::time::Duration::from_secs(lifetime),
+            expires_at: token_expiry(now, lifetime),
         });
     }
     let error = body
@@ -397,6 +407,12 @@ mod tests {
         assert_eq!(
             read_token_response(&text, now).unwrap().expires_at,
             now + std::time::Duration::from_secs(120)
+        );
+        // An absurd lifetime neither overflows the clock nor outlives a day.
+        let huge = serde_json::json!({"access_token": "abc", "expires_in": u64::MAX});
+        assert_eq!(
+            read_token_response(&huge, now).unwrap().expires_at,
+            now + std::time::Duration::from_secs(MAX_TOKEN_LIFETIME_SECS)
         );
         let bare = serde_json::json!({"access_token": "abc"});
         assert_eq!(

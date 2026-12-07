@@ -55,7 +55,7 @@ a subagent.
    | Strategy | interchangeable algorithms: formats, formatting, layouts |
    | Adapter | engine drivers behind `DriverConnection`, stores over persistence |
    | Builder | queries, connection strings, table definitions |
-   | Observer / Mediator | the event bus |
+   | Observer / Mediator | change notifications (`subscribe`, version counters); `AppState` and the command queue |
    | Command | every user action (`AppCommand`) |
    | State | documents and sessions |
    | Composite | trees (object explorer) |

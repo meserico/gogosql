@@ -69,20 +69,18 @@ impl ExecutionRequest {
         }
     }
 
-    /// How many executions [`ExecutionRequest::runs`] yields.
+    /// How many executions [`ExecutionRequest::runs`] yields, from the same clamped segments.
     pub fn run_count(&self) -> usize {
-        let extra: usize = self
-            .repeats
+        self.segments()
             .iter()
-            .map(|r| r.count.saturating_mul(r.times.saturating_sub(1)))
-            .fold(0, usize::saturating_add);
-        self.statements.len().saturating_add(extra)
+            .map(|&(start, end, passes)| (end - start).saturating_mul(passes))
+            .fold(0, usize::saturating_add)
     }
 
-    /// **Iterator** (GoF): the executions in order, repeated runs expanded lazily.
-    pub fn runs(&self) -> impl Iterator<Item = PlannedRun<'_>> + '_ {
-        let mut segments: Vec<(usize, usize, usize)> =
-            Vec::with_capacity(self.repeats.len() * 2 + 1);
+    /// The statements as `(start, end, passes)` ranges in run order: each repeat clamped to the
+    /// statements and to the end of the one before it, the gaps run once.
+    fn segments(&self) -> Vec<(usize, usize, usize)> {
+        let mut segments = Vec::with_capacity(self.repeats.len() * 2 + 1);
         let mut at = 0;
         for r in &self.repeats {
             let first = r.first.clamp(at, self.statements.len());
@@ -98,6 +96,12 @@ impl ExecutionRequest {
         if at < self.statements.len() {
             segments.push((at, self.statements.len(), 1));
         }
+        segments
+    }
+
+    /// **Iterator** (GoF): the executions in order, repeated runs expanded lazily.
+    pub fn runs(&self) -> impl Iterator<Item = PlannedRun<'_>> + '_ {
+        let segments = self.segments();
         segments.into_iter().flat_map(move |(start, end, passes)| {
             (1..=passes).flat_map(move |pass| {
                 self.statements[start..end]
@@ -476,6 +480,42 @@ mod tests {
             kind: ValueKind::Text,
             hidden,
         }
+    }
+
+    /// Overlapping and out-of-range repeats are clamped the same way for the count as for the
+    /// runs, so the progress total matches what runs.
+    #[test]
+    fn run_count_matches_runs_for_malformed_repeats() {
+        let statements = (0..4)
+            .map(|index| StatementInfo {
+                index,
+                text: format!("s{index}"),
+                start_offset: 0,
+                length: 2,
+                start_line: 1,
+                kind: StatementKind::Other,
+            })
+            .collect();
+        let mut request = ExecutionRequest::new(statements, ExecutionOptions::default());
+        request.repeats = vec![
+            StatementRepeat {
+                first: 1,
+                count: 2,
+                times: 3,
+            },
+            StatementRepeat {
+                first: 2,
+                count: 5,
+                times: 2,
+            },
+            StatementRepeat {
+                first: 9,
+                count: 1,
+                times: 4,
+            },
+        ];
+        assert_eq!(request.run_count(), request.runs().count());
+        assert_eq!(request.run_count(), 1 + 2 * 3 + 2);
     }
 
     #[test]

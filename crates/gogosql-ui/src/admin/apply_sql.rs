@@ -1,4 +1,4 @@
-//! "Apply directly" (parity plan, phase 6): generated SQL is shown, editable, and run on the
+//! "Apply directly": generated SQL is shown, editable, and run on the
 //! connection only after the user says so. Every destructive action of the explorer, the table
 //! designer's Apply, maintenance and the SQL dump import go through this one dialog, so the rules
 //! live in one place:
@@ -266,10 +266,10 @@ impl ApplySql {
 
     fn blocked_reason(&self) -> Option<String> {
         if self.session.descriptor().is_read_only && !self.read_only_ok {
-            return Some(t("Admin_ReadOnlyBlocked"));
+            return Some(t("Admin_ReadOnlyBlocked").to_string());
         }
         if self.large.is_none() && self.sql.trim().is_empty() {
-            return Some(t("Admin_NothingToRun"));
+            return Some(t("Admin_NothingToRun").to_string());
         }
         None
     }
@@ -287,9 +287,9 @@ impl ApplySql {
     /// Why the text cannot be copied or opened in an editor, if it cannot.
     fn export_blocked(&self) -> Option<String> {
         if self.sensitive {
-            Some(t("Admin_SecretHidden"))
+            Some(t("Admin_SecretHidden").to_string())
         } else if self.large.as_ref().is_some_and(|l| l.source.is_some()) {
-            Some(t("Admin_ScriptTooLarge"))
+            Some(t("Admin_ScriptTooLarge").to_string())
         } else {
             None
         }
@@ -535,7 +535,7 @@ impl Overlay for ApplySql {
                         .color(p.muted),
                 );
                 if d.environment == ConnectionEnvironment::Production {
-                    widgets::soft_badge(ui, &t("Environment_Production"), p.danger);
+                    widgets::soft_badge(ui, t("Environment_Production"), p.danger);
                 }
             });
         });
@@ -601,7 +601,7 @@ impl Overlay for ApplySql {
                                         .desired_rows(6)
                                         .frame(egui::Frame::NONE),
                                 ),
-                                &name,
+                                name,
                             ),
                             None => crate::widgets::name_field(
                                 ui.add_enabled(
@@ -612,7 +612,7 @@ impl Overlay for ApplySql {
                                         .desired_rows(6)
                                         .frame(egui::Frame::NONE),
                                 ),
-                                &name,
+                                name,
                             ),
                         };
                     });
@@ -676,7 +676,7 @@ impl Overlay for ApplySql {
         ui.horizontal(|ui| {
             let copy = ui
                 .add_enabled_ui(export_blocked.is_none(), |ui| {
-                    widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy"))
+                    widgets::button(ui, Some(icons::COPY), t("Menu_Edit_Copy"))
                 })
                 .inner;
             let copy = match &export_blocked {
@@ -689,10 +689,10 @@ impl Overlay for ApplySql {
             // Closing the dialog would cancel a run half-way: the editor opens only when idle.
             let open_blocked = export_blocked
                 .clone()
-                .or_else(|| busy.then(|| t("Admin_WaitForRun")));
+                .or_else(|| busy.then(|| t("Admin_WaitForRun").to_string()));
             let open = ui
                 .add_enabled_ui(open_blocked.is_none(), |ui| {
-                    widgets::button(ui, Some(icons::NEW_QUERY), &t("Query_OpenInEditor"))
+                    widgets::button(ui, Some(icons::NEW_QUERY), t("Query_OpenInEditor"))
                 })
                 .inner;
             let open = match &open_blocked {

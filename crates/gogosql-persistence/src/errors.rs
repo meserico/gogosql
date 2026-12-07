@@ -55,3 +55,29 @@ pub(crate) fn secret_store_failed(reason: impl std::fmt::Display) -> GgsError {
     let reason = reason.to_string();
     GgsError::detailed(error("Error_SecretStoreFailed", "GGS-SEC-0002", reason.clone()).arg(reason))
 }
+
+/// No random bytes could be had from the operating system: nothing that needs a salt or a
+/// nonce (an encrypted export, the lock PIN) is made without them.
+pub(crate) fn no_randomness(reason: impl std::fmt::Display) -> GgsError {
+    let reason = reason.to_string();
+    GgsError::detailed(error("Error_NoRandomness", "GGS-SEC-0003", reason.clone()).arg(reason))
+}
+
+/// Encrypting an export failed.
+pub(crate) fn encryption_failed(reason: impl std::fmt::Display) -> GgsError {
+    let reason = reason.to_string();
+    GgsError::detailed(error("Error_EncryptionFailed", "GGS-SEC-0004", reason.clone()).arg(reason))
+}
+
+/// A value could not be turned into the JSON of an export.
+pub(crate) fn serialize_failed(reason: impl std::fmt::Display) -> GgsError {
+    let reason = reason.to_string();
+    GgsError::detailed(
+        error(
+            "Error_ExportSerializeFailed",
+            "GGS-IMP-0005",
+            reason.clone(),
+        )
+        .arg(reason),
+    )
+}

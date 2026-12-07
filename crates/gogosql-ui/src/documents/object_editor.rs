@@ -102,7 +102,7 @@ impl SaveRun {
             Err(error) => {
                 let detail = state.report(&error, failed_key);
                 self.failure = Some((
-                    t(failed_key),
+                    t(failed_key).to_string(),
                     Some(crate::results::cards::error_text(&detail)),
                 ));
                 Some(false)
@@ -463,14 +463,14 @@ impl Document for ViewEditorDocument {
             if let Some(error) = name_error {
                 ui.label(RichText::new(t(error)).color(p.danger).size(12.0));
             } else if self.is_renaming() {
-                widgets::soft_badge(ui, &t("View_WillRename"), p.warning);
+                widgets::soft_badge(ui, t("View_WillRename"), p.warning);
             }
             widgets::toolbar_separator(ui);
             if widgets::button_enabled(
                 ui,
                 !self.editor.text().trim().is_empty() && !self.save.is_running(),
                 Some(icons::FORMAT),
-                &t("View_Format"),
+                t("View_Format"),
             )
             .clicked()
             {
@@ -929,7 +929,7 @@ impl Document for RoutineEditorDocument {
                 t("Routine_Procedure")
             };
             ui.label(RichText::new(&self.node.name).family(theme::semibold_family()));
-            widgets::soft_badge(ui, &kind, p.accent);
+            widgets::soft_badge(ui, kind, p.accent);
             if let Some(returns) = definition
                 .filter(|d| d.is_function)
                 .and_then(|d| d.return_type_name.as_deref())
@@ -937,10 +937,10 @@ impl Document for RoutineEditorDocument {
                 ui.label(RichText::new(tf("Routine_Returns", &[&returns])).color(p.muted));
             }
             widgets::toolbar_separator(ui);
-            if widgets::button(ui, Some(icons::PLAY), &t("Routine_Run")).clicked() {
+            if widgets::button(ui, Some(icons::PLAY), t("Routine_Run")).clicked() {
                 open_call = Some(true);
             }
-            if widgets::button(ui, Some(icons::NEW_QUERY), &t("Routine_OpenCall")).clicked() {
+            if widgets::button(ui, Some(icons::NEW_QUERY), t("Routine_OpenCall")).clicked() {
                 open_call = Some(false);
             }
             let debuggable = super::routine_debugger::availability(&self.session);
@@ -948,7 +948,7 @@ impl Document for RoutineEditorDocument {
                 ui,
                 debuggable.is_ok(),
                 Some(egui_phosphor::regular::BUG),
-                &t("Debugger_Debug"),
+                t("Debugger_Debug"),
             )
             .on_disabled_hover_text(debuggable.err().map(t).unwrap_or_default())
             .clicked()
@@ -964,7 +964,7 @@ impl Document for RoutineEditorDocument {
                 ui,
                 !self.editor.text().trim().is_empty() && !self.save.is_running(),
                 Some(icons::FORMAT),
-                &t("View_Format"),
+                t("View_Format"),
             )
             .clicked()
             {

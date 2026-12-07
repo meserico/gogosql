@@ -719,15 +719,15 @@ impl SqlEditorDocument {
                     }
                 }
             });
-        crate::widgets::name_combo(&picker.response, &name);
+        crate::widgets::name_combo(&picker.response, name);
         picker.response.on_hover_text(t("Editor_RowLimitTip"));
         if let Some(limit) = chosen {
             self.row_limit = limit;
         }
         if let Some(n) = self.row_limit.as_mut() {
             let r = ui.add(egui::DragValue::new(n).range(1..=1_000_000).speed(10.0));
-            let label = name.clone();
-            r.widget_info(move || egui::WidgetInfo::labeled(egui::Role::SpinButton, true, &label));
+            let label = name;
+            r.widget_info(move || egui::WidgetInfo::labeled(egui::Role::SpinButton, true, label));
         }
     }
 
@@ -791,7 +791,7 @@ impl SqlEditorDocument {
                         ui.label(RichText::new(t("Connection_None")).color(p.muted));
                     }
                 });
-            crate::widgets::name_combo(&picker.response, &t("Editor_SessionPicker"));
+            crate::widgets::name_combo(&picker.response, t("Editor_SessionPicker"));
             if let Some(s) = chosen
                 && !executing
             {
@@ -916,7 +916,7 @@ impl SqlEditorDocument {
                         self.end_transaction(false, state);
                     }
                     if pending {
-                        widgets::soft_badge(ui, &t("StatusBar_PendingTransaction"), p.warning)
+                        widgets::soft_badge(ui, t("StatusBar_PendingTransaction"), p.warning)
                             .on_hover_text(t("StatusBar_PendingTransactionTip"));
                     }
                 }
@@ -985,7 +985,7 @@ pub fn show_preview(
     match gogosql_data::writer::try_preview_with(dialect.as_ref(), result, changes, options) {
         Ok(statements) => {
             let overlay = crate::overlays::sql_preview::SqlPreview::new(
-                t("Grid_Preview"),
+                t("Grid_Preview").to_string(),
                 statements.join("\n"),
                 Some(session.clone()),
             );

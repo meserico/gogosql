@@ -1,8 +1,9 @@
 //! Short helpers over `gogosql_localization`: every visible string goes through these.
 
-/// The text of a key in the current culture.
-pub fn t(key: &str) -> String {
-    gogosql_localization::tr(key)
+/// The text of a key in the current culture, borrowed from the static tables: called for every
+/// label of every frame, it takes no lock and allocates nothing.
+pub fn t(key: &str) -> &'static str {
+    gogosql_localization::text(key)
 }
 
 /// The text of a key formatted with arguments (`{0}`, `{1}`…).

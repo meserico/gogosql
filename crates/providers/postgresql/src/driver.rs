@@ -42,8 +42,36 @@ pub struct PgConnection {
     relations: HashMap<u32, Option<Arc<Relation>>>,
     /// The connection was opened read-only; statements that would lift that are refused.
     read_only: bool,
-    /// `server_version_num`, read on first need.
-    server_version: Option<i32>,
+    /// `server_version_num`, read once when the connection opens (see [`read_server_version`]).
+    server_version: i32,
+}
+
+/// Reads `server_version_num` on a fresh session, before any transaction can make the read
+/// fail. A failure fails the connect with its coded error: the version gates never guess.
+pub(crate) fn read_server_version(client: &mut Client) -> GgsResult<i32> {
+    let text: String = client
+        .query_one("SELECT current_setting('server_version_num')", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(|e| map_error(&e, None))?;
+    parse_server_version(&text)
+}
+
+/// `server_version_num` as a number; anything else is an error (coded `GGS-PG-0001` by the
+/// provider's translator), never an "old server".
+pub(crate) fn parse_server_version(text: &str) -> GgsResult<i32> {
+    match text.trim().parse::<i32>() {
+        Ok(version) if version > 0 => Ok(version),
+        _ => Err(GgsError::database(format!(
+            "the server reported an unreadable server_version_num ({text:?})"
+        ))),
+    }
+}
+
+/// The decimals in the text of `1::money::numeric`: `1.00` gives 2, `1` gives 0.
+fn money_scale_of(text: &str) -> u32 {
+    text.trim()
+        .split_once('.')
+        .map_or(0, |(_, fraction)| fraction.len() as u32)
 }
 
 impl PgConnection {
@@ -52,6 +80,7 @@ impl PgConnection {
         notices: Arc<Mutex<Vec<String>>>,
         tls: MakeTlsConnector,
         read_only: bool,
+        server_version: i32,
     ) -> Self {
         Self {
             client,
@@ -59,28 +88,27 @@ impl PgConnection {
             tls,
             relations: HashMap::new(),
             read_only,
-            server_version: None,
+            server_version,
         }
     }
 
-    /// The cached `server_version_num`, which the catalogue's version gates also read.
-    pub(crate) fn server_version_num(&mut self) -> i32 {
-        if let Some(v) = self.server_version {
-            return v;
+    /// The `server_version_num` read at connect, which the catalogue's version gates also read.
+    pub(crate) fn server_version_num(&self) -> i32 {
+        self.server_version
+    }
+
+    /// The number of decimals `money` has under the session's `lc_monetary`, asked for each
+    /// result that holds money (the setting can change at any time), and 2 for one that does not.
+    fn money_scale(&mut self, types: &[postgres::types::Type]) -> GgsResult<u32> {
+        if !types.iter().any(crate::value::uses_money) {
+            return Ok(2);
         }
-        let version = self
+        let text: String = self
             .client
-            .simple_query("SHOW server_version_num")
-            .ok()
-            .and_then(|messages| {
-                messages.into_iter().find_map(|m| match m {
-                    SimpleQueryMessage::Row(row) => row.get(0).and_then(|t| t.trim().parse().ok()),
-                    _ => None,
-                })
-            })
-            .unwrap_or(0);
-        self.server_version = Some(version);
-        version
+            .query_one("SELECT (1::money)::numeric::text", &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(|e| map_error(&e, None))?;
+        Ok(money_scale_of(&text))
     }
 
     fn run_inner(
@@ -184,6 +212,7 @@ impl PgConnection {
             .iter()
             .map(|c| c.type_().clone())
             .collect();
+        let money_scale = self.money_scale(&types).map_err(remap)?;
         let token = self.client.cancel_token();
         let mut iter = self
             .client
@@ -211,7 +240,7 @@ impl PgConnection {
                 let raw: Raw<'_> = row
                     .try_get(index)
                     .map_err(|e| GgsError::database(e.to_string()))?;
-                row_values.push(decode(ty, raw.0));
+                row_values.push(decode(ty, raw.0, money_scale));
             }
             batcher.push(&columns, row_values)?;
         }
@@ -252,6 +281,7 @@ impl PgConnection {
             .iter()
             .map(|c| c.type_().clone())
             .collect();
+        let money_scale = self.money_scale(&types)?;
 
         let token = self.client.cancel_token();
         let mut iter = self
@@ -285,7 +315,7 @@ impl PgConnection {
                 let raw: Raw<'_> = row
                     .try_get(index)
                     .map_err(|e| GgsError::database(e.to_string()))?;
-                values.push(decode(ty, raw.0));
+                values.push(decode(ty, raw.0, money_scale));
             }
             rows.push(values);
         }
@@ -416,7 +446,8 @@ impl PgConnection {
             let cell = |i: usize| -> Value {
                 let ty = row.columns()[i].type_().clone();
                 row.try_get::<_, Raw<'_>>(i)
-                    .map(|r| decode(&ty, r.0))
+                    // The relation's attributes hold no money.
+                    .map(|r| decode(&ty, r.0, 2))
                     .unwrap_or(Value::Null)
             };
             let text = |v: Value| v.to_invariant_string().unwrap_or_default();

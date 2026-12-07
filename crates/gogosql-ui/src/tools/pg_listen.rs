@@ -116,7 +116,7 @@ impl PgListenTool {
             let name = current
                 .as_ref()
                 .map(|s| crate::workspace::connection_name(s.descriptor()))
-                .unwrap_or_else(|| t("PgListen_Choose"));
+                .unwrap_or_else(|| t("PgListen_Choose").to_string());
             let named = egui::ComboBox::from_id_salt("pg_listen_session")
                 .selected_text(name)
                 .show_ui(ui, |ui| {
@@ -154,7 +154,7 @@ impl PgListenTool {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("PgListen_Connection"));
+            crate::widgets::name_combo(&named.response, t("PgListen_Connection"));
             if self.connecting.is_some() {
                 ui.spinner();
             }
@@ -191,14 +191,14 @@ impl PgListenTool {
                         .hint_text(t("PgListen_Channel"))
                         .desired_width(160.0),
                 ),
-                &t("PgListen_Channel"),
+                t("PgListen_Channel"),
             );
             let name = self.channel.trim().to_string();
             if widgets::button_enabled(
                 ui,
                 !name.is_empty() && !closed,
                 Some(ph::EAR),
-                &t("PgListen_Listen"),
+                t("PgListen_Listen"),
             )
             .clicked()
             {
@@ -210,13 +210,13 @@ impl PgListenTool {
                         .hint_text(t("PgListen_Payload"))
                         .desired_width(160.0),
                 ),
-                &t("PgListen_Payload"),
+                t("PgListen_Payload"),
             );
             if widgets::button_enabled(
                 ui,
                 !name.is_empty() && !closed,
                 Some(ph::PAPER_PLANE_TILT),
-                &t("PgListen_Notify"),
+                t("PgListen_Notify"),
             )
             .clicked()
             {
@@ -245,7 +245,7 @@ impl PgListenTool {
                         .hint_text(t("PgListen_Filter"))
                         .desired_width(200.0),
                 ),
-                &t("PgListen_Filter"),
+                t("PgListen_Filter"),
             );
             // After the filter field, so a key typed this frame is already applied.
             self.refresh_notes(listener);
@@ -253,11 +253,11 @@ impl PgListenTool {
             ui.label(
                 RichText::new(tf("PgListen_Count", &[&shown.len().to_string()])).color(p.muted),
             );
-            if widgets::button(ui, Some(ph::COPY), &t("Menu_Edit_Copy")).clicked() {
+            if widgets::button(ui, Some(ph::COPY), t("Menu_Edit_Copy")).clicked() {
                 let text: Vec<String> = shown.iter().map(|&i| row_text(&self.notes[i])).collect();
                 ui.ctx().copy_text(text.join("\n"));
             }
-            if widgets::button(ui, Some(ph::TRASH), &t("PgListen_Clear")).clicked() {
+            if widgets::button(ui, Some(ph::TRASH), t("PgListen_Clear")).clicked() {
                 listener.shared.lock().clear_notifications();
                 ui.ctx().request_repaint();
             }

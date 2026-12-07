@@ -10,7 +10,7 @@ use gogosql_abstractions::{
     BackgroundTaskDescriptor, CancellationToken, ConnectionDescriptor, CorrelationId, ErrorDetail,
     GgsError, GgsResult, Notification, NotificationSeverity, TaskContext, UserSettings,
 };
-use gogosql_core::{AppPaths, BackgroundTaskService, ErrorReporter, EventBus, NotificationService};
+use gogosql_core::{AppPaths, BackgroundTaskService, ErrorReporter, NotificationService};
 use gogosql_data::{ConnectionManager, ProviderRegistry, Session};
 use std::sync::Arc;
 use std::time::Duration;
@@ -33,7 +33,6 @@ pub struct AppState {
     pub notifications: Arc<NotificationService>,
     pub reporter: Arc<ErrorReporter>,
     pub tasks: Arc<BackgroundTaskService>,
-    pub events: Arc<EventBus>,
     pub stores: Stores,
     pub settings: UserSettings,
     /// Shared, so a view can hold the list while it acts on the state; changed only through
@@ -72,6 +71,7 @@ impl AppState {
     pub fn new(ctx: egui::Context, paths: AppPaths, stores: Stores) -> Self {
         let notifications = Arc::new(NotificationService::new());
         let reporter = Arc::new(ErrorReporter::new(notifications.clone()));
+        stores.set_reporter(reporter.clone());
         let tasks = Arc::new(BackgroundTaskService::new(
             notifications.clone(),
             reporter.clone(),
@@ -101,7 +101,6 @@ impl AppState {
             notifications,
             reporter,
             tasks,
-            events: Arc::new(EventBus::new()),
             stores,
             settings,
             saved_connections: Arc::default(),

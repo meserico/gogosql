@@ -109,13 +109,13 @@ impl ResultTab {
         match &self.content {
             ResultContent::Grid(_) => tf("Results_Tab", &[&self.number]),
             ResultContent::Affected { affected, .. } => tf("Results_AffectedRows", &[affected]),
-            ResultContent::SchemaChange { .. } => t("Results_SchemaChangeTab"),
-            ResultContent::Messages { .. } => t("Panel_Messages"),
-            ResultContent::Error { .. } => t("Results_Failed"),
-            ResultContent::Plan(_) => t("Plan_Tab"),
-            ResultContent::Text { .. } => t("Results_TextTab"),
-            ResultContent::Statistics(_) => t("Stats_Tab"),
-            ResultContent::Compare(_) => t("Compare_Tab"),
+            ResultContent::SchemaChange { .. } => t("Results_SchemaChangeTab").to_string(),
+            ResultContent::Messages { .. } => t("Panel_Messages").to_string(),
+            ResultContent::Error { .. } => t("Results_Failed").to_string(),
+            ResultContent::Plan(_) => t("Plan_Tab").to_string(),
+            ResultContent::Text { .. } => t("Results_TextTab").to_string(),
+            ResultContent::Statistics(_) => t("Stats_Tab").to_string(),
+            ResultContent::Compare(_) => t("Compare_Tab").to_string(),
         }
     }
 

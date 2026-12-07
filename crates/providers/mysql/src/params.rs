@@ -1,5 +1,5 @@
 //! Named parameters. The rest of the application writes a placeholder as `@name` (the dialect's
-//! `parameter_reference`), as MySqlConnector accepted; the binary protocol knows only `?`, so each
+//! `parameter_reference`), as saved scripts use it; the binary protocol knows only `?`, so each
 //! bound name is rewritten here into a positional marker, outside strings, quoted identifiers
 //! and comments. A `@name` that names no bound parameter is a user variable and is left alone.
 

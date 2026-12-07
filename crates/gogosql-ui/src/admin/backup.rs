@@ -91,7 +91,7 @@ impl BackupDialog {
             let preview = match &plan {
                 Some(BackupPlan::Sql(sql)) => sql.clone(),
                 Some(BackupPlan::Command(c)) => c.display(),
-                None => t("Admin_ChooseFile"),
+                None => t("Admin_ChooseFile").to_string(),
             };
             self.plan = Some(CachedPlan {
                 options: self.options.clone(),
@@ -307,7 +307,7 @@ impl Overlay for BackupDialog {
                         !busy,
                         egui::TextEdit::singleline(&mut self.options.database).desired_width(300.0),
                     ),
-                    &t("Connection_Database"),
+                    t("Connection_Database"),
                 );
                 ui.end_row();
                 ui.label(t("Admin_BackupFile"));
@@ -317,7 +317,7 @@ impl Overlay for BackupDialog {
                             !busy,
                             egui::TextEdit::singleline(&mut self.path_text).desired_width(420.0),
                         ),
-                        &t("Admin_BackupFile"),
+                        t("Admin_BackupFile"),
                     );
                     if ui
                         .add_enabled(
@@ -336,13 +336,13 @@ impl Overlay for BackupDialog {
                             file_dialogs::pick_folder(
                                 ui.ctx(),
                                 DialogPurpose::Other("backup".into()),
-                                t("Admin_BackupFile"),
+                                t("Admin_BackupFile").to_string(),
                             )
                         } else if self.restore {
                             file_dialogs::open_file(
                                 ui.ctx(),
                                 DialogPurpose::Other("backup".into()),
-                                t("Admin_BackupFile"),
+                                t("Admin_BackupFile").to_string(),
                                 filters,
                             )
                         } else {
@@ -354,7 +354,7 @@ impl Overlay for BackupDialog {
                             file_dialogs::save_file(
                                 ui.ctx(),
                                 DialogPurpose::Other("backup".into()),
-                                t("Admin_BackupFile"),
+                                t("Admin_BackupFile").to_string(),
                                 suggested.display().to_string(),
                                 filters,
                             )
@@ -397,7 +397,7 @@ impl Overlay for BackupDialog {
                     .desired_rows(2)
                     .desired_width(f32::INFINITY),
             ),
-            &t("A11y_Preview"),
+            t("A11y_Preview"),
         );
         let production = self.session.descriptor().environment == ConnectionEnvironment::Production;
         let read_only = self.session.descriptor().is_read_only;
@@ -541,7 +541,7 @@ impl Overlay for RunSqlFile {
             self.dialog = Some(file_dialogs::open_file(
                 ui.ctx(),
                 DialogPurpose::Other("sqlfile".into()),
-                t("Admin_RunSqlFile"),
+                t("Admin_RunSqlFile").to_string(),
                 vec![("SQL".into(), vec!["sql".into(), "txt".into()])],
             ));
         }

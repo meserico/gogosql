@@ -9,32 +9,27 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
 
 /// One store's JSON file, read and written whole: the one place the rule "a file that failed
-/// to load is never saved over" lives (**Proxy**, GoF, in front of the file).
+/// to load is never saved over" lives (**Proxy**, GoF, in front of the file). Every store goes
+/// through it.
 ///
-/// Loading gives the default when the file does not exist, and sets a damaged file aside
-/// ([`set_aside`]) before giving the default. Any other read error (a sharing violation from an
-/// antivirus or a sync client, a permission, an I/O error) also gives the default so the
-/// application starts, but the file is remembered as unread, for the whole process (several
-/// store values may front one file): every save is then refused with `GGS-STORE-0002` until a
-/// load succeeds, so the data still in it is never replaced by a state that lacks it.
+/// A missing file loads as nothing; a damaged one is set aside ([`set_aside`]) and loads as
+/// nothing. Any other read error (a sharing violation from an antivirus or a sync client, a
+/// permission, an I/O error) is remembered **by this value**, which owns the file for the
+/// process (each store is opened once and shared): until a read succeeds, a save first tries
+/// the file again; when it is readable by then, what it holds is set aside before the new state
+/// is written, so neither is lost; when it is still unreadable the save is refused with
+/// `GGS-STORE-0002`.
 pub(crate) struct JsonFile {
     path: PathBuf,
-    /// Serializes this value's loads and saves.
-    gate: Mutex<()>,
-}
-
-/// The files whose last load could not read them, with the reason.
-fn unread_files() -> &'static Mutex<std::collections::HashMap<PathBuf, String>> {
-    static UNREAD: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, String>>> =
-        std::sync::OnceLock::new();
-    UNREAD.get_or_init(Default::default)
+    /// Serializes this value's loads and saves; holds why the last read failed, if it did.
+    unread: Mutex<Option<String>>,
 }
 
 impl JsonFile {
     pub(crate) fn new(path: PathBuf) -> Self {
         Self {
             path,
-            gate: Mutex::new(()),
+            unread: Mutex::new(None),
         }
     }
 
@@ -42,64 +37,98 @@ impl JsonFile {
         &self.path
     }
 
-    /// The file's bytes; `None` when it does not exist, or when it could not be read (then
-    /// remembered: saves are refused until a read succeeds).
-    pub(crate) fn read(&self) -> Option<Vec<u8>> {
-        let _gate = self.gate.lock();
+    /// Reads the file under the gate, recording whether it could be read.
+    fn read_locked(&self, unread: &mut Option<String>) -> GgsResult<Option<Vec<u8>>> {
         match std::fs::read(&self.path) {
             Ok(bytes) => {
-                unread_files().lock().remove(&self.path);
-                Some(bytes)
+                *unread = None;
+                Ok(Some(bytes))
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                unread_files().lock().remove(&self.path);
-                None
+                *unread = None;
+                Ok(None)
             }
             Err(error) => {
                 tracing::error!(target: "gogosql_persistence", "{} could not be read; it will not be saved over: {error}", self.path.display());
-                unread_files()
-                    .lock()
-                    .insert(self.path.clone(), error.to_string());
-                None
+                *unread = Some(error.to_string());
+                Err(crate::errors::file_failed(&self.path, error))
             }
         }
+    }
+
+    /// The file's bytes; `None` when it does not exist, or when it could not be read (then
+    /// remembered: see the type).
+    pub(crate) fn read(&self) -> Option<Vec<u8>> {
+        self.read_locked(&mut self.unread.lock()).ok().flatten()
+    }
+
+    /// The file parsed by `parse`: `Ok(None)` when it does not exist or is damaged (then set
+    /// aside), an error when it could not be read.
+    pub(crate) fn try_load_with<T, E: std::fmt::Display>(
+        &self,
+        parse: impl FnOnce(&[u8]) -> Result<T, E>,
+    ) -> GgsResult<Option<T>> {
+        let mut unread = self.unread.lock();
+        let Some(bytes) = self.read_locked(&mut unread)? else {
+            return Ok(None);
+        };
+        match parse(crate::connections::strip_bom(&bytes)) {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => {
+                tracing::error!(target: "gogosql_persistence", "{} is unreadable and was set aside: {error}", self.path.display());
+                set_aside(&self.path);
+                Ok(None)
+            }
+        }
+    }
+
+    /// [`Self::try_load_with`] for a plain JSON document.
+    pub(crate) fn try_load<T: DeserializeOwned>(&self) -> GgsResult<Option<T>> {
+        self.try_load_with(|bytes| serde_json::from_slice::<Option<T>>(bytes))
+            .map(Option::flatten)
     }
 
     /// The parsed file; the default when it is missing, could not be read, or is damaged (then
     /// set aside).
     pub(crate) fn load<T: DeserializeOwned + Default>(&self) -> T {
-        let Some(bytes) = self.read() else {
-            return T::default();
-        };
-        match serde_json::from_slice(crate::connections::strip_bom(&bytes)) {
-            Ok(value) => value,
-            Err(error) => {
-                self.set_aside(&error);
-                T::default()
-            }
-        }
+        self.try_load().ok().flatten().unwrap_or_default()
     }
 
     /// Moves a file that does not parse out of the way of the next save.
     pub(crate) fn set_aside(&self, error: &dyn std::fmt::Display) {
-        let _gate = self.gate.lock();
+        let _gate = self.unread.lock();
         tracing::error!(target: "gogosql_persistence", "{} is unreadable and was set aside: {error}", self.path.display());
         set_aside(&self.path);
     }
 
-    /// Writes `bytes` in place, atomically; refused while the file could not be read.
-    pub(crate) fn write(&self, bytes: &[u8]) -> GgsResult<()> {
-        let _gate = self.gate.lock();
-        if let Some(reason) = unread_files().lock().get(&self.path) {
-            return Err(crate::errors::not_overwritten(&self.path, reason));
+    /// Writes the file in place, atomically, streaming through `write`. While the last read
+    /// failed, the file is tried again first: still unreadable, the save is refused
+    /// (`GGS-STORE-0002`); readable now, its content is set aside before it is replaced.
+    pub(crate) fn write_with(
+        &self,
+        write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+    ) -> GgsResult<()> {
+        let mut unread = self.unread.lock();
+        if unread.is_some() {
+            let reason = unread.clone().unwrap_or_default();
+            if self.read_locked(&mut unread).is_err() {
+                return Err(crate::errors::not_overwritten(&self.path, &reason));
+            }
+            tracing::warn!(target: "gogosql_persistence", "{} can be read again; what it held is set aside before it is saved over.", self.path.display());
+            set_aside(&self.path);
         }
-        write_atomic(&self.path, bytes).map_err(|e| crate::errors::file_failed(&self.path, e))
+        write_atomic_with(&self.path, write).map_err(|e| crate::errors::file_failed(&self.path, e))
+    }
+
+    /// [`Self::write_with`] for bytes already built.
+    pub(crate) fn write(&self, bytes: &[u8]) -> GgsResult<()> {
+        self.write_with(|out| out.write_all(bytes))
     }
 
     pub(crate) fn save<T: Serialize + ?Sized>(&self, value: &T) -> GgsResult<()> {
-        let bytes = serde_json::to_vec_pretty(value)
-            .map_err(|e| crate::errors::file_failed(&self.path, e))?;
-        self.write(&bytes)
+        self.write_with(|out| {
+            serde_json::to_writer_pretty(out, value).map_err(std::io::Error::other)
+        })
     }
 }
 
@@ -312,6 +341,32 @@ mod tests {
         set_aside(&path);
         assert!(!path.exists());
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn an_unread_file_belongs_to_its_loader_and_is_set_aside_before_it_is_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("w.json");
+        // A directory in its place reads as an I/O error other than "not found".
+        std::fs::create_dir(&path).unwrap();
+        let owner = JsonFile::new(path.clone());
+        let other = JsonFile::new(path.clone());
+        assert_eq!(owner.load::<Vec<u32>>(), Vec::<u32>::new());
+        let refused = owner.save(&vec![1u32]).unwrap_err();
+        assert!(format!("{refused:?}").contains("GGS-STORE-0002"));
+        // The file becomes readable and another value reads it: the owner's state is its own.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, "[7, 8]").unwrap();
+        assert_eq!(other.load::<Vec<u32>>(), vec![7, 8]);
+        owner.save(&vec![1u32]).unwrap();
+        assert_eq!(owner.load::<Vec<u32>>(), vec![1]);
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p != &path)
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(std::fs::read_to_string(&aside[0]).unwrap(), "[7, 8]");
     }
 
     #[test]

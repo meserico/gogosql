@@ -35,7 +35,7 @@ impl ColumnShape {
         self.flags.contains(ColumnFlags::UNSIGNED_FLAG)
     }
 
-    /// TINYINT(1) is how MySQL spells a boolean; MySqlConnector read it as one, and so does this.
+    /// TINYINT(1) is how MySQL spells a boolean; it is read as one.
     fn is_boolean(&self) -> bool {
         self.ty == ColumnType::MYSQL_TYPE_TINY && self.length == 1
     }
@@ -65,7 +65,7 @@ pub fn kind_of(shape: &ColumnShape) -> ValueKind {
         | MYSQL_TYPE_DATETIME2
         | MYSQL_TYPE_TIMESTAMP
         | MYSQL_TYPE_TIMESTAMP2 => ValueKind::DateTime,
-        // MySQL's TIME is a duration (it runs to 838 hours), as MySqlConnector's TimeSpan was.
+        // MySQL's TIME is a duration (it runs to 838 hours), so it is an interval.
         MYSQL_TYPE_TIME | MYSQL_TYPE_TIME2 => ValueKind::Interval,
         MYSQL_TYPE_GEOMETRY | MYSQL_TYPE_VECTOR => ValueKind::Bytes,
         MYSQL_TYPE_TINY_BLOB

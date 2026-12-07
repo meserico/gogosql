@@ -1,4 +1,4 @@
-//! The administration entries of the explorer's context menus (parity plan, phases 6, 8, 9):
+//! The administration entries of the explorer's context menus:
 //! "Script as", rename/truncate/drop, maintenance, statistics and dependencies, schema and
 //! database management, server views, backup, users, transfer and compare. Every entry asks the
 //! engine's [`gogosql_data::admin::ObjectAdmin`] strategy; where the engine cannot do a thing
@@ -35,7 +35,7 @@ fn entry(ui: &mut Ui, icon: &str, text: &str, enabled: bool, reason: &str) -> bo
 }
 
 fn unsupported() -> String {
-    t("Admin_NotSupported")
+    t("Admin_NotSupported").to_string()
 }
 
 /// Opens SQL in a new editor; `run` only for read-only queries.
@@ -65,7 +65,7 @@ pub fn admin_view_command(session: &Arc<Session>, view: AdminView) -> Option<App
                 sql,
             )))
         }
-        None => open_query(session, t(view.label_key()), sql, true),
+        None => open_query(session, t(view.label_key()).to_string(), sql, true),
     })
 }
 
@@ -160,7 +160,7 @@ pub fn object_menu(
             ("Explorer_EditSequence", "Sequence_NotSupported")
         };
         let command = edit_command(session, node);
-        if entry(ui, icons::EDIT, &t(label), command.is_some(), &t(reason))
+        if entry(ui, icons::EDIT, t(label), command.is_some(), t(reason))
             && let Some(command) = command
         {
             out.push(command);
@@ -178,7 +178,7 @@ pub fn object_menu(
                     if entry(
                         ui,
                         icons::SCRIPT,
-                        &t(script.label_key()),
+                        t(script.label_key()),
                         supported,
                         &unsupported(),
                     ) {
@@ -189,16 +189,16 @@ pub fn object_menu(
                 if entry(
                     ui,
                     icons::SCRIPT,
-                    &t("Admin_Script_CreateWithDrop"),
+                    t("Admin_Script_CreateWithDrop"),
                     session.can_script(node, ScriptKind::Create),
                     &unsupported(),
                 ) {
                     out.push(create_with_drop_command(session, node));
                 }
-                if entry(ui, icons::SCRIPT, &t("Admin_Script_Alter"), true, "") {
+                if entry(ui, icons::SCRIPT, t("Admin_Script_Alter"), true, "") {
                     out.push(alter_template_command(session, node));
                 }
-                if entry(ui, icons::DESIGN, &t("Admin_Script_OpenDesigner"), true, "") {
+                if entry(ui, icons::DESIGN, t("Admin_Script_OpenDesigner"), true, "") {
                     out.push(AppCommand::OpenTableDesigner {
                         session: session.clone(),
                         node: node.clone(),
@@ -224,7 +224,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::EDIT,
-            &t("Admin_Rename"),
+            t("Admin_Rename"),
             can_rename,
             &unsupported(),
         ) {
@@ -246,7 +246,7 @@ pub fn object_menu(
             if entry(
                 ui,
                 icons::CLEAR,
-                &t("Admin_Truncate"),
+                t("Admin_Truncate"),
                 sql.is_some(),
                 &unsupported(),
             ) {
@@ -266,7 +266,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::DELETE,
-            &t("Admin_Drop"),
+            t("Admin_Drop"),
             drop.is_some(),
             &unsupported(),
         ) {
@@ -283,7 +283,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::REFRESH,
-            &t("Admin_RefreshMatView"),
+            t("Admin_RefreshMatView"),
             sql.is_some(),
             &unsupported(),
         ) {
@@ -309,7 +309,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::TRIGGER,
-            &t("Admin_NewTrigger"),
+            t("Admin_NewTrigger"),
             admin.trigger_template(d, node, "trg").is_some(),
             &unsupported(),
         ) {
@@ -330,7 +330,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::MONITOR,
-            &t("Admin_Statistics"),
+            t("Admin_Statistics"),
             stats.is_some(),
             &unsupported(),
         ) {
@@ -345,7 +345,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::LINK,
-            &t("Admin_Dependencies"),
+            t("Admin_Dependencies"),
             deps.is_some(),
             &unsupported(),
         ) {
@@ -360,12 +360,12 @@ pub fn object_menu(
 
     if kind == MetadataNodeKind::Table {
         ui.separator();
-        if entry(ui, icons::EXPORT, &t("Admin_TransferData"), true, "") {
+        if entry(ui, icons::EXPORT, t("Admin_TransferData"), true, "") {
             out.push(AppCommand::ShowOverlay(Box::new(
                 super::transfer::TransferData::new(session.clone(), vec![node.clone()]),
             )));
         }
-        if entry(ui, icons::DIAGRAM, &t("Admin_CompareData"), true, "") {
+        if entry(ui, icons::DIAGRAM, t("Admin_CompareData"), true, "") {
             out.push(AppCommand::ShowOverlay(Box::new(
                 super::data_compare::DataCompare::new(session.clone(), node.clone()),
             )));
@@ -373,9 +373,9 @@ pub fn object_menu(
         if entry(
             ui,
             icons::ROW_ADD,
-            &t("Admin_FakeData"),
+            t("Admin_FakeData"),
             !session.descriptor().is_read_only,
-            &t("Admin_ReadOnlyBlocked"),
+            t("Admin_ReadOnlyBlocked"),
         ) {
             out.push(AppCommand::ShowOverlay(Box::new(
                 super::fake_data::FakeData::new(session.clone(), node.clone()),
@@ -392,7 +392,7 @@ pub fn object_menu(
         if entry(
             ui,
             icons::LOCK,
-            &t("Admin_GrantPermissions"),
+            t("Admin_GrantPermissions"),
             can_grant,
             &unsupported(),
         ) {
@@ -421,13 +421,13 @@ fn constraint_entries(
     };
     let route = admin.check_constraint_route();
     let (check_ok, check_reason) = match route {
-        CheckRoute::Unavailable(key) => (false, t(key)),
+        CheckRoute::Unavailable(key) => (false, t(key).to_string()),
         _ => (true, unsupported()),
     };
     let clicked = entry(
         ui,
         icons::CHECK,
-        &t("Admin_AddCheck"),
+        t("Admin_AddCheck"),
         check_ok,
         &check_reason,
     );
@@ -442,7 +442,7 @@ fn constraint_entries(
         let (s, n, a) = (session.clone(), node.clone(), admin.clone());
         let name = format!("ck_{}", node.name);
         out.push(mk(
-            &t("Admin_CheckExpression"),
+            t("Admin_CheckExpression"),
             "",
             Box::new(move |expr| a.add_check_constraint(s.dialect().as_ref(), &n, &name, expr)),
         ));
@@ -453,14 +453,14 @@ fn constraint_entries(
     if entry(
         ui,
         icons::KEY,
-        &t("Admin_AddUnique"),
+        t("Admin_AddUnique"),
         unique_ok,
         &unsupported(),
     ) {
         let (s, n, a) = (session.clone(), node.clone(), admin.clone());
         let name = format!("uq_{}", node.name);
         out.push(mk(
-            &t("Admin_UniqueColumns"),
+            t("Admin_UniqueColumns"),
             "",
             Box::new(move |cols| {
                 let cols: Vec<String> = cols
@@ -476,13 +476,13 @@ fn constraint_entries(
     if entry(
         ui,
         icons::MESSAGES,
-        &t("Admin_TableComment"),
+        t("Admin_TableComment"),
         comment_ok,
         &unsupported(),
     ) {
         let (s, n, a) = (session.clone(), node.clone(), admin.clone());
         out.push(mk(
-            &t("Designer_Comment"),
+            t("Designer_Comment"),
             "",
             Box::new(move |c| a.set_table_comment(s.dialect().as_ref(), &n, c)),
         ));
@@ -493,7 +493,7 @@ fn constraint_entries(
     if entry(
         ui,
         icons::SETTINGS,
-        &t("Admin_TableOptions"),
+        t("Admin_TableOptions"),
         options_ok,
         &unsupported(),
     ) {
@@ -559,7 +559,7 @@ fn maintenance_menu(
             |ui| {
                 let d = session.dialect();
                 for op in ops {
-                    if entry(ui, icons::SETTINGS, &t(op.label_key()), true, "") {
+                    if entry(ui, icons::SETTINGS, t(op.label_key()), true, "") {
                         let sql: Vec<String> = nodes
                             .iter()
                             .filter_map(|n| admin.maintenance(d.as_ref(), n, op))
@@ -728,7 +728,7 @@ pub fn bulk_menu(
     let admin = session.provider().admin();
     ui.label(egui::RichText::new(tf("Admin_Selected", &[&nodes.len()])).strong());
     ui.separator();
-    if entry(ui, icons::SCRIPT, &t("Admin_BulkScriptCreate"), true, "") {
+    if entry(ui, icons::SCRIPT, t("Admin_BulkScriptCreate"), true, "") {
         let s = session.clone();
         let list = nodes.to_vec();
         let s2 = session.clone();
@@ -747,7 +747,12 @@ pub fn bulk_menu(
                     Ok(parts.join(&sep))
                 },
                 move |sql, state| {
-                    state.send(open_query(&s2, t("Admin_BulkScriptCreate"), sql, false))
+                    state.send(open_query(
+                        &s2,
+                        t("Admin_BulkScriptCreate").to_string(),
+                        sql,
+                        false,
+                    ))
                 },
             )
             .boxed(),
@@ -761,7 +766,7 @@ pub fn bulk_menu(
     if entry(
         ui,
         icons::EXPORT,
-        &t("Menu_Tools_Export"),
+        t("Menu_Tools_Export"),
         !tables.is_empty(),
         &unsupported(),
     ) {
@@ -781,7 +786,7 @@ pub fn bulk_menu(
     if entry(
         ui,
         icons::EXPORT,
-        &t("Admin_TransferData"),
+        t("Admin_TransferData"),
         !tables.is_empty(),
         &unsupported(),
     ) {
@@ -792,7 +797,7 @@ pub fn bulk_menu(
     if entry(
         ui,
         icons::DIAGRAM,
-        &t("Menu_Database_ErDiagram"),
+        t("Menu_Database_ErDiagram"),
         !tables.is_empty(),
         &unsupported(),
     ) {
@@ -811,7 +816,7 @@ pub fn bulk_menu(
         if entry(
             ui,
             icons::SETTINGS,
-            &t("Admin_EngineCollation"),
+            t("Admin_EngineCollation"),
             opts,
             &unsupported(),
         ) {
@@ -826,7 +831,7 @@ pub fn bulk_menu(
         if entry(
             ui,
             icons::SCHEMA,
-            &t("Admin_MoveToSchema"),
+            t("Admin_MoveToSchema"),
             movable,
             &unsupported(),
         ) {
@@ -860,7 +865,7 @@ pub fn bulk_menu(
         if entry(
             ui,
             icons::CLEAR,
-            &t("Admin_Truncate"),
+            t("Admin_Truncate"),
             !trunc.is_empty(),
             &unsupported(),
         ) {
@@ -877,7 +882,7 @@ pub fn bulk_menu(
             );
         }
     }
-    if entry(ui, icons::DELETE, &t("Admin_Drop"), true, "") {
+    if entry(ui, icons::DELETE, t("Admin_Drop"), true, "") {
         out.push(drop_command(session, admin.as_ref(), nodes));
     }
 }
@@ -902,7 +907,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::SCHEMA,
-                &t("Admin_CreateSchema"),
+                t("Admin_CreateSchema"),
                 can_schema,
                 &unsupported(),
             ) {
@@ -927,7 +932,7 @@ pub fn container_menu(
                 if entry(
                     ui,
                     icons::DELETE,
-                    &t("Admin_DropSchema"),
+                    t("Admin_DropSchema"),
                     drop.is_some(),
                     &unsupported(),
                 ) {
@@ -938,7 +943,7 @@ pub fn container_menu(
                     ));
                 }
                 let rename = admin.rename(d, node, "x").is_some();
-                if entry(ui, icons::EDIT, &t("Admin_Rename"), rename, &unsupported()) {
+                if entry(ui, icons::EDIT, t("Admin_Rename"), rename, &unsupported()) {
                     let (s, n, a) = (session.clone(), node.clone(), admin.clone());
                     out.push(
                         ApplySql::new(session.clone(), tf("Admin_RenameTitle", &[&node.name]), "")
@@ -956,7 +961,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::DATABASE,
-                &t("Admin_CreateDatabase"),
+                t("Admin_CreateDatabase"),
                 can_db,
                 &unsupported(),
             ) {
@@ -981,7 +986,7 @@ pub fn container_menu(
                 if entry(
                     ui,
                     icons::DELETE,
-                    &t("Admin_DropDatabase"),
+                    t("Admin_DropDatabase"),
                     drop.is_some(),
                     &unsupported(),
                 ) {
@@ -1006,7 +1011,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::SEQUENCE,
-                &t("Admin_NewSequence"),
+                t("Admin_NewSequence"),
                 seq,
                 &unsupported(),
             ) {
@@ -1018,7 +1023,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::PROCEDURE,
-                &t("Admin_NewPackage"),
+                t("Admin_NewPackage"),
                 pkg,
                 &unsupported(),
             ) {
@@ -1039,7 +1044,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::MONITOR,
-                &t(view.label_key()),
+                t(view.label_key()),
                 sql.is_some(),
                 &unsupported(),
             ) && let Some(command) = admin_view_command(session, view)
@@ -1051,7 +1056,7 @@ pub fn container_menu(
         if entry(
             ui,
             icons::SETTINGS,
-            &t("Admin_SetVariable"),
+            t("Admin_SetVariable"),
             can_set,
             &unsupported(),
         ) {
@@ -1074,13 +1079,13 @@ pub fn container_menu(
         if entry(
             ui,
             icons::TABLE,
-            &t("Admin_TableCounts"),
+            t("Admin_TableCounts"),
             counts.is_some(),
             &unsupported(),
         ) {
             out.push(open_query(
                 session,
-                t("Admin_TableCounts"),
+                t("Admin_TableCounts").to_string(),
                 counts.unwrap_or_default(),
                 true,
             ));
@@ -1090,7 +1095,7 @@ pub fn container_menu(
         if entry(
             ui,
             icons::ROLE,
-            &t("Admin_UsersRoles"),
+            t("Admin_UsersRoles"),
             users,
             &unsupported(),
         ) {
@@ -1098,7 +1103,7 @@ pub fn container_menu(
                 super::users::UsersAndRoles::new(session.clone()),
             )));
         }
-        if entry(ui, icons::MONITOR, &t("Admin_MultiQuery"), true, "") {
+        if entry(ui, icons::MONITOR, t("Admin_MultiQuery"), true, "") {
             out.push(AppCommand::ShowOverlay(Box::new(
                 super::multi_query::MultiQuery::new(Some(session.clone())),
             )));
@@ -1107,7 +1112,7 @@ pub fn container_menu(
         if entry(
             ui,
             icons::PROCEDURE,
-            &t("Admin_OpenTerminal"),
+            t("Admin_OpenTerminal"),
             term,
             &unsupported(),
         ) && let Some(cmd) = admin.terminal(&session.connected_descriptor())
@@ -1137,7 +1142,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::SAVE,
-                &t("Admin_Backup"),
+                t("Admin_Backup"),
                 can_backup,
                 &unsupported(),
             ) {
@@ -1151,7 +1156,7 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::UNDO,
-                &t("Admin_Restore"),
+                t("Admin_Restore"),
                 can_restore,
                 &unsupported(),
             ) {
@@ -1162,9 +1167,9 @@ pub fn container_menu(
             if entry(
                 ui,
                 icons::OPEN,
-                &t("Admin_RunSqlFile"),
+                t("Admin_RunSqlFile"),
                 !session.descriptor().is_read_only,
-                &t("Admin_ReadOnlyBlocked"),
+                t("Admin_ReadOnlyBlocked"),
             ) {
                 out.push(AppCommand::ShowOverlay(Box::new(
                     super::backup::RunSqlFile::new(session.clone()),
@@ -1176,12 +1181,12 @@ pub fn container_menu(
     ui.menu_button(
         format!("{}  {}", icons::DIAGRAM, t("Admin_CompareAndDocs")),
         |ui| {
-            if entry(ui, icons::DIAGRAM, &t("Admin_CompareSchemas"), true, "") {
+            if entry(ui, icons::DIAGRAM, t("Admin_CompareSchemas"), true, "") {
                 out.push(AppCommand::ShowOverlay(Box::new(
                     super::schema_compare::SchemaCompare::new(session.clone(), node.clone()),
                 )));
             }
-            if entry(ui, icons::EXPORT, &t("Admin_TransferData"), true, "") {
+            if entry(ui, icons::EXPORT, t("Admin_TransferData"), true, "") {
                 let s = session.clone();
                 let n = node.clone();
                 let s2 = session.clone();
@@ -1199,7 +1204,7 @@ pub fn container_menu(
                     .boxed(),
                 );
             }
-            if entry(ui, icons::SCRIPT, &t("Admin_HtmlDocs"), true, "") {
+            if entry(ui, icons::SCRIPT, t("Admin_HtmlDocs"), true, "") {
                 out.push(super::docs::generate_command(session, node));
             }
         },

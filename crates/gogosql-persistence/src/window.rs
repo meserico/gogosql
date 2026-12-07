@@ -1,54 +1,49 @@
 //! Where the main window was, in `window.json`.
 
-use std::path::PathBuf;
-
 use gogosql_abstractions::WindowPlacement;
 
-use crate::connections::strip_bom;
-use crate::json::{to_camel_case, to_pascal_case, to_pretty_bytes, write_atomic};
+use crate::json::{JsonFile, to_camel_case, to_pascal_case, to_pretty_bytes};
 
 pub const FILE_NAME: &str = "window.json";
 
 pub struct WindowPlacementStore {
-    path: PathBuf,
+    file: JsonFile,
 }
 
 impl WindowPlacementStore {
     pub fn new(paths: &gogosql_core::AppPaths) -> Self {
         Self {
-            path: paths.user_data_dir().join(FILE_NAME),
+            file: JsonFile::new(paths.user_data_dir().join(FILE_NAME)),
         }
     }
 
     /// The kept placement; `None` on a first run or when the file cannot be read — only where
     /// the window goes is lost: it opens where a first run would put it.
     pub fn load(&self) -> Option<WindowPlacement> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(target: "gogosql_persistence", "The window placement in {} could not be read: {error}", self.path.display());
-                return None;
-            }
-        };
-        serde_json::from_slice::<serde_json::Value>(strip_bom(&bytes))
-            .and_then(|value| serde_json::from_value::<Option<WindowPlacement>>(to_camel_case(value, &[])))
+        self.file
+            .try_load_with(|bytes| {
+                serde_json::from_slice::<serde_json::Value>(bytes).and_then(|value| {
+                    serde_json::from_value::<Option<WindowPlacement>>(to_camel_case(value, &[]))
+                })
+            })
             .unwrap_or_else(|error| {
-                tracing::warn!(target: "gogosql_persistence", "The window placement in {} could not be read: {error}", self.path.display());
+                tracing::warn!(target: "gogosql_persistence", "The window placement could not be read: {error}");
                 None
             })
+            .flatten()
     }
 
     /// Keeps the placement. The application is closing: a placement that cannot be kept is
     /// logged, not worth stopping it.
     pub fn save(&self, placement: &WindowPlacement) {
         let outcome = serde_json::to_value(placement)
-            .map_err(|e| std::io::Error::other(e.to_string()))
+            .map_err(|e| crate::errors::file_failed(self.file.path(), e))
             .and_then(|value| {
-                write_atomic(&self.path, &to_pretty_bytes(&to_pascal_case(value, &[])))
+                self.file
+                    .write(&to_pretty_bytes(&to_pascal_case(value, &[])))
             });
         if let Err(error) = outcome {
-            tracing::warn!(target: "gogosql_persistence", "The window placement could not be written to {}: {error}", self.path.display());
+            tracing::warn!(target: "gogosql_persistence", "The window placement could not be written: {error}");
         }
     }
 }

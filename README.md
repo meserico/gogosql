@@ -123,6 +123,17 @@ The UI tests drive the real widgets headlessly (egui_kittest) and also check tha
 has an accessible name. A guard test keeps project documents and code comments free of the names
 of other SQL tools.
 
+## Files and logs
+
+- **Profile folder** (settings, connections, history, work sessions): `%APPDATA%\GoGoSql` on
+  Windows, `$XDG_CONFIG_HOME/GoGoSql` (or `~/.config/GoGoSql`) on Linux and macOS.
+- **Logs**: the `logs` folder inside the profile, one file per day, the newest 14 kept. If the
+  window cannot open, the reason is written there (and shown in a message box on Windows).
+- `GOGOSQL_DATA_DIR=<folder>` uses another profile folder, so tests, screenshots and scripted
+  runs never touch your own settings.
+- `GOGOSQL_LOG=<filter>` sets what is logged, as a `tracing` filter (for example `debug` or
+  `gogosql_data=trace,info`).
+
 ## Databases for trying it by hand
 
 ```bash

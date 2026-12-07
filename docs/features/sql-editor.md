@@ -50,7 +50,12 @@ Each editor can switch off auto-commit, so changes stay in an open transaction u
 - **Notes:** grid changes cannot be saved while the transaction is pending: commit or roll back
   first. Stop interrupts a Commit or Rollback that waits on the server. When the connection was
   lost with the transaction open, Commit says the server rolled it back (`GGS-TX-0002`) and the
-  next command reconnects.
+  next command reconnects. With auto-commit left on, a transaction the engine keeps open by
+  itself counts as pending too: MySQL after `SET autocommit = 0` and SQL Server after
+  `SET IMPLICIT_TRANSACTIONS ON`. After each run the server is asked (`@@autocommit`;
+  `@@TRANCOUNT` and `@@OPTIONS`), so a mode set by a procedure or by the SQL run after
+  connecting is seen as well; any change then enables Commit and Rollback, the quit warning
+  lists it and idle disconnect leaves the connection alone.
 
 ## Run options: stop on error, commit every N
 
@@ -280,7 +285,8 @@ Listen to PostgreSQL notification channels and send notifications.
 - **Engines:** PostgreSQL.
 - **Notes:** listening uses a connection of its own, so the session stays free for queries.
   The newest 10,000 notifications are kept; older ones are discarded and counted beside
-  **Clear**.
+  **Clear**. Notify sends the channel and payload as parameters (`pg_notify`), so any payload,
+  quotes and backslashes included, arrives exactly as typed.
 
 ## Client statistics
 

@@ -12,8 +12,8 @@ fn main() {
     if args.iter().any(|a| a == "--mcp-stdio") {
         std::process::exit(gogosql_ui::workspace::mcp_stdio::run(args));
     }
-    if let Err(error) = gogosql_ui::run() {
-        eprintln!("GoGoSql could not start: {error}");
+    // A failure to start is logged and shown (a message box on Windows) by `run` itself.
+    if gogosql_ui::run().is_err() {
         std::process::exit(1);
     }
 }

@@ -260,7 +260,7 @@ pub fn run(args: Vec<String>) -> i32 {
     };
     let host = StdioHost {
         settings,
-        library: mcp_tools::Library::open(&paths),
+        library: stores.library(),
         saved,
         manager: ConnectionManager::new(registry),
         open: Mutex::new(Vec::new()),

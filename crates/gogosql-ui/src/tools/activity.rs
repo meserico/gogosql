@@ -49,7 +49,7 @@ pub fn task_center(ui: &mut Ui, state: &mut AppState) {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    // Scheduled tasks and their last runs (parity plan, phase 9).
+                    // Scheduled tasks and their last runs.
                     crate::admin::scheduler::task_center_section(ui, state);
                     ui.separator();
                     if active.is_empty() && completed.is_empty() {

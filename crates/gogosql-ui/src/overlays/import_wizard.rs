@@ -405,17 +405,17 @@ impl ImportModel {
     pub fn target_errors(&self, has_session: bool) -> Vec<String> {
         let mut errors = Vec::new();
         if !has_session {
-            errors.push(t("Validation_ChooseConnection"));
+            errors.push(t("Validation_ChooseConnection").to_string());
         }
         if !self.is_new_table {
             if self.selected_table.is_none() {
-                errors.push(t("Validation_ChooseTable"));
+                errors.push(t("Validation_ChooseTable").to_string());
             }
         } else if self.new_table_name.trim().is_empty() {
-            errors.push(t("Validation_TableNameRequired"));
+            errors.push(t("Validation_TableNameRequired").to_string());
         } else if self.new_table_name.split('.').any(|p| p.trim().is_empty()) {
             // "sales." or ".orders" names a schema without a table, or a table in no schema.
-            errors.push(t("Validation_TableNameParts"));
+            errors.push(t("Validation_TableNameParts").to_string());
         } else if let Some(existing) = self.find_table(self.new_table_name.trim()) {
             // Creating a table that is already there could only fail once the import had started.
             errors.push(tf(
@@ -935,15 +935,24 @@ impl ImportWizard {
                 .model
                 .file_errors(|p| self.file_probe.is_file(p))
                 .into_iter()
-                .map(t)
+                .map(|k| t(k).to_string())
                 .collect(),
-            STEP_PREVIEW => self.model.preview_errors().into_iter().map(t).collect(),
+            STEP_PREVIEW => self
+                .model
+                .preview_errors()
+                .into_iter()
+                .map(|k| t(k).to_string())
+                .collect(),
             STEP_TARGET => self.model.target_errors(self.session.is_some()),
             STEP_MAPPING => {
                 if self.target.is_some() {
-                    vec![t("Validation_StillReadingObjects")]
+                    vec![t("Validation_StillReadingObjects").to_string()]
                 } else {
-                    self.model.mapping_errors().into_iter().map(t).collect()
+                    self.model
+                        .mapping_errors()
+                        .into_iter()
+                        .map(|k| t(k).to_string())
+                        .collect()
                 }
             }
             STEP_SUMMARY => {
@@ -953,7 +962,7 @@ impl ImportWizard {
                 if ok {
                     Vec::new()
                 } else {
-                    vec![t("Validation_ChoicesIncomplete")]
+                    vec![t("Validation_ChoicesIncomplete").to_string()]
                 }
             }
             _ => Vec::new(),
@@ -1292,33 +1301,28 @@ impl ImportWizard {
             .map(|k| t(k));
         let mut browse = false;
         let mut typed = None;
-        widgets::field(
-            ui,
-            t("Wizard_Import_SourceFile"),
-            path_error.as_deref(),
-            |ui| {
-                ui.horizontal(|ui| {
-                    let mut text = self.model.source_path.clone();
-                    if crate::widgets::name_field(
-                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(480.0)),
-                        &t("Wizard_Import_SourceFile"),
+        widgets::field(ui, t("Wizard_Import_SourceFile"), path_error, |ui| {
+            ui.horizontal(|ui| {
+                let mut text = self.model.source_path.clone();
+                if crate::widgets::name_field(
+                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(480.0)),
+                    t("Wizard_Import_SourceFile"),
+                )
+                .changed()
+                {
+                    typed = Some(text);
+                }
+                if ui
+                    .add_enabled(
+                        self.dialog.is_none(),
+                        egui::Button::new(t("Connection_Browse")),
                     )
-                    .changed()
-                    {
-                        typed = Some(text);
-                    }
-                    if ui
-                        .add_enabled(
-                            self.dialog.is_none(),
-                            egui::Button::new(t("Connection_Browse")),
-                        )
-                        .clicked()
-                    {
-                        browse = true;
-                    }
-                });
-            },
-        );
+                    .clicked()
+                {
+                    browse = true;
+                }
+            });
+        });
         if let Some(text) = typed {
             let registry = state.transfer.registry().clone();
             self.model
@@ -1339,25 +1343,25 @@ impl ImportWizard {
             self.dialog = Some(file_dialogs::open_file(
                 ui.ctx(),
                 DialogPurpose::Other("import-source".into()),
-                t("Wizard_Import_File"),
-                vec![(t("Wizard_Format"), extensions)],
+                t("Wizard_Import_File").to_string(),
+                vec![(t("Wizard_Format").to_string(), extensions)],
             ));
         }
         let ids: Vec<String> = self.formats.iter().map(|f| f.id().0).collect();
         let names: Vec<(String, String)> = self
             .formats
             .iter()
-            .map(|f| (f.id().0, t(f.display_name_key())))
+            .map(|f| (f.id().0, t(f.display_name_key()).to_string()))
             .collect();
         let mut chosen = self.model.format_id.clone().unwrap_or_default();
         let format_error = errors
             .contains(&"Validation_ChooseFormat")
             .then(|| t("Validation_ChooseFormat"));
-        let changed = widgets::field(ui, t("Wizard_Format"), format_error.as_deref(), |ui| {
+        let changed = widgets::field(ui, t("Wizard_Format"), format_error, |ui| {
             let changed = widgets::combo(
                 ui,
                 "import_format",
-                &t("Wizard_Format"),
+                t("Wizard_Format"),
                 &mut chosen,
                 &ids,
                 260.0,
@@ -1481,7 +1485,7 @@ impl ImportWizard {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Wizard_Connection"));
+            crate::widgets::name_combo(&named.response, t("Wizard_Connection"));
         });
         if let Some(s) = new_session {
             self.set_session(state, Some(s));
@@ -1518,7 +1522,7 @@ impl ImportWizard {
                         egui::TextEdit::singleline(&mut self.model.new_table_name)
                             .desired_width(320.0),
                     ),
-                    &t("Wizard_Import_TargetTable"),
+                    t("Wizard_Import_TargetTable"),
                 );
                 widgets::hint(ui, t("Hint_Import_NewTable"));
             });
@@ -1543,7 +1547,7 @@ impl ImportWizard {
                             }
                         }
                     });
-                crate::widgets::name_combo(&named.response, &t("Wizard_Import_TargetTable"));
+                crate::widgets::name_combo(&named.response, t("Wizard_Import_TargetTable"));
             });
             self.model.selected_table = selected;
             widgets::field(ui, t("Wizard_Import_Conflict"), None, |ui| {
@@ -1567,7 +1571,7 @@ impl ImportWizard {
                                 .hint_text(t("Wizard_Import_UpsertHint"))
                                 .desired_width(300.0),
                         ),
-                        &t("Wizard_Import_UpsertKeys"),
+                        t("Wizard_Import_UpsertKeys"),
                     );
                 });
             }
@@ -1592,7 +1596,7 @@ impl ImportWizard {
                                 .hint_text(t("Wizard_Import_RejectedHint"))
                                 .desired_width(300.0),
                         ),
-                        &t("Wizard_Import_RejectedFile"),
+                        t("Wizard_Import_RejectedFile"),
                     );
                     browse = ui.button(t("Connection_Browse")).clicked();
                 });
@@ -1605,7 +1609,7 @@ impl ImportWizard {
                 self.dialog = Some(file_dialogs::save_file(
                     ui.ctx(),
                     DialogPurpose::Other("import-rejected".into()),
-                    t("Wizard_Import_RejectedFile"),
+                    t("Wizard_Import_RejectedFile").to_string(),
                     suggested,
                     vec![("CSV".into(), vec!["csv".into()])],
                 ));
@@ -1698,7 +1702,7 @@ impl ImportWizard {
                             RichText::new(if target_exists {
                                 String::new()
                             } else {
-                                t("Wizard_Import_Mapping_Type")
+                                t("Wizard_Import_Mapping_Type").to_string()
                             })
                             .size(12.0)
                             .color(p.muted),
@@ -1724,7 +1728,7 @@ impl ImportWizard {
                                         widgets::combo(
                                             ui,
                                             ("map_target", index),
-                                            &t("A11y_TargetColumn"),
+                                            t("A11y_TargetColumn"),
                                             &mut mapping.target_column,
                                             &choices,
                                             200.0,
@@ -1738,7 +1742,7 @@ impl ImportWizard {
                                                 )
                                                 .desired_width(200.0),
                                             ),
-                                            &t("A11y_TargetColumn"),
+                                            t("A11y_TargetColumn"),
                                         );
                                     }
                                     let duplicate = duplicates.iter().any(|d| {
@@ -1768,7 +1772,7 @@ impl ImportWizard {
                                         widgets::editable_combo(
                                             ui,
                                             ("map_type", index),
-                                            &t("Wizard_Import_Mapping_Type"),
+                                            t("Wizard_Import_Mapping_Type"),
                                             &mut mapping.type_name,
                                             &mapping.available_types,
                                             180.0,
@@ -1822,7 +1826,8 @@ impl ImportWizard {
                 t("Wizard_Format"),
                 self.format()
                     .map(|f| t(f.display_name_key()))
-                    .unwrap_or_else(|| "-".into()),
+                    .unwrap_or_else(|| "-")
+                    .to_string(),
             ),
             (
                 t("Wizard_Import_TargetTable"),
@@ -1842,12 +1847,13 @@ impl ImportWizard {
                 t(&format!(
                     "Enum_ImportConflictPolicy_{:?}",
                     m.conflict_policy
-                )),
+                ))
+                .to_string(),
             ));
         }
         lines.push((
             t("Wizard_Import_OnError"),
-            t(&format!("Enum_ImportErrorPolicy_{:?}", m.error_policy)),
+            t(&format!("Enum_ImportErrorPolicy_{:?}", m.error_policy)).to_string(),
         ));
         lines.push((t("Wizard_Import_Summary_Columns"), m.columns_summary()));
         wizard::summary(ui, &lines);
@@ -1873,7 +1879,7 @@ impl ImportWizard {
                                     .desired_rows(6)
                                     .desired_width(f32::INFINITY),
                             ),
-                            &t("A11y_Preview"),
+                            t("A11y_Preview"),
                         );
                     });
                 widgets::hint(ui, t("Wizard_Import_DdlHint"));
@@ -2004,7 +2010,7 @@ impl Overlay for ImportWizard {
                     ui,
                     can_save && !busy,
                     Some(icons::SAVE),
-                    &t("ImportHistory_SaveDefinition"),
+                    t("ImportHistory_SaveDefinition"),
                 )
                 .clicked()
                 {
@@ -2020,7 +2026,7 @@ impl Overlay for ImportWizard {
             self.dialog = Some(file_dialogs::save_file(
                 ui.ctx(),
                 DialogPurpose::Other("import-definition".into()),
-                t("ImportDefinition_SaveTitle"),
+                t("ImportDefinition_SaveTitle").to_string(),
                 format!("{name}.{}", import_definition::EXTENSION),
                 vec![("GoGoSql".into(), vec![import_definition::EXTENSION.into()])],
             ));

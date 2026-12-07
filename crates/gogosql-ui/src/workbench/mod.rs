@@ -1,4 +1,4 @@
-//! The SQL workbench of the parity plan's phases 2–5: editor operations, run options,
+//! The SQL workbench: editor operations, run options,
 //! templates, dedicated sessions, filtered tables from the grid, dashboards and reports. One
 //! [`StudioCommand`] travels in one `AppCommand::Studio` variant and [`dispatch`] answers it
 //! like the phase-2 entry points do.

@@ -21,22 +21,15 @@ use std::sync::Arc;
 
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
-/// The stores the library tools read (work sessions, bookmarks, query history).
+/// The stores the library tools read (work sessions, bookmarks, query history): the
+/// application's own instances ([`crate::stores::Stores::library`]), never second ones over
+/// the same files, so the tools see what the window wrote and a file the window could not read
+/// stays guarded by the store that tried.
 #[derive(Clone)]
 pub struct Library {
     pub work: Arc<gogosql_persistence::WorkSessionStore>,
     pub bookmarks: Arc<gogosql_persistence::BookmarkStore>,
     pub history: Arc<gogosql_persistence::QueryHistoryStore>,
-}
-
-impl Library {
-    pub fn open(paths: &gogosql_core::AppPaths) -> Self {
-        Self {
-            work: Arc::new(gogosql_persistence::WorkSessionStore::new(paths)),
-            bookmarks: Arc::new(gogosql_persistence::BookmarkStore::new(paths)),
-            history: Arc::new(gogosql_persistence::QueryHistoryStore::new(paths)),
-        }
-    }
 }
 
 /// What a transport provides to the tools.
@@ -582,7 +575,7 @@ pub fn power_name(p: McpPower) -> String {
     let label = crate::i18n::t(p.key());
     match p.engine() {
         Some(g) => format!("{} – {label}", g.label()),
-        None => label,
+        None => label.to_string(),
     }
 }
 

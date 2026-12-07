@@ -65,6 +65,10 @@ pub struct FakeServer {
     /// Streaming yields one result set and a message, then fails.
     pub partial_then_fail: AtomicBool,
     pub savepoints: AtomicBool,
+    /// What [`DriverConnection::transaction_status`] answers; `None` for an engine that is not asked.
+    pub transaction_status: Mutex<Option<crate::driver::ServerTransaction>>,
+    /// Run in the middle of every connect, as another thread acting while a connection is made.
+    pub during_connect: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl FakeServer {
@@ -79,6 +83,8 @@ impl FakeServer {
             handler: Mutex::new(Arc::new(default_handler)),
             partial_then_fail: AtomicBool::new(false),
             savepoints: AtomicBool::new(true),
+            transaction_status: Mutex::new(None),
+            during_connect: Mutex::new(None),
         })
     }
     pub fn respond(
@@ -185,6 +191,9 @@ impl DriverConnection for FakeConnection {
     }
     fn is_alive(&mut self) -> bool {
         self.server.alive.load(Ordering::SeqCst)
+    }
+    fn transaction_status(&mut self) -> Option<GgsResult<crate::driver::ServerTransaction>> {
+        (*self.server.transaction_status.lock()).map(Ok)
     }
     fn run_streaming(
         &mut self,
@@ -402,6 +411,9 @@ impl DatabaseProvider for FakeProvider {
             return Err(GgsError::database("cannot connect"));
         }
         self.server.connects.fetch_add(1, Ordering::SeqCst);
+        if let Some(during) = self.server.during_connect.lock().as_ref() {
+            during();
+        }
         Ok(Box::new(FakeConnection {
             server: self.server.clone(),
         }))

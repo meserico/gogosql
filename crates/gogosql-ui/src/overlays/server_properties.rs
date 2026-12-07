@@ -74,55 +74,64 @@ pub const CAPABILITIES: [(ProviderCapabilities, &str); 19] = [
 pub fn facts(session: &Session) -> Vec<(String, String)> {
     let descriptor = session.descriptor();
     let dialect = session.dialect();
-    let unknown = || t("Server_Unknown");
+    let unknown = || t("Server_Unknown").to_string();
     let info = session.server_info();
     let ddl = dialect.ddl();
     let limit = dialect.row_limit_placement().syntax();
     let yes_no = |b: bool| if b { t("Common_Yes") } else { t("Common_No") };
     vec![
         (
-            t("Server_Product"),
+            t("Server_Product").to_string(),
             info.as_ref()
                 .map(|i| i.product_name.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(unknown),
         ),
         (
-            t("Server_Version"),
+            t("Server_Version").to_string(),
             info.as_ref()
                 .map(|i| i.server_version.clone())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(unknown),
         ),
         (
-            t("Server_Database"),
+            t("Server_Database").to_string(),
             info.as_ref()
                 .map(|i| crate::workspace::redact(descriptor, &i.database_name))
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(unknown),
         ),
-        (t("Server_Engine"), t(session.provider().display_name_key())),
         (
-            t("Server_Connection"),
+            t("Server_Engine").to_string(),
+            t(session.provider().display_name_key()).to_string(),
+        ),
+        (
+            t("Server_Connection").to_string(),
             crate::workspace::connection_name(descriptor),
         ),
-        (t("Server_Environment"), t(descriptor.environment.key())),
         (
-            t("Connection_ReadOnlyBadge"),
-            yes_no(descriptor.is_read_only),
+            t("Server_Environment").to_string(),
+            t(descriptor.environment.key()).to_string(),
         ),
-        (t("Server_RowLimit"), limit.to_string()),
-        (t("Server_Quoting"), dialect.quote_identifier("name")),
         (
-            t("Server_Terminator"),
+            t("Connection_ReadOnlyBadge").to_string(),
+            yes_no(descriptor.is_read_only).to_string(),
+        ),
+        (t("Server_RowLimit").to_string(), limit.to_string()),
+        (
+            t("Server_Quoting").to_string(),
+            dialect.quote_identifier("name"),
+        ),
+        (
+            t("Server_Terminator").to_string(),
             dialect.statement_terminator().to_string(),
         ),
         (
-            t("Server_AutoIncrement"),
-            yes_no(ddl.supports_auto_increment()),
+            t("Server_AutoIncrement").to_string(),
+            yes_no(ddl.supports_auto_increment()).to_string(),
         ),
         (
-            t("Server_ColumnTypes"),
+            t("Server_ColumnTypes").to_string(),
             ddl.column_types().len().to_string(),
         ),
     ]
@@ -357,12 +366,12 @@ impl ServerProperties {
         let admin = self.session.provider().admin();
         let mut refresh = false;
         ui.horizontal(|ui| {
-            widgets::search_field(ui, &mut self.filter, &t("Server_FilterVariables"), 240.0);
+            widgets::search_field(ui, &mut self.filter, t("Server_FilterVariables"), 240.0);
             if widgets::button_enabled(
                 ui,
                 self.variables.loading.is_none(),
                 Some(icons::REFRESH),
-                &t("Activity_RefreshNow"),
+                t("Activity_RefreshNow"),
             )
             .clicked()
             {
@@ -426,7 +435,7 @@ impl ServerProperties {
                     .enabled(reason.is_none()),
             );
             let response = match &reason {
-                Some(r) => response.on_disabled_hover_text(r),
+                Some(r) => response.on_disabled_hover_text(*r),
                 None => response,
             };
             if response.clicked()
@@ -447,9 +456,9 @@ impl ServerProperties {
     fn sizes_tab(&mut self, ui: &mut Ui, state: &mut AppState) {
         let mut refresh = false;
         ui.horizontal(|ui| {
-            widgets::search_field(ui, &mut self.filter, &t("Server_FilterSizes"), 240.0);
+            widgets::search_field(ui, &mut self.filter, t("Server_FilterSizes"), 240.0);
             let busy = self.databases.loading.is_some() || self.tables.loading.is_some();
-            if widgets::button_enabled(ui, !busy, Some(icons::REFRESH), &t("Activity_RefreshNow"))
+            if widgets::button_enabled(ui, !busy, Some(icons::REFRESH), t("Activity_RefreshNow"))
                 .clicked()
             {
                 refresh = true;

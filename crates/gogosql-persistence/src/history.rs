@@ -5,15 +5,13 @@
 //! identity and its signature through [`HistoryRecord`].
 
 use std::marker::PhantomData;
-use std::path::PathBuf;
 
-use gogosql_abstractions::{ExportHistoryEntry, GgsError, GgsResult, ImportHistoryEntry};
+use gogosql_abstractions::{ExportHistoryEntry, GgsResult, ImportHistoryEntry};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::connections::strip_bom;
-use crate::json::{set_aside, to_camel_case, to_pascal_case, to_pretty_bytes, write_atomic};
+use crate::json::{JsonFile, to_camel_case, to_pascal_case, to_pretty_bytes};
 
 /// Properties whose keys are user data and keep their casing in the file.
 const OPAQUE: &[&str] = &["formatSettings"];
@@ -61,7 +59,7 @@ impl HistoryRecord for ImportHistoryEntry {
 
 /// A history kept as a readable JSON file, newest first and capped.
 pub struct JsonHistoryStore<E: HistoryRecord> {
-    path: PathBuf,
+    file: JsonFile,
     capacity: usize,
     gate: Mutex<()>,
     _entry: PhantomData<fn() -> E>,
@@ -70,7 +68,7 @@ pub struct JsonHistoryStore<E: HistoryRecord> {
 impl<E: HistoryRecord> JsonHistoryStore<E> {
     pub fn new(paths: &gogosql_core::AppPaths, file_name: &str, capacity: usize) -> Self {
         Self {
-            path: paths.user_data_dir().join(file_name),
+            file: JsonFile::new(paths.user_data_dir().join(file_name)),
             capacity: capacity.max(1),
             gate: Mutex::new(()),
             _entry: PhantomData,
@@ -116,31 +114,21 @@ impl<E: HistoryRecord> JsonHistoryStore<E> {
     }
 
     fn read_file(&self) -> GgsResult<Vec<E>> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
-        let parsed =
-            serde_json::from_slice::<serde_json::Value>(strip_bom(&bytes)).and_then(|value| {
+        // A damaged history must not stop a transfer, nor be written over by the next one: it
+        // is set aside and the history starts again empty (see [`JsonFile`]).
+        let entries = self.file.try_load_with(|bytes| {
+            serde_json::from_slice::<serde_json::Value>(bytes).and_then(|value| {
                 serde_json::from_value::<Option<Vec<E>>>(to_camel_case(value, OPAQUE))
-            });
-        match parsed {
-            Ok(entries) => Ok(entries.unwrap_or_default()),
-            Err(error) => {
-                // A damaged history must not stop a transfer, nor be written over by the next
-                // one: it is moved aside, and the history starts again empty.
-                tracing::error!(target: "gogosql_persistence", "The history in {} could not be read: {error}", self.path.display());
-                set_aside(&self.path);
-                Ok(Vec::new())
-            }
-        }
+            })
+        })?;
+        Ok(entries.flatten().unwrap_or_default())
     }
 
     fn write_file(&self, entries: &[E]) -> GgsResult<()> {
-        let value = serde_json::to_value(entries).map_err(|e| GgsError::other(e.to_string()))?;
-        write_atomic(&self.path, &to_pretty_bytes(&to_pascal_case(value, OPAQUE)))?;
-        Ok(())
+        let value = serde_json::to_value(entries)
+            .map_err(|e| crate::errors::file_failed(self.file.path(), e))?;
+        self.file
+            .write(&to_pretty_bytes(&to_pascal_case(value, OPAQUE)))
     }
 }
 

@@ -67,10 +67,10 @@ impl Overlay for SqlPreview {
             });
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy")).clicked() {
+            if widgets::button(ui, Some(icons::COPY), t("Menu_Edit_Copy")).clicked() {
                 ui.ctx().copy_text(self.sql.clone());
             }
-            if widgets::button(ui, Some(icons::NEW_QUERY), &t("Query_OpenInEditor")).clicked() {
+            if widgets::button(ui, Some(icons::NEW_QUERY), t("Query_OpenInEditor")).clicked() {
                 state.send(AppCommand::NewQuery(EditorRequest {
                     session: self.session.clone(),
                     sql: Some(self.sql.clone()),

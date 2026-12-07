@@ -1564,7 +1564,7 @@ impl Overlay for SchemaCompare {
                         source
                             .as_ref()
                             .map(|s| crate::workspace::connection_name(s.descriptor()))
-                            .unwrap_or_else(|| t("Compare_ChooseSource")),
+                            .unwrap_or_else(|| t("Compare_ChooseSource").to_string()),
                     )
                     .show_ui(ui, |ui| {
                         for s in &sessions {
@@ -1579,7 +1579,7 @@ impl Overlay for SchemaCompare {
                             }
                         }
                     });
-                crate::widgets::name_combo(&named.response, &t("Compare_Source"));
+                crate::widgets::name_combo(&named.response, t("Compare_Source"));
                 let label = ui.label(t("Compare_SourceSchema"));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.source_container)
@@ -1592,12 +1592,12 @@ impl Overlay for SchemaCompare {
                 .source_file
                 .as_ref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| t("Compare_SourceFile"));
+                .unwrap_or_else(|| t("Compare_SourceFile").to_string());
             if ui.radio(from_file, file_label).clicked() {
                 self.file_dialog = Some(crate::file_dialogs::open_file(
                     ui.ctx(),
                     crate::file_dialogs::DialogPurpose::Other("compare_ddl".into()),
-                    t("Compare_SourceFile"),
+                    t("Compare_SourceFile").to_string(),
                     vec![("SQL".into(), vec!["sql".into(), "ddl".into(), "txt".into()])],
                 ));
             }
@@ -1617,7 +1617,7 @@ impl Overlay for SchemaCompare {
                     target
                         .as_ref()
                         .map(|s| crate::workspace::connection_name(s.descriptor()))
-                        .unwrap_or_else(|| t("Transfer_ChooseTarget")),
+                        .unwrap_or_else(|| t("Transfer_ChooseTarget").to_string()),
                 )
                 .show_ui(ui, |ui| {
                     for s in &sessions {
@@ -1632,7 +1632,7 @@ impl Overlay for SchemaCompare {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Transfer_Target"));
+            crate::widgets::name_combo(&named.response, t("Transfer_Target"));
             let label = ui.label(t("Compare_TargetSchema"));
             ui.add(
                 egui::TextEdit::singleline(&mut self.target_container)
@@ -1798,7 +1798,7 @@ impl Overlay for SchemaCompare {
                                     .code_editor()
                                     .desired_width(f32::INFINITY),
                             ),
-                            &t("A11y_Preview"),
+                            t("A11y_Preview"),
                         );
                     });
             }
@@ -1853,7 +1853,12 @@ impl Overlay for SchemaCompare {
                     && let Some(target) = &target
                 {
                     let sql = render_script(engine, self.plan(), true);
-                    state.send(open_query(target, t("Compare_Script"), sql, false));
+                    state.send(open_query(
+                        target,
+                        t("Compare_Script").to_string(),
+                        sql,
+                        false,
+                    ));
                 }
                 if ui
                     .add_enabled(
@@ -1865,7 +1870,7 @@ impl Overlay for SchemaCompare {
                     self.save_dialog = Some(crate::file_dialogs::save_file(
                         ui.ctx(),
                         crate::file_dialogs::DialogPurpose::Other("compare_script".into()),
-                        t("Compare_SaveScript"),
+                        t("Compare_SaveScript").to_string(),
                         "migration.sql".into(),
                         vec![("SQL".into(), vec!["sql".into()])],
                     ));
@@ -1920,6 +1925,7 @@ fn kind_label(kind: MetadataNodeKind) -> String {
         .find(|(k, _)| *k == kind)
         .map(|(_, key)| t(key))
         .unwrap_or_default()
+        .to_string()
 }
 
 /// The source and target DDL side by side: lines only on one side, or changed, in the colour

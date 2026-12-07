@@ -13,7 +13,7 @@ Dependencies go downward: a crate uses only those listed above it.
 |---|---|
 | `gogosql-abstractions` | Plain data and small traits shared by every crate: values, results, metadata nodes, table definitions, errors (`GgsError`, codes `GGS-xxx-nnnn`), cancellation, task context, transfer types, history entries, settings |
 | `gogosql-sql` | SQL without a server: the `Dialect` trait, the lexer (the one owner of every engine's quoting and comment rules), tokenizer, splitter, classifier, formatter, completion scope, name resolution, DDL generation, the MCP statement guard |
-| `gogosql-core` | Event bus, notifications, background tasks, error reporter, app paths, logging |
+| `gogosql-core` | Notifications, background tasks, error reporter, app paths, logging |
 | `gogosql-persistence` | JSON stores and the secret store (system keychain) |
 | `gogosql-localization` | The strings, in English, Italian, Spanish, French and German (`resources/*.json`, embedded at compile time) |
 | `gogosql-tunnel` | SSH local forwards and SOCKS5 proxies in front of a connection |
@@ -40,7 +40,8 @@ comment where it is used. Where they are used today:
 | Adapter | engine drivers, the secret store, the interface's stores, the seekable import file as the Parquet reader's chunk source |
 | Strategy | export formats, query parameters, ER layouts |
 | Builder | the query builder, charts |
-| Observer / Mediator | the event bus (`gogosql-core`), sessions, settings |
+| Observer | the connection manager's listeners (`ConnectionManager::subscribe`), a session's state listeners (`subscribe_state`), the settings store's change listeners (`subscribe`); the core services' `version()` counters the interface polls once per frame |
+| Mediator | `AppState` and the command queue: views never act on each other, they queue an `AppCommand` that the application dispatches |
 | Command | every user action is an `AppCommand`; SQL applied from admin tools; the writes queued to the stores' background writer (`StoreWrite`) |
 | State | open documents, sessions, the quit in progress (`QuitState`) |
 | Chain of Responsibility | translating driver errors into `GgsError` |

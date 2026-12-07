@@ -239,7 +239,7 @@ pub fn ping_sql(provider_id: &str) -> &'static str {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -256,6 +256,7 @@ mod tests {
         assert_eq!(out, "secret");
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_password_command_prints_its_first_line() {
         let out = run_password_command(
@@ -267,6 +268,7 @@ mod tests {
         assert_eq!(out, "secret");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_password_command_that_waits_for_input_gets_none() {
         // stdin is closed: a read ends at once instead of waiting on the terminal.
@@ -278,6 +280,7 @@ mod tests {
         assert!(matches!(out.as_deref(), Ok("got:") | Err(_)), "{out:?}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_password_command_that_hangs_is_stopped() {
         let started = Instant::now();
@@ -293,6 +296,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancelling_stops_the_password_command() {
         let cancel = CancellationToken::new();

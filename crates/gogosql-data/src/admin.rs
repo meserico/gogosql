@@ -1,4 +1,4 @@
-//! Object and server administration SQL (parity plan, phases 6, 8 and 9).
+//! Object and server administration SQL.
 //!
 //! Strategy: every engine words maintenance, renames, backups, user management and the
 //! administration views differently. [`ObjectAdmin`] is the one interface the UI asks; the

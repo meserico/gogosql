@@ -24,6 +24,9 @@ fixes listed below; every other file is unchanged.
 
 `src/client/tls_stream/rustls_tls_stream.rs`: `finish_client_auth` replaces the three
 `with_no_client_auth()` calls; `CheckedCertVerifier` is installed when a check is set.
+With the system roots (no CA file, no check, certificate trusted only through them), a system
+without root certificates, or one whose store cannot be read, fails the connection with
+`Error::Tls` instead of panicking (upstream `expect`ed and `assert`ed).
 
 `Cargo.toml`: the `[[test]]` targets and `readme` key were removed with the files they point
 to (tests, examples, CI files, docker files), and `deprecated` warnings are allowed so the

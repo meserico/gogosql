@@ -108,9 +108,47 @@ pub fn run() -> eframe::Result<()> {
         persist_window: false,
         ..Default::default()
     };
-    eframe::run_native(
+    let result = eframe::run_native(
         "GoGoSql",
         options,
         Box::new(move |cc| Ok(Box::new(app::GoGoSqlApp::new(cc, paths, stores)))),
-    )
+    );
+    if let Err(error) = &result {
+        report_start_failure(error);
+    }
+    result
+}
+
+/// The localized text shown when the window cannot open (no OpenGL/wgpu context, no display).
+pub fn start_failure_message(error: &dyn std::fmt::Display) -> String {
+    i18n::tf("App_StartFailed", &[&error.to_string()])
+}
+
+/// Says why the window could not open while the log is still being written: into the log file,
+/// on standard error and, on Windows (where a windowed build has no console), in a native
+/// message box, since the user would otherwise see nothing at all.
+fn report_start_failure(error: &dyn std::fmt::Display) {
+    let message = start_failure_message(error);
+    tracing::error!("GoGoSql could not start: {error}");
+    eprintln!("{message}");
+    #[cfg(windows)]
+    {
+        let _ = rfd::MessageDialog::new()
+            .set_level(rfd::MessageLevel::Error)
+            .set_title(i18n::t("App_Title"))
+            .set_description(&message)
+            .set_buttons(rfd::MessageButtons::Ok)
+            .show();
+    }
+}
+
+#[cfg(test)]
+mod start_failure_tests {
+    /// The failure text needs no window: it is built from the localized template.
+    #[test]
+    fn the_start_failure_is_described() {
+        let text = super::start_failure_message(&"no OpenGL context");
+        assert!(text.contains("no OpenGL context"), "{text}");
+        assert_ne!(text, "App_StartFailed");
+    }
 }

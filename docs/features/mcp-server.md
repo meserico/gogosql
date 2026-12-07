@@ -196,7 +196,7 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   | Oracle | read-only transaction, rolled back | functions with autonomous transactions are refused beforehand |
   | SQL Server | transaction, rolled back | extended procedures and OPENQUERY are not covered |
   | SQLite, DuckDB | transaction, rolled back | functions cannot write |
-  | ODBC | the connection is switched to read-only for the read | some drivers take it as a hint; the settings page shows what each driver answered |
+  | ODBC | the connection is switched to read-only for the read, and back after it; if switching back fails the connection is dropped and reopened on the next use | some drivers take it as a hint; the settings page shows what each driver answered |
 
 - **Locking reads** (`SELECT … FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `UPDLOCK` and
   similar hints) need only the row-locking power, never UPDATE. They run in a transaction that is
@@ -237,7 +237,7 @@ An agent sees only the tools whose powers are granted, and each call is checked 
 | `explain` | read data | the execution plan, without running the statement |
 | `classify_sql` | metadata | the powers a SQL text needs, and whether it would run |
 | `apply_ddl` | the powers of each statement | the table designer: preview, then apply |
-| `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply |
+| `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply; each statement runs within the MCP command timeout (120 s) |
 | `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused. The path must be absolute, without `..`, not a hidden file nor inside a hidden folder of the home folder (`~/.ssh`), and end in `.csv`, `.json` or `.txt`; the user approves the file (the window says whether it replaces an existing one) |
 | `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview, then apply |
 | `schema_compare` | metadata | compares two schemas and returns the synchronisation script, without running it |

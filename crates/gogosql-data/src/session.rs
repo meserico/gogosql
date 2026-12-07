@@ -111,11 +111,15 @@ struct TransactionState {
     /// MySQL `autocommit=0` or SQL Server `IMPLICIT_TRANSACTIONS ON`: the engine keeps a
     /// transaction open after every statement until the user commits.
     implicit_transactions: bool,
+    /// In that mode, work was done since the last COMMIT or ROLLBACK (a statement that is not
+    /// a query, a grid write), or the server says a transaction is open: it is pending like an
+    /// explicit one, and ends with COMMIT or ROLLBACK.
+    implicit_open: bool,
 }
 
 impl TransactionState {
     fn pending(&self) -> bool {
-        self.driver_transaction || self.explicit_transaction
+        self.driver_transaction || self.explicit_transaction || self.implicit_open
     }
     fn in_transaction(&self) -> bool {
         self.pending() || self.implicit_transactions
@@ -123,6 +127,19 @@ impl TransactionState {
     fn clear_pending(&mut self) {
         self.driver_transaction = false;
         self.explicit_transaction = false;
+        self.implicit_open = false;
+    }
+
+    /// Takes in what the server reported after a batch.
+    fn apply_server(&mut self, server: crate::driver::ServerTransaction) {
+        self.implicit_transactions = server.implicit_mode;
+        match server.open {
+            // Ended on the server (a COMMIT inside a procedure, an error that aborted it).
+            Some(false) => self.clear_pending(),
+            // Open without a BEGIN the session saw: pending, ended with COMMIT / ROLLBACK.
+            Some(true) if !self.pending() => self.implicit_open = true,
+            _ => {}
+        }
     }
 }
 
@@ -246,6 +263,12 @@ pub struct Session {
     /// The descriptor the open connection was made with (password command run, host and port
     /// of the tunnel): what side programs (backup tools, terminals) must connect with too.
     connected_as: RwLock<Option<Arc<ConnectionDescriptor>>>,
+    /// Cancelled and replaced by every [`Session::close`]: an `open` that started before the
+    /// close sees it cancelled and throws its connection away instead of installing it, and the
+    /// keep-alive's reopen runs under it, so a close stops it.
+    lifetime: Mutex<CancellationToken>,
+    /// Makes opening single-flight: a second caller waits, then finds the session open.
+    opening: Mutex<()>,
 }
 
 /// A server-side cursor the session keeps open: **Iterator** (GoF) over the rest of a result,
@@ -297,6 +320,8 @@ impl Session {
             next_cursor: AtomicU64::new(1),
             cursor_transaction: AtomicBool::new(false),
             connected_as: RwLock::new(None),
+            lifetime: Mutex::new(CancellationToken::new()),
+            opening: Mutex::new(()),
         }
     }
 
@@ -353,10 +378,24 @@ impl Session {
     // ---- lifecycle ---------------------------------------------------------------------------
 
     /// Connects, reads the server's identity, picks the dialect for it, applies read-only.
+    ///
+    /// Single-flight: a caller that arrives while another opens waits for it and then finds the
+    /// session open. A [`Session::close`] while connecting wins: the new connection (and any
+    /// tunnel made for it) is dropped and the session stays disconnected.
     pub fn open(&self, cancel: &CancellationToken) -> GgsResult<()> {
         if self.state() == SessionState::Open {
             return Ok(());
         }
+        let _flight = loop {
+            cancel.check()?;
+            if let Some(flight) = self.opening.try_lock_for(Duration::from_millis(50)) {
+                break flight;
+            }
+        };
+        if self.state() == SessionState::Open {
+            return Ok(());
+        }
+        let lifetime = self.lifetime.lock().clone();
         self.set_state(SessionState::Connecting);
 
         let opened = (|| -> GgsResult<OpenedConnection> {
@@ -384,6 +423,13 @@ impl Session {
             Ok((conn, info, dialect, effective))
         })();
 
+        if lifetime.is_cancelled() {
+            // Closed while connecting: nothing made for this attempt outlives it.
+            drop(opened);
+            *self.tunnel.lock() = None;
+            tracing::info!(session = %self.id, "the session was closed while it was opening");
+            return Err(GgsError::Cancelled);
+        }
         match opened {
             Ok((conn, info, dialect, effective)) => {
                 *self.dialect.write() = dialect;
@@ -398,6 +444,13 @@ impl Session {
                             return Err(error);
                         }
                     };
+                    // Checked again under the gate, where `close` takes the connection away.
+                    if lifetime.is_cancelled() {
+                        drop(gate);
+                        drop(conn);
+                        *self.tunnel.lock() = None;
+                        return Err(GgsError::Cancelled);
+                    }
                     // An old connection still in the gate is rolled back and closed, not dropped
                     // with the user's transaction in it.
                     if let Some(mut old) = gate.take() {
@@ -420,8 +473,11 @@ impl Session {
             }
             Err(error) => {
                 // Everything built on the connection goes with it, so a second attempt to open
-                // starts clean.
+                // starts clean; a session closed meanwhile stays disconnected.
                 *self.server_info.write() = None;
+                if lifetime.is_cancelled() {
+                    return Err(error);
+                }
                 self.set_state(SessionState::Broken);
                 Err(error)
             }
@@ -431,6 +487,8 @@ impl Session {
     /// Closes the connection; the session stays usable for a later `open`. A running command is
     /// cancelled and given a moment to let go; a transaction still pending is rolled back.
     pub fn close(&self) {
+        // Ends this lifetime: an open under way discards what it made.
+        std::mem::take(&mut *self.lifetime.lock()).cancel();
         self.cancel_running();
         match self.connection.try_lock_for(CLOSE_WAIT) {
             Some(mut gate) => {
@@ -456,7 +514,7 @@ impl Session {
         let tx = *self.transaction.lock();
         let outcome = if tx.driver_transaction {
             conn.rollback()
-        } else if tx.explicit_transaction {
+        } else if tx.explicit_transaction || tx.implicit_open {
             conn.execute("ROLLBACK", &[]).map(|_| ())
         } else {
             Ok(())
@@ -539,7 +597,7 @@ impl Session {
         if dead {
             gate.take();
             *self.running_cancel.lock() = None;
-            let pending = self.transaction.lock().in_transaction();
+            let pending = self.transaction.lock().pending();
             self.lost_transaction.store(pending, Ordering::SeqCst);
             self.reopen_on_use.store(true, Ordering::SeqCst);
             self.forget_connection_state();
@@ -642,7 +700,9 @@ impl Session {
                 && !self.lost_transaction.load(Ordering::SeqCst)
             {
                 drop(gate);
-                if self.open(&CancellationToken::none()).is_ok() {
+                // Under the session's lifetime: a close while reconnecting stops it.
+                let lifetime = self.lifetime.lock().clone();
+                if self.open(&lifetime).is_ok() {
                     self.reopen_on_use.store(false, Ordering::SeqCst);
                     self.reconnected.store(true, Ordering::SeqCst);
                 }
@@ -864,11 +924,15 @@ impl Session {
             cancel.unregister(id);
         }
         match outcome {
-            Ok(true) => {
-                self.check_alive(&mut gate);
+            Ok(failed) => {
+                if failed {
+                    self.check_alive(&mut gate);
+                }
+                if let Some(conn) = gate.as_mut() {
+                    self.sync_transaction_with_server(conn.as_mut());
+                }
                 Ok(())
             }
-            Ok(false) => Ok(()),
             Err(error) => {
                 if !error.is_cancelled() {
                     self.check_alive(&mut gate);
@@ -1180,12 +1244,31 @@ impl Session {
             tx.clear_pending();
             return;
         }
-        if let Some(effect) = effect {
-            match effect {
-                TxEffect::Begin => tx.explicit_transaction = true,
-                TxEffect::End => tx.clear_pending(),
-                TxEffect::Implicit(on) => tx.implicit_transactions = on,
+        match effect {
+            Some(TxEffect::Begin) => tx.explicit_transaction = true,
+            Some(TxEffect::End) => tx.clear_pending(),
+            Some(TxEffect::Implicit(on)) => tx.implicit_transactions = on,
+            // In implicit-transaction mode any change stays pending until COMMIT or ROLLBACK.
+            None if tx.implicit_transactions && statement.kind != StatementKind::Query => {
+                tx.implicit_open = true;
             }
+            None => {}
+        }
+    }
+
+    /// After a batch: takes in what the server says about the transaction
+    /// ([`DriverConnection::transaction_status`]). Skipped while a cursor keeps a result open on
+    /// the connection.
+    fn sync_transaction_with_server(&self, conn: &mut dyn DriverConnection) {
+        if !self.cursors.lock().is_empty() {
+            return;
+        }
+        match conn.transaction_status() {
+            Some(Ok(server)) => self.transaction.lock().apply_server(server),
+            Some(Err(error)) => {
+                tracing::debug!(session = %self.id, %error, "the transaction state could not be read from the server");
+            }
+            None => {}
         }
     }
 
@@ -1500,6 +1583,9 @@ impl Session {
                 return Err(GgsError::Cancelled);
             }
             tracing::debug!(session = %self.id, %error, "a cursor fetch failed; the cursor is closed");
+            // A connection that died during "Load more" breaks the session now, so the next
+            // statement reconnects instead of failing once first.
+            self.check_alive(&mut gate);
             return Ok(None);
         }
         let more = !exhausted && rows != 0 && out.len() > rows;
@@ -1773,6 +1859,11 @@ impl Session {
                     if let Err(error) = conn.release_savepoint(WRITE_SAVEPOINT) {
                         // What the work did stands inside the user's transaction either way.
                         tracing::warn!(session = %self.id, %error, "releasing the write savepoint failed");
+                    }
+                    // Joined an implicit transaction: the write is pending until COMMIT.
+                    let mut tx = self.transaction.lock();
+                    if tx.implicit_transactions && !tx.pending() {
+                        tx.implicit_open = true;
                     }
                     Ok(value)
                 }

@@ -426,7 +426,7 @@ impl Overlay for FakeData {
             ui.label(t("Admin_FakeRows"));
             crate::widgets::name_field(
                 ui.add(egui::DragValue::new(&mut self.count).range(1..=100_000)),
-                &t("Admin_FakeRows"),
+                t("Admin_FakeRows"),
             );
         });
         if let Some(e) = &self.error {

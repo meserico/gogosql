@@ -131,10 +131,10 @@ pub fn footer(
             {
                 action = WizardAction::Next;
             }
-            if widgets::button_enabled(ui, can_back && !busy, None, &t("Wizard_Back")).clicked() {
+            if widgets::button_enabled(ui, can_back && !busy, None, t("Wizard_Back")).clicked() {
                 action = WizardAction::Back;
             }
-            if widgets::button_enabled(ui, !busy, None, &t("Common_Cancel")).clicked() {
+            if widgets::button_enabled(ui, !busy, None, t("Common_Cancel")).clicked() {
                 action = WizardAction::Cancel;
             }
             if busy {
@@ -146,7 +146,8 @@ pub fn footer(
 }
 
 /// One line of a summary: label, value.
-pub fn summary(ui: &mut Ui, lines: &[(String, String)]) {
+/// The labels are usually static (`t`), the values built text.
+pub fn summary<L: AsRef<str>, V: AsRef<str>>(ui: &mut Ui, lines: &[(L, V)]) {
     let p = Palette::of(ui.ctx());
     widgets::card_frame(p).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -155,8 +156,8 @@ pub fn summary(ui: &mut Ui, lines: &[(String, String)]) {
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
                 for (label, value) in lines {
-                    ui.label(RichText::new(label).color(p.muted));
-                    ui.add(egui::Label::new(value).wrap());
+                    ui.label(RichText::new(label.as_ref()).color(p.muted));
+                    ui.add(egui::Label::new(value.as_ref()).wrap());
                     ui.end_row();
                 }
             });
@@ -188,12 +189,12 @@ pub fn format_settings(
                                     egui::TextEdit::singleline(&mut setting.value)
                                         .desired_width(260.0),
                                 ),
-                                &t(setting.display_name_key),
+                                t(setting.display_name_key),
                             );
                         }
                         FormatSettingKind::Boolean => {
                             let mut on = setting.value.eq_ignore_ascii_case("true");
-                            if widgets::name_checkbox(ui, &mut on, &t(setting.display_name_key))
+                            if widgets::name_checkbox(ui, &mut on, t(setting.display_name_key))
                                 .changed()
                             {
                                 setting.value = if on { "True".into() } else { "False".into() };
@@ -208,7 +209,7 @@ pub fn format_settings(
                             widgets::combo(
                                 ui,
                                 id.with(index),
-                                &t(setting.display_name_key),
+                                t(setting.display_name_key),
                                 &mut setting.value,
                                 &allowed,
                                 240.0,

@@ -28,7 +28,7 @@ ENGINES = ["postgres", "mssql", "mysql", "oracle", "odbc"]
 # the default run.
 EXTRA_SERVER_ENGINES: Dict[str, Tuple[str, List[str]]] = {
     # PostgreSQL 9.6: no pg_sequence, no identity or generated columns (catalog.rs gates them).
-    "postgres96": ("postgresql", ["catalog.rs", "ddl.rs", "scripter.rs"]),
+    "postgres96": ("postgresql", ["catalog.rs", "ddl.rs", "scripter.rs", "driver.rs"]),
     # MariaDB: its own plan statements (plan.rs) and dialect (dialect.rs).
     "mariadb": ("mysql", ["plan.rs", "dialect.rs"]),
 }
@@ -169,7 +169,7 @@ PROVIDER_FILES: Dict[str, List[str]] = {
     "ddl.rs": ["ddl", "schema_compare", "transfer"],
     "scripter.rs": ["admin", "schema_compare"],
     "plan.rs": ["plan"],
-    "listener.rs": [],
+    "listener.rs": ["connect"],
     "errors.rs": ["connect"],
     "params.rs": ["connect"],
 }

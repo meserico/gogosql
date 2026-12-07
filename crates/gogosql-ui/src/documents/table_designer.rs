@@ -101,10 +101,10 @@ impl ColumnRow {
             return None;
         }
         if !ddl.supports_auto_increment() {
-            return Some(t("Designer_AutoIncrementUnsupported"));
+            return Some(t("Designer_AutoIncrementUnsupported").to_string());
         }
         if ddl.auto_increment_needs_primary_key() && !self.is_primary_key {
-            return Some(t("Designer_AutoIncrementNeedsKey"));
+            return Some(t("Designer_AutoIncrementNeedsKey").to_string());
         }
         match ddl.auto_increment_type_name() {
             Some(required) if !self.type_name.trim().eq_ignore_ascii_case(required) => {
@@ -556,7 +556,7 @@ impl TableDesign {
         let mut problems = Vec::new();
         let mut check = |names: Vec<String>, missing: &str, duplicate: &str| {
             if names.iter().any(|n| n.is_empty()) {
-                problems.push(t(missing));
+                problems.push(t(missing).to_string());
             }
             let mut seen: Vec<String> = Vec::new();
             let mut reported: Vec<String> = Vec::new();
@@ -687,7 +687,7 @@ impl TableDesign {
             if !value.trim().is_empty() {
                 push(
                     admin.set_table_option(dialect, &node, *kind, value),
-                    &crate::i18n::t(kind.label_key()),
+                    crate::i18n::t(kind.label_key()),
                 );
             }
         }
@@ -809,7 +809,7 @@ impl TableDesignerDocument {
         let Some(design) = &self.design else { return };
         if !design.script.trim().is_empty() {
             let name = if design.table_name.trim().is_empty() {
-                t("Designer_NewTable")
+                t("Designer_NewTable").to_string()
             } else {
                 design.table_name.trim().to_string()
             };
@@ -825,11 +825,11 @@ impl TableDesignerDocument {
         }
         // Pressed with nothing to open, the button says why instead of doing nothing.
         self.message = Some(if design.table_name.trim().is_empty() {
-            t("Validation_TableNameRequired")
+            t("Validation_TableNameRequired").to_string()
         } else if design.limitations.is_empty() {
-            t("Designer_NothingToScript")
+            t("Designer_NothingToScript").to_string()
         } else {
-            t("Designer_Limitations")
+            t("Designer_Limitations").to_string()
         });
     }
 
@@ -854,14 +854,14 @@ impl TableDesignerDocument {
                 let header = |ui: &mut Ui, text: String| {
                     ui.label(RichText::new(text).size(12.0).color(p.muted));
                 };
-                header(ui, t("Query_Grid_Column"));
-                header(ui, t("Designer_Type"));
-                header(ui, t("Designer_Nullable"));
-                header(ui, t("Designer_PrimaryKey"));
-                header(ui, t("Designer_AutoIncrement"));
-                header(ui, t("Designer_Default"));
-                header(ui, t("Designer_Computed"));
-                header(ui, t("Designer_Comment"));
+                header(ui, t("Query_Grid_Column").to_string());
+                header(ui, t("Designer_Type").to_string());
+                header(ui, t("Designer_Nullable").to_string());
+                header(ui, t("Designer_PrimaryKey").to_string());
+                header(ui, t("Designer_AutoIncrement").to_string());
+                header(ui, t("Designer_Default").to_string());
+                header(ui, t("Designer_Computed").to_string());
+                header(ui, t("Designer_Comment").to_string());
                 header(ui, String::new());
                 ui.end_row();
                 let count = design.columns.len();
@@ -1021,7 +1021,7 @@ impl TableDesignerDocument {
             ui.label(RichText::new(t(reason)).size(12.0).color(p.warning));
         }
         ui.horizontal(|ui| {
-            if widgets::button(ui, Some(icons::PLUS), &t("Designer_AddCheck")).clicked() {
+            if widgets::button(ui, Some(icons::PLUS), t("Designer_AddCheck")).clicked() {
                 design.constraints.push(ConstraintRow {
                     name: format!(
                         "ck_{}_{}",
@@ -1032,7 +1032,7 @@ impl TableDesignerDocument {
                 });
                 changed = true;
             }
-            if widgets::button(ui, Some(icons::PLUS), &t("Designer_AddUnique")).clicked() {
+            if widgets::button(ui, Some(icons::PLUS), t("Designer_AddUnique")).clicked() {
                 design.constraints.push(ConstraintRow {
                     name: format!(
                         "uq_{}_{}",
@@ -1062,7 +1062,7 @@ impl TableDesignerDocument {
                     ui.label(RichText::new(kind).monospace());
                     changed |= widgets::name_field(
                         ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(180.0)),
-                        &t("Designer_Constraint_Name"),
+                        t("Designer_Constraint_Name"),
                     )
                     .changed();
                     let hint = if row.is_unique {
@@ -1076,7 +1076,7 @@ impl TableDesignerDocument {
                                 .hint_text(hint)
                                 .desired_width(360.0),
                         ),
-                        &t("Designer_Constraint_Body"),
+                        t("Designer_Constraint_Body"),
                     )
                     .changed();
                     if ui
@@ -1184,7 +1184,7 @@ impl TableDesignerDocument {
                     ui.label(t("Designer_IndexName"));
                     changed |= widgets::name_field(
                         ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(200.0)),
-                        &t("Designer_IndexName"),
+                        t("Designer_IndexName"),
                     )
                     .changed();
                     changed |= ui
@@ -1208,7 +1208,7 @@ impl TableDesignerDocument {
                         changed |= widgets::combo(
                             ui,
                             ("ix_col", index, ci),
-                            &t("Detail_Column"),
+                            t("Detail_Column"),
                             column,
                             &names,
                             180.0,
@@ -1283,7 +1283,7 @@ impl TableDesignerDocument {
                     ui.label(t("Designer_ForeignKeyName"));
                     changed |= widgets::name_field(
                         ui.add(egui::TextEdit::singleline(&mut key.name).desired_width(180.0)),
-                        &t("Designer_ForeignKeyName"),
+                        t("Designer_ForeignKeyName"),
                     )
                     .changed();
                     ui.label(t("Designer_ReferencedTable"));
@@ -1293,7 +1293,7 @@ impl TableDesignerDocument {
                                 .hint_text(t("Designer_Schema"))
                                 .desired_width(90.0),
                         ),
-                        &t("Designer_Schema"),
+                        t("Designer_Schema"),
                     )
                     .changed();
                     ui.label(".");
@@ -1302,7 +1302,7 @@ impl TableDesignerDocument {
                             egui::TextEdit::singleline(&mut key.referenced_table)
                                 .desired_width(140.0),
                         ),
-                        &t("Designer_ReferencedTable"),
+                        t("Designer_ReferencedTable"),
                     )
                     .changed();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1322,21 +1322,21 @@ impl TableDesignerDocument {
                     changed |= widgets::combo(
                         ui,
                         ("fk_del", index),
-                        &t("Designer_OnDelete"),
+                        t("Designer_OnDelete"),
                         &mut key.on_delete,
                         &ForeignKeyAction::ALL,
                         150.0,
-                        |a| t(a.key()),
+                        |a| t(a.key()).to_string(),
                     );
                     ui.label(t("Designer_OnUpdate"));
                     changed |= widgets::combo(
                         ui,
                         ("fk_upd", index),
-                        &t("Designer_OnUpdate"),
+                        t("Designer_OnUpdate"),
                         &mut key.on_update,
                         &ForeignKeyAction::ALL,
                         150.0,
-                        |a| t(a.key()),
+                        |a| t(a.key()).to_string(),
                     );
                 });
                 let mut remove_pair = None;
@@ -1346,7 +1346,7 @@ impl TableDesignerDocument {
                         changed |= widgets::combo(
                             ui,
                             ("fk_col", index, pi),
-                            &t("Detail_Column"),
+                            t("Detail_Column"),
                             column,
                             &names,
                             160.0,
@@ -1359,7 +1359,7 @@ impl TableDesignerDocument {
                                     .hint_text(t("Designer_ReferencedColumn"))
                                     .desired_width(160.0),
                             ),
-                            &t("Designer_ReferencedColumn"),
+                            t("Designer_ReferencedColumn"),
                         )
                         .changed();
                         if ui
@@ -1420,7 +1420,7 @@ impl Document for TableDesignerDocument {
             (None, Some(d)) if !d.table_name.trim().is_empty() => {
                 tf("Designer_Title", &[&d.table_name.trim()])
             }
-            _ => t("Designer_NewTable"),
+            _ => t("Designer_NewTable").to_string(),
         }
     }
 
@@ -1527,7 +1527,7 @@ impl Document for TableDesignerDocument {
                     !design.is_existing(),
                     egui::TextEdit::singleline(&mut design.schema_name).desired_width(110.0),
                 ),
-                &t("Designer_Schema"),
+                t("Designer_Schema"),
             )
             .changed();
             ui.label(
@@ -1537,25 +1537,25 @@ impl Document for TableDesignerDocument {
             );
             changed |= widgets::name_field(
                 ui.add(egui::TextEdit::singleline(&mut design.table_name).desired_width(200.0)),
-                &t("Designer_TableName"),
+                t("Designer_TableName"),
             )
             .changed();
             widgets::toolbar_separator(ui);
-            if widgets::button(ui, Some(icons::PLUS), &t("Designer_AddColumn")).clicked() {
+            if widgets::button(ui, Some(icons::PLUS), t("Designer_AddColumn")).clicked() {
                 let index = design.add_column(suggested.clone());
                 self.selected_column = Some(index);
                 changed = true;
             }
-            if widgets::button(ui, Some(icons::INDEX), &t("Designer_AddIndex")).clicked() {
+            if widgets::button(ui, Some(icons::INDEX), t("Designer_AddIndex")).clicked() {
                 design.add_index();
                 changed = true;
             }
-            if widgets::button(ui, Some(icons::LINK), &t("Designer_AddForeignKey")).clicked() {
+            if widgets::button(ui, Some(icons::LINK), t("Designer_AddForeignKey")).clicked() {
                 design.add_foreign_key();
                 changed = true;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // Apply directly (parity plan, phase 6): the script is previewed, then run.
+                // Apply directly: the script is previewed, then run.
                 let can_apply = !design.script.trim().is_empty();
                 if ui
                     .add(
@@ -1660,7 +1660,7 @@ impl Document for TableDesignerDocument {
                                     },
                                 ),
                         );
-                        widgets::name_field(response, &t("Designer_Script"));
+                        widgets::name_field(response, t("Designer_Script"));
                     });
             });
 
@@ -1749,7 +1749,7 @@ impl Document for TableDesignerDocument {
         }
         if apply && let Some(design) = &self.design {
             let name = if design.table_name.trim().is_empty() {
-                t("Designer_NewTable")
+                t("Designer_NewTable").to_string()
             } else {
                 design.table_name.trim().to_string()
             };

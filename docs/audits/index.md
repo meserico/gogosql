@@ -59,3 +59,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [gogosql-sql (cycle 5)](2026-12-07-c5-sql.md) | 2 | 5 | 5 | Fixed |
 | [Providers: MySQL and Oracle (cycle 5)](2026-12-07-c5-mysql-oracle.md) | 0 | 4 | 4 | Fixed |
 | [Interface: code editor and workspace/MCP (cycle 5)](2026-12-07-c5-editor-workspace.md) | 0 | 7 | 14 | Fixed |
+
+## Cycle 6 (2026-12-07)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Providers: PostgreSQL and SQL Server (cycle 6)](2026-12-07-c6-postgresql-sqlserver.md) | 0 | 3 | 7 | Fixed |
+| [gogosql-data and gogosql-persistence (cycle 6)](2026-12-07-c6-data-persistence.md) | 1 | 3 | 7 | Fixed |
+| [Core, abstractions, localization, app (cycle 6)](2026-12-07-c6-core-localization.md) | 0 | 3 | 10 | Fixed |

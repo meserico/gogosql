@@ -590,7 +590,7 @@ impl CartTool {
             match outcome {
                 Ok(sql) => state.send(AppCommand::NewQuery(EditorRequest {
                     sql: Some(sql),
-                    title: Some(t("Panel_Cart")),
+                    title: Some(t("Panel_Cart").to_string()),
                     ..Default::default()
                 })),
                 Err(error) => self.log = vec![format!("✗ {}", error_text(&error))],
@@ -681,7 +681,7 @@ impl CartTool {
                 self.dialog = Some(file_dialogs::open_file(
                     ui.ctx(),
                     DialogPurpose::Other("cart-open".into()),
-                    t("Cart_Open"),
+                    t("Cart_Open").to_string(),
                     vec![("GoGoSql cart".into(), vec!["ggscart".into(), "json".into()])],
                 ));
             }
@@ -693,7 +693,7 @@ impl CartTool {
                 self.dialog = Some(file_dialogs::save_file(
                     ui.ctx(),
                     DialogPurpose::Other("cart-save".into()),
-                    t("Cart_Save"),
+                    t("Cart_Save").to_string(),
                     "deployment.ggscart".into(),
                     vec![("GoGoSql cart".into(), vec!["ggscart".into()])],
                 ));
@@ -728,7 +728,7 @@ impl CartTool {
                 .iter()
                 .find(|s| Some(s.id()) == self.target)
                 .map(|s| crate::workspace::connection_name(s.descriptor()))
-                .unwrap_or_else(|| t("Transfer_ChooseTarget"));
+                .unwrap_or_else(|| t("Transfer_ChooseTarget").to_string());
             let named = egui::ComboBox::from_id_salt("cart_target")
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
@@ -740,7 +740,7 @@ impl CartTool {
                         );
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Transfer_Target"));
+            crate::widgets::name_combo(&named.response, t("Transfer_Target"));
             let target = sessions
                 .iter()
                 .find(|s| Some(s.id()) == self.target)
@@ -819,7 +819,7 @@ impl CartTool {
                                                 .hint_text(t("Cart_FilterHint"))
                                                 .desired_width(220.0),
                                         ),
-                                        &t("Cart_FilterHint"),
+                                        t("Cart_FilterHint"),
                                     )
                                     .changed();
                                 }
@@ -834,7 +834,7 @@ impl CartTool {
                             (t("Cart_PreScript"), &mut cart.pre_script),
                             (t("Cart_PostScript"), &mut cart.post_script),
                         ] {
-                            ui.label(RichText::new(label.as_str()).color(p.muted));
+                            ui.label(RichText::new(label).color(p.muted));
                             changed |= crate::widgets::name_field(
                                 ui.add(
                                     egui::TextEdit::multiline(text)
@@ -842,7 +842,7 @@ impl CartTool {
                                         .desired_rows(3)
                                         .desired_width(f32::INFINITY),
                                 ),
-                                &label,
+                                label,
                             )
                             .changed();
                         }
@@ -871,7 +871,7 @@ impl CartTool {
             {
                 state.send(AppCommand::NewQuery(EditorRequest {
                     sql: Some(script.clone()),
-                    title: Some(t("Panel_Cart")),
+                    title: Some(t("Panel_Cart").to_string()),
                     ..Default::default()
                 }));
             }
@@ -898,7 +898,7 @@ impl CartTool {
                     self.dialog = Some(file_dialogs::save_file(
                         ui.ctx(),
                         DialogPurpose::Other("cart-script".into()),
-                        t("Cart_SaveScript"),
+                        t("Cart_SaveScript").to_string(),
                         "deployment.sql".into(),
                         vec![("SQL".into(), vec!["sql".into()])],
                     ));

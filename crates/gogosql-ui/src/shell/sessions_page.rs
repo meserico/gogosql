@@ -106,7 +106,7 @@ impl SessionsPage {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let label = format!("{}  {}", ph::ARROW_LEFT, active.name);
                     let r = ui.add(egui::Button::new(label).min_size(Vec2::new(0.0, 30.0)));
-                    let r = named(r, &t("Sessions_Back"));
+                    let r = named(r, t("Sessions_Back"));
                     if r.on_hover_text(t("Sessions_Back")).clicked() {
                         state.send(wb(W::HideWorkSessions));
                     }
@@ -213,7 +213,7 @@ impl SessionsPage {
             if let Some((_, text)) = self.renaming.as_mut().filter(|(id, _)| *id == s.id) {
                 let r = named(
                     ui.add(egui::TextEdit::singleline(text).desired_width(170.0)),
-                    &t("WorkSession_Rename"),
+                    t("WorkSession_Rename"),
                 );
                 if focus {
                     r.request_focus();
@@ -250,7 +250,7 @@ impl SessionsPage {
                 });
                 card.context_menu(|ui| self.actions(ui, state, s, p));
                 if s.active {
-                    widgets::soft_badge(ui, &t("Sessions_Current"), color);
+                    widgets::soft_badge(ui, t("Sessions_Current"), color);
                 }
             });
         });
@@ -258,11 +258,11 @@ impl SessionsPage {
             ui.add_space(6.0);
             ui.label(RichText::new(t("WorkSession_DeleteConfirm")).color(p.danger));
             ui.horizontal(|ui| {
-                if widgets::button(ui, Some(ph::TRASH), &t("WorkSession_Delete")).clicked() {
+                if widgets::button(ui, Some(ph::TRASH), t("WorkSession_Delete")).clicked() {
                     state.send(wb(W::DeleteWorkSession(s.id)));
                     self.confirm_delete = None;
                 }
-                if widgets::button(ui, None, &t("Common_Cancel")).clicked() {
+                if widgets::button(ui, None, t("Common_Cancel")).clicked() {
                     self.confirm_delete = None;
                 }
             });
@@ -342,7 +342,7 @@ impl SessionsPage {
         let Some((name, color)) = self.creating.as_mut() else {
             let r = ui.interact(rect, ui.scope_id().with("new_session_card"), Sense::click());
             let label = t("Sessions_New");
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
             let painter = ui.painter_at(rect.expand(3.0));
             painter.rect_filled(
                 rect,
@@ -373,7 +373,7 @@ impl SessionsPage {
             painter.text(
                 rect.center() + Vec2::new(0.0, 18.0),
                 egui::Align2::CENTER_CENTER,
-                &label,
+                label,
                 egui::FontId::new(14.0, theme::semibold_family()),
                 p.foreground,
             );
@@ -406,7 +406,7 @@ impl SessionsPage {
                     .hint_text(t("WorkSession_NewPlaceholder"))
                     .desired_width(f32::INFINITY),
             ),
-            &t("WorkSession_NewPlaceholder"),
+            t("WorkSession_NewPlaceholder"),
         );
         if focus {
             r.request_focus();
@@ -435,7 +435,7 @@ impl SessionsPage {
             if ui.add(AccentButton::new(t("Sessions_Create"))).clicked() {
                 create = true;
             }
-            if widgets::button(ui, None, &t("Common_Cancel")).clicked() {
+            if widgets::button(ui, None, t("Common_Cancel")).clicked() {
                 cancel = true;
             }
         });
@@ -458,7 +458,7 @@ pub fn color_items(ui: &mut Ui, p: &Palette, current: Option<u8>, mut pick: impl
             egui::TextFormat::simple(egui::FontId::proportional(13.0), p.session(c)),
         );
         job.append(
-            &t(&format!("Sessions_Color_{c}")),
+            t(&format!("Sessions_Color_{c}")),
             0.0,
             egui::TextFormat::simple(egui::FontId::proportional(13.0), p.foreground),
         );

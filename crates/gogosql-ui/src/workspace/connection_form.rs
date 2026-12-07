@@ -215,7 +215,7 @@ pub fn tab(
                 let mut rgb = o::parse_hex_color(get(v, o::COLOR))
                     .unwrap_or(crate::theme::DEFAULT_CONNECTION_COLOR);
                 let mut on = !get(v, o::COLOR).is_empty();
-                if crate::widgets::name_field(ui.checkbox(&mut on, ""), &t("ConnectionForm_Color"))
+                if crate::widgets::name_field(ui.checkbox(&mut on, ""), t("ConnectionForm_Color"))
                     .changed()
                     && !on
                 {
@@ -234,7 +234,7 @@ pub fn tab(
                 ui,
                 v,
                 o::FOLDER,
-                &t("ConnectionForm_Folder"),
+                t("ConnectionForm_Folder"),
                 false,
                 "Team/Prod",
             );
@@ -249,7 +249,7 @@ pub fn tab(
                             .hint_text("postgres://user@host:5432/db")
                             .desired_width(260.0),
                     ),
-                    &t("ConnectionForm_Url"),
+                    t("ConnectionForm_Url"),
                 );
                 if ui.button(t("ConnectionForm_UrlApply")).clicked() {
                     parsed = super::url::parse(url_paste);
@@ -263,22 +263,22 @@ pub fn tab(
             });
         }),
         Tab::Ssh => card(ui, None, |ui| {
-            if flag(ui, v, o::SSH_ENABLED, &t("ConnectionForm_SshEnabled")) {
+            if flag(ui, v, o::SSH_ENABLED, t("ConnectionForm_SshEnabled")) {
                 text(
                     ui,
                     v,
                     o::SSH_HOST,
-                    &t("ConnectionForm_Host"),
+                    t("ConnectionForm_Host"),
                     false,
                     "bastion.example.com",
                 );
-                text(ui, v, o::SSH_PORT, &t("ConnectionForm_Port"), false, "22");
-                text(ui, v, o::SSH_USER, &t("ConnectionForm_User"), false, "");
+                text(ui, v, o::SSH_PORT, t("ConnectionForm_Port"), false, "22");
+                text(ui, v, o::SSH_USER, t("ConnectionForm_User"), false, "");
                 let auth = SshAuth::parse(get(v, o::SSH_AUTH));
                 if let Some(a) = combo(
                     ui,
                     "cf_ssh_auth",
-                    &t("ConnectionForm_Auth"),
+                    t("ConnectionForm_Auth"),
                     &SshAuth::ALL,
                     auth,
                     SshAuth::key,
@@ -290,7 +290,7 @@ pub fn tab(
                         ui,
                         v,
                         o::SSH_PASSWORD,
-                        &t("ConnectionForm_Password"),
+                        t("ConnectionForm_Password"),
                         true,
                         "",
                     ),
@@ -299,7 +299,7 @@ pub fn tab(
                             ui,
                             v,
                             o::SSH_KEY_FILE,
-                            &t("ConnectionForm_KeyFile"),
+                            t("ConnectionForm_KeyFile"),
                             false,
                             "~/.ssh/id_ed25519",
                         );
@@ -307,7 +307,7 @@ pub fn tab(
                             ui,
                             v,
                             o::SSH_KEY_PASSPHRASE,
-                            &t("ConnectionForm_KeyPassphrase"),
+                            t("ConnectionForm_KeyPassphrase"),
                             true,
                             "",
                         );
@@ -318,7 +318,7 @@ pub fn tab(
                     ui,
                     v,
                     o::SSH_JUMP_HOST,
-                    &t("ConnectionForm_JumpHost"),
+                    t("ConnectionForm_JumpHost"),
                     false,
                     "user@jump:22",
                 );
@@ -326,7 +326,7 @@ pub fn tab(
                     ui,
                     v,
                     o::SSH_KEEP_ALIVE,
-                    &t("ConnectionForm_SshKeepAlive"),
+                    t("ConnectionForm_SshKeepAlive"),
                     false,
                     "30",
                 );
@@ -341,26 +341,26 @@ pub fn tab(
                         if s { "Strict" } else { "AcceptNew" }.into(),
                     );
                 }
-                flag(ui, v, o::SSH_USE_CONFIG, &t("ConnectionForm_UseSshConfig"));
+                flag(ui, v, o::SSH_USE_CONFIG, t("ConnectionForm_UseSshConfig"));
             }
         }),
         Tab::Proxy => card(ui, None, |ui| {
-            if flag(ui, v, o::PROXY_ENABLED, &t("ConnectionForm_ProxyEnabled")) {
-                text(ui, v, o::PROXY_HOST, &t("ConnectionForm_Host"), false, "");
+            if flag(ui, v, o::PROXY_ENABLED, t("ConnectionForm_ProxyEnabled")) {
+                text(ui, v, o::PROXY_HOST, t("ConnectionForm_Host"), false, "");
                 text(
                     ui,
                     v,
                     o::PROXY_PORT,
-                    &t("ConnectionForm_Port"),
+                    t("ConnectionForm_Port"),
                     false,
                     "1080",
                 );
-                text(ui, v, o::PROXY_USER, &t("ConnectionForm_User"), false, "");
+                text(ui, v, o::PROXY_USER, t("ConnectionForm_User"), false, "");
                 text(
                     ui,
                     v,
                     o::PROXY_PASSWORD,
-                    &t("ConnectionForm_Password"),
+                    t("ConnectionForm_Password"),
                     true,
                     "",
                 );
@@ -371,7 +371,7 @@ pub fn tab(
                 ui,
                 v,
                 o::SSL_CA_FILE,
-                &t("ConnectionForm_CaFile"),
+                t("ConnectionForm_CaFile"),
                 false,
                 "ca.pem",
             );
@@ -380,7 +380,7 @@ pub fn tab(
                 ui,
                 v,
                 o::SSL_CERT_FILE,
-                &t("ConnectionForm_CertFile"),
+                t("ConnectionForm_CertFile"),
                 false,
                 if sql_server {
                     "client.pem / client.pfx"
@@ -392,7 +392,7 @@ pub fn tab(
                 ui,
                 v,
                 o::SSL_KEY_FILE,
-                &t("ConnectionForm_KeyFile"),
+                t("ConnectionForm_KeyFile"),
                 false,
                 "client.key",
             );
@@ -400,7 +400,7 @@ pub fn tab(
                 ui,
                 v,
                 o::SSL_KEY_PASSWORD,
-                &t("ConnectionForm_KeyPassphrase"),
+                t("ConnectionForm_KeyPassphrase"),
                 true,
                 "",
             );
@@ -410,7 +410,7 @@ pub fn tab(
                     ui,
                     v,
                     o::SSL_SERVER_FINGERPRINT,
-                    &t("ConnectionForm_ServerFingerprint"),
+                    t("ConnectionForm_ServerFingerprint"),
                     false,
                     "AB:CD:…",
                 );
@@ -430,7 +430,7 @@ pub fn tab(
                 v,
                 o::DEFAULT_SCHEMA,
                 // SQL Server has no session default schema: the option is the database `USE`d.
-                &t(if provider == Some("sqlserver") {
+                t(if provider == Some("sqlserver") {
                     "ConnectionForm_DefaultDatabase"
                 } else {
                     "ConnectionForm_DefaultSchema"
@@ -447,7 +447,7 @@ pub fn tab(
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
                 ),
-                &t("ConnectionForm_StartupSql"),
+                t("ConnectionForm_StartupSql"),
             )
             .changed()
             {
@@ -457,7 +457,7 @@ pub fn tab(
                 ui,
                 v,
                 o::KEEP_ALIVE_SECONDS,
-                &t("ConnectionForm_KeepAlive"),
+                t("ConnectionForm_KeepAlive"),
                 false,
                 "0",
             );
@@ -465,7 +465,7 @@ pub fn tab(
             if let Some(r) = combo(
                 ui,
                 "cf_reconnect",
-                &t("ConnectionForm_Reconnect"),
+                t("ConnectionForm_Reconnect"),
                 &ReconnectPolicy::ALL,
                 ReconnectPolicy::of(&d),
                 ReconnectPolicy::key,
@@ -475,7 +475,7 @@ pub fn tab(
             if let Some(s) = combo(
                 ui,
                 "cf_pwsrc",
-                &t("ConnectionForm_PasswordSource"),
+                t("ConnectionForm_PasswordSource"),
                 &PasswordSource::ALL,
                 PasswordSource::of(&d),
                 PasswordSource::key,
@@ -487,7 +487,7 @@ pub fn tab(
                     ui,
                     v,
                     o::PASSWORD_COMMAND,
-                    &t("ConnectionForm_PasswordCommand"),
+                    t("ConnectionForm_PasswordCommand"),
                     false,
                     "pass show db/prod",
                 );
@@ -501,7 +501,7 @@ pub fn tab(
                 c.map_or_else(|| t("ConnectionForm_Inherit"), |c| t(c.key()))
             };
             ui.horizontal(|ui| {
-                field_label(ui, &t("ConnectionForm_Confirm"));
+                field_label(ui, t("ConnectionForm_Confirm"));
                 let named = egui::ComboBox::from_id_salt("cf_safety_confirm")
                     .selected_text(name(current))
                     .show_ui(ui, |ui| {
@@ -518,32 +518,32 @@ pub fn tab(
                             }
                         }
                     });
-                crate::widgets::name_combo(&named.response, &t("ConnectionForm_Confirm"));
+                crate::widgets::name_combo(&named.response, t("ConnectionForm_Confirm"));
             });
-            tri(ui, v, o::SAFETY_CONFIRM_GRID, &t("Settings_ConfirmGrid"));
-            tri(ui, v, o::SAFETY_AUTO_COMMIT, &t("Settings_AutoCommit"));
+            tri(ui, v, o::SAFETY_CONFIRM_GRID, t("Settings_ConfirmGrid"));
+            tri(ui, v, o::SAFETY_AUTO_COMMIT, t("Settings_AutoCommit"));
             text(
                 ui,
                 v,
                 o::SAFETY_IDLE_TX,
-                &t("Settings_IdleTransaction"),
+                t("Settings_IdleTransaction"),
                 false,
                 "",
             );
-            tri(ui, v, o::SAFETY_BLOCK_DATA, &t("Settings_BlockData"));
+            tri(ui, v, o::SAFETY_BLOCK_DATA, t("Settings_BlockData"));
             tri(
                 ui,
                 v,
                 o::SAFETY_BLOCK_STRUCTURE,
-                &t("Settings_BlockStructure"),
+                t("Settings_BlockStructure"),
             );
-            tri(ui, v, o::SAFETY_BLOCK_SCRIPTS, &t("Settings_BlockScripts"));
-            tri(ui, v, o::SAFETY_BLOCK_IMPORT, &t("Settings_BlockImport"));
+            tri(ui, v, o::SAFETY_BLOCK_SCRIPTS, t("Settings_BlockScripts"));
+            tri(ui, v, o::SAFETY_BLOCK_IMPORT, t("Settings_BlockImport"));
             tri(
                 ui,
                 v,
                 o::SAFETY_DETECT_CONCURRENT,
-                &t("Settings_DetectConcurrent"),
+                t("Settings_DetectConcurrent"),
             );
         }),
     }

@@ -207,7 +207,7 @@ impl ConnectionEditor {
             });
         match target {
             Some(target) => format!("{engine} · {target}"),
-            None => engine,
+            None => engine.to_string(),
         }
     }
 
@@ -320,7 +320,8 @@ impl ConnectionEditor {
                         "Connection_TestSucceeded",
                         &[&info.product_name, &info.server_version],
                     );
-                    self.status = Status::Succeeded(t("Connection_TestSucceededTitle"), message);
+                    self.status =
+                        Status::Succeeded(t("Connection_TestSucceededTitle").to_string(), message);
                     state.notify(
                         gogosql_abstractions::Notification::new(
                             "Connection_TestSucceededTitle",
@@ -341,7 +342,7 @@ impl ConnectionEditor {
                         gogosql_abstractions::CorrelationId::new(),
                     );
                     self.status = Status::Failed(
-                        t("Connection_Failed"),
+                        t("Connection_Failed").to_string(),
                         crate::results::cards::error_text(&detail),
                     );
                 }
@@ -375,7 +376,7 @@ impl ConnectionEditor {
                         gogosql_abstractions::CorrelationId::new(),
                     );
                     self.status = Status::Failed(
-                        t("Connection_Failed"),
+                        t("Connection_Failed").to_string(),
                         crate::results::cards::error_text(&detail),
                     );
                 }
@@ -397,7 +398,7 @@ impl ConnectionEditor {
         let label = if parameter.is_required {
             format!("{} *", t(parameter.display_name_key))
         } else {
-            t(parameter.display_name_key)
+            t(parameter.display_name_key).to_string()
         };
         let value = self.values.entry(parameter.name.to_string()).or_default();
         match parameter.kind {
@@ -421,7 +422,7 @@ impl ConnectionEditor {
                                 .iter()
                                 .position(|a| *a == v)
                                 .and_then(|i| parameter.allowed_value_keys.get(i))
-                                .map(|k| t(k))
+                                .map(|k| t(k).to_string())
                                 .unwrap_or_else(|| v.to_string())
                         };
                         let current = caption(value);
@@ -454,15 +455,14 @@ impl ConnectionEditor {
                                 ),
                                 &label,
                             );
-                            browse =
-                                widgets::button(ui, Some(icons::OPEN), &t("Connection_Browse"))
-                                    .clicked();
+                            browse = widgets::button(ui, Some(icons::OPEN), t("Connection_Browse"))
+                                .clicked();
                         });
                         if browse && self.browse.is_none() {
                             let dialog = file_dialogs::open_file(
                                 ui.ctx(),
                                 DialogPurpose::Other(parameter.name.to_string()),
-                                t(parameter.display_name_key),
+                                t(parameter.display_name_key).to_string(),
                                 Vec::new(),
                             );
                             self.browse = Some((parameter.name.to_string(), dialog));
@@ -527,7 +527,7 @@ impl ConnectionEditor {
                         .desired_width(f32::INFINITY)
                         .margin(egui::Margin::symmetric(8, 5)),
                 ),
-                &t("Connection_Name"),
+                t("Connection_Name"),
             );
             widgets::hint(ui, t("Hint_Connection_Name"));
         });
@@ -623,7 +623,7 @@ impl ConnectionEditor {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Connection_Engine"));
+            crate::widgets::name_combo(&named.response, t("Connection_Engine"));
         })
         .response
         .on_hover_text(t("Info_Connection_Engine"));
@@ -646,7 +646,7 @@ impl ConnectionEditor {
                 ui,
                 self.tab == tab,
                 tab.icon(),
-                &t(tab.title_key()),
+                t(tab.title_key()),
                 dot,
                 false,
             );
@@ -678,13 +678,8 @@ impl ConnectionEditor {
     fn footer(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
-        if widgets::button_enabled(
-            ui,
-            !self.busy(),
-            Some(icons::CONNECT),
-            &t("Connection_Test"),
-        )
-        .clicked()
+        if widgets::button_enabled(ui, !self.busy(), Some(icons::CONNECT), t("Connection_Test"))
+            .clicked()
         {
             self.start_test(state);
         }
@@ -736,11 +731,11 @@ impl ConnectionEditor {
                     self.tab = Tab::General;
                 }
             }
-            if widgets::button(ui, None, &t("Common_Cancel")).clicked() && self.cancel(state) {
+            if widgets::button(ui, None, t("Common_Cancel")).clicked() && self.cancel(state) {
                 result = OverlayResult::Close;
             }
             if self.is_edit
-                && widgets::button_enabled(ui, !self.busy(), Some(icons::SAVE), &t("Common_Save"))
+                && widgets::button_enabled(ui, !self.busy(), Some(icons::SAVE), t("Common_Save"))
                     .clicked()
             {
                 if self.validate()
@@ -814,7 +809,7 @@ fn environment_picker(ui: &mut Ui, current: &mut ConnectionEnvironment) {
             .rect_filled(r, egui::CornerRadius::same(6), fill);
         let label = t(env.key());
         let font = egui::FontId::new(13.0, theme::semibold_family());
-        let galley = ui.painter().layout_no_wrap(label, font, fg);
+        let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
         let dot = 8.0;
         let total = dot + 8.0 + galley.size().x;
         let x = r.center().x - total / 2.0;

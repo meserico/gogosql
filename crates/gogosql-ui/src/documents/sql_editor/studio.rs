@@ -1,4 +1,4 @@
-//! The SQL editor's workbench features (parity plan phase 2): script parameters with a values
+//! The SQL editor's workbench features: script parameters with a values
 //! window, run options (stop on error, commit every N), result titles / chart comments /
 //! `/*csv*/` hints, run in a new tab, the current statement underlined, error diagnostics,
 //! templates and saved-query keywords, hover cards and Ctrl+click, `*` expansion and JOIN
@@ -110,6 +110,7 @@ pub(crate) fn node_kind_label(kind: MetadataNodeKind) -> String {
         MetadataNodeKind::Role => "NodeKind_Role",
         MetadataNodeKind::Job => "NodeKind_Job",
     })
+    .to_string()
 }
 
 /// What [`SqlEditorDocument::prepare_run`] hands to the runner.
@@ -875,7 +876,7 @@ impl SqlEditorDocument {
                                         ui.selectable_value(kind, k, label);
                                     }
                                 });
-                            crate::widgets::name_combo(&named.response, &t("A11y_ParamKind"));
+                            crate::widgets::name_combo(&named.response, t("A11y_ParamKind"));
                             ui.end_row();
                         }
                     });
@@ -2001,7 +2002,7 @@ impl SqlEditorDocument {
             widgets::soft_badge(ui, "SQLCMD", p.accent);
         }
         if self.studio.owns_session {
-            widgets::soft_badge(ui, &t("Editor_Dedicated"), p.accent)
+            widgets::soft_badge(ui, t("Editor_Dedicated"), p.accent)
                 .on_hover_text(t("Editor_DedicatedTip"));
         } else if self.studio.dedicated.is_some() {
             widgets::indeterminate_bar(ui, 40.0, 4.0);
@@ -2028,9 +2029,9 @@ impl SqlEditorDocument {
 
 fn kind_label(kind: &ParameterKind) -> String {
     match kind {
-        ParameterKind::Text => t("Params_Text"),
-        ParameterKind::Number => t("Params_Number"),
-        ParameterKind::Raw => t("Params_Raw"),
+        ParameterKind::Text => t("Params_Text").to_string(),
+        ParameterKind::Number => t("Params_Number").to_string(),
+        ParameterKind::Raw => t("Params_Raw").to_string(),
         ParameterKind::Null => "NULL".into(),
     }
 }

@@ -202,17 +202,17 @@ impl ActivityMonitorDocument {
     /// Why the selected session cannot be ended, if it cannot.
     fn kill_blocked(&self) -> Option<String> {
         if self.session.descriptor().is_read_only {
-            return Some(t("Activity_ReadOnly"));
+            return Some(t("Activity_ReadOnly").to_string());
         }
         if !matches!(self.view, MonitorView::Sessions | MonitorView::Locks) {
-            return Some(t("Activity_KillOnlySessions"));
+            return Some(t("Activity_KillOnlySessions").to_string());
         }
         let selected = self.selected.as_deref()?;
         self.session
             .provider()
             .kill_session_sql(selected)
             .is_none()
-            .then(|| t("Activity_KillUnsupported"))
+            .then(|| t("Activity_KillUnsupported").to_string())
     }
 
     fn read(&mut self, state: &AppState) {
@@ -375,7 +375,7 @@ impl Document for ActivityMonitorDocument {
                     }
                 }
                 Ok(None) if self.view != MonitorView::Sessions => {
-                    self.columns = vec![t("Admin_NotSupported")];
+                    self.columns = vec![t("Admin_NotSupported").to_string()];
                     self.rows.clear();
                 }
                 Ok(None) => self.unsupported = true,
@@ -453,13 +453,13 @@ impl Document for ActivityMonitorDocument {
             widgets::combo(
                 ui,
                 ("activity_interval", self.id),
-                &t("A11y_RefreshInterval"),
+                t("A11y_RefreshInterval"),
                 &mut self.interval,
                 &INTERVALS,
                 120.0,
                 |s| {
                     if *s == 0 {
-                        t("Activity_Manual")
+                        t("Activity_Manual").to_string()
                     } else {
                         tf("Activity_Every", &[s])
                     }
@@ -469,7 +469,7 @@ impl Document for ActivityMonitorDocument {
                 ui,
                 self.loading.is_none(),
                 Some(icons::REFRESH),
-                &t("Activity_RefreshNow"),
+                t("Activity_RefreshNow"),
             )
             .clicked()
             {
@@ -482,7 +482,7 @@ impl Document for ActivityMonitorDocument {
                 return;
             }
             widgets::toolbar_separator(ui);
-            widgets::search_field(ui, &mut self.filter, &t("Activity_Filter"), 200.0);
+            widgets::search_field(ui, &mut self.filter, t("Activity_Filter"), 200.0);
             let blocked = self.kill_blocked();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let can_kill =

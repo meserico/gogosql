@@ -1,4 +1,4 @@
-//! The workbench features of the parity plan (phases 1, 10, 11 and 12): connection options and
+//! The workbench features: connection options and
 //! safety, preferences and appearance, work sessions, Open Anything, data and source search,
 //! bookmarks, local history, the lock screen and the optional assistant.
 //!

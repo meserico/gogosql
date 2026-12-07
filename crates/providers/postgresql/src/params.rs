@@ -1,5 +1,5 @@
 //! Named parameters. The rest of the application writes a placeholder as `@name` (the dialect's
-//! `parameter_reference`), as Npgsql accepted; the wire protocol knows only `$n`, so the names are
+//! `parameter_reference`); the wire protocol knows only `$n`, so the names are
 //! rewritten here, outside strings, quoted identifiers, comments and dollar-quoted bodies, as
 //! the shared tokenizer places them with PostgreSQL's rules.
 

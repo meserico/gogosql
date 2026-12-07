@@ -95,16 +95,58 @@ pub fn is_secret_name(name: &str) -> bool {
     .any(|w| lower.contains(w))
 }
 
+/// A `key=value;` connection string with the value of every secret key (`PWD`, `Password`,
+/// `*Secret*`, `*Token*`…) replaced by [`MASKED`]. A value quoted in braces (`{a;b}`) is kept
+/// whole. Borrows the text when there is nothing to mask.
+pub fn mask_connection_string(text: &str) -> std::borrow::Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut rest = 0;
+    while rest < text.len() {
+        let segment = &text[rest..];
+        let Some(eq) = segment.find('=') else { break };
+        let key = segment[..eq].trim();
+        let value_start = rest + eq + 1;
+        let value = &text[value_start..];
+        let value_len = if value.trim_start().starts_with('{') {
+            value.find('}').map_or(value.len(), |close| {
+                close
+                    + 1
+                    + value[close + 1..]
+                        .find(';')
+                        .unwrap_or(value.len() - close - 1)
+            })
+        } else {
+            value.find(';').unwrap_or(value.len())
+        };
+        let value_end = value_start + value_len;
+        if is_secret_name(key) && !text[value_start..value_end].trim().is_empty() {
+            out.push_str(&text[copied..value_start]);
+            out.push_str(MASKED);
+            copied = value_end;
+        }
+        rest = (value_end + 1).min(text.len());
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    std::borrow::Cow::Owned(out)
+}
+
 impl std::fmt::Debug for ConnectionDescriptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let parameters: BTreeMap<&str, &str> = self
+        // A connection string (the ODBC provider's) carries its password inside the text.
+        let parameters: BTreeMap<&str, std::borrow::Cow<'_, str>> = self
             .parameters
             .iter()
             .map(|(k, v)| {
                 let shown = if is_secret_name(k) && !v.is_empty() {
-                    MASKED
+                    std::borrow::Cow::Borrowed(MASKED)
+                } else if k.to_ascii_lowercase().contains("connectionstring") {
+                    mask_connection_string(v)
                 } else {
-                    v.as_str()
+                    std::borrow::Cow::Borrowed(v.as_str())
                 };
                 (k.as_str(), shown)
             })
@@ -308,6 +350,10 @@ mod debug_tests {
         parameters.insert("Password".to_string(), "hunter2".to_string());
         parameters.insert("SshKeyPassphrase".to_string(), "pp".to_string());
         parameters.insert("Host".to_string(), "db".to_string());
+        parameters.insert(
+            "ConnectionString".to_string(),
+            "DSN=dev;UID=sa;PWD={s3;cr}t};Token=abc;Server=db2".to_string(),
+        );
         let d = ConnectionDescriptor {
             id: uuid::Uuid::nil(),
             display_name: "x".into(),
@@ -322,5 +368,26 @@ mod debug_tests {
             "{text}"
         );
         assert!(text.contains("db"));
+        assert!(
+            !text.contains("s3") && !text.contains("abc") && text.contains("Server=db2"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn connection_strings_mask_only_secrets() {
+        assert_eq!(
+            mask_connection_string("DSN=x;Pwd=p;UID=u"),
+            "DSN=x;Pwd=***;UID=u"
+        );
+        assert_eq!(
+            mask_connection_string("Password={a;b};Host=h"),
+            "Password=***;Host=h"
+        );
+        assert!(matches!(
+            mask_connection_string("DSN=x;UID=u"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(mask_connection_string("PWD=;x"), "PWD=;x");
     }
 }

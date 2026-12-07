@@ -9,10 +9,13 @@
 use crate::util::{flag, int, text};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ConnectionDescriptor, DetailProperty, DetailTable,
-    ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
+    ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexDefinition, MetadataNode,
     MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, TableDefinition, Value,
 };
-use gogosql_data::information_schema::direction_of;
+use gogosql_data::information_schema::{
+    DeclaredType, ForeignKeyRow, IndexRow, direction_of, format_declared_type, group_foreign_keys,
+    group_indexes,
+};
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
 
@@ -238,7 +241,8 @@ impl SqlServerCatalog {
         let mut columns: Vec<ColumnDefinition> = rows
             .iter()
             .map(|r| {
-                let mut c = ColumnDefinition::new(col(r, 0), format_declared_type(r));
+                let mut c =
+                    ColumnDefinition::new(col(r, 0), sql_server_declared_type(&declared_type(r)));
                 c.original_name = Some(c.name.clone());
                 c.is_nullable = col(r, 2).eq_ignore_ascii_case("YES");
                 c.default_expression = text(r.get(3));
@@ -321,16 +325,14 @@ impl SqlServerCatalog {
              ORDER BY fk.name, fkc.constraint_column_id",
             &[("@p0".into(), s(schema)), ("@p1".into(), s(name))],
         )?;
-        Ok(group_foreign_keys(rows.iter().map(|r| {
-            (
-                col(r, 0),
-                col(r, 1),
-                text(r.get(2)),
-                col(r, 3),
-                col(r, 4),
-                action(int(r.get(5))),
-                action(int(r.get(6))),
-            )
+        Ok(group_foreign_keys(rows.iter().map(|r| ForeignKeyRow {
+            name: col(r, 0),
+            column: col(r, 1),
+            referenced_schema: text(r.get(2)),
+            referenced_table: col(r, 3),
+            referenced_column: col(r, 4),
+            on_delete: action(int(r.get(5))),
+            on_update: action(int(r.get(6))),
         })))
     }
 
@@ -353,8 +355,11 @@ impl SqlServerCatalog {
              ORDER BY i.name, ic.key_ordinal",
             &[("@p0".into(), s(schema)), ("@p1".into(), s(name))],
         )?;
-        Ok(group_indexes(rows.iter().map(|r| {
-            (col(r, 0), flag(r.get(1)), col(r, 2), flag(r.get(3)))
+        Ok(group_indexes(rows.iter().map(|r| IndexRow {
+            index: col(r, 0),
+            is_unique: flag(r.get(1)),
+            column: col(r, 2),
+            is_descending: flag(r.get(3)),
         })))
     }
 
@@ -437,49 +442,37 @@ impl SqlServerCatalog {
     }
 }
 
-/// Spells a declared type the way SQL Server accepts it back. The row carries data_type,
-/// character_maximum_length, numeric_precision, numeric_scale and datetime_precision at ordinals
-/// 1 and 4 to 7.
-pub fn format_declared_type(row: &[Value]) -> String {
-    let type_name = text(row.get(1)).unwrap_or_else(|| "nvarchar".into());
+/// Spells a declared type the way SQL Server accepts it back: its own spellings first (an
+/// unbounded varchar, nvarchar or varbinary, reported as length -1, is `max`; the fractional
+/// precision of datetime2, time and datetimeoffset is part of the type), then the shared rules.
+pub fn sql_server_declared_type(declared: &DeclaredType) -> String {
+    let type_name = declared.data_type.as_deref().unwrap_or("nvarchar");
     let lower = type_name.to_ascii_lowercase();
-    let length = int(row.get(4));
-
-    // SQL Server reports an unbounded varchar, nvarchar or varbinary as length -1; its own word
-    // for that is max.
     if matches!(lower.as_str(), "varchar" | "nvarchar" | "varbinary")
-        && length.is_some_and(|l| l < 0)
+        && declared.character_maximum_length.is_some_and(|l| l < 0)
     {
         return format!("{type_name}(max)");
     }
-    // The fractional precision of these three is part of the type; without it a datetime2(3)
-    // was scripted, and redesigned, as datetime2, which is datetime2(7).
+    // Without it a datetime2(3) was scripted, and redesigned, as datetime2, which is datetime2(7).
     if matches!(lower.as_str(), "datetime2" | "time" | "datetimeoffset")
-        && let Some(precision) = int(row.get(7))
+        && let Some(precision) = declared.datetime_precision
     {
         return format!("{type_name}({precision})");
     }
-    // The standard rules: a length only for the types that take one (SQL Server reports one for
-    // xml, text and image too, which no engine accepts back), precision and scale for decimals.
-    if type_name.contains('(') {
-        return type_name;
+    format_declared_type(declared)
+}
+
+/// The declared type of an `information_schema.columns` row carrying data_type,
+/// character_maximum_length, numeric_precision, numeric_scale and datetime_precision at ordinals
+/// 1 and 4 to 7.
+fn declared_type(row: &[Value]) -> DeclaredType {
+    DeclaredType {
+        data_type: Some(text(row.get(1)).unwrap_or_else(|| "nvarchar".into())),
+        character_maximum_length: int(row.get(4)),
+        numeric_precision: int(row.get(5)),
+        numeric_scale: int(row.get(6)),
+        datetime_precision: int(row.get(7)),
     }
-    let takes_length = lower.contains("char")
-        || lower.contains("binary")
-        || matches!(lower.as_str(), "bit varying" | "varbit");
-    if takes_length && let Some(length) = length {
-        return if length < 0 {
-            type_name
-        } else {
-            format!("{type_name}({length})")
-        };
-    }
-    if (lower.contains("decimal") || lower.contains("numeric"))
-        && let Some(precision) = int(row.get(5))
-    {
-        return format!("{type_name}({precision},{})", int(row.get(6)).unwrap_or(0));
-    }
-    type_name
 }
 
 /// The number SQL Server records a referential action as.
@@ -490,65 +483,6 @@ pub fn action(code: Option<i64>) -> ForeignKeyAction {
         Some(3) => ForeignKeyAction::SetDefault,
         _ => ForeignKeyAction::NoAction,
     }
-}
-
-type ForeignKeyRow = (
-    String,
-    String,
-    Option<String>,
-    String,
-    String,
-    ForeignKeyAction,
-    ForeignKeyAction,
-);
-
-/// Groups one row per column into one key per constraint name, keeping the first-seen order.
-pub fn group_foreign_keys(rows: impl Iterator<Item = ForeignKeyRow>) -> Vec<ForeignKeyDefinition> {
-    let mut keys: Vec<ForeignKeyDefinition> = Vec::new();
-    for (name, column, ref_schema, ref_table, ref_column, on_delete, on_update) in rows {
-        match keys.iter_mut().find(|k| k.name == name) {
-            Some(key) => {
-                key.columns.push(column);
-                key.referenced_columns.push(ref_column);
-            }
-            None => keys.push(ForeignKeyDefinition {
-                original_name: Some(name.clone()),
-                name,
-                columns: vec![column],
-                referenced_schema: ref_schema,
-                referenced_table: ref_table,
-                referenced_columns: vec![ref_column],
-                on_delete,
-                on_update,
-            }),
-        }
-    }
-    keys
-}
-
-/// Groups one row per column into one index per name.
-pub fn group_indexes(
-    rows: impl Iterator<Item = (String, bool, String, bool)>,
-) -> Vec<IndexDefinition> {
-    let mut indexes: Vec<IndexDefinition> = Vec::new();
-    for (name, unique, column, descending) in rows {
-        let column = IndexColumn {
-            name: column,
-            is_descending: descending,
-        };
-        match indexes.iter_mut().find(|i| i.name == name) {
-            Some(index) => index.columns.push(column),
-            None => indexes.push(IndexDefinition {
-                // Loaded from the table, so editing the name is a rename rather than a drop of
-                // the index and a new one beside it.
-                original_name: Some(name.clone()),
-                name,
-                is_unique: unique,
-                columns: vec![column],
-            }),
-        }
-    }
-    indexes
 }
 
 impl CatalogReader for SqlServerCatalog {
@@ -842,59 +776,34 @@ mod tests {
     #[test]
     fn declared_types_are_spelled_as_sql_server_reads_them() {
         assert_eq!(
-            format_declared_type(&row("nvarchar", Some(-1), None, None, None)),
+            sql_server_declared_type(&declared_type(&row("nvarchar", Some(-1), None, None, None))),
             "nvarchar(max)"
         );
         assert_eq!(
-            format_declared_type(&row("varchar", Some(50), None, None, None)),
+            sql_server_declared_type(&declared_type(&row("varchar", Some(50), None, None, None))),
             "varchar(50)"
         );
         assert_eq!(
-            format_declared_type(&row("datetime2", None, None, None, Some(3))),
+            sql_server_declared_type(&declared_type(&row("datetime2", None, None, None, Some(3)))),
             "datetime2(3)"
         );
         assert_eq!(
-            format_declared_type(&row("decimal", None, Some(18), Some(2), None)),
+            sql_server_declared_type(&declared_type(&row(
+                "decimal",
+                None,
+                Some(18),
+                Some(2),
+                None
+            ))),
             "decimal(18,2)"
         );
         assert_eq!(
-            format_declared_type(&row("xml", Some(-1), None, None, None)),
+            sql_server_declared_type(&declared_type(&row("xml", Some(-1), None, None, None))),
             "xml"
         );
         assert_eq!(
-            format_declared_type(&row("int", None, Some(10), Some(0), None)),
+            sql_server_declared_type(&declared_type(&row("int", None, Some(10), Some(0), None))),
             "int"
         );
-    }
-
-    #[test]
-    fn foreign_key_rows_group_by_constraint() {
-        let keys = group_foreign_keys(
-            vec![
-                (
-                    "fk".to_string(),
-                    "a".to_string(),
-                    Some("dbo".to_string()),
-                    "t".to_string(),
-                    "x".to_string(),
-                    action(Some(1)),
-                    action(None),
-                ),
-                (
-                    "fk".to_string(),
-                    "b".to_string(),
-                    Some("dbo".to_string()),
-                    "t".to_string(),
-                    "y".to_string(),
-                    action(Some(1)),
-                    action(None),
-                ),
-            ]
-            .into_iter(),
-        );
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].columns, vec!["a", "b"]);
-        assert_eq!(keys[0].referenced_columns, vec!["x", "y"]);
-        assert_eq!(keys[0].on_delete, ForeignKeyAction::Cascade);
     }
 }

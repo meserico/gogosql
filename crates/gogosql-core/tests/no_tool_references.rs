@@ -24,6 +24,8 @@ const FORBIDDEN: &[&str] = &[
     "csvhelper",
     "enum.tryparse",
     "microsoft.data.sqlite",
+    "npgsql",
+    "sqlclient",
     "datagrip",
     "dbeaver",
     "dbforge",

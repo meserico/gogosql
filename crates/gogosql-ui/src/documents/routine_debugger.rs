@@ -515,7 +515,7 @@ impl RoutineDebuggerDocument {
                     Err(std::sync::mpsc::TryRecvError::Empty) => None,
                     // The reading thread died without an answer: say so instead of spinning.
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        Some(Err(t("Debugger_DefinitionLost")))
+                        Some(Err(t("Debugger_DefinitionLost").to_string()))
                     }
                 };
                 if let Some(answer) = answer {
@@ -632,7 +632,7 @@ impl RoutineDebuggerDocument {
                 ui,
                 self.saved_lines.is_some(),
                 Some(icons::PLAY),
-                &t("Debugger_Start"),
+                t("Debugger_Start"),
             )
             .clicked()
             {
@@ -689,7 +689,7 @@ impl RoutineDebuggerDocument {
                 .on_hover_text(t("Debugger_EmulatedHint"));
             }
             widgets::toolbar_separator(ui);
-            if widgets::button_enabled(ui, paused, Some(icons::ARROW_DOWN), &t("Debugger_StepInto"))
+            if widgets::button_enabled(ui, paused, Some(icons::ARROW_DOWN), t("Debugger_StepInto"))
                 .on_hover_text(shortcut(&gestures::DEBUG_STEP_INTO))
                 .clicked()
             {
@@ -699,27 +699,27 @@ impl RoutineDebuggerDocument {
                 ui,
                 paused,
                 Some(egui_phosphor::regular::ARROW_ARC_RIGHT),
-                &t("Debugger_StepOver"),
+                t("Debugger_StepOver"),
             )
             .on_hover_text(shortcut(&gestures::DEBUG_STEP_OVER))
             .clicked()
             {
                 command = Some(DebuggerAction::StepOver);
             }
-            if widgets::button_enabled(ui, paused, Some(icons::PLAY), &t("Debugger_Continue"))
+            if widgets::button_enabled(ui, paused, Some(icons::PLAY), t("Debugger_Continue"))
                 .on_hover_text(shortcut(&gestures::DEBUG_CONTINUE))
                 .clicked()
             {
                 command = Some(DebuggerAction::Continue);
             }
-            if widgets::button_enabled(ui, live, Some(icons::STOP), &t("Debugger_Stop"))
+            if widgets::button_enabled(ui, live, Some(icons::STOP), t("Debugger_Stop"))
                 .on_hover_text(shortcut(&gestures::DEBUG_STOP))
                 .clicked()
             {
                 command = Some(DebuggerAction::Stop);
             }
             widgets::toolbar_separator(ui);
-            if widgets::button_enabled(ui, !live, Some(icons::REFRESH), &t("Debugger_Restart"))
+            if widgets::button_enabled(ui, !live, Some(icons::REFRESH), t("Debugger_Restart"))
                 .clicked()
             {
                 restart = true;
@@ -727,12 +727,12 @@ impl RoutineDebuggerDocument {
             widgets::toolbar_separator(ui);
             let p = Palette::of(ui.ctx());
             let (text, color) = match &self.snapshot.phase {
-                DebugPhase::Starting => (t("Debugger_Waiting"), p.muted),
-                DebugPhase::Running => (t("Debugger_Running"), p.accent),
+                DebugPhase::Starting => (t("Debugger_Waiting").to_string(), p.muted),
+                DebugPhase::Running => (t("Debugger_Running").to_string(), p.accent),
                 DebugPhase::Paused(l) => (tf("Debugger_PausedAt", &[&l.line]), p.warning),
-                DebugPhase::Finished => (t("Debugger_Finished"), p.success),
+                DebugPhase::Finished => (t("Debugger_Finished").to_string(), p.success),
                 DebugPhase::Failed(_) | DebugPhase::Unavailable { .. } => {
-                    (t("Debugger_Failed"), p.danger)
+                    (t("Debugger_Failed").to_string(), p.danger)
                 }
             };
             widgets::soft_badge(ui, &text, color);

@@ -180,7 +180,7 @@ pub fn routine_drop(node: &MetadataNode, qualified: &str) -> String {
 /// `pg_sequence`; older servers have no such catalogue (nor `AS type`), and keep the same values
 /// in the sequence relation itself, which `qualified` (quoted by the dialect) names.
 fn script_sequence(conn: &mut dyn DriverConnection, qualified: &str) -> GgsResult<Option<String>> {
-    let modern = crate::catalog::server_version(conn) >= 100_000;
+    let modern = crate::catalog::server_version(conn)? >= 100_000;
     let rows = if modern {
         query(
             conn,

@@ -269,7 +269,7 @@ pub fn invalid_operation(message: impl Into<String>) -> GgsError {
 
 /// Maps a format library's error into the application's.
 pub(crate) fn io_error(error: impl std::fmt::Display) -> GgsError {
-    GgsError::Io(error.to_string())
+    GgsError::io(error.to_string())
 }
 
 /// Reads an option as a single character; a tab cannot be typed into a text box, so it is written

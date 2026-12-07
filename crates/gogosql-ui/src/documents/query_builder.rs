@@ -46,8 +46,8 @@ impl SortDirection {
     fn label(self) -> String {
         match self {
             Self::None => "—".into(),
-            Self::Ascending => t("Enum_QuerySortDirection_Ascending"),
-            Self::Descending => t("Enum_QuerySortDirection_Descending"),
+            Self::Ascending => t("Enum_QuerySortDirection_Ascending").to_string(),
+            Self::Descending => t("Enum_QuerySortDirection_Descending").to_string(),
         }
     }
 }
@@ -614,7 +614,7 @@ impl QueryDesign {
     pub fn warnings(&self, query: &SelectQuery, dialect: &dyn gogosql_sql::Dialect) -> Vec<String> {
         let mut warnings = Vec::new();
         if query.joins.iter().any(|j| j.kind == JoinKind::Cross) {
-            warnings.push(t("Query_Warning_CrossJoin"));
+            warnings.push(t("Query_Warning_CrossJoin").to_string());
         }
         let semi: HashSet<&str> = query
             .joins
@@ -632,21 +632,21 @@ impl QueryDesign {
                 .any(|f| semi.contains(f.alias.as_str()))
             || query.sorts.iter().any(|s| semi.contains(s.alias.as_str()))
         {
-            warnings.push(t("Query_Warning_SemiJoinColumns"));
+            warnings.push(t("Query_Warning_SemiJoinColumns").to_string());
         }
         for part in &self.unions {
             match gogosql_sql::query_reader::read(&part.sql, dialect) {
                 Some(read) if read.query.from.is_some() && read.unsupported.is_empty() => {
                     let columns = read.query.projections.len();
                     if columns != query.projections.len() {
-                        warnings.push(t("Query_Warning_UnionColumns"));
+                        warnings.push(t("Query_Warning_UnionColumns").to_string());
                     }
                 }
-                _ => warnings.push(t("Query_Warning_UnionUnreadable")),
+                _ => warnings.push(t("Query_Warning_UnionUnreadable").to_string()),
             }
         }
         if !self.tables.is_empty() && self.outputs.is_empty() {
-            warnings.push(t("Query_Warning_NoColumns"));
+            warnings.push(t("Query_Warning_NoColumns").to_string());
         }
         if query
             .projections
@@ -674,7 +674,7 @@ impl QueryDesign {
             warnings.push(tf("Query_Warning_NoColumnList", &[&table.node.name]));
         }
         if !self.sort_priorities_valid() {
-            warnings.push(t("Query_Warning_SortPriority"));
+            warnings.push(t("Query_Warning_SortPriority").to_string());
         }
         warnings
     }
@@ -843,7 +843,7 @@ impl QueryBuilderDocument {
     fn start_load(&mut self, state: &AppState, sql: &str) {
         let Some(read) = gogosql_sql::query_reader::read(sql, self.session.dialect().as_ref())
         else {
-            self.load_notes = vec![t("Query_Load_NotSelect")];
+            self.load_notes = vec![t("Query_Load_NotSelect").to_string()];
             return;
         };
         let mut sources = Vec::new();
@@ -921,7 +921,7 @@ impl QueryBuilderDocument {
                 });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if widgets::button_enabled(ui, !text.trim().is_empty(), None, &t("Common_Ok"))
+                if widgets::button_enabled(ui, !text.trim().is_empty(), None, t("Common_Ok"))
                     .clicked()
                 {
                     done = Some(true);
@@ -984,7 +984,7 @@ impl QueryBuilderDocument {
                     changed |= widgets::combo(
                         ui,
                         ("qb_hv_or", index),
-                        &t("A11y_AndOr"),
+                        t("A11y_AndOr"),
                         &mut or,
                         &[false, true],
                         52.0,
@@ -997,17 +997,17 @@ impl QueryBuilderDocument {
                 changed |= widgets::combo(
                     ui,
                     ("qb_hv_agg", index),
-                    &t("A11y_Aggregate"),
+                    t("A11y_Aggregate"),
                     &mut row.aggregate,
                     aggregates,
                     90.0,
-                    |a| t(&a.key()),
+                    |a| t(a.key()).to_string(),
                 );
                 let mut selected = (row.alias.clone(), row.column.clone());
                 if widgets::combo(
                     ui,
                     ("qb_hv_col", index),
-                    &t("Detail_Column"),
+                    t("Detail_Column"),
                     &mut selected,
                     columns,
                     120.0,
@@ -1026,11 +1026,11 @@ impl QueryBuilderDocument {
                 changed |= widgets::combo(
                     ui,
                     ("qb_hv_op", index),
-                    &t("A11y_Operator"),
+                    t("A11y_Operator"),
                     &mut row.operator,
                     operators,
                     80.0,
-                    |o| t(&o.key()),
+                    |o| t(o.key()).to_string(),
                 );
                 changed |= ui
                     .add(egui::TextEdit::singleline(&mut row.value).desired_width(70.0))
@@ -1038,11 +1038,11 @@ impl QueryBuilderDocument {
                 changed |= widgets::combo(
                     ui,
                     ("qb_hv_kind", index),
-                    &t("A11y_ValueKind"),
+                    t("A11y_ValueKind"),
                     &mut row.value_kind,
                     &QueryValueKind::ALL,
                     80.0,
-                    |k| t(&k.key()),
+                    |k| t(k.key()).to_string(),
                 );
                 if ui
                     .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
@@ -1076,7 +1076,7 @@ impl QueryBuilderDocument {
                 changed |= widgets::combo(
                     ui,
                     ("qb_union_op", index),
-                    &t("A11y_SetOperator"),
+                    t("A11y_SetOperator"),
                     &mut part.operator,
                     &SetOperator::ALL,
                     110.0,
@@ -1127,7 +1127,7 @@ impl QueryBuilderDocument {
             EditorRequest {
                 session: Some(self.session.clone()),
                 sql: Some(sql),
-                title: Some(t("Query_Title")),
+                title: Some(t("Query_Title").to_string()),
                 run,
                 path: None,
             }
@@ -1163,7 +1163,7 @@ impl QueryBuilderDocument {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if widgets::button_enabled(ui, valid, None, &t("Common_Ok")).clicked() {
+                if widgets::button_enabled(ui, valid, None, t("Common_Ok")).clicked() {
                     done = Some(true);
                 }
                 if ui.button(t("Common_Cancel")).clicked() {
@@ -1193,7 +1193,7 @@ impl QueryBuilderDocument {
         widgets::search_field(
             ui,
             &mut self.filter,
-            &t("Query_TableFilter"),
+            t("Query_TableFilter"),
             ui.available_width(),
         );
         ui.add_space(4.0);
@@ -1568,26 +1568,23 @@ impl QueryBuilderDocument {
                                     egui::TextEdit::singleline(&mut output.output_alias),
                                 )
                                 .changed();
-                            changed |= widgets::name_checkbox(
-                                ui,
-                                &mut output.shown,
-                                &t("Query_Grid_Show"),
-                            )
-                            .changed();
+                            changed |=
+                                widgets::name_checkbox(ui, &mut output.shown, t("Query_Grid_Show"))
+                                    .changed();
                             changed |= widgets::combo(
                                 ui,
                                 ("qb_agg", index),
-                                &t("A11y_Aggregate"),
+                                t("A11y_Aggregate"),
                                 &mut output.aggregate,
                                 &AggregateFunction::ALL,
                                 120.0,
-                                |a| t(&a.key()),
+                                |a| t(a.key()).to_string(),
                             );
                             let mut sort = output.sort;
                             if widgets::combo(
                                 ui,
                                 ("qb_sort", index),
-                                &t("A11y_SortOrder"),
+                                t("A11y_SortOrder"),
                                 &mut sort,
                                 &SortDirection::ALL,
                                 110.0,
@@ -1607,18 +1604,18 @@ impl QueryBuilderDocument {
                                 changed |= widgets::name_checkbox(
                                     ui,
                                     &mut output.has_filter,
-                                    &t("Query_Grid_Operator"),
+                                    t("Query_Grid_Operator"),
                                 )
                                 .changed();
                                 // Choosing a comparison is how a user says they want to filter.
                                 if widgets::combo(
                                     ui,
                                     ("qb_op", index),
-                                    &t("A11y_Operator"),
+                                    t("A11y_Operator"),
                                     &mut output.operator,
                                     &FilterOperator::ALL,
                                     120.0,
-                                    |o| t(&o.key()),
+                                    |o| t(o.key()).to_string(),
                                 ) {
                                     output.has_filter = true;
                                     changed = true;
@@ -1642,14 +1639,14 @@ impl QueryBuilderDocument {
                             changed |= widgets::combo(
                                 ui,
                                 ("qb_kind", index),
-                                &t("A11y_ValueKind"),
+                                t("A11y_ValueKind"),
                                 &mut output.value_kind,
                                 &QueryValueKind::ALL,
                                 110.0,
-                                |k| t(&k.key()),
+                                |k| t(k.key()).to_string(),
                             );
                             changed |=
-                                widgets::name_checkbox(ui, &mut output.is_or, &t("Query_Grid_Or"))
+                                widgets::name_checkbox(ui, &mut output.is_or, t("Query_Grid_Or"))
                                     .changed();
                             ui.horizontal(|ui| {
                                 if ui
@@ -1714,11 +1711,11 @@ impl QueryBuilderDocument {
                 changed |= widgets::combo(
                     ui,
                     ("qb_join", index),
-                    &t("A11y_JoinKind"),
+                    t("A11y_JoinKind"),
                     &mut join.kind,
                     &JoinKind::OFFERED,
                     110.0,
-                    |k| t(k.key()),
+                    |k| t(k.key()).to_string(),
                 );
                 ui.label(
                     RichText::new(format!("{}.{}", join.right_alias, join.right_column))
@@ -1753,7 +1750,7 @@ impl Document for QueryBuilderDocument {
     }
 
     fn title(&self) -> String {
-        t("Query_Title")
+        t("Query_Title").to_string()
     }
 
     fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
@@ -1849,12 +1846,12 @@ impl Document for QueryBuilderDocument {
                     .changed();
             });
             widgets::toolbar_separator(ui);
-            if widgets::button(ui, Some(icons::CLEAR), &t("Query_Clear")).clicked() {
+            if widgets::button(ui, Some(icons::CLEAR), t("Query_Clear")).clicked() {
                 self.design.clear();
                 self.load_notes.clear();
                 changed = true;
             }
-            if widgets::button(ui, Some(icons::OPEN), &t("Query_LoadSql")).clicked() {
+            if widgets::button(ui, Some(icons::OPEN), t("Query_LoadSql")).clicked() {
                 self.load_sql = Some(self.sql.clone());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1873,13 +1870,13 @@ impl Document for QueryBuilderDocument {
                     ui,
                     has_sql,
                     Some(icons::NEW_QUERY),
-                    &t("Query_OpenInEditor"),
+                    t("Query_OpenInEditor"),
                 )
                 .clicked()
                 {
                     action = Some(1);
                 }
-                if widgets::button_enabled(ui, has_sql, Some(icons::VIEW), &t("Query_SaveAsView"))
+                if widgets::button_enabled(ui, has_sql, Some(icons::VIEW), t("Query_SaveAsView"))
                     .clicked()
                 {
                     action = Some(2);

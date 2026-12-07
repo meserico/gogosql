@@ -229,7 +229,7 @@ impl Overlay for ConnectionsIo {
                         .hint_text(t("Connections_Passphrase"))
                         .desired_width(f32::INFINITY),
                 ),
-                &crate::i18n::t("Connections_Passphrase"),
+                crate::i18n::t("Connections_Passphrase"),
             );
         }
         if let Some((ok, message)) = &self.message {
@@ -264,7 +264,7 @@ impl Overlay for ConnectionsIo {
                         file_dialogs::save_file(
                             ui.ctx(),
                             DialogPurpose::Other("connections".into()),
-                            t("Connections_Export"),
+                            t("Connections_Export").to_string(),
                             "connections.ggsconn".into(),
                             filters,
                         )
@@ -272,12 +272,12 @@ impl Overlay for ConnectionsIo {
                         file_dialogs::open_file(
                             ui.ctx(),
                             DialogPurpose::Other("connections".into()),
-                            t("Connections_Import"),
+                            t("Connections_Import").to_string(),
                             filters,
                         )
                     });
                 }
-                if widgets::button(ui, None, &t("Common_Close")).clicked() {
+                if widgets::button(ui, None, t("Common_Close")).clicked() {
                     result = OverlayResult::Close;
                 }
                 if self.working.is_some() {

@@ -412,7 +412,7 @@ impl LayoutStrategy for Unified {
                                     .hint_text(t("Explorer_NewFolder"))
                                     .desired_width((ui.available_width() - 70.0).max(80.0)),
                             ),
-                            &t("Explorer_NewFolder"),
+                            t("Explorer_NewFolder"),
                         );
                         r.request_focus();
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -635,7 +635,7 @@ impl LayoutStrategy for Selector {
             let label = current
                 .as_ref()
                 .map(|s| crate::workspace::connection_name(s.descriptor()))
-                .unwrap_or_else(|| t("Explorer_OpenConnection"));
+                .unwrap_or_else(|| t("Explorer_OpenConnection").to_string());
             let p = Palette::of(ui.ctx());
             let combo = egui::ComboBox::from_id_salt("explorer_selector")
                 .selected_text(format!("{}  {label}", icons::DATABASE))
@@ -674,7 +674,7 @@ impl LayoutStrategy for Selector {
                         }
                     }
                 });
-            crate::widgets::name_combo(&combo.response, &t("Explorer_ConnectionPicker"));
+            crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
         });
         single_tree(tool, ui, state, current);
     }
@@ -871,10 +871,14 @@ fn details(ui: &mut Ui, node: Option<&MetadataNode>) {
                         ui.label(v);
                         ui.end_row();
                     };
-                    row(ui, t("Detail_Name"), &node_caption(node));
-                    row(ui, t("Explorer_Kind"), &format!("{:?}", node.kind));
+                    row(ui, t("Detail_Name").to_string(), &node_caption(node));
+                    row(
+                        ui,
+                        t("Explorer_Kind").to_string(),
+                        &format!("{:?}", node.kind),
+                    );
                     if let Some(schema) = node.schema_name.as_deref().filter(|s| !s.is_empty()) {
-                        row(ui, t("Explorer_Schema"), schema);
+                        row(ui, t("Explorer_Schema").to_string(), schema);
                     }
                     if let Some(q) = &node.qualified_name {
                         row(ui, "SQL".into(), q);

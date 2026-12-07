@@ -6,7 +6,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The kind of value a column holds, the Rust stand-in for the CLR type of a result column.
+/// The kind of value a column holds, which decides how the grid shows, sorts and exports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum ValueKind {
     /// Anything the provider could not map more precisely; shown and written as text.

@@ -546,6 +546,34 @@ fn mcp_read_waits_for_an_implicit_transaction() {
     assert_ne!(names[0][0].as_deref(), Some("pending"));
 }
 
+/// Work done with `autocommit = 0` is pending: Commit sends COMMIT, closing rolls it back. The
+/// mode is set in a form the statements alone do not show (`:=`), so it is the server's
+/// `@@autocommit`, read after the batch, that tells the session.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn grid_edit_implicit_transaction_is_pending() {
+    let s = session();
+    let t = table(&s, "implicit_pending");
+    run(&s, "SET SESSION autocommit := 0");
+    assert!(s.in_transaction(), "the server's @@autocommit is read");
+    assert!(!s.has_pending_transaction());
+    run(&s, &format!("UPDATE {t} SET name = 'kept' WHERE id = 1"));
+    assert!(s.has_pending_transaction());
+    s.commit().expect("commit");
+    assert!(!s.has_pending_transaction());
+    run(&s, &format!("UPDATE {t} SET name = 'undone' WHERE id = 2"));
+    assert!(s.has_pending_transaction());
+    s.rollback().expect("rollback");
+    run(&s, "SET autocommit = 1");
+    assert!(!s.in_transaction());
+    let names = rows(
+        &s,
+        &format!("SELECT name FROM {t} WHERE id IN (1, 2) ORDER BY id"),
+    );
+    assert_eq!(names[0][0].as_deref(), Some("kept"));
+    assert_eq!(names[1][0].as_deref(), Some("two"));
+}
+
 #[test]
 #[ignore = "needs MySQL (scripts/integration-tests.py)"]
 fn table_designer_column_comment() {

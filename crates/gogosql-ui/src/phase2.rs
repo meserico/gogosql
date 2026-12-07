@@ -73,7 +73,7 @@ FROM table_name",
     let by_hand = AppCommand::NewQuery(EditorRequest {
         session: Some(session.clone()),
         sql: Some(statement),
-        title: Some(t("Editor_NewView")),
+        title: Some(t("Editor_NewView").to_string()),
         run: false,
         path: None,
     });
@@ -142,7 +142,7 @@ pub fn new_routine(
         vec![AppCommand::NewQuery(EditorRequest {
             session: Some(session.clone()),
             sql: Some(sql),
-            title: Some(t("Editor_NewRoutine")),
+            title: Some(t("Editor_NewRoutine").to_string()),
             run: false,
             path: None,
         })]

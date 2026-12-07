@@ -322,7 +322,7 @@ impl Overlay for ValueViewer {
         );
         let length = match self.value.as_ref() {
             Value::Bytes(b) => tf("Grid_ValueBytes", &[&b.len()]),
-            Value::Null => t("Results_NullValue"),
+            Value::Null => t("Results_NullValue").to_string(),
             Value::Text(_) => tf("Grid_ValueChars", &[&self.prepared.chars]),
             _ => tf("Grid_ValueChars", &[&self.prepared.text.chars().count()]),
         };
@@ -466,7 +466,7 @@ impl Overlay for ValueViewer {
         } else if self.mode == Mode::Tree
             && let Some(tree) = &self.prepared.tree
         {
-            widgets::search_field(ui, &mut self.tree_search, &t("Grid_ValueTreeSearch"), 240.0);
+            widgets::search_field(ui, &mut self.tree_search, t("Grid_ValueTreeSearch"), 240.0);
             let needle = self.tree_search.to_lowercase();
             if needle.is_empty() {
                 self.tree_matches = None;
@@ -513,11 +513,11 @@ impl Overlay for ValueViewer {
         }
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            if widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy")).clicked() {
+            if widgets::button(ui, Some(icons::COPY), t("Menu_Edit_Copy")).clicked() {
                 ui.ctx().copy_text(self.full_current());
             }
             if !self.value.is_null()
-                && widgets::button(ui, Some(icons::EXPORT), &t("Grid_SaveToFile")).clicked()
+                && widgets::button(ui, Some(icons::EXPORT), t("Grid_SaveToFile")).clicked()
             {
                 let ext = match self.value.as_ref() {
                     Value::Bytes(b) => super::grid_tools::sniff_extension(b),
@@ -526,7 +526,7 @@ impl Overlay for ValueViewer {
                 self.save_dialog = Some(file_dialogs::save_file(
                     ui.ctx(),
                     DialogPurpose::Other("value-save".into()),
-                    t("Grid_SaveToFile"),
+                    t("Grid_SaveToFile").to_string(),
                     format!("{}.{ext}", self.column),
                     Vec::new(),
                 ));
@@ -909,7 +909,7 @@ fn map_settings_ui(
                         ui.label(t(key));
                         let r = widgets::name_field(
                             ui.add(egui::TextEdit::singleline(value).desired_width(420.0)),
-                            &t(key),
+                            t(key),
                         );
                         edited |= r.changed();
                         save |= r.lost_focus();

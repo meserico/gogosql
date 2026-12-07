@@ -223,7 +223,7 @@ impl ResultGrid {
             None => had_edits,
         };
         if lost {
-            self.tools.message = Some(t("Grid_EditsNotKept"));
+            self.tools.message = Some(t("Grid_EditsNotKept").to_string());
         }
     }
 
@@ -1002,7 +1002,7 @@ impl ResultGrid {
                     self.filter.clear();
                     self.filter_edited = None;
                 }
-                let r = widgets::search_field(ui, &mut self.filter, &t("Results_Filter"), 220.0);
+                let r = widgets::search_field(ui, &mut self.filter, t("Results_Filter"), 220.0);
                 if r.changed() {
                     self.selection = None;
                     self.filter_edited = Some(std::time::Instant::now());
@@ -1536,7 +1536,7 @@ impl ResultGrid {
                                         ),
                                         (Value::Null, None) => (
                                             if ext.null_text.is_empty() {
-                                                t("Results_NullValue")
+                                                t("Results_NullValue").to_string()
                                             } else {
                                                 ext.null_text.clone()
                                             },

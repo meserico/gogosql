@@ -1483,7 +1483,7 @@ fn is_row_error(error: &GgsError) -> bool {
         return false;
     }
     match error {
-        GgsError::Cancelled | GgsError::Io(_) => false,
+        GgsError::Cancelled | GgsError::Io { .. } => false,
         GgsError::Database {
             sql_state: Some(state),
             ..

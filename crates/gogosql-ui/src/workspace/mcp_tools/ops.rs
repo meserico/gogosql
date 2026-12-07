@@ -661,7 +661,14 @@ fn edit_rows(c: &Ctx) -> Result<Json, String> {
         }));
     }
     c.approve_write(&s, &preview)?;
-    let done = writer::apply_with(&s, &result, &changes, options).map_err(|e| e.to_string())?;
+    // Within a timeout: a write waiting on a row lock must not hold the session for ever.
+    let cancel = gogosql_abstractions::CancellationToken::new();
+    let limits = writer::WriteLimits {
+        cancel: &cancel,
+        timeout_seconds: mcp_exec::COMMAND_TIMEOUT_SECONDS,
+    };
+    let done =
+        writer::apply_limited(&s, &result, &changes, options, limits).map_err(|e| e.to_string())?;
     Ok(json!({
         "applied": true,
         "affectedRows": done.affected_rows,

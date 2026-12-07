@@ -1,4 +1,4 @@
-//! Stores added with the parity plan: work sessions (tabs, connections and layout, unsaved text
+//! The workbench stores: work sessions (tabs, connections and layout, unsaved text
 //! included), bookmarks, the local history of `.sql` files, connection import/export (optionally
 //! encrypted) and the salted hash of the lock PIN.
 
@@ -88,6 +88,8 @@ pub struct Bookmark {
     pub created: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// The bookmarks. Keeps the file in memory after the first read, so it must be opened once per
+/// file in the process and shared (the interface hands its instance to the MCP tools).
 pub struct BookmarkStore {
     file: JsonFile,
     cache: Mutex<Option<Vec<Bookmark>>>,
@@ -215,7 +217,7 @@ fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
 
 fn random<const N: usize>() -> GgsResult<[u8; N]> {
     let mut bytes = [0u8; N];
-    getrandom::getrandom(&mut bytes).map_err(|e| GgsError::other(format!("No randomness: {e}")))?;
+    getrandom::getrandom(&mut bytes).map_err(crate::errors::no_randomness)?;
     Ok(bytes)
 }
 
@@ -226,10 +228,10 @@ pub fn encrypt_bytes(plain: &[u8], passphrase: &str) -> GgsResult<Vec<u8>> {
     let nonce = random::<12>()?;
     let key = derive_key(passphrase, &salt);
     let cipher =
-        aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| GgsError::other(e.to_string()))?;
+        aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(crate::errors::encryption_failed)?;
     let sealed = cipher
         .encrypt(aes_gcm::Nonce::from_slice(&nonce), plain)
-        .map_err(|_| GgsError::other("Encryption failed."))?;
+        .map_err(crate::errors::encryption_failed)?;
     let mut out = b"GGSENC1".to_vec();
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce);
@@ -247,7 +249,7 @@ pub fn decrypt_bytes(data: &[u8], passphrase: &str) -> GgsResult<Vec<u8>> {
     let (nonce, sealed) = rest.split_at(12);
     let key = derive_key(passphrase, salt);
     let cipher =
-        aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| GgsError::other(e.to_string()))?;
+        aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(crate::errors::encryption_failed)?;
     cipher
         .decrypt(aes_gcm::Nonce::from_slice(nonce), sealed)
         .map_err(|_| export_error(ExportError::WrongPassphrase, None))
@@ -309,7 +311,7 @@ pub fn export_connections(
         format: "gogosql-connections/1".into(),
         connections,
     })
-    .map_err(|e| GgsError::other(e.to_string()))?;
+    .map_err(crate::errors::serialize_failed)?;
     match passphrase.filter(|p| !p.is_empty()) {
         Some(p) => encrypt_bytes(&json, p),
         None => Ok(json),
@@ -385,13 +387,11 @@ pub fn import_connections(
 // ---- PIN ----------------------------------------------------------------------------------------------
 
 /// `salt$hex(sha256(salt + secret))`, iterated so a stolen settings file is slow to brute-force.
-pub fn salted_hash(secret: &str) -> String {
-    let salt: String = random::<8>()
-        .unwrap_or([7; 8])
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    format!("{salt}${}", hash_with(&salt, secret))
+/// Refused (`GGS-SEC-0003`) when the system gives no random bytes: a fixed salt would make
+/// every hash of the same PIN equal.
+pub fn salted_hash(secret: &str) -> GgsResult<String> {
+    let salt: String = random::<8>()?.iter().map(|b| format!("{b:02x}")).collect();
+    Ok(format!("{salt}${}", hash_with(&salt, secret)))
 }
 
 fn hash_with(salt: &str, secret: &str) -> String {
@@ -520,7 +520,7 @@ mod tests {
 
     #[test]
     fn pins_verify() {
-        let h = salted_hash("1234");
+        let h = salted_hash("1234").unwrap();
         assert!(verify_salted_hash(&h, "1234"));
         assert!(!verify_salted_hash(&h, "4321"));
     }

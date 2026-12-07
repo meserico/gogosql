@@ -6,10 +6,13 @@
 use crate::util::{Row, query};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ConnectionDescriptor, DetailProperty, DetailTable,
-    ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
+    ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexDefinition, MetadataNode,
     MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, TableDefinition,
 };
-use gogosql_data::information_schema::{TypeSource, direction_of, postgresql_type_expression};
+use gogosql_data::information_schema::{
+    ForeignKeyRow, IndexRow, TypeSource, direction_of, group_foreign_keys, group_indexes,
+    postgresql_type_expression,
+};
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
 
@@ -23,22 +26,20 @@ pub const TRIGGERS_SUFFIX: &str = "/triggers";
 #[derive(Default)]
 pub struct PostgreSqlCatalog;
 
-/// The server's `server_version_num` (e.g. 160002); 0 when it cannot be read, which the gates
-/// below treat as "old", keeping to columns every version has. A [`PgConnection`] answers from
-/// its cache, so the gates cost no round trip after the first.
+/// The server's `server_version_num` (e.g. 160002). A [`PgConnection`] answers from the value it
+/// read when it opened, so the gates cost no round trip; a failed read is an error, never a
+/// guess that would send the gates down the old-server branch.
 ///
 /// [`PgConnection`]: crate::driver::PgConnection
-pub fn server_version(conn: &mut dyn DriverConnection) -> i32 {
+pub fn server_version(conn: &mut dyn DriverConnection) -> GgsResult<i32> {
     if let Some(pg) = conn
         .as_any_mut()
         .and_then(|any| any.downcast_mut::<crate::driver::PgConnection>())
     {
-        return pg.server_version_num();
+        return Ok(pg.server_version_num());
     }
-    query(conn, "SELECT current_setting('server_version_num')", &[])
-        .ok()
-        .and_then(|rows| rows.first().and_then(|r| r.text(0).trim().parse().ok()))
-        .unwrap_or(0)
+    let rows = query(conn, "SELECT current_setting('server_version_num')", &[])?;
+    crate::driver::parse_server_version(&rows.first().map(|r| r.text(0)).unwrap_or_default())
 }
 
 /// The join to `pg_sequence` (PostgreSQL 10) that gives an owned sequence's start and step.
@@ -297,7 +298,7 @@ fn load_routines(
         .unwrap_or_else(|| "public".into());
     // prokind (and procedures) arrived in PostgreSQL 11; before it, aggregates and window
     // functions are told apart by flags.
-    let sql = if server_version(conn) >= 110_000 {
+    let sql = if server_version(conn)? >= 110_000 {
         "SELECT p.proname, p.prokind, pg_catalog.pg_get_function_identity_arguments(p.oid), p.oid::text \
          FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
          WHERE n.nspname = @p0 AND p.prokind IN ('f', 'p') ORDER BY p.proname"
@@ -637,7 +638,7 @@ pub fn read_table_definition(
     schema: &str,
     name: &str,
 ) -> GgsResult<Option<TableDefinition>> {
-    let version = server_version(conn);
+    let version = server_version(conn)?;
     let sql = gate_columns(
         "SELECT a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, \
                 CASE WHEN a.attgenerated = '' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
@@ -816,7 +817,7 @@ fn read_indexes(
 ) -> GgsResult<Vec<IndexDefinition>> {
     // An index with INCLUDE columns (PostgreSQL 11) is left out too: they follow the key
     // columns in indkey, and the designer would recreate them as key columns.
-    let key_only = if server_version(conn) >= 110_000 {
+    let key_only = if server_version(conn)? >= 110_000 {
         "AND i.indnkeyatts = i.indnatts "
     } else {
         ""
@@ -835,71 +836,12 @@ fn read_indexes(
          {key_only}ORDER BY ic.relname, k.ord"
     );
     let rows = query(conn, &sql, &[schema, name])?;
-    Ok(group_indexes(
-        rows.iter()
-            .map(|r| (r.text(0), r.flag(1), r.text(2), r.flag(3))),
-    ))
-}
-
-/// One column pair of a foreign key, as catalogues report them.
-pub struct ForeignKeyRow {
-    pub name: String,
-    pub column: String,
-    pub referenced_schema: Option<String>,
-    pub referenced_table: String,
-    pub referenced_column: String,
-    pub on_delete: ForeignKeyAction,
-    pub on_update: ForeignKeyAction,
-}
-
-/// One definition per key from rows ordered by key and column position.
-pub fn group_foreign_keys(rows: impl Iterator<Item = ForeignKeyRow>) -> Vec<ForeignKeyDefinition> {
-    let mut keys: Vec<ForeignKeyDefinition> = Vec::new();
-    for row in rows {
-        match keys.iter_mut().find(|k| k.name == row.name) {
-            Some(key) => {
-                key.columns.push(row.column);
-                key.referenced_columns.push(row.referenced_column);
-            }
-            None => keys.push(ForeignKeyDefinition {
-                original_name: Some(row.name.clone()),
-                name: row.name,
-                columns: vec![row.column],
-                referenced_schema: row.referenced_schema,
-                referenced_table: row.referenced_table,
-                referenced_columns: vec![row.referenced_column],
-                on_delete: row.on_delete,
-                on_update: row.on_update,
-            }),
-        }
-    }
-    keys
-}
-
-/// One definition per index from `(index, unique, column, descending)` rows ordered by index
-/// and column position.
-pub fn group_indexes(
-    rows: impl Iterator<Item = (String, bool, String, bool)>,
-) -> Vec<IndexDefinition> {
-    let mut indexes: Vec<IndexDefinition> = Vec::new();
-    for (index, unique, column, descending) in rows {
-        let entry = IndexColumn {
-            name: column,
-            is_descending: descending,
-        };
-        match indexes.iter_mut().find(|i| i.name == index) {
-            Some(existing) => existing.columns.push(entry),
-            None => indexes.push(IndexDefinition {
-                // Loaded from the table, so editing the name is a rename rather than a drop of
-                // the index and a new one beside it.
-                original_name: Some(index.clone()),
-                name: index,
-                is_unique: unique,
-                columns: vec![entry],
-            }),
-        }
-    }
-    indexes
+    Ok(group_indexes(rows.iter().map(|r| IndexRow {
+        index: r.text(0),
+        is_unique: r.flag(1),
+        column: r.text(2),
+        is_descending: r.flag(3),
+    })))
 }
 
 #[cfg(test)]
@@ -970,37 +912,6 @@ mod tests {
         assert_eq!(column.computed_expression.as_deref(), Some("(a * 2)"));
         assert!(column.is_computed_stored);
         assert_eq!(column.default_expression, None);
-    }
-
-    #[test]
-    fn composite_keys_and_indexes_are_grouped_in_order() {
-        let keys = group_foreign_keys([("fk", "a", "x"), ("fk", "b", "y")].into_iter().map(
-            |(n, c, r)| ForeignKeyRow {
-                name: n.into(),
-                column: c.into(),
-                referenced_schema: Some("s".into()),
-                referenced_table: "t".into(),
-                referenced_column: r.into(),
-                on_delete: ForeignKeyAction::Cascade,
-                on_update: ForeignKeyAction::NoAction,
-            },
-        ));
-        assert_eq!(keys.len(), 1);
-        assert_eq!(keys[0].columns, vec!["a", "b"]);
-        assert_eq!(keys[0].referenced_columns, vec!["x", "y"]);
-
-        let indexes = group_indexes(
-            [
-                ("i", true, "a", false),
-                ("i", true, "b", true),
-                ("j", false, "c", false),
-            ]
-            .into_iter()
-            .map(|(i, u, c, d)| (i.to_string(), u, c.to_string(), d)),
-        );
-        assert_eq!(indexes.len(), 2);
-        assert_eq!(indexes[0].columns.len(), 2);
-        assert!(indexes[0].columns[1].is_descending);
     }
 
     #[test]

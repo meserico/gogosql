@@ -268,14 +268,14 @@ impl Document for TriggerEditorDocument {
             }
             ui.label(RichText::new(&self.node.name).strong());
             if self.has_changes() {
-                widgets::soft_badge(ui, &t("Trigger_Modified"), p.warning);
+                widgets::soft_badge(ui, t("Trigger_Modified"), p.warning);
             }
             widgets::toolbar_separator(ui);
             if widgets::button_enabled(
                 ui,
                 !self.editor.text().trim().is_empty(),
                 Some(icons::FORMAT),
-                &t("View_Format"),
+                t("View_Format"),
             )
             .clicked()
             {

@@ -1,4 +1,4 @@
-//! The grid's professional tools (phase 3 of the parity plan): record view, selection
+//! The grid's professional tools: record view, selection
 //! aggregates, per-column filters (saved per table), quick filters from a value and the top 30
 //! values, grouping with counts and duplicates, load more / load all, duplicate and paste rows,
 //! set a value on many cells (NULL, DEFAULT, NOW()), SQL expressions in cells (`\func`),
@@ -862,7 +862,7 @@ impl ResultGrid {
                     ui.horizontal(|ui| {
                         changed |= widgets::name_field(
                             ui.checkbox(&mut cond.enabled, ""),
-                            &t("Filter_ConditionEnabled"),
+                            t("Filter_ConditionEnabled"),
                         )
                         .changed();
                         let named = egui::ComboBox::from_id_salt((self.id, "fcol", i))
@@ -882,7 +882,7 @@ impl ResultGrid {
                                         .changed();
                                 }
                             });
-                        crate::widgets::name_combo(&named.response, &t("Detail_Column"));
+                        crate::widgets::name_combo(&named.response, t("Detail_Column"));
                         let named = egui::ComboBox::from_id_salt((self.id, "fop", i))
                             .width(110.0)
                             .selected_text(cond.operator.symbol())
@@ -893,14 +893,14 @@ impl ResultGrid {
                                         .changed();
                                 }
                             });
-                        crate::widgets::name_combo(&named.response, &t("A11y_Operator"));
+                        crate::widgets::name_combo(&named.response, t("A11y_Operator"));
                         if cond.operator.takes_value() {
                             changed |= widgets::name_field(
                                 ui.add(
                                     egui::TextEdit::singleline(&mut cond.value)
                                         .desired_width(140.0),
                                 ),
-                                &t("Filter_Value"),
+                                t("Filter_Value"),
                             )
                             .changed();
                             if cond.operator == Operator::Between {
@@ -910,7 +910,7 @@ impl ResultGrid {
                                         egui::TextEdit::singleline(&mut cond.value2)
                                             .desired_width(100.0),
                                     ),
-                                    &t("Filter_UpperValue"),
+                                    t("Filter_UpperValue"),
                                 )
                                 .changed();
                             }
@@ -973,7 +973,7 @@ impl ResultGrid {
                                 .hint_text(t("Filter_Name"))
                                 .desired_width(110.0),
                         ),
-                        &t("Filter_Name"),
+                        t("Filter_Name"),
                     );
                     if ui.button(t("Filter_Save")).clicked()
                         && !self.tools.saved_filter_name.trim().is_empty()
@@ -1133,7 +1133,7 @@ impl ResultGrid {
                 widgets::search_field(
                     ui,
                     &mut self.tools.column_search,
-                    &t("Columns_Search"),
+                    t("Columns_Search"),
                     180.0,
                 );
                 let n = self.result.columns.len();
@@ -1479,7 +1479,7 @@ impl ResultGrid {
             }
         };
         if targets.is_empty() {
-            self.tools.message = Some(t("Grid_NothingToReplace"));
+            self.tools.message = Some(t("Grid_NothingToReplace").to_string());
             return;
         }
         self.checkpoint();
@@ -1506,7 +1506,7 @@ impl ResultGrid {
                         .hint_text(t("Editor_FindPlaceholder"))
                         .desired_width(180.0),
                 ),
-                &t("Editor_FindPlaceholder"),
+                t("Editor_FindPlaceholder"),
             );
             self.tools.find.lower_needle();
             if std::mem::take(&mut self.tools.find.focus) {
@@ -1539,7 +1539,7 @@ impl ResultGrid {
                                 .hint_text(t("Editor_ReplacePlaceholder"))
                                 .desired_width(160.0),
                         ),
-                        &t("Editor_ReplacePlaceholder"),
+                        t("Editor_ReplacePlaceholder"),
                     );
                     if ui.button(t("Editor_Replace")).clicked() {
                         self.replace(false);
@@ -2047,7 +2047,7 @@ impl ResultGrid {
                     file_dialogs::open_file(
                         ui.ctx(),
                         DialogPurpose::Other("grid-load".into()),
-                        t("Grid_LoadFromFile"),
+                        t("Grid_LoadFromFile").to_string(),
                         Vec::new(),
                     ),
                     self.cell_target(row, c),
@@ -2063,7 +2063,7 @@ impl ResultGrid {
                     file_dialogs::save_file(
                         ui.ctx(),
                         DialogPurpose::Other("grid-save".into()),
-                        t("Grid_SaveToFile"),
+                        t("Grid_SaveToFile").to_string(),
                         format!("{}.{ext}", self.result.columns[c].name),
                         Vec::new(),
                     ),
@@ -2149,7 +2149,7 @@ impl ResultGrid {
             self.tools.file_dialog = None;
             if let Some(path) = answer {
                 if !self.target_valid(target) {
-                    self.tools.message = Some(t("Grid_RowGone"));
+                    self.tools.message = Some(t("Grid_RowGone").to_string());
                 } else if load {
                     let reading =
                         super::file_io::spawn_read(state, path, super::file_io::MAX_LOAD_BYTES);
@@ -2173,7 +2173,7 @@ impl ResultGrid {
             self.tools.file_load = None;
             // A failure was already reported, with its code, by the task service.
             if outcome.is_ok() && !self.target_valid(target) {
-                self.tools.message = Some(t("Grid_RowGone"));
+                self.tools.message = Some(t("Grid_RowGone").to_string());
             } else if let Ok(bytes) = outcome {
                 let value = if self.result.columns[c].kind == ValueKind::Bytes {
                     Value::Bytes(bytes)
@@ -2265,7 +2265,7 @@ impl ResultGrid {
     /// Uses clipboard text read in the background; no text says so in the footer.
     fn use_clipboard(&mut self, text: Option<String>, purpose: ClipboardUse) {
         let Some(text) = text else {
-            self.tools.message = Some(t("Grid_ClipboardUnreadable"));
+            self.tools.message = Some(t("Grid_ClipboardUnreadable").to_string());
             return;
         };
         match purpose {
@@ -2280,7 +2280,7 @@ impl ResultGrid {
                 } else if let Some(v) = values.into_iter().next() {
                     self.add_condition(c, Operator::Eq, v);
                 } else {
-                    self.tools.message = Some(t("Grid_ClipboardUnreadable"));
+                    self.tools.message = Some(t("Grid_ClipboardUnreadable").to_string());
                 }
             }
             ClipboardUse::PasteRows => {
@@ -2347,7 +2347,7 @@ impl ResultGrid {
             .cloned();
         if ask {
             // Cycle through the referenced table's text columns on each request.
-            self.tools.message = Some(t("Grid_DescriptionCycling"));
+            self.tools.message = Some(t("Grid_DescriptionCycling").to_string());
         }
         let cycle = ask;
         let descriptor = BackgroundTaskDescriptor::new("Grid_ReadingDescriptions")
@@ -2518,7 +2518,7 @@ impl ResultGrid {
                         filter,
                     },
                 )),
-                None => self.tools.message = Some(t("Grid_KeyNotInResult")),
+                None => self.tools.message = Some(t("Grid_KeyNotInResult").to_string()),
             }
         }
         if !open || chosen.is_some() {
@@ -2544,7 +2544,7 @@ impl ResultGrid {
             tables.push(table);
         }
         if tables.is_empty() {
-            self.tools.message = Some(t("Grid_NoSourceTable"));
+            self.tools.message = Some(t("Grid_NoSourceTable").to_string());
             return;
         }
         let keys: HashSet<usize> = self
@@ -2673,7 +2673,7 @@ impl ResultGrid {
                                 }
                             }
                         });
-                    crate::widgets::name_combo(&named.response, &t("Designer_TableName"));
+                    crate::widgets::name_combo(&named.response, t("Designer_TableName"));
                 }
                 let members = self.columns_of_table(&choice.tables[choice.table]);
                 for o in members {
@@ -2764,9 +2764,7 @@ impl ResultGrid {
                         ui.label(t("Copy_Separator"));
                         ui.horizontal(|ui| {
                             let tab = t("Copy_SeparatorTab");
-                            for (label, sep) in
-                                [(tab.as_str(), "\t"), (",", ","), (";", ";"), ("|", "|")]
-                            {
+                            for (label, sep) in [(tab, "\t"), (",", ","), (";", ";"), ("|", "|")] {
                                 if ui.selectable_label(o.separator == sep, label).clicked() {
                                     o.separator = sep.into();
                                 }
@@ -2779,7 +2777,7 @@ impl ResultGrid {
                                 };
                             if widgets::name_field(
                                 ui.add(egui::TextEdit::singleline(&mut custom).desired_width(40.0)),
-                                &t("Copy_Separator"),
+                                t("Copy_Separator"),
                             )
                             .changed()
                                 && !custom.is_empty()
@@ -2812,7 +2810,7 @@ impl ResultGrid {
                         ui.label(t("Copy_NullText"));
                         widgets::name_field(
                             ui.text_edit_singleline(&mut o.null_text),
-                            &t("Copy_NullText"),
+                            t("Copy_NullText"),
                         );
                         ui.end_row();
                     });
@@ -2863,7 +2861,7 @@ impl ResultGrid {
             // read from a cursor are appended and never move the edits (see `NEW_ROW_BASE`).
             let blocked = !cursor && (self.pending_count() > 0 || self.new_rows > 0);
             let tip = if blocked {
-                t("Grid_LoadMoreBlocked")
+                t("Grid_LoadMoreBlocked").to_string()
             } else if cursor {
                 tf("Grid_LoadMoreCursorTip", &[&read])
             } else {

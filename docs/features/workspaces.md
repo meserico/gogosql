@@ -71,10 +71,15 @@ The start screen and the place where sessions are managed.
     object of each designer, ER diagram, query builder, activity monitor and debugger), the
     tab in front, the panel layout and the explorer layout.
 - **Notes:** the active work session cannot be deleted. The first session is called "Default".
-  When the sessions file cannot be read at start (another program holds it), it is never saved
-  over during that run (`GGS-STORE-0002`), so the sessions in it are not lost; a damaged file is
-  set aside as `work-sessions.json.unreadable-<time>`. Bookmarks, scheduled tasks, saved
-  exports and the preferences follow the same rule.
+  When the sessions file cannot be read at start (another program holds it), each save first
+  tries the file again: while it is still unreadable the save is refused (`GGS-STORE-0002`) and a
+  notification says so once, so the sessions in it are not lost; once it can be read again, what
+  it holds is set aside as `work-sessions.json.unreadable-<time>` before the new state is
+  written. A damaged file is set aside the same way. Bookmarks, the query history, the export
+  and import histories, the saved connections, the window placement, scheduled tasks, saved
+  exports and the preferences follow the same rule. The MCP server reads the work sessions,
+  bookmarks and query history through the window's own stores, so it always sees what the
+  window wrote.
 
 ## Reconnecting a session's connections
 

@@ -385,7 +385,7 @@ impl GoGoSqlApp {
                         document: id,
                         close_after,
                     },
-                    t("File_SaveScript"),
+                    t("File_SaveScript").to_string(),
                     suggested,
                     vec![("SQL".into(), vec!["sql".into()])],
                 );
@@ -648,7 +648,7 @@ impl GoGoSqlApp {
                 let dialog = file_dialogs::open_file(
                     &self.state.ctx,
                     DialogPurpose::OpenScript,
-                    t("File_OpenScript"),
+                    t("File_OpenScript").to_string(),
                     vec![("SQL".into(), vec!["sql".into(), "txt".into()])],
                 );
                 self.dialogs.push(dialog);
@@ -1205,7 +1205,7 @@ impl eframe::App for GoGoSqlApp {
             let culture = gogosql_localization::version();
             if self.splitter_culture != Some(culture) {
                 self.splitter_culture = Some(culture);
-                self.dock.translations.accessibility.splitter = t("Dock_Splitter");
+                self.dock.translations.accessibility.splitter = t("Dock_Splitter").to_string();
             }
             DockArea::new(&mut self.dock)
                 .id(egui::Id::unique("gogosql_dock"))

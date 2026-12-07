@@ -97,21 +97,21 @@ impl PlanTable {
         let total: f64 = nodes().map(plan_graph::own).sum::<f64>().max(f64::EPSILON);
         let headers: Vec<String> = if analyzed {
             vec![
-                t("Plan_Exclusive"),
-                t("Plan_Inclusive"),
-                t("Plan_RowsActual"),
-                t("Plan_RowsEstimated"),
-                t("Plan_Loops"),
-                t("Plan_Operation"),
+                t("Plan_Exclusive").to_string(),
+                t("Plan_Inclusive").to_string(),
+                t("Plan_RowsActual").to_string(),
+                t("Plan_RowsEstimated").to_string(),
+                t("Plan_Loops").to_string().to_string(),
+                t("Plan_Operation").to_string().to_string(),
             ]
         } else {
             vec![
-                t("Plan_ExclusiveCost"),
-                t("Plan_CostHeader"),
-                t("Plan_RowsEstimated"),
+                t("Plan_ExclusiveCost").to_string(),
+                t("Plan_CostHeader").to_string(),
+                t("Plan_RowsEstimated").to_string(),
                 String::new(),
                 String::new(),
-                t("Plan_Operation"),
+                t("Plan_Operation").to_string(),
             ]
         };
         Self {
@@ -261,7 +261,7 @@ impl PlanView {
         });
         let mut info = Vec::new();
         if self.plan.is_estimated {
-            info.push(t("Plan_Estimated"));
+            info.push(t("Plan_Estimated").to_string());
         }
         if let Some(ms) = self.plan.planning_ms {
             info.push(tf("Plan_PlanningTime", &[&format!("{ms:.2}")]));
@@ -373,7 +373,7 @@ impl PlanView {
                 self.svg_dialog = Some(file_dialogs::save_file(
                     ui.ctx(),
                     DialogPurpose::Other("plan-svg".into()),
-                    t("Plan_ExportSvg"),
+                    t("Plan_ExportSvg").to_string(),
                     "plan.svg".into(),
                     vec![("SVG".into(), vec!["svg".into()])],
                 ));
@@ -514,7 +514,7 @@ impl PlanView {
                         ui.selectable_value(&mut self.compare_with, i, label);
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Plan_CompareWith"));
+            crate::widgets::name_combo(&named.response, t("Plan_CompareWith"));
             if ui.button(t("Plan_ClearPinned")).clicked() {
                 PINNED.lock().clear();
                 self.mode = Mode::Table;

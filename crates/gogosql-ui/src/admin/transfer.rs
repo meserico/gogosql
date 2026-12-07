@@ -343,7 +343,7 @@ impl Overlay for TransferData {
                 let label = target
                     .as_ref()
                     .map(|s| crate::workspace::connection_name(s.descriptor()))
-                    .unwrap_or_else(|| t("Transfer_ChooseTarget"));
+                    .unwrap_or_else(|| t("Transfer_ChooseTarget").to_string());
                 let mut changed = false;
                 ui.add_enabled_ui(!busy, |ui| {
                     let named = egui::ComboBox::from_id_salt("transfer_target")
@@ -365,7 +365,7 @@ impl Overlay for TransferData {
                                 }
                             }
                         });
-                    crate::widgets::name_combo(&named.response, &t("Transfer_Target"));
+                    crate::widgets::name_combo(&named.response, t("Transfer_Target"));
                 });
                 ui.end_row();
                 let label = ui.label(t("Admin_TargetSchema"));
@@ -499,7 +499,7 @@ impl Overlay for TransferData {
                                 .desired_rows(3)
                                 .desired_width(f32::INFINITY),
                         ),
-                        &t("A11y_Preview"),
+                        t("A11y_Preview"),
                     );
                 }
             }

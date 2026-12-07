@@ -655,6 +655,22 @@ impl DriverConnection for MySqlConnection {
         Some(Box::new(self.interrupter()))
     }
 
+    /// `@@autocommit`: whether the session keeps a transaction open after every statement. MySQL
+    /// cannot say whether one is open, so the statements run since the last COMMIT decide.
+    fn transaction_status(&mut self) -> Option<GgsResult<gogosql_data::ServerTransaction>> {
+        // A result still arriving owns the protocol: nothing else can be asked now.
+        if self.session.has_cursor() {
+            return None;
+        }
+        Some(
+            self.query_strings("SELECT @@autocommit", &[])
+                .map(|values| gogosql_data::ServerTransaction {
+                    implicit_mode: values.first().is_some_and(|v| v.trim() == "0"),
+                    open: None,
+                }),
+        )
+    }
+
     fn is_alive(&mut self) -> bool {
         // A result still arriving proves the connection; a ping would break the protocol.
         if self.session.has_cursor() {

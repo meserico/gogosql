@@ -76,7 +76,7 @@ impl Overlay for LockScreen {
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(8, 6)),
             ),
-            &crate::i18n::t("Lock_Pin"),
+            crate::i18n::t("Lock_Pin"),
         );
         if !self.focus_done || !response.has_focus() && !ui.ctx().memory(|m| m.focused().is_some())
         {

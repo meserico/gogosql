@@ -261,7 +261,7 @@ fn grid_edit_by_rowid() {
         changed_values: BTreeMap::from([(1, Value::Text("by rowid".into()))]),
         original_is_complete: true,
     }];
-    let applied = gogosql_data::writer::apply(&s, &rs, &changes).expect("apply");
+    let applied = apply_grid(&s, &rs, &changes).expect("apply");
     assert_eq!(applied.affected_rows, 1);
     assert_eq!(
         rows(&s, "SELECT name FROM nokey WHERE id = 1"),
@@ -280,8 +280,8 @@ fn grid_edit_by_rowid() {
     let detect = gogosql_data::writer::WriteOptions {
         detect_concurrent_changes: true,
     };
-    let applied = gogosql_data::writer::apply_with(&s, &rs, std::slice::from_ref(&checked), detect)
-        .expect("checked apply");
+    let applied =
+        apply_with(&s, &rs, std::slice::from_ref(&checked), detect).expect("checked apply");
     assert_eq!(applied.affected_rows, 1);
     assert!(
         applied.statements[0].contains("ROWID"),
@@ -289,7 +289,7 @@ fn grid_edit_by_rowid() {
         applied.statements
     );
     // Applied again from the same read, the row no longer matches: a conflict.
-    let error = gogosql_data::writer::apply_with(&s, &rs, &[checked], detect).unwrap_err();
+    let error = apply_with(&s, &rs, &[checked], detect).unwrap_err();
     assert!(
         matches!(&error, gogosql_abstractions::GgsError::Detailed(d) if d.message_key == "Grid_ConcurrentChange"),
         "{error:?}"

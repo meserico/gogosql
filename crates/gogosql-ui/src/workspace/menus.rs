@@ -189,7 +189,7 @@ pub fn session_switcher(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
     // Before a session is chosen (the start page) the pill names the page.
     let none = if view.active().is_none() {
-        t("Sessions_PageTitle")
+        t("Sessions_PageTitle").to_string()
     } else {
         String::new()
     };
@@ -274,7 +274,7 @@ pub fn session_switcher(ui: &mut Ui, state: &mut AppState) {
             }
         })
         .0;
-    let response = crate::workspace::keyboard::named(response, &t("WorkSession_Switch"));
+    let response = crate::workspace::keyboard::named(response, t("WorkSession_Switch"));
     response.on_hover_text(t("WorkSession_Switch"));
 }
 
@@ -303,7 +303,7 @@ pub fn status_session(ui: &mut Ui, state: &mut AppState) {
             .stroke(egui::Stroke::NONE)
             .corner_radius(egui::CornerRadius::same(6)),
     );
-    let r = crate::workspace::keyboard::named(r, &t("Sessions_All"));
+    let r = crate::workspace::keyboard::named(r, t("Sessions_All"));
     if r.on_hover_text(t("Sessions_All")).clicked() {
         state.send(wb(W::ShowWorkSessions));
     }

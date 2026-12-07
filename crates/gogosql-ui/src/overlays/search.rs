@@ -416,7 +416,7 @@ impl Overlay for SearchOverlay {
             .session
             .as_ref()
             .map(|s| crate::workspace::connection_name(s.descriptor()))
-            .unwrap_or_else(|| t("StatusBar_NoConnection"));
+            .unwrap_or_else(|| t("StatusBar_NoConnection").to_string());
         // The connection cannot change under a running search; picking another one clears the
         // results, which belong to the connection they were found on.
         let busy = self.running.is_some();
@@ -440,7 +440,7 @@ impl Overlay for SearchOverlay {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+            crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
         });
         if let Some(session) = picked {
             self.session = Some(session);
@@ -456,7 +456,7 @@ impl Overlay for SearchOverlay {
                     .desired_width(f32::INFINITY)
                     .margin(egui::Margin::symmetric(8, 6)),
             ),
-            &crate::i18n::t("Search_TextPlaceholder"),
+            crate::i18n::t("Search_TextPlaceholder"),
         );
         if std::mem::take(&mut self.focus) {
             r.request_focus();
@@ -469,7 +469,7 @@ impl Overlay for SearchOverlay {
                         .hint_text(t("Search_Schema"))
                         .desired_width(160.0),
                 ),
-                &crate::i18n::t("Search_Schema"),
+                crate::i18n::t("Search_Schema"),
             );
             if !self.source {
                 crate::workspace::keyboard::named(
@@ -478,7 +478,7 @@ impl Overlay for SearchOverlay {
                             .hint_text(t("Search_TableFilter"))
                             .desired_width(160.0),
                     ),
-                    &crate::i18n::t("Search_TableFilter"),
+                    crate::i18n::t("Search_TableFilter"),
                 );
             }
             ui.checkbox(&mut self.match_case, t("Search_MatchCase"));
@@ -498,7 +498,7 @@ impl Overlay for SearchOverlay {
                 self.start(state);
             }
             if busy {
-                if widgets::button(ui, Some(crate::icons::STOP), &t("Common_Cancel")).clicked()
+                if widgets::button(ui, Some(crate::icons::STOP), t("Common_Cancel")).clicked()
                     && let Some(p) = &self.running
                 {
                     p.cancel();
@@ -587,7 +587,7 @@ impl Overlay for SearchOverlay {
             egui::vec2(ui.available_width(), super::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                if widgets::button(ui, None, &t("Common_Close")).clicked() {
+                if widgets::button(ui, None, t("Common_Close")).clicked() {
                     result = OverlayResult::Close;
                 }
             },

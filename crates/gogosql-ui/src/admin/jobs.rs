@@ -251,7 +251,7 @@ pub fn job_menu(
     if entry(ui, icons::SETTINGS, key, None) {
         out.push(apply(
             session,
-            t(key),
+            t(key).to_string(),
             vec![flavour.set_enabled(d.as_ref(), &job.name, on)],
             false,
         ));
@@ -261,7 +261,7 @@ pub fn job_menu(
         ui,
         icons::PLAY,
         "Jobs_RunNow",
-        run.as_ref().err().map(|k| t(k)),
+        run.as_ref().err().map(|k| t(k).to_string()),
     ) && let Ok(sql) = run
     {
         out.push(apply(
@@ -337,11 +337,11 @@ impl Overlay for JobEditor {
                     if widgets::combo(
                         ui,
                         "job_flavour",
-                        &t("Jobs_Scheduler"),
+                        t("Jobs_Scheduler"),
                         &mut self.flavour,
                         &flavours,
                         220.0,
-                        |f| t(f.label_key()),
+                        |f| t(f.label_key()).to_string(),
                     ) && !self.modes().contains(&self.mode)
                     {
                         self.mode = ScheduleMode::Every;
@@ -370,11 +370,11 @@ impl Overlay for JobEditor {
                     widgets::combo(
                         ui,
                         "job_schedule_mode",
-                        &t("Jobs_Schedule"),
+                        t("Jobs_Schedule"),
                         &mut self.mode,
                         &modes,
                         180.0,
-                        |m| t(m.key()),
+                        |m| t(m.key()).to_string(),
                     );
                     match self.mode {
                         ScheduleMode::Every => {
@@ -389,11 +389,11 @@ impl Overlay for JobEditor {
                             widgets::combo(
                                 ui,
                                 "job_schedule_unit",
-                                &t("Jobs_Unit"),
+                                t("Jobs_Unit"),
                                 &mut self.unit,
                                 &IntervalUnit::ALL,
                                 110.0,
-                                |u| t(u.label_key()),
+                                |u| t(u.label_key()).to_string(),
                             );
                         }
                         ScheduleMode::Native => {
@@ -521,7 +521,7 @@ impl Overlay for JobEditor {
                     } else {
                         t("Jobs_NewTitle")
                     };
-                    state.send(apply(&self.session, title, list, false));
+                    state.send(apply(&self.session, title.to_string(), list, false));
                     result = OverlayResult::Close;
                 }
                 if ui.button(t("Common_Cancel")).clicked() {

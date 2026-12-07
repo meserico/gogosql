@@ -5,7 +5,6 @@
 //! (`query-history.json`) beside the other stores, capped at [`QueryHistoryStore::CAPACITY`].
 
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
@@ -15,8 +14,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::connections::strip_bom;
-use crate::json::{set_aside, write_atomic_with};
+use crate::json::JsonFile;
 
 /// One executed statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -53,8 +51,10 @@ impl Default for QueryHistoryEntry {
     }
 }
 
+/// The query history. Keeps the file in memory after the first read, so it must be opened once
+/// per file in the process and shared (the interface hands its instance to the MCP tools).
 pub struct QueryHistoryStore {
-    path: PathBuf,
+    file: JsonFile,
     capacity: usize,
     /// Newest first; `None` until first read.
     cache: Mutex<Option<Entries>>,
@@ -201,7 +201,7 @@ impl QueryHistoryStore {
 
     pub fn with_capacity(paths: &gogosql_core::AppPaths, capacity: usize) -> Self {
         Self {
-            path: paths.user_data_dir().join(Self::FILE_NAME),
+            file: JsonFile::new(paths.user_data_dir().join(Self::FILE_NAME)),
             capacity: capacity.max(1),
             cache: Mutex::new(None),
             flush_state: Mutex::new(FlushState::default()),
@@ -332,29 +332,12 @@ impl QueryHistoryStore {
     }
 
     fn read_file(&self) -> GgsResult<VecDeque<QueryHistoryEntry>> {
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(VecDeque::new());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        match serde_json::from_slice::<Option<VecDeque<QueryHistoryEntry>>>(strip_bom(&bytes)) {
-            Ok(entries) => Ok(entries.unwrap_or_default()),
-            Err(error) => {
-                tracing::error!(target: "gogosql_persistence", "The query history in {} could not be read: {error}", self.path.display());
-                set_aside(&self.path);
-                Ok(VecDeque::new())
-            }
-        }
+        Ok(self.file.try_load()?.unwrap_or_default())
     }
 
     /// Streams the entries into the file: no JSON tree and no copy of the list in memory.
     fn write_file(&self, entries: &VecDeque<QueryHistoryEntry>) -> GgsResult<()> {
-        write_atomic_with(&self.path, |out| {
-            serde_json::to_writer_pretty(out, entries).map_err(std::io::Error::other)
-        })
-        .map_err(|e| crate::errors::file_failed(&self.path, e))
+        self.file.save(entries)
     }
 }
 

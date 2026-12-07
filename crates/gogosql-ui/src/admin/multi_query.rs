@@ -166,7 +166,7 @@ impl Overlay for MultiQuery {
                     .desired_rows(4)
                     .desired_width(f32::INFINITY),
             ),
-            &t("A11y_SqlText"),
+            t("A11y_SqlText"),
         );
         ui.horizontal(|ui| {
             let chosen: Vec<Arc<Session>> = sessions
@@ -204,7 +204,7 @@ impl Overlay for MultiQuery {
                                         st.kind != gogosql_abstractions::StatementKind::Query
                                     })
                                 {
-                                    return (name, Err(t("Admin_ReadOnlyBlocked")));
+                                    return (name, Err(t("Admin_ReadOnlyBlocked").to_string()));
                                 }
                                 let options = gogosql_data::CommandOptions {
                                     max_rows: MAX_ROWS_PER_SERVER,
@@ -232,8 +232,9 @@ impl Overlay for MultiQuery {
                                     m.truncated.push(name.clone());
                                 }
                                 if m.columns.is_empty() {
-                                    m.columns =
-                                        std::iter::once(t("Admin_Server")).chain(cols).collect();
+                                    m.columns = std::iter::once(t("Admin_Server").to_string())
+                                        .chain(cols)
+                                        .collect();
                                 }
                                 for r in rows {
                                     let mut line = vec![name.clone()];
@@ -243,7 +244,7 @@ impl Overlay for MultiQuery {
                                     m.rows.push(line);
                                 }
                             }
-                            Err(e) => m.errors.push((name, e)),
+                            Err(e) => m.errors.push((name, e.to_string())),
                         }
                     }
                     if cancel.is_cancelled() {

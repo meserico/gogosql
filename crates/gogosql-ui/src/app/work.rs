@@ -160,7 +160,7 @@ pub fn startup(app: &mut GoGoSqlApp) {
     if sessions.sessions.is_empty() {
         sessions.sessions.push(WorkSessionRecord {
             id: uuid::Uuid::new_v4(),
-            name: t("WorkSession_Default"),
+            name: t("WorkSession_Default").to_string(),
             ..Default::default()
         });
     }
@@ -278,7 +278,7 @@ fn refresh_view(app: &mut GoGoSqlApp, ctx: &egui::Context) {
 fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::SessionsView {
     use sessions_view::{LastUsed, SessionSummary, TabRef, TabSummary};
     let mut sessions = Vec::with_capacity(app.work.sessions.sessions.len());
-    let mut window_title = t("App_Title");
+    let mut window_title = t("App_Title").to_string();
     for (position, record) in app.work.sessions.sessions.iter().enumerate() {
         let active = app.work.loaded && record.id == app.work.active;
         let live = if active {
@@ -357,7 +357,7 @@ fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::Sess
             last: record.id == app.work.active,
             counts: sessions_view::counts(connections.len(), tabs.len()),
             connections_line: if connections.is_empty() {
-                t("Sessions_NoConnections")
+                t("Sessions_NoConnections").to_string()
             } else {
                 connections.join(", ")
             },

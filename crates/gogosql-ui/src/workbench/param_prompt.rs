@@ -88,7 +88,7 @@ impl ParamPrompt {
                                 ui.selectable_value(kind, k, label);
                             }
                         });
-                    widgets::name_combo(&named.response, &t("A11y_ParamKind"));
+                    widgets::name_combo(&named.response, t("A11y_ParamKind"));
                     ui.end_row();
                 }
             });
@@ -163,9 +163,9 @@ pub fn kind_name(kind: &ParameterKind) -> &'static str {
 
 fn kind_label(kind: &ParameterKind) -> String {
     match kind {
-        ParameterKind::Text => t("Params_Text"),
-        ParameterKind::Number => t("Params_Number"),
-        ParameterKind::Raw => t("Params_Raw"),
+        ParameterKind::Text => t("Params_Text").to_string(),
+        ParameterKind::Number => t("Params_Number").to_string(),
+        ParameterKind::Raw => t("Params_Raw").to_string(),
         ParameterKind::Null => "NULL".into(),
     }
 }

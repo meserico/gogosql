@@ -85,6 +85,10 @@ pub struct PgListener {
     pub shared: Arc<Mutex<ListenerShared>>,
 }
 
+/// What a notification is sent with: the channel exactly as named (the same name `LISTEN`
+/// receives from [`quote_channel`]) and the payload, both as parameters.
+const NOTIFY_SQL: &str = "SELECT pg_catalog.pg_notify($1, $2)";
+
 /// A channel name as an identifier: quoted, doubled quotes inside.
 pub fn quote_channel(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -150,12 +154,14 @@ fn run(
                     format!("UNLISTEN {}", quote_channel(c)),
                     Some((c.clone(), false)),
                 ),
-                Order::Notify(c, p) => (
-                    format!("NOTIFY {}, '{}'", quote_channel(c), p.replace('\'', "''")),
-                    None,
-                ),
+                // Channel and payload travel as parameters: no quoting, whatever the server's
+                // `standard_conforming_strings` says about backslashes.
+                Order::Notify(..) => (NOTIFY_SQL.to_string(), None),
             };
-            let result = client.batch_execute(&sql);
+            let result = match &order {
+                Order::Notify(c, p) => client.execute(NOTIFY_SQL, &[c, p]).map(|_| ()),
+                _ => client.batch_execute(&sql),
+            };
             let mut s = shared.lock();
             match result {
                 Ok(()) => {

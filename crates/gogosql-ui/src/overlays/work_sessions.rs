@@ -52,7 +52,7 @@ impl Overlay for ReconnectPrompt {
                 );
                 widgets::soft_badge(
                     ui,
-                    &t(descriptor.environment.key()),
+                    t(descriptor.environment.key()),
                     p.environment(descriptor.environment),
                 );
             });
@@ -87,7 +87,7 @@ impl Overlay for ReconnectPrompt {
                 // A remembered answer is "all" or "none": a choice of connections cannot be
                 // replayed for other work sessions, so the button waits for the box to be cleared.
                 let chosen_button =
-                    widgets::button_enabled(ui, !remember, None, &t("WorkSession_ReconnectChosen"))
+                    widgets::button_enabled(ui, !remember, None, t("WorkSession_ReconnectChosen"))
                         .on_disabled_hover_text(t("WorkSession_RememberNotChosen"));
                 if chosen_button.clicked() {
                     state.send(wb(W::Reconnect {
@@ -96,7 +96,7 @@ impl Overlay for ReconnectPrompt {
                     }));
                     result = OverlayResult::Close;
                 }
-                if widgets::button(ui, None, &t("WorkSession_ReconnectNone")).clicked() {
+                if widgets::button(ui, None, t("WorkSession_ReconnectNone")).clicked() {
                     if remember {
                         state.send(wb(W::Reconnect {
                             connections: Vec::new(),

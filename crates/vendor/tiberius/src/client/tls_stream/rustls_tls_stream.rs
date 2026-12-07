@@ -168,7 +168,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
                     // GoGoSql patch: the check replaces the roots, which may be absent.
                     finish_client_auth(config, builder.with_root_certificates(RootCertStore::empty()))?
                 } else {
-                    finish_client_auth(config, builder.with_native_roots())?
+                    finish_client_auth(config, builder.with_native_roots()?)?
                 }
             }
         };
@@ -226,17 +226,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> AsyncWrite for TlsStream<S> {
 }
 
 trait ConfigBuilderExt {
-    fn with_native_roots(self) -> ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert>;
+    fn with_native_roots(
+        self,
+    ) -> crate::Result<ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert>>;
 }
 
 impl ConfigBuilderExt for ConfigBuilder<ClientConfig, WantsVerifier> {
-    fn with_native_roots(self) -> ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert> {
+    // GoGoSql patch: a system without root certificates is an error, never a panic.
+    fn with_native_roots(
+        self,
+    ) -> crate::Result<ConfigBuilder<ClientConfig, WantsTransparencyPolicyOrClientCert>> {
         let mut roots = RootCertStore::empty();
         let mut valid_count = 0;
         let mut invalid_count = 0;
 
-        for cert in rustls_native_certs::load_native_certs().expect("could not load platform certs")
-        {
+        let native = rustls_native_certs::load_native_certs().map_err(|e| {
+            crate::Error::Tls(format!("could not load the system root certificates: {e}"))
+        })?;
+        for cert in native {
             let cert = Certificate(cert.0);
             match roots.add(&cert) {
                 Ok(_) => valid_count += 1,
@@ -253,8 +260,13 @@ impl ConfigBuilderExt for ConfigBuilder<ClientConfig, WantsVerifier> {
             valid_count,
             invalid_count
         );
-        assert!(!roots.is_empty(), "no CA certificates found");
+        if roots.is_empty() {
+            return Err(crate::Error::Tls(
+                "no system root certificates were found; set a CA file or pin the certificate"
+                    .into(),
+            ));
+        }
 
-        self.with_root_certificates(roots)
+        Ok(self.with_root_certificates(roots))
     }
 }

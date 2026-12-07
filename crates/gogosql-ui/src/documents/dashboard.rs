@@ -163,7 +163,7 @@ pub struct DashboardDocument {
 impl DashboardDocument {
     pub fn new(id: DocumentId, spec: Option<DashboardSpec>) -> Self {
         let spec = spec.unwrap_or_else(|| DashboardSpec {
-            name: t("Dashboard_Untitled"),
+            name: t("Dashboard_Untitled").to_string(),
             refresh_seconds: 0,
             tiles: Vec::new(),
             variables: Vec::new(),
@@ -278,7 +278,7 @@ impl DashboardDocument {
             .clone()
             .filter(|s| s.is_open())
             .or_else(|| crate::workbench::active_session(state))
-            .ok_or_else(|| t("Execution_NoConnection"))
+            .ok_or_else(|| t("Execution_NoConnection").to_string())
     }
 
     fn refresh(&mut self, i: usize, state: &AppState) {
@@ -341,7 +341,7 @@ impl DashboardDocument {
             .filter(|s| s.is_open())
             .or_else(|| crate::workbench::active_session(state))
         else {
-            var.error = Some(t("Execution_NoConnection"));
+            var.error = Some(t("Execution_NoConnection").to_string());
             return;
         };
         if let Some(p) = var.pending.take() {
@@ -422,7 +422,7 @@ impl DashboardDocument {
                 ui.label(RichText::new(&spec.name).color(p.muted));
                 let before = spec.selected.clone();
                 let shown = if spec.selected.is_empty() {
-                    t("Dashboard_NoValue")
+                    t("Dashboard_NoValue").to_string()
                 } else {
                     spec.selected.clone()
                 };
@@ -516,14 +516,14 @@ impl DashboardDocument {
                         widgets::combo(
                             ui,
                             ("var_kind", self.id),
-                            &t("Dashboard_VariableKind"),
+                            t("Dashboard_VariableKind"),
                             &mut spec.kind,
                             &kinds.map(String::from),
                             120.0,
                             |k| match k.as_str() {
-                                "number" => t("Params_Number"),
-                                "raw" => t("Params_Raw"),
-                                _ => t("Params_Text"),
+                                "number" => t("Params_Number").to_string(),
+                                "raw" => t("Params_Raw").to_string(),
+                                _ => t("Params_Text").to_string(),
                             },
                         );
                         ui.end_row();
@@ -664,7 +664,7 @@ impl DashboardDocument {
                     tile.error = None;
                     tile.result = Some(set);
                 }
-                Ok(None) => tile.error = Some(t("Reports_NoRows")),
+                Ok(None) => tile.error = Some(t("Reports_NoRows").to_string()),
                 Err(e) => tile.error = Some(e),
             }
         }
@@ -869,7 +869,7 @@ impl DashboardDocument {
                             .connection
                             .and_then(|id| state.saved_connections.iter().find(|d| d.id == id))
                             .map(|d| d.display_name.clone())
-                            .unwrap_or_else(|| t("Dashboard_DashboardConnection"));
+                            .unwrap_or_else(|| t("Dashboard_DashboardConnection").to_string());
                         let named = egui::ComboBox::from_id_salt(("tile_conn", self.id))
                             .selected_text(current)
                             .show_ui(ui, |ui| {
@@ -886,7 +886,7 @@ impl DashboardDocument {
                                     );
                                 }
                             });
-                        crate::widgets::name_combo(&named.response, &t("Dashboard_Connection"));
+                        crate::widgets::name_combo(&named.response, t("Dashboard_Connection"));
                         ui.end_row();
                         ui.label("");
                         ui.checkbox(&mut spec.wide, t("Dashboard_Wide"));
@@ -1011,7 +1011,7 @@ impl Document for DashboardDocument {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+            crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
             if let Some(s) = chosen {
                 self.session = Some(s);
                 self.load_variables(state);
@@ -1042,21 +1042,21 @@ impl Document for DashboardDocument {
             let named = egui::ComboBox::from_id_salt(("dash_every", self.id))
                 .width(80.0)
                 .selected_text(if secs == 0 {
-                    t("Dashboard_Manual")
+                    t("Dashboard_Manual").to_string()
                 } else {
                     format!("{secs} s")
                 })
                 .show_ui(ui, |ui| {
                     for s in [0u64, 2, 5, 10, 30, 60, 300] {
                         let label = if s == 0 {
-                            t("Dashboard_Manual")
+                            t("Dashboard_Manual").to_string()
                         } else {
                             format!("{s} s")
                         };
                         ui.selectable_value(&mut secs, s, label);
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Dashboard_Every"));
+            crate::widgets::name_combo(&named.response, t("Dashboard_Every"));
             self.spec.refresh_seconds = secs;
             if secs > 0 {
                 let (icon, key) = if self.paused {

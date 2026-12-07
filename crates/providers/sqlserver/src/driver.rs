@@ -36,7 +36,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 type TdsClient = Client<Compat<TcpStream>>;
 
-/// How long a login may take before it is given up, as SqlClient's default Connect Timeout.
+/// How long a login may take before it is given up, the usual 15-second login timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// How many statement descriptions are remembered per connection.
@@ -667,92 +667,42 @@ fn assemble(sets: Vec<CollectedSet>, outcomes: &[Outcome]) -> Vec<DriverResult> 
 }
 
 /// Turns the binding names the dialect writes (`@p0`) into tiberius' positional `@P1..@Pn`,
-/// skipping strings, quoted identifiers and comments.
+/// outside strings, quoted identifiers and comments, as the shared tokenizer places them with
+/// SQL Server's rules (`N'…'`, brackets, nested comments). Text the tokenizer cannot place (an
+/// unterminated string) is copied as is.
 pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<values::Bound>) {
+    use gogosql_sql::Dialect;
+    use gogosql_sql::tokenizer::{TokenKind, tokenize_checked};
     if params.is_empty() {
         return (sql.to_string(), Vec::new());
     }
-    let names: Vec<String> = params
+    let names: Vec<&str> = params
         .iter()
-        .map(|(name, _)| name.trim_start_matches('@').to_ascii_lowercase())
+        .map(|(name, _)| name.trim_start_matches('@'))
         .collect();
-    let chars: Vec<char> = sql.chars().collect();
+    let dialect = crate::dialect::SqlServerDialect::instance();
+    let (tokens, _) = tokenize_checked(sql, Some(dialect.splitter_options()));
     let mut out = String::with_capacity(sql.len() + 8);
-    let mut i = 0;
-    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '$';
-    while i < chars.len() {
-        let c = chars[i];
-        let next = chars.get(i + 1).copied();
-        // Copies a delimited run verbatim, honouring a doubled closing delimiter.
-        let copy_delimited = |close: char, out: &mut String, i: &mut usize| {
-            out.push(chars[*i]);
-            *i += 1;
-            while *i < chars.len() {
-                out.push(chars[*i]);
-                if chars[*i] == close {
-                    if chars.get(*i + 1) == Some(&close) {
-                        out.push(close);
-                        *i += 2;
-                        continue;
-                    }
-                    *i += 1;
-                    return;
-                }
-                *i += 1;
-            }
-        };
-        match c {
-            '\'' => copy_delimited('\'', &mut out, &mut i),
-            '"' => copy_delimited('"', &mut out, &mut i),
-            '[' => copy_delimited(']', &mut out, &mut i),
-            '-' if next == Some('-') => {
-                while i < chars.len() && chars[i] != '\n' {
-                    out.push(chars[i]);
-                    i += 1;
-                }
-            }
-            '/' if next == Some('*') => {
-                let mut depth = 0;
-                while i < chars.len() {
-                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
-                        depth += 1;
-                        out.push_str("/*");
-                        i += 2;
-                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
-                        depth -= 1;
-                        out.push_str("*/");
-                        i += 2;
-                        if depth == 0 {
-                            break;
-                        }
-                    } else {
-                        out.push(chars[i]);
-                        i += 1;
-                    }
-                }
-            }
-            '@' if next != Some('@') && (i == 0 || !is_word(chars[i - 1])) => {
-                let start = i + 1;
-                let mut end = start;
-                while end < chars.len() && is_word(chars[end]) && chars[end] != '@' {
-                    end += 1;
-                }
-                let word: String = chars[start..end]
-                    .iter()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                match names.iter().position(|n| *n == word) {
-                    Some(position) => out.push_str(&format!("@P{}", position + 1)),
-                    None => out.extend(&chars[i..end]),
-                }
-                i = end;
-            }
-            _ => {
-                out.push(c);
-                i += 1;
-            }
+    let mut copied = 0;
+    for token in &tokens {
+        if token.kind != TokenKind::Word {
+            continue;
         }
+        // `@@name` is a server variable, never a parameter.
+        let Some(word) = token.text.strip_prefix('@').filter(|w| !w.starts_with('@')) else {
+            continue;
+        };
+        let Some(position) = names
+            .iter()
+            .position(|n| !n.is_empty() && n.eq_ignore_ascii_case(word))
+        else {
+            continue;
+        };
+        out.push_str(&sql[copied..token.start]);
+        out.push_str(&format!("@P{}", position + 1));
+        copied = token.start + token.text.len();
     }
+    out.push_str(&sql[copied..]);
     (
         out,
         params
@@ -1000,6 +950,30 @@ impl DriverConnection for SqlServerConnection {
         }))
     }
 
+    /// `@@TRANCOUNT` and the IMPLICIT_TRANSACTIONS bit of `@@OPTIONS`: what is open on the
+    /// server, whatever started it. Not asked while the connection is down (it would reconnect).
+    fn transaction_status(&mut self) -> Option<GgsResult<gogosql_data::ServerTransaction>> {
+        if self.client.is_none() || self.transaction_lost {
+            return None;
+        }
+        Some(
+            self.query("SELECT @@TRANCOUNT, @@OPTIONS & 2", &[])
+                .map(|(_, rows)| {
+                    let number = |i: usize| {
+                        rows.first()
+                            .and_then(|r| r.get(i))
+                            .and_then(|v| v.to_invariant_string())
+                            .and_then(|t| t.trim().parse::<i64>().ok())
+                            .unwrap_or(0)
+                    };
+                    gogosql_data::ServerTransaction {
+                        implicit_mode: number(1) != 0,
+                        open: Some(number(0) > 0),
+                    }
+                }),
+        )
+    }
+
     /// A connection lost to a cancel is reopened on the next command, so it counts as alive,
     /// unless a transaction was lost with it: that breakage is not hidden.
     fn is_alive(&mut self) -> bool {
@@ -1099,6 +1073,9 @@ mod tests {
             "SELECT '@p0', [@p1], @P2 -- @p0\nFROM t WHERE a = @P1 AND b = @@ROWCOUNT /* @p1 */ AND c = @p10"
         );
         assert_eq!(binds.len(), 2);
+        // A Unicode literal and a nested comment hide their names as well.
+        let (sql, _) = rewrite_parameters("SELECT N'@p0', /* a /* @p0 */ @p1 */ @P0", &params);
+        assert_eq!(sql, "SELECT N'@p0', /* a /* @p0 */ @p1 */ @P1");
     }
 
     #[test]

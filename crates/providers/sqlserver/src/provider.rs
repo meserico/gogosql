@@ -29,8 +29,8 @@ pub const AUTHENTICATION_PARAMETER: &str = "Authentication";
 pub const USERNAME_PARAMETER: &str = "Username";
 pub const PASSWORD_PARAMETER: &str = "Password";
 pub const TRUST_CERTIFICATE_PARAMETER: &str = "TrustServerCertificate";
-/// New in the Rust version: SqlClient always encrypted (its default), which a server without a
-/// certificate cannot do; the switch makes that choice visible instead of implicit.
+/// Encryption on or off. Always encrypting is what a server without a certificate cannot do;
+/// the switch makes that choice visible instead of implicit.
 pub const ENCRYPT_PARAMETER: &str = "Encrypt";
 /// The value selecting SQL Server authentication.
 pub const SQL_PASSWORD_AUTHENTICATION: &str = "SqlPassword";
@@ -238,7 +238,7 @@ impl Endpoint {
         })
     }
 
-    /// `host[\instance][,port]`, the data source as SqlClient wrote it.
+    /// `host[\instance][,port]`, the usual SQL Server data-source form.
     pub fn data_source(&self) -> String {
         let mut source = self.host.clone();
         if let Some(instance) = &self.instance {
@@ -251,7 +251,7 @@ impl Endpoint {
         source
     }
 
-    /// A connection string without the password, in SqlClient's words, for diagnostics.
+    /// A connection string without the password, with the usual SQL Server keywords, for diagnostics.
     pub fn describe(&self) -> String {
         let mut parts = vec![
             format!("Data Source={}", self.data_source()),

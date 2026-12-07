@@ -309,7 +309,7 @@ pub fn layout(
     if n == 0 || state.ys.is_empty() {
         scene.shapes.push(Shape::Text {
             pos: Pos2::new(size.x / 2.0, size.y / 2.0),
-            text: t("Chart_NoData"),
+            text: t("Chart_NoData").to_string(),
             color: muted,
             size: 13.0,
             align: 0,
@@ -822,7 +822,7 @@ fn show(
                     ui.selectable_value(&mut state.x, Some(i), &c.name);
                 }
             });
-        crate::widgets::name_combo(&named.response, &t("A11y_XAxis"));
+        crate::widgets::name_combo(&named.response, t("A11y_XAxis"));
         ui.menu_button(format!("Y ({})", state.ys.len()), |ui| {
             for (i, c) in columns.iter().enumerate() {
                 let mut on = state.ys.contains(&i);
@@ -850,7 +850,7 @@ fn show(
             state.pending_svg = Some(crate::file_dialogs::save_file(
                 ui.ctx(),
                 crate::file_dialogs::DialogPurpose::Other("chart-svg".into()),
-                t("Chart_ExportSvg"),
+                t("Chart_ExportSvg").to_string(),
                 "chart.svg".into(),
                 vec![("SVG".into(), vec!["svg".into()])],
             ));
@@ -863,7 +863,7 @@ fn show(
             state.pending_png = Some(crate::file_dialogs::save_file(
                 ui.ctx(),
                 crate::file_dialogs::DialogPurpose::Other("chart-png".into()),
-                t("Chart_ExportPng"),
+                t("Chart_ExportPng").to_string(),
                 "chart.png".into(),
                 vec![("PNG".into(), vec!["png".into()])],
             ));

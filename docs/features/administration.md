@@ -161,7 +161,8 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **Where:** View > Task Center, Scheduled tasks section > New scheduled task.
 - **How:** the action is a Backup (connection, database, backup folder), a Saved export, or a SQL
   script (text, or a script file read at each run). Choose the First run (`YYYY-MM-DD HH:MM`) and
-  Repeat: Once, Hourly, Daily, Weekly or Monthly. Tasks can be enabled, edited, deleted, or run
+  Repeat: Once, Hourly, Daily, Weekly or Monthly. Daily, weekly and monthly runs keep their
+  local time of day across daylight-saving changes; hourly runs step in UTC. Tasks can be enabled, edited, deleted, or run
   with Run now; each run keeps its log and a failure raises a notification. Delete asks for
   Confirm delete. A saved export that a task runs cannot be deleted ("This saved export is run
   by: …"). Saving a task in the editor keeps the runs recorded while the editor was open. A

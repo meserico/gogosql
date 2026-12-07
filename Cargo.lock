@@ -2881,7 +2881,6 @@ dependencies = [
 name = "gogosql-localization"
 version = "0.5.0"
 dependencies = [
- "parking_lot",
  "regex",
  "serde_json",
  "sys-locale",

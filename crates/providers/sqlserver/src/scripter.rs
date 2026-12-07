@@ -79,7 +79,7 @@ fn script_sequence(
         "SELECT TYPE_NAME(q.user_type_id), CONVERT(nvarchar(64), q.start_value), \
          CONVERT(nvarchar(64), q.increment), CONVERT(nvarchar(64), q.minimum_value), \
          CONVERT(nvarchar(64), q.maximum_value), CONVERT(int, q.is_cycling), \
-         CONVERT(int, q.is_cached), q.cache_size \
+         CONVERT(int, q.is_cached), q.cache_size, CONVERT(int, q.precision), CONVERT(int, q.scale) \
          FROM sys.sequences q WHERE q.object_id = OBJECT_ID(@p0)",
         &[("@p0".into(), Value::Text(qualified_name.to_string()))],
     )?;
@@ -89,10 +89,15 @@ fn script_sequence(
                 .and_then(|v| v.to_invariant_string())
                 .unwrap_or_default()
         };
+        let declared = sequence_type(
+            &cell(0),
+            crate::util::int(r.get(8)),
+            crate::util::int(r.get(9)),
+        );
         sequence_statement(
             qualified_name,
             &[
-                &cell(0),
+                &declared,
                 &cell(1),
                 &cell(2),
                 &cell(3),
@@ -103,6 +108,17 @@ fn script_sequence(
             ],
         )
     }))
+}
+
+/// A sequence's type as declared: `decimal` and `numeric` keep their precision and scale (a bare
+/// `decimal` is decimal(18,0), too narrow for the original's MAXVALUE).
+pub fn sequence_type(type_name: &str, precision: Option<i64>, scale: Option<i64>) -> String {
+    crate::catalog::sql_server_declared_type(&gogosql_data::information_schema::DeclaredType {
+        data_type: Some(type_name.to_string()),
+        numeric_precision: precision,
+        numeric_scale: scale,
+        ..Default::default()
+    })
 }
 
 /// `CREATE SEQUENCE` from type, start, increment, minimum, maximum, cycling (0/1), cached (0/1)
@@ -198,6 +214,13 @@ mod tests {
         let sql = sequence_statement("[s].[q]", &["bigint", "1", "1", "1", "100", "0", "1", "10"]);
         assert!(sql.starts_with("CREATE SEQUENCE [s].[q] AS bigint"));
         assert!(sql.contains("NO CYCLE") && sql.contains("CACHE 10;"));
+        let wide = sequence_type("decimal", Some(38), Some(0));
+        assert_eq!(wide, "decimal(38,0)");
+        assert_eq!(sequence_type("numeric", Some(10), Some(2)), "numeric(10,2)");
+        assert_eq!(sequence_type("bigint", Some(19), Some(0)), "bigint");
+        let max = "99999999999999999999999999999999999999";
+        let sql = sequence_statement("[s].[d]", &[&wide, "1", "1", "1", max, "0", "0", ""]);
+        assert!(sql.starts_with("CREATE SEQUENCE [s].[d] AS decimal(38,0)"));
         assert!(SqlServerScripter.can_script(
             &MetadataNode::new("q", "q", MetadataNodeKind::Sequence),
             ScriptKind::Create

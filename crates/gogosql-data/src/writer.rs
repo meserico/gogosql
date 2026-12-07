@@ -164,25 +164,8 @@ pub fn try_preview_with(
         .collect()
 }
 
-pub fn apply(
-    session: &Session,
-    result: &ResultSet,
-    changes: &[RowChange],
-) -> GgsResult<RowChangeResult> {
-    apply_with(session, result, changes, WriteOptions::default())
-}
-
-/// [`apply`] under the given options.
-pub fn apply_with(
-    session: &Session,
-    result: &ResultSet,
-    changes: &[RowChange],
-    options: WriteOptions,
-) -> GgsResult<RowChangeResult> {
-    apply_limited(session, result, changes, options, WriteLimits::none())
-}
-
-/// [`apply_with`] within Stop and the command timeout.
+/// Applies the grid's changes as one transaction, within Stop and the command timeout
+/// (`limits`; tests pass [`WriteLimits::none`]).
 pub fn apply_limited(
     session: &Session,
     result: &ResultSet,
@@ -465,6 +448,23 @@ fn quote(dialect: &dyn Dialect, result: &ResultSet, ordinal: usize) -> GgsResult
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply(
+        session: &Session,
+        result: &ResultSet,
+        changes: &[RowChange],
+    ) -> GgsResult<RowChangeResult> {
+        apply_with(session, result, changes, WriteOptions::default())
+    }
+
+    fn apply_with(
+        session: &Session,
+        result: &ResultSet,
+        changes: &[RowChange],
+        options: WriteOptions,
+    ) -> GgsResult<RowChangeResult> {
+        apply_limited(session, result, changes, options, WriteLimits::none())
+    }
     use crate::driver::DriverResult;
     use crate::testing::{FakeProvider, TestDialect, descriptor};
     use gogosql_abstractions::{

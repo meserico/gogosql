@@ -184,12 +184,12 @@ fn boot(state: &AppState, ctx: &egui::Context) -> Option<(String, super::mcp_too
     }
     let (tx, rx) = channel();
     let secrets = state.stores.app_secrets();
-    let paths = state.paths.clone();
+    let library = state.stores.library();
     let ctx = ctx.clone();
     let spawned = std::thread::Builder::new()
         .name("gogosql-mcp-boot".into())
         .spawn(move || {
-            let ready = load_token(&secrets).map(|t| (t, super::mcp_tools::Library::open(&paths)));
+            let ready = load_token(&secrets).map(|t| (t, library));
             let _ = tx.send(ready);
             ctx.request_repaint();
         });
@@ -637,7 +637,7 @@ fn approvals_ui(ctx: &egui::Context, shared: &Shared) {
                                         .interactive(false)
                                         .desired_width(480.0),
                                 ),
-                                &t("A11y_SqlText"),
+                                t("A11y_SqlText"),
                             );
                         });
                     ui.horizontal(|ui| {
@@ -738,7 +738,10 @@ mod tests {
         let local = start(
             &ctx,
             settings.clone(),
-            ("t".into(), super::super::mcp_tools::Library::open(&paths)),
+            (
+                "t".into(),
+                crate::stores::Stores::open(&paths, gogosql_providers::registry()).library(),
+            ),
         );
         assert!(local.error.is_none(), "{:?}", local.error);
         local.shut_down();
@@ -746,7 +749,10 @@ mod tests {
         let remote = start(
             &ctx,
             settings,
-            ("t".into(), super::super::mcp_tools::Library::open(&paths)),
+            (
+                "t".into(),
+                crate::stores::Stores::open(&paths, gogosql_providers::registry()).library(),
+            ),
         );
         assert!(remote.error.is_none(), "{:?}", remote.error);
         assert!(request(port, "POST /mcp HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 401"));

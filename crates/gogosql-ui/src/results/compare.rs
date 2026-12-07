@@ -389,7 +389,7 @@ impl CompareView {
                         .speed(0.001)
                         .range(0.0..=f64::MAX),
                 ),
-                &t("Compare_Tolerance"),
+                t("Compare_Tolerance"),
             );
             // A drag reports a change on every frame: the diff is made once it ends.
             if r.drag_stopped() || (r.changed() && !r.dragged()) {

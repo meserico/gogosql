@@ -45,7 +45,7 @@ pub fn provider() -> Arc<dyn DatabaseProvider> {
     Arc::new(PostgreSqlProvider::new())
 }
 
-/// The TLS modes of the connection form, named as Npgsql named them so saved connections keep
+/// The TLS modes of the connection form, under the names saved connections already use, so they keep
 /// their meaning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SslMode {
@@ -230,15 +230,17 @@ impl DatabaseProvider for PostgreSqlProvider {
             sink.lock()
                 .push(format!("{}: {}", notice.severity(), notice.message()));
         });
-        let client = config
+        let mut client = config
             .connect(tls.clone())
             .map_err(|e| map_error(&e, None))?;
         cancel.check()?;
+        let version = driver::read_server_version(&mut client)?;
         Ok(Box::new(PgConnection::new(
             client,
             notices,
             tls,
             descriptor.is_read_only,
+            version,
         )))
     }
 

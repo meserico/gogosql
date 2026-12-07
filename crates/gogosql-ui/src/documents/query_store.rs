@@ -392,7 +392,7 @@ impl QueryStoreDocument {
                         Err(e) => self.error = Some(e.to_string()),
                     }
                 }
-                Ok(None) => self.error = Some(t("QueryStore_NoPlan")),
+                Ok(None) => self.error = Some(t("QueryStore_NoPlan").to_string()),
                 Err(e) => self.error = Some(e),
             }
         }
@@ -410,7 +410,7 @@ impl QueryStoreDocument {
             match failed {
                 Some(e) => self.error = Some(e),
                 None => {
-                    self.status = Some(t("QueryStore_Done"));
+                    self.status = Some(t("QueryStore_Done").to_string());
                     if let Some(q) = self.query_id {
                         self.load_plans(state, q);
                     }
@@ -436,7 +436,7 @@ impl Document for QueryStoreDocument {
     }
 
     fn title(&self) -> String {
-        t("QueryStore_Title")
+        t("QueryStore_Title").to_string()
     }
 
     fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
@@ -497,7 +497,7 @@ impl Document for QueryStoreDocument {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+            crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
             widgets::toolbar_separator(ui);
             for (v, key) in [
                 (View::Regressed, "QueryStore_Regressed"),
@@ -520,7 +520,7 @@ impl Document for QueryStoreDocument {
                             }
                         }
                     });
-                crate::widgets::name_combo(&named.response, &t("A11y_Metric"));
+                crate::widgets::name_combo(&named.response, t("A11y_Metric"));
             }
             if self.view != View::Forced {
                 ui.label(t("QueryStore_Hours"));

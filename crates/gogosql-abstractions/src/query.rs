@@ -85,8 +85,21 @@ impl FilterOperator {
     pub fn needs_value(self) -> bool {
         !matches!(self, Self::IsNull | Self::IsNotNull)
     }
-    pub fn key(self) -> String {
-        format!("Enum_FilterOperator_{self:?}")
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Equals => "Enum_FilterOperator_Equals",
+            Self::NotEquals => "Enum_FilterOperator_NotEquals",
+            Self::LessThan => "Enum_FilterOperator_LessThan",
+            Self::LessOrEqual => "Enum_FilterOperator_LessOrEqual",
+            Self::GreaterThan => "Enum_FilterOperator_GreaterThan",
+            Self::GreaterOrEqual => "Enum_FilterOperator_GreaterOrEqual",
+            Self::Contains => "Enum_FilterOperator_Contains",
+            Self::StartsWith => "Enum_FilterOperator_StartsWith",
+            Self::EndsWith => "Enum_FilterOperator_EndsWith",
+            Self::IsNull => "Enum_FilterOperator_IsNull",
+            Self::IsNotNull => "Enum_FilterOperator_IsNotNull",
+            Self::In => "Enum_FilterOperator_In",
+        }
     }
 }
 
@@ -103,8 +116,12 @@ pub enum QueryValueKind {
 
 impl QueryValueKind {
     pub const ALL: [Self; 3] = [Self::Text, Self::Number, Self::Expression];
-    pub fn key(self) -> String {
-        format!("Enum_QueryValueKind_{self:?}")
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Text => "Enum_QueryValueKind_Text",
+            Self::Number => "Enum_QueryValueKind_Number",
+            Self::Expression => "Enum_QueryValueKind_Expression",
+        }
     }
 }
 
@@ -130,8 +147,16 @@ impl AggregateFunction {
         Self::Minimum,
         Self::Maximum,
     ];
-    pub fn key(self) -> String {
-        format!("Enum_AggregateFunction_{self:?}")
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::None => "Enum_AggregateFunction_None",
+            Self::Count => "Enum_AggregateFunction_Count",
+            Self::CountDistinct => "Enum_AggregateFunction_CountDistinct",
+            Self::Sum => "Enum_AggregateFunction_Sum",
+            Self::Average => "Enum_AggregateFunction_Average",
+            Self::Minimum => "Enum_AggregateFunction_Minimum",
+            Self::Maximum => "Enum_AggregateFunction_Maximum",
+        }
     }
 }
 

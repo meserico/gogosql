@@ -130,7 +130,7 @@ pub(crate) fn rename_folder_entry(
     if let Some(editing) = renaming.as_mut() {
         crate::widgets::name_field(
             ui.text_edit_singleline(&mut editing.1),
-            &t("Connections_RenameFolder"),
+            t("Connections_RenameFolder"),
         );
     }
     if ui.button(t("Common_Ok")).clicked() {
@@ -181,7 +181,7 @@ impl ConnectionsTool {
                 widgets::search_field(
                     ui,
                     &mut self.filter,
-                    &t("Connections_Filter"),
+                    t("Connections_Filter"),
                     ui.available_width().min(200.0),
                 );
             });
@@ -357,7 +357,7 @@ impl ConnectionsTool {
                         text = text.color(crate::theme::rgb([r, g, b]));
                     }
                     ui.label(text);
-                    widgets::soft_badge(ui, &t(descriptor.environment.key()), env);
+                    widgets::soft_badge(ui, t(descriptor.environment.key()), env);
                     if descriptor.is_read_only {
                         widgets::soft_badge(
                             ui,
@@ -370,7 +370,7 @@ impl ConnectionsTool {
                     .as_ref()
                     .and_then(|s| s.server_info())
                     .map(|i| format!("{} {}", i.product_name, i.server_version))
-                    .unwrap_or(provider_name.clone());
+                    .unwrap_or_else(|| provider_name.to_string());
                 ui.label(RichText::new(detail).size(11.5).color(p.muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -487,7 +487,7 @@ pub(crate) fn connection_menu(
         ui.menu_button(t("Connection_MoveToFolder"), |ui| {
             crate::widgets::name_field(
                 ui.text_edit_singleline(folder_edit),
-                &t("Connection_MoveToFolder"),
+                t("Connection_MoveToFolder"),
             );
             if ui.button(t("Common_Ok")).clicked() {
                 state.send(wb(W::MoveConnection {

@@ -159,7 +159,9 @@ impl ScheduledTask {
 /// The first occurrence after `now` (and after `due`, when it was last due) of a schedule that
 /// started at `start`.
 ///
-/// Monthly occurrences are counted from `start`, in local time: the n-th is n months after it on
+/// Daily and weekly occurrences are counted from `start` in local wall-clock time, so a task at
+/// 09:00 stays at 09:00 when the clocks change; hourly ones step in UTC. Monthly occurrences
+/// are counted from `start`, in local time too: the n-th is n months after it on
 /// the same day of the month, clamped to the month's length, so a task on the 31st runs on the
 /// 28th in February and on the 31st again in March. A local time that does not exist (the
 /// hour skipped when clocks go forward) moves to the same time one hour later, so a schedule
@@ -171,16 +173,29 @@ pub fn next_after(
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
     let after = due.max(now);
-    let step = match recurrence {
-        Recurrence::Once => return None,
-        Recurrence::Hourly => Duration::hours(1),
-        Recurrence::Daily => Duration::days(1),
-        Recurrence::Weekly => Duration::weeks(1),
-        Recurrence::Monthly => return next_month(start, due, after),
-    };
-    // Straight to the first step past `after`: no loop through every missed hour.
-    let missed = (after - due).num_seconds() / step.num_seconds() + 1;
-    Some(due + step * i32::try_from(missed).ok()?)
+    match recurrence {
+        Recurrence::Once => None,
+        Recurrence::Hourly => {
+            // Straight to the first hour past `after`: no loop through every missed hour.
+            let step = Duration::hours(1);
+            let missed = (after - due).num_seconds() / step.num_seconds() + 1;
+            Some(due + step * i32::try_from(missed).ok()?)
+        }
+        Recurrence::Daily => next_by_days(start, after, 1),
+        Recurrence::Weekly => next_by_days(start, after, 7),
+        Recurrence::Monthly => next_month(start, due, after),
+    }
+}
+
+/// The first occurrence past `after` of a schedule every `days` days from `start`, at `start`'s
+/// local wall-clock time.
+fn next_by_days(start: DateTime<Utc>, after: DateTime<Utc>, days: i64) -> Option<DateTime<Utc>> {
+    let local = start.with_timezone(&Local).naive_local();
+    // Straight to the occurrence just before `after` (a day either way for the clock change).
+    let first = ((after - start).num_days() / days - 1).max(0);
+    (first..first + 4)
+        .filter_map(|n| local_to_utc(local.checked_add_signed(Duration::days(n * days))?))
+        .find(|next| *next > after)
 }
 
 fn next_month(
@@ -283,6 +298,30 @@ mod tests {
             .earliest()
             .unwrap()
             .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn daily_and_weekly_tasks_keep_their_local_time_across_a_year() {
+        use chrono::Timelike;
+        let start = local(2027, 1, 4, 9);
+        for (recurrence, step) in [(Recurrence::Daily, 1), (Recurrence::Weekly, 7)] {
+            let mut due = start;
+            for n in 1..=(365 / step) {
+                due = next_after(recurrence, start, due, due).unwrap();
+                let at = due.with_timezone(&Local);
+                assert_eq!((at.hour(), at.minute()), (9, 0), "{recurrence:?} #{n}");
+                assert_eq!(
+                    at.date_naive(),
+                    start.with_timezone(&Local).date_naive() + Duration::days(n * step)
+                );
+            }
+        }
+        // A run missed for ten days runs once, at the next occurrence.
+        let next = next_after(Recurrence::Daily, start, start, start + Duration::days(10)).unwrap();
+        assert_eq!(
+            next.with_timezone(&Local).date_naive(),
+            start.with_timezone(&Local).date_naive() + Duration::days(11)
+        );
     }
 
     #[test]

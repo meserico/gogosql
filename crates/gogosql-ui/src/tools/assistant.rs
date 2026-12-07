@@ -82,7 +82,7 @@ impl AssistantTool {
         let p = Palette::of(ui.ctx());
         if !state.settings.ext.ai.enabled {
             ui.label(RichText::new(t("Assistant_Disabled")).color(p.muted));
-            if widgets::button(ui, None, &t("Menu_Tools_Preferences")).clicked() {
+            if widgets::button(ui, None, t("Menu_Tools_Preferences")).clicked() {
                 state.send(AppCommand::ShowPreferences);
             }
             return;
@@ -131,7 +131,7 @@ impl AssistantTool {
                     .desired_rows(3)
                     .desired_width(f32::INFINITY),
             ),
-            &crate::i18n::t("Assistant_Placeholder"),
+            crate::i18n::t("Assistant_Placeholder"),
         );
         let busy = self.waiting.is_some();
         ui.horizontal_wrapped(|ui| {
@@ -141,10 +141,10 @@ impl AssistantTool {
             {
                 self.ask(state, Task::WriteSql);
             }
-            if widgets::button(ui, None, &t("Assistant_Explain")).clicked() && !busy {
+            if widgets::button(ui, None, t("Assistant_Explain")).clicked() && !busy {
                 self.ask(state, Task::Explain);
             }
-            if widgets::button(ui, None, &t("Assistant_ExplainError")).clicked() && !busy {
+            if widgets::button(ui, None, t("Assistant_ExplainError")).clicked() && !busy {
                 self.ask(state, Task::ExplainError);
             }
         });
@@ -161,7 +161,7 @@ impl AssistantTool {
                     && widgets::button(
                         ui,
                         Some(crate::icons::NEW_QUERY),
-                        &t("Assistant_OpenInEditor"),
+                        t("Assistant_OpenInEditor"),
                     )
                     .clicked()
                 {

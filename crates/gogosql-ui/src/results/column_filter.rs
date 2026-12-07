@@ -63,9 +63,9 @@ impl Operator {
             Self::NotIn => "NOT IN".into(),
             Self::Between => "BETWEEN".into(),
             Self::Like => "LIKE".into(),
-            Self::Contains => t("Filter_Contains"),
-            Self::StartsWith => t("Filter_StartsWith"),
-            Self::EndsWith => t("Filter_EndsWith"),
+            Self::Contains => t("Filter_Contains").to_string(),
+            Self::StartsWith => t("Filter_StartsWith").to_string(),
+            Self::EndsWith => t("Filter_EndsWith").to_string(),
             Self::IsNull => "IS NULL".into(),
             Self::IsNotNull => "IS NOT NULL".into(),
         }

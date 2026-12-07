@@ -200,15 +200,15 @@ impl Palette {
             fixed.push(Entry {
                 icon: ph::FILE_SQL,
                 text: title,
-                detail: t("Palette_Tab"),
+                detail: t("Palette_Tab").to_string(),
                 target: Target::Document(id),
             });
         }
         for (icon, key, make) in commands() {
             fixed.push(Entry {
                 icon,
-                text: t(key),
-                detail: t("Palette_Command"),
+                text: t(key).to_string(),
+                detail: t("Palette_Command").to_string(),
                 target: Target::Command(make),
             });
         }
@@ -224,7 +224,7 @@ impl Palette {
             fixed.push(Entry {
                 icon: ph::PLUGS_CONNECTED,
                 text: crate::workspace::connection_name(d),
-                detail: t("Palette_Connection"),
+                detail: t("Palette_Connection").to_string(),
                 target: Target::Connection(d.clone()),
             });
         }
@@ -292,7 +292,7 @@ impl Palette {
                         .extend(found.saved_queries.into_iter().map(|(name, path)| Entry {
                             icon: ph::FLOPPY_DISK,
                             text: name,
-                            detail: t("Palette_SavedQuery"),
+                            detail: t("Palette_SavedQuery").to_string(),
                             target: Target::SavedQuery(path),
                         }));
                 }
@@ -392,7 +392,7 @@ impl Overlay for Palette {
                     .font(egui::TextStyle::Heading)
                     .margin(egui::Margin::symmetric(10, 8)),
             ),
-            &crate::i18n::t("Palette_Placeholder"),
+            crate::i18n::t("Palette_Placeholder"),
         );
         if std::mem::take(&mut self.focus) {
             response.request_focus();

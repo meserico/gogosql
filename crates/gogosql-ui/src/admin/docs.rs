@@ -59,11 +59,11 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
         h.push_str(&format!("<h2 id=\"{}\">{}</h2>", anchor(t), esc(&t.name)));
         h.push_str(&header_row(&[
             "#".into(),
-            crate::i18n::t("Docs_Column"),
-            crate::i18n::t("Docs_Type"),
-            crate::i18n::t("Docs_Null"),
-            crate::i18n::t("Docs_Default"),
-            crate::i18n::t("Docs_Comment"),
+            crate::i18n::t("Docs_Column").to_string(),
+            crate::i18n::t("Docs_Type").to_string(),
+            crate::i18n::t("Docs_Null").to_string(),
+            crate::i18n::t("Docs_Default").to_string(),
+            crate::i18n::t("Docs_Comment").to_string().to_string(),
         ]));
         for (i, c) in t.columns.iter().enumerate() {
             h.push_str(&format!(
@@ -80,9 +80,9 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
         h.push_str("</table>");
         if !t.indexes.is_empty() {
             h.push_str(&header_row(&[
-                crate::i18n::t("Docs_Index"),
-                crate::i18n::t("Docs_Columns"),
-                crate::i18n::t("Docs_Unique"),
+                crate::i18n::t("Docs_Index").to_string(),
+                crate::i18n::t("Docs_Columns").to_string(),
+                crate::i18n::t("Docs_Unique").to_string(),
             ]));
             for ix in &t.indexes {
                 h.push_str(&format!(
@@ -101,9 +101,9 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
         }
         if !t.foreign_keys.is_empty() {
             h.push_str(&header_row(&[
-                crate::i18n::t("Docs_ForeignKey"),
-                crate::i18n::t("Docs_Columns"),
-                crate::i18n::t("Docs_References"),
+                crate::i18n::t("Docs_ForeignKey").to_string(),
+                crate::i18n::t("Docs_Columns").to_string(),
+                crate::i18n::t("Docs_References").to_string(),
             ]));
             for fk in &t.foreign_keys {
                 let target = tables.iter().find(|x| x.name == fk.referenced_table);

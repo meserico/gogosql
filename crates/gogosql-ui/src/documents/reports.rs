@@ -45,8 +45,8 @@ pub struct Report {
 fn builtin(name_key: &str, folder_key: &str, sql: &str, view: &str, chart: &str) -> Report {
     Report {
         id: name_key.into(),
-        name: t(name_key),
-        folder: t(folder_key),
+        name: t(name_key).to_string(),
+        folder: t(folder_key).to_string(),
         sql: sql.into(),
         view: view.into(),
         chart: chart.into(),
@@ -385,7 +385,7 @@ impl ReportList {
             self.reports = session
                 .map(|s| health_reports(workbench::engine_of(s)))
                 .unwrap_or_default();
-            let mine = t("Reports_Mine");
+            let mine = t("Reports_Mine").to_string();
             self.reports
                 .extend(prefs::get().reports.iter().map(|r| Report {
                     id: r.name.clone(),
@@ -503,7 +503,7 @@ impl ReportsDocument {
     /// given last time).
     fn run(&mut self, report: Report, state: &AppState) {
         let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
-            self.error = Some(t("Execution_NoConnection"));
+            self.error = Some(t("Execution_NoConnection").to_string());
             return;
         };
         let dialect = session.dialect();
@@ -525,7 +525,7 @@ impl ReportsDocument {
 
     fn start(&mut self, report: Report, sql: String, rows: usize, state: &AppState) {
         let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
-            self.error = Some(t("Execution_NoConnection"));
+            self.error = Some(t("Execution_NoConnection").to_string());
             return;
         };
         if let Some(p) = self.pending.take() {
@@ -610,7 +610,7 @@ impl ReportsDocument {
             .and_then(query::first_result_set)
         {
             Ok(Some(set)) => self.show_set(set, report.as_ref()),
-            Ok(None) => self.shown = Some(Shown::Text(t("Reports_NoRows"))),
+            Ok(None) => self.shown = Some(Shown::Text(t("Reports_NoRows").to_string())),
             Err(e) => self.error = Some(e),
         }
     }
@@ -794,7 +794,7 @@ impl Document for ReportsDocument {
     }
 
     fn title(&self) -> String {
-        t("Reports_Title")
+        t("Reports_Title").to_string()
     }
 
     fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
@@ -848,7 +848,7 @@ impl Document for ReportsDocument {
                         }
                     }
                 });
-            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+            crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
             if let Some(s) = chosen {
                 self.session = Some(s);
                 self.shown = None;
@@ -946,7 +946,7 @@ impl Document for ReportsDocument {
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| {
-                widgets::search_field(ui, &mut self.filter, &t("Columns_Search"), 220.0);
+                widgets::search_field(ui, &mut self.filter, t("Columns_Search"), 220.0);
                 let list = &self.list;
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if list.reports.is_empty() {

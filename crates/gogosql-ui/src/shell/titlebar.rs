@@ -112,7 +112,7 @@ pub fn show(
     );
     right.spacing_mut().item_spacing.x = 0.0;
     let maximized = right.input(|i| i.viewport().maximized.unwrap_or(false));
-    if caption_button(&mut right, icons::MINIMIZE, &t("TitleBar_Minimize"), false).clicked() {
+    if caption_button(&mut right, icons::MINIMIZE, t("TitleBar_Minimize"), false).clicked() {
         right
             .ctx()
             .send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -122,12 +122,12 @@ pub fn show(
     } else {
         (icons::MAXIMIZE, t("TitleBar_Maximize"))
     };
-    if caption_button(&mut right, max_icon, &max_tip, false).clicked() {
+    if caption_button(&mut right, max_icon, max_tip, false).clicked() {
         right
             .ctx()
             .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
     }
-    if caption_button(&mut right, icons::CLOSE, &t("TitleBar_Close"), true).clicked() {
+    if caption_button(&mut right, icons::CLOSE, t("TitleBar_Close"), true).clicked() {
         state.send(AppCommand::Quit);
     }
 }
@@ -202,13 +202,13 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             reset_menu_style(ui);
             if item(
                 ui,
-                &t("Menu_File_NewQuery"),
+                t("Menu_File_NewQuery"),
                 Some(&gestures::NEW_QUERY),
                 true,
             ) {
                 state.send(AppCommand::NewQuery(Default::default()));
             }
-            if item(ui, &t("Menu_File_NewVisualQuery"), None, ctx.has_session)
+            if item(ui, t("Menu_File_NewVisualQuery"), None, ctx.has_session)
                 && let Some(session) = active_or_first_session(state)
             {
                 state.send(AppCommand::OpenQueryBuilder {
@@ -216,13 +216,13 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                     node: None,
                 });
             }
-            if item(ui, &t("Menu_File_Open"), Some(&gestures::OPEN_FILE), true) {
+            if item(ui, t("Menu_File_Open"), Some(&gestures::OPEN_FILE), true) {
                 state.send(AppCommand::OpenFile);
             }
             ui.separator();
             if item(
                 ui,
-                &t("Menu_File_Save"),
+                t("Menu_File_Save"),
                 Some(&gestures::SAVE_FILE),
                 ctx.can_save,
             ) {
@@ -230,7 +230,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             }
             if item(
                 ui,
-                &t("Menu_File_SaveAs"),
+                t("Menu_File_SaveAs"),
                 Some(&gestures::SAVE_FILE_AS),
                 ctx.can_save,
             ) {
@@ -238,7 +238,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             }
             crate::workspace::menus::file_menu(ui, state, ctx.has_editor);
             ui.separator();
-            if item(ui, &t("Menu_File_Exit"), None, true) {
+            if item(ui, t("Menu_File_Exit"), None, true) {
                 state.send(AppCommand::Quit);
             }
         });
@@ -251,7 +251,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                 ("Menu_Edit_Redo", EditorAction::Redo, Some(&gestures::REDO)),
             ];
             for (key, action, shortcut) in actions {
-                if item(ui, &t(key), shortcut, e) {
+                if item(ui, t(key), shortcut, e) {
                     state.send(AppCommand::Editor(action));
                 }
             }
@@ -261,43 +261,33 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                 ("Menu_Edit_Copy", EditorAction::Copy),
                 ("Menu_Edit_Paste", EditorAction::Paste),
             ] {
-                if item(ui, &t(key), None, e) {
+                if item(ui, t(key), None, e) {
                     state.send(AppCommand::Editor(action));
                 }
             }
             ui.separator();
-            if item(ui, &t("Menu_Edit_Find"), Some(&gestures::FIND), e) {
+            if item(ui, t("Menu_Edit_Find"), Some(&gestures::FIND), e) {
                 state.send(AppCommand::Editor(EditorAction::Find));
             }
-            if item(ui, &t("Menu_Edit_Replace"), Some(&gestures::REPLACE), e) {
+            if item(ui, t("Menu_Edit_Replace"), Some(&gestures::REPLACE), e) {
                 state.send(AppCommand::Editor(EditorAction::Replace));
             }
-            if item(ui, &t("Menu_Edit_GoToLine"), Some(&gestures::GO_TO_LINE), e) {
+            if item(ui, t("Menu_Edit_GoToLine"), Some(&gestures::GO_TO_LINE), e) {
                 state.send(AppCommand::Editor(EditorAction::GoToLine));
             }
             ui.separator();
             if item(
                 ui,
-                &t("Menu_Edit_ToggleComment"),
+                t("Menu_Edit_ToggleComment"),
                 Some(&gestures::TOGGLE_COMMENT),
                 e,
             ) {
                 state.send(AppCommand::Editor(EditorAction::ToggleComment));
             }
-            if item(
-                ui,
-                &t("Menu_Edit_UpperCase"),
-                Some(&gestures::UPPER_CASE),
-                e,
-            ) {
+            if item(ui, t("Menu_Edit_UpperCase"), Some(&gestures::UPPER_CASE), e) {
                 state.send(AppCommand::Editor(EditorAction::UpperCase));
             }
-            if item(
-                ui,
-                &t("Menu_Edit_LowerCase"),
-                Some(&gestures::LOWER_CASE),
-                e,
-            ) {
+            if item(ui, t("Menu_Edit_LowerCase"), Some(&gestures::LOWER_CASE), e) {
                 state.send(AppCommand::Editor(EditorAction::LowerCase));
             }
         });
@@ -334,7 +324,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             ui.separator();
             if item(
                 ui,
-                &t("Menu_View_ResetLayout"),
+                t("Menu_View_ResetLayout"),
                 Some(&gestures::RESET_LAYOUT),
                 true,
             ) {
@@ -346,12 +336,12 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
         ui.menu_button(t("Menu_Query"), |ui| {
             reset_menu_style(ui);
             let e = ctx.has_editor;
-            if item(ui, &t("Menu_Query_Execute"), Some(&gestures::EXECUTE), e) {
+            if item(ui, t("Menu_Query_Execute"), Some(&gestures::EXECUTE), e) {
                 state.send(AppCommand::Execute(ExecuteScope::Default));
             }
             if item(
                 ui,
-                &t("Menu_Query_ExecuteSelection"),
+                t("Menu_Query_ExecuteSelection"),
                 Some(&gestures::EXECUTE_SELECTION),
                 e,
             ) {
@@ -359,7 +349,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             }
             if item(
                 ui,
-                &t("Menu_Query_ExecuteCurrent"),
+                t("Menu_Query_ExecuteCurrent"),
                 Some(&gestures::EXECUTE_CURRENT),
                 e,
             ) {
@@ -367,7 +357,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             }
             if item(
                 ui,
-                &t("Menu_Query_ExecuteScript"),
+                t("Menu_Query_ExecuteScript"),
                 Some(&gestures::EXECUTE_SCRIPT),
                 e,
             ) {
@@ -375,17 +365,17 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             }
             if item(
                 ui,
-                &t("Menu_Query_Cancel"),
+                t("Menu_Query_Cancel"),
                 Some(&gestures::CANCEL_EXECUTION),
                 e && ctx.is_executing,
             ) {
                 state.send(AppCommand::CancelExecution);
             }
-            if item(ui, &t("Menu_Query_Explain"), Some(&gestures::EXPLAIN), e) {
+            if item(ui, t("Menu_Query_Explain"), Some(&gestures::EXPLAIN), e) {
                 state.send(AppCommand::Explain);
             }
             ui.separator();
-            if item(ui, &t("Menu_Query_Format"), Some(&gestures::FORMAT), e) {
+            if item(ui, t("Menu_Query_Format"), Some(&gestures::FORMAT), e) {
                 state.send(AppCommand::Format);
             }
             crate::workbench::menus::query_menu(ui, state, e);
@@ -395,17 +385,17 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
             reset_menu_style(ui);
             if item(
                 ui,
-                &t("Menu_Database_NewConnection"),
+                t("Menu_Database_NewConnection"),
                 Some(&gestures::NEW_CONNECTION),
                 true,
             ) {
                 state.send(AppCommand::NewConnection);
             }
-            if item(ui, &t("Menu_Database_Disconnect"), None, ctx.has_session) {
+            if item(ui, t("Menu_Database_Disconnect"), None, ctx.has_session) {
                 state.send(AppCommand::DisconnectActive);
             }
             ui.separator();
-            if item(ui, &t("Menu_Database_Refresh"), None, ctx.has_session) {
+            if item(ui, t("Menu_Database_Refresh"), None, ctx.has_session) {
                 state.send(AppCommand::RefreshExplorer);
             }
             ui.separator();
@@ -523,17 +513,17 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                     sources: Vec::new(),
                 });
             }
-            if item(ui, &t("Menu_Tools_ExportHistory"), None, true) {
+            if item(ui, t("Menu_Tools_ExportHistory"), None, true) {
                 state.send(AppCommand::ExportHistory);
             }
-            if item(ui, &t("Menu_Tools_ImportHistory"), None, true) {
+            if item(ui, t("Menu_Tools_ImportHistory"), None, true) {
                 state.send(AppCommand::ImportHistory);
             }
             ui.separator();
             ui.menu_button(t("Menu_Language"), |ui| {
                 let current = gogosql_localization::current_culture();
                 for (code, native) in gogosql_localization::supported_cultures() {
-                    if crate::widgets::radio(ui, current == code, native).clicked() {
+                    if crate::widgets::radio(ui, current == *code, *native).clicked() {
                         state.send(AppCommand::SetCulture(code.to_string()));
                         ui.close();
                     }
@@ -553,11 +543,11 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
 
         ui.menu_button(t("Menu_Help"), |ui| {
             reset_menu_style(ui);
-            if item(ui, &t("Menu_Help_OpenLogFolder"), None, true) {
+            if item(ui, t("Menu_Help_OpenLogFolder"), None, true) {
                 state.send(AppCommand::OpenLogFolder);
             }
             ui.separator();
-            if item(ui, &t("Menu_Help_About"), None, true) {
+            if item(ui, t("Menu_Help_About"), None, true) {
                 state.send(AppCommand::ShowAbout);
             }
         });

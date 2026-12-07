@@ -861,12 +861,101 @@ fn an_implicit_transaction_counts_as_open_for_work_that_brackets_itself() {
             ),
         ]),
     );
-    // Nothing for the user to commit through GoGoSql's own tracking, yet the engine holds the
-    // UPDATE in a transaction: an MCP read must not begin (and so commit) another one.
+    // The engine holds the UPDATE in a transaction: it is pending for Commit, the quit warning
+    // and idle disconnect, and an MCP read must not begin (and so commit) another one.
+    assert!(s.has_pending_transaction());
+    assert!(s.in_transaction());
+    s.commit().unwrap();
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("COMMIT")
+    );
+    assert!(!s.has_pending_transaction());
+    // Still in implicit mode: the next change is pending again; a query alone is not.
+    exec(
+        &s,
+        &request(vec![statement(0, "SELECT 1", StatementKind::Query)]),
+    );
+    assert!(!s.has_pending_transaction());
+    exec(
+        &s,
+        &request(vec![statement(
+            0,
+            "DELETE FROM people",
+            StatementKind::DataModification,
+        )]),
+    );
+    assert!(s.has_pending_transaction());
+    s.close();
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("ROLLBACK")
+    );
+    assert!(!s.in_transaction());
+}
+
+#[test]
+fn the_server_reported_transaction_state_wins() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    // The mode was set where the statements do not show it (an init command, a procedure).
+    *provider.server.transaction_status.lock() = Some(crate::driver::ServerTransaction {
+        implicit_mode: true,
+        open: Some(true),
+    });
+    exec(
+        &s,
+        &request(vec![statement(0, "EXEC p", StatementKind::Query)]),
+    );
+    assert!(s.in_transaction());
+    assert!(s.has_pending_transaction());
+    // A COMMIT run inside a procedure: the server says nothing is open any more.
+    *provider.server.transaction_status.lock() = Some(crate::driver::ServerTransaction {
+        implicit_mode: true,
+        open: Some(false),
+    });
+    exec(
+        &s,
+        &request(vec![statement(0, "EXEC q", StatementKind::Query)]),
+    );
     assert!(!s.has_pending_transaction());
     assert!(s.in_transaction());
-    s.close();
-    assert!(!s.in_transaction());
+}
+
+#[test]
+fn a_close_while_opening_wins_and_nothing_stays_open() {
+    let provider = FakeProvider::new();
+    let s = Arc::new(Session::new(provider.clone(), descriptor(false)));
+    let weak = Arc::downgrade(&s);
+    *provider.server.during_connect.lock() = Some(Box::new(move || {
+        if let Some(s) = weak.upgrade() {
+            s.close();
+        }
+    }));
+    let outcome = s.open(&CancellationToken::none());
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert_eq!(s.state(), SessionState::Disconnected);
+    assert!(s.connection.lock().is_none());
+    // A later open is a new lifetime and succeeds.
+    *provider.server.during_connect.lock() = None;
+    s.open(&CancellationToken::none()).unwrap();
+    assert_eq!(s.state(), SessionState::Open);
+}
+
+#[test]
+fn concurrent_opens_connect_once() {
+    let provider = FakeProvider::new();
+    let s = Arc::new(Session::new(provider.clone(), descriptor(false)));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let s = s.clone();
+            thread::spawn(move || s.open(&CancellationToken::none()))
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), 1);
 }
 
 #[test]

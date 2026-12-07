@@ -95,7 +95,7 @@ impl HistoryTool {
             if widgets::search_field(
                 ui,
                 &mut self.search,
-                &t("History_Search"),
+                t("History_Search"),
                 (ui.available_width() - 70.0).max(120.0),
             )
             .changed()

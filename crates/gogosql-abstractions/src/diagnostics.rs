@@ -111,8 +111,14 @@ pub enum GgsError {
     /// The operation was cancelled.
     #[error("The operation was cancelled.")]
     Cancelled,
-    #[error("{0}")]
-    Io(String),
+    /// An I/O failure. The kind and the operating system's code are kept, so the failure is
+    /// classified by what it is, never by its text (which is in the system's language).
+    #[error("{message}")]
+    Io {
+        kind: std::io::ErrorKind,
+        os_code: Option<i32>,
+        message: String,
+    },
     #[error("{0}")]
     Other(String),
 }
@@ -131,6 +137,21 @@ impl GgsError {
     }
     pub fn other(message: impl Into<String>) -> Self {
         Self::Other(message.into())
+    }
+    /// An I/O failure known only by its text (a format library's error): its kind is `Other`.
+    pub fn io(message: impl Into<String>) -> Self {
+        Self::Io {
+            kind: std::io::ErrorKind::Other,
+            os_code: None,
+            message: message.into(),
+        }
+    }
+    /// The kind of an I/O failure; `None` for every other error.
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::Io { kind, .. } => Some(*kind),
+            _ => None,
+        }
     }
     pub fn is_cancelled(&self) -> bool {
         matches!(self, Self::Cancelled)
@@ -167,7 +188,11 @@ impl GgsError {
 
 impl From<std::io::Error> for GgsError {
     fn from(value: std::io::Error) -> Self {
-        Self::Io(value.to_string())
+        Self::Io {
+            kind: value.kind(),
+            os_code: value.raw_os_error(),
+            message: value.to_string(),
+        }
     }
 }
 

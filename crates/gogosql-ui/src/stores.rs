@@ -106,6 +106,11 @@ pub struct Stores {
     placement_written: std::sync::Mutex<Option<WindowPlacement>>,
     /// The engines, to know which parameter is a connection's password.
     registry: Arc<ProviderRegistry>,
+    /// Where a background write that fails is told to the user (set by the interface).
+    reporter: Arc<std::sync::OnceLock<Arc<ErrorReporter>>>,
+    /// The files whose last background write failed, so a failure repeated by every autosave
+    /// is told once, and again only after a write succeeded.
+    failing: Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>,
 }
 
 /// The connection as it is kept: a password typed each time ("Ask every time") or read from a
@@ -158,6 +163,8 @@ struct WriterTargets {
     local_history: Arc<gogosql_persistence::LocalHistoryStore>,
     work: Arc<gogosql_persistence::WorkSessionStore>,
     history_written: Arc<std::sync::atomic::AtomicU64>,
+    reporter: Arc<std::sync::OnceLock<Arc<ErrorReporter>>>,
+    failing: Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>,
 }
 
 impl WriterTargets {
@@ -172,20 +179,35 @@ impl WriterTargets {
             StoreWrite::WorkSessions(sessions) => {
                 (self.work.save(&sessions), "work sessions", false)
             }
-            StoreWrite::File { what, write } => {
-                if let Err(error) = write() {
-                    tracing::warn!(target: "gogosql_ui", "The {what} could not be written: {error}");
-                }
-                return;
-            }
+            StoreWrite::File { what, write } => (write(), what, false),
         };
-        if let Err(error) = result {
-            // Background bookkeeping: worth a log line, not an interruption.
-            tracing::warn!(target: "gogosql_ui", "The {what} could not be written: {error}");
-        }
+        self.settle(what, result);
         if history {
             self.history_written
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+impl WriterTargets {
+    /// Logs a failed write and tells the user once per file (a refused save, `GGS-STORE-0002`,
+    /// means nothing of that file is being kept); a success re-arms the notice.
+    fn settle(&self, what: &'static str, result: GgsResult<()>) {
+        let Ok(mut failing) = self.failing.lock() else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                failing.remove(what);
+            }
+            Err(error) => {
+                tracing::warn!(target: "gogosql_ui", "The {what} could not be written: {error}");
+                if failing.insert(what)
+                    && let Some(reporter) = self.reporter.get()
+                {
+                    reporter.report(&error, "Error_StoreWriteFailed", CorrelationId::new());
+                }
+            }
         }
     }
 }
@@ -235,7 +257,14 @@ impl Stores {
             writer_thread: std::sync::Mutex::new(None),
             placement_written: std::sync::Mutex::new(None),
             registry,
+            reporter: Arc::default(),
+            failing: Arc::default(),
         }
+    }
+
+    /// Where background write failures are reported from now on.
+    pub fn set_reporter(&self, reporter: Arc<ErrorReporter>) {
+        let _ = self.reporter.set(reporter);
     }
 
     /// The count of history entries written so far by the background writer.
@@ -250,6 +279,8 @@ impl Stores {
             local_history: self.local_history.clone(),
             work: self.work.clone(),
             history_written: self.history_written.clone(),
+            reporter: self.reporter.clone(),
+            failing: self.failing.clone(),
         }
     }
 
@@ -399,6 +430,16 @@ impl Stores {
             return;
         }
         self.write(StoreWrite::History(item.to_entry()));
+    }
+
+    /// The work-session, bookmark and query-history stores for the MCP tools: these very
+    /// instances, shared, so there is one owner per file in the process.
+    pub fn library(&self) -> crate::workspace::mcp_tools::Library {
+        crate::workspace::mcp_tools::Library {
+            work: self.work.clone(),
+            bookmarks: self.bookmarks.clone(),
+            history: self.persistence.queries.clone(),
+        }
     }
 
     /// A handle that searches the query history, for a background task.

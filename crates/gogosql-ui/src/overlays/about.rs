@@ -62,7 +62,7 @@ impl Overlay for About {
         });
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            if widgets::button(ui, Some(icons::OPEN), &t("Menu_Help_OpenLogFolder")).clicked() {
+            if widgets::button(ui, Some(icons::OPEN), t("Menu_Help_OpenLogFolder")).clicked() {
                 state.send(AppCommand::OpenLogFolder);
             }
             ui.allocate_ui_with_layout(

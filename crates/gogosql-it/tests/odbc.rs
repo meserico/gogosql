@@ -278,7 +278,7 @@ fn data_editor_apply() {
 #[ignore = "needs an ODBC driver and server (GOGOSQL_IT_ODBC)"]
 fn concurrent_change_is_a_conflict() {
     use gogosql_abstractions::{GgsError, RowChange, RowChangeKind, Value};
-    use gogosql_data::writer::{WriteOptions, apply_with};
+    use gogosql_data::writer::WriteOptions;
     use std::collections::BTreeMap;
 
     let s = session();
@@ -306,7 +306,7 @@ fn concurrent_change_is_a_conflict() {
         rows(&s, &format!("SELECT name FROM {t} WHERE id = 2")),
         vec![vec![Some("two".to_string())]]
     );
-    let applied = gogosql_data::writer::apply(&s, &rs, &[update(1, "due")]).expect("by key");
+    let applied = apply_grid(&s, &rs, &[update(1, "due")]).expect("by key");
     assert_eq!(applied.affected_rows, 1);
 }
 

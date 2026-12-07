@@ -1103,7 +1103,7 @@ impl PrintPanel {
                             egui::ComboBox::from_id_salt(self.salt.with("er_print_printer"))
                                 .width(240.0)
                                 .selected_text(if self.printer.is_empty() {
-                                    default.clone()
+                                    default.to_string()
                                 } else {
                                     self.printer.clone()
                                 })
@@ -1171,7 +1171,7 @@ impl PrintPanel {
                 };
                 if ui
                     .add_enabled_ui(!checking, |ui| {
-                        widgets::button(ui, Some(crate::icons::EXPORT), &label)
+                        widgets::button(ui, Some(crate::icons::EXPORT), label)
                     })
                     .inner
                     .clicked()
@@ -1203,7 +1203,7 @@ impl PrintPanel {
             self.save_dialog = Some(file_dialogs::save_file(
                 ctx,
                 DialogPurpose::Other("er-pdf".into()),
-                t("Er_ExportPdf"),
+                t("Er_ExportPdf").to_string(),
                 format!("{file_stem}.pdf"),
                 vec![("PDF".into(), vec!["pdf".into()])],
             ));

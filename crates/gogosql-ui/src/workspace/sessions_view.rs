@@ -130,9 +130,9 @@ impl LastUsed {
 
     pub fn text(self) -> String {
         match self {
-            Self::Never => t("Sessions_LastUsedNever"),
-            Self::Today => t("Sessions_LastUsedToday"),
-            Self::Yesterday => t("Sessions_LastUsedYesterday"),
+            Self::Never => t("Sessions_LastUsedNever").to_string(),
+            Self::Today => t("Sessions_LastUsedToday").to_string(),
+            Self::Yesterday => t("Sessions_LastUsedYesterday").to_string(),
             Self::DaysAgo(n) => tf("Sessions_LastUsedDaysAgo", &[&n]),
             Self::On(date) => tf("Sessions_LastUsedOn", &[&date.format("%Y-%m-%d")]),
         }

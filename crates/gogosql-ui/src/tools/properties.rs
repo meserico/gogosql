@@ -147,7 +147,7 @@ impl PropertiesTool {
                         self.statistics =
                             Some(state.spawn(descriptor(), move |_, _| run_grid(&s, &sql)));
                     }
-                    None => self.statistics_grid = Some(Err(t("Admin_NotSupported"))),
+                    None => self.statistics_grid = Some(Err(t("Admin_NotSupported").to_string())),
                 }
             }
             Tab::Dependencies
@@ -159,7 +159,7 @@ impl PropertiesTool {
                         self.dependencies =
                             Some(state.spawn(descriptor(), move |_, _| run_grid(&s, &sql)));
                     }
-                    None => self.dependencies_grid = Some(Err(t("Admin_NotSupported"))),
+                    None => self.dependencies_grid = Some(Err(t("Admin_NotSupported").to_string())),
                 }
             }
             Tab::Ddl if self.ddl.is_none() && self.ddl_text.is_none() => {

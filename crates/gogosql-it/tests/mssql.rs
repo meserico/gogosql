@@ -67,6 +67,33 @@ fn node(s: &Session, name: &str) -> MetadataNode {
         .unwrap_or_else(|| panic!("{name} not in the tree"))
 }
 
+/// With `IMPLICIT_TRANSACTIONS ON` the server keeps the UPDATE in a transaction: `@@TRANCOUNT`,
+/// read after the batch, makes it pending, so Commit and Rollback reach the server.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn grid_edit_implicit_transaction_is_pending() {
+    let s = session();
+    let t = table(&s, "implicit_pending");
+    run(&s, "SET IMPLICIT_TRANSACTIONS ON");
+    assert!(s.in_transaction());
+    run(&s, &format!("UPDATE {t} SET name = N'kept' WHERE id = 1"));
+    assert!(s.has_pending_transaction());
+    s.commit().expect("commit");
+    assert!(!s.has_pending_transaction());
+    run(&s, &format!("UPDATE {t} SET name = N'undone' WHERE id = 2"));
+    assert!(s.has_pending_transaction());
+    s.rollback().expect("rollback");
+    assert!(!s.has_pending_transaction());
+    run(&s, "SET IMPLICIT_TRANSACTIONS OFF");
+    assert!(!s.in_transaction());
+    let names = rows(
+        &s,
+        &format!("SELECT name FROM {t} WHERE id IN (1, 2) ORDER BY id"),
+    );
+    assert_eq!(names[0][0].as_deref(), Some("kept"));
+    assert_eq!(names[1][0].as_deref(), Some("two"));
+}
+
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
 fn cursor_load_more() {
@@ -232,7 +259,7 @@ fn grid_edit_in_another_database() {
         changed_values: std::collections::BTreeMap::from([(1, Value::Text("edited".into()))]),
         original_is_complete: true,
     };
-    gogosql_data::writer::apply(&s, &rs, &[change]).expect("apply");
+    apply_grid(&s, &rs, &[change]).expect("apply");
     let other = rows(&s, "SELECT name FROM it_other.dbo.xdb WHERE id = 1");
     let local = rows(&s, "SELECT name FROM it.dbo.xdb WHERE id = 1");
     assert_eq!(other[0][0].as_deref(), Some("edited"));

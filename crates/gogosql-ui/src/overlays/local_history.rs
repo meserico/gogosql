@@ -179,7 +179,7 @@ impl Overlay for LocalHistory {
                                     .code_editor()
                                     .desired_width(f32::INFINITY),
                             ),
-                            &crate::i18n::t("LocalHistory_Title"),
+                            crate::i18n::t("LocalHistory_Title"),
                         );
                     });
             });
@@ -211,11 +211,10 @@ impl Overlay for LocalHistory {
                     state.send(wb(W::ReplaceEditorText(self.document, self.text.clone())));
                     result = OverlayResult::Close;
                 }
-                if widgets::button(ui, Some(crate::icons::COPY), &t("LocalHistory_Copy")).clicked()
-                {
+                if widgets::button(ui, Some(crate::icons::COPY), t("LocalHistory_Copy")).clicked() {
                     ui.ctx().copy_text(self.text.clone());
                 }
-                if widgets::button(ui, None, &t("Common_Close")).clicked() {
+                if widgets::button(ui, None, t("Common_Close")).clicked() {
                     result = OverlayResult::Close;
                 }
             },

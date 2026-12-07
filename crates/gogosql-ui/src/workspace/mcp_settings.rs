@@ -52,7 +52,7 @@ pub fn mcp_settings_ui(ui: &mut egui::Ui, state: &AppState, mcp: &mut McpSetting
     crate::accordion::Accordion::new("mcp_proc_note").section(
         ui,
         0,
-        &t("Mcp_ProcNoteTitle"),
+        t("Mcp_ProcNoteTitle"),
         None,
         |ui| {
             ui.label(egui::RichText::new(t("Mcp_ProcNoteIntro")).color(palette.muted));
@@ -107,7 +107,7 @@ fn allowed_connections_ui(
 ) -> egui::Response {
     let list = &mut mcp.allowed_connections;
     let caption = match list.len() {
-        0 => t("Mcp_AllowedConnectionsAll"),
+        0 => t("Mcp_AllowedConnectionsAll").to_string(),
         1 => list[0].clone(),
         n => crate::i18n::tf("Mcp_AllowedConnectionsCount", &[&n]),
     };

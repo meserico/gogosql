@@ -271,7 +271,7 @@ pub fn data_editor_with(
     let preview = gogosql_data::writer::try_preview(session.dialect().as_ref(), &rs, &changes)
         .expect("preview");
     assert_eq!(preview.len(), 3, "{preview:?}");
-    let applied = gogosql_data::writer::apply(session, &rs, &changes)
+    let applied = apply_grid(session, &rs, &changes)
         .unwrap_or_else(|e| panic!("apply: {e}\npreview: {preview:#?}"));
     assert_eq!(applied.affected_rows, 3, "{applied:?}");
     let first_id = text(&first[id]).unwrap();
@@ -1244,4 +1244,31 @@ pub fn designer_column_comment(session: &Session, node: &MetadataNode) {
         None,
         "comment not removed; script: {script:#?}"
     );
+}
+
+/// A grid write with the default options, without Stop or timeout.
+#[allow(dead_code)]
+pub fn apply_grid(
+    session: &Session,
+    rs: &gogosql_abstractions::ResultSet,
+    changes: &[gogosql_abstractions::RowChange],
+) -> gogosql_abstractions::GgsResult<gogosql_abstractions::RowChangeResult> {
+    apply_with(session, rs, changes, Default::default())
+}
+
+/// A grid write with `options`, without Stop or timeout.
+#[allow(dead_code)]
+pub fn apply_with(
+    session: &Session,
+    rs: &gogosql_abstractions::ResultSet,
+    changes: &[gogosql_abstractions::RowChange],
+    options: gogosql_data::writer::WriteOptions,
+) -> gogosql_abstractions::GgsResult<gogosql_abstractions::RowChangeResult> {
+    gogosql_data::writer::apply_limited(
+        session,
+        rs,
+        changes,
+        options,
+        gogosql_data::writer::WriteLimits::none(),
+    )
 }

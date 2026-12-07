@@ -945,11 +945,11 @@ impl CodeEditor {
             let r = widgets::name_field(
                 ui.add(
                     egui::TextEdit::singleline(&mut self.find.needle)
-                        .hint_text(find_name.as_str())
+                        .hint_text(find_name)
                         .desired_width(200.0)
                         .margin(Margin::symmetric(6, 3)),
                 ),
-                &find_name,
+                find_name,
             );
             if std::mem::take(&mut self.find.focus) {
                 r.request_focus();
@@ -996,7 +996,7 @@ impl CodeEditor {
             {
                 Some(i) => tf("Editor_FindCount", &[&(i + 1), &matches.len()]),
                 None if self.find.needle.is_empty() => String::new(),
-                None if matches.is_empty() => t("Editor_FindNoMatches"),
+                None if matches.is_empty() => t("Editor_FindNoMatches").to_string(),
                 None => tf("Editor_FindTotal", &[&matches.len()]),
             };
             ui.label(RichText::new(counter).size(12.0).color(p.muted));
@@ -1006,18 +1006,18 @@ impl CodeEditor {
                 widgets::name_field(
                     ui.add(
                         egui::TextEdit::singleline(&mut self.find.replacement)
-                            .hint_text(replace_name.as_str())
+                            .hint_text(replace_name)
                             .desired_width(180.0)
                             .margin(Margin::symmetric(6, 3)),
                     ),
-                    &replace_name,
+                    replace_name,
                 );
-                if widgets::button_enabled(ui, !matches.is_empty(), None, &t("Editor_ReplaceOne"))
+                if widgets::button_enabled(ui, !matches.is_empty(), None, t("Editor_ReplaceOne"))
                     .clicked()
                 {
                     self.replace_current();
                 }
-                if widgets::button_enabled(ui, !matches.is_empty(), None, &t("Editor_ReplaceAll"))
+                if widgets::button_enabled(ui, !matches.is_empty(), None, t("Editor_ReplaceAll"))
                     .clicked()
                 {
                     let (text, _) = text_ops::replace_all(
@@ -1116,7 +1116,7 @@ impl CodeEditor {
                 .parse::<usize>()
                 .ok()
                 .filter(|n| *n >= 1);
-            if (widgets::button_enabled(ui, valid.is_some(), None, &t("Editor_GoTo")).clicked()
+            if (widgets::button_enabled(ui, valid.is_some(), None, t("Editor_GoTo")).clicked()
                 || enter)
                 && let Some(line) = valid
             {

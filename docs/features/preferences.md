@@ -144,7 +144,7 @@ reach.
 
 - **Where:** Preferences > Privacy and security; Tools > Lock now (Ctrl+Alt+L) once a PIN is set.
 - **How:**
-  - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash and checked in constant time. It is a
+  - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash and checked in constant time; when the system gives no random bytes for the salt, Set PIN shows the coded error (`GGS-SEC-0003`) and keeps the old PIN. It is a
     convenience lock for an unattended window, not protection of the data: a short PIN read from
     a copied settings file can be found by trying them all.
   - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed. The PIN
@@ -157,3 +157,11 @@ reach.
     unlocked. So does any dialog opened meanwhile (a quit confirmation when the window is
     closed, a scheduled job's question): it waits underneath the lock screen and shows after the
     PIN.
+
+## Where settings and logs are kept
+
+Settings live in the profile folder: `%APPDATA%\GoGoSql` on Windows, `$XDG_CONFIG_HOME/GoGoSql`
+(or `~/.config/GoGoSql`) on Linux and macOS; `GOGOSQL_DATA_DIR` points the application at another
+folder. The `logs` folder inside it keeps one file per day, the newest 14; `GOGOSQL_LOG` sets the
+log filter. A window that cannot open writes the reason to the log and, on Windows, shows it in a
+message box ("GoGoSql could not open its window: …").

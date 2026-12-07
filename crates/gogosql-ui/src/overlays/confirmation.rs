@@ -113,7 +113,7 @@ impl Overlay for Confirmation {
                     }
                     result = OverlayResult::Close;
                 }
-                if widgets::button(ui, None, &t("Common_Cancel")).clicked() {
+                if widgets::button(ui, None, t("Common_Cancel")).clicked() {
                     for c in self.on_cancel.drain(..) {
                         state.send(c);
                     }

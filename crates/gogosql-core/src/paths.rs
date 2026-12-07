@@ -88,31 +88,6 @@ fn application_data_root() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
-/// The conventions of the operating system the application runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ShellEnvironment {
-    /// macOS puts the application menu in the system menu bar.
-    pub uses_system_menu_bar: bool,
-    /// Everywhere but macOS the frameless window draws its own minimise/maximise/close buttons.
-    pub draws_own_caption_buttons: bool,
-}
-
-impl ShellEnvironment {
-    pub fn current() -> Self {
-        let mac = cfg!(target_os = "macos");
-        Self {
-            uses_system_menu_bar: mac,
-            draws_own_caption_buttons: !mac,
-        }
-    }
-}
-
-impl Default for ShellEnvironment {
-    fn default() -> Self {
-        Self::current()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

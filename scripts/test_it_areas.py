@@ -40,7 +40,7 @@ class ProviderFiles(unittest.TestCase):
         self.assertEqual(set(select("crates/providers/postgresql/src/scripter.rs")),
                          {"postgres", "postgres96"})
         # Other provider files leave the older server alone.
-        self.assertEqual(set(select("crates/providers/postgresql/src/driver.rs")), {"postgres"})
+        self.assertEqual(set(select("crates/providers/postgresql/src/value.rs")), {"postgres"})
 
     def test_extra_server_test_file_selects_its_engine(self):
         self.assertEqual(select("crates/gogosql-it/tests/postgres96.rs"),
@@ -58,9 +58,6 @@ class ProviderFiles(unittest.TestCase):
         self.assertEqual(it_areas.ui_tests("postgres96", None), {})
         self.assertNotIn("mariadb", select("Cargo.lock", "crates/gogosql-data/src/session.rs"))
         self.assertEqual(it_areas.ui_tests("mariadb", None), {})
-
-    def test_provider_file_with_no_live_effect_selects_nothing(self):
-        self.assertEqual(select("crates/providers/postgresql/src/listener.rs"), {})
 
 
 class Rules(unittest.TestCase):

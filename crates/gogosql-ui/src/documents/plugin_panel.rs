@@ -33,7 +33,7 @@ impl Document for PluginPanelDocument {
     }
 
     fn title(&self) -> String {
-        plugins::panel_title(&self.plugin).unwrap_or_else(|| t("Plugins_Title"))
+        plugins::panel_title(&self.plugin).unwrap_or_else(|| t("Plugins_Title").to_string())
     }
 
     fn icon(&self) -> &'static str {

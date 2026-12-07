@@ -43,7 +43,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
     match &session {
         None => {
             bar.label(RichText::new(icons::DISCONNECT).size(13.0).color(p.muted));
-            bar.label(small(t("StatusBar_NoConnection")).color(p.muted));
+            bar.label(small(t("StatusBar_NoConnection").to_string()).color(p.muted));
         }
         Some(session) => {
             let descriptor = session.descriptor();
@@ -78,7 +78,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
                 bar.label(small(info.server_version).color(p.muted));
             }
             let env = descriptor.environment;
-            widgets::soft_badge(&mut bar, &t(env.key()), p.environment(env));
+            widgets::soft_badge(&mut bar, t(env.key()), p.environment(env));
             if descriptor.is_read_only {
                 widgets::soft_badge(
                     &mut bar,
@@ -103,10 +103,10 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
         let unread = state.notifications.unread_count();
         if unread > 0 {
             let name = t("Menu_View_Notifications");
-            let r = indicator(ui, &name, |ui| {
+            let r = indicator(ui, name, |ui| {
                 widgets::badge(ui, &unread.to_string(), p.danger, p.on_danger());
             })
-            .on_hover_text(name.as_str());
+            .on_hover_text(name);
             if r.clicked() {
                 state.send(AppCommand::ShowTool(ToolKind::Notifications));
             }

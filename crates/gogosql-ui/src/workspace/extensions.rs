@@ -1,4 +1,4 @@
-//! Extensions without a native ABI (parity plan: plugins). Two safe mechanisms:
+//! Extensions without a native ABI. Two safe mechanisms:
 //!
 //! * **External tools**: programs the user declares in the preferences, started directly (never
 //!   through a shell) with an argument list in which `${connection}`, `${provider}`, `${host}`,
@@ -454,7 +454,7 @@ pub fn export_pack(tools: &[ExternalTool]) -> Pack {
 pub fn read_pack(text: &str) -> Result<Pack, String> {
     let pack: Pack = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if pack.format != PACK_FORMAT {
-        return Err(t("Tools_NotAPack"));
+        return Err(t("Tools_NotAPack").to_string());
     }
     Ok(pack)
 }
@@ -495,7 +495,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
     let accordion = crate::accordion::Accordion::new("external_tools");
     for (i, tool) in tools.iter_mut().enumerate() {
         let title = if tool.name.is_empty() {
-            t("Tools_Unnamed")
+            t("Tools_Unnamed").to_string()
         } else {
             tool.name.clone()
         };
@@ -506,7 +506,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                     ui.label(t("Tools_Name"));
                     crate::widgets::name_field(
                         ui.add(egui::TextEdit::singleline(&mut tool.name).desired_width(260.0)),
-                        &t("Tools_Name"),
+                        t("Tools_Name"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Program"));
@@ -516,7 +516,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                                 .hint_text("psql")
                                 .desired_width(260.0),
                         ),
-                        &t("Tools_Program"),
+                        t("Tools_Program"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Arguments"));
@@ -527,7 +527,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                                 .desired_rows(3)
                                 .desired_width(260.0),
                         ),
-                        &t("Tools_Arguments"),
+                        t("Tools_Arguments"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Directory"));
@@ -536,7 +536,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                             egui::TextEdit::singleline(&mut tool.working_directory)
                                 .desired_width(260.0),
                         ),
-                        &t("Tools_Directory"),
+                        t("Tools_Directory"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Output"));
@@ -561,12 +561,12 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
     ui.horizontal(|ui| {
         if ui.button(t("Tools_Add")).clicked() {
             tools.push(ExternalTool {
-                name: t("Tools_Unnamed"),
+                name: t("Tools_Unnamed").to_string(),
                 ..Default::default()
             });
         }
         let idle = view.dialog.is_none() && view.file_job.is_none();
-        let filter = || vec![(t("Tools_Pack"), vec!["json".to_string()])];
+        let filter = || vec![(t("Tools_Pack").to_string(), vec!["json".to_string()])];
         if ui
             .add_enabled(idle, egui::Button::new(t("Tools_ExportPack")))
             .clicked()
@@ -574,7 +574,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
             view.dialog = Some(file_dialogs::save_file(
                 ui.ctx(),
                 DialogPurpose::Other("pack_export".into()),
-                t("Tools_ExportPack"),
+                t("Tools_ExportPack").to_string(),
                 "extensions.gogosql-pack.json".into(),
                 filter(),
             ));
@@ -586,7 +586,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
             view.dialog = Some(file_dialogs::open_file(
                 ui.ctx(),
                 DialogPurpose::Other("pack_import".into()),
-                t("Tools_ImportPack"),
+                t("Tools_ImportPack").to_string(),
                 filter(),
             ));
         }
@@ -619,7 +619,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
     if let Some(done) = view.file_job.as_ref().and_then(|j| j.poll()) {
         view.file_job = None;
         view.message = Some(match done {
-            PackIo::Exported(Ok(())) => t("Tools_PackExported"),
+            PackIo::Exported(Ok(())) => t("Tools_PackExported").to_string(),
             PackIo::Read(Ok(pack)) => tf_strings(
                 "Tools_PackImported",
                 &[import_pack(&pack, tools).to_string()],

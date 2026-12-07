@@ -9,7 +9,7 @@ use tracing_subscriber::prelude::*;
 
 use crate::AppPaths;
 
-/// How many daily files are kept, as Serilog's `retainedFileCountLimit`.
+/// How many daily files are kept: past that, the oldest is deleted when a new one starts.
 pub const RETAINED_FILE_COUNT: usize = 14;
 
 /// The environment variable overriding the file filter (`EnvFilter` syntax, e.g. `trace` or

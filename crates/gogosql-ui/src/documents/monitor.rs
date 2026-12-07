@@ -156,7 +156,7 @@ impl MonitorDocument {
                 continue;
             }
             if !lane.session.is_open() {
-                lane.error = Some(t("Execution_NoConnection"));
+                lane.error = Some(t("Execution_NoConnection").to_string());
                 continue;
             }
             lane.pending = Some(query::run(
@@ -251,13 +251,13 @@ impl MonitorDocument {
             widgets::combo(
                 ui,
                 ("monitor_every", self.id),
-                &t("Dashboard_Every"),
+                t("Dashboard_Every"),
                 &mut secs,
                 &EVERY,
                 80.0,
                 |s| {
                     if *s == 0 {
-                        t("Dashboard_Manual")
+                        t("Dashboard_Manual").to_string()
                     } else {
                         format!("{s} s")
                     }
@@ -395,7 +395,7 @@ impl Document for MonitorDocument {
     }
 
     fn title(&self) -> String {
-        t("Monitor_Title")
+        t("Monitor_Title").to_string()
     }
 
     fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {

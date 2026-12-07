@@ -215,8 +215,22 @@ impl Dialect for SqlServerDialect {
     ) -> String {
         let name = self.qualified_name(routine.schema_name.as_deref(), &routine.name);
         if routine.is_function {
-            let values: Vec<&str> = arguments.iter().map(|a| a.value.as_str()).collect();
-            return format!("SELECT {name}({});", values.join(", "));
+            let values = arguments
+                .iter()
+                .map(|a| a.value.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            // A table-valued function (the information schema reports its type as TABLE) is
+            // read from like a table; a scalar one is selected.
+            let returns_table = routine
+                .return_type_name
+                .as_deref()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("TABLE"));
+            return if returns_table {
+                format!("SELECT * FROM {name}({values});")
+            } else {
+                format!("SELECT {name}({values});")
+            };
         }
         // The catalogue reports a parameter's name with the marker already on it; adding another
         // one produced @@p_value, which SQL Server reads as a global variable.
@@ -435,6 +449,27 @@ mod tests {
         assert_eq!(
             d.write_routine_call(&procedure, &arguments),
             "EXEC [app].[purge] @p_value = 42;"
+        );
+    }
+
+    #[test]
+    fn calls_a_scalar_function_with_select_and_a_table_function_from_select_star() {
+        let d = SqlServerDialect::instance();
+        let arguments = [RoutineArgument {
+            name: "@v".into(),
+            value: "2".into(),
+        }];
+        let mut scalar = routine("double_it", true);
+        scalar.return_type_name = Some("int".into());
+        assert_eq!(
+            d.write_routine_call(&scalar, &arguments),
+            "SELECT [dbo].[double_it](2);"
+        );
+        let mut table = routine("orders_of", true);
+        table.return_type_name = Some("TABLE".into());
+        assert_eq!(
+            d.write_routine_call(&table, &arguments),
+            "SELECT * FROM [dbo].[orders_of](2);"
         );
     }
 

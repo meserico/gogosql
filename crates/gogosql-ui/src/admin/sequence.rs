@@ -190,7 +190,7 @@ impl SequenceEditor {
             .admin()
             .sequence_query(session.dialect().as_ref(), &node)
         else {
-            existing.error = Some(t("Sequence_NotSupported"));
+            existing.error = Some(t("Sequence_NotSupported").to_string());
             return;
         };
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
@@ -263,7 +263,7 @@ impl Overlay for SequenceEditor {
         let title = if editing {
             tf("Sequence_EditTitle", &[&self.spec.name])
         } else {
-            t("Admin_NewSequence")
+            t("Admin_NewSequence").to_string()
         };
         ui.label(
             RichText::new(&title)
@@ -312,7 +312,7 @@ impl Overlay for SequenceEditor {
                         RichText::new(
                             last_value
                                 .map(|v| v.to_string())
-                                .unwrap_or_else(|| t("Sequence_NotUsedYet")),
+                                .unwrap_or_else(|| t("Sequence_NotUsedYet").to_string()),
                         )
                         .color(p.muted),
                     );
@@ -327,17 +327,17 @@ impl Overlay for SequenceEditor {
                 ui.add(egui::DragValue::new(&mut self.spec.increment))
                     .labelled_by(label.id);
                 ui.end_row();
-                Self::number_box(ui, &mut self.min, &t("Admin_SeqMin"));
+                Self::number_box(ui, &mut self.min, t("Admin_SeqMin"));
                 ui.end_row();
-                Self::number_box(ui, &mut self.max, &t("Admin_SeqMax"));
+                Self::number_box(ui, &mut self.max, t("Admin_SeqMax"));
                 ui.end_row();
-                Self::number_box(ui, &mut self.cache, &t("Admin_SeqCache"));
+                Self::number_box(ui, &mut self.cache, t("Admin_SeqCache"));
                 ui.end_row();
                 ui.label("");
                 ui.checkbox(&mut self.spec.cycle, t("Admin_SeqCycle"));
                 ui.end_row();
                 if editing {
-                    Self::number_box(ui, &mut self.restart, &t("Sequence_RestartWith"));
+                    Self::number_box(ui, &mut self.restart, t("Sequence_RestartWith"));
                     ui.end_row();
                 }
             });
@@ -372,7 +372,7 @@ impl Overlay for SequenceEditor {
                         .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 ),
-                &t("A11y_Preview"),
+                t("A11y_Preview"),
             );
         }
         ui.add_space(12.0);

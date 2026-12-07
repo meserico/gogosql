@@ -51,19 +51,19 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
             timing: true,
         })));
     }
-    if entry(ui, t("Stats_Title"), None, editor) {
+    if entry(ui, t("Stats_Title").to_string(), None, editor) {
         state.send(op(EditorOp::ShowStatistics));
     }
-    if entry(ui, t("Params_Title"), None, editor) {
+    if entry(ui, t("Params_Title").to_string(), None, editor) {
         state.send(op(EditorOp::ManageVariables));
     }
-    if entry(ui, t("Editor_Sqlcmd"), None, editor) {
+    if entry(ui, t("Editor_Sqlcmd").to_string(), None, editor) {
         state.send(op(EditorOp::ToggleSqlcmd));
     }
     ui.separator();
     if entry(
         ui,
-        t("Editor_PickDatabase"),
+        t("Editor_PickDatabase").to_string(),
         Some(&crate::gestures::PICK_DATABASE),
         editor,
     ) {
@@ -71,43 +71,43 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
     }
     if entry(
         ui,
-        t("Editor_PickSchema"),
+        t("Editor_PickSchema").to_string(),
         Some(&crate::gestures::PICK_SCHEMA),
         editor,
     ) {
         state.send(op(EditorOp::PickSchema));
     }
-    if entry(ui, t("Editor_ExpandStar"), None, editor) {
+    if entry(ui, t("Editor_ExpandStar").to_string(), None, editor) {
         state.send(op(EditorOp::ExpandStar));
     }
-    if entry(ui, t("Editor_SuggestJoins"), None, editor) {
+    if entry(ui, t("Editor_SuggestJoins").to_string(), None, editor) {
         state.send(op(EditorOp::SuggestJoins));
     }
-    if entry(ui, t("Editor_InsertUuid"), None, editor) {
+    if entry(ui, t("Editor_InsertUuid").to_string(), None, editor) {
         state.send(op(EditorOp::InsertUuid));
     }
     if entry(
         ui,
-        t("Editor_DuplicateLine"),
+        t("Editor_DuplicateLine").to_string(),
         Some(&crate::gestures::DUPLICATE_LINE),
         editor,
     ) {
         state.send(op(EditorOp::DuplicateLine));
     }
-    if entry(ui, t("Editor_SidePanel"), None, editor) {
+    if entry(ui, t("Editor_SidePanel").to_string(), None, editor) {
         state.send(op(EditorOp::ToggleSidePanel));
     }
     ui.separator();
-    if entry(ui, t("Editor_NewDedicated"), None, true) {
+    if entry(ui, t("Editor_NewDedicated").to_string(), None, true) {
         state.send(cmd(StudioCommand::NewDedicatedQuery));
     }
-    if entry(ui, t("RunOptions_Title"), None, true) {
+    if entry(ui, t("RunOptions_Title").to_string(), None, true) {
         state.send(cmd(StudioCommand::ShowRunOptions));
     }
-    if entry(ui, t("Formatter_Title"), None, true) {
+    if entry(ui, t("Formatter_Title").to_string(), None, true) {
         state.send(cmd(StudioCommand::ShowFormatterOptions));
     }
-    if entry(ui, t("Templates_Title"), None, true) {
+    if entry(ui, t("Templates_Title").to_string(), None, true) {
         state.send(cmd(StudioCommand::ManageTemplates));
     }
 }

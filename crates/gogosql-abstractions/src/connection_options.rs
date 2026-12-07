@@ -91,15 +91,33 @@ pub fn is_option_name(name: &str) -> bool {
     name.contains('.')
 }
 
+/// The one reader of a boolean option: `true`/`1`/`yes`/`on` and `false`/`0`/`no`/`off`, in any
+/// case and with surrounding spaces; anything else (an empty value included) is `None`, so the
+/// caller's default applies.
+pub fn parse_bool(value: &str) -> Option<bool> {
+    let value = value.trim();
+    if ["true", "1", "yes", "on"]
+        .iter()
+        .any(|t| value.eq_ignore_ascii_case(t))
+    {
+        Some(true)
+    } else if ["false", "0", "no", "off"]
+        .iter()
+        .any(|f| value.eq_ignore_ascii_case(f))
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// A boolean option, `false` when absent or unreadable.
 fn flag(descriptor: &ConnectionDescriptor, name: &str) -> bool {
-    matches!(
-        descriptor
-            .parameters
-            .get(name)
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref(),
-        Some("true" | "1" | "yes")
-    )
+    descriptor
+        .parameters
+        .get(name)
+        .and_then(|v| parse_bool(v))
+        .unwrap_or(false)
 }
 
 fn number(descriptor: &ConnectionDescriptor, name: &str) -> Option<u64> {
@@ -306,7 +324,8 @@ impl SshOptions {
             use_config: descriptor
                 .parameters
                 .get(SSH_USE_CONFIG)
-                .is_none_or(|v| v.eq_ignore_ascii_case("true")),
+                .and_then(|v| parse_bool(v))
+                .unwrap_or(true),
         })
     }
 }
@@ -455,11 +474,7 @@ impl SafetyRules {
     /// These rules with the connection's own overrides applied.
     pub fn with_overrides(mut self, descriptor: &ConnectionDescriptor) -> Self {
         let p = &descriptor.parameters;
-        let bool_of = |name: &str| {
-            p.get(name)
-                .filter(|v| !v.is_empty())
-                .map(|v| v.eq_ignore_ascii_case("true"))
-        };
+        let bool_of = |name: &str| p.get(name).and_then(|v| parse_bool(v));
         if let Some(c) = p
             .get(SAFETY_CONFIRM)
             .and_then(|v| ConfirmStatements::parse(v))
@@ -575,6 +590,36 @@ mod tests {
                 .detect_concurrent_changes
         );
         assert!(rules.confirm_grid_edits);
+    }
+
+    /// Every boolean option reads the same spellings: a safety rule written as `1` or `yes` is
+    /// honoured, and an unreadable value leaves the environment's default.
+    #[test]
+    fn booleans_read_the_same_everywhere() {
+        assert_eq!(parse_bool(" Yes "), Some(true));
+        assert_eq!(parse_bool("ON"), Some(true));
+        assert_eq!(parse_bool("0"), Some(false));
+        assert_eq!(parse_bool("off"), Some(false));
+        assert_eq!(parse_bool(""), None);
+        assert_eq!(parse_bool("maybe"), None);
+        let rules = SafetyRules::default().with_overrides(&descriptor(&[
+            (SAFETY_BLOCK_DATA, "1"),
+            (SAFETY_CONFIRM_GRID, "yes"),
+        ]));
+        assert!(rules.block_data_edit && rules.confirm_grid_edits);
+        let rules = SafetyRules::for_environment(ConnectionEnvironment::Production)
+            .with_overrides(&descriptor(&[(SAFETY_CONFIRM_GRID, "garbage")]));
+        assert!(rules.confirm_grid_edits);
+        let ssh = |v: &str| {
+            SshOptions::of(&descriptor(&[
+                (SSH_ENABLED, "1"),
+                (SSH_HOST, "h"),
+                (SSH_USE_CONFIG, v),
+            ]))
+            .unwrap()
+            .use_config
+        };
+        assert!(!ssh("0") && ssh("on") && ssh(""));
     }
 
     #[test]

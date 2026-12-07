@@ -44,7 +44,7 @@ impl Preferences {
             .unwrap_or((Section::General, Vec2::new(940.0, 640.0)));
         Self {
             original: state.settings.clone(),
-            original_culture: gogosql_localization::current_culture(),
+            original_culture: gogosql_localization::current_culture().to_string(),
             edited: state.settings.clone(),
             previewed: state.settings.clone(),
             more: Default::default(),
@@ -90,7 +90,7 @@ impl Preferences {
         if widgets::search_field(
             ui,
             &mut self.search,
-            &t("Settings_SearchPlaceholder"),
+            t("Settings_SearchPlaceholder"),
             ui.available_width(),
         )
         .changed()
@@ -112,7 +112,7 @@ impl Preferences {
                         ui,
                         self.section == *section,
                         section.icon(),
-                        &t(section.title_key()),
+                        t(section.title_key()),
                         false,
                         false,
                     )
@@ -201,7 +201,7 @@ impl Overlay for Preferences {
         let mut data = (&mut *self, &mut *state);
         let decision = panes::show(
             ui,
-            (224.0, &title),
+            (224.0, title),
             section,
             &mut data,
             |ui, (me, _)| me.sidebar(ui),
@@ -223,7 +223,7 @@ impl Overlay for Preferences {
                     {
                         return Some(true);
                     }
-                    if widgets::button(ui, None, &t("Common_Cancel")).clicked() {
+                    if widgets::button(ui, None, t("Common_Cancel")).clicked() {
                         return Some(false);
                     }
                     None

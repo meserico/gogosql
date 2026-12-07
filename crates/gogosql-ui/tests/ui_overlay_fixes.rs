@@ -74,14 +74,14 @@ fn run_until(h: &mut Harness<'static, Screen>, done: impl Fn(&Harness<'static, S
 fn the_lock_screen_checks_the_pin_without_blocking_the_window() {
     let mut h = harness(
         Box::new(|app| {
-            app.settings.ext.lock_pin_hash = gogosql_persistence::salted_hash("2468");
+            app.settings.ext.lock_pin_hash = gogosql_persistence::salted_hash("2468").unwrap();
         }),
         Box::new(|_| Box::new(gogosql_ui::overlays::lock::LockScreen::default())),
     );
     h.run_steps(3);
-    h.get_by_label(&t("Lock_Pin")).type_text("1111");
+    h.get_by_label(t("Lock_Pin")).type_text("1111");
     h.run_steps(1);
-    h.get_by_label(&t("Lock_Unlock")).click();
+    h.get_by_label(t("Lock_Unlock")).click();
     // The salted hash is slow on purpose; the frames go on while it runs.
     let started = std::time::Instant::now();
     h.run_steps(2);
@@ -90,7 +90,7 @@ fn the_lock_screen_checks_the_pin_without_blocking_the_window() {
         "a frame waited for the PIN check"
     );
     run_until(&mut h, |h| {
-        h.query_by_label_contains(&t("Lock_Wrong")).is_some()
+        h.query_by_label_contains(t("Lock_Wrong")).is_some()
     });
     assert!(
         !h.state()
@@ -103,9 +103,9 @@ fn the_lock_screen_checks_the_pin_without_blocking_the_window() {
         gogosql_ui::overlays::lock::LockScreen::back_off(1) + 0.05,
     ));
     h.run_steps(2);
-    h.get_by_label(&t("Lock_Pin")).type_text("2468");
+    h.get_by_label(t("Lock_Pin")).type_text("2468");
     h.run_steps(1);
-    h.get_by_label(&t("Lock_Unlock")).click();
+    h.get_by_label(t("Lock_Unlock")).click();
     run_until(&mut h, |h| {
         h.state()
             .commands
@@ -149,10 +149,10 @@ fn the_data_search_says_no_matches_only_after_searching() {
         }),
     );
     h.run_steps(3);
-    h.get_by_label(&t("Search_TextPlaceholder"))
+    h.get_by_label(t("Search_TextPlaceholder"))
         .type_text("customer");
     h.run_steps(3);
-    assert!(h.query_by_label(&t("Search_NoResults")).is_none());
+    assert!(h.query_by_label(t("Search_NoResults")).is_none());
 }
 
 /// A saved connection that asks for its password every time.
@@ -212,7 +212,7 @@ fn repeating_a_transfer_opens_its_connection_through_the_shell() {
         }),
     );
     run_until(&mut h, |h| {
-        h.query_all_by_label_contains(&t("ExportHistory_Repeat"))
+        h.query_all_by_label_contains(t("ExportHistory_Repeat"))
             .next()
             .is_some()
     });

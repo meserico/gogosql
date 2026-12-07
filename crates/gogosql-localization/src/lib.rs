@@ -16,11 +16,10 @@
 mod format;
 pub mod plural;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use parking_lot::RwLock;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 pub use format::format_composite;
 
@@ -43,9 +42,13 @@ const SOURCES: [(&str, &str); 5] = [
 
 type Table = HashMap<String, String>;
 
+/// The tables live for the whole process (they sit in a `static`), so every lookup hands out a
+/// `&'static str` without copying. The current culture is an index into [`SUPPORTED`] held in an
+/// atomic: reading a label takes no lock and allocates nothing.
 struct Catalog {
-    tables: HashMap<&'static str, Table>,
-    current: RwLock<&'static str>,
+    /// One table per entry of [`SUPPORTED`], in the same order.
+    tables: Vec<Table>,
+    current: AtomicUsize,
     version: AtomicU64,
 }
 
@@ -54,26 +57,29 @@ fn catalog() -> &'static Catalog {
     CATALOG.get_or_init(|| {
         let tables = SOURCES
             .iter()
-            .map(|(code, json)| {
+            .map(|(_, json)| {
                 // The JSON is embedded and checked by the tests; a broken file degrades to an
                 // empty table (keys shown verbatim) rather than a crash at startup.
-                let table: Table = serde_json::from_str(json).unwrap_or_default();
-                (*code, table)
+                serde_json::from_str::<Table>(json).unwrap_or_default()
             })
             .collect();
         let initial = sys_locale::get_locale()
-            .map(|locale| resolve_supported(&locale))
-            .unwrap_or("en");
+            .map(|locale| culture_index(resolve_supported(&locale)))
+            .unwrap_or(0);
         Catalog {
             tables,
-            current: RwLock::new(initial),
+            current: AtomicUsize::new(initial),
             version: AtomicU64::new(0),
         }
     })
 }
 
+fn culture_index(code: &str) -> usize {
+    SUPPORTED.iter().position(|(c, _)| *c == code).unwrap_or(0)
+}
+
 /// Maps a requested culture (`it-CH`, `fr_FR`, `ja`) to the closest supported one: the culture
-/// itself, then its parents, then English — as `ResolveSupported` did with `CultureInfo.Parent`.
+/// itself, then its parents (the text before the last `-`), then English.
 fn resolve_supported(requested: &str) -> &'static str {
     let normalized = requested.replace('_', "-");
     let mut candidate = normalized.as_str();
@@ -93,23 +99,56 @@ fn resolve_supported(requested: &str) -> &'static str {
 
 /// Resolves a key in the current culture; a key missing there falls back to English, and a key
 /// missing everywhere comes back as itself so the gap is obvious in the UI instead of an empty
-/// label.
-pub fn tr(key: &str) -> String {
-    lookup(key).unwrap_or_else(|| key.to_owned())
+/// label. A found key borrows the static table: no allocation.
+pub fn tr(key: &str) -> Cow<'static, str> {
+    match lookup(key) {
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Owned(key.to_owned()),
+    }
 }
 
-fn lookup(key: &str) -> Option<String> {
+/// The text of a key as a `&'static str`, for labels drawn every frame: lock-free and
+/// allocation-free for every key a table has. A key no table has (a gap the tests catch for
+/// literals) is interned once so it can still be shown as itself; at most
+/// [`MAX_INTERNED_MISSING`] such keys are kept, past that a placeholder is shown.
+pub fn text(key: &str) -> &'static str {
+    lookup(key).unwrap_or_else(|| intern_missing(key))
+}
+
+/// How many distinct missing keys [`text`] keeps: a bound on memory if a computed key goes wrong.
+pub const MAX_INTERNED_MISSING: usize = 256;
+
+fn intern_missing(key: &str) -> &'static str {
+    static MISSING: OnceLock<std::sync::Mutex<std::collections::HashSet<&'static str>>> =
+        OnceLock::new();
+    let mut set = MISSING
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(found) = set.get(key) {
+        return found;
+    }
+    if set.len() >= MAX_INTERNED_MISSING {
+        return "?";
+    }
+    let leaked: &'static str = Box::leak(key.to_owned().into_boxed_str());
+    set.insert(leaked);
+    leaked
+}
+
+/// The text of a key, or `None` when no culture has it. Lock-free and allocation-free.
+pub fn lookup(key: &str) -> Option<&'static str> {
     if key.is_empty() {
-        return Some(String::new());
+        return Some("");
     }
     let catalog = catalog();
-    let culture = *catalog.current.read();
+    let current = catalog.current.load(Ordering::Relaxed);
     catalog
         .tables
-        .get(culture)
+        .get(current)
         .and_then(|table| table.get(key))
-        .or_else(|| catalog.tables.get("en").and_then(|table| table.get(key)))
-        .cloned()
+        .or_else(|| catalog.tables.first().and_then(|table| table.get(key)))
+        .map(String::as_str)
 }
 
 /// Whether a key exists in the neutral (English) catalogue.
@@ -117,7 +156,7 @@ pub fn key_exists(key: &str) -> bool {
     !key.is_empty()
         && catalog()
             .tables
-            .get("en")
+            .first()
             .is_some_and(|table| table.contains_key(key))
 }
 
@@ -125,24 +164,31 @@ pub fn key_exists(key: &str) -> bool {
 /// `{0:0.##}`, `{0,8}`, `{{`/`}}`) using the current culture's number separators.
 ///
 /// An argument that is itself a localization key — a failed task names the task by the key of
-/// its title — is translated first; every other
-/// argument, such as an engine's message, is left alone. A malformed template never fails: the
-/// raw template is returned instead.
-pub fn trf(key: &str, args: &[String]) -> String {
+/// its title — is translated first; every other argument, such as an engine's message, is
+/// borrowed as it is. A malformed template never fails: the raw template is returned instead.
+pub fn trf<S: AsRef<str>>(key: &str, args: &[S]) -> String {
     let template = tr(key);
     if args.is_empty() {
-        return template;
+        return template.into_owned();
     }
-    let localized: Vec<String> = args.iter().map(|arg| localize_argument(arg)).collect();
-    format_composite(&template, &localized, &current_culture()).unwrap_or(template)
+    let localized: Vec<&str> = args
+        .iter()
+        .map(|arg| localize_argument(arg.as_ref()))
+        .collect();
+    format_composite(&template, &localized, current_culture())
+        .unwrap_or_else(|| template.into_owned())
 }
 
 /// Translates an argument that names a resource key; anything else is returned as it came.
 /// What looks like a key: short, no spaces, contains an underscore.
-pub fn localize_argument(argument: &str) -> String {
-    let length = argument.chars().count();
-    if length == 0 || length >= 80 || argument.contains(' ') || !argument.contains('_') {
-        return argument.to_owned();
+pub fn localize_argument(argument: &str) -> &str {
+    if argument.is_empty()
+        || argument.len() >= 320
+        || argument.chars().count() >= 80
+        || argument.contains(' ')
+        || !argument.contains('_')
+    {
+        return argument;
     }
     match lookup(argument) {
         Some(translated)
@@ -152,7 +198,7 @@ pub fn localize_argument(argument: &str) -> String {
         {
             translated
         }
-        _ => argument.to_owned(),
+        _ => argument,
     }
 }
 
@@ -160,22 +206,20 @@ pub fn localize_argument(argument: &str) -> String {
 /// or to English. [`version`] is bumped only when the culture actually changes.
 pub fn set_culture(code: &str) {
     let catalog = catalog();
-    let resolved = resolve_supported(code);
-    let mut current = catalog.current.write();
-    if *current != resolved {
-        *current = resolved;
+    let resolved = culture_index(resolve_supported(code));
+    if catalog.current.swap(resolved, Ordering::SeqCst) != resolved {
         catalog.version.fetch_add(1, Ordering::SeqCst);
     }
 }
 
 /// The two-letter code of the active culture.
-pub fn current_culture() -> String {
-    (*catalog().current.read()).to_owned()
+pub fn current_culture() -> &'static str {
+    SUPPORTED[catalog().current.load(Ordering::Relaxed)].0
 }
 
 /// The shipped cultures as `(code, native name)`, English first.
-pub fn supported_cultures() -> Vec<(&'static str, &'static str)> {
-    SUPPORTED.to_vec()
+pub fn supported_cultures() -> &'static [(&'static str, &'static str)] {
+    &SUPPORTED
 }
 
 /// A counter bumped on every culture change, so the UI can tell when to rebuild its labels.
@@ -190,7 +234,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     fn table(code: &str) -> &'static Table {
-        catalog().tables.get(code).expect("table")
+        &catalog().tables[culture_index(code)]
     }
 
     /// The argument indices a value uses (plain and plural placeholders alike).
@@ -222,16 +266,20 @@ mod tests {
     #[test]
     fn counts_agree_in_every_language() {
         let cases = [
-            ("en", ["0 rows", "1 row", "2 rows", "1000000 rows"]),
-            ("it", ["0 righe", "1 riga", "2 righe", "1000000 righe"]),
-            ("es", ["0 filas", "1 fila", "2 filas", "1000000 filas"]),
-            ("fr", ["0 ligne", "1 ligne", "2 lignes", "1000000 lignes"]),
-            ("de", ["0 Zeilen", "1 Zeile", "2 Zeilen", "1000000 Zeilen"]),
+            ("en", ["0 rows", "1 row", "2 rows", "{} rows"]),
+            ("it", ["0 righe", "1 riga", "2 righe", "{} righe"]),
+            ("es", ["0 filas", "1 fila", "2 filas", "{} filas"]),
+            ("fr", ["0 ligne", "1 ligne", "2 lignes", "{} lignes"]),
+            ("de", ["0 Zeilen", "1 Zeile", "2 Zeilen", "{} Zeilen"]),
         ];
         for (code, expected) in cases {
             let template = &table(code)["Results_RowCount"];
+            // `#` is grouped as `{0:N0}` groups it in the culture.
+            let million = format_composite("{0:N0}", &["1000000"], code).unwrap();
+            assert_ne!(million, "1000000", "{code}");
             for (count, want) in ["0", "1", "2", "1000000"].iter().zip(expected) {
-                let got = format_composite(template, &[(*count).to_owned()], code).unwrap();
+                let want = want.replace("{}", &million);
+                let got = format_composite(template, &[*count], code).unwrap();
                 assert_eq!(got, want, "{code} {count}");
             }
         }
@@ -291,9 +339,46 @@ mod tests {
         assert_eq!(resolve_supported("DE"), "de");
     }
 
+    /// A found key borrows the static table: the same pointer twice, no copy.
+    #[test]
+    fn tr_borrows_the_static_table() {
+        let first = tr("About_System");
+        let second = tr("About_System");
+        assert!(matches!(first, Cow::Borrowed(_)));
+        assert_eq!(first.as_ptr(), second.as_ptr());
+        assert_eq!(
+            localize_argument("plain text").as_ptr(),
+            "plain text".as_ptr()
+        );
+    }
+
+    /// Micro-benchmark: a label lookup is a lock-free hash probe. A million lookups stay far
+    /// under a second even in a debug build (a regression to a lock and a copy per call shows up
+    /// as a several-fold slowdown in the printed figure).
+    #[test]
+    fn lookups_are_cheap() {
+        let keys = ["About_System", "Results_RowCount", "Missing_Key"];
+        let started = std::time::Instant::now();
+        let mut total = 0usize;
+        for i in 0..1_000_000 {
+            total += lookup(keys[i % keys.len()]).map_or(0, str::len);
+        }
+        let elapsed = started.elapsed();
+        eprintln!("1,000,000 lookups: {elapsed:?}");
+        assert!(total > 0);
+        assert!(elapsed < std::time::Duration::from_secs(5), "{elapsed:?}");
+    }
+
     #[test]
     fn unknown_key_is_returned_verbatim() {
         assert_eq!(tr("Missing_Key"), "Missing_Key");
+        let first = text(&String::from("Missing_Key"));
+        assert_eq!(first, "Missing_Key");
+        assert_eq!(
+            first.as_ptr(),
+            text("Missing_Key").as_ptr(),
+            "interned once"
+        );
         assert_eq!(tr(""), "");
     }
 
@@ -315,7 +400,7 @@ mod tests {
         assert_eq!(localize_argument("near \"FROM\""), "near \"FROM\"");
         assert_eq!(localize_argument("Not_A_Key"), "Not_A_Key");
 
-        let text = format_composite("{0:N0}", &["1234567".into()], "it").unwrap();
+        let text = format_composite("{0:N0}", &["1234567"], "it").unwrap();
         assert_eq!(text, "1.234.567");
 
         set_culture("en");
@@ -375,7 +460,10 @@ mod tests {
                     }
                 }
                 for key in keys {
-                    if ignored.contains(&key.as_str()) || key == "Validation_Choose" {
+                    if ignored.contains(&key.as_str())
+                        || key == "Validation_Choose"
+                        || key.ends_with('_')
+                    {
                         continue;
                     }
                     for (code, _) in SOURCES {
@@ -389,6 +477,57 @@ mod tests {
         assert!(
             missing.is_empty(),
             "keys missing from the resources: {missing:#?}"
+        );
+    }
+
+    /// The reverse check: every English key is named by some source file, so translators never
+    /// maintain text nothing shows. A key is named by a string literal (`"Menu_File"`); the keys
+    /// built at run time are covered by the prefixes below.
+    #[test]
+    fn every_key_is_used_by_the_crates() {
+        // Keys built with `format!` from an enum's or a value's name: the prefix stands for the
+        // whole family.
+        const COMPUTED_PREFIXES: &[&str] = &[
+            "ColumnType_",                // import wizard: `ColumnType_{inferred:?}`
+            "Enum_ImportConflictPolicy_", // import wizard: `Enum_ImportConflictPolicy_{policy:?}`
+            "Enum_ImportErrorPolicy_",    // import wizard: `Enum_ImportErrorPolicy_{policy:?}`
+            "Enum_Recurrence_",           // scheduler: `Enum_Recurrence_{self:?}`
+            "Sessions_Color_",            // work sessions page: `Sessions_Color_{index}`
+        ];
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let literal = Regex::new(r#""([A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]*)""#).unwrap();
+        let mut named = std::collections::HashSet::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if path
+                        .file_name()
+                        .is_some_and(|n| n != "target" && n != "vendor")
+                    {
+                        stack.push(path);
+                    }
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let source = std::fs::read_to_string(&path).unwrap_or_default();
+                named.extend(literal.captures_iter(&source).map(|c| c[1].to_owned()));
+            }
+        }
+        let unused: BTreeSet<&String> = table("en")
+            .keys()
+            .filter(|key| !named.contains(key.as_str()))
+            .filter(|key| !COMPUTED_PREFIXES.iter().any(|p| key.starts_with(p)))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "keys no source file names (remove them from all five files): {unused:#?}"
         );
     }
 }

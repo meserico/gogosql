@@ -23,7 +23,7 @@ impl BookmarksTool {
                     .hint_text(t("Bookmarks_Filter"))
                     .desired_width(f32::INFINITY),
             ),
-            &crate::i18n::t("Bookmarks_Filter"),
+            crate::i18n::t("Bookmarks_Filter"),
         );
         ui.add_space(4.0);
         let filter = self.filter.to_lowercase();
