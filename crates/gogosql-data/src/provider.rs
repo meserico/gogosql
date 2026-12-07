@@ -20,6 +20,12 @@ pub trait DatabaseProvider: Send + Sync {
     fn connection_parameters(&self) -> Vec<ConnectionParameter>;
     /// A connection string without secrets, for diagnostics.
     fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String;
+    /// The engine's own parameters of `descriptor` whose value makes connecting load or run
+    /// code (a driver library named by path): never taken from an imported file. The options
+    /// every engine shares are in `connection_options::EXECUTABLE_OPTION_NAMES`.
+    fn executable_parameters(&self, _descriptor: &ConnectionDescriptor) -> Vec<String> {
+        Vec::new()
+    }
     /// Opens a new driver connection. The descriptor's `Password` parameter, when the engine has
     /// one, has already been filled from the secret store.
     fn connect(
@@ -62,9 +68,6 @@ pub trait DatabaseProvider: Send + Sync {
     fn kill_session_sql(&self, _session_id: &str) -> Option<String> {
         None
     }
-    /// The engine's own links of the error-translation chain (Chain of Responsibility), asked
-    /// before the generic `DbExceptionTranslator`; typically one
-    /// `DbExceptionTranslator::engine("GGS-PG-0001", rules)`.
     /// The engine's administration strategy (rename, maintenance, backup, users, admin views).
     /// The built-in strategy follows the provider id; a provider may return its own.
     fn admin(&self) -> Arc<dyn crate::admin::ObjectAdmin> {
@@ -72,11 +75,15 @@ pub trait DatabaseProvider: Send + Sync {
     }
 
     /// The engine's routine debugger, or the localization key of why it has none. The built-in
-    /// choice follows the provider id (only PostgreSQL, through pldebugger). (Additive.)
+    /// choice follows the provider id: PostgreSQL through pldebugger, Oracle through JDWP, SQL
+    /// Server and MySQL through the emulated debugger.
     fn debugger(&self) -> Result<Arc<dyn crate::debugger::RoutineDebugger>, &'static str> {
         crate::debugger::for_engine(crate::admin::Engine::of(&self.id()))
     }
 
+    /// The engine's own links of the error-translation chain (Chain of Responsibility), asked
+    /// before the generic `DbExceptionTranslator`; typically one
+    /// `DbExceptionTranslator::engine("GGS-PG-0001", rules)`.
     fn exception_translators(&self) -> Vec<Arc<dyn ExceptionTranslator>> {
         Vec::new()
     }

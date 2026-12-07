@@ -194,6 +194,10 @@ impl Document for TriggerEditorDocument {
         tf("Trigger_Title", &[&self.node.name])
     }
 
+    fn hash_title(&self, h: &mut dyn std::hash::Hasher) {
+        h.write(self.node.name.as_bytes());
+    }
+
     fn icon(&self) -> &'static str {
         icons::TRIGGER
     }

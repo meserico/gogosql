@@ -17,6 +17,7 @@ use crate::documents::welcome::WelcomeDocument;
 use crate::documents::{Document, DocumentId};
 use crate::i18n::{t, tf};
 use crate::overlays::confirmation::Confirmation;
+use crate::state::simple_notification;
 use crate::workspace::sessions_view;
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui_dock::DockState;
@@ -47,6 +48,8 @@ pub struct WorkState {
     deferred: Vec<DocumentSnapshot>,
     /// SQL editors restored unconnected, and the saved connection they had.
     awaiting: Vec<(DocumentId, uuid::Uuid)>,
+    /// The sessions version and the waiting counts `attach_sessions` last looked at.
+    attach_mark: Option<(u64, usize, usize)>,
     /// Saved connections opened while each work session was in front.
     opened: HashMap<uuid::Uuid, HashSet<uuid::Uuid>>,
     /// Closed tabs, newest last (Ctrl+Shift+T).
@@ -62,8 +65,11 @@ pub struct WorkState {
     last_revisions: Instant,
     last_activity: Instant,
     locked: bool,
+    /// The quit confirmation, while it may be open.
+    quit_dialog: Option<u64>,
     idle_disconnected: bool,
-    /// When each session's open transaction was first seen, and whether it was warned about.
+    /// For each session with an open transaction: the last activity the idle time was measured
+    /// from, and whether that idle stretch was warned about.
     transactions: HashMap<uuid::Uuid, (Instant, bool)>,
     /// When open transactions were last looked at: their limits are in seconds, so once a
     /// second is enough (not a session list and the safety rules every frame).
@@ -71,7 +77,7 @@ pub struct WorkState {
     /// The work session whose saved records were last turned into documents, and which
     /// document each record became (records skipped or waiting for a connection have none).
     built: (uuid::Uuid, Vec<(usize, DocumentId)>),
-    unbounded_for: u64,
+    unbounded_for: Option<UnboundedKey>,
     started: bool,
     /// A work session is loaded in the dock. `false` while the start page waits for a choice:
     /// nothing is saved then, so the placeholder dock never overwrites a session.
@@ -111,6 +117,7 @@ impl Default for WorkState {
             parked: HashMap::new(),
             deferred: Vec::new(),
             awaiting: Vec::new(),
+            attach_mark: None,
             opened: HashMap::new(),
             closed: Vec::new(),
             quiet: HashSet::new(),
@@ -120,11 +127,12 @@ impl Default for WorkState {
             last_revisions: Instant::now(),
             last_activity: Instant::now(),
             locked: false,
+            quit_dialog: None,
             idle_disconnected: false,
             transactions: HashMap::new(),
             transactions_checked: Instant::now(),
             built: (uuid::Uuid::nil(), Vec::new()),
-            unbounded_for: 0,
+            unbounded_for: None,
             started: false,
             loaded: false,
             page: None,
@@ -189,6 +197,7 @@ pub fn startup(app: &mut GoGoSqlApp) {
         app.dock = dock;
         app.work.deferred = deferred;
         app.work.awaiting = awaiting;
+        app.work.attach_mark = None;
         app.active_document = front;
         ask_reconnect(app, &record);
     }
@@ -385,6 +394,7 @@ fn open_session(app: &mut GoGoSqlApp, id: uuid::Uuid) {
         app.dock = dock;
         app.work.deferred = deferred;
         app.work.awaiting = awaiting;
+        app.work.attach_mark = None;
         app.active_document = front;
         app.work.active = id;
         app.work.sessions.active = Some(id);
@@ -460,7 +470,7 @@ pub(super) fn demo_sessions(app: &mut GoGoSqlApp) {
             ..Default::default()
         },
     ];
-    app.state.saved_connections.extend(connections);
+    Arc::make_mut(&mut app.state.saved_connections).extend(connections);
     app.work.active = sessions[0].id;
     app.work.sessions = WorkSessions {
         active: Some(sessions[0].id),
@@ -875,6 +885,16 @@ pub fn take_quiet(app: &mut GoGoSqlApp, session: &Session) -> bool {
     app.work.quiet.remove(&session.descriptor().id)
 }
 
+/// A connect will not happen: the quiet-reconnect marker and the documents a restore deferred
+/// for it go, so a later manual connect opens its editor and nothing pops up unasked.
+pub fn connect_abandoned(app: &mut GoGoSqlApp, connection: uuid::Uuid) {
+    if app.work.quiet.remove(&connection) {
+        app.work
+            .deferred
+            .retain(|s| s.connection_id() != Some(connection));
+    }
+}
+
 /// A session opened: remembered for the work session, and its default auto-commit applied.
 pub fn on_connected(app: &mut GoGoSqlApp, session: &Arc<Session>) {
     let id = session.descriptor().id;
@@ -912,16 +932,20 @@ pub fn on_saved_file(app: &GoGoSqlApp, path: std::path::PathBuf, text: String) {
     app.state.stores.add_local_history(path, text);
 }
 
-/// Documents whose state cannot be restored as it is (open transactions, pending grid edits,
-/// unapplied designer changes), as `(title, uncommitted)`.
-fn at_risk(app: &GoGoSqlApp) -> Vec<String> {
+/// What quitting would lose: the titles of documents whose state cannot be restored as it is
+/// (open transactions, pending grid edits, unapplied designer changes), and whether any of them
+/// is an open transaction (which can be committed or rolled back first).
+fn at_risk(app: &GoGoSqlApp) -> (Vec<String>, bool) {
     let mut out = Vec::new();
+    let mut transactions = false;
     let mut check = |dock: &DockState<Tab>| {
         for d in docking::documents(dock) {
             let restorable_text = matches!(d.snapshot(), Some(DocumentSnapshot::SqlEditor { .. }));
-            if d.has_uncommitted_changes() || (d.has_unsaved_work() && !restorable_text) {
+            let uncommitted = d.has_uncommitted_changes();
+            if uncommitted || (d.has_unsaved_work() && !restorable_text) {
                 out.push(d.title());
             }
+            transactions |= uncommitted;
         }
     };
     check(&app.dock);
@@ -931,43 +955,63 @@ fn at_risk(app: &GoGoSqlApp) -> Vec<String> {
     // A transaction opened outside any tab (a session in manual-commit mode).
     for s in app.state.sessions() {
         if s.has_pending_transaction() {
+            transactions = true;
             let name = tf("Quit_OpenTransaction", &[&s.descriptor().display_name]);
             if !out.contains(&name) {
                 out.push(name);
             }
         }
     }
-    out
+    (out, transactions)
 }
 
 /// Whether closing the window must be stopped to ask first.
 pub fn blocks_window_close(app: &GoGoSqlApp) -> bool {
-    !at_risk(app).is_empty()
+    !at_risk(app).0.is_empty()
 }
 
-/// File ▸ Exit. Work sessions keep unsaved scripts, so they are not asked about; only state
-/// that cannot come back is. Returns `true` when handled here.
-pub fn on_quit(app: &mut GoGoSqlApp) -> bool {
-    let risky = at_risk(app);
+/// Whether the quit confirmation is already open (a second close request adds nothing).
+pub fn quit_dialog_open(app: &GoGoSqlApp) -> bool {
+    app.work
+        .quit_dialog
+        .is_some_and(|id| app.overlays.contains(id))
+}
+
+/// File ▸ Exit and closing the window. Work sessions keep unsaved scripts, so they are not
+/// asked about; only state that cannot come back is: with an open transaction the user commits
+/// or rolls back before quitting, otherwise the changes are discarded.
+pub fn on_quit(app: &mut GoGoSqlApp) {
+    if quit_dialog_open(app) {
+        return;
+    }
+    let (risky, transactions) = at_risk(app);
     if risky.is_empty() {
         app.dispatch(AppCommand::ForceQuit);
-        return true;
+        return;
     }
     let message = format!(
         "{}\n\n• {}",
         t("Quit_UncommittedMessage"),
         risky.join("\n• ")
     );
-    let confirmation = Confirmation::new(
-        t("Quit_UncommittedTitle"),
-        message,
-        t("Quit_CommitAndQuit"),
-        vec![wb(W::QuitResolving(true))],
-    )
-    .alternative(t("Quit_RollbackAndQuit"), vec![wb(W::QuitResolving(false))]);
+    let confirmation = if transactions {
+        Confirmation::new(
+            t("Quit_UncommittedTitle"),
+            message,
+            t("Quit_CommitAndQuit"),
+            vec![wb(W::QuitResolving(true))],
+        )
+        .alternative(t("Quit_RollbackAndQuit"), vec![wb(W::QuitResolving(false))])
+    } else {
+        Confirmation::new(
+            t("Shell_UnsavedTitle"),
+            message,
+            t("Shell_DiscardAndQuit"),
+            vec![AppCommand::ForceQuit],
+        )
+    };
     let now = app.now();
-    app.overlays.push(Box::new(confirmation), now);
-    true
+    app.work.quit_dialog = Some(app.overlays.push(Box::new(confirmation), now));
 }
 
 /// Intercepts commands the workbench has a say on; `None` when it took the command over.
@@ -1113,19 +1157,23 @@ pub fn frame(app: &mut GoGoSqlApp, ctx: &egui::Context) {
             }
         }
     }
-    if !app.work.deferred.is_empty()
-        || !app.work.awaiting.is_empty()
-        || !app.state.tasks.active().is_empty()
-    {
-        ctx.request_repaint_after(Duration::from_millis(500));
-    } else {
-        ctx.request_repaint_after(Duration::from_secs(5));
-    }
+    // Running tasks repaint on their own (the app asks every 250 ms while any runs); documents
+    // waiting for a connection are re-checked when the sessions change, not on a timer.
+    ctx.request_repaint_after(Duration::from_secs(5));
 }
 
 /// Restored documents get their connection as soon as it is open.
 fn attach_sessions(app: &mut GoGoSqlApp) {
     if app.work.awaiting.is_empty() && app.work.deferred.is_empty() {
+        return;
+    }
+    // Nothing can attach until a session opens (or the waiting lists change).
+    let mark = (
+        app.state.sessions_version,
+        app.work.awaiting.len(),
+        app.work.deferred.len(),
+    );
+    if app.work.attach_mark == Some(mark) {
         return;
     }
     let awaiting = std::mem::take(&mut app.work.awaiting);
@@ -1162,44 +1210,70 @@ fn attach_sessions(app: &mut GoGoSqlApp) {
             None => app.work.deferred.push(snapshot),
         }
     }
+    app.work.attach_mark = Some((
+        app.state.sessions_version,
+        app.work.awaiting.len(),
+        app.work.deferred.len(),
+    ));
 }
 
+/// The "UPDATE/DELETE without WHERE" marks of the editor in front, recomputed only when the
+/// document, its text revision, its connection or the preference changes (never per frame).
 fn unbounded_warning(app: &mut GoGoSqlApp) {
     let enabled = app.state.settings.ext.warn_unbounded_writes;
-    let session_dialect = app
-        .state
-        .active_session
-        .and_then(|id| app.state.find_session(id))
-        .map(|s| s.dialect());
-    let fallback = app.state.registry.providers().first().map(|p| p.dialect());
-    let previous = app.work.unbounded_for;
+    let front = app.active_document;
+    let fallback_session = app.state.active_session;
     let Some(editor) = app.active_editor() else {
-        app.state.ctx.data_mut(|d| {
-            d.remove::<Vec<usize>>(egui::Id::unique(crate::workspace::UNBOUNDED_KEY))
-        });
-        app.work.unbounded_for = 0;
+        if app.work.unbounded_for.is_some() {
+            app.state.ctx.data_mut(|d| {
+                d.remove::<Vec<usize>>(egui::Id::unique(crate::workspace::UNBOUNDED_KEY))
+            });
+            app.work.unbounded_for = None;
+        }
         return;
     };
-    // Hashed in place: the script (up to 32 MB) is never copied to find out it did not change.
-    let text = editor.text();
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    text.hash(&mut h);
-    enabled.hash(&mut h);
-    let hash = h.finish();
-    if hash == previous {
+    let own = editor.session_ref().cloned();
+    let session = own.as_ref().map(|s| s.id()).or(fallback_session);
+    let key = UnboundedKey {
+        document: front,
+        revision: editor.editor.revision(),
+        session,
+        enabled,
+    };
+    let small = editor.text().len() < 2_000_000;
+    if app.work.unbounded_for == Some(key) {
         return;
     }
-    let lines = match (enabled, session_dialect.or(fallback)) {
-        (true, Some(dialect)) if text.len() < 2_000_000 => {
-            crate::workspace::safety::unbounded_lines(&dialect.split(text))
+    let dialect = if enabled && small {
+        own.map(|s| s.dialect())
+            .or_else(|| {
+                session
+                    .and_then(|id| app.state.find_session(id))
+                    .map(|s| s.dialect())
+            })
+            .or_else(|| app.state.registry.providers().first().map(|p| p.dialect()))
+    } else {
+        None
+    };
+    let lines = match (dialect, app.active_editor()) {
+        (Some(dialect), Some(editor)) => {
+            crate::workspace::safety::unbounded_lines(&dialect.split(editor.text()))
         }
         _ => Vec::new(),
     };
-    app.work.unbounded_for = hash;
+    app.work.unbounded_for = Some(key);
     app.state
         .ctx
         .data_mut(|d| d.insert_temp(egui::Id::unique(crate::workspace::UNBOUNDED_KEY), lines));
+}
+
+/// What the unbounded-write marks were computed for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UnboundedKey {
+    document: Option<DocumentId>,
+    revision: (u64, u64),
+    session: Option<uuid::Uuid>,
+    enabled: bool,
 }
 
 /// The lock screen covers the window: nothing of the workspace may show over it.
@@ -1235,13 +1309,7 @@ fn idle(app: &mut GoGoSqlApp, ctx: &egui::Context) {
         app.work.idle_disconnected = true;
         // A session still working for the user (a query, a script, an export: every task it
         // owns) is not idle, and neither is one holding a transaction.
-        let busy: HashSet<String> = app
-            .state
-            .tasks
-            .active()
-            .into_iter()
-            .filter_map(|task| task.descriptor.owner_key)
-            .collect();
+        let busy = busy_owners(app);
         let ids: Vec<uuid::Uuid> = app
             .state
             .sessions()
@@ -1270,7 +1338,9 @@ fn ext_wants_tick(ext: &gogosql_abstractions::ExtendedSettings) -> bool {
     ext.lock_after_minutes > 0 || ext.disconnect_after_minutes > 0
 }
 
-/// Open transactions idle past the connection's limit are warned about, then rolled back.
+/// Open transactions idle past the connection's limit are warned about, then rolled back. Idle
+/// time runs from the session's last statement (`Session::last_activity`): a transaction in use
+/// is never touched, nor one whose session is running something.
 fn idle_transactions(app: &mut GoGoSqlApp) {
     if app.work.transactions_checked.elapsed() < Duration::from_secs(1) {
         return;
@@ -1282,21 +1352,27 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
             .iter()
             .any(|s| s.id() == *id && s.has_pending_transaction())
     });
+    let busy = busy_owners(app);
     for session in sessions {
         if !session.has_pending_transaction() {
             continue;
         }
         let limit = crate::workspace::safety::rules(&app.state, session.descriptor())
             .idle_transaction_seconds;
-        if limit == 0 {
+        if limit == 0 || session.is_busy() || busy.contains(&session.id().to_string()) {
             continue;
         }
+        let last = session.last_activity();
         let entry = app
             .work
             .transactions
             .entry(session.id())
-            .or_insert((Instant::now(), false));
-        let age = entry.0.elapsed();
+            .or_insert((last, false));
+        if entry.0 != last {
+            // A statement ran since: the warning, if any, was about an older idle stretch.
+            *entry = (last, false);
+        }
+        let age = last.elapsed();
         let limit = Duration::from_secs(u64::from(limit));
         let warn_at = limit.saturating_sub(Duration::from_secs(60).min(limit / 2));
         if age >= limit {
@@ -1324,6 +1400,16 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
             );
         }
     }
+}
+
+/// The sessions (by owner key) with a task still running for them.
+fn busy_owners(app: &GoGoSqlApp) -> HashSet<String> {
+    app.state
+        .tasks
+        .active()
+        .into_iter()
+        .filter_map(|task| task.descriptor.owner_key)
+        .collect()
 }
 
 // ---- commands ------------------------------------------------------------------------------------------
@@ -1392,6 +1478,7 @@ fn switch_to(app: &mut GoGoSqlApp, id: uuid::Uuid) {
             app.dock = parked.dock;
             app.work.deferred = parked.deferred;
             app.work.awaiting = parked.awaiting;
+            app.work.attach_mark = None;
             app.active_document = parked.active_document;
         }
         None => {
@@ -1407,6 +1494,7 @@ fn switch_to(app: &mut GoGoSqlApp, id: uuid::Uuid) {
             app.dock = dock;
             app.work.deferred = deferred;
             app.work.awaiting = awaiting;
+            app.work.attach_mark = None;
             app.active_document = front;
             ask_reconnect(app, &record);
         }
@@ -1526,27 +1614,37 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                 line: 0,
                 created: Some(chrono::Utc::now()),
             };
-            // The same object bookmarked twice stays one bookmark.
-            let exists = app.state.stores.bookmarks.load().iter().any(|b| {
-                b.kind == bookmark.kind
-                    && b.connection_id == bookmark.connection_id
-                    && b.target == bookmark.target
+            // The same object bookmarked twice stays one bookmark. The file is read and
+            // written on the stores' background writer.
+            let store = app.state.stores.bookmarks.clone();
+            let notifications = app.state.notifications.clone();
+            let reporter = app.state.reporter.clone();
+            app.state.stores.write_file("bookmarks", move || {
+                let exists = store.load().iter().any(|b| {
+                    b.kind == bookmark.kind
+                        && b.connection_id == bookmark.connection_id
+                        && b.target == bookmark.target
+                });
+                let note = if exists {
+                    simple_notification(
+                        NotificationSeverity::Information,
+                        "Bookmarks_Exists",
+                        None,
+                        &[],
+                    )
+                } else if let Err(error) = store.add(bookmark) {
+                    reporter.report(
+                        &error,
+                        "Error_IoFailure",
+                        gogosql_abstractions::CorrelationId::new(),
+                    );
+                    return Ok(());
+                } else {
+                    simple_notification(NotificationSeverity::Success, "Bookmarks_Added", None, &[])
+                };
+                notifications.notify(note);
+                Ok(())
             });
-            if exists {
-                app.state.notify_simple(
-                    NotificationSeverity::Information,
-                    "Bookmarks_Exists",
-                    None,
-                    &[],
-                );
-                return;
-            }
-            if let Err(error) = app.state.stores.bookmarks.add(bookmark) {
-                app.state.report(&error, "Error_IoFailure");
-                return;
-            }
-            app.state
-                .notify_simple(NotificationSeverity::Success, "Bookmarks_Added", None, &[]);
         }
         W::OpenBookmark(bookmark) => open_bookmark(app, bookmark),
         W::SearchData | W::SearchSource => {
@@ -1669,6 +1767,8 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             app.state.settings.ext.privacy_mode = !app.state.settings.ext.privacy_mode;
             app.state.save_settings();
         }
+        W::CartCopyTo(target) => app.tools.cart.copy_to_session(&mut app.state, target),
+        W::ConnectAbandoned(connection) => connect_abandoned(app, connection),
         W::ApproveNextRun(key) => crate::workspace::safety::approve_next_run(&app.state.ctx, key),
         W::ShowWorkSessions => {
             save(app);
@@ -1832,8 +1932,10 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             }
             app.work.locked = true;
             save(app);
+            // Anything asked while locked (a quit confirmation, a scheduled job's dialog) waits
+            // underneath the lock screen until the PIN is typed.
             app.overlays
-                .push(Box::new(crate::overlays::lock::LockScreen::default()), now);
+                .push_barrier(Box::new(crate::overlays::lock::LockScreen::default()), now);
         }
         W::Unlocked => {
             app.work.locked = false;
@@ -1899,7 +2001,8 @@ fn toggle_line_bookmark(app: &mut GoGoSqlApp) {
         );
         return;
     };
-    let text = editor.text().to_string();
+    // Read in place: the script is not copied to find the caret's line.
+    let text = editor.text();
     let caret = editor.editor.selection().1;
     let line = text.chars().take(caret).filter(|c| *c == '\n').count() + 1;
     let label = text
@@ -1911,36 +2014,43 @@ fn toggle_line_bookmark(app: &mut GoGoSqlApp) {
         .take(80)
         .collect::<String>();
     let target = path.to_string_lossy().into_owned();
-    let existing = app.state.stores.bookmarks.load().into_iter().find(|b| {
-        b.kind == gogosql_persistence::BookmarkKind::ScriptLine
-            && b.target == target
-            && b.line == line
-    });
-    let outcome = match existing {
-        Some(b) => app.state.stores.bookmarks.remove(b.id),
-        None => app
-            .state
-            .stores
-            .bookmarks
-            .add(gogosql_persistence::Bookmark {
-                id: uuid::Uuid::new_v4(),
-                kind: gogosql_persistence::BookmarkKind::ScriptLine,
-                label: format!(
-                    "{}:{line}  {label}",
-                    path.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ),
-                connection_id: None,
-                connection_name: String::new(),
-                target,
-                line,
-                created: Some(chrono::Utc::now()),
-            }),
+    let bookmark = gogosql_persistence::Bookmark {
+        id: uuid::Uuid::new_v4(),
+        kind: gogosql_persistence::BookmarkKind::ScriptLine,
+        label: format!(
+            "{}:{line}  {label}",
+            path.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        ),
+        connection_id: None,
+        connection_name: String::new(),
+        target,
+        line,
+        created: Some(chrono::Utc::now()),
     };
-    if let Err(error) = outcome {
-        app.state.report(&error, "Error_IoFailure");
-    }
+    // Toggled on the stores' background writer: the line's bookmark goes if it exists.
+    let store = app.state.stores.bookmarks.clone();
+    let reporter = app.state.reporter.clone();
+    app.state.stores.write_file("bookmarks", move || {
+        let existing = store.load().into_iter().find(|b| {
+            b.kind == gogosql_persistence::BookmarkKind::ScriptLine
+                && b.target == bookmark.target
+                && b.line == bookmark.line
+        });
+        let outcome = match existing {
+            Some(b) => store.remove(b.id),
+            None => store.add(bookmark),
+        };
+        if let Err(error) = outcome {
+            reporter.report(
+                &error,
+                "Error_IoFailure",
+                gogosql_abstractions::CorrelationId::new(),
+            );
+        }
+        Ok(())
+    });
     docking::show_tool(&mut app.dock, ToolKind::Bookmarks);
 }
 

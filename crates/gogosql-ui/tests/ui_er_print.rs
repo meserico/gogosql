@@ -79,7 +79,7 @@ fn settle(h: &mut Harness<'_, Screen>) {
 }
 
 fn pages_hint(h: &Harness<'_, Screen>) -> String {
-    let node = h.get_by_label_contains("page(s)");
+    let node = h.get_by_label_contains(" × ");
     node.value().unwrap_or_else(|| format!("{node:?}"))
 }
 
@@ -87,11 +87,7 @@ fn pages_hint(h: &Harness<'_, Screen>) -> String {
 fn the_choices_change_the_plan_and_export_writes_the_pdf() {
     let mut h = harness(false);
     settle(&mut h);
-    assert!(
-        pages_hint(&h).starts_with("1 page(s)"),
-        "{}",
-        pages_hint(&h)
-    );
+    assert!(pages_hint(&h).starts_with("1 page,"), "{}", pages_hint(&h));
     // Tiling at 200 % takes several pages.
     h.get_by_role_and_label(Role::RadioButton, "Tile at")
         .click();
@@ -99,7 +95,7 @@ fn the_choices_change_the_plan_and_export_writes_the_pdf() {
     h.get_by_role(Role::Slider).set_value_accesskit(200.0);
     settle(&mut h);
     let tiled = pages_hint(&h);
-    assert!(!tiled.starts_with("1 page(s)"), "{tiled}");
+    assert!(!tiled.starts_with("1 page,"), "{tiled}");
     // Automatic picks landscape for this wide diagram; portrait needs another plan.
     h.get_by_role_and_label(Role::RadioButton, "Portrait")
         .click();

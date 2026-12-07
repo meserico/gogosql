@@ -21,6 +21,9 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   - Context menu > Copy name copies the qualified name.
   - The connection picker and the New Connection and Query on several servers… buttons sit above
     the tree.
+- **Notes:** only the rows in view are drawn, so a schema of thousands of tables scrolls as
+  smoothly as a small one; the list of rows is worked out again only when a level is read, a
+  node opens or closes, or the filter or view options change.
 
 ## Filter and find
 
@@ -38,7 +41,7 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   - Hide system objects.
   - Favourites only: shows just the objects you marked as favourites.
   - Hide objects matching (per connection): name patterns such as `tmp_*, *_old`, saved for each
-    connection. `*` and `?` are wildcards and case is ignored; a pattern without wildcards
+    connection (the field always shows the patterns of the connection in front). `*` and `?` are wildcards and case is ignored; a pattern without wildcards
     hides every name containing it. Schema compare's exclusions use the same matcher, but there
     a pattern without wildcards must match the whole name.
 
@@ -128,7 +131,7 @@ Creates a table or changes an existing one, and applies the change directly.
   only adds, drops and renames columns, any other change (a column's type, nullability, default
   or auto-increment, a foreign key, a CHECK or UNIQUE constraint) rebuilds the table in one
   transaction: a new table is created, the rows are copied across, the old table is dropped and
-  the new one renamed, with foreign keys switched off around it and checked before commit. If a row of the table, or a row pointing at it, then breaks a foreign key, the whole transaction is rolled back and the error (`GGS-SQLITE-0001`) gives the count and lists the first rows. A script that stops before its end (this one, or any script run from an editor) never leaves foreign keys off: the connection puts back the setting it had when the script started, at once or as soon as a transaction the failure left open is committed or rolled back. On ODBC connections the existing CHECK constraints cannot be read, and the
+  the new one renamed, with foreign keys switched off around it and checked before commit. The indexes the design leaves unchanged are created again from the statement the engine kept for them, so partial (`WHERE`), expression and collated indexes come back exactly (also on DuckDB, whose rebuild keeps expression indexes); an index changed in the designer is written from its design, and when that design cannot carry its WHERE clause, expressions or collations the designer says so before Apply. A foreign key declared as `REFERENCES parent` with no column list is read as pointing at the parent's primary key. If a row of the table, or a row pointing at it, then breaks a foreign key, the whole transaction is rolled back and the error (`GGS-SQLITE-0001`) gives the count and lists the first rows. A script that stops before its end (this one, or any script run from an editor) never leaves foreign keys off: the connection puts back the setting it had when the script started, at once or as soon as a transaction the failure left open is committed or rolled back. On ODBC connections the existing CHECK constraints cannot be read, and the
   constraints tab says so (see [ODBC connections](connections.md#odbc-connections)). A dark-theme
   view is in
   [24-table-designer-dark](../screenshots/24-table-designer-dark.png).
@@ -143,7 +146,9 @@ Creates a table or changes an existing one, and applies the change directly.
   the query. New view… asks whether to write the statement by hand or with the query builder.
 - **Notes:** on a connection tagged production, saving asks for confirmation. A definition the
   editor cannot split into its CREATE VIEW and query is shown whole, and saved exactly as
-  written (with a rename, followed by a DROP VIEW of the old name).
+  written (with a rename, followed by a DROP VIEW of the old name). SQLite has no CREATE OR
+  REPLACE VIEW, so the view is dropped and created again; the new definition is first tried as
+  a temporary view, so one with an error stops the save before the old view is dropped.
 
 ![New view](../screenshots/20-new-view.png)
 
@@ -172,13 +177,27 @@ Steps through a stored routine line by line.
   Execution. Keys do nothing while a variable value is being edited.
 - **Engines:**
   - PostgreSQL: PL/pgSQL through the pldebugger extension (`pldbgapi`, `plugin_debugger` in
-    `shared_preload_libraries`).
+    `shared_preload_libraries`). A login that cannot read `shared_preload_libraries` is told to
+    get `pg_read_all_settings`.
   - Oracle: needs `DEBUG CONNECT SESSION`, the JDWP network ACL and the routine compiled for
-    debugging; packaged routines are reached by stepping into them.
+    debugging; packaged routines are reached by stepping into them. The database session
+    connects back to GoGoSql: GoGoSql listens on one TCP port (any free one, or
+    `GOGOSQL_DEBUG_CALLBACK_PORT`) for up to two minutes, at the address the server calls
+    (`GOGOSQL_DEBUG_CALLBACK_HOST`, by default the client address the server sees). The
+    listener binds only one local address: `GOGOSQL_DEBUG_BIND_ADDRESS` when set (`0.0.0.0`
+    for every interface), otherwise the callback address when it belongs to this computer, or
+    the interface that leads to the database server. Only a connection from the database host
+    (its resolved addresses; for a server on this computer, such as a local container, any
+    address of this computer) is accepted; others are closed and the wait goes on.
+    `GOGOSQL_DEBUG_PEER_ADDRESS` (comma-separated) replaces the allowed addresses, and with a
+    TNS alias, whose host is unknown, any peer is accepted.
   - MySQL / MariaDB and SQL Server: an emulated debugger that runs the body statement by statement
     on one session; calls to other routines run whole, and unsupported constructs are reported
-    with their line.
-- **Notes:** when something is missing, the debugger shows the exact statements to run.
+    with their line. The statements really run: their changes are real, and Stop leaves them
+    half done. A cursor is read whole when it is opened; one returning more than 100,000 rows
+    stops the run with an error rather than ending its loop early.
+- **Notes:** when something is missing, the debugger shows the exact statements to run. Errors
+  are shown with their code (`GGS-DBG-…`).
 
 ## Oracle packages
 
@@ -233,7 +252,10 @@ Steps through a stored routine line by line.
 - **Where:** context menu on a table > Constraints and options.
 - **How:** Add CHECK constraint…, Add UNIQUE constraint…, Table comment…, Table options… (type
   `engine; collation`, or a tablespace).
-- **Engines:** CHECK and UNIQUE are not available on SQLite; table comments on PostgreSQL, MySQL,
+- **Engines:** on SQLite, Add CHECK constraint… opens the table designer, whose Apply rebuilds
+  the table with the constraint, and Add UNIQUE constraint… creates a unique index (as on
+  DuckDB); DuckDB cannot add a CHECK constraint to an existing table (the entry says so). The
+  engine and collation of Table options must be plain names (letters, digits, `_`). Table comments on PostgreSQL, MySQL,
   SQL Server, Oracle and DuckDB; table options on MySQL, PostgreSQL and Oracle.
 
 ## Create and drop schemas and databases

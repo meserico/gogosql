@@ -74,6 +74,10 @@ pub const SAFETY_BLOCK_SCRIPTS: &str = "Safety.BlockScripts";
 pub const SAFETY_BLOCK_IMPORT: &str = "Safety.BlockImport";
 pub const SAFETY_DETECT_CONCURRENT: &str = "Safety.DetectConcurrentChanges";
 
+/// Options whose value runs a command or SQL every time the connection opens: never taken from
+/// an imported connections file, where anyone could have written them.
+pub const EXECUTABLE_OPTION_NAMES: [&str; 2] = [PASSWORD_COMMAND, STARTUP_SQL];
+
 /// Option values that are secrets: never written to the connections file.
 pub const SECRET_OPTION_NAMES: [&str; 4] = [
     SSH_PASSWORD,

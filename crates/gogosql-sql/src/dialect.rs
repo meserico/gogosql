@@ -135,9 +135,11 @@ pub trait Dialect: Send + Sync {
         self.escape_literal(&format_timestamp(value, ' '))
     }
 
+    /// The offset follows the time with no space: with a space DuckDB reads it as a time zone
+    /// name and fails (`Unknown TimeZone '+02:00'`), and MySQL rejects it.
     fn datetime_tz_literal(&self, value: &chrono::DateTime<chrono::FixedOffset>) -> String {
         self.escape_literal(&format!(
-            "{} {}",
+            "{}{}",
             format_timestamp(&value.naive_local(), ' '),
             value.format("%:z")
         ))
@@ -618,7 +620,7 @@ mod tests {
         let tz = offset.from_local_datetime(&date.and_time(whole)).unwrap();
         assert_eq!(
             d.format_literal(&Value::DateTimeTz(tz)),
-            "'2024-01-02 03:04:05 +02:00'"
+            "'2024-01-02 03:04:05+02:00'"
         );
         let id = uuid::Uuid::nil();
         assert_eq!(

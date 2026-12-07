@@ -52,6 +52,14 @@ pub trait Document {
     /// the shell, not by the title.
     fn title(&self) -> String;
 
+    /// Feeds what the title is made of to `h`, so the tab strip rebuilds a caption only when
+    /// it changes (the language is accounted for by the caller). The default hashes the title
+    /// itself; documents whose title comes from fields they hold hash those, without
+    /// formatting the title every frame.
+    fn hash_title(&self, h: &mut dyn std::hash::Hasher) {
+        h.write(self.title().as_bytes());
+    }
+
     /// The glyph shown in front of the title.
     fn icon(&self) -> &'static str;
 

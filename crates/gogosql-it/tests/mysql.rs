@@ -218,7 +218,7 @@ END";
         )
         .unwrap();
     let mut protocol = debugger
-        .prepare(conn, "", id, "CALL `it`.`ggs_dbg`(3, @out);")
+        .prepare(conn, "", id, "CALL `it`.`ggs_dbg`(3, @out);", None)
         .unwrap();
     let first = protocol.wait_for_target().unwrap();
     assert_eq!(first.line, line_of("DECLARE i INT"));
@@ -322,10 +322,12 @@ fn emulated_debugger_function_through_the_controller() {
                 &gogosql_abstractions::CancellationToken::none(),
             )
         }),
-        "it.ggs_twice".into(),
-        "SELECT `it`.`ggs_twice`(21);".into(),
-        vec![("it.ggs_twice".into(), ret)],
-        Vec::new(),
+        gogosql_data::debugger::DebugCall {
+            routine_id: "it.ggs_twice".into(),
+            call_sql: "SELECT `it`.`ggs_twice`(21);".into(),
+            breakpoints: vec![("it.ggs_twice".into(), ret)],
+            ..Default::default()
+        },
         Box::new(|| {}),
     );
     let wait = |pred: &dyn Fn(&DebugPhase) -> bool| {

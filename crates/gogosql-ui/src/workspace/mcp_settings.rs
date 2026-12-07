@@ -132,7 +132,7 @@ fn allowed_connections_ui(
                 }
             }
         };
-        for c in &state.saved_connections {
+        for c in state.saved_connections.iter() {
             toggle(ui, &c.display_name);
         }
         for name in &orphans {

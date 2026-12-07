@@ -718,7 +718,7 @@ pub fn save_trigger(
     if replace.atomic {
         let terminator = session.dialect().statement_terminator().to_string();
         return session
-            .run_in_transaction(|conn| {
+            .run_in_transaction(&gogosql_abstractions::CancellationToken::none(), |conn| {
                 for text in &replace.statements {
                     let text = text.trim_end();
                     let text = match text.strip_suffix(terminator.as_str()) {
@@ -779,7 +779,7 @@ pub fn trigger_definition(session: &Session, node: &MetadataNode) -> String {
 // ---- scheduled jobs, activity monitor, column privileges --------------------------------------
 
 use gogosql_data::admin::Engine;
-use gogosql_data::jobs::{IntervalUnit, Job, JobFlavour, JobSpec, Schedule};
+use gogosql_data::jobs::{IntervalUnit, Job, JobFlavour, JobSpec, Schedule, ScheduleChange};
 use gogosql_data::monitor::{Counters, Sample};
 use std::time::{Duration, Instant};
 
@@ -854,7 +854,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     let spec = JobSpec {
         name: short.into(),
         enabled: true,
-        schedule: Some(Schedule::Every(5, IntervalUnit::Minute)),
+        schedule: ScheduleChange::Set(Schedule::Every(5, IntervalUnit::Minute)),
         body: case.body.into(),
         description: "it job".into(),
     };
@@ -892,7 +892,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     // Change the description, the body (two rows) and the schedule.
     let changed = JobSpec {
         name: job.name.clone(),
-        schedule: Some(Schedule::Every(2, IntervalUnit::Hour)),
+        schedule: ScheduleChange::Set(Schedule::Every(2, IntervalUnit::Hour)),
         description: "changed".into(),
         ..spec.clone()
     };

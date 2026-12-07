@@ -94,7 +94,7 @@ impl GoGoSqlApp {
         let placement = stores.load_window_placement();
         let mut state = AppState::new(ctx, paths, stores);
         match state.stores.load_connections() {
-            Ok(saved) => state.saved_connections = saved,
+            Ok(saved) => state.saved_connections = Arc::new(saved),
             Err(error) => {
                 state.report(&error, "Connection_SavedLoadFailed");
             }
@@ -258,12 +258,6 @@ impl GoGoSqlApp {
         if let Err(error) = std::fs::write(&path, json) {
             tracing::warn!(target: "gogosql_ui", "The layout could not be saved to {}: {error}", path.display());
         }
-    }
-
-    fn unsaved_count(&self) -> usize {
-        docking::documents(&self.dock)
-            .filter(|d| d.has_unsaved_work())
-            .count()
     }
 
     fn now(&self) -> f64 {
@@ -500,6 +494,7 @@ impl GoGoSqlApp {
         self.poll_file_jobs();
         self.poll_quit();
         let mut connected = Vec::new();
+        let mut failed = Vec::new();
         let in_flight = &mut self.state.connects_in_flight;
         self.connecting
             .retain(|(id, pending)| match pending.poll() {
@@ -511,10 +506,14 @@ impl GoGoSqlApp {
                 // The task service reported the failure.
                 Some(Err(_)) => {
                     in_flight.remove(id);
+                    failed.push(*id);
                     false
                 }
                 None => true,
             });
+        for connection in failed {
+            work::connect_abandoned(self, connection);
+        }
         for session in connected {
             self.connected(session, true);
         }
@@ -669,22 +668,7 @@ impl GoGoSqlApp {
                 }
             }
             AppCommand::SaveAndCloseDocument(id) => self.save_editor(id, false, true),
-            AppCommand::Quit if work::on_quit(self) => {}
-            AppCommand::Quit => {
-                // Every unsaved document is counted, not only the one in front .
-                let count = self.unsaved_count();
-                if count == 0 {
-                    self.dispatch(AppCommand::ForceQuit);
-                } else {
-                    let confirmation = Confirmation::new(
-                        t("Shell_UnsavedTitle"),
-                        tf("Shell_UnsavedMessage", &[&count]),
-                        t("Shell_DiscardAndQuit"),
-                        vec![AppCommand::ForceQuit],
-                    );
-                    self.overlays.push(Box::new(confirmation), now);
-                }
-            }
+            AppCommand::Quit => work::on_quit(self),
             AppCommand::ForceQuit => self.shutdown_sequence(),
             AppCommand::NewConnection => {
                 let editor = crate::overlays::connection_editor::ConnectionEditor::new_connection(
@@ -739,7 +723,7 @@ impl GoGoSqlApp {
                 }
             }
             AppCommand::ReloadSavedConnections => match self.state.stores.load_connections() {
-                Ok(saved) => self.state.saved_connections = saved,
+                Ok(saved) => self.state.saved_connections = Arc::new(saved),
                 Err(error) => {
                     self.state.report(&error, "Connection_SavedLoadFailed");
                 }
@@ -862,9 +846,10 @@ impl GoGoSqlApp {
                 let prefs = crate::overlays::preferences::Preferences::new(&self.state);
                 self.overlays.push(Box::new(prefs), now);
             }
-            AppCommand::ShowAbout => self
-                .overlays
-                .push(Box::new(crate::overlays::about::About), now),
+            AppCommand::ShowAbout => {
+                self.overlays
+                    .push(Box::new(crate::overlays::about::About), now);
+            }
             AppCommand::OpenLogFolder => open_folder(self.state.paths.log_dir()),
             AppCommand::SetCulture(code) => {
                 gogosql_localization::set_culture(&code);
@@ -876,9 +861,13 @@ impl GoGoSqlApp {
                     }
                 }
             }
-            AppCommand::ShowConfirmation(confirmation) => self.overlays.push(confirmation, now),
-            AppCommand::ShowOverlay(overlay) => self.overlays.push(overlay, now),
-            AppCommand::CloseOverlay => self.overlays.pop(),
+            AppCommand::ShowConfirmation(confirmation) => {
+                self.overlays.push(confirmation, now);
+            }
+            AppCommand::ShowOverlay(overlay) => {
+                self.overlays.push(overlay, now);
+            }
+            AppCommand::CloseOverlay => self.overlays.pop_command(),
             AppCommand::ClearNotifications => {
                 self.state.notifications.clear();
                 self.toasts.dismiss_all(now);
@@ -998,13 +987,14 @@ impl GoGoSqlApp {
             return;
         }
         work::save(self);
-        // The quit waits for the queued store writes (work sessions above, history, local
-        // history): local disk, unlike the connections below.
-        self.state.stores.flush_writes();
-        self.quitting = true;
+        crate::tools::cart::flush_now(&self.state);
         if let Some(p) = self.placement {
             self.state.stores.save_window_placement(p);
         }
+        // The quit waits for the queued store writes (work sessions and placement above,
+        // history, local history): local disk, unlike the connections below.
+        self.state.stores.flush_writes();
+        self.quitting = true;
         self.save_layout();
         for task in self.state.tasks.active() {
             self.state.tasks.cancel(task.id);
@@ -1151,7 +1141,10 @@ impl eframe::App for GoGoSqlApp {
 
         // Closing the window asks about unsaved work like File ▸ Exit does.
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
-            if work::blocks_window_close(self) {
+            if work::quit_dialog_open(self) || !matches!(self.quit, QuitState::Running) {
+                // Already asking (or committing before the quit): a second close adds nothing.
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else if work::blocks_window_close(self) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.state.send(AppCommand::Quit);
             } else {
@@ -1162,6 +1155,7 @@ impl eframe::App for GoGoSqlApp {
         }
 
         self.poll_background();
+        crate::tools::cart::tick(&self.state);
         crate::admin::scheduler::tick(&mut self.state);
         work::frame(self, &ctx);
         self.shortcuts(&ctx);
@@ -1256,7 +1250,7 @@ impl eframe::App for GoGoSqlApp {
         if self.state.has_commands() {
             ctx.request_repaint();
         }
-        if !self.state.tasks.active().is_empty() {
+        if self.state.tasks.active_count() > 0 {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         #[cfg(feature = "demo")]

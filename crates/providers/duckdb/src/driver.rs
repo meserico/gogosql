@@ -141,26 +141,27 @@ impl DuckDbConnection {
         }
     }
 
-    /// Runs every statement of `sql` in turn, each with its own outcome. DuckDB's prepare would
-    /// run all but the last statement of a batch itself and throw their results away, so the
-    /// batch is split here first.
+    /// Runs every statement of `sql` in turn and hands each outcome over as it is produced, so
+    /// a failing statement does not take the results of those before it along. DuckDB's prepare
+    /// would run all but the last statement of a batch itself and throw their results away, so
+    /// the batch is split here first.
     fn run_batch(
         &mut self,
         sql: &str,
         params: &[Parameter],
         options: &CommandOptions,
-    ) -> GgsResult<Vec<DriverResult>> {
+        on_result: &mut dyn FnMut(DriverResult),
+    ) -> GgsResult<()> {
         let statements = DuckDbDialect::instance().split(sql);
         if statements.len() <= 1 {
             let kind = statements.first().map(|s| s.kind).unwrap_or_default();
-            return Ok(vec![
-                self.run_statement(sql, kind, params, options, &mut None)?,
-            ]);
+            on_result(self.run_statement(sql, kind, params, options, &mut None)?);
+            return Ok(());
         }
-        statements
-            .iter()
-            .map(|s| self.run_statement(&s.text, s.kind, params, options, &mut None))
-            .collect()
+        for s in &statements {
+            on_result(self.run_statement(&s.text, s.kind, params, options, &mut None)?);
+        }
+        Ok(())
     }
 
     fn run_statement(
@@ -175,8 +176,21 @@ impl DuckDbConnection {
             .connection
             .prepare(sql)
             .map_err(|e| map_error_in(e, sql))?;
-        bind_parameters(&mut stmt, params)?;
-        let changed = stmt.raw_execute().map_err(map_error)?;
+        let values = ordered_parameters(&stmt, params)?;
+        // A row set asked for as a stream is produced chunk by chunk (streaming execution);
+        // otherwise DuckDB materializes the result and reports the rows a write changed.
+        let changed = if stream.is_some() {
+            stmt.stream_arrow(duckdb::params_from_iter(values))
+                .map(drop)
+                .map_err(map_error)?;
+            None
+        } else {
+            for (index, value) in values.into_iter().enumerate() {
+                stmt.raw_bind_parameter(index + 1, value)
+                    .map_err(map_error)?;
+            }
+            Some(stmt.raw_execute().map_err(map_error)?)
+        };
 
         let count = stmt.column_count();
         let names = stmt.column_names();
@@ -192,7 +206,7 @@ impl DuckDbConnection {
             .collect();
 
         if count == 0 {
-            return Ok(DriverResult::Affected(changed as i64));
+            return Ok(DriverResult::Affected(changed.unwrap_or(0) as i64));
         }
 
         // A change count (see below) is never streamed; any other row set is, when asked.
@@ -250,14 +264,23 @@ impl DuckDbConnection {
         // An INSERT, UPDATE or DELETE answers with one BIGINT column named Count holding the rows
         // it changed; that is a row count, not a result to show as a grid. raw_execute already
         // consumed that single row to report `changed`, so the fetch usually comes back empty.
+        // A streamed write was never counted by the engine: its one row is the count.
+        let changed = match (changed, fetched.as_slice()) {
+            (Some(changed), _) => Some(changed as i64),
+            (None, [row]) => match row.first() {
+                Some(Value::Int(n)) => Some(*n),
+                _ => None,
+            },
+            (None, _) => None,
+        };
         if count == 1
             && names[0] == "Count"
             && types[0].0 == LogicalTypeId::Bigint
-            && (fetched.is_empty()
-                || (fetched.len() == 1 && fetched[0][0] == Value::Int(changed as i64)))
+            && let Some(changed) = changed
+            && (fetched.is_empty() || (fetched.len() == 1 && fetched[0][0] == Value::Int(changed)))
             && reports_changed_rows(sql, kind)
         {
-            return Ok(DriverResult::Affected(changed as i64));
+            return Ok(DriverResult::Affected(changed));
         }
 
         let columns = names
@@ -558,21 +581,23 @@ pub fn to_duck_value(value: &Value) -> DuckValue {
     }
 }
 
-fn bind_parameters(stmt: &mut duckdb::Statement<'_>, params: &[Parameter]) -> GgsResult<()> {
+/// The values for the statement's parameters, in its own order, matched by name.
+fn ordered_parameters(
+    stmt: &duckdb::Statement<'_>,
+    params: &[Parameter],
+) -> GgsResult<Vec<DuckValue>> {
     let bare = |n: &str| n.trim_start_matches(['$', '@', ':', '?']).to_string();
     let mut missing = Vec::new();
+    let mut values = Vec::with_capacity(stmt.parameter_count());
     for index in 1..=stmt.parameter_count() {
         let name = stmt.parameter_name(index).map_err(map_error)?;
-        let found = params.iter().find(|(n, _)| bare(n) == bare(&name));
-        match found {
-            Some((_, value)) => stmt
-                .raw_bind_parameter(index, to_duck_value(value))
-                .map_err(map_error)?,
+        match params.iter().find(|(n, _)| bare(n) == bare(&name)) {
+            Some((_, value)) => values.push(to_duck_value(value)),
             None => missing.push(name),
         }
     }
     if missing.is_empty() {
-        Ok(())
+        Ok(values)
     } else {
         Err(GgsError::database(format!(
             "Values were not supplied for the parameters: {}",
@@ -633,13 +658,33 @@ impl DriverConnection for DuckDbConnection {
         options: &CommandOptions,
         cancel: &CancellationToken,
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
+        let mut results = Vec::new();
+        self.run_streaming(
+            sql,
+            params,
+            options,
+            cancel,
+            &mut |r| results.push(r),
+            &mut |_| {},
+        )?;
+        Ok((results, Vec::new()))
+    }
+
+    fn run_streaming(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(DriverResult),
+        _on_message: &mut dyn FnMut(String),
+    ) -> GgsResult<()> {
         cancel.check()?;
         self.cursor = None;
         let interrupt = self.connection.interrupt_handle();
-        let results = guarded(interrupt, options.timeout_seconds, cancel, || {
-            self.run_batch(sql, params, options)
-        })?;
-        Ok((results, Vec::new()))
+        guarded(interrupt, options.timeout_seconds, cancel, || {
+            self.run_batch(sql, params, options, on_result)
+        })
     }
 
     fn stream_rows(

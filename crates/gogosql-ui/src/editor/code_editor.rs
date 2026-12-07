@@ -1438,25 +1438,31 @@ impl CodeEditor {
                                 let popup = self.popup.as_ref().expect("checked by caller");
                                 for (row, index) in visible.iter().enumerate() {
                                     let item = &popup.items[*index];
-                                    let r = widgets::list_row(ui, row == selected, 22.0, |ui| {
-                                        ui.label(
-                                            RichText::new(kind_icon(item.kind))
-                                                .color(kind_color(item.kind, p)),
-                                        );
-                                        ui.label(RichText::new(&item.text).monospace());
-                                        if let Some(detail) = &item.detail {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(detail)
-                                                            .size(11.0)
-                                                            .color(p.muted),
-                                                    );
-                                                },
+                                    let r = widgets::list_row(
+                                        ui,
+                                        row == selected,
+                                        22.0,
+                                        &item.text,
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(kind_icon(item.kind))
+                                                    .color(kind_color(item.kind, p)),
                                             );
-                                        }
-                                    });
+                                            ui.label(RichText::new(&item.text).monospace());
+                                            if let Some(detail) = &item.detail {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(detail)
+                                                                .size(11.0)
+                                                                .color(p.muted),
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    );
                                     if row == selected {
                                         r.scroll_to_me(None);
                                     }

@@ -100,7 +100,7 @@ Programs of your own, started from the editor with the connection and the text i
 - **Where:** Preferences > **Extensions**: **Export pack…** and **Import pack…**.
 - **How:** a pack is a `*.gogosql-pack.json` file with the external tools, the editor templates
   and the user reports. Importing merges by name: an item with the same name is replaced, the
-  others are added ("{0} items imported."). A file that is not a pack is refused with "The file
+  others are added ("3 items imported."). A file that is not a pack is refused with "The file
   is not a GoGoSql extension pack.".
 
 ## Export and import of settings
@@ -140,4 +140,6 @@ reach.
     and reconnect on use. A connection still running something (a query, a script, an export)
     or holding an open transaction is left open.
   - While the window is locked, notifications wait behind the cover and appear once it is
-    unlocked.
+    unlocked. So does any dialog opened meanwhile (a quit confirmation when the window is
+    closed, a scheduled job's question): it waits underneath the lock screen and shows after the
+    PIN.

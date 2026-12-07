@@ -185,13 +185,17 @@ Results of a single table edit in place; changes are held as pending until appli
     steps go first). The grid's keys (Undo, Redo, Find, Replace, Tab, F2 / Enter to edit,
     Delete) follow the keyboard preferences.
   - Escape leaves a cell editor, in the grid or the record view, without keeping what was typed.
-  - "Preview SQL" shows the statements; "Apply changes" runs them.
+  - "Preview SQL" shows the statements; "Apply changes" runs them. Stop interrupts a write that
+    waits, for example on a row another session has locked, and each statement is bounded by
+    the command timeout (Preferences); either way the whole set is rolled back.
 - **Notes:** a row changed or deleted by someone else since it was read is not overwritten. The
   grid says why a result is read-only (computed columns, several tables, no key, read-only
   connection, or a driver that did not report which table the rows came from). On ODBC a result
   is editable when the driver names each column's base table and column. When the engine names
   the table's database (SQL Server, and ODBC for a database other than the current one), edits
   are written to `database.schema.table`, never to a same-named table of the current database.
+  Table names are compared exactly as the engine reports them: a join of `"Orders"` and
+  `orders` (two tables on a case-sensitive engine) is read-only.
   Running again with
   unapplied changes asks "Discard and run".
 

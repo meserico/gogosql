@@ -538,8 +538,15 @@ pub fn row_fill(ui: &Ui, response: &Response, selected: bool) -> Color32 {
 }
 
 /// A selectable row with a hover highlight, used by lists of saved connections and history.
-pub fn list_row(ui: &mut Ui, selected: bool, height: f32, add: impl FnOnce(&mut Ui)) -> Response {
-    list_row_sensing(ui, selected, height, Sense::click(), add)
+/// `name` is what a screen reader announces for the row (a button).
+pub fn list_row(
+    ui: &mut Ui,
+    selected: bool,
+    height: f32,
+    name: &str,
+    add: impl FnOnce(&mut Ui),
+) -> Response {
+    list_row_sensing(ui, selected, height, Sense::click(), name, add)
 }
 
 /// [`list_row`] with its own sense, for a row that is also dragged. The row's sense is
@@ -550,10 +557,16 @@ pub fn list_row_sensing(
     selected: bool,
     height: f32,
     sense: Sense,
+    name: &str,
     add: impl FnOnce(&mut Ui),
 ) -> Response {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name);
+        info.selected = Some(selected);
+        info
+    });
     let fill = row_fill(ui, &response, selected);
     ui.painter()
         .rect_filled(rect, CornerRadius::same(theme::CONTROL_RADIUS), fill);

@@ -3,7 +3,105 @@
 
 use std::path::{Path, PathBuf};
 
+use gogosql_abstractions::GgsResult;
+use parking_lot::Mutex;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+
+/// One store's JSON file, read and written whole: the one place the rule "a file that failed
+/// to load is never saved over" lives (**Proxy**, GoF, in front of the file).
+///
+/// Loading gives the default when the file does not exist, and sets a damaged file aside
+/// ([`set_aside`]) before giving the default. Any other read error (a sharing violation from an
+/// antivirus or a sync client, a permission, an I/O error) also gives the default so the
+/// application starts, but the file is remembered as unread, for the whole process (several
+/// store values may front one file): every save is then refused with `GGS-STORE-0002` until a
+/// load succeeds, so the data still in it is never replaced by a state that lacks it.
+pub(crate) struct JsonFile {
+    path: PathBuf,
+    /// Serializes this value's loads and saves.
+    gate: Mutex<()>,
+}
+
+/// The files whose last load could not read them, with the reason.
+fn unread_files() -> &'static Mutex<std::collections::HashMap<PathBuf, String>> {
+    static UNREAD: std::sync::OnceLock<Mutex<std::collections::HashMap<PathBuf, String>>> =
+        std::sync::OnceLock::new();
+    UNREAD.get_or_init(Default::default)
+}
+
+impl JsonFile {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            gate: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The file's bytes; `None` when it does not exist, or when it could not be read (then
+    /// remembered: saves are refused until a read succeeds).
+    pub(crate) fn read(&self) -> Option<Vec<u8>> {
+        let _gate = self.gate.lock();
+        match std::fs::read(&self.path) {
+            Ok(bytes) => {
+                unread_files().lock().remove(&self.path);
+                Some(bytes)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                unread_files().lock().remove(&self.path);
+                None
+            }
+            Err(error) => {
+                tracing::error!(target: "gogosql_persistence", "{} could not be read; it will not be saved over: {error}", self.path.display());
+                unread_files()
+                    .lock()
+                    .insert(self.path.clone(), error.to_string());
+                None
+            }
+        }
+    }
+
+    /// The parsed file; the default when it is missing, could not be read, or is damaged (then
+    /// set aside).
+    pub(crate) fn load<T: DeserializeOwned + Default>(&self) -> T {
+        let Some(bytes) = self.read() else {
+            return T::default();
+        };
+        match serde_json::from_slice(crate::connections::strip_bom(&bytes)) {
+            Ok(value) => value,
+            Err(error) => {
+                self.set_aside(&error);
+                T::default()
+            }
+        }
+    }
+
+    /// Moves a file that does not parse out of the way of the next save.
+    pub(crate) fn set_aside(&self, error: &dyn std::fmt::Display) {
+        let _gate = self.gate.lock();
+        tracing::error!(target: "gogosql_persistence", "{} is unreadable and was set aside: {error}", self.path.display());
+        set_aside(&self.path);
+    }
+
+    /// Writes `bytes` in place, atomically; refused while the file could not be read.
+    pub(crate) fn write(&self, bytes: &[u8]) -> GgsResult<()> {
+        let _gate = self.gate.lock();
+        if let Some(reason) = unread_files().lock().get(&self.path) {
+            return Err(crate::errors::not_overwritten(&self.path, reason));
+        }
+        write_atomic(&self.path, bytes).map_err(|e| crate::errors::file_failed(&self.path, e))
+    }
+
+    pub(crate) fn save<T: Serialize + ?Sized>(&self, value: &T) -> GgsResult<()> {
+        let bytes = serde_json::to_vec_pretty(value)
+            .map_err(|e| crate::errors::file_failed(&self.path, e))?;
+        self.write(&bytes)
+    }
+}
 
 /// Writes `bytes` to a temporary file beside `path` (flushed to disk) and moves it into place,
 /// so a crash, a full disk or a dropped network share never leaves half a file behind: the
@@ -11,6 +109,15 @@ use serde_json::{Map, Value};
 /// atomic write of the application: the stores, the editor's scripts and every exported file
 /// go through it.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, |out| out.write_all(bytes))
+}
+
+/// [`write_atomic`] for content written by `write` (through a buffer), so a large file is
+/// streamed to disk instead of being built in memory first.
+pub(crate) fn write_atomic_with(
+    path: &Path,
+    write: impl FnOnce(&mut dyn std::io::Write) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
@@ -23,9 +130,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     temporary_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
     let temporary = path.with_file_name(temporary_name);
     let written = std::fs::File::create(&temporary)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
+        .and_then(|file| {
+            let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
+            write(&mut out)?;
+            out.flush()?;
+            out.get_ref().sync_all()
         })
         .and_then(|()| {
             if let Ok(meta) = std::fs::metadata(path) {

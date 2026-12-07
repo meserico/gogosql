@@ -78,10 +78,16 @@ impl Overlay for PasswordPrompt {
                     result = OverlayResult::Close;
                 }
                 if widgets::button(ui, None, &t("Common_Cancel")).clicked() {
+                    state.send(wb(W::ConnectAbandoned(self.descriptor.id)));
                     result = OverlayResult::Close;
                 }
             },
         );
         result
+    }
+
+    fn cancel(&mut self, state: &mut AppState) -> bool {
+        state.send(wb(W::ConnectAbandoned(self.descriptor.id)));
+        true
     }
 }

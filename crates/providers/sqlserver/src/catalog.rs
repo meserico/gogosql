@@ -10,9 +10,9 @@ use crate::util::{flag, int, text};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ConnectionDescriptor, DetailProperty, DetailTable,
     ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
-    MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, RoutineParameterDirection,
-    TableDefinition, Value,
+    MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, TableDefinition, Value,
 };
+use gogosql_data::information_schema::direction_of;
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
 
@@ -551,16 +551,6 @@ pub fn group_indexes(
     indexes
 }
 
-fn direction_of(mode: Option<&str>, position: i64) -> RoutineParameterDirection {
-    match mode.map(str::to_ascii_uppercase).as_deref() {
-        None if position == 0 => RoutineParameterDirection::Return,
-        Some("OUT") => RoutineParameterDirection::Out,
-        Some("INOUT") => RoutineParameterDirection::InOut,
-        _ if position == 0 => RoutineParameterDirection::Return,
-        _ => RoutineParameterDirection::In,
-    }
-}
-
 impl CatalogReader for SqlServerCatalog {
     fn find_objects(
         &self,
@@ -906,16 +896,5 @@ mod tests {
         assert_eq!(keys[0].columns, vec!["a", "b"]);
         assert_eq!(keys[0].referenced_columns, vec!["x", "y"]);
         assert_eq!(keys[0].on_delete, ForeignKeyAction::Cascade);
-    }
-
-    #[test]
-    fn a_return_value_is_position_zero() {
-        assert_eq!(direction_of(None, 0), RoutineParameterDirection::Return);
-        assert_eq!(direction_of(Some("OUT"), 0), RoutineParameterDirection::Out);
-        assert_eq!(
-            direction_of(Some("INOUT"), 2),
-            RoutineParameterDirection::InOut
-        );
-        assert_eq!(direction_of(Some("IN"), 1), RoutineParameterDirection::In);
     }
 }

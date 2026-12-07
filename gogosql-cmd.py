@@ -598,7 +598,7 @@ class GoGoSqlCommand:
         ci = commands.add_parser("ci", help="follow the latest release CI run, or start one by hand")
         ci.add_argument("--start", action="store_true", help="build the packages on GitHub without publishing")
         it = commands.add_parser("it", help="integration tests against real servers, only for the areas the changes touch")
-        it.add_argument("engines", nargs="*", choices=it_areas.ENGINES,
+        it.add_argument("engines", nargs="*", choices=it_areas.ALL_ENGINES,
                         help="limit to these engines")
         it.add_argument("--since", help="also count the changes since this commit or branch (default: uncommitted only)")
         it.add_argument("--area", action="append", default=[], help="limit to an area (repeatable)")

@@ -2,7 +2,7 @@
 
 use gogosql_abstractions::{
     ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode, MetadataNodeKind,
-    TableConstraintDefinition, TableDependents, Value,
+    StoredIndex, TableConstraintDefinition, TableDependents, Value,
 };
 use gogosql_data::DriverConnection;
 use gogosql_data::information_schema::{
@@ -182,13 +182,17 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
                     })
                 })
                 .collect(),
+            indexes: read_stored_indexes(self, conn, dialect, schema, name)?
+                .into_iter()
+                .map(|(_, stored)| stored)
+                .collect(),
             ..Default::default()
         })
     }
 
     /// From `duckdb_indexes()`, whose statement is parsed for its column list (DuckDB lists
-    /// the columns only as expression text). An index on an expression is left out, as the
-    /// designer can only describe plain columns.
+    /// the columns only as expression text). An index on an expression is listed with the
+    /// plain columns it names; its statement, kept with the dependents, brings it back whole.
     fn read_indexes(
         &self,
         conn: &mut dyn DriverConnection,
@@ -196,36 +200,9 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
         schema: &str,
         name: &str,
     ) -> GgsResult<Vec<IndexDefinition>> {
-        let rows = query_rows(
-            self,
-            conn,
-            dialect,
-            &format!(
-                "SELECT index_name, is_unique, sql\n\
-                 FROM duckdb_indexes()\n\
-                 WHERE schema_name = {} AND table_name = {} AND database_name = current_database()\n  \
-                 AND NOT is_primary AND sql IS NOT NULL\n\
-                 ORDER BY index_name",
-                self.parameter_name(dialect, 0),
-                self.parameter_name(dialect, 1)
-            ),
-            &[
-                Value::Text(schema.to_string()),
-                Value::Text(name.to_string()),
-            ],
-        )?;
-        Ok(rows
-            .iter()
-            .filter_map(|r| {
-                let name = text(r, 0)?;
-                let columns = index_columns(&text(r, 2)?)?;
-                Some(IndexDefinition {
-                    original_name: Some(name.clone()),
-                    name,
-                    is_unique: matches!(r.get(1), Some(Value::Bool(true))),
-                    columns,
-                })
-            })
+        Ok(read_stored_indexes(self, conn, dialect, schema, name)?
+            .into_iter()
+            .map(|(index, _)| index)
             .collect())
     }
 
@@ -286,6 +263,55 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
         }
         read_view_sql(self, conn, dialect, node)
     }
+}
+
+/// The table's indexes (other than the key's), each with its description for the designer and
+/// the statement DuckDB keeps for it.
+fn read_stored_indexes(
+    hooks: &DuckDbCatalogHooks,
+    conn: &mut dyn DriverConnection,
+    dialect: &dyn Dialect,
+    schema: &str,
+    name: &str,
+) -> GgsResult<Vec<(IndexDefinition, StoredIndex)>> {
+    let rows = query_rows(
+        hooks,
+        conn,
+        dialect,
+        &format!(
+            "SELECT index_name, is_unique, sql\n\
+             FROM duckdb_indexes()\n\
+             WHERE schema_name = {} AND table_name = {} AND database_name = current_database()\n  \
+             AND NOT is_primary AND sql IS NOT NULL\n\
+             ORDER BY index_name",
+            hooks.parameter_name(dialect, 0),
+            hooks.parameter_name(dialect, 1)
+        ),
+        &[
+            Value::Text(schema.to_string()),
+            Value::Text(name.to_string()),
+        ],
+    )?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let name = text(r, 0)?;
+            let sql = text(r, 2)?;
+            let parsed = index_columns(&sql);
+            let index = IndexDefinition {
+                original_name: Some(name.clone()),
+                name: name.clone(),
+                is_unique: matches!(r.get(1), Some(Value::Bool(true))),
+                columns: parsed.clone().unwrap_or_default(),
+            };
+            let stored = StoredIndex {
+                name,
+                create_sql: sql,
+                described_exactly: parsed.is_some(),
+            };
+            Some((index, stored))
+        })
+        .collect())
 }
 
 /// The statement a view was created with. An attached database may have a view of the same
@@ -365,8 +391,24 @@ pub fn index_columns(sql: &str) -> Option<Vec<IndexColumn>> {
     for item in split_top_level(list) {
         let item = item.trim();
         let (name, rest) = if let Some(quoted) = item.strip_prefix('"') {
-            let end = quoted.find('"')?;
-            (quoted[..end].to_string(), quoted[end + 1..].trim())
+            // A doubled quote is a quote inside the name.
+            let mut name = String::new();
+            let mut chars = quoted.char_indices().peekable();
+            let mut end = None;
+            while let Some((i, c)) = chars.next() {
+                if c == '"' {
+                    if chars.peek().is_some_and(|&(_, n)| n == '"') {
+                        chars.next();
+                        name.push('"');
+                    } else {
+                        end = Some(i);
+                        break;
+                    }
+                } else {
+                    name.push(c);
+                }
+            }
+            (name, quoted[end? + 1..].trim())
         } else {
             let end = item.find(char::is_whitespace).unwrap_or(item.len());
             let name = &item[..end];

@@ -559,3 +559,45 @@ fn an_interrupted_operation_reads_as_cancelled() {
         GgsError::Cancelled
     ));
 }
+
+#[test]
+fn a_driver_named_by_path_is_an_executable_parameter() {
+    let provider = OdbcProvider;
+    let by_path = descriptor(&[(CONNECTION_STRING_PARAMETER, "Driver=/tmp/x.so;Server=h")]);
+    assert_eq!(
+        provider.executable_parameters(&by_path),
+        vec![CONNECTION_STRING_PARAMETER.to_string()]
+    );
+    let by_name = descriptor(&[(
+        CONNECTION_STRING_PARAMETER,
+        "Driver={ODBC Driver 18 for SQL Server};Server=h",
+    )]);
+    assert!(provider.executable_parameters(&by_name).is_empty());
+    assert!(
+        provider
+            .executable_parameters(&descriptor(&[(DATA_SOURCE_NAME_PARAMETER, "x")]))
+            .is_empty()
+    );
+}
+
+#[test]
+fn every_secret_looking_key_is_masked() {
+    let parsed = OdbcConnectionString::parse(
+        "Dsn=x;Uid=ada;Token=t1;AccessToken=t2;ClientSecret=s1;KeyPassword=k1;SecretKey=s2;PrivateKeyPassphrase=p1",
+    )
+    .unwrap();
+    let masked = parsed.render_masked();
+    for secret in ["t1", "t2", "s1", "k1", "s2", "p1"] {
+        assert!(!masked.contains(secret), "{masked}");
+    }
+    assert!(masked.contains("Dsn=x;Uid=ada;"), "{masked}");
+}
+
+#[test]
+fn the_splitter_follows_the_drivers_identifier_quote() {
+    use gogosql_sql::Dialect;
+    let backtick = OdbcDialect::for_dbms("MySQL", Some('`'));
+    assert_eq!(backtick.split("SELECT `a;--b` FROM t; SELECT 2").len(), 2);
+    let bracket = OdbcDialect::for_dbms("Microsoft SQL Server", Some('['));
+    assert_eq!(bracket.split("SELECT [a;--b] FROM t; SELECT 2").len(), 2);
+}

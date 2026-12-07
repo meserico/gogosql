@@ -1,13 +1,12 @@
 //! User preferences in `settings.json`.
 
-use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
-use gogosql_abstractions::{GgsError, GgsResult, UserSettings};
+use gogosql_abstractions::{GgsResult, UserSettings};
 use parking_lot::{Mutex, RwLock};
 
 use crate::connections::strip_bom;
-use crate::json::{to_camel_case, to_pascal_case, to_pretty_bytes, write_atomic};
+use crate::json::{JsonFile, to_camel_case, to_pascal_case, to_pretty_bytes};
 
 pub const FILE_NAME: &str = "settings.json";
 
@@ -21,43 +20,40 @@ struct Listeners {
 
 /// Loads and saves the preferences and tells subscribers when they change (**Observer**).
 pub struct SettingsStore {
-    path: PathBuf,
+    /// Serialises the reads and writes (two saves close together, a quick double language
+    /// switch, used to collide on the same temporary file), and never saves over a file that
+    /// could not be read.
+    file: JsonFile,
     current: RwLock<UserSettings>,
-    /// Serialises the writes. Two saves close together — a quick double language switch — used
-    /// to collide on the same temporary file; each save now waits for the one before it.
-    write_gate: Mutex<()>,
     listeners: Arc<Mutex<Listeners>>,
 }
 
 impl SettingsStore {
     pub fn new(paths: &gogosql_core::AppPaths) -> Self {
         Self {
-            path: paths.user_data_dir().join(FILE_NAME),
+            file: JsonFile::new(paths.user_data_dir().join(FILE_NAME)),
             current: RwLock::new(UserSettings::default()),
-            write_gate: Mutex::new(()),
             listeners: Arc::new(Mutex::new(Listeners::default())),
         }
     }
 
     /// Reads the file. Everything here is a preference, so a file that cannot be read leaves the
-    /// defaults in place instead of stopping the application from starting.
+    /// defaults in place instead of stopping the application from starting; a damaged one is set
+    /// aside, and one that could not be opened is not saved over (see [`JsonFile`]).
     pub fn load(&self) -> UserSettings {
-        let loaded = match std::fs::read(&self.path) {
-            Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(strip_bom(&bytes))
+        let loaded = match self.file.read() {
+            Some(bytes) => match serde_json::from_slice::<serde_json::Value>(strip_bom(&bytes))
                 .and_then(|value| {
                     serde_json::from_value::<Option<UserSettings>>(to_camel_case(value, &[]))
                 }) {
                 Ok(settings) => settings.unwrap_or_default(),
                 Err(error) => {
-                    tracing::error!(target: "gogosql_persistence", "The settings in {} could not be read: {error}", self.path.display());
+                    self.file.set_aside(&error);
                     UserSettings::default()
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.current(),
-            Err(error) => {
-                tracing::error!(target: "gogosql_persistence", "The settings in {} could not be read: {error}", self.path.display());
-                UserSettings::default()
-            }
+            None if !self.file.path().exists() => self.current(),
+            None => UserSettings::default(),
         };
         *self.current.write() = loaded.clone();
         self.raise(&loaded);
@@ -73,12 +69,10 @@ impl SettingsStore {
     /// write fails; subscribers hear only of a save that landed.
     pub fn save(&self, settings: UserSettings) -> GgsResult<()> {
         *self.current.write() = settings.clone();
-        {
-            let _gate = self.write_gate.lock();
-            let value =
-                serde_json::to_value(&settings).map_err(|e| GgsError::other(e.to_string()))?;
-            write_atomic(&self.path, &to_pretty_bytes(&to_pascal_case(value, &[])))?;
-        }
+        let value = serde_json::to_value(&settings)
+            .map_err(|e| crate::errors::file_failed(self.file.path(), e))?;
+        self.file
+            .write(&to_pretty_bytes(&to_pascal_case(value, &[])))?;
         self.raise(&settings);
         Ok(())
     }
@@ -132,6 +126,22 @@ mod tests {
     use super::*;
     use gogosql_core::AppPaths;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_damaged_file_is_set_aside_before_the_next_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_user_data_dir(dir.path());
+        std::fs::write(dir.path().join(FILE_NAME), b"{ not json").unwrap();
+        let store = SettingsStore::new(&paths);
+        store.load();
+        store.save(UserSettings::default()).unwrap();
+        let aside = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+            .count();
+        assert_eq!(aside, 1);
+    }
 
     #[test]
     fn saves_close_together_all_land() {

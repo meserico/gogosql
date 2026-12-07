@@ -242,8 +242,17 @@ pub struct RejectedRow {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ImportResult {
     pub inserted_rows: u64,
+    /// Every row skipped under "skip rows", counted; `rejected` keeps only the first ones.
+    pub rejected_count: u64,
+    /// The first [`ImportResult::REJECTED_KEPT`] skipped rows with their reasons. All of them,
+    /// values included, go to the rejected-rows file when one is asked for.
     pub rejected: Vec<RejectedRow>,
     pub elapsed: std::time::Duration,
+}
+
+impl ImportResult {
+    /// The most skipped rows an import keeps in memory with their reasons.
+    pub const REJECTED_KEPT: usize = 1000;
 }
 
 /// An object an export read, remembered by name so it is found again in a later session.
@@ -337,6 +346,15 @@ pub struct ImportHistoryEntry {
     pub error_policy: ImportErrorPolicy,
     pub columns: Vec<ImportedColumn>,
     pub row_count: u64,
+    /// Key columns for "update if exists", comma-separated; empty for plain inserts.
+    pub upsert_keys: String,
+    /// Where skipped rows were written; empty when they were not.
+    pub rejected_file: String,
+    /// What was switched off on the target while the rows went in, by name (`Constraints`,
+    /// `Triggers`, `Indexes`).
+    pub relax: Vec<String>,
+    /// The CREATE TABLE of a new target, as the user edited it.
+    pub create_statement: Option<String>,
 }
 
 impl Default for ImportHistoryEntry {
@@ -355,6 +373,10 @@ impl Default for ImportHistoryEntry {
             error_policy: ImportErrorPolicy::Abort,
             columns: Vec::new(),
             row_count: 0,
+            upsert_keys: String::new(),
+            rejected_file: String::new(),
+            relax: Vec::new(),
+            create_statement: None,
         }
     }
 }

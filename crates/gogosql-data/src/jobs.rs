@@ -74,8 +74,8 @@ pub enum Schedule {
 pub struct JobSpec {
     pub name: String,
     pub enabled: bool,
-    /// `None` keeps the schedule as it is (on a change) or makes a job without one.
-    pub schedule: Option<Schedule>,
+    /// What happens to the schedule.
+    pub schedule: ScheduleChange,
     /// The SQL the job runs.
     pub body: String,
     pub description: String,
@@ -86,9 +86,30 @@ impl Default for JobSpec {
         Self {
             name: String::new(),
             enabled: true,
-            schedule: None,
+            schedule: ScheduleChange::Keep,
             body: String::new(),
             description: String::new(),
+        }
+    }
+}
+
+/// What a job's schedule becomes. Keeping and removing are told apart: on a change, "keep"
+/// leaves the server's schedule alone while "remove" takes it away; on a new job both mean a job
+/// without a schedule.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ScheduleChange {
+    #[default]
+    Keep,
+    Remove,
+    Set(Schedule),
+}
+
+impl ScheduleChange {
+    /// The schedule to write, when one is given.
+    pub fn set(&self) -> Option<&Schedule> {
+        match self {
+            Self::Set(s) => Some(s),
+            _ => None,
         }
     }
 }
@@ -186,6 +207,46 @@ pub fn describe(schedule: &Schedule) -> String {
         }
         Schedule::Native(text) => text.trim().to_string(),
     }
+}
+
+/// The `DBMS_SCHEDULER` calls turning the job `name` into `spec` (one per line, indented).
+/// Without a schedule an Oracle job would run once at once and be dropped, so a removed
+/// schedule leaves the job disabled, to be run on demand (as a new job without one is made).
+fn oracle_changes(
+    d: &dyn Dialect,
+    name: &str,
+    spec: &JobSpec,
+) -> Result<Vec<String>, &'static str> {
+    let n = d.escape_literal(name);
+    let mut lines = vec![
+        format!(
+            "  DBMS_SCHEDULER.SET_ATTRIBUTE({n}, 'job_action', {});",
+            d.escape_literal(&oracle_action(&spec.body))
+        ),
+        format!(
+            "  DBMS_SCHEDULER.SET_ATTRIBUTE({n}, 'comments', {});",
+            d.escape_literal(&spec.description)
+        ),
+    ];
+    let mut enabled = spec.enabled;
+    match &spec.schedule {
+        ScheduleChange::Set(s) => lines.push(format!(
+            "  DBMS_SCHEDULER.SET_ATTRIBUTE({n}, 'repeat_interval', {});",
+            oracle_interval(d, Some(s))?
+        )),
+        ScheduleChange::Remove => {
+            lines.push(format!(
+                "  DBMS_SCHEDULER.SET_ATTRIBUTE_NULL({n}, 'repeat_interval');"
+            ));
+            enabled = false;
+        }
+        ScheduleChange::Keep => {}
+    }
+    lines.push(format!(
+        "  DBMS_SCHEDULER.{}({n});",
+        if enabled { "ENABLE" } else { "DISABLE" }
+    ));
+    Ok(lines)
 }
 
 /// Checks an interval against the scheduler's range.
@@ -425,10 +486,16 @@ impl JobFlavour {
         if spec.body.trim().is_empty() {
             return Err("Jobs_BodyRequired");
         }
-        if matches!(spec.schedule, Some(Schedule::Native(_))) && !self.supports_native() {
+        if matches!(spec.schedule.set(), Some(Schedule::Native(_))) && !self.supports_native() {
             return Err("Jobs_NativeUnsupported");
         }
-        if self == Self::PgAgent && spec.body.contains(PG_DO) {
+        // pgAgent jobs are written inside a `DO $gogosql_job$ … $gogosql_job$` block: no text
+        // placed in it may close the quote.
+        if self == Self::PgAgent
+            && [&spec.body, &spec.name, &spec.description]
+                .iter()
+                .any(|t| t.contains(PG_DO))
+        {
             return Err("Jobs_BodyQuote");
         }
         Ok(())
@@ -443,7 +510,7 @@ impl JobFlavour {
     ) -> Result<Vec<String>, &'static str> {
         self.check(spec)?;
         let name = spec.name.trim();
-        if spec.schedule.is_none() && !self.supports_unscheduled() {
+        if spec.schedule.set().is_none() && !self.supports_unscheduled() {
             return Err("Jobs_ScheduleRequired");
         }
         Ok(match self {
@@ -463,7 +530,7 @@ impl JobFlavour {
                         nlit(d, &spec.body)
                     ),
                 ];
-                if let Some(s) = &spec.schedule {
+                if let Some(s) = spec.schedule.set() {
                     out.push(agent_schedule(d, name, s)?);
                 }
                 out.push(format!(
@@ -473,7 +540,7 @@ impl JobFlavour {
                 out
             }
             Self::PgAgent => {
-                let schedule = match &spec.schedule {
+                let schedule = match spec.schedule.set() {
                     Some(s) => pgagent_schedule(d, s)?,
                     None => String::new(),
                 };
@@ -487,7 +554,7 @@ impl JobFlavour {
                 )]
             }
             Self::PgCron => {
-                let line = cron(spec.schedule.as_ref().ok_or("Jobs_ScheduleRequired")?)?;
+                let line = cron(spec.schedule.set().ok_or("Jobs_ScheduleRequired")?)?;
                 let mut out = vec![format!(
                     "SELECT cron.schedule({}, {}, {})",
                     d.escape_literal(name),
@@ -500,8 +567,7 @@ impl JobFlavour {
                 out
             }
             Self::MySqlEvents => {
-                let clause =
-                    mysql_schedule(spec.schedule.as_ref().ok_or("Jobs_ScheduleRequired")?)?;
+                let clause = mysql_schedule(spec.schedule.set().ok_or("Jobs_ScheduleRequired")?)?;
                 vec![format!(
                     "CREATE EVENT {} ON SCHEDULE {clause} ON COMPLETION PRESERVE {} COMMENT {} DO {}",
                     mysql_name(d, name),
@@ -513,12 +579,12 @@ impl JobFlavour {
             Self::OracleScheduler => {
                 // A job without a schedule would run once at once and be dropped: it is made
                 // disabled and kept, to be run on demand.
-                let enabled = spec.enabled && spec.schedule.is_some();
+                let enabled = spec.enabled && spec.schedule.set().is_some();
                 vec![format!(
                     "BEGIN\n  DBMS_SCHEDULER.CREATE_JOB(job_name => {}, job_type => 'PLSQL_BLOCK', job_action => {}, repeat_interval => {}, enabled => {}, auto_drop => FALSE, comments => {});\nEND;",
                     d.escape_literal(name),
                     d.escape_literal(&oracle_action(&spec.body)),
-                    oracle_interval(d, spec.schedule.as_ref())?,
+                    oracle_interval(d, spec.schedule.set())?,
                     if enabled { "TRUE" } else { "FALSE" },
                     d.escape_literal(&spec.description)
                 )]
@@ -526,8 +592,9 @@ impl JobFlavour {
         })
     }
 
-    /// The statements changing the job listed as `old` into `spec`; a `None` schedule leaves
-    /// the job's schedule as it is.
+    /// The statements changing the job listed as `old` into `spec`: the schedule is kept,
+    /// removed or replaced as [`JobSpec::schedule`] says (removing it is refused where the
+    /// scheduler needs one). `database` is where SQL Server Agent runs the step.
     pub fn alter(
         self,
         d: &dyn Dialect,
@@ -538,6 +605,9 @@ impl JobFlavour {
         self.check(spec)?;
         let name = spec.name.trim();
         let renamed = name != old.trim();
+        if spec.schedule == ScheduleChange::Remove && !self.supports_unscheduled() {
+            return Err("Jobs_ScheduleRequired");
+        }
         Ok(match self {
             Self::SqlServerAgent => {
                 let mut out = vec![
@@ -553,30 +623,38 @@ impl JobFlavour {
                         nlit(d, &spec.description)
                     ),
                     format!(
-                        "EXEC msdb.dbo.sp_update_jobstep @job_name = {}, @step_id = 1, @command = {}",
+                        "EXEC msdb.dbo.sp_update_jobstep @job_name = {}, @step_id = 1, @command = {}{}",
                         nlit(d, name),
-                        nlit(d, &spec.body)
+                        nlit(d, &spec.body),
+                        if database.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(", @database_name = {}", nlit(d, database.trim()))
+                        }
                     ),
                 ];
-                if let Some(s) = &spec.schedule {
-                    let add = agent_schedule(d, name, s)?;
+                if spec.schedule != ScheduleChange::Keep {
                     out.push(format!(
                         "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id JOIN msdb.dbo.sysjobs j ON j.job_id = js.job_id WHERE j.name = {n} AND s.name = {s}) EXEC msdb.dbo.sp_delete_jobschedule @job_name = {n}, @name = {s}",
                         n = nlit(d, name),
                         s = nlit(d, AGENT_SCHEDULE)
                     ));
-                    out.push(add);
                 }
-                let _ = database;
+                if let Some(s) = spec.schedule.set() {
+                    out.push(agent_schedule(d, name, s)?);
+                }
                 out
             }
             Self::PgAgent => {
                 let schedule = match &spec.schedule {
-                    Some(s) => format!(
+                    ScheduleChange::Set(s) => format!(
                         "DELETE FROM pgagent.pga_schedule WHERE jscjobid = jid;\n  {}",
                         pgagent_schedule(d, s)?
                     ),
-                    None => String::new(),
+                    ScheduleChange::Remove => {
+                        "DELETE FROM pgagent.pga_schedule WHERE jscjobid = jid;".to_string()
+                    }
+                    ScheduleChange::Keep => String::new(),
                 };
                 vec![format!(
                     "DO {PG_DO}\nDECLARE jid integer;\nBEGIN\n  SELECT jobid INTO jid FROM pgagent.pga_job WHERE jobname = {};\n  UPDATE pgagent.pga_job SET jobname = {}, jobdesc = {}, jobenabled = {} WHERE jobid = jid;\n  UPDATE pgagent.pga_jobstep SET jstcode = {} WHERE jstid = (SELECT min(jstid) FROM pgagent.pga_jobstep WHERE jstjobid = jid);\n  {schedule}\nEND\n{PG_DO}",
@@ -589,20 +667,13 @@ impl JobFlavour {
             }
             Self::PgCron if renamed => {
                 // pg_cron cannot rename: the job is scheduled again under the new name.
-                let schedule = spec.schedule.as_ref().ok_or("Jobs_RenameNeedsSchedule")?;
+                spec.schedule.set().ok_or("Jobs_RenameNeedsSchedule")?;
                 let mut out = vec![self.drop(d, old)];
-                out.extend(self.create(
-                    d,
-                    &JobSpec {
-                        schedule: Some(schedule.clone()),
-                        ..spec.clone()
-                    },
-                    database,
-                )?);
+                out.extend(self.create(d, spec, database)?);
                 out
             }
             Self::PgCron => {
-                let schedule = match &spec.schedule {
+                let schedule = match spec.schedule.set() {
                     Some(s) => format!(", schedule := {}", d.escape_literal(&cron(s)?)),
                     None => String::new(),
                 };
@@ -614,7 +685,7 @@ impl JobFlavour {
                 )]
             }
             Self::MySqlEvents => {
-                let schedule = match &spec.schedule {
+                let schedule = match spec.schedule.set() {
                     Some(s) => format!(" ON SCHEDULE {}", mysql_schedule(s)?),
                     None => String::new(),
                 };
@@ -631,34 +702,27 @@ impl JobFlavour {
                     spec.body.trim()
                 )]
             }
-            Self::OracleScheduler if renamed => {
-                let mut out = vec![self.drop(d, old)];
-                out.extend(self.create(d, spec, database)?);
-                out
-            }
             Self::OracleScheduler => {
-                let n = d.escape_literal(name);
-                let mut lines = vec![
-                    format!(
-                        "  DBMS_SCHEDULER.SET_ATTRIBUTE({n}, 'job_action', {});",
-                        d.escape_literal(&oracle_action(&spec.body))
-                    ),
-                    format!(
-                        "  DBMS_SCHEDULER.SET_ATTRIBUTE({n}, 'comments', {});",
-                        d.escape_literal(&spec.description)
-                    ),
-                ];
-                if spec.schedule.is_some() {
-                    lines.push(format!(
-                        "  DBMS_SCHEDULER.SET_ATTRIBUTE({n}, 'repeat_interval', {});",
-                        oracle_interval(d, spec.schedule.as_ref())?
-                    ));
+                let lines = oracle_changes(d, name, spec)?;
+                if renamed {
+                    // A rename copies the job under the new name, changes the copy, and drops
+                    // the old job last: when anything fails the copy goes and the old job
+                    // stays as it was (with its schedule, when the change keeps it).
+                    vec![format!(
+                        "BEGIN\n  DBMS_SCHEDULER.COPY_JOB({}, {});\n  BEGIN\n{}\n  EXCEPTION WHEN OTHERS THEN\n    DBMS_SCHEDULER.DROP_JOB(job_name => {}, force => TRUE);\n    RAISE;\n  END;\n  DBMS_SCHEDULER.DROP_JOB(job_name => {}, force => TRUE);\nEND;",
+                        d.escape_literal(old.trim()),
+                        d.escape_literal(name),
+                        lines
+                            .iter()
+                            .map(|l| format!("  {l}"))
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        d.escape_literal(name),
+                        d.escape_literal(old.trim()),
+                    )]
+                } else {
+                    vec![format!("BEGIN\n{}\nEND;", lines.join("\n"))]
                 }
-                lines.push(format!(
-                    "  DBMS_SCHEDULER.{}({n});",
-                    if spec.enabled { "ENABLE" } else { "DISABLE" }
-                ));
-                vec![format!("BEGIN\n{}\nEND;", lines.join("\n"))]
             }
         })
     }
@@ -759,11 +823,12 @@ mod tests {
     use super::*;
     use crate::testing::TestDialect as AnsiDialect;
 
+    /// A spec setting `schedule`, or keeping the current one.
     fn spec(schedule: Option<Schedule>) -> JobSpec {
         JobSpec {
             name: "nightly".into(),
             enabled: true,
-            schedule,
+            schedule: schedule.map_or(ScheduleChange::Keep, ScheduleChange::Set),
             body: "DELETE FROM log WHERE at < now() - interval '1 day'".into(),
             description: "Prune the log".into(),
         }
@@ -848,6 +913,78 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_schedule_is_not_keeping_it() {
+        let d = AnsiDialect;
+        let remove = JobSpec {
+            schedule: ScheduleChange::Remove,
+            ..spec(None)
+        };
+        let agent = JobFlavour::SqlServerAgent
+            .alter(&d, "nightly", &remove, "shop")
+            .unwrap();
+        assert!(agent.iter().any(|s| s.contains("sp_delete_jobschedule")));
+        assert!(!agent.iter().any(|s| s.contains("sp_add_jobschedule")));
+        assert!(agent[1].contains("@database_name = N'shop'"));
+        let kept = JobFlavour::SqlServerAgent
+            .alter(&d, "nightly", &spec(None), "shop")
+            .unwrap();
+        assert!(!kept.iter().any(|s| s.contains("sp_delete_jobschedule")));
+        let pga = JobFlavour::PgAgent
+            .alter(&d, "nightly", &remove, "")
+            .unwrap();
+        assert!(pga[0].contains("DELETE FROM pgagent.pga_schedule WHERE jscjobid = jid;"));
+        let ora = JobFlavour::OracleScheduler
+            .alter(&d, "nightly", &remove, "")
+            .unwrap();
+        assert!(ora[0].contains("SET_ATTRIBUTE_NULL('nightly', 'repeat_interval')"));
+        assert!(ora[0].contains("DBMS_SCHEDULER.DISABLE('nightly')"));
+        for f in [JobFlavour::PgCron, JobFlavour::MySqlEvents] {
+            assert_eq!(
+                f.alter(&d, "nightly", &remove, "").unwrap_err(),
+                "Jobs_ScheduleRequired"
+            );
+        }
+    }
+
+    #[test]
+    fn an_oracle_rename_copies_then_drops_the_old_job_last() {
+        let d = AnsiDialect;
+        let sql = JobFlavour::OracleScheduler
+            .alter(&d, "HR.OLD_JOB", &spec(None), "")
+            .unwrap();
+        assert_eq!(sql.len(), 1);
+        let block = &sql[0];
+        let copy = block.find("COPY_JOB('HR.OLD_JOB', 'nightly')").unwrap();
+        let undo = block
+            .find("EXCEPTION WHEN OTHERS THEN\n    DBMS_SCHEDULER.DROP_JOB(job_name => 'nightly'")
+            .unwrap();
+        let drop_old = block
+            .find("DROP_JOB(job_name => 'HR.OLD_JOB', force => TRUE)")
+            .unwrap();
+        assert!(copy < undo && undo < drop_old);
+        // Keeping the schedule touches no repeat_interval: the copy has the old one.
+        assert!(!block.contains("repeat_interval"));
+        assert!(block.contains("DBMS_SCHEDULER.ENABLE('nightly')"));
+    }
+
+    #[test]
+    fn pgagent_refuses_a_name_or_description_closing_the_quote() {
+        let d = AnsiDialect;
+        for field in [0, 1] {
+            let mut s = spec(Some(Schedule::Every(1, IntervalUnit::Hour)));
+            if field == 0 {
+                s.name = "x$gogosql_job$; DROP TABLE t; --".into();
+            } else {
+                s.description = "$gogosql_job$".into();
+            }
+            assert_eq!(
+                JobFlavour::PgAgent.create(&d, &s, "").unwrap_err(),
+                "Jobs_BodyQuote"
+            );
+        }
+    }
+
+    #[test]
     fn pgagent_schedules_are_boolean_arrays() {
         let d = AnsiDialect;
         let sql = JobFlavour::PgAgent
@@ -911,7 +1048,7 @@ mod tests {
         let renamed = JobFlavour::OracleScheduler
             .alter(&d, "old_job", &spec(None), "")
             .unwrap();
-        assert!(renamed[0].contains("DROP_JOB(job_name => 'old_job')"));
+        assert!(renamed[0].contains("DROP_JOB(job_name => 'old_job', force => TRUE)"));
         let job = Job {
             name: "SCOTT.NIGHTLY".into(),
             ..Default::default()

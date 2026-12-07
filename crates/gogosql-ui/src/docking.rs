@@ -419,12 +419,17 @@ impl ShellTabViewer<'_> {
                     if unread > 0 {
                         title.push_str(&format!("  ({unread})"));
                     }
-                    (title.clone().into(), title)
+                    (
+                        WidgetText::RichText(std::sync::Arc::new(egui::RichText::new(
+                            title.as_str(),
+                        ))),
+                        title,
+                    )
                 })
             }
             Tab::Document(d) => {
                 let id = Id::unique(("document", d.id()));
-                let title = d.title();
+                d.hash_title(&mut h);
                 // A buffer never saved holds unsaved work too: the dot marks every tab whose
                 // work exists nowhere else.
                 let dirty = d.has_unsaved_work() || d.has_uncommitted_changes();
@@ -432,9 +437,10 @@ impl ShellTabViewer<'_> {
                 let color = d.session().and_then(|s| {
                     gogosql_abstractions::connection_options::connection_color(s.descriptor())
                 });
-                (&title, dirty, color).hash(&mut h);
+                (dirty, color).hash(&mut h);
                 let icon = d.icon();
                 self.titles.get(id, h.finish(), || {
+                    let title = d.title();
                     let dot = if dirty { "• " } else { "" };
                     let text = format!("{icon}  {dot}{title}");
                     let widget = match color {
@@ -460,7 +466,10 @@ impl ShellTabViewer<'_> {
                             );
                             WidgetText::LayoutJob(job.into())
                         }
-                        None => text.clone().into(),
+                        // Shared rich text: the per-frame copy egui_dock takes is a pointer.
+                        None => WidgetText::RichText(std::sync::Arc::new(egui::RichText::new(
+                            text.as_str(),
+                        ))),
                     };
                     (widget, text)
                 })

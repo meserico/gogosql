@@ -74,6 +74,14 @@ impl ExportObject {
             None => self.node.name.clone(),
         }
     }
+    /// The object as an export source, named as saved and scheduled exports name it.
+    pub fn source(&self) -> ExportSource {
+        table_source(
+            &self.qualified_name(),
+            self.node.schema_name.as_deref(),
+            &self.node.name,
+        )
+    }
 }
 
 /// Every choice the wizard makes, and the rules about them.
@@ -102,6 +110,19 @@ pub struct ExportModel {
     pending_selection: Vec<String>,
     /// A one-file text export is also put on the clipboard.
     pub copy_to_clipboard: bool,
+    /// Bumped whenever `objects` is replaced: part of the key of `groups`.
+    objects_generation: u64,
+    /// The visible groups and the offered count, kept until the filter, the objects or the
+    /// content change, so drawing the list does not format and lower-case every name each frame.
+    groups: std::cell::RefCell<Option<GroupsCache>>,
+}
+
+/// What [`ExportModel::visible_groups`] last computed, and for what.
+#[derive(Debug, Clone)]
+struct GroupsCache {
+    key: (String, u64, usize, bool),
+    groups: Arc<Vec<(String, Vec<usize>)>>,
+    offered: usize,
 }
 
 impl Default for ExportModel {
@@ -128,11 +149,14 @@ impl Default for ExportModel {
             missing: Vec::new(),
             pending_selection: Vec::new(),
             copy_to_clipboard: false,
+            objects_generation: 0,
+            groups: Default::default(),
         }
     }
 }
 
 pub use gogosql_transfer::saved::{expand_destination, sanitize_file_name};
+use gogosql_transfer::saved::{resolve_destination, table_source};
 
 impl ExportModel {
     pub fn is_script(&self) -> bool {
@@ -160,11 +184,14 @@ impl ExportModel {
     }
 
     pub fn selected_count(&self) -> usize {
-        self.selected().len()
+        self.objects
+            .iter()
+            .filter(|o| o.selected && self.is_offered(o))
+            .count()
     }
 
     pub fn offered_count(&self) -> usize {
-        self.objects.iter().filter(|o| self.is_offered(o)).count()
+        self.cached_groups().offered
     }
 
     /// One file is written: a script, a query, or a single object.
@@ -182,12 +209,43 @@ impl ExportModel {
     }
 
     /// The offered objects matching the filter, grouped by schema in the order they were read.
-    pub fn visible_groups(&self) -> Vec<(String, Vec<usize>)> {
-        let text = self.filter.trim().to_lowercase();
+    /// Computed once per filter, object list and content, then shared.
+    pub fn visible_groups(&self) -> Arc<Vec<(String, Vec<usize>)>> {
+        self.cached_groups().groups
+    }
+
+    /// Replaces the objects, so every cache built from them is recomputed.
+    fn set_objects(&mut self, objects: Vec<ExportObject>) {
+        self.objects = objects;
+        self.objects_generation += 1;
+    }
+
+    fn cached_groups(&self) -> GroupsCache {
+        let key = (
+            self.filter.trim().to_lowercase(),
+            self.objects_generation,
+            self.objects.len(),
+            self.is_script(),
+        );
+        if let Some(cache) = self.groups.borrow().as_ref()
+            && cache.key == key
+        {
+            return cache.clone();
+        }
+        let cache = GroupsCache {
+            groups: Arc::new(self.compute_groups(&key.0)),
+            offered: self.objects.iter().filter(|o| self.is_offered(o)).count(),
+            key,
+        };
+        *self.groups.borrow_mut() = Some(cache.clone());
+        cache
+    }
+
+    fn compute_groups(&self, text: &str) -> Vec<(String, Vec<usize>)> {
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
         for (index, object) in self.objects.iter().enumerate() {
             if !self.is_offered(object)
-                || (!text.is_empty() && !object.display_name().to_lowercase().contains(&text))
+                || (!text.is_empty() && !object.display_name().to_lowercase().contains(text))
             {
                 continue;
             }
@@ -206,8 +264,8 @@ impl ExportModel {
     pub fn set_visible_selection(&mut self, selected: bool) {
         let visible: Vec<usize> = self
             .visible_groups()
-            .into_iter()
-            .flat_map(|(_, items)| items)
+            .iter()
+            .flat_map(|(_, items)| items.iter().copied())
             .collect();
         for index in visible {
             self.objects[index].selected = selected;
@@ -216,13 +274,15 @@ impl ExportModel {
 
     /// The objects were read: what was asked to be ticked before they arrived is ticked now.
     pub fn show_objects(&mut self, nodes: Vec<MetadataNode>) {
-        self.objects = nodes
-            .into_iter()
-            .map(|node| ExportObject {
-                node,
-                selected: false,
-            })
-            .collect();
+        self.set_objects(
+            nodes
+                .into_iter()
+                .map(|node| ExportObject {
+                    node,
+                    selected: false,
+                })
+                .collect(),
+        );
         let wanted = std::mem::take(&mut self.pending_selection);
         for object in &mut self.objects {
             if wanted.iter().any(|w| *w == object.qualified_name()) {
@@ -378,10 +438,7 @@ impl ExportModel {
         if self.exports_objects {
             self.selected()
                 .into_iter()
-                .map(|o| ExportSource::Table {
-                    qualified_name: o.qualified_name(),
-                    display_name: o.display_name(),
-                })
+                .map(ExportObject::source)
                 .collect()
         } else {
             vec![ExportSource::Query {
@@ -389,6 +446,21 @@ impl ExportModel {
                 display_name: "query".into(),
             }]
         }
+    }
+
+    /// Where the export writes, its template expanded through the rule saved and scheduled
+    /// exports share ([`resolve_destination`]): the overwrite check and the run use this one path.
+    pub fn resolved_destination(&self, connection: &str) -> String {
+        let script = self.is_script();
+        let sources = if script {
+            self.selected()
+                .into_iter()
+                .map(ExportObject::source)
+                .collect()
+        } else {
+            self.sources()
+        };
+        resolve_destination(&self.destination, &sources, script, connection)
     }
 
     /// The names of the selected objects, the first few then "and n more".
@@ -477,7 +549,11 @@ enum ExportOutcome {
 pub struct ExportWizard {
     /// Finish was pressed once on a file that already exists; a second press overwrites it.
     /// Raised by the confirmation dialog once the user agrees to go ahead.
-    overwrite_armed: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Carries the expanded destination the confirmation was about, so the run writes there.
+    overwrite_armed: Option<(Arc<std::sync::atomic::AtomicBool>, String)>,
+    /// Finish was pressed: whether the expanded destination exists is being asked off the
+    /// interface thread (a network path that does not answer must not stall a frame).
+    exists_check: Option<(String, std::sync::mpsc::Receiver<bool>)>,
     title_key: &'static str,
     pub model: ExportModel,
     nav: WizardNav,
@@ -515,6 +591,7 @@ impl ExportWizard {
         }
         let mut wizard = Self {
             overwrite_armed: None,
+            exists_check: None,
             title_key: "Wizard_Export_Title",
             model,
             nav: WizardNav::new(STEP_HEADERS.len()),
@@ -615,7 +692,7 @@ impl ExportWizard {
         // A restored selection belongs to the connection it was made on.
         self.restore = None;
         self.model.missing.clear();
-        self.model.objects.clear();
+        self.model.set_objects(Vec::new());
         self.model.load_failed = false;
         self.model.loading = session.is_some();
         if let Some(session) = session {
@@ -626,6 +703,14 @@ impl ExportWizard {
                 gogosql_transfer::export_catalogue(session.as_ref(), true, cancel)
             }));
         }
+    }
+
+    /// "Copy to clipboard" is offered only for one text file: a script or a batch is not one
+    /// file of rows, and a binary format (a workbook, Parquet) has no text to copy.
+    fn offers_clipboard(&self) -> bool {
+        self.model.is_single()
+            && !self.model.is_script()
+            && self.format().is_some_and(|f| f.is_text())
     }
 
     fn format(&self) -> Option<Arc<dyn DataFormat>> {
@@ -717,7 +802,7 @@ impl ExportWizard {
         };
         let notification = match outcome {
             ExportOutcome::One(result) => {
-                if self.model.copy_to_clipboard {
+                if self.model.copy_to_clipboard && self.offers_clipboard() {
                     copy_file_to_clipboard(state, result.destination_path.clone());
                 }
                 Notification::new("Transfer_ExportDone", NotificationSeverity::Success)
@@ -740,23 +825,14 @@ impl ExportWizard {
         self.done = true;
     }
 
-    fn run(&mut self, state: &mut AppState) {
+    /// Runs the export into `destination`, the path [`ExportModel::resolved_destination`]
+    /// expanded once for both the overwrite check and the run.
+    fn run(&mut self, state: &mut AppState, destination: String) {
         let Some(session) = self.session.clone() else {
             return;
         };
         let model = &self.model;
         let transfer = state.transfer.clone();
-        let connection_name = session.descriptor().display_name.clone();
-        let first_name = model
-            .selected()
-            .first()
-            .map(|o| o.display_name())
-            .unwrap_or_else(|| "export".into());
-        let destination = expand_destination(
-            model.destination.trim(),
-            Some(&first_name),
-            &connection_name,
-        );
         if model.is_script() {
             let mut request = ExportScriptRequest::new(
                 model
@@ -804,8 +880,7 @@ impl ExportWizard {
             }));
         } else {
             let count = sources.len();
-            let folder = expand_destination(&model.destination, None, &connection_name);
-            let mut request = ExportBatchRequest::new(sources, format, folder.as_str());
+            let mut request = ExportBatchRequest::new(sources, format, destination.as_str());
             request.options = model.options.clone();
             request.layout = model.layout;
             request.existing_files = if model.skip_existing_files {
@@ -869,6 +944,38 @@ impl ExportWizard {
         } else {
             return;
         });
+    }
+
+    /// Reads the answer of the background existence check Finish started: a file already at the
+    /// expanded destination is never overwritten silently, the user is asked first.
+    fn poll_exists_check(&mut self, state: &mut AppState) {
+        let Some((destination, rx)) = &self.exists_check else {
+            return;
+        };
+        let exists = match rx.try_recv() {
+            Ok(exists) => exists,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            // The check could not answer: asking costs nothing, writing over a file would.
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => true,
+        };
+        let destination = destination.clone();
+        self.exists_check = None;
+        if !exists {
+            self.run(state, destination);
+            return;
+        }
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let confirmation = super::confirmation::Confirmation::new(
+            t("Wizard_Export_OverwriteTitle"),
+            tf("Wizard_Export_OverwriteMessage", &[&destination]),
+            t("Wizard_Export_Overwrite"),
+            Vec::new(),
+        )
+        .signal(flag.clone());
+        self.overwrite_armed = Some((flag, destination));
+        state.send(crate::commands::AppCommand::ShowConfirmation(Box::new(
+            confirmation,
+        )));
     }
 
     // ---- steps -------------------------------------------------------------------------------
@@ -1029,7 +1136,7 @@ impl ExportWizard {
                         }
                         ui.label(RichText::new(message).color(p.muted));
                     }
-                    for (schema, items) in &groups {
+                    for (schema, items) in groups.iter() {
                         if !schema.is_empty() {
                             ui.label(
                                 RichText::new(format!("{}  {schema}", icons::SCHEMA))
@@ -1219,7 +1326,7 @@ impl ExportWizard {
             },
         );
         widgets::hint(ui, t("Wizard_Export_TemplateHint"));
-        if !self.model.uses_folder() {
+        if self.offers_clipboard() {
             ui.checkbox(
                 &mut self.model.copy_to_clipboard,
                 t("Wizard_Export_CopyToClipboard"),
@@ -1531,11 +1638,12 @@ impl Overlay for ExportWizard {
         if self
             .overwrite_armed
             .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+            .is_some_and(|(f, _)| f.load(std::sync::atomic::Ordering::SeqCst))
+            && let Some((_, destination)) = self.overwrite_armed.take()
         {
-            self.overwrite_armed = None;
-            self.run(state);
+            self.run(state, destination);
         }
+        self.poll_exists_check(state);
         // Connections opened or closed while the wizard is up show in its list.
         self.sessions = state
             .sessions()
@@ -1629,35 +1737,31 @@ impl Overlay for ExportWizard {
                 }
             }
             WizardAction::Finish => {
-                let destination = self.model.destination.trim().to_string();
-                let exists = !self.model.uses_folder()
-                    && !destination.is_empty()
-                    && std::path::Path::new(&destination).exists();
                 if !self.step_errors(self.nav.current).is_empty() {
                     self.revealed = true;
-                } else if exists {
-                    // A file is never overwritten silently: the user is asked first.
-                    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    self.overwrite_armed = Some(flag.clone());
-                    let confirmation = super::confirmation::Confirmation::new(
-                        t("Wizard_Export_OverwriteTitle"),
-                        tf("Wizard_Export_OverwriteMessage", &[&destination]),
-                        t("Wizard_Export_Overwrite"),
-                        Vec::new(),
-                    )
-                    .signal(flag);
-                    state.send(crate::commands::AppCommand::ShowConfirmation(Box::new(
-                        confirmation,
-                    )));
-                } else {
-                    self.run(state);
+                } else if self.exists_check.is_none()
+                    && let Some(session) = self.session.clone()
+                {
+                    let destination = self
+                        .model
+                        .resolved_destination(&session.descriptor().display_name);
+                    if self.model.uses_folder() || destination.is_empty() {
+                        self.run(state, destination);
+                    } else {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        let path = std::path::PathBuf::from(&destination);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(path.exists());
+                        });
+                        self.exists_check = Some((destination, rx));
+                    }
                 }
             }
             WizardAction::Cancel if Overlay::cancel(self, state) => return OverlayResult::Close,
             WizardAction::Cancel => {}
             WizardAction::None => {}
         }
-        if self.loading.is_some() || self.running.is_some() {
+        if self.loading.is_some() || self.running.is_some() || self.exists_check.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         OverlayResult::Keep
@@ -1763,7 +1867,7 @@ mod tests {
         assert_eq!(groups[0].0, "sales");
         m.filter = "PEO".into();
         let groups = m.visible_groups();
-        assert_eq!(groups, vec![("hr".to_string(), vec![2])]);
+        assert_eq!(*groups, vec![("hr".to_string(), vec![2])]);
         m.set_visible_selection(true);
         assert_eq!(m.selected_count(), 1);
     }

@@ -1599,11 +1599,13 @@ pub mod ansi {
             g.qualified_name(dialect, original)
         ));
         statements.push(g.rename_table_statement(dialect, &temporary, modified));
-        for index in &modified.indexes {
-            if describes_index(index, modified, &mut limitations) {
-                statements.push(g.create_index_statement(dialect, modified, index));
-            }
-        }
+        statements.extend(recreate_indexes(
+            g,
+            dialect,
+            original,
+            modified,
+            &mut limitations,
+        ));
         for trigger in &original.triggers {
             let trigger = trigger.trim().trim_end_matches(';');
             statements.push(format!("{trigger};"));
@@ -1623,6 +1625,76 @@ pub mod ansi {
             statements,
             limitations,
         }
+    }
+
+    /// The statements creating a rebuilt table's indexes again. An index the design leaves as
+    /// it was loaded (same name, flag and columns, none of them renamed, the table not renamed)
+    /// is created from the statement the engine kept for it, so a partial, expression or
+    /// collated index comes back exactly. Any other is written from its description; when that
+    /// description cannot say everything the old statement did, a limitation says so.
+    pub fn recreate_indexes<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        limitations: &mut Vec<DdlLimitation>,
+    ) -> Vec<String> {
+        let table_kept = original.name.eq_ignore_ascii_case(&modified.name)
+            && opt_eq_ci(
+                original.schema_name.as_deref(),
+                modified.schema_name.as_deref(),
+            );
+        let mut statements = Vec::with_capacity(modified.indexes.len());
+        for index in &modified.indexes {
+            let loaded_as = index.original_name.as_deref();
+            let stored = loaded_as.and_then(|name| {
+                original
+                    .dependents
+                    .indexes
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(name))
+            });
+            let unchanged = table_kept
+                && loaded_as.is_some_and(|name| name == index.name)
+                && original
+                    .indexes
+                    .iter()
+                    .any(|before| before.name == index.name && before == index)
+                && index
+                    .columns
+                    .iter()
+                    .all(|c| column_kept(original, modified, &c.name));
+            match stored {
+                Some(stored) if unchanged => {
+                    let sql = stored.create_sql.trim().trim_end_matches(';');
+                    statements.push(format!("{sql};"));
+                }
+                _ => {
+                    if stored.is_some_and(|s| !s.described_exactly) {
+                        limitations.push(DdlLimitation::new(
+                            "Ddl_IndexRewrittenFromDesign",
+                            &[&index.name],
+                        ));
+                    }
+                    if describes_index(index, modified, limitations) {
+                        statements.push(g.create_index_statement(dialect, modified, index));
+                    }
+                }
+            }
+        }
+        statements
+    }
+
+    /// The column is in the new design, filled from the original column of the same name.
+    fn column_kept(original: &TableDefinition, modified: &TableDefinition, name: &str) -> bool {
+        modified
+            .columns
+            .iter()
+            .zip(super::column_sources(original, modified))
+            .any(|(c, source)| {
+                c.name.eq_ignore_ascii_case(name)
+                    && source.is_some_and(|s| s.name.eq_ignore_ascii_case(name))
+            })
     }
 
     pub fn rename_table_statement<G: DdlGenerator + ?Sized>(

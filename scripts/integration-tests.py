@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Integration tests against real servers in podman (or docker) containers.
 
-    scripts/integration-tests.py [postgres] [mssql] [mysql] [oracle] [odbc]   (default: all)
+    scripts/integration-tests.py [postgres] [mssql] [mysql] [oracle] [odbc] [postgres96]
+                                                     (default: all but the older postgres96)
     scripts/integration-tests.py --changed [BASE]    only what the changed files can affect
     scripts/integration-tests.py --area cursor --area admin [engines]   only those areas
     scripts/integration-tests.py --changed --plan    show what would run, start nothing
@@ -21,10 +22,18 @@ it_areas.SHARED_TEST_FILES) and those of the live files of crates/gogosql-ui/tes
 (it_schema_compare.rs, it_data_compare.rs, see it_areas.UI_TEST_FILES) named after the engine, run
 with `--ignored`; they read GOGOSQL_IT_* variables, which this script sets.
 
+Tests that need two engines at once (a copy between engines, crates/gogosql-it/tests/
+transfer_engines.rs, see it_areas.CROSS_ENGINE_TEST_FILES) run after the engines' own tests:
+the engines each test names are started together, its tests run, and they are stopped again.
+
 The `odbc` engine is a PostgreSQL server reached through the PostgreSQL ODBC driver. No driver is
 installed on the host: the test binary is built on the host, then run inside a small runner
 container (scripts/it/odbc.Containerfile: unixODBC and the driver) that shares the server
 container's network. Linux only, since the binary must run in a Linux container.
+
+The `postgres96` engine is an optional older server (PostgreSQL 9.6, port 55496) for the
+provider's version-gated catalogue code (see it_areas.OLD_SERVER_ENGINES): it is not in the default
+run; --changed selects it only when those provider files change.
 
 Environment:
   GOGOSQL_IT_CARGO   the cargo command (default "cargo"), e.g. "flock /tmp/c.lock cargo"
@@ -55,7 +64,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import it_areas  # noqa: E402  (next to this script)
 
 ROOT = Path(__file__).resolve().parent.parent
-ALL_ENGINES = ["postgres", "mssql", "mysql", "oracle", "odbc"]
+ALL_ENGINES = it_areas.ALL_ENGINES
 PASSWORD = "GoGoSql2026"
 MSSQL_PASSWORD = "GoGoSql_2026!"
 PREFIX = "gogosql-it"
@@ -70,8 +79,11 @@ KEEP = os.environ.get("GOGOSQL_IT_KEEP") == "1"
 CARGO = shlex.split(os.environ.get("GOGOSQL_IT_CARGO", "cargo"), posix=not IS_WINDOWS)
 ENGINE = os.environ.get("CONTAINER_ENGINE") or ("podman" if shutil.which("podman") else "docker")
 DEVNULL = subprocess.DEVNULL
-# Engines run when none is named: odbc needs a Linux host (see above).
-DEFAULT_ENGINES = [e for e in ALL_ENGINES if e != "odbc" or IS_LINUX]
+# Engines run when none is named: odbc needs a Linux host (see above); old-server engines only when
+# named or selected by --changed.
+DEFAULT_ENGINES = [e for e in it_areas.ENGINES if e != "odbc" or IS_LINUX]
+# Engines --changed may select.
+CHANGED_ENGINES = DEFAULT_ENGINES + list(it_areas.OLD_SERVER_ENGINES)
 
 tls_dir: Optional[Path] = None
 
@@ -148,6 +160,9 @@ def start(engine: str) -> bool:
             return False
         return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "55432:5432",
                     "-e", f"POSTGRES_PASSWORD={PASSWORD}", image])
+    if engine == "postgres96":
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "55496:5432",
+                    "-e", f"POSTGRES_PASSWORD={PASSWORD}", "docker.io/library/postgres:9.6"])
     if engine == "odbc":
         if not IS_LINUX:
             log("the odbc tests run their binary in a Linux container: Linux hosts only")
@@ -186,7 +201,7 @@ def start(engine: str) -> bool:
 def ready(engine: str) -> bool:
     """Whether the engine's server answers."""
     name = f"{PREFIX}-{engine}"
-    if engine in ("postgres", "odbc"):
+    if engine in ("postgres", "odbc", "postgres96"):
         return run([ENGINE, "exec", name, "pg_isready", "-U", "postgres", "-h", "127.0.0.1"])
     if engine == "mssql":
         return run([ENGINE, "exec", name, "/opt/mssql-tools18/bin/sqlcmd", "-C", "-S",
@@ -221,6 +236,11 @@ def wait_ready(engine: str, limit: int) -> bool:
     # The server answers a moment before it accepts every connection.
     time.sleep(3)
     return True
+
+
+def running(engine: str) -> bool:
+    """Whether the engine's container is up."""
+    return run([ENGINE, "container", "inspect", f"{PREFIX}-{engine}"])
 
 
 def stop(engine: str) -> None:
@@ -373,13 +393,10 @@ def ui_tests(engine: str, areas: Optional[Set[str]]) -> Dict[str, List[str]]:
 
 def test_engine(engine: str, areas: Optional[Set[str]] = None) -> bool:
     """Runs the engine's ignored tests of gogosql-it and of the interface, limited to `areas`."""
-    env = None
-    if engine == "oracle":
-        client = oracle_client()
-        if client is None:
-            log("no Oracle client")
-            return False
-        env = library_env(client)
+    env = oracle_env([engine])
+    if engine == "oracle" and env is None:
+        log("no Oracle client")
+        return False
     ok = True
     for target, names in planned_tests(engine, areas).items():
         # Exact names: a filter is a substring, and one test name can contain another (and a
@@ -394,6 +411,51 @@ def test_engine(engine: str, areas: Optional[Set[str]] = None) -> bool:
                           "--ignored", "--test-threads=1", "--exact", *names],
                  quiet=False, env=env) and ok
     return ok
+
+
+def oracle_env(engines) -> Optional[Dict[str, str]]:
+    """The environment the tests need when Oracle is among `engines` (its client library);
+    None (inherit) otherwise, and when no client is found (the caller reports it)."""
+    if "oracle" not in engines:
+        return None
+    client = oracle_client()
+    return library_env(client) if client is not None else None
+
+
+def cross_plan(engines: List[str], plan: Optional[Dict[str, Set[str]]]) \
+        -> Dict[str, Dict[tuple, List[str]]]:
+    """The cross-engine tests to run: file stem -> servers needed -> test names."""
+    allowed = list(plan) if plan is not None else engines
+    found = {stem: it_areas.cross_engine_tests(stem, allowed, plan)
+             for stem in it_areas.CROSS_ENGINE_TEST_FILES}
+    return {stem: groups for stem, groups in found.items() if groups}
+
+
+def run_cross(cross: Dict[str, Dict[tuple, List[str]]], result: Dict[str, str]) -> None:
+    """Starts the servers of each group of cross-engine tests together, runs them, stops them."""
+    groups: Dict[tuple, List[tuple]] = {}
+    for stem, by_engines in cross.items():
+        for needed, names in by_engines.items():
+            groups.setdefault(needed, []).append((stem, names))
+    for needed, targets in groups.items():
+        label = "+".join(needed)
+        log(f"cross-engine: starting {label}")
+        # A server still up (GOGOSQL_IT_KEEP=1) is reused, and left running.
+        started = [e for e in needed if not running(e)]
+        ok = all(start(e) for e in started) and all(wait_ready(e, limit_for(e)) for e in needed)
+        if ok:
+            env = oracle_env(needed)
+            if "oracle" in needed and env is None:
+                log("no Oracle client")
+                ok = False
+            for stem, names in targets if ok else []:
+                ok = run(CARGO + ["test", "-p", "gogosql-it", "--test", stem, "--",
+                                  "--ignored", "--test-threads=1", "--exact", *names],
+                         quiet=False, env=env) and ok
+        result[f"cross-engine {label}"] = "passed" if ok else "FAILED"
+        if not KEEP:
+            for e in started:
+                stop(e)
 
 
 def cleanup(engines: List[str]) -> None:
@@ -460,7 +522,7 @@ def parse(argv: List[str]):
         selection = it_areas.select(files)
         if areas:
             selection = {e: a & areas for e, a in selection.items() if a & areas}
-        plan = {e: a for e, a in selection.items() if e in DEFAULT_ENGINES}
+        plan = {e: a for e, a in selection.items() if e in CHANGED_ENGINES}
         if engines:
             plan = {e: a for e, a in plan.items() if e in engines}
     elif areas:
@@ -475,6 +537,13 @@ def warn_unmapped() -> None:
     """A live test whose name no area matches always runs, and one in no engine's plan never
     runs: say so, so it gets an area or an engine."""
     known = set(ALL_ENGINES) | set(it_areas.SHARED_TEST_FILES)
+    for stem in it_areas.CROSS_ENGINE_TEST_FILES:
+        known.add(stem)
+        for name in it_areas.test_names(it_test_file(stem)):
+            if it_areas.area_of(name) is None:
+                log(f"{stem}.rs: test {name} belongs to no area (see scripts/it_areas.py)")
+            if not it_areas.cross_engines(name):
+                log(f"{stem}.rs: test {name} names no server engine, so it never runs")
     for path in sorted(it_test_file("x").parent.glob("*.rs")):
         names = it_areas.test_names(path)
         if path.stem not in known:
@@ -503,6 +572,10 @@ def main(argv: List[str]) -> int:
     os.chdir(ROOT)
     engines, plan, dry = parse(argv)
     warn_unmapped()
+    cross = cross_plan(engines, plan)
+    for stem, groups in cross.items():
+        for needed, names in groups.items():
+            log(f"cross-engine {'+'.join(needed)}: {', '.join(f'{stem}::{n}' for n in names)}")
     if plan is not None:
         for engine in engines:
             tests = [f"{target}::{n}" if target != engine else n
@@ -510,7 +583,7 @@ def main(argv: List[str]) -> int:
             tests += [f"{target}::{n}" for target, names in ui_tests(engine, plan[engine]).items()
                       for n in names]
             log(f"{engine} [{', '.join(sorted(plan[engine]))}]: {', '.join(tests)}")
-        if not engines:
+        if not engines and not cross:
             log("nothing to run: the changes touch no area a live test covers")
             return 0
     if dry:
@@ -533,10 +606,11 @@ def main(argv: List[str]) -> int:
             return 1
         for i in range(0, len(engines), 2):
             run_pair(engines[i:i + 2], result, plan)
+        run_cross(cross, result)
     finally:
-        cleanup(engines)
+        cleanup(sorted(set(engines) | {e for g in cross.values() for n in g for e in n}))
     status = 0
-    for engine in engines:
+    for engine in engines + [k for k in result if k.startswith("cross-engine ")]:
         outcome = result.get(engine, "")
         log(f"{engine}: {outcome}")
         if outcome != "passed":

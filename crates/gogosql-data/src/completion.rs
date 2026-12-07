@@ -10,21 +10,75 @@ use gogosql_abstractions::{GgsResult, MetadataNode, MetadataNodeKind};
 use gogosql_sql::completion::{
     self, CompletionContext, CompletionItem, CompletionItemKind, CompletionSource,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a read of the catalogue is trusted. A table created or a column added after the first
 /// proposal used to stay unknown to completion until the connection was reopened.
 const CACHE_LIFETIME: Duration = Duration::from_secs(60);
 
-/// What completion read from one session's catalogue; lives in the session.
+/// What completion read from one session's catalogue; lives in the session. Readers get the
+/// cached lists behind an `Arc`, so a keystroke borrows them instead of copying thousands of
+/// nodes.
 #[derive(Default)]
 pub(crate) struct CompletionCache {
     /// Columns per lower-cased `schema.table` (or `table`).
-    columns: HashMap<String, (Vec<CompletionItem>, Instant)>,
-    objects: Option<(Vec<MetadataNode>, Instant)>,
-    /// Whether the last walk of the catalogue saw every relation (no budget or depth cut).
-    objects_complete: bool,
+    columns: HashMap<String, (Arc<[CompletionItem]>, Instant)>,
+    objects: Option<(Arc<Relations>, Instant)>,
+}
+
+/// The relations of one catalogue walk, indexed by lower-cased name.
+#[derive(Default)]
+struct Relations {
+    nodes: Vec<MetadataNode>,
+    /// Lower-cased name → indexes into `nodes`, in catalogue order.
+    by_name: HashMap<String, Vec<usize>>,
+    /// The lower-cased schemas the walk met.
+    schemas: HashSet<String>,
+    /// Whether the walk saw every relation (no budget or depth cut).
+    complete: bool,
+}
+
+impl Relations {
+    fn new(nodes: Vec<MetadataNode>, complete: bool) -> Self {
+        let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(nodes.len());
+        let mut schemas = HashSet::new();
+        for (i, node) in nodes.iter().enumerate() {
+            by_name.entry(node.name.to_lowercase()).or_default().push(i);
+            if let Some(schema) = &node.schema_name {
+                schemas.insert(schema.to_lowercase());
+            }
+        }
+        Self {
+            nodes,
+            by_name,
+            schemas,
+            complete,
+        }
+    }
+
+    /// The relation called `name` (in `schema`, when given), case-insensitively.
+    fn find(&self, schema: Option<&str>, name: &str) -> Option<&MetadataNode> {
+        self.by_name
+            .get(&name.to_lowercase())?
+            .iter()
+            .map(|&i| &self.nodes[i])
+            .find(|n| {
+                schema.is_none_or(|s| {
+                    n.schema_name
+                        .as_deref()
+                        .is_some_and(|ns| ns.eq_ignore_ascii_case(s))
+                })
+            })
+    }
+}
+
+/// Whether `text` starts with the already lower-cased `prefix`, ignoring case, without
+/// allocating (it runs over every cached name on each keystroke).
+fn starts_with_ci(text: &str, prefix: &str) -> bool {
+    let mut lowered = text.chars().flat_map(char::to_lowercase);
+    prefix.chars().all(|p| lowered.next() == Some(p))
 }
 
 /// Keywords, tables, columns and aliases for the text at `caret` (byte offset).
@@ -36,22 +90,23 @@ pub fn complete(
     let caret = caret.min(text.len());
     let context = completion::describe(text, caret);
     let sources = completion::read_sources(text, caret);
-
-    let items = match context.qualifier.as_deref() {
-        Some(qualifier) if !qualifier.is_empty() => columns_of(session, qualifier, &sources)?,
-        _ => unqualified(session, &sources)?,
-    };
-
     let prefix = context.prefix.to_lowercase();
-    let mut matched: Vec<CompletionItem> = items
-        .into_iter()
-        .filter(|item| item.text.to_lowercase().starts_with(&prefix))
-        .collect();
-    matched.sort_by(|a, b| {
-        rank(a.kind)
-            .cmp(&rank(b.kind))
-            .then_with(|| a.text.to_lowercase().cmp(&b.text.to_lowercase()))
-    });
+
+    // Only the items matching the prefix are copied out of the cached lists.
+    let mut matched = Vec::new();
+    match context.qualifier.as_deref() {
+        Some(qualifier) if !qualifier.is_empty() => {
+            let columns = columns_of(session, qualifier, &sources)?;
+            matched.extend(
+                columns
+                    .iter()
+                    .filter(|c| starts_with_ci(&c.text, &prefix))
+                    .cloned(),
+            );
+        }
+        _ => unqualified(session, &sources, &prefix, &mut matched)?,
+    }
+    matched.sort_by_cached_key(|item| (rank(item.kind), item.text.to_lowercase()));
     Ok((context, matched))
 }
 
@@ -66,43 +121,61 @@ fn rank(kind: CompletionItemKind) -> u8 {
     }
 }
 
-fn unqualified(session: &Session, sources: &[CompletionSource]) -> GgsResult<Vec<CompletionItem>> {
-    let mut items = Vec::new();
-
+fn unqualified(
+    session: &Session,
+    sources: &[CompletionSource],
+    prefix: &str,
+    items: &mut Vec<CompletionItem>,
+) -> GgsResult<()> {
     // The columns of what the statement already reads from come first: they are what the user is
     // most likely typing, and they are the part a keyword list can never supply.
     for source in sources {
-        items.extend(columns_of(session, &source.alias, sources)?);
-        items.push(CompletionItem {
-            text: source.alias.clone(),
-            kind: CompletionItemKind::Alias,
-            detail: Some(source.name.clone()),
-        });
+        let columns = columns_of(session, &source.alias, sources)?;
+        items.extend(
+            columns
+                .iter()
+                .filter(|c| starts_with_ci(&c.text, prefix))
+                .cloned(),
+        );
+        if starts_with_ci(&source.alias, prefix) {
+            items.push(CompletionItem {
+                text: source.alias.clone(),
+                kind: CompletionItemKind::Alias,
+                detail: Some(source.name.clone()),
+            });
+        }
     }
 
-    for node in objects(session)? {
+    let relations = objects(session)?;
+    for node in relations
+        .nodes
+        .iter()
+        .filter(|n| starts_with_ci(&n.name, prefix))
+    {
         items.push(CompletionItem {
             text: node.name.clone(),
             kind: CompletionItemKind::Table,
-            detail: node.schema_name,
+            detail: node.schema_name.clone(),
         });
     }
 
     for keyword in session.dialect().keywords() {
-        items.push(CompletionItem {
-            text: (*keyword).to_string(),
-            kind: CompletionItemKind::Keyword,
-            detail: None,
-        });
+        if starts_with_ci(keyword, prefix) {
+            items.push(CompletionItem {
+                text: (*keyword).to_string(),
+                kind: CompletionItemKind::Keyword,
+                detail: None,
+            });
+        }
     }
-    Ok(items)
+    Ok(())
 }
 
 fn columns_of(
     session: &Session,
     qualifier: &str,
     sources: &[CompletionSource],
-) -> GgsResult<Vec<CompletionItem>> {
+) -> GgsResult<Arc<[CompletionItem]>> {
     // The qualifier is an alias when the statement declared one, and otherwise a table name:
     // resolving it the other way round would offer the columns of a table the user is not in.
     let source = sources
@@ -125,24 +198,13 @@ fn columns_of(
         return Ok(items.clone());
     }
 
-    let candidates: Vec<MetadataNode> = objects(session)?
-        .into_iter()
-        .filter(|c| c.name.eq_ignore_ascii_case(name))
-        .collect();
-    let node = match schema {
-        None => candidates.into_iter().next(),
-        Some(s) => candidates.into_iter().find(|c| {
-            c.schema_name
-                .as_deref()
-                .is_some_and(|cs| cs.eq_ignore_ascii_case(s))
-        }),
-    };
-    let Some(node) = node else {
-        return Ok(Vec::new());
+    let relations = objects(session)?;
+    let Some(node) = relations.find(schema, name) else {
+        return Ok(Arc::from(Vec::new()));
     };
 
-    let columns: Vec<CompletionItem> = session
-        .table_definition(&node)?
+    let columns: Arc<[CompletionItem]> = session
+        .table_definition(node)?
         .map(|definition| {
             definition
                 .columns
@@ -154,7 +216,7 @@ fn columns_of(
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_else(|| Arc::from(Vec::new()));
 
     session
         .completion_cache
@@ -164,18 +226,14 @@ fn columns_of(
     Ok(columns)
 }
 
-fn objects(session: &Session) -> GgsResult<Vec<MetadataNode>> {
-    Ok(objects_walked(session)?.0)
-}
-
-/// The relations of the catalogue and whether the walk saw all of them.
-fn objects_walked(session: &Session) -> GgsResult<(Vec<MetadataNode>, bool)> {
+/// The relations of the catalogue (read at most once per [`CACHE_LIFETIME`]).
+fn objects(session: &Session) -> GgsResult<Arc<Relations>> {
     {
         let cache = session.completion_cache.lock();
-        if let Some((nodes, read_at)) = &cache.objects
+        if let Some((relations, read_at)) = &cache.objects
             && read_at.elapsed() < CACHE_LIFETIME
         {
-            return Ok((nodes.clone(), cache.objects_complete));
+            return Ok(relations.clone());
         }
     }
 
@@ -188,10 +246,9 @@ fn objects_walked(session: &Session) -> GgsResult<(Vec<MetadataNode>, bool)> {
         collect(session, &root, &mut found, 0, &mut budget)?;
     }
     let complete = !budget.cut && found.len() < MAX_OBJECTS;
-    let mut cache = session.completion_cache.lock();
-    cache.objects = Some((found.clone(), Instant::now()));
-    cache.objects_complete = complete;
-    Ok((found, complete))
+    let relations = Arc::new(Relations::new(found, complete));
+    session.completion_cache.lock().objects = Some((relations.clone(), Instant::now()));
+    Ok(relations)
 }
 
 /// What kind of name the catalogue does not know.
@@ -226,21 +283,10 @@ pub fn unknown_names(session: &Session, text: &str) -> GgsResult<Vec<UnknownName
         .into_iter()
         .map(|n| n.to_lowercase())
         .collect();
-    let (relations, complete) = objects_walked(session)?;
-    let schemas: std::collections::HashSet<String> = relations
-        .iter()
-        .filter_map(|n| n.schema_name.as_deref().map(str::to_lowercase))
-        .collect();
-    let find = |schema: Option<&str>, name: &str| {
-        relations.iter().find(|n| {
-            n.name.eq_ignore_ascii_case(name)
-                && schema.is_none_or(|s| {
-                    n.schema_name
-                        .as_deref()
-                        .is_some_and(|ns| ns.eq_ignore_ascii_case(s))
-                })
-        })
-    };
+    let relations = objects(session)?;
+    let complete = relations.complete;
+    let schemas = &relations.schemas;
+    let find = |schema: Option<&str>, name: &str| relations.find(schema, name);
     let mut out = Vec::new();
     for statement in dialect.split(text) {
         let Some(body) =
@@ -355,6 +401,32 @@ mod tests {
     use super::*;
     use crate::testing::{FakeProvider, descriptor};
     use gogosql_abstractions::CancellationToken;
+
+    #[test]
+    fn the_relation_index_finds_names_ignoring_case_and_by_schema() {
+        let node = |schema: &str, name: &str| {
+            let mut n =
+                MetadataNode::new(format!("{schema}.{name}"), name, MetadataNodeKind::Table);
+            n.schema_name = Some(schema.into());
+            n
+        };
+        let r = Relations::new(vec![node("hr", "Users"), node("Sales", "users")], true);
+        assert_eq!(
+            r.find(None, "USERS").unwrap().schema_name.as_deref(),
+            Some("hr")
+        );
+        assert_eq!(
+            r.find(Some("sales"), "users")
+                .unwrap()
+                .schema_name
+                .as_deref(),
+            Some("Sales")
+        );
+        assert!(r.find(Some("x"), "users").is_none());
+        assert!(r.schemas.contains("sales"));
+        assert!(starts_with_ci("Users", "us") && starts_with_ci("x", ""));
+        assert!(!starts_with_ci("U", "us"));
+    }
 
     fn open() -> Session {
         let s = Session::new(FakeProvider::new(), descriptor(false));

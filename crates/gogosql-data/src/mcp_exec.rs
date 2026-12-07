@@ -57,7 +57,8 @@ pub fn classify(session: &Session, sql: &str) -> Requirement {
                 "SELECT o.type FROM sys.all_objects o WHERE o.object_id = OBJECT_ID(N'{}')",
                 name.replace('\'', "''")
             );
-            let (_, rows) = session.with_connection(|c| c.query(&sql, &[])).ok()?;
+            // A catalogue read: the user's open cursors stay open.
+            let (_, rows) = session.with_reader(|c| c.query(&sql, &[])).ok()?;
             Some(
                 rows.first()
                     .and_then(|r| r.first())
@@ -130,7 +131,7 @@ pub fn run(
     let engine = engine_of(session);
     let read = req.is_read();
     if read && engine == McpEngine::Oracle && !req.functions.is_empty() {
-        session.with_connection(|conn| refuse_autonomous(conn, &req.functions))?;
+        session.with_reader(|conn| refuse_autonomous(conn, &req.functions))?;
     }
     let wrapper = if read {
         read_only_wrapper(engine)
@@ -141,19 +142,20 @@ pub fn run(
     };
     // ODBC: the driver's read-only access mode, where it has one.
     let odbc_read_only = read && engine == McpEngine::Odbc;
-    let in_transaction = session.in_transaction();
-    if wrapper.is_some() && in_transaction {
-        return Err(crate::errors::mcp_transaction_open());
-    }
-    let options = CommandOptions {
-        max_rows,
-        timeout_seconds: 120,
-        in_transaction: in_transaction || wrapper.is_some(),
-        ..CommandOptions::default()
-    };
     let statements = session.dialect().split(sql);
     let name = session.descriptor().display_name.clone();
     let work = |conn: &mut dyn DriverConnection| {
+        // Read while the gate is held: a script cannot begin a transaction in between.
+        let in_transaction = session.in_transaction();
+        if wrapper.is_some() && in_transaction {
+            return Err(crate::errors::mcp_transaction_open());
+        }
+        let options = CommandOptions {
+            max_rows,
+            timeout_seconds: 120,
+            in_transaction: in_transaction || wrapper.is_some(),
+            ..CommandOptions::default()
+        };
         if odbc_read_only {
             let honoured = conn.set_read_only(true).ok().flatten().unwrap_or(false);
             if let Ok(mut m) = odbc_reports().lock() {
@@ -174,10 +176,14 @@ pub fn run(
                 }
             }
         }
-        if let Some((_, close)) = wrapper {
-            let closed = conn.run(close, &[], &CommandOptions::default(), cancel);
+        if let Some((_, close)) = wrapper
+            && let Err(error) = close_wrapper(conn, close)
+        {
+            // The wrapper's transaction may still be open on the user's connection: it is
+            // never reused; the next use reconnects (closing it rolls the transaction back).
+            session.discard_connection();
             if outcome.is_ok() {
-                closed?;
+                return Err(error);
             }
         }
         if odbc_read_only {
@@ -195,6 +201,21 @@ pub fn run(
     } else {
         session.with_connection_cancellable(cancel, work)
     }
+}
+
+/// How long the statement that ends a wrapper may take.
+const CLOSE_TIMEOUT_SECONDS: u32 = 10;
+
+/// Ends a wrapper's transaction. It runs with a token of its own, never the work's: after a
+/// cancel the ROLLBACK must still reach the server, or the read-only (or open) transaction
+/// would stay on the user's connection.
+fn close_wrapper(conn: &mut dyn DriverConnection, close: &str) -> GgsResult<()> {
+    let options = CommandOptions {
+        timeout_seconds: CLOSE_TIMEOUT_SECONDS,
+        ..CommandOptions::default()
+    };
+    conn.run(close, &[], &options, &CancellationToken::none())
+        .map(|_| ())
 }
 
 /// Opens a private connection of the session for a long read (an export) that must not write:
@@ -255,4 +276,30 @@ pub fn run_checked(
 ) -> Result<Vec<DriverResult>, String> {
     let req = check(session, sql, grant).map_err(|r| refusal_text(&r, name))?;
     run(session, sql, &req, max_rows, cancel).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{FakeConnection, FakeServer};
+
+    #[test]
+    fn the_wrapper_closes_even_after_a_cancel() {
+        let server = FakeServer::new();
+        let mut conn = FakeConnection {
+            server: server.clone(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        // The work's token refuses at once, as every driver does...
+        assert!(
+            conn.run("SELECT 1", &[], &CommandOptions::default(), &cancel)
+                .is_err()
+        );
+        // ...but the close still reaches the server, with a bounded timeout.
+        close_wrapper(&mut conn, "ROLLBACK").unwrap();
+        assert_eq!(server.log(), vec!["ROLLBACK".to_string()]);
+        let options = server.last_options.lock().clone().unwrap();
+        assert_eq!(options.timeout_seconds, CLOSE_TIMEOUT_SECONDS);
+    }
 }

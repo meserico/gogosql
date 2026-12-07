@@ -295,6 +295,18 @@ pub enum DropBehaviour {
     Cascade,
 }
 
+/// How the engine adds a CHECK constraint to an existing table (**Strategy** (GoF) choice made by
+/// the engine's [`ObjectAdmin`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckRoute {
+    /// One `ALTER TABLE … ADD CHECK` statement.
+    Statement,
+    /// Only by rebuilding the table, which the table designer does.
+    TableRebuild,
+    /// Not at all: the localization key of why.
+    Unavailable(&'static str),
+}
+
 /// The engine strategy. Default bodies cover ANSI behaviour; [`EngineAdmin`] overrides per engine.
 pub trait ObjectAdmin: Send + Sync {
     fn engine(&self) -> Engine;
@@ -359,6 +371,11 @@ pub trait ObjectAdmin: Send + Sync {
         name: &str,
         expression: &str,
     ) -> Option<String>;
+    /// How a CHECK constraint is added to an existing table where
+    /// [`ObjectAdmin::add_check_constraint`] has no statement for it.
+    fn check_constraint_route(&self) -> CheckRoute {
+        CheckRoute::Statement
+    }
     fn add_unique_constraint(
         &self,
         dialect: &dyn Dialect,
@@ -685,9 +702,11 @@ pub trait ObjectAdmin: Send + Sync {
         let t = q(d, node);
         match (self.engine(), kind) {
             (Engine::MySql, TableOptionKind::Engine) => {
+                let value = sql_word(value)?;
                 Some(format!("ALTER TABLE {t} ENGINE = {value}"))
             }
             (Engine::MySql, TableOptionKind::Collation) => {
+                let value = sql_word(value)?;
                 let charset = value.split('_').next().unwrap_or(value);
                 Some(format!(
                     "ALTER TABLE {t} CONVERT TO CHARACTER SET {charset} COLLATE {value}"
@@ -961,8 +980,10 @@ fn oracle_trigger_target(text: &str) -> Option<(Option<String>, String)> {
     })
 }
 
-/// `text` as a PL/SQL expression: alternative-quoted literals (`q'[…]'`) joined with `||`, each
-/// short enough for PL/SQL's literal limit, so the text needs no escaping.
+/// `text` as a PL/SQL CLOB expression: alternative-quoted literals (`q'[…]'`), each short enough
+/// for PL/SQL's literal limit so the text needs no escaping, turned into CLOBs and joined with
+/// `||`. A VARCHAR2 concatenation would stop at 32767 bytes; a CLOB one has no such limit, and
+/// `EXECUTE IMMEDIATE` takes a CLOB.
 fn oracle_text_expression(text: &str) -> String {
     const PAIRS: [(char, char); 8] = [
         ('[', ']'),
@@ -989,10 +1010,10 @@ fn oracle_text_expression(text: &str) -> String {
             .find(|(_, close)| !chunk.contains(&format!("{close}'")) && !chunk.ends_with(*close))
             .map(|(open, close)| format!("q'{open}{chunk}{close}'"))
             .unwrap_or_else(|| standard_literal(chunk));
-        pieces.push(quoted);
+        pieces.push(format!("TO_CLOB({quoted})"));
     }
     if pieces.is_empty() {
-        return "''".into();
+        return "TO_CLOB('')".into();
     }
     pieces.join(" || ")
 }
@@ -1090,29 +1111,47 @@ fn split_oracle_trigger(definition: &str) -> (String, Vec<String>) {
     (create.trim().to_string(), after)
 }
 
-/// `definition` with its opening CREATE (with or without OR REPLACE / OR ALTER) written as
-/// `prefix`; a text that does not open with CREATE is left as it is.
-fn with_create_prefix(definition: &str, prefix: &str) -> String {
-    let text = definition.trim_start();
-    let upper: String = text
-        .chars()
-        .take(24)
-        .collect::<String>()
-        .to_ascii_uppercase();
-    let words: Vec<&str> = upper.split_whitespace().collect();
-    let skip = match words.as_slice() {
-        ["CREATE", "OR", "REPLACE" | "ALTER", ..] => 3,
-        ["CREATE", ..] => 1,
-        _ => return text.to_string(),
-    };
-    // The byte offset after `skip` words of the original text.
-    let mut rest = text;
-    for _ in 0..skip {
-        rest = rest.trim_start();
-        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-        rest = &rest[end..];
+/// `text` after any leading whitespace and SQL comments (`-- …` lines, `/* … */` blocks).
+fn skip_sql_trivia(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            text = rest.find('\n').map_or("", |i| &rest[i..]);
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            text = rest.find("*/").map_or("", |i| &rest[i + 2..]);
+        } else {
+            return trimmed;
+        }
     }
-    format!("{prefix}{rest}")
+}
+
+/// The leading keyword of `text` (letters only) and what follows it.
+fn next_word(text: &str) -> (&str, &str) {
+    let end = text
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(text.len());
+    text.split_at(end)
+}
+
+/// `definition` with its opening CREATE (with or without OR REPLACE / OR ALTER) written as
+/// `prefix`; comments before it are kept, and the keywords may be spread over any whitespace
+/// and comments. A text that does not open with CREATE is left as it is.
+fn with_create_prefix(definition: &str, prefix: &str) -> String {
+    let body = skip_sql_trivia(definition);
+    let leading = &definition[..definition.len() - body.len()];
+    let (create, after_create) = next_word(body);
+    if !create.eq_ignore_ascii_case("CREATE") {
+        return definition.trim_start().to_string();
+    }
+    let mut rest = after_create;
+    let (or, after_or) = next_word(skip_sql_trivia(after_create));
+    if or.eq_ignore_ascii_case("OR") {
+        let (which, after_which) = next_word(skip_sql_trivia(after_or));
+        if which.eq_ignore_ascii_case("REPLACE") || which.eq_ignore_ascii_case("ALTER") {
+            rest = after_which;
+        }
+    }
+    format!("{}{prefix}{rest}", leading.trim_start())
 }
 
 /// A sequence as read by [`ObjectAdmin::sequence_query`]: its settings and the last value
@@ -1630,8 +1669,9 @@ impl ObjectAdmin for EngineAdmin {
         collation: Option<&str>,
     ) -> Option<String> {
         let t = q(d, node);
-        let engine = engine.map(str::trim).filter(|s| !s.is_empty());
-        let collation = collation.map(str::trim).filter(|s| !s.is_empty());
+        // Both go into the SQL as bare words: only names made of letters, digits and `_`.
+        let engine = engine.and_then(sql_word);
+        let collation = collation.and_then(sql_word);
         match self.0 {
             Engine::MySql => {
                 let mut parts = Vec::new();
@@ -1709,8 +1749,7 @@ impl ObjectAdmin for EngineAdmin {
         name: &str,
         expression: &str,
     ) -> Option<String> {
-        if self.0 == Engine::Sqlite || expression.trim().is_empty() {
-            // SQLite cannot add a constraint to an existing table.
+        if self.check_constraint_route() != CheckRoute::Statement || expression.trim().is_empty() {
             return None;
         }
         let named = if name.trim().is_empty() {
@@ -1723,6 +1762,17 @@ impl ObjectAdmin for EngineAdmin {
             q(d, node),
             expression.trim()
         ))
+    }
+
+    fn check_constraint_route(&self) -> CheckRoute {
+        match self.0 {
+            // SQLite has no ALTER TABLE … ADD CONSTRAINT: the table designer rebuilds the table.
+            Engine::Sqlite => CheckRoute::TableRebuild,
+            // DuckDB's ALTER TABLE cannot add constraints, and a rebuild through CREATE TABLE AS
+            // would lose the others.
+            Engine::DuckDb => CheckRoute::Unavailable("Admin_DuckDbNoAddCheck"),
+            _ => CheckRoute::Statement,
+        }
     }
 
     fn add_unique_constraint(
@@ -1740,8 +1790,9 @@ impl ObjectAdmin for EngineAdmin {
             .map(|c| d.quote_identifier(c))
             .collect::<Vec<_>>()
             .join(", ");
-        if self.0 == Engine::Sqlite {
-            // A unique index is SQLite's way to add uniqueness afterwards.
+        if matches!(self.0, Engine::Sqlite | Engine::DuckDb) {
+            // A unique index is how SQLite and DuckDB add uniqueness afterwards (neither takes
+            // ALTER TABLE … ADD CONSTRAINT).
             let index = if name.trim().is_empty() {
                 format!("ux_{}", node.name)
             } else {
@@ -2356,7 +2407,7 @@ impl ObjectAdmin for EngineAdmin {
                     .arg_if(o.data_only, "--data-only")
                     .arg_if(o.clean && !o.compressed, "--clean")
                     .arg(format!("--file={path}"))
-                    .arg(db);
+                    .arg(pg_dbname(&db));
                 Some(BackupPlan::Command(cmd))
             }
             Engine::MySql => {
@@ -2375,6 +2426,8 @@ impl ObjectAdmin for EngineAdmin {
                     .arg_if(o.clean, "--add-drop-table")
                     .arg(format!("--result-file={path}"))
                     .arg("--databases")
+                    // Every option ends here: a name starting with `-` is still a name.
+                    .arg("--")
                     .arg(db);
                 Some(BackupPlan::Command(cmd))
             }
@@ -2418,7 +2471,7 @@ impl ObjectAdmin for EngineAdmin {
                 if plain {
                     let cmd = pg_base("psql", desc)
                         .arg("--echo-errors")
-                        .arg(format!("--dbname={db}"))
+                        .arg(pg_dbname(&db))
                         .arg(format!("--file={path}"));
                     return Some(BackupPlan::Command(cmd));
                 }
@@ -2428,7 +2481,8 @@ impl ObjectAdmin for EngineAdmin {
                     .arg_if(o.clean, "--if-exists")
                     .arg_if(o.schema_only, "--schema-only")
                     .arg_if(o.data_only, "--data-only")
-                    .arg(format!("--dbname={db}"))
+                    .arg(pg_dbname(&db))
+                    .arg("--")
                     .arg(path);
                 Some(BackupPlan::Command(cmd))
             }
@@ -2438,7 +2492,7 @@ impl ObjectAdmin for EngineAdmin {
                 } else {
                     o.database.clone()
                 };
-                let mut cmd = mysql_base("mysql", desc).arg(db);
+                let mut cmd = mysql_base("mysql", desc).arg(format!("--database={db}"));
                 cmd.stdin_file = Some(o.path.clone());
                 Some(BackupPlan::Command(cmd))
             }
@@ -2466,7 +2520,7 @@ impl ObjectAdmin for EngineAdmin {
                 Some(BackupPlan::Command(
                     NativeCommand::new("sqlite3")
                         .arg(file)
-                        .arg(format!(".restore {}", standard_literal(&path))),
+                        .arg(format!(".restore {}", sqlite_shell_argument(&path))),
                 ))
             }
             Engine::Oracle | Engine::Generic => None,
@@ -2487,11 +2541,11 @@ impl ObjectAdmin for EngineAdmin {
         match self.0 {
             Engine::PostgreSql => {
                 let db = param(desc, "Database");
-                Some(pg_base("psql", desc).arg_if(!db.is_empty(), format!("--dbname={db}")))
+                Some(pg_base("psql", desc).arg_if(!db.is_empty(), pg_dbname(&db)))
             }
             Engine::MySql => {
                 let db = param(desc, "Database");
-                Some(mysql_base("mysql", desc).arg_if(!db.is_empty(), db))
+                Some(mysql_base("mysql", desc).arg_if(!db.is_empty(), format!("--database={db}")))
             }
             Engine::SqlServer => {
                 let host = desc.parameter("Host", "localhost");
@@ -2678,7 +2732,17 @@ impl EngineAdmin {
 /// written so it reads the same with or without `NO_BACKSLASH_ESCAPES`: text holding a backslash
 /// becomes a hex string. Every other engine takes the standard literal.
 fn engine_literal(engine: Engine, value: &str) -> String {
-    if engine == Engine::MySql && value.contains('\\') {
+    if engine == Engine::MySql {
+        mysql_text_literal(value)
+    } else {
+        standard_literal(value)
+    }
+}
+
+/// A MySQL text literal that reads the same with or without `NO_BACKSLASH_ESCAPES`: text
+/// holding a backslash becomes a hex string, any other the standard quoted literal.
+pub(crate) fn mysql_text_literal(value: &str) -> String {
+    if value.contains('\\') {
         let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
         format!("_utf8mb4 X'{hex}'")
     } else {
@@ -2708,6 +2772,37 @@ fn pg_base(program: &str, d: &ConnectionDescriptor) -> NativeCommand {
         cmd = cmd.arg(format!("--username={user}"));
     }
     cmd.env_secret("PGPASSWORD", &param(d, "Password"))
+}
+
+/// `value` trimmed, when it is a bare SQL word (letters, digits, `_`): an engine or collation
+/// name written into a statement without quoting.
+fn sql_word(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty()
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    .then_some(value)
+}
+
+/// `--dbname=` for the PostgreSQL tools, as a connection string holding only the database
+/// name: the tools read a `--dbname` value with `=` (or a URI) as a whole connection string,
+/// which would override the host and user given before; quoted, the name is only a name.
+fn pg_dbname(db: &str) -> String {
+    format!(
+        "--dbname=dbname='{}'",
+        db.replace('\\', "\\\\").replace('\'', "\\'")
+    )
+}
+
+/// One argument of a sqlite3 shell dot-command. Single quotes take the text as it is but cannot
+/// hold a `'`; double quotes read C escapes, so backslashes and `"` are escaped there.
+fn sqlite_shell_argument(text: &str) -> String {
+    if text.contains('\'') {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        format!("'{text}'")
+    }
 }
 
 fn mysql_base(program: &str, d: &ConnectionDescriptor) -> NativeCommand {
@@ -2836,14 +2931,28 @@ pub fn ddl_with_commented_drop(drop: Option<&str>, create: &str) -> String {
     }
 }
 
+/// `name` safe as part of a file name on every system: path separators, the characters Windows
+/// reserves and control characters become `_`, and leading dots go (no `..`, no hidden file).
+fn file_name_part(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim_start_matches('.')
+        .trim()
+        .to_string()
+}
+
 /// Where a backup goes by default: the database name and a timestamp in `folder`.
 pub fn default_backup_path(folder: &Path, database: &str, extension: &str) -> PathBuf {
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let base = if database.is_empty() {
-        "backup"
-    } else {
-        database
-    };
+    let base = file_name_part(database);
+    let base = if base.is_empty() { "backup" } else { &base };
     if extension.is_empty() {
         folder.join(format!("{base}-{stamp}"))
     } else {
@@ -2855,6 +2964,116 @@ pub fn default_backup_path(folder: &Path, database: &str, extension: &str) -> Pa
 mod tests {
     use super::*;
     use crate::testing::TestDialect;
+
+    #[test]
+    fn the_create_prefix_skips_comments_and_spread_keywords() {
+        assert_eq!(
+            with_create_prefix(
+                "-- header\n/* by me */\nCREATE TRIGGER t ON x",
+                "CREATE OR ALTER"
+            ),
+            "-- header\n/* by me */\nCREATE OR ALTER TRIGGER t ON x"
+        );
+        assert_eq!(
+            with_create_prefix("CREATE\n    OR\n        ALTER TRIGGER t", "CREATE OR ALTER"),
+            "CREATE OR ALTER TRIGGER t"
+        );
+        assert_eq!(
+            with_create_prefix("create or replace trigger t", "CREATE OR REPLACE"),
+            "CREATE OR REPLACE trigger t"
+        );
+        assert_eq!(with_create_prefix("  ALTER x", "CREATE"), "ALTER x");
+    }
+
+    #[test]
+    fn native_tool_arguments_keep_names_as_names() {
+        assert_eq!(sqlite_shell_argument("/tmp/a.db"), "'/tmp/a.db'");
+        assert_eq!(
+            sqlite_shell_argument("C:\\Users\\D'Angelo\\b\"k.db"),
+            "\"C:\\\\Users\\\\D'Angelo\\\\b\\\"k.db\""
+        );
+        assert_eq!(pg_dbname("a=b"), "--dbname=dbname='a=b'");
+        assert_eq!(pg_dbname("o'x"), "--dbname=dbname='o\\'x'");
+        let mut desc = crate::testing::descriptor(false);
+        desc.parameters.insert("Database".into(), "-x".into());
+        let options = BackupOptions {
+            database: String::new(),
+            path: PathBuf::from("/tmp/o'brien.sql"),
+            schema_only: false,
+            data_only: false,
+            compressed: false,
+            clean: false,
+        };
+        let Some(BackupPlan::Command(dump)) = EngineAdmin(Engine::MySql).backup(&desc, &options)
+        else {
+            panic!("a command")
+        };
+        assert_eq!(&dump.args[dump.args.len() - 2..], ["--", "-x"]);
+        let Some(BackupPlan::Command(mysql)) = EngineAdmin(Engine::MySql).restore(&desc, &options)
+        else {
+            panic!("a command")
+        };
+        assert!(mysql.args.contains(&"--database=-x".to_string()));
+        desc.parameters
+            .insert("DataSource".into(), "/db.sqlite".into());
+        let Some(BackupPlan::Command(sqlite)) =
+            EngineAdmin(Engine::Sqlite).restore(&desc, &options)
+        else {
+            panic!("a command")
+        };
+        assert_eq!(sqlite.args[1], ".restore \"/tmp/o'brien.sql\"");
+    }
+
+    #[test]
+    fn backup_file_names_lose_path_characters() {
+        let path = default_backup_path(Path::new("/b"), "../x/y:z", "sql");
+        assert_eq!(path.parent(), Some(Path::new("/b")));
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.starts_with("_x_y_z-"), "{name}");
+        let path = default_backup_path(Path::new("/b"), "", "");
+        assert!(
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("backup-")
+        );
+    }
+
+    #[test]
+    fn engine_and_collation_must_be_bare_words() {
+        assert_eq!(sql_word(" InnoDB "), Some("InnoDB"));
+        assert_eq!(sql_word("InnoDB; DROP TABLE t"), None);
+        assert_eq!(sql_word("utf8mb4 _bin"), None);
+    }
+
+    #[test]
+    fn check_constraints_follow_the_engine() {
+        let d = TestDialect;
+        let node = MetadataNode::new("t", "t", gogosql_abstractions::MetadataNodeKind::Table);
+        assert_eq!(
+            EngineAdmin(Engine::Sqlite).check_constraint_route(),
+            CheckRoute::TableRebuild
+        );
+        assert!(matches!(
+            EngineAdmin(Engine::DuckDb).check_constraint_route(),
+            CheckRoute::Unavailable(_)
+        ));
+        assert!(
+            EngineAdmin(Engine::DuckDb)
+                .add_check_constraint(&d, &node, "c", "x > 0")
+                .is_none()
+        );
+        let unique = EngineAdmin(Engine::DuckDb)
+            .add_unique_constraint(&d, &node, "u", &["a".into()])
+            .unwrap();
+        assert!(unique.starts_with("CREATE UNIQUE INDEX"), "{unique}");
+        assert!(
+            EngineAdmin(Engine::PostgreSql)
+                .add_check_constraint(&d, &node, "c", "x > 0")
+                .unwrap()
+                .contains("ADD CONSTRAINT")
+        );
+    }
 
     fn sequence(schema: &str, name: &str) -> MetadataNode {
         let mut node = MetadataNode::new(name, name, MetadataNodeKind::Sequence);
@@ -3065,7 +3284,7 @@ mod tests {
         let block = &r.statements[0];
         assert!(block.starts_with("DECLARE"), "{block}");
         assert!(
-            block.contains(&format!("EXECUTE IMMEDIATE q'[{ora}]'")),
+            block.contains(&format!("EXECUTE IMMEDIATE TO_CLOB(q'[{ora}]')")),
             "{block}"
         );
         assert!(block.contains("v_owner VARCHAR2(128) := 'HR'"), "{block}");
@@ -3092,8 +3311,12 @@ mod tests {
         let awkward = "a]' b}' c>' d)' e~' f!' g#' h|' i";
         assert_eq!(
             oracle_text_expression(awkward),
-            "'a]'' b}'' c>'' d)'' e~'' f!'' g#'' h|'' i'"
+            "TO_CLOB('a]'' b}'' c>'' d)'' e~'' f!'' g#'' h|'' i')"
         );
+        // A body past PL/SQL's 32767-byte VARCHAR2 limit is a CLOB concatenation.
+        let long = oracle_text_expression(&"x".repeat(40_000));
+        assert_eq!(long.matches("TO_CLOB(").count(), 5);
+        assert!(long.split(" || ").all(|p| p.starts_with("TO_CLOB(")));
 
         let mss = "create trigger dbo.trg on t after insert as begin set nocount on; end";
         let r = EngineAdmin(Engine::SqlServer)

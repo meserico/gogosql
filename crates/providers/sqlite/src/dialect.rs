@@ -72,7 +72,10 @@ impl Dialect for SqliteDialect {
     }
 
     /// SQLite has neither ALTER VIEW nor CREATE OR REPLACE VIEW: the view is dropped and written
-    /// again. Nothing is lost with it, since a view holds no rows and SQLite grants no rights on one.
+    /// again. Nothing is lost with it, since a view holds no rows and SQLite grants no rights on
+    /// one. The new definition is first tried as a temporary view and read with no rows (SQLite
+    /// checks the names a view uses only when it is read), so a definition with an error stops
+    /// the script before the old view is dropped.
     fn write_view_replace(
         &self,
         schema: Option<&str>,
@@ -81,9 +84,34 @@ impl Dialect for SqliteDialect {
     ) -> String {
         let name = self.qualified_name(schema, view_name);
         let created = self.write_view_statement("CREATE VIEW", schema, view_name, definition);
-        format!("DROP VIEW IF EXISTS {name};\n\n{created}")
+        // A view of an attached database reads that database's tables by their bare names,
+        // which a temporary view would not find: there the check is left out.
+        if schema.is_some_and(|s| !s.eq_ignore_ascii_case("main")) {
+            return format!("DROP VIEW IF EXISTS {name};\n\n{created}");
+        }
+        let check_name = self.quote_identifier(VIEW_CHECK);
+        let body = definition.trim().trim_end_matches(';');
+        let check = match gogosql_sql::view_statement::try_parse(body) {
+            Some(parts) => format!(
+                "CREATE TEMP VIEW {check_name}{} AS\n{}",
+                parts
+                    .column_list
+                    .as_deref()
+                    .filter(|l| !l.is_empty())
+                    .map(|l| format!(" {l}"))
+                    .unwrap_or_default(),
+                parts.select.trim().trim_end_matches(';')
+            ),
+            None => format!("CREATE TEMP VIEW {check_name} AS\n{body}"),
+        };
+        format!(
+            "DROP VIEW IF EXISTS temp.{check_name};\n\n{check};\n\nSELECT * FROM temp.{check_name} LIMIT 0;\n\nDROP VIEW temp.{check_name};\n\nDROP VIEW IF EXISTS {name};\n\n{created}"
+        )
     }
 }
+
+/// The temporary view a new view definition is tried as before the old one is dropped.
+const VIEW_CHECK: &str = "ggs_view_check";
 
 /// Reserved words, upper case.
 pub const KEYWORDS: &[&str] = &[

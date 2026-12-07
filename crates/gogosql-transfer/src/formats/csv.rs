@@ -450,7 +450,8 @@ impl DataSink for CsvSink {
                 .map(|i| match row.get(i) {
                     None | Some(Value::Null) => self.null_text.clone(),
                     Some(Value::Text(t))
-                        if self.formula_guard && t.starts_with(['=', '+', '-', '@']) =>
+                        if self.formula_guard
+                            && t.starts_with(['=', '+', '-', '@', '\t', '\r']) =>
                     {
                         format!("'{t}")
                     }
@@ -471,6 +472,41 @@ impl DataSink for CsvSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_formula_guard_covers_tab_and_carriage_return_prefixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("g.csv");
+        let cancel = CancellationToken::new();
+        let mut options = CsvDataFormat.create_options();
+        options.set(FORMULA_GUARD_SETTING, "true");
+        {
+            let mut sink = CsvDataFormat
+                .create_sink(
+                    Box::new(std::fs::File::create(&path).unwrap()),
+                    &options,
+                    &TransferContext::none(),
+                )
+                .unwrap();
+            let schema = DataSchema {
+                columns: vec![gogosql_abstractions::DataColumn {
+                    name: "c".into(),
+                    kind: gogosql_abstractions::ValueKind::Text,
+                    is_nullable: true,
+                }],
+            };
+            sink.start(&schema, &cancel).unwrap();
+            let rows: Vec<DataRow> = ["\t=1", "\r=2", "ok"]
+                .iter()
+                .map(|v| vec![Value::Text((*v).into())])
+                .collect();
+            sink.write(&rows, &cancel).unwrap();
+            sink.complete(&cancel).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("'\t=1"), "{text:?}");
+        assert!(text.contains("'\r=2"), "{text:?}");
+    }
 
     #[test]
     fn latin1_reader_works_with_one_byte_buffers() {

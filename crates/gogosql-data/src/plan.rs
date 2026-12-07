@@ -104,6 +104,9 @@ impl<T: StatementPlanReader> PlanReader for T {
 }
 
 /// Runs the reader's statements and collects every row of every result set that returns rows.
+/// The most seconds one plan-mode cleanup statement may take after a failure.
+const CLEANUP_TIMEOUT_SECONDS: u32 = 15;
+
 pub fn run_plan_statements<R: StatementPlanReader + ?Sized>(
     reader: &R,
     conn: &mut dyn DriverConnection,
@@ -140,13 +143,20 @@ pub fn run_plan_statements_with<R: StatementPlanReader + ?Sized>(
         let (results, _) = match limits.run(conn, &statement.sql) {
             Ok(answer) => answer,
             Err(error) => {
+                // The cleanup runs with the plan's timeout (never unbounded on a hung server)
+                // and a fresh token: the failure may have been a cancellation, and the mode
+                // must still be switched off.
+                let cleanup_options = CommandOptions {
+                    timeout_seconds: if limits.timeout_seconds == 0 {
+                        CLEANUP_TIMEOUT_SECONDS
+                    } else {
+                        limits.timeout_seconds.min(CLEANUP_TIMEOUT_SECONDS)
+                    },
+                    ..limits.options()
+                };
+                let fresh = CancellationToken::new();
                 for cleanup in statements.iter().skip(cleanup_from.max(index + 1)) {
-                    if let Err(reset) = conn.run(
-                        &cleanup.sql,
-                        &[],
-                        &CommandOptions::default(),
-                        &CancellationToken::none(),
-                    ) {
+                    if let Err(reset) = conn.run(&cleanup.sql, &[], &cleanup_options, &fresh) {
                         tracing::warn!("switching the plan mode off failed: {reset}");
                     }
                 }

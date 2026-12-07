@@ -82,32 +82,28 @@ pub(super) fn strategy(layout: ExplorerLayout) -> &'static dyn LayoutStrategy {
 }
 
 /// A connection as the layouts list it: open sessions that were never saved first, then the
-/// saved connections (with their folder).
-struct Entry {
-    descriptor: ConnectionDescriptor,
-    session: Option<Arc<Session>>,
+/// saved connections (with their folder). Borrowed from the session list and the saved list the
+/// layout holds for the frame: nothing is cloned per frame.
+struct Entry<'a> {
+    descriptor: &'a ConnectionDescriptor,
+    session: Option<&'a Arc<Session>>,
     /// The folder of a saved connection (`""` for none); `None` for an unsaved session.
     folder: Option<String>,
 }
 
-fn entries(state: &AppState, sessions: &[Arc<Session>]) -> Vec<Entry> {
+fn entries<'a>(saved: &'a [ConnectionDescriptor], sessions: &'a [Arc<Session>]) -> Vec<Entry<'a>> {
     let mut out: Vec<Entry> = sessions
         .iter()
-        .filter(|s| {
-            !state
-                .saved_connections
-                .iter()
-                .any(|d| d.id == s.descriptor().id)
-        })
+        .filter(|s| !saved.iter().any(|d| d.id == s.descriptor().id))
         .map(|s| Entry {
-            descriptor: s.descriptor().clone(),
-            session: Some(s.clone()),
+            descriptor: s.descriptor(),
+            session: Some(s),
             folder: None,
         })
         .collect();
-    out.extend(state.saved_connections.iter().map(|d| Entry {
-        descriptor: d.clone(),
-        session: sessions.iter().find(|s| s.descriptor().id == d.id).cloned(),
+    out.extend(saved.iter().map(|d| Entry {
+        descriptor: d,
+        session: sessions.iter().find(|s| s.descriptor().id == d.id),
         folder: Some(gogosql_abstractions::connection_options::connection_folder(d).join("/")),
     }));
     out
@@ -186,7 +182,7 @@ fn connection_row(
         Vec2::new(ui.available_width().max(200.0), height),
         Sense::click_and_drag(),
     );
-    let name = crate::workspace::connection_name(&entry.descriptor);
+    let name = crate::workspace::connection_name(entry.descriptor);
     crate::widgets::tree_item(&response, &name);
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -239,7 +235,7 @@ fn connection_row(
         let mut color = p.foreground;
         if !crate::workspace::prefs::high_contrast()
             && let Some([r, g, b]) =
-                gogosql_abstractions::connection_options::connection_color(&entry.descriptor)
+                gogosql_abstractions::connection_options::connection_color(entry.descriptor)
         {
             color = theme::rgb([r, g, b]);
         }
@@ -279,15 +275,15 @@ fn connection_row(
                     tool.expanded_connections.insert(id);
                 }
             }
-            None => connect(tool, state, &entry.descriptor),
+            None => connect(tool, state, entry.descriptor),
         }
     }
     response.context_menu(|ui| {
         connection_menu(
             ui,
             state,
-            &entry.descriptor,
-            &entry.session,
+            entry.descriptor,
+            entry.session,
             entry.folder.is_some(),
             &mut tool.layout_view.folder_edit,
         );
@@ -302,8 +298,8 @@ fn connection_row(
         &response,
         state,
         crate::admin::transfer::DropTarget {
-            descriptor: &entry.descriptor,
-            session: entry.session.as_ref(),
+            descriptor: entry.descriptor,
+            session: entry.session,
             schema: None,
         },
     );
@@ -449,7 +445,8 @@ impl LayoutStrategy for Unified {
         if let Some(s) = &current {
             tool.found_panel(ui, state, s);
         }
-        let list = entries(state, sessions);
+        let saved = state.saved_connections.clone();
+        let list = entries(&saved, sessions);
         let mut folders: BTreeSet<String> = tool
             .prefs
             .as_ref()
@@ -517,35 +514,25 @@ fn folder_menu(
     folder: &str,
     inside: &[&Entry],
 ) {
-    let descriptors: Vec<_> = inside.iter().map(|e| e.descriptor.clone()).collect();
+    let descriptors: Vec<_> = inside.iter().map(|e| e.descriptor).collect();
     crate::tools::connections::folder_query_entry(ui, state, &descriptors);
     ui.separator();
-    let editing = tool
-        .layout_view
-        .renaming
-        .get_or_insert_with(|| (folder.to_string(), folder.to_string()));
-    ui.label(t("Connections_RenameFolder"));
-    crate::widgets::name_field(
-        ui.text_edit_singleline(&mut editing.1),
-        &t("Connections_RenameFolder"),
-    );
-    if ui.button(t("Common_Ok")).clicked() {
-        if let Some((from, to)) = tool.layout_view.renaming.take() {
-            let to = to.trim().trim_matches('/').to_string();
-            if !to.is_empty() && to != from {
-                if let Some(prefs) = tool.prefs.as_mut() {
-                    for f in prefs.folders.iter_mut().filter(|f| **f == from) {
-                        f.clone_from(&to);
-                    }
-                    prefs.save(state);
+    if let Some((from, to)) =
+        crate::tools::connections::rename_folder_entry(ui, &mut tool.layout_view.renaming, folder)
+    {
+        let to = to.trim().trim_matches('/').to_string();
+        if !to.is_empty() && to != from {
+            if let Some(prefs) = tool.prefs.as_mut() {
+                for f in prefs.folders.iter_mut().filter(|f| **f == from) {
+                    f.clone_from(&to);
                 }
-                if tool.layout_view.collapsed_folders.remove(&from) {
-                    tool.layout_view.collapsed_folders.insert(to.clone());
-                }
-                state.send(wb(W::RenameFolder { from, to }));
+                prefs.save(state);
             }
+            if tool.layout_view.collapsed_folders.remove(&from) {
+                tool.layout_view.collapsed_folders.insert(to.clone());
+            }
+            state.send(wb(W::RenameFolder { from, to }));
         }
-        ui.close();
     }
     ui.separator();
     if ui
@@ -586,7 +573,8 @@ impl LayoutStrategy for Grouped {
         if let Some(s) = &current {
             tool.found_panel(ui, state, s);
         }
-        let list = entries(state, sessions);
+        let saved = state.saved_connections.clone();
+        let list = entries(&saved, sessions);
         egui::ScrollArea::both()
             .id_salt("explorer_grouped")
             .auto_shrink([false, false])
@@ -641,7 +629,8 @@ impl LayoutStrategy for Selector {
         sessions: &[Arc<Session>],
     ) {
         let current = current_session(state, sessions);
-        let list = entries(state, sessions);
+        let saved = state.saved_connections.clone();
+        let list = entries(&saved, sessions);
         toolbar(tool, ui, state, current.as_ref(), |tool, ui, state| {
             let label = current
                 .as_ref()
@@ -664,7 +653,7 @@ impl LayoutStrategy for Selector {
                         };
                         let text = RichText::new(format!(
                             "●  {}",
-                            crate::workspace::connection_name(&entry.descriptor)
+                            crate::workspace::connection_name(entry.descriptor)
                         ))
                         .color(if entry.session.is_some() {
                             p.foreground
@@ -680,7 +669,7 @@ impl LayoutStrategy for Selector {
                         if r.clicked() {
                             match &entry.session {
                                 Some(s) => state.explorer_session = Some(s.id()),
-                                None => connect(tool, state, &entry.descriptor),
+                                None => connect(tool, state, entry.descriptor),
                             }
                         }
                     }
@@ -703,7 +692,8 @@ impl LayoutStrategy for Tabs {
     ) {
         let p = Palette::of(ui.ctx());
         let current = current_session(state, sessions);
-        let list = entries(state, sessions);
+        let saved = state.saved_connections.clone();
+        let list = entries(&saved, sessions);
         egui::Frame::new()
             .fill(p.chrome)
             .inner_margin(egui::Margin::symmetric(6, 4))
@@ -737,9 +727,9 @@ impl LayoutStrategy for Tabs {
                     }
                     ui.menu_button(icons::PLUS, |ui| {
                         for entry in list.iter().filter(|e| e.session.is_none()) {
-                            let name = crate::workspace::connection_name(&entry.descriptor);
+                            let name = crate::workspace::connection_name(entry.descriptor);
                             if ui.button(format!("{}  {name}", icons::CONNECT)).clicked() {
-                                connect(tool, state, &entry.descriptor);
+                                connect(tool, state, entry.descriptor);
                                 ui.close();
                             }
                         }
@@ -911,7 +901,8 @@ impl LayoutStrategy for Columns {
         let current = current_session(state, sessions);
         toolbar(tool, ui, state, current.as_ref(), |_, _, _| {});
         tool.filter_bar(ui, state, None);
-        let list = entries(state, sessions);
+        let saved = state.saved_connections.clone();
+        let list = entries(&saved, sessions);
         let session_id = current.as_ref().map(|s| s.id());
         if tool.layout_view.columns_session != session_id {
             tool.layout_view.columns.clear();
@@ -995,7 +986,7 @@ impl LayoutStrategy for Columns {
                                 .session
                                 .as_ref()
                                 .is_some_and(|s| Some(s.id()) == session_id);
-                            let name = crate::workspace::connection_name(&entry.descriptor);
+                            let name = crate::workspace::connection_name(entry.descriptor);
                             let dot = if entry.session.is_some() {
                                 p.success
                             } else {
@@ -1012,8 +1003,8 @@ impl LayoutStrategy for Columns {
                                 connection_menu(
                                     ui,
                                     state,
-                                    &entry.descriptor,
-                                    &entry.session,
+                                    entry.descriptor,
+                                    entry.session,
                                     entry.folder.is_some(),
                                     &mut layout_view.folder_edit,
                                 );

@@ -3,73 +3,203 @@
 //! filter), plus a script run before and one after. The cart is kept between launches and can be
 //! saved to (and opened from) a file. Its actions: write one deployment script, copy everything
 //! to a connection, or compare the tables with a connection's.
+//!
+//! The cart is edited in place; every file it touches is read and written off the UI thread
+//! (the kept cart through the stores' background writer, after typing pauses).
 
 use crate::commands::{AppCommand, EditorRequest};
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::icons;
+use crate::results::file_io::error_text;
 use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
 use crate::theme::Palette;
 use crate::widgets::{self, IconButton};
+use crate::workspace::safety::{self, Operation};
+use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, CancellationToken, GgsError, GgsResult,
-    MetadataNode, MetadataNodeKind, ScriptKind,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, CancellationToken, ErrorDetail, GgsError,
+    GgsResult, MetadataNode, MetadataNodeKind, ScriptKind,
 };
 use gogosql_data::Session;
 use gogosql_data::admin::Engine;
 use gogosql_persistence::scheduler::{Cart, CartItem};
-use parking_lot::Mutex;
-use std::sync::{Arc, LazyLock};
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-static CART: LazyLock<Mutex<Option<Cart>>> = LazyLock::new(Default::default);
+/// How long the cart waits after the last change before it is written.
+const SAVE_PAUSE: Duration = Duration::from_millis(800);
 
-fn with_cart<R>(state: &AppState, f: impl FnOnce(&mut Cart) -> R) -> R {
-    let mut guard = CART.lock();
-    let cart = guard.get_or_insert_with(|| {
-        Cart::load_from(&Cart::default_path(&state.paths)).unwrap_or_default()
-    });
-    f(cart)
+/// The rows read per batch while a deployment script is written.
+const SCRIPT_BATCH: usize = 1000;
+
+/// The cart kept between launches, shared by the explorer ("Add to cart") and the panel: held
+/// by the application state (`AppState::cart`).
+#[derive(Default)]
+pub struct Slot {
+    cart: Cart,
+    /// The kept cart was read (or found missing).
+    loaded: bool,
+    loader: Option<Pending<Cart>>,
+    /// When the cart last changed without being written yet.
+    dirty_since: Option<Instant>,
 }
 
-fn persist(state: &AppState, cart: &Cart) {
-    if let Err(error) = cart.save_to(&Cart::default_path(&state.paths)) {
-        tracing::warn!(target: "gogosql_ui", "The deployment cart could not be kept: {error}");
+impl Slot {
+    /// Starts reading the kept cart in the background (once), and takes it in when read; items
+    /// added meanwhile are kept.
+    fn poll_load(&mut self, state: &AppState) {
+        if self.loaded {
+            return;
+        }
+        if self.loader.is_none() {
+            let path = Cart::default_path(&state.paths);
+            let task = BackgroundTaskDescriptor::new("Cart_Loading")
+                .category(BackgroundTaskCategory::General)
+                .not_cancellable();
+            self.loader = Some(state.spawn(task, move |_, _| {
+                if path.exists() {
+                    Cart::load_from(&path)
+                } else {
+                    Ok(Cart::default())
+                }
+            }));
+        }
+        if let Some(outcome) = take_finished(&mut self.loader) {
+            self.loaded = true;
+            if let Ok(mut kept) = outcome {
+                for item in self.cart.items.drain(..) {
+                    if !contains(&kept, &item) {
+                        kept.items.push(item);
+                    }
+                }
+                self.cart = kept;
+            }
+        }
     }
+
+    fn changed(&mut self) {
+        self.dirty_since.get_or_insert_with(Instant::now);
+    }
+
+    /// Writes the cart through the background writer once typing paused.
+    fn flush(&mut self, state: &AppState, force: bool) {
+        // Never over the kept cart before it was read.
+        if !self.loaded {
+            return;
+        }
+        let Some(since) = self.dirty_since else {
+            return;
+        };
+        if !force && since.elapsed() < SAVE_PAUSE {
+            return;
+        }
+        self.dirty_since = None;
+        let cart = self.cart.clone();
+        let path = Cart::default_path(&state.paths);
+        state
+            .stores
+            .write_file("deployment cart", move || cart.save_to(&path));
+    }
+}
+
+fn contains(cart: &Cart, item: &CartItem) -> bool {
+    cart.items
+        .iter()
+        .any(|i| i.connection_id == item.connection_id && i.node.id == item.node.id)
+}
+
+/// Once per frame: takes in the kept cart when its read finished and writes the cart once
+/// typing paused, whether or not the panel is shown (an object added from the explorer is kept
+/// even if the panel never opens).
+pub fn tick(state: &AppState) {
+    let mut slot = state.cart.lock();
+    if slot.loader.is_some() {
+        slot.poll_load(state);
+    }
+    slot.flush(state, false);
+}
+
+/// At quit: a change still waiting for the typing pause is written now.
+pub fn flush_now(state: &AppState) {
+    state.cart.lock().flush(state, true);
 }
 
 /// Puts an object in the cart (once).
 pub fn add(state: &AppState, session: &Session, node: &MetadataNode) {
-    with_cart(state, |cart| {
-        let connection_id = session.descriptor().id;
-        if cart
-            .items
-            .iter()
-            .any(|i| i.connection_id == connection_id && i.node.id == node.id)
-        {
-            return;
-        }
-        cart.items.push(CartItem {
-            connection_id,
-            connection_name: session.descriptor().display_name.clone(),
-            node: node.clone(),
-            include_ddl: true,
-            include_data: false,
-            filter: String::new(),
-        });
-        persist(state, cart);
-    });
+    let mut slot = state.cart.lock();
+    slot.poll_load(state);
+    let item = CartItem {
+        connection_id: session.descriptor().id,
+        connection_name: session.descriptor().display_name.clone(),
+        node: node.clone(),
+        include_ddl: true,
+        include_data: false,
+        filter: String::new(),
+    };
+    if contains(&slot.cart, &item) {
+        return;
+    }
+    slot.cart.items.push(item);
+    slot.changed();
+    slot.flush(state, true);
+}
+
+/// What an action of the cart produced.
+enum Outcome {
+    /// Lines for the result log.
+    Log(String),
+    /// A short script (the comparison), opened in an editor on request.
+    Script(String),
+    /// The deployment script, written to a temporary file (it may hold whole tables).
+    ScriptFile { path: PathBuf, bytes: u64 },
+    /// A cart file read: it replaces the cart.
+    Opened(Box<Cart>, PathBuf),
 }
 
 #[derive(Default)]
 pub struct CartTool {
-    working: Option<Pending<String>>,
+    working: Option<Pending<Outcome>>,
     log: Vec<String>,
-    /// The last script written (deployment or migration), for "open in editor".
+    /// The last comparison script, for "open in editor".
     script: Option<String>,
+    /// The last deployment script file, removed when replaced or when the panel goes.
+    script_file: Option<(PathBuf, u64)>,
+    /// The deployment script being read back to open it in an editor.
+    reading: Option<Pending<String>>,
+    /// The deployment script being copied where the user chose.
+    copying: Option<Pending<PathBuf>>,
     target: Option<uuid::Uuid>,
     dialog: Option<PendingDialog>,
+}
+
+impl Drop for CartTool {
+    fn drop(&mut self) {
+        if let Some((path, _)) = self.script_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn not_open(item: &CartItem) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Cart_ErrorNotOpen")
+            .code("GGS-CART-0001")
+            .arg(&item.node.name)
+            .arg(&item.connection_name),
+    )
+}
+
+fn read_only(target: &Session) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Cart_ErrorReadOnly")
+            .code("GGS-CART-0002")
+            .arg(&target.descriptor().display_name),
+    )
 }
 
 fn session_for(sessions: &[Arc<Session>], item: &CartItem) -> GgsResult<Arc<Session>> {
@@ -77,12 +207,7 @@ fn session_for(sessions: &[Arc<Session>], item: &CartItem) -> GgsResult<Arc<Sess
         .iter()
         .find(|s| s.descriptor().id == item.connection_id)
         .cloned()
-        .ok_or_else(|| {
-            GgsError::other(format!(
-                "{}: the connection {} is not open.",
-                item.node.name, item.connection_name
-            ))
-        })
+        .ok_or_else(|| not_open(item))
 }
 
 fn qualified(session: &Session, node: &MetadataNode) -> String {
@@ -102,48 +227,117 @@ fn select_rows(session: &Session, item: &CartItem) -> String {
     sql
 }
 
-/// One script for the whole cart, written in each object's own dialect.
-fn deployment_script(sessions: &[Arc<Session>], cart: &Cart) -> GgsResult<String> {
-    let mut out = Vec::new();
+/// One script for the whole cart, written in each object's own dialect to `out`. Rows are read
+/// a batch at a time and written as they come, so no table is ever held in memory whole; the
+/// token stops it between (and inside) batches.
+fn deployment_script(
+    sessions: &[Arc<Session>],
+    cart: &Cart,
+    out: &mut dyn std::io::Write,
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
+    let mut first = true;
+    let mut part = |out: &mut dyn std::io::Write, text: &str| -> GgsResult<()> {
+        if !first {
+            out.write_all(b"\n\n")?;
+        }
+        first = false;
+        out.write_all(text.as_bytes())?;
+        Ok(())
+    };
     if !cart.pre_script.trim().is_empty() {
-        out.push(format!("-- Pre-deployment\n{}", cart.pre_script.trim()));
+        part(
+            out,
+            &format!("-- Pre-deployment\n{}", cart.pre_script.trim()),
+        )?;
     }
     for item in &cart.items {
+        cancel.check()?;
         let session = session_for(sessions, item)?;
         let dialect = session.dialect();
-        let mut part = format!("-- {} ({})", item.node.name, item.connection_name);
+        part(
+            out,
+            &format!("-- {} ({})", item.node.name, item.connection_name),
+        )?;
         if item.include_ddl
             && let Some(ddl) = session.script(&item.node, ScriptKind::Create)?
         {
-            part.push('\n');
-            part.push_str(ddl.trim());
+            out.write_all(b"\n")?;
+            out.write_all(ddl.trim().as_bytes())?;
         }
         if item.include_data && item.node.is_relation() {
-            let (columns, rows) =
-                session.with_connection(|c| c.query(&select_rows(&session, item), &[]))?;
-            let list = columns
-                .iter()
-                .map(|c| dialect.quote_identifier(&c.name))
-                .collect::<Vec<_>>()
-                .join(", ");
             let table = qualified(&session, &item.node);
-            for row in rows {
-                let values = row
-                    .iter()
-                    .map(|v| dialect.format_literal(v))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                part.push_str(&format!(
-                    "\nINSERT INTO {table} ({list}) VALUES ({values});"
-                ));
-            }
+            let sql = select_rows(&session, item);
+            let mut list: Option<String> = None;
+            let mut line = String::new();
+            session.with_connection_cancellable(cancel, |c| {
+                c.stream_rows(
+                    &sql,
+                    &[],
+                    &gogosql_data::CommandOptions::default(),
+                    SCRIPT_BATCH,
+                    cancel,
+                    &mut |columns, rows| {
+                        cancel.check()?;
+                        let list = list.get_or_insert_with(|| {
+                            columns
+                                .iter()
+                                .map(|c| dialect.quote_identifier(&c.name))
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        });
+                        for row in rows {
+                            line.clear();
+                            line.push_str("\nINSERT INTO ");
+                            line.push_str(&table);
+                            line.push_str(" (");
+                            line.push_str(list);
+                            line.push_str(") VALUES (");
+                            for (i, v) in row.iter().enumerate() {
+                                if i > 0 {
+                                    line.push_str(", ");
+                                }
+                                line.push_str(&dialect.format_literal(v));
+                            }
+                            line.push_str(");");
+                            out.write_all(line.as_bytes())?;
+                        }
+                        Ok(())
+                    },
+                )
+            })?;
         }
-        out.push(part);
     }
     if !cart.post_script.trim().is_empty() {
-        out.push(format!("-- Post-deployment\n{}", cart.post_script.trim()));
+        part(
+            out,
+            &format!("-- Post-deployment\n{}", cart.post_script.trim()),
+        )?;
     }
-    Ok(out.join("\n\n") + "\n")
+    out.write_all(b"\n")?;
+    Ok(())
+}
+
+/// Writes the deployment script to a new temporary file.
+fn script_file(
+    sessions: &[Arc<Session>],
+    cart: &Cart,
+    cancel: &CancellationToken,
+) -> GgsResult<Outcome> {
+    let path = std::env::temp_dir().join(format!("gogosql-cart-{}.sql", uuid::Uuid::new_v4()));
+    let written = (|| -> GgsResult<u64> {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&path)?);
+        deployment_script(sessions, cart, &mut out, cancel)?;
+        out.flush()?;
+        Ok(std::fs::metadata(&path)?.len())
+    })();
+    match written {
+        Ok(bytes) => Ok(Outcome::ScriptFile { path, bytes }),
+        Err(error) => {
+            let _ = std::fs::remove_file(&path);
+            Err(error)
+        }
+    }
 }
 
 fn run_script(target: &Session, sql: &str, log: &mut Vec<String>) -> GgsResult<()> {
@@ -154,6 +348,18 @@ fn run_script(target: &Session, sql: &str, log: &mut Vec<String>) -> GgsResult<(
     Ok(())
 }
 
+/// What "Copy to" does to the target: the safety rules of the target decide on it.
+fn copy_operation(cart: &Cart) -> Operation {
+    Operation {
+        structure: cart.items.iter().any(|i| i.include_ddl),
+        import: cart
+            .items
+            .iter()
+            .any(|i| i.include_data && i.node.is_relation()),
+        scripts: !cart.pre_script.trim().is_empty() || !cart.post_script.trim().is_empty(),
+    }
+}
+
 /// Copies every object of the cart to `target`: tables through the cross-engine copier (types
 /// translated), other objects through their own DDL.
 fn copy_to(
@@ -161,9 +367,9 @@ fn copy_to(
     cart: &Cart,
     target: &Session,
     cancel: &CancellationToken,
-) -> GgsResult<String> {
+) -> GgsResult<Outcome> {
     if target.descriptor().is_read_only {
-        return Err(GgsError::other("The target connection is read-only."));
+        return Err(read_only(target));
     }
     let mut log = Vec::new();
     if !cart.pre_script.trim().is_empty() {
@@ -171,10 +377,11 @@ fn copy_to(
     }
     let te = Engine::of(&target.provider().id());
     for item in &cart.items {
+        cancel.check()?;
         let source = session_for(sessions, item)?;
         if item.node.kind == MetadataNodeKind::Table {
             let Some(def) = source.table_definition(&item.node)? else {
-                log.push(format!("✗ {}: no definition", item.node.name));
+                log.push(tf("Cart_LogNoDefinition", &[&item.node.name]));
                 continue;
             };
             let se = Engine::of(&source.provider().id());
@@ -198,19 +405,16 @@ fn copy_to(
                     cancel,
                     &mut |_| {},
                 )?;
-                log.push(format!("✓ {}: {rows} row(s)", item.node.name));
+                log.push(tf("Cart_LogRows", &[&item.node.name, &rows]));
             } else if item.include_ddl {
                 for sql in gogosql_transfer::db_copy::prepare_statements(target, &map, mode) {
                     target.with_connection(|c| c.execute(&sql, &[]))?;
                 }
-                log.push(format!("✓ {}: created", item.node.name));
+                log.push(tf("Cart_LogCreated", &[&item.node.name]));
             }
         } else if item.include_ddl {
             if source.provider().id() != target.provider().id() {
-                log.push(format!(
-                    "✗ {}: only tables move between engines",
-                    item.node.name
-                ));
+                log.push(tf("Cart_LogCrossEngine", &[&item.node.name]));
                 continue;
             }
             if let Some(ddl) = source.script(&item.node, ScriptKind::Create)? {
@@ -223,11 +427,11 @@ fn copy_to(
     if !cart.post_script.trim().is_empty() {
         run_script(target, &cart.post_script, &mut log)?;
     }
-    Ok(log.join("\n"))
+    Ok(Outcome::Log(log.join("\n")))
 }
 
 /// The statements that would bring `target`'s tables in line with the cart's.
-fn compare_with(sessions: &[Arc<Session>], cart: &Cart, target: &Session) -> GgsResult<String> {
+fn compare_with(sessions: &[Arc<Session>], cart: &Cart, target: &Session) -> GgsResult<Outcome> {
     let td = target.dialect();
     let te = Engine::of(&target.provider().id());
     let mut out = Vec::new();
@@ -285,7 +489,17 @@ fn compare_with(sessions: &[Arc<Session>], cart: &Cart, target: &Session) -> Ggs
             }
         }
     }
-    Ok(out.join("\n") + "\n")
+    Ok(Outcome::Script(out.join("\n") + "\n"))
+}
+
+/// The approval key of a copy of the cart to a session: one confirmation lets that copy through
+/// once, and only to that session.
+fn copy_key(target: &Session) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "cart-copy".hash(&mut h);
+    target.id().hash(&mut h);
+    h.finish()
 }
 
 impl CartTool {
@@ -293,26 +507,100 @@ impl CartTool {
         &mut self,
         state: &AppState,
         title: &str,
-        work: impl FnOnce(&CancellationToken) -> GgsResult<String> + Send + 'static,
+        work: impl FnOnce(&CancellationToken) -> GgsResult<Outcome> + Send + 'static,
     ) {
         let descriptor = BackgroundTaskDescriptor::new(title).category(BackgroundTaskCategory::Ddl);
         self.log.clear();
         self.script = None;
+        if let Some((path, _)) = self.script_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
         self.working = Some(state.spawn(descriptor, move |_, cancel| work(cancel)));
     }
 
-    pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
-        let p = Palette::of(ui.ctx());
+    /// "Copy to" (the command the button and the confirmation send): the target's safety rules
+    /// apply as to every other write, then the copy starts.
+    pub fn copy_to_session(&mut self, state: &mut AppState, target: uuid::Uuid) {
+        if self.working.is_some() {
+            return;
+        }
+        let Some(target) = state.find_session(target) else {
+            return;
+        };
+        let (cart, operation) = {
+            let mut slot = state.cart.lock();
+            slot.poll_load(state);
+            if slot.cart.items.is_empty() {
+                return;
+            }
+            let operation = copy_operation(&slot.cart);
+            (slot.cart.clone(), operation)
+        };
+        let descriptor = target.descriptor();
+        let message = tf(
+            "Cart_ConfirmCopy",
+            &[
+                &cart.items.len(),
+                &crate::workspace::connection_name(descriptor),
+                &t(descriptor.environment.key()),
+            ],
+        );
+        if !safety::approve_operation(
+            state,
+            &target,
+            operation,
+            copy_key(&target),
+            message,
+            wb(W::CartCopyTo(target.id())),
+        ) {
+            return;
+        }
+        let sessions = state.sessions();
+        self.start(state, "Cart_CopyTo", move |cancel| {
+            copy_to(&sessions, &cart, &target, cancel)
+        });
+    }
+
+    fn poll(&mut self, state: &mut AppState) {
         if let Some(outcome) = take_finished(&mut self.working) {
             match outcome {
-                Ok(text) => {
-                    if text.starts_with("--") {
-                        self.script = Some(text.clone());
-                    }
+                Ok(Outcome::Log(text)) => {
                     self.log = text.lines().map(str::to_string).take(400).collect();
                 }
-                Err(error) => self.log = vec![format!("✗ {error}")],
+                Ok(Outcome::Script(text)) => {
+                    self.log = text.lines().map(str::to_string).take(400).collect();
+                    self.script = Some(text);
+                }
+                Ok(Outcome::Opened(cart, from)) => {
+                    let mut slot = state.cart.lock();
+                    slot.cart = *cart;
+                    slot.loaded = true;
+                    slot.loader = None;
+                    slot.changed();
+                    self.log = vec![format!("✓ {}", from.display())];
+                }
+                Ok(Outcome::ScriptFile { path, bytes }) => {
+                    self.log = vec![tf("Cart_ScriptWritten", &[&format_bytes(bytes)])];
+                    self.script_file = Some((path, bytes));
+                }
+                Err(error) => self.log = vec![format!("✗ {}", error_text(&error))],
             }
+        }
+        if let Some(outcome) = take_finished(&mut self.reading) {
+            match outcome {
+                Ok(sql) => state.send(AppCommand::NewQuery(EditorRequest {
+                    sql: Some(sql),
+                    title: Some(t("Panel_Cart")),
+                    ..Default::default()
+                })),
+                Err(error) => self.log = vec![format!("✗ {}", error_text(&error))],
+            }
+        }
+        if let Some(outcome) = take_finished(&mut self.copying) {
+            self.log = vec![match outcome {
+                Ok(path) => format!("✓ {}", path.display()),
+                Err(error) => format!("✗ {}", error_text(&error)),
+            }];
         }
         if let Some(dialog) = &self.dialog
             && let Some(answer) = dialog.poll()
@@ -320,34 +608,69 @@ impl CartTool {
             let purpose = dialog.purpose.clone();
             self.dialog = None;
             if let Some(path) = answer {
-                match purpose {
-                    DialogPurpose::Other(tag) if tag == "cart-open" => match Cart::load_from(&path)
-                    {
-                        Ok(cart) => with_cart(state, |c| {
-                            *c = cart;
-                            persist(state, c);
-                        }),
-                        Err(e) => self.log = vec![format!("✗ {e}")],
-                    },
-                    DialogPurpose::Other(tag) if tag == "cart-save" => {
-                        let cart = with_cart(state, |c| c.clone());
-                        match cart.save_to(&path) {
-                            Ok(()) => self.log = vec![format!("✓ {}", path.display())],
-                            Err(e) => self.log = vec![format!("✗ {e}")],
-                        }
-                    }
-                    _ => {}
-                }
+                self.answer(state, purpose, path);
             }
         }
-        if self.working.is_some() {
+    }
+
+    /// A file dialog of the panel was answered: the file is read or written in the background.
+    fn answer(&mut self, state: &AppState, purpose: DialogPurpose, path: PathBuf) {
+        let DialogPurpose::Other(tag) = purpose else {
+            return;
+        };
+        let task = |key: &str| {
+            BackgroundTaskDescriptor::new(key)
+                .category(BackgroundTaskCategory::General)
+                .args(&[&path.display()])
+        };
+        match tag.as_str() {
+            "cart-open" => {
+                let from = path.clone();
+                self.working = Some(state.spawn(task("Cart_Open"), move |_, _| {
+                    Ok(Outcome::Opened(Box::new(Cart::load_from(&from)?), from))
+                }));
+            }
+            "cart-save" => {
+                let cart = state.cart.lock().cart.clone();
+                let to = path.clone();
+                self.working = Some(state.spawn(task("Cart_Save"), move |_, _| {
+                    cart.save_to(&to)?;
+                    Ok(Outcome::Log(format!("✓ {}", to.display())))
+                }));
+            }
+            "cart-script" => {
+                if let Some((from, _)) = self.script_file.clone() {
+                    self.copying = Some(state.spawn(task("Cart_SaveScript"), move |_, _| {
+                        std::fs::copy(&from, &path)?;
+                        Ok(path)
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        self.poll(state);
+        let busy = self.working.is_some() || self.reading.is_some() || self.copying.is_some();
+        if busy {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // Edited in place: the cart is neither cloned nor compared per frame.
+        // Held through the frame; the handle is cloned so the state stays free for commands.
+        let shared = state.cart.clone();
+        let mut slot = shared.lock();
+        slot.poll_load(state);
+        if !slot.loaded {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            ui.spinner();
+            return;
+        }
+        let mut changed = false;
         let sessions = state.sessions();
-        let mut cart = with_cart(state, |c| c.clone());
-        let before = cart.clone();
-        let busy = self.working.is_some();
 
         widgets::toolbar(ui, |ui| {
             if ui
@@ -378,11 +701,13 @@ impl CartTool {
             if ui
                 .add(IconButton::new(icons::CLEAR, t("Cart_Clear")))
                 .clicked()
+                && !slot.cart.items.is_empty()
             {
-                cart.items.clear();
+                slot.cart.items.clear();
+                changed = true;
             }
             widgets::toolbar_separator(ui);
-            let has = !cart.items.is_empty() && !busy;
+            let has = !slot.cart.items.is_empty() && !busy;
             if ui
                 .add_enabled(
                     has,
@@ -390,9 +715,9 @@ impl CartTool {
                 )
                 .clicked()
             {
-                let (s, c) = (sessions.clone(), cart.clone());
-                self.start(state, "Cart_ExportScript", move |_| {
-                    deployment_script(&s, &c)
+                let (s, c) = (sessions.clone(), slot.cart.clone());
+                self.start(state, "Cart_ExportScript", move |cancel| {
+                    script_file(&s, &c, cancel)
                 });
             }
         });
@@ -420,23 +745,21 @@ impl CartTool {
                 .iter()
                 .find(|s| Some(s.id()) == self.target)
                 .cloned();
-            let ok = target.is_some() && !cart.items.is_empty() && !busy;
+            let ok = target.is_some() && !slot.cart.items.is_empty() && !busy;
             if ui
                 .add_enabled(ok, egui::Button::new(t("Cart_CopyTo")))
                 .clicked()
-                && let Some(target) = target.clone()
+                && let Some(target) = &target
             {
-                let (s, c) = (sessions.clone(), cart.clone());
-                self.start(state, "Cart_CopyTo", move |cancel| {
-                    copy_to(&s, &c, &target, cancel)
-                });
+                // Through the command, so the safety rules of the target are checked first.
+                state.send(wb(W::CartCopyTo(target.id())));
             }
             if ui
                 .add_enabled(ok, egui::Button::new(t("Cart_Compare")))
                 .clicked()
                 && let Some(target) = target
             {
-                let (s, c) = (sessions.clone(), cart.clone());
+                let (s, c) = (sessions.clone(), slot.cart.clone());
                 self.start(state, "Cart_Compare", move |_| {
                     compare_with(&s, &c, &target)
                 });
@@ -452,6 +775,7 @@ impl CartTool {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(10, 6))
                     .show(ui, |ui| {
+                        let cart = &mut slot.cart;
                         if cart.items.is_empty() {
                             ui.label(RichText::new(t("Cart_Empty")).color(p.muted));
                         }
@@ -482,10 +806,13 @@ impl CartTool {
                             });
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
-                                ui.checkbox(&mut item.include_ddl, "DDL");
+                                changed |=
+                                    ui.checkbox(&mut item.include_ddl, t("Cart_Ddl")).changed();
                                 if item.node.is_relation() {
-                                    ui.checkbox(&mut item.include_data, t("Cart_Data"));
-                                    crate::widgets::name_field(
+                                    changed |= ui
+                                        .checkbox(&mut item.include_data, t("Cart_Data"))
+                                        .changed();
+                                    changed |= crate::widgets::name_field(
                                         ui.add_enabled(
                                             item.include_data,
                                             egui::TextEdit::singleline(&mut item.filter)
@@ -493,12 +820,14 @@ impl CartTool {
                                                 .desired_width(220.0),
                                         ),
                                         &t("Cart_FilterHint"),
-                                    );
+                                    )
+                                    .changed();
                                 }
                             });
                         }
                         if let Some(index) = removed {
                             cart.items.remove(index);
+                            changed = true;
                         }
                         ui.add_space(6.0);
                         for (label, text) in [
@@ -506,7 +835,7 @@ impl CartTool {
                             (t("Cart_PostScript"), &mut cart.post_script),
                         ] {
                             ui.label(RichText::new(label.as_str()).color(p.muted));
-                            crate::widgets::name_field(
+                            changed |= crate::widgets::name_field(
                                 ui.add(
                                     egui::TextEdit::multiline(text)
                                         .code_editor()
@@ -514,40 +843,120 @@ impl CartTool {
                                         .desired_width(f32::INFINITY),
                                 ),
                                 &label,
-                            );
+                            )
+                            .changed();
                         }
-                        if !self.log.is_empty() {
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(t("Cart_Result")).strong());
-                                if let Some(script) = &self.script
-                                    && ui.button(t("Query_OpenInEditor")).clicked()
-                                {
-                                    state.send(AppCommand::NewQuery(EditorRequest {
-                                        sql: Some(script.clone()),
-                                        title: Some(t("Panel_Cart")),
-                                        ..Default::default()
-                                    }));
-                                }
-                            });
-                            for line in &self.log {
-                                let color = if line.starts_with('✗') {
-                                    p.danger
-                                } else {
-                                    p.foreground
-                                };
-                                ui.label(RichText::new(line).monospace().size(11.5).color(color));
-                            }
-                        }
+                        self.result_ui(ui, state, p, busy);
                     });
             });
 
-        if cart != before {
-            with_cart(state, |c| {
-                *c = cart;
-                persist(state, c);
-            });
+        if changed {
+            slot.changed();
         }
-        let _ = tf;
+        if slot.dirty_since.is_some() {
+            ui.ctx().request_repaint_after(SAVE_PAUSE);
+        }
+        slot.flush(state, false);
+    }
+
+    fn result_ui(&mut self, ui: &mut Ui, state: &mut AppState, p: &Palette, busy: bool) {
+        if self.log.is_empty() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Cart_Result")).strong());
+            if let Some(script) = &self.script
+                && ui.button(t("Query_OpenInEditor")).clicked()
+            {
+                state.send(AppCommand::NewQuery(EditorRequest {
+                    sql: Some(script.clone()),
+                    title: Some(t("Panel_Cart")),
+                    ..Default::default()
+                }));
+            }
+            if let Some((path, bytes)) = &self.script_file {
+                // Within the editor's limit it opens in one; any size can be saved.
+                let fits = *bytes <= crate::script_files::MAX_SCRIPT_BYTES;
+                if ui
+                    .add_enabled(fits && !busy, egui::Button::new(t("Query_OpenInEditor")))
+                    .on_disabled_hover_text(t("Cart_ScriptTooLarge"))
+                    .clicked()
+                {
+                    let from = path.clone();
+                    let task = BackgroundTaskDescriptor::new("Cart_ReadingScript")
+                        .category(BackgroundTaskCategory::General);
+                    self.reading = Some(state.spawn(task, move |_, _| {
+                        Ok(crate::script_files::read_script(&from)?)
+                    }));
+                }
+                if ui
+                    .add_enabled(!busy, egui::Button::new(t("Cart_SaveScript")))
+                    .clicked()
+                    && self.dialog.is_none()
+                {
+                    self.dialog = Some(file_dialogs::save_file(
+                        ui.ctx(),
+                        DialogPurpose::Other("cart-script".into()),
+                        t("Cart_SaveScript"),
+                        "deployment.sql".into(),
+                        vec![("SQL".into(), vec!["sql".into()])],
+                    ));
+                }
+            }
+        });
+        for line in &self.log {
+            let color = if line.starts_with('✗') {
+                p.danger
+            } else {
+                p.foreground
+            };
+            ui.label(RichText::new(line).monospace().size(11.5).color(color));
+        }
+    }
+}
+
+/// A size for the log: KB below a megabyte, MB above.
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{} KB", bytes.div_ceil(1024))
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(ddl: bool, data: bool, kind: MetadataNodeKind) -> CartItem {
+        CartItem {
+            connection_id: uuid::Uuid::nil(),
+            connection_name: "c".into(),
+            node: MetadataNode::new("t", "t", kind),
+            include_ddl: ddl,
+            include_data: data,
+            filter: String::new(),
+        }
+    }
+
+    #[test]
+    fn the_copy_declares_what_it_does_to_the_target() {
+        let mut cart = Cart {
+            items: vec![item(true, false, MetadataNodeKind::Table)],
+            ..Default::default()
+        };
+        assert_eq!(
+            copy_operation(&cart),
+            Operation {
+                structure: true,
+                import: false,
+                scripts: false
+            }
+        );
+        cart.items.push(item(false, true, MetadataNodeKind::Table));
+        cart.post_script = "UPDATE t SET a = 1;".into();
+        let op = copy_operation(&cart);
+        assert!(op.structure && op.import && op.scripts);
     }
 }

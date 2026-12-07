@@ -14,10 +14,10 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 | `editor/` | The SQL text editor widget: `code_editor` (TextEdit + gutter + find/replace + go to line + async completion), `highlight` (colouring from `gogosql_sql::tokenizer`), `text_ops` (pure, tested), `snippets`. |
 | `results/` | Results area: `ResultsPane` (tabs, pinning), `grid` (virtualised editable grid), `cards` (affected rows / schema change / messages / error), `plan`, `value_viewer`, `copy` (TSV/CSV/JSON/Markdown/INSERT). |
 | `tools/` | Dock tools: explorer, connections, properties, task center / notifications / messages (`activity`), query history. |
-| `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait; confirmation, connection editor, preferences, about, SQL preview. |
+| `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait (a barrier dialog, the lock screen, stays on top of any pushed after it); confirmation, connection editor, preferences, about, SQL preview. |
 | `shell/` | Window chrome: title bar + menus, status bar, toasts, resize handles. |
 | `phase2.rs` | Entry points of every phase-2 feature (currently an information toast). |
-| `stores.rs` | **Adapter** over `gogosql_persistence`, with one background writer thread for the query history, local history and work sessions. |
+| `stores.rs` | **Adapter** over `gogosql_persistence`, with one background writer thread for the query history, local history, work sessions and the interface's small files (deployment cart, explorer preferences, bookmarks, window placement). |
 | `script_files.rs` | Reading scripts within the editor's size limit and writing them atomically (both called from background tasks). |
 | `theme.rs`, `fonts.rs`, `icons.rs`, `widgets.rs` | Look: palette (light/dark), Inter + Cascadia Mono, Phosphor icons, shared widgets (`AccentButton`, `IconButton`, cards, toolbars, badges). |
 | `motion.rs` | Animation durations, easing and the "Reduce motion" switch; every animated widget goes through it. |
@@ -31,7 +31,7 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
   runs on a plain thread so it does not flood the Task Center.
 * **Views never act on each other.** They queue an `AppCommand`; `app.rs` dispatches the queue at
   the end of the frame. Confirmations carry the commands to run on "yes".
-* **Every visible string goes through `gogosql_localization`** (`i18n::t`, `tf`). New keys are added
+* **Every visible string goes through `gogosql_localization`** (`i18n::t`, `tf`; counts use plural placeholders in the strings, see the architecture document). New keys are added
   to all five resource files.
 * **Closing a document always goes through `AppCommand::CloseDocument`**, so the unsaved-work
   question is asked in one place; Quit counts every document with unsaved work.

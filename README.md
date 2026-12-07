@@ -61,9 +61,9 @@ The DuckDB C++ code is large: keep `CARGO_BUILD_JOBS=4` on machines with little 
 cargo test --workspace                 # unit and headless UI tests
 python gogosql-cmd.py it                      # only the areas your changes touch
 python gogosql-cmd.py it --plan               # what that would run, starting nothing
-python gogosql-cmd.py it oracle odbc          # only some engines: postgres mssql mysql oracle odbc
+python gogosql-cmd.py it oracle odbc          # only some engines: postgres mssql mysql oracle odbc postgres96
 python scripts/integration-tests.py           # everything, against real servers in containers
-python scripts/integration-tests.py postgres  # or only some engines: postgres mssql mysql oracle odbc
+python scripts/integration-tests.py postgres  # or only some engines: postgres mssql mysql oracle odbc postgres96
 python scripts/integration-tests.py --area cursor --area admin   # or only some areas
 ```
 
@@ -83,6 +83,21 @@ Each engine runs its own test file of `crates/gogosql-it/tests/` plus its tests 
 files: `prerequisites.rs` (the setup checks and one-click fixes of the administration views,
 area `connect`) runs `prerequisite_postgresql_*` on the PostgreSQL container and
 `prerequisite_oracle_*` on the Oracle one.
+
+Copies between engines (`crates/gogosql-it/tests/transfer_engines.rs`, area `transfer`) need two
+servers at once: each test is named `transfer_<source>_to_<target>_…`, and after the engines' own
+tests the script starts every server a test names (SQLite and DuckDB need none) together, runs
+it, and stops them (`CROSS_ENGINE_TEST_FILES` in `scripts/it_areas.py`). They copy a table with a
+wide set of column types (Oracle to PostgreSQL, SQL Server to PostgreSQL and DuckDB, PostgreSQL to
+MySQL and SQLite, MySQL to SQL Server) and check the target's column types and values.
+
+`postgres96` is an optional older server (image `postgres:9.6`, container
+`gogosql-it-postgres96`, port 55496) for the PostgreSQL provider's version-gated catalogue code:
+no `pg_sequence`, no identity or generated columns. Its tests (`crates/gogosql-it/tests/postgres96.rs`)
+connect, read the object tree, read a `serial` column in the table designer and script a table and
+a sequence with Script as CREATE, running the scripts back. It is not in the default run: it runs
+when named, or with `--changed` when the provider's `catalog.rs`, `ddl.rs` or `scripter.rs` (or its
+own test file) changes (`OLD_SERVER_ENGINES` in `scripts/it_areas.py`).
 
 The integration tests use podman, or docker when podman is missing (`CONTAINER_ENGINE` picks
 one). The Oracle tests need Instant Client: it is downloaded once on Linux and Windows; on macOS

@@ -111,6 +111,11 @@ pub struct ImportModel {
     pub upsert_keys: String,
     pub mappings: Vec<ColumnMappingRow>,
     pub available_targets: Vec<String>,
+    /// The target-column choices of the mapping grid ("" then every target column), built
+    /// with the mapping rather than for every row of every frame.
+    pub target_choices: Vec<String>,
+    /// The display names of `tables`, built when the tables arrive.
+    pub table_labels: Vec<String>,
     pub target_exists: bool,
     pub built_for: Option<MappingKey>,
     pub pending_columns: Vec<ImportedColumn>,
@@ -208,6 +213,65 @@ pub fn qualify_target(quote: impl Fn(&str) -> String, target: &str) -> String {
         .map(|p| quote(p))
         .collect::<Vec<_>>()
         .join(".")
+}
+
+/// Whether a path is a file, asked on a background thread and remembered per path: drawing a
+/// step never touches the filesystem, so a network path that does not answer cannot stall a
+/// frame. Until the answer arrives the path counts as a file; reading it then reports the
+/// failure.
+#[derive(Default)]
+struct FileProbe {
+    state: std::sync::Mutex<FileProbeState>,
+}
+
+#[derive(Default)]
+struct FileProbeState {
+    path: String,
+    answer: Option<bool>,
+    pending: Option<std::sync::mpsc::Receiver<bool>>,
+}
+
+impl FileProbe {
+    fn is_file(&self, path: &str) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.path != path {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let probed = std::path::PathBuf::from(path);
+            std::thread::spawn(move || {
+                let _ = tx.send(probed.is_file());
+            });
+            *state = FileProbeState {
+                path: path.to_string(),
+                answer: None,
+                pending: Some(rx),
+            };
+        }
+        if let Some(rx) = &state.pending
+            && let Ok(answer) = rx.try_recv()
+        {
+            state.answer = Some(answer);
+            state.pending = None;
+        }
+        state.answer.unwrap_or(true)
+    }
+
+    /// Whether an answer is still awaited (the dialog repaints until it arrives).
+    fn is_pending(&self) -> bool {
+        self.state
+            .lock()
+            .map(|s| s.pending.is_some())
+            .unwrap_or(false)
+    }
+}
+
+/// One part of a name as the user would type it for [`split_name`]: quoted when it holds a dot
+/// or a quote character, so `sales.2024` stays one name rather than two parts.
+pub fn typed_part(name: &str) -> String {
+    if name.contains(['.', '"', '`', '[', ']']) {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_string()
+    }
 }
 
 /// How many columns the preview lays out.
@@ -328,6 +392,7 @@ impl ImportModel {
             .into_iter()
             .filter(|n| n.kind == MetadataNodeKind::Table)
             .collect();
+        self.table_labels = self.tables.iter().map(table_display).collect();
         self.selected_table = None;
         self.tables_loading = false;
         if !wanted.is_empty() {
@@ -388,6 +453,9 @@ impl ImportModel {
         self.mappings.clear();
         self.target_exists = existing.is_some();
         self.available_targets = existing.map(|s| s.names()).unwrap_or_default();
+        self.target_choices = std::iter::once(String::new())
+            .chain(self.available_targets.iter().cloned())
+            .collect();
         let Some(schema) = self.schema.clone() else {
             return;
         };
@@ -482,18 +550,20 @@ impl ImportModel {
             .collect()
     }
 
+    /// The target columns more than one included mapping writes to, each once, case ignored.
+    /// Linear in the mappings, with no copy of them: it runs while the grid is drawn.
     pub fn duplicate_targets(&self) -> Vec<String> {
-        let included = self.included_mappings();
-        let mut seen: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut reported = std::collections::HashSet::new();
         let mut duplicates: Vec<String> = Vec::new();
-        for m in included {
-            let lower = m.target_column.to_lowercase();
-            if seen.contains(&lower) {
-                if !duplicates.iter().any(|d| d.to_lowercase() == lower) {
-                    duplicates.push(m.target_column);
-                }
-            } else {
-                seen.push(lower);
+        for m in &self.mappings {
+            let target = m.target_column.trim();
+            if !m.is_included || target.is_empty() {
+                continue;
+            }
+            let lower = target.to_lowercase();
+            if !seen.insert(lower.clone()) && reported.insert(lower) {
+                duplicates.push(target.to_string());
             }
         }
         duplicates
@@ -549,6 +619,13 @@ impl ImportModel {
                 })
                 .collect(),
             row_count,
+            upsert_keys: self.upsert_keys.trim().to_string(),
+            rejected_file: self.rejected_file.trim().to_string(),
+            relax: self.relax.iter().map(|k| format!("{k:?}")).collect(),
+            create_statement: self
+                .is_new_table
+                .then(|| self.create_statement.clone())
+                .flatten(),
             ..Default::default()
         })
     }
@@ -625,6 +702,10 @@ pub struct ImportWizard {
     restore: Option<Restore>,
     /// The table name typed while the tables were still being read.
     restore_target: Option<(bool, String)>,
+    /// The edited CREATE TABLE of a restored import, put back once its mapping is rebuilt.
+    restore_create: Option<String>,
+    /// Whether the chosen file exists, asked off the interface thread.
+    file_probe: FileProbe,
     done: bool,
     /// The CREATE TABLE being written for the summary's preview.
     ddl_preview: Option<Pending<String>>,
@@ -669,6 +750,8 @@ impl ImportWizard {
             dialog: None,
             restore: None,
             restore_target: None,
+            restore_create: None,
+            file_probe: FileProbe::default(),
             done: false,
             ddl_preview: None,
         };
@@ -687,7 +770,18 @@ impl ImportWizard {
     }
 
     /// The target as a node, for the engine's import hooks.
+    /// The target as a catalogue node: the chosen table's own node when it exists (its display
+    /// name, split on dots, mistook a dot inside a name for a schema separator), the typed name
+    /// split as typed for a new one.
     fn target_node(&self) -> MetadataNode {
+        if !self.model.is_new_table
+            && let Some(node) = self
+                .model
+                .selected_table
+                .and_then(|i| self.model.tables.get(i))
+        {
+            return node.clone();
+        }
         let mut parts = split_name(&self.model.target_table());
         let name = parts.pop().unwrap_or_default();
         let mut node = MetadataNode::new(name.clone(), name, MetadataNodeKind::Table);
@@ -757,6 +851,13 @@ impl ImportWizard {
         wizard.model.conflict_policy = entry.conflict_policy;
         wizard.model.error_policy = entry.error_policy;
         wizard.model.pending_columns = entry.columns.clone();
+        wizard.model.upsert_keys = entry.upsert_keys.clone();
+        wizard.model.rejected_file = entry.rejected_file.clone();
+        wizard.model.relax = gogosql_data::admin::RelaxKind::ALL
+            .into_iter()
+            .filter(|k| entry.relax.iter().any(|r| *r == format!("{k:?}")))
+            .collect();
+        wizard.restore_create = entry.create_statement.clone();
         wizard.restore_target = Some((entry.is_new_table, entry.target_table.clone()));
         if entry.is_new_table {
             wizard.model.is_new_table = true;
@@ -832,7 +933,7 @@ impl ImportWizard {
         match step {
             STEP_FILE => self
                 .model
-                .file_errors(|p| std::path::Path::new(p).is_file())
+                .file_errors(|p| self.file_probe.is_file(p))
                 .into_iter()
                 .map(t)
                 .collect(),
@@ -1057,6 +1158,9 @@ impl ImportWizard {
                 self.restore = None;
                 if self.model.mapping_errors().is_empty() {
                     self.nav.current = STEP_SUMMARY;
+                    if self.model.is_new_table && !self.model.target_exists {
+                        self.model.create_statement = self.restore_create.take();
+                    }
                 } else {
                     self.nav.current = STEP_MAPPING;
                     self.revealed = true;
@@ -1069,7 +1173,7 @@ impl ImportWizard {
     fn finished(&mut self, state: &mut AppState, result: ImportResult) {
         // Rejected rows are a warning rather than a success: an import that says "done" while
         // having discarded rows is the outcome users notice far too late.
-        let rejects = result.rejected.len();
+        let rejects = result.rejected_count;
         let notification = if rejects > 0 {
             Notification::new("Transfer_ImportDone", NotificationSeverity::Warning).message(
                 "Transfer_ImportSummaryWithRejects",
@@ -1178,8 +1282,7 @@ impl ImportWizard {
 
     fn file_step(&mut self, ui: &mut Ui, state: &AppState) {
         let errors = if self.revealed {
-            self.model
-                .file_errors(|p| std::path::Path::new(p).is_file())
+            self.model.file_errors(|p| self.file_probe.is_file(p))
         } else {
             Vec::new()
         };
@@ -1420,7 +1523,10 @@ impl ImportWizard {
                 widgets::hint(ui, t("Hint_Import_NewTable"));
             });
         } else {
-            let labels: Vec<String> = self.model.tables.iter().map(table_display).collect();
+            if self.model.table_labels.len() != self.model.tables.len() {
+                self.model.table_labels = self.model.tables.iter().map(table_display).collect();
+            }
+            let labels = &self.model.table_labels;
             let mut selected = self.model.selected_table;
             widgets::field(ui, t("Wizard_Import_ChooseTable"), None, |ui| {
                 let text = selected
@@ -1564,7 +1670,8 @@ impl ImportWizard {
         );
         ui.add_space(6.0);
         let duplicates = self.model.duplicate_targets();
-        let targets = self.model.available_targets.clone();
+        // Lent to the grid for the frame and put back: the rows are borrowed mutably meanwhile.
+        let choices = std::mem::take(&mut self.model.target_choices);
         let target_exists = self.model.target_exists;
         let revealed = self.revealed;
         egui::ScrollArea::vertical()
@@ -1610,8 +1717,6 @@ impl ImportWizard {
                             ui.add_enabled_ui(mapping.is_included, |ui| {
                                 ui.vertical(|ui| {
                                     if target_exists {
-                                        let mut choices = vec![String::new()];
-                                        choices.extend(targets.iter().cloned());
                                         widgets::combo(
                                             ui,
                                             ("map_target", index),
@@ -1679,6 +1784,7 @@ impl ImportWizard {
                         }
                     });
             });
+        self.model.target_choices = choices;
         if self.revealed {
             for e in self.model.mapping_errors() {
                 if e != "Wizard_Import_Mapping_Duplicate" {
@@ -1815,7 +1921,8 @@ impl Overlay for DroppedFileImport {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "imported".into());
                 wizard.model.is_new_table = true;
-                wizard.model.new_table_name = format!("{}.{stem}", self.node.name);
+                wizard.model.new_table_name =
+                    format!("{}.{}", typed_part(&self.node.name), typed_part(&stem));
             }
             wizard
         });
@@ -1972,6 +2079,7 @@ impl Overlay for ImportWizard {
             || self.preview.is_some()
             || self.target.is_some()
             || self.running.is_some()
+            || self.file_probe.is_pending()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -2073,6 +2181,10 @@ mod tests {
             split_name("[x.y].\"q\"\"r\""),
             vec!["x.y".to_string(), "q\"r".to_string()]
         );
+        // A dropped file's stem with dots stays one name.
+        let typed = format!("{}.{}", typed_part("dbo"), typed_part("sales.2024"));
+        assert_eq!(split_name(&typed), ["dbo", "sales.2024"]);
+        assert_eq!(split_name(&typed_part("a\"b.c")), ["a\"b.c"]);
     }
 
     #[test]
@@ -2202,6 +2314,10 @@ mod tests {
             environment: Default::default(),
             is_read_only: false,
         };
+        m.upsert_keys = "id".into();
+        m.rejected_file = "/tmp/rejected.csv".into();
+        m.relax = vec![gogosql_data::admin::RelaxKind::Triggers];
+        m.create_statement = Some("CREATE TABLE people (n TEXT)".into());
         let entry = m.describe(&descriptor, 0).expect("a format is chosen");
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("x.ggsimport");
@@ -2210,5 +2326,12 @@ mod tests {
         assert_eq!(read.columns, entry.columns);
         assert_eq!(read.target_table, "people");
         assert!(read.is_new_table);
+        assert_eq!(read.upsert_keys, "id");
+        assert_eq!(read.rejected_file, "/tmp/rejected.csv");
+        assert_eq!(read.relax, ["Triggers"]);
+        assert_eq!(
+            read.create_statement.as_deref(),
+            Some("CREATE TABLE people (n TEXT)")
+        );
     }
 }

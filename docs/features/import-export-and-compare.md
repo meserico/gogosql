@@ -22,18 +22,28 @@ confirm; transfers and comparisons run in the background with a live log.
     every object in one file (a sheet per object in a workbook, a block per object in a script).
   - File name template with `{table} {connection} {date} {time} {timestamp}`. For several
     objects the destination is a folder or archive: `{table}` expands to nothing there, the
-    other variables as usual (saved and scheduled exports included).
+    other variables as usual. `{table}` is the object's `schema.name` (dots become `_`) and is
+    empty for a query; the wizard and saved or scheduled exports expand it by the same rule, so a
+    repeated export writes the same file. The overwrite question is asked about the expanded
+    path.
   - Row limit (zero exports every row), skip files that already exist, carry on when one object
-    fails, also copy the file's text to the clipboard (read in the background;
-    a file over 32 MB is not copied and the task reports why).
+    fails, also copy the file's text to the clipboard (offered only for one file in a text
+    format, not for a workbook, Parquet, a script or an archive; read in the background; a file
+    over 32 MB is not copied and the task reports why).
   - The Summary page lists everything before you press Export.
 - **Notes:** rows are read from the server and written in batches on every engine, so a large
   table is never held in memory whole. A file already there is replaced only once the new one is complete. File names for
   several objects never use a name Windows reserves for a device (`CON`, `NUL`, `COM1`…): such a
-  name gets a `_` after it. A SQL INSERT script of a table inserts into its schema-qualified name;
-  a dot inside a table's own name stays part of it. A script with Structure and data on SQL
+  name gets a `_` after it; the `{table}` of a template follows the same rule. A SQL INSERT
+  script of a table inserts into its schema-qualified name, also when several tables go into one
+  script; a dot inside a table's own name stays part of it. A script with Structure and data on SQL
   Server switches `IDENTITY_INSERT` on and off around the rows of a table with an identity
-  column. Fixed-width widths are kept between 1 and 65535.
+  column. Fixed-width widths are kept between 1 and 65535; columns past the declared widths are
+  measured from the data (the rows wait in a temporary file, not in memory), and more widths
+  than columns is refused. Formula protection in CSV also covers values starting with a tab or
+  a carriage return. Parquet keeps an integer or boolean column only when every value fits it
+  exactly (1.5 or 2 turn the column to text rather than being rounded), and a Parquet export can
+  be cancelled while the file is being written.
 
 ## Repeatable exports and export history
 
@@ -62,14 +72,23 @@ confirm; transfers and comparisons run in the background with a live log.
   - Update if exists (upsert): choose key columns; rows whose key exists are updated.
   - If a row is rejected: stop at the first failing row, or skip failing rows and report them,
     optionally writing them with the reason to a rejected rows CSV (row number, reason, then the
-    mapped file columns, in mapping order).
+    mapped file columns, in mapping order). The file is written as rows are skipped; the result
+    keeps the first 1000 reasons and counts the rest. A failure to write the file never hides
+    the import's own error.
   - During the import: disable constraint checks, indexes (rebuilt afterwards) or triggers, where
     the engine allows it. Checks that can fail at once (no upsert on the engine, replacing every
     row while skipping bad ones without savepoints) run before anything is disabled; once
     something is, it is switched back on however the import ends, cancelled or failed.
   - Files are read as a stream: JSON, XML and Parquet hold one record or one row group at a time,
-    and the type sample is read once and reused by the import.
-- **Notes:** Save definition… stores every choice in a `.ggsimport` file; Tools > Open import
+    and the type sample is read once and reused by the import. A Parquet file whose row count
+    does not match its columns is refused as damaged. A LibreOffice Calc sheet keeps long runs of
+    empty cells in place, and is refused past 50 million cells or 1 GB of repeated text.
+  - A target that cannot be read because of a lost connection is reported as such, never taken
+    for a table to create. A file dropped on a schema proposes a table named after the file,
+    dots included (`sales.2024.csv` gives `sales.2024`).
+- **Notes:** Save definition… stores every choice in a `.ggsimport` file (key columns for
+  update if exists, the rejected rows file, what is disabled during the import and the edited
+  CREATE TABLE included), and so does the import history; Tools > Open import
   definition… and Tools > Recent imports… run an import again.
 
 ## Transfer data between databases
@@ -84,18 +103,24 @@ Copies tables from one connection to another, of the same engine or a different 
   - Choose the target connection and schema.
   - Mapping of tables and columns, with names and types translated for the target engine (all
     editable); the DDL to run on the target is shown.
-  - Target table: Create, Append, Empty first, or Drop and create.
+  - Target table: Create, Append, Empty first, or Drop and create (which also works when the
+    table is not there yet).
   - Source filter (WHERE), Commit every N rows, Disable foreign-key checks while loading, and
     Update rows whose key exists (upsert).
-  - The copy runs table by table with a live log. Cancelling stops the source query too.
+  - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
+    are read a batch at a time while the previous batch is written, so a large table is never
+    held whole; a time with an offset copied to MySQL is stored as that instant in the session's
+    time zone.
   - Disable foreign-key checks returns them afterwards to what the session had (on SQLite,
     MySQL and PostgreSQL); on SQL Server, re-enabling the constraints checks the copied rows, and
     a failure is reported instead of leaving them disabled.
   - On SQL Server, rows copied into a table with an identity column keep their values
     (`IDENTITY_INSERT` is switched on for the copy).
-  - Type translation keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
+  - Type translation reads a type as its source engine means it: an Oracle `DATE` holds a time
+    and becomes a timestamp, and a SQL Server `timestamp` (`rowversion`) is binary. It keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
     time, maps unsigned 64-bit integers to `NUMERIC(20, 0)`, a MySQL `BIT(n)` wider than one bit
-    to binary, keeps the scale of a decimal within its precision, and writes long MySQL text as
+    to the number it holds (`BIGINT`, `NUMERIC(20, 0)` for 64 bits), SQL Server `money` and
+    `smallmoney` to exact decimals with four places (`NUMERIC(19, 4)`, `NUMERIC(10, 4)`), keeps the scale of a decimal within its precision, and writes long MySQL text as
     `TEXT` beyond 1024 characters.
 - **Notes:** a production target needs an explicit acknowledgement. Dropped tables open the
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
@@ -165,9 +190,20 @@ Collects objects from several connections and deploys them together.
 - **How:**
   - For each object choose DDL and/or Data, with an optional WHERE filter for the data.
   - Script before and Script after run around the deployment.
-  - Export script writes one deployment script; Copy to connection deploys everything to a
-    target; Compare compares the cart's tables with a connection's.
-  - Save the cart to a file, Open a cart file, Empty the cart. The cart is kept between launches.
+  - Export script writes one deployment script, reading the rows a batch at a time into a
+    temporary file (it can be cancelled in the Task Center); **Open in editor** opens it when it
+    fits the editor's 32 MB limit ("Too large for the editor: save it to a file." otherwise) and
+    **Save script** copies it to a file of your choice.
+  - Copy to connection deploys everything to a target. The target's safety rules apply as to
+    any other write: **Block structure changes** (when an object has DDL), **Block imports**
+    (when a table has Data) and **Block scripts** (when Script before or Script after is set)
+    refuse it with "Not allowed on this connection"; a target whose rules confirm writes
+    (Production by default) asks first ("Copy the … objects of the cart to …?"). A read-only
+    target is refused (`GGS-CART-0002`), and an object whose connection is not open stops the
+    action (`GGS-CART-0001`).
+  - Compare compares the cart's tables with a connection's.
+  - Save the cart to a file, Open a cart file, Empty the cart. The cart is kept between launches;
+    every file is read and written in the background (the kept cart once typing pauses).
 
 ## Schema documentation
 

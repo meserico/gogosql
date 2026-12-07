@@ -10,13 +10,13 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use gogosql_abstractions::{GgsError, GgsResult};
+use gogosql_abstractions::GgsResult;
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::connections::strip_bom;
-use crate::json::{set_aside, to_pretty_bytes, write_atomic};
+use crate::json::{set_aside, write_atomic_with};
 
 /// One executed statement.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,9 +29,11 @@ pub struct QueryHistoryEntry {
     pub sql: String,
     pub duration_ms: u64,
     /// Rows returned or affected; `None` when the engine did not say.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub row_count: Option<u64>,
     pub succeeded: bool,
     /// The engine's message when the statement failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -55,9 +57,62 @@ pub struct QueryHistoryStore {
     path: PathBuf,
     capacity: usize,
     /// Newest first; `None` until first read.
-    cache: Mutex<Option<VecDeque<QueryHistoryEntry>>>,
+    cache: Mutex<Option<Entries>>,
     /// When the file was last written, and whether the cache holds runs not yet on disk.
     flush_state: Mutex<FlushState>,
+}
+
+/// The entries in memory and the bytes of text they hold, so the size cap costs nothing per run.
+#[derive(Default)]
+struct Entries {
+    list: VecDeque<QueryHistoryEntry>,
+    bytes: usize,
+}
+
+impl Entries {
+    fn new(list: VecDeque<QueryHistoryEntry>) -> Self {
+        let bytes = list.iter().map(text_bytes).sum();
+        Self { list, bytes }
+    }
+
+    /// Drops the oldest entries past `capacity` entries or [`MAX_TOTAL_BYTES`] of text.
+    fn trim(&mut self, capacity: usize) {
+        while self.list.len() > capacity || (self.bytes > MAX_TOTAL_BYTES && self.list.len() > 1) {
+            match self.list.pop_back() {
+                Some(old) => self.bytes -= text_bytes(&old),
+                None => break,
+            }
+        }
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&QueryHistoryEntry) -> bool) {
+        self.list.retain(keep);
+        self.bytes = self.list.iter().map(text_bytes).sum();
+    }
+}
+
+fn text_bytes(entry: &QueryHistoryEntry) -> usize {
+    entry.sql.len() + entry.connection_name.len() + entry.error.as_ref().map_or(0, String::len)
+}
+
+/// The most statement text one entry keeps: a dump of large INSERTs must not fill memory and
+/// the file with copies of itself. Longer text is cut (on a character boundary) and ends with
+/// [`TRUNCATED_MARK`].
+pub const MAX_ENTRY_SQL_BYTES: usize = 64 * 1024;
+/// The most text the whole history keeps, in memory and on disk; the oldest entries go first.
+pub const MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+/// What ends a statement cut at [`MAX_ENTRY_SQL_BYTES`].
+pub const TRUNCATED_MARK: &str = "\n/* … truncated */";
+
+/// `sql` cut to [`MAX_ENTRY_SQL_BYTES`] (mark included), on a character boundary.
+fn cap_text(mut sql: String) -> String {
+    if sql.len() <= MAX_ENTRY_SQL_BYTES {
+        return sql;
+    }
+    let cut = sql.floor_char_boundary(MAX_ENTRY_SQL_BYTES - TRUNCATED_MARK.len());
+    sql.truncate(cut);
+    sql.push_str(TRUNCATED_MARK);
+    sql
 }
 
 #[derive(Default)]
@@ -155,34 +210,38 @@ impl QueryHistoryStore {
 
     /// Every entry, newest first.
     pub fn load(&self) -> GgsResult<Vec<QueryHistoryEntry>> {
-        self.with_entries(|entries| Ok(entries.iter().cloned().collect()))
+        self.with_entries(|entries| Ok(entries.list.iter().cloned().collect()))
     }
 
     /// Records a run at the top; the oldest entries fall off past the capacity. Passwords in
     /// the statement are masked first. The file is written at most every [`FLUSH_INTERVAL`].
+    ///
+    /// The text kept is capped: [`MAX_ENTRY_SQL_BYTES`] per statement (and per error message),
+    /// [`MAX_TOTAL_BYTES`] for the whole history.
     pub fn add(&self, mut entry: QueryHistoryEntry) -> GgsResult<()> {
-        entry.sql = mask_secrets(&entry.sql);
+        entry.sql = cap_text(mask_secrets(&entry.sql));
         if let Some(error) = entry.error.take() {
-            entry.error = Some(mask_secrets(&error));
+            entry.error = Some(cap_text(mask_secrets(&error)));
         }
         self.change(false, |entries| {
-            entries.truncate(self.capacity.saturating_sub(1));
-            entries.push_front(entry);
+            entries.bytes += text_bytes(&entry);
+            entries.list.push_front(entry);
+            entries.trim(self.capacity);
             true
         })
     }
 
     pub fn delete(&self, id: uuid::Uuid) -> GgsResult<()> {
         self.change(true, |entries| {
-            let before = entries.len();
+            let before = entries.list.len();
             entries.retain(|entry| entry.id != id);
-            entries.len() != before
+            entries.list.len() != before
         })
     }
 
     pub fn clear(&self) -> GgsResult<()> {
         self.change(true, |entries| {
-            entries.clear();
+            *entries = Entries::default();
             true
         })
     }
@@ -195,7 +254,7 @@ impl QueryHistoryStore {
             return Ok(());
         }
         if let Some(entries) = cache.as_ref() {
-            self.write_file(entries)?;
+            self.write_file(&entries.list)?;
         }
         state.dirty = false;
         state.last_write = Some(Instant::now());
@@ -207,19 +266,18 @@ impl QueryHistoryStore {
     /// failed write leaves the list as the file holds it. A recorded run edits the list in place:
     /// copying up to [`QueryHistoryStore::CAPACITY`] entries for every statement of a script was
     /// the cost; if its write fails the run stays pending and the next write retries it.
-    fn change(
-        &self,
-        immediate: bool,
-        edit: impl FnOnce(&mut VecDeque<QueryHistoryEntry>) -> bool,
-    ) -> GgsResult<()> {
+    fn change(&self, immediate: bool, edit: impl FnOnce(&mut Entries) -> bool) -> GgsResult<()> {
         self.with_entries(|entries| {
             let mut state = self.flush_state.lock();
             if immediate {
-                let mut edited = entries.clone();
+                let mut edited = Entries {
+                    list: entries.list.clone(),
+                    bytes: entries.bytes,
+                };
                 if !edit(&mut edited) {
                     return Ok(());
                 }
-                self.write_file(&edited)?;
+                self.write_file(&edited.list)?;
                 *entries = edited;
                 state.last_write = Some(Instant::now());
                 state.dirty = false;
@@ -233,7 +291,7 @@ impl QueryHistoryStore {
                 .last_write
                 .is_none_or(|t| t.elapsed() >= FLUSH_INTERVAL)
             {
-                self.write_file(entries)?;
+                self.write_file(&entries.list)?;
                 state.last_write = Some(Instant::now());
                 state.dirty = false;
             }
@@ -247,6 +305,7 @@ impl QueryHistoryStore {
         let needle = text.trim().to_lowercase();
         self.with_entries(|entries| {
             Ok(entries
+                .list
                 .iter()
                 .filter(|entry| {
                     needle.is_empty()
@@ -263,18 +322,13 @@ impl QueryHistoryStore {
         })
     }
 
-    fn with_entries<R>(
-        &self,
-        f: impl FnOnce(&mut VecDeque<QueryHistoryEntry>) -> GgsResult<R>,
-    ) -> GgsResult<R> {
+    fn with_entries<R>(&self, f: impl FnOnce(&mut Entries) -> GgsResult<R>) -> GgsResult<R> {
         let mut cache = self.cache.lock();
-        if cache.is_none() {
-            *cache = Some(self.read_file()?);
-        }
-        match cache.as_mut() {
-            Some(entries) => f(entries),
-            None => Err(GgsError::other("The query history could not be loaded.")),
-        }
+        let entries = match cache.as_mut() {
+            Some(entries) => entries,
+            None => cache.insert(Entries::new(self.read_file()?)),
+        };
+        f(entries)
     }
 
     fn read_file(&self) -> GgsResult<VecDeque<QueryHistoryEntry>> {
@@ -295,10 +349,12 @@ impl QueryHistoryStore {
         }
     }
 
+    /// Streams the entries into the file: no JSON tree and no copy of the list in memory.
     fn write_file(&self, entries: &VecDeque<QueryHistoryEntry>) -> GgsResult<()> {
-        let value = serde_json::to_value(entries).map_err(|e| GgsError::other(e.to_string()))?;
-        write_atomic(&self.path, &to_pretty_bytes(&value))?;
-        Ok(())
+        write_atomic_with(&self.path, |out| {
+            serde_json::to_writer_pretty(out, entries).map_err(std::io::Error::other)
+        })
+        .map_err(|e| crate::errors::file_failed(&self.path, e))
     }
 }
 
@@ -323,6 +379,48 @@ mod tests {
             row_count: Some(3),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_huge_statement_is_kept_cut_and_the_file_has_no_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_user_data_dir(dir.path());
+        let store = QueryHistoryStore::new(&paths);
+        let huge = format!(
+            "INSERT INTO t VALUES ('{}é')",
+            "x".repeat(MAX_ENTRY_SQL_BYTES)
+        );
+        store
+            .add(QueryHistoryEntry {
+                sql: huge,
+                ..Default::default()
+            })
+            .unwrap();
+        store.flush().unwrap();
+        let kept = &QueryHistoryStore::new(&paths).load().unwrap()[0];
+        assert!(kept.sql.len() <= MAX_ENTRY_SQL_BYTES);
+        assert!(kept.sql.ends_with(TRUNCATED_MARK));
+        let file = std::fs::read_to_string(dir.path().join(QueryHistoryStore::FILE_NAME)).unwrap();
+        assert!(!file.contains("null"), "{}", &file[..200]);
+    }
+
+    #[test]
+    fn the_total_text_is_capped() {
+        let mut entries = Entries::default();
+        for _ in 0..(MAX_TOTAL_BYTES / MAX_ENTRY_SQL_BYTES + 10) {
+            let e = QueryHistoryEntry {
+                sql: "x".repeat(MAX_ENTRY_SQL_BYTES),
+                ..Default::default()
+            };
+            entries.bytes += text_bytes(&e);
+            entries.list.push_front(e);
+            entries.trim(QueryHistoryStore::CAPACITY);
+        }
+        assert!(entries.bytes <= MAX_TOTAL_BYTES);
+        assert_eq!(
+            entries.bytes,
+            entries.list.iter().map(text_bytes).sum::<usize>()
+        );
     }
 
     #[test]

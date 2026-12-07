@@ -177,3 +177,140 @@ pub fn tunnel_failed(reason: &str) -> GgsError {
             .technical(format!("The tunnel could not be opened: {reason}")),
     )
 }
+
+pub fn no_provider(id: &str) -> GgsError {
+    raise(
+        error("DataError_NoProvider", "GGS-CONN-0007")
+            .arg(id)
+            .technical(format!("No provider is registered for '{id}'.")),
+    )
+}
+
+pub fn no_server_info() -> GgsError {
+    raise(error("DataError_NoServerInfo", "GGS-CONN-0008"))
+}
+
+pub fn command_timed_out(seconds: u32) -> GgsError {
+    let mut detail = error("DataError_CommandTimedOut", "GGS-SES-0007")
+        .severity(ErrorSeverity::Warning)
+        .arg(seconds)
+        .technical(format!(
+            "The command did not finish within {seconds} seconds and was cancelled."
+        ));
+    detail.sql_state = Some(crate::cancel::TIMEOUT_SQLSTATE.into());
+    raise(detail)
+}
+
+// ---- routine debugger ----------------------------------------------------------------------
+
+pub fn debugger_bad_routine_id(id: &str) -> GgsError {
+    raise(
+        error("Debugger_Error_BadRoutineId", "GGS-DBG-0001")
+            .arg(id)
+            .technical(format!("not a routine id: {id}")),
+    )
+}
+
+/// The server answered a debugger request with nothing (`what` names the request).
+pub fn debugger_no_answer(what: &str) -> GgsError {
+    raise(
+        error("Debugger_Error_NoAnswer", "GGS-DBG-0002")
+            .arg(what)
+            .technical(format!("no answer from: {what}")),
+    )
+}
+
+pub fn debugger_session_ended() -> GgsError {
+    raise(error("Debugger_Error_SessionEnded", "GGS-DBG-0003"))
+}
+
+pub fn debugger_no_statement_at(line: i64) -> GgsError {
+    raise(error("Debugger_Error_NoStatementAt", "GGS-DBG-0004").arg(line))
+}
+
+pub fn debugger_cursor_not_open(line: i64) -> GgsError {
+    raise(error("Debugger_Error_CursorNotOpen", "GGS-DBG-0005").arg(line))
+}
+
+pub fn debugger_routine_ended() -> GgsError {
+    raise(error("Debugger_Error_RoutineEnded", "GGS-DBG-0006").severity(ErrorSeverity::Information))
+}
+
+pub fn debugger_stopped() -> GgsError {
+    raise(error("Debugger_Error_Stopped", "GGS-DBG-0007").severity(ErrorSeverity::Warning))
+}
+
+pub fn debugger_source_unreadable() -> GgsError {
+    raise(error("Debugger_Error_SourceUnreadable", "GGS-DBG-0008"))
+}
+
+pub fn debugger_cannot_listen(address: &str, reason: &str) -> GgsError {
+    raise(
+        error("Debugger_Error_CannotListen", "GGS-DBG-0009")
+            .arg(address)
+            .arg(reason)
+            .technical(format!("cannot listen on {address}: {reason}")),
+    )
+}
+
+pub fn debugger_attach_timeout(host: &str, port: u16) -> GgsError {
+    raise(
+        error("Debugger_Error_AttachTimeout", "GGS-DBG-0010")
+            .arg(host)
+            .arg(port)
+            .remediation("Debugger_Remediation_CallbackHost"),
+    )
+}
+
+/// The debugger's wire conversation failed (`reason` is the protocol's own text).
+pub fn debugger_protocol(reason: impl std::fmt::Display) -> GgsError {
+    let reason = reason.to_string();
+    raise(
+        error("Debugger_Error_Protocol", "GGS-DBG-0011")
+            .arg(&reason)
+            .technical(format!("JDWP: {reason}")),
+    )
+}
+
+pub fn debugger_cursor_too_large(line: i64, rows: usize) -> GgsError {
+    raise(
+        error("Debugger_Error_CursorTooLarge", "GGS-DBG-0012")
+            .arg(line)
+            .arg(rows),
+    )
+}
+
+pub fn debugger_deposit_refused() -> GgsError {
+    raise(error("Debugger_DepositRefused", "GGS-DBG-0013").severity(ErrorSeverity::Warning))
+}
+
+/// A statement of the emulated run failed at `line`.
+pub fn debugger_failed_at(line: i64, reason: &GgsError) -> GgsError {
+    raise(
+        error("Debugger_Error_FailedAt", "GGS-DBG-0014")
+            .arg(line)
+            .arg(reason)
+            .technical(format!("line {line}: {reason}")),
+    )
+}
+
+pub fn debugger_bad_bind_address(value: &str) -> GgsError {
+    raise(error("Debugger_Error_BadBindAddress", "GGS-DBG-0015").arg(value))
+}
+
+/// The failure as the debugger shows it: a coded error as it is, any other wrapped in a coded
+/// detail that keeps its text.
+pub fn debugger_detail(error: &GgsError) -> ErrorDetail {
+    match error {
+        GgsError::Detailed(detail) => (**detail).clone(),
+        other => {
+            let mut detail = self::error("Debugger_Error_Failed", "GGS-DBG-0016")
+                .arg(other)
+                .technical(other.to_string());
+            if let GgsError::Database { sql_state, .. } = other {
+                detail.sql_state = sql_state.clone();
+            }
+            detail
+        }
+    }
+}

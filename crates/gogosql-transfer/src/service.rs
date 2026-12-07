@@ -8,7 +8,7 @@
 
 use crate::endpoint::TransferEndpoint;
 use crate::format::{
-    Batches, DataFormat, DataSource, MultiTableDataSink, TransferContext, io_error,
+    Batches, DataFormat, DataSource, MultiTableDataSink, TableName, TransferContext, io_error,
 };
 use crate::formats::SqlInsertDataFormat;
 use crate::inference::{convert_for_column, infer};
@@ -485,20 +485,15 @@ impl TransferService {
         let mut conn = endpoint.open_connection(cancel)?;
         // A query that matches nothing is the portable way to ask any engine for a table's shape:
         // the catalogue views that would answer the same question differ per engine.
-        match query(
+        // The target's own names, exactly: renaming one that only differs by case — "ID" next
+        // to "id" on PostgreSQL — made the import write to a column that does not exist.
+        Ok(table_probe(query(
             conn.as_mut(),
             &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
             0,
             cancel,
-        ) {
-            // The target's own names, exactly: renaming one that only differs by case — "ID" next
-            // to "id" on PostgreSQL — made the import write to a column that does not exist.
-            Ok((columns, _)) => Ok(Some(schema_of(&columns, false))),
-            Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
-            // A table that is not there is an ordinary answer here, not a failure: the wizard uses
-            // it to decide whether it has to be created.
-            Err(_) => Ok(None),
-        }
+        ))?
+        .map(|(columns, _)| schema_of(&columns, false)))
     }
 
     /// Reads the shape and the first rows of a file, for the wizard's preview.
@@ -671,13 +666,19 @@ impl TransferService {
         let mut inserted = 0u64;
         let mut row_number = 0u64;
         let mut rejected = Vec::new();
-        let mut rejected_values: Vec<(u64, String, DataRow)> = Vec::new();
-        let keep_rejected = request.rejected_rows_file.is_some();
+        let mut rejected_count = 0u64;
+        // Opened before the first row and written as rows are skipped: nothing of a million
+        // failing rows waits in memory.
+        let mut rejected_file = None;
+        let mut rejected_file_error = None;
         let mut began = false;
         // From here on every exit goes through `outcome`, so the "after" statements always run.
         let outcome = (|| -> GgsResult<()> {
             for statement in &request.before_statements {
                 execute(conn.as_mut(), statement, &[], cancel)?;
+            }
+            if skip_rows && let Some(path) = &request.rejected_rows_file {
+                rejected_file = Some(RejectedRowsFile::create(path, &mappings)?);
             }
             // Read once the table is certainly there, created or not, and before the transaction:
             // the types decide how each text value from the file is bound.
@@ -696,7 +697,9 @@ impl TransferService {
                     if skip_with_savepoints {
                         conn.savepoint(ROW_SAVEPOINT)?;
                     }
-                    let kept = (keep_rejected && skip_rows).then(|| mapped_values(&mappings, &row));
+                    let kept = rejected_file
+                        .is_some()
+                        .then(|| mapped_values(&mappings, &row));
                     match insert_row(
                         conn.as_mut(),
                         dialect.as_ref(),
@@ -725,13 +728,14 @@ impl TransferService {
                                 conn.rollback_to_savepoint(ROW_SAVEPOINT)?;
                                 conn.release_savepoint(ROW_SAVEPOINT)?;
                             }
-                            if let Some(values) = kept {
-                                rejected_values.push((row_number, e.to_string(), values));
+                            let reason = e.to_string();
+                            if let (Some(file), Some(values)) = (rejected_file.as_mut(), kept) {
+                                file.write(row_number, &reason, &values)?;
                             }
-                            rejected.push(RejectedRow {
-                                row_number,
-                                reason: e.to_string(),
-                            });
+                            rejected_count += 1;
+                            if rejected.len() < ImportResult::REJECTED_KEPT {
+                                rejected.push(RejectedRow { row_number, reason });
+                            }
                         }
                         Err(e) => return Err(e),
                     }
@@ -761,12 +765,16 @@ impl TransferService {
                 tracing::warn!(target: "gogosql_transfer", "After-import statement failed: {e}");
             }
         }
-        if let Some(path) = &request.rejected_rows_file
-            && !rejected_values.is_empty()
+        if let Some(file) = rejected_file.take()
+            && let Err(e) = file.finish(rejected_count)
         {
-            write_rejected_rows(path, &mappings, &rejected_values)?;
+            rejected_file_error = Some(e);
         }
+        // The import's own error comes first; the file's only when the import itself went well.
         outcome?;
+        if let Some(e) = rejected_file_error {
+            return Err(e);
+        }
 
         report(
             context,
@@ -776,6 +784,7 @@ impl TransferService {
         );
         Ok(ImportResult {
             inserted_rows: inserted,
+            rejected_count,
             rejected,
             elapsed: started.elapsed(),
         })
@@ -1145,33 +1154,17 @@ fn report_object<'a>(
     }
 }
 
-/// Names a file for each object, from its name, never twice the same. The characters Windows
-/// refuses in a file name are replaced whatever system the export runs on: a folder or an archive
-/// made on a Mac is as likely to be opened on Windows.
+/// Names a file for each object, from its name, never twice the same, through the one file-name
+/// rule ([`crate::saved::safe_file_stem`]).
 pub fn file_names_for(sources: &[ExportSource], format: &dyn DataFormat) -> Vec<String> {
     let extension = format.default_extension();
     let mut taken = std::collections::HashSet::new();
     sources
         .iter()
         .map(|source| {
-            let replaced: String = source
-                .display_name()
-                .chars()
-                .map(|c| {
-                    if c.is_control() || "\\/:*?\"<>|".contains(c) {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .collect();
-            let mut stem = replaced.trim().trim_matches('.').to_string();
+            let mut stem = crate::saved::safe_file_stem(source.display_name(), true);
             if stem.is_empty() {
                 stem = "export".into();
-            }
-            if let Some(at) = reserved_device_name_end(&stem) {
-                // After the device part, which is what Windows looks at.
-                stem.insert(at, '_');
             }
             let mut name = format!("{stem}{extension}");
             let mut suffix = 2;
@@ -1182,23 +1175,6 @@ pub fn file_names_for(sources: &[ExportSource], format: &dyn DataFormat) -> Vec<
             name
         })
         .collect()
-}
-
-/// Where the device part of `stem` ends when Windows reserves it for a device (`CON`, `NUL`,
-/// `COM1`…), `None` otherwise. The part before the first dot counts, case ignored: `con.orders` is
-/// refused as well.
-fn reserved_device_name_end(stem: &str) -> Option<usize> {
-    let base = stem.split('.').next().unwrap_or_default();
-    let upper = base.trim_end().to_ascii_uppercase();
-    let reserved = match upper.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        _ => {
-            upper.len() == 4
-                && matches!(&upper.as_bytes()[..3], b"COM" | b"LPT")
-                && matches!(upper.as_bytes()[3], b'1'..=b'9')
-        }
-    };
-    reserved.then_some(base.trim_end().len())
 }
 
 fn item(
@@ -1425,7 +1401,7 @@ fn export_to_single_file(
                 &mut |schema| {
                     table
                         .borrow_mut()
-                        .begin_table(source.display_name(), schema, cancel)
+                        .begin_table(TableName::of(source), schema, cancel)
                 },
                 &mut |b| table.borrow_mut().write(b, cancel),
                 &mut reporter,
@@ -1479,17 +1455,24 @@ fn target_exists(
     qualified_name: &str,
     cancel: &CancellationToken,
 ) -> GgsResult<bool> {
-    match execute(
+    Ok(table_probe(execute(
         conn,
         &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
         &[],
         cancel,
-    ) {
-        Ok(()) => Ok(true),
-        Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
-        // A lost connection is not a missing table; creating one would only fail less clearly.
+    ))?
+    .is_some())
+}
+
+/// The one rule for reading the answer of a `SELECT * FROM t WHERE 1 = 0` probe: an error about
+/// the statement's target means the table is not there (`None`), an ordinary answer the import
+/// uses to decide whether to create it; a cancel or a lost connection is a failure, never a
+/// missing table, so the import does not propose creating a table that exists.
+fn table_probe<T>(result: GgsResult<T>) -> GgsResult<Option<T>> {
+    match result {
+        Ok(v) => Ok(Some(v)),
         Err(e) if !is_row_error(&e) => Err(e),
-        Err(_) => Ok(false),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1581,35 +1564,69 @@ fn mapped_values(mappings: &[ColumnMapping], row: &DataRow) -> DataRow {
         .collect()
 }
 
-fn write_rejected_rows(
-    path: &std::path::Path,
-    mappings: &[ColumnMapping],
-    rows: &[(u64, String, DataRow)],
-) -> GgsResult<()> {
-    fn field(text: &str) -> String {
+/// The rejected-rows CSV, written as rows are skipped. Created before the first row, so a path
+/// that cannot be written fails the import at once; removed at the end when no row was skipped.
+struct RejectedRowsFile {
+    path: PathBuf,
+    writer: std::io::BufWriter<File>,
+}
+
+impl RejectedRowsFile {
+    fn create(path: &Path, mappings: &[ColumnMapping]) -> GgsResult<Self> {
+        let file = File::create(path).map_err(|e| Self::error(path, e))?;
+        let mut this = Self {
+            path: path.to_path_buf(),
+            writer: std::io::BufWriter::new(file),
+        };
+        let mut header = String::from("row_number,reason");
+        for m in mappings {
+            header.push(',');
+            header.push_str(&Self::field(&m.source_column));
+        }
+        header.push('\n');
+        this.put(&header)?;
+        Ok(this)
+    }
+
+    fn field(text: &str) -> std::borrow::Cow<'_, str> {
         if text.contains([',', '"', '\n', '\r']) {
-            format!("\"{}\"", text.replace('"', "\"\""))
+            format!("\"{}\"", text.replace('"', "\"\"")).into()
         } else {
-            text.to_string()
+            text.into()
         }
     }
-    let mut out = String::from("row_number,reason");
-    for m in mappings {
-        out.push(',');
-        out.push_str(&field(&m.source_column));
-    }
-    out.push('\n');
-    for (number, reason, values) in rows {
-        out.push_str(&number.to_string());
-        out.push(',');
-        out.push_str(&field(reason));
+
+    fn write(&mut self, number: u64, reason: &str, values: &[Value]) -> GgsResult<()> {
+        let mut line = number.to_string();
+        line.push(',');
+        line.push_str(&Self::field(reason));
         for v in values {
-            out.push(',');
-            out.push_str(&field(&v.to_invariant_string().unwrap_or_default()));
+            line.push(',');
+            line.push_str(&Self::field(&v.to_invariant_string().unwrap_or_default()));
         }
-        out.push('\n');
+        line.push('\n');
+        self.put(&line)
     }
-    std::fs::write(path, out).map_err(|e| GgsError::other(format!("{}: {e}", path.display())))
+
+    fn put(&mut self, text: &str) -> GgsResult<()> {
+        self.writer
+            .write_all(text.as_bytes())
+            .map_err(|e| Self::error(&self.path, e))
+    }
+
+    /// Flushes the file, or removes it when no row was skipped.
+    fn finish(mut self, rejected: u64) -> GgsResult<()> {
+        if rejected == 0 {
+            drop(self.writer);
+            try_delete(&self.path);
+            return Ok(());
+        }
+        self.writer.flush().map_err(|e| Self::error(&self.path, e))
+    }
+
+    fn error(path: &Path, e: std::io::Error) -> GgsError {
+        GgsError::other(format!("{}: {e}", path.display()))
+    }
 }
 
 /// The CREATE TABLE an import would run for a missing target, for the user to review and edit.
@@ -2185,7 +2202,10 @@ fn write_script(
                 &mut |schema| {
                     MultiTableDataSink::begin_table(
                         &mut **shared.borrow_mut(),
-                        &target,
+                        TableName {
+                            display: &node.name,
+                            quoted: Some(&target),
+                        },
                         schema,
                         cancel,
                     )
@@ -2281,7 +2301,15 @@ mod tests {
         assert_eq!(kept, vec![Value::Int(3), Value::Int(1)]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rejected.csv");
-        write_rejected_rows(&path, &mappings, &[(7, "bad".into(), kept)]).unwrap();
+        let mut file = RejectedRowsFile::create(&path, &mappings).unwrap();
+        file.write(7, "bad", &kept).unwrap();
+        file.finish(1).unwrap();
+        let empty = dir.path().join("none.csv");
+        RejectedRowsFile::create(&empty, &mappings)
+            .unwrap()
+            .finish(0)
+            .unwrap();
+        assert!(!empty.exists());
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "row_number,reason,c,a\n7,bad,3,1\n"

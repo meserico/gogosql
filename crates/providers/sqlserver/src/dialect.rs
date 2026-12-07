@@ -8,7 +8,7 @@ use gogosql_abstractions::{
     InferredColumnType, ProviderId, RoutineArgument, RoutineBodyRule, RoutineDefinition,
     RowLimitPlacement, SplitterOptions,
 };
-use gogosql_sql::dialect::{format_timestamp, hex_upper, starts_with_ci};
+use gogosql_sql::dialect::{format_timestamp, hex_upper};
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::{Arc, LazyLock};
 
@@ -182,21 +182,23 @@ impl Dialect for SqlServerDialect {
     /// Leading whitespace and comments (a scripted routine's header) are kept as written and
     /// skipped before the keyword is read.
     fn write_routine_replace_in_place(&self, _routine: &RoutineDefinition, body: &str) -> String {
-        let Some(start) = gogosql_sql::tokenizer::tokenize(body, Some(&self.options))
-            .into_iter()
-            .find(gogosql_sql::Token::is_significant)
-            .map(|t| t.start)
-        else {
+        // The first three significant tokens, so `CREATE  OR\nALTER` is recognised however
+        // it is spaced.
+        let tokens = gogosql_sql::tokenizer::tokenize(body, Some(&self.options));
+        let mut words = tokens.iter().filter(|t| t.is_significant());
+        let Some(first) = words.next() else {
             return body.to_string();
         };
-        let (header, statement) = body.split_at(start);
-        if starts_with_ci(statement, "CREATE OR ALTER") || starts_with_ci(statement, "ALTER") {
+        let is = |token: Option<&gogosql_sql::Token<'_>>, word: &str| {
+            token.is_some_and(|t| t.text.eq_ignore_ascii_case(word))
+        };
+        if !first.text.eq_ignore_ascii_case("CREATE")
+            || (is(words.next(), "OR") && is(words.next(), "ALTER"))
+        {
             return body.to_string();
         }
-        if starts_with_ci(statement, "CREATE") {
-            return format!("{header}ALTER{}", &statement["CREATE".len()..]);
-        }
-        body.to_string()
+        let (header, statement) = body.split_at(first.start);
+        format!("{header}ALTER{}", &statement[first.text.len()..])
     }
 
     /// SQL Server has no CALL: a procedure is run with EXEC, and its arguments are passed by name
@@ -472,6 +474,15 @@ mod tests {
     fn a_create_or_alter_body_is_left_as_written() {
         // Must not become ALTER OR ALTER, which does not parse.
         let d = SqlServerDialect::instance();
+        for spaced in [
+            "CREATE  OR ALTER PROCEDURE dbo.count_orders AS SELECT 1;",
+            "create\nor /* x */ alter PROCEDURE dbo.count_orders AS SELECT 1;",
+        ] {
+            assert_eq!(
+                d.write_routine_replace(&routine("count_orders", false), spaced),
+                spaced
+            );
+        }
         let body = "CREATE OR ALTER PROCEDURE dbo.count_orders AS SELECT 1;";
         assert_eq!(
             d.write_routine_replace(&routine("count_orders", false), body),

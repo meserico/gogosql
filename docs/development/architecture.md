@@ -45,7 +45,7 @@ comment where it is used. Where they are used today:
 | State | open documents, sessions, the quit in progress (`QuitState`) |
 | Chain of Responsibility | translating driver errors into `GgsError` |
 | Decorator | connection setup (startup SQL, keep-alive), the command limits (timeout and Stop) around every driver call (`gogosql_data::cancel::guarded` and `CancelWatch`, shared by PostgreSQL, MySQL, SQLite and DuckDB; Oracle bounds its calls the same way with its call timeout), the import source that replays its type sample |
-| Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache, the SQL editor's laid-out text (kept per text revision) |
+| Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache, the SQL editor's laid-out text (kept per text revision), the SQL Server Entra ID sign-in that renews the access token before each login (`EntraSignIn`), the persistence `JsonFile` that never saves over a store file it could not read |
 | Memento | the dock layout, document snapshots, undo of grid edits, the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early) |
 | Facade | `AppState`, the persistence crate |
 | Singleton | localization, fonts, preferences |
@@ -63,6 +63,14 @@ comment where it is used. Where they are used today:
 - **Nothing blocks the interface.** Queries, catalogue reads, connections and scripts run as
   background tasks, polled once per frame.
 - **Every visible string is localized**, with each new key added to all five resource files.
+  A string that shows a count picks its words with a plural placeholder,
+  `{0, plural, one {# row} other {# rows}}`: the branch is chosen by the CLDR cardinal rules of
+  the current language (`gogosql-localization/src/plural.rs`: `one` is 1 in English, German,
+  Italian and Spanish, 0 and 1 in French; `many` exists for exact millions in Italian, Spanish
+  and French and falls back to `other` when a string has no such branch), `#` stands for the
+  count, an `=N` branch matches one exact value, and `other` is required. Callers pass the plain
+  number to `tf`; one key covers every count, so no code branches on "1". A test formats every
+  plural string in every language, so a malformed one fails the build.
 - **Every widget has an accessible name**; a test walks the interface to check it.
 - **Documents and comments describe behaviour** and never name other SQL tools; a test fails if
   one does.

@@ -15,7 +15,9 @@ below, and only those its manifest has a permission for. The host lives in
 Installing reads the manifest, checks that the module compiles, imports nothing but `gogosql::*`
 functions and exports the entry points its manifest needs, then copies it to
 `<user data>/plugins/<id>.wasm`. Enabled state and query consents are kept in
-`<user data>/plugins/plugins.json`.
+`<user data>/plugins/plugins.json`, written atomically (a temporary file moved into place). A
+second module whose manifest declares an id already loaded is not loaded: it is listed among the
+broken plugins with the reason.
 
 ## Manifest
 

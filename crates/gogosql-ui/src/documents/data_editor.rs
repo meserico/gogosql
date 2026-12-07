@@ -431,6 +431,10 @@ impl Document for DataEditorDocument {
         self.node.name.clone()
     }
 
+    fn hash_title(&self, h: &mut dyn std::hash::Hasher) {
+        h.write(self.node.name.as_bytes());
+    }
+
     fn icon(&self) -> &'static str {
         icons::DATA_EDITOR
     }

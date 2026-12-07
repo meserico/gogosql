@@ -146,12 +146,51 @@ pub trait DataSink: Send {
     fn complete(&mut self, cancel: &CancellationToken) -> GgsResult<()>;
 }
 
+/// The name of a table a multi-table sink starts: the display name (a sheet's title, a script's
+/// comment) and, when known, the engine-quoted qualified name a SQL script inserts into. One type
+/// owns the rule, so every caller hands a sink both and no sink has to guess from the display
+/// name whether a dot separates a schema or belongs to the table's own name.
+#[derive(Debug, Clone, Copy)]
+pub struct TableName<'a> {
+    pub display: &'a str,
+    /// Quoted part by part (`"dbo"."sales.2024"`): split only on the dots outside quotes.
+    pub quoted: Option<&'a str>,
+}
+
+impl<'a> TableName<'a> {
+    /// A name known only for display: a SQL script takes it as one identifier, dots and all.
+    pub fn display(display: &'a str) -> Self {
+        Self {
+            display,
+            quoted: None,
+        }
+    }
+
+    /// The name of an export's source: a table has its quoted name, a query only a display name.
+    pub fn of(source: &'a gogosql_abstractions::ExportSource) -> Self {
+        match source {
+            gogosql_abstractions::ExportSource::Table {
+                qualified_name,
+                display_name,
+            } => Self {
+                display: display_name,
+                quoted: Some(qualified_name)
+                    .filter(|q| !q.trim().is_empty())
+                    .map(String::as_str),
+            },
+            gogosql_abstractions::ExportSource::Query { display_name, .. } => {
+                Self::display(display_name)
+            }
+        }
+    }
+}
+
 /// Writes several tables into one file: a sheet each in a workbook, a block each in a script.
 pub trait MultiTableDataSink: Send {
     /// Starts the next table, writing its header if the format has one.
     fn begin_table(
         &mut self,
-        table_name: &str,
+        table: TableName<'_>,
         schema: &DataSchema,
         cancel: &CancellationToken,
     ) -> GgsResult<()>;
@@ -174,6 +213,11 @@ pub trait DataFormat: Send + Sync {
     fn extensions(&self) -> &'static [&'static str];
     fn can_read(&self) -> bool;
     fn can_write(&self) -> bool;
+    /// Whether a file of this format is text, which can be put on the clipboard as it is. A
+    /// workbook or a Parquet file is binary: its bytes read as text would be garbage.
+    fn is_text(&self) -> bool {
+        true
+    }
     /// Whether one file of this format can hold several tables. Most hold one: a CSV file has no
     /// place for a second header.
     fn can_write_several_tables(&self) -> bool {

@@ -282,7 +282,7 @@ fn routine_debugger_session() {
         .unwrap();
     let identity = debugger.target_identity(target.as_mut()).unwrap();
     let mut protocol = debugger
-        .prepare(proxy, &identity, &oid, "SELECT it.ggs_dbg(3)")
+        .prepare(proxy, &identity, &oid, "SELECT it.ggs_dbg(3)", None)
         .unwrap();
     // The routine's stable key, and the key resolving back to it (with its source).
     let key = protocol.routine_key(&oid).expect("a routine key");

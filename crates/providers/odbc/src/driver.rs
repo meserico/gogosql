@@ -334,14 +334,12 @@ fn read_rows(
 /// A base table (catalogue, schema, name) and its primary key's columns.
 type TableKey = ((String, String, String), Vec<String>);
 
-/// Gives each column the origin the driver reported, its key flag from `SQLPrimaryKeys` of its
-/// base table; whether the result is described at all (some column has a base table and every
-/// base table's key could be read).
-fn attach_origins(
+/// The primary keys of the base tables `sources` name, one `SQLPrimaryKeys` each; `None` when no
+/// column has a base table or a key could not be read.
+fn read_table_keys(
     connection: &Connection<'_>,
-    columns: &mut [DriverColumn],
     sources: &[ColumnSourceAttributes],
-) -> bool {
+) -> Option<Vec<TableKey>> {
     let mut keys: Vec<TableKey> = Vec::new();
     for source in sources.iter().filter(|s| !s.base_table.is_empty()) {
         let table = (
@@ -352,21 +350,67 @@ fn attach_origins(
         if keys.iter().any(|(t, _)| *t == table) {
             continue;
         }
-        match primary_key_columns(connection, &table.0, &table.1, &table.2) {
-            Ok(key) => keys.push((table, key)),
-            Err(_) => return false,
-        }
+        keys.push((
+            table.clone(),
+            primary_key_columns(connection, &table.0, &table.1, &table.2).ok()?,
+        ));
     }
-    if keys.is_empty() {
+    (!keys.is_empty()).then_some(keys)
+}
+
+/// Gives each column the origin the driver reported and its key flag from the base table's
+/// key; whether the result is described at all.
+fn apply_origins(
+    connection: &Connection<'_>,
+    columns: &mut [DriverColumn],
+    sources: &[ColumnSourceAttributes],
+    keys: Option<&[TableKey]>,
+) -> bool {
+    let Some(keys) = keys else {
         return false;
-    }
+    };
     // The current catalogue is left out of the origin: some drivers report it as a file path,
     // which cannot qualify a name. Another catalogue is kept, so an edit goes to that database.
     let current = connection.current_catalog().unwrap_or_default();
     for (column, source) in columns.iter_mut().zip(sources) {
-        column.origin = origin_of(source, &keys, &current);
+        column.origin = origin_of(source, keys, &current);
     }
     true
+}
+
+/// Gives each column the origin the driver reported, its key flag from `SQLPrimaryKeys` of its
+/// base table; whether the result is described at all (some column has a base table and every
+/// base table's key could be read).
+fn attach_origins(
+    connection: &Connection<'_>,
+    columns: &mut [DriverColumn],
+    sources: &[ColumnSourceAttributes],
+) -> bool {
+    let keys = read_table_keys(connection, sources);
+    apply_origins(connection, columns, sources, keys.as_deref())
+}
+
+/// Where the columns of `sql` come from and their tables' keys, read from the prepared (not
+/// executed) statement: no result set is open yet, so this works on drivers that allow one
+/// active statement per connection. `None` when the driver cannot describe a statement before
+/// it runs.
+fn origins_before_execution(
+    connection: &Connection<'_>,
+    sql: &str,
+) -> Option<(Vec<ColumnSourceAttributes>, Option<Vec<TableKey>>)> {
+    use odbc_api::ResultSetMetadata;
+    let mut prepared = connection.prepare(sql).ok()?;
+    let count = u16::try_from(prepared.num_result_cols().ok()?).ok()?;
+    if count == 0 {
+        return None;
+    }
+    let sources = column_sources(&mut prepared, count);
+    drop(prepared);
+    if sources.iter().all(|s| s.base_table.is_empty()) {
+        return None;
+    }
+    let keys = read_table_keys(connection, &sources);
+    Some((sources, keys))
 }
 
 /// The origin of one column: none for an expression (no base table or column named).
@@ -405,21 +449,23 @@ pub(crate) fn primary_key_columns(
     schema: &str,
     table: &str,
 ) -> GgsResult<Vec<String>> {
-    let mut key = Vec::new();
-    for row in connection
-        .primary_keys(
+    let cursor = connection
+        .preallocate()
+        .map_err(map_error)?
+        .into_primary_keys_cursor(
             (!catalog.is_empty()).then_some(catalog),
             (!schema.is_empty()).then_some(schema),
             table,
         )
-        .map_err(map_error)?
-    {
-        let row = row.map_err(map_error)?;
-        let name = row.column.as_str().ok().flatten().unwrap_or_default();
-        if !name.is_empty() {
-            key.push((row.key_seq, name.to_string()));
-        }
-    }
+        .map_err(map_error)?;
+    // COLUMN_NAME, KEY_SEQ.
+    let mut key: Vec<(i64, String)> = crate::ffi::catalogue_rows(cursor, &[4, 5])?
+        .into_iter()
+        .filter_map(|row| {
+            let name = row.first()?.clone().filter(|n| !n.is_empty())?;
+            Some((crate::ffi::number(row.get(1)?).unwrap_or(0), name))
+        })
+        .collect();
     key.sort_by_key(|(seq, _)| *seq);
     Ok(key.into_iter().map(|(_, name)| name).collect())
 }
@@ -697,6 +743,9 @@ impl DriverConnection for OdbcConnection {
     ) -> GgsResult<Option<DriverResult>> {
         self.cursor = None;
         cancel.check()?;
+        // Sources and keys are read before the cursor opens: while it is open, a driver with
+        // one active statement per connection refuses the key lookups.
+        let before = origins_before_execution(&self.connection, sql);
         // Published (and bounded by the timeout) while it executes, so Stop reaches it; its
         // failure is the statement's error, never a reason to run it again.
         let statement = self.published_statement(options)?;
@@ -711,10 +760,18 @@ impl DriverConnection for OdbcConnection {
             return Ok(Some(DriverResult::Affected(-1)));
         }
         let connection: &Connection<'static> = &self.connection;
-        let sources = column_sources(&mut cursor, types.len() as u16);
-        // The cursor stays open: a driver with one active statement refuses the key lookup,
-        // and the result is then reported as of unknown source.
-        let describes_source = attach_origins(connection, &mut columns, &sources);
+        let describes_source = match before {
+            Some((sources, keys)) if sources.len() == columns.len() => {
+                apply_origins(connection, &mut columns, &sources, keys.as_deref())
+            }
+            // The driver could not describe the statement before it ran: the lookup is tried
+            // with the cursor open, which a driver with one active statement refuses (the
+            // result is then of unknown source).
+            _ => {
+                let sources = column_sources(&mut cursor, types.len() as u16);
+                attach_origins(connection, &mut columns, &sources)
+            }
+        };
         self.cursor = Some(OdbcCursor { cursor, types });
         let Some((rows, exhausted)) = self.read_cursor(options.max_rows, cancel)? else {
             return Ok(None);

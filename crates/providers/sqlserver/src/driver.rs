@@ -14,6 +14,7 @@
 //! was open, the next command does not pretend otherwise: it fails once with an error saying the
 //! transaction was rolled back, so a later COMMIT cannot succeed by doing nothing.
 
+use crate::provider::EntraSignIn;
 use crate::tap::{ContextChange, Outcome, TapEvent, TapLog, TdsTap, interpret};
 use crate::values;
 use futures_util::TryStreamExt;
@@ -29,7 +30,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tiberius::{Client, Column, Config, Query, QueryItem, SqlBrowser};
+use tiberius::{AuthMethod, Client, Column, Config, Query, QueryItem, SqlBrowser};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
@@ -45,6 +46,8 @@ const DESCRIBE_CACHE_LIMIT: usize = 256;
 pub struct SqlServerConnection {
     runtime: tokio::runtime::Runtime,
     config: Config,
+    /// Entra ID sign-in: every login, reconnects included, takes a token that is still valid.
+    entra: Option<EntraSignIn>,
     client: Option<TdsClient>,
     /// A second handle on the client's socket, shut down to cancel.
     socket: Arc<Mutex<Option<std::net::TcpStream>>>,
@@ -68,7 +71,11 @@ pub struct SqlServerConnection {
 
 impl SqlServerConnection {
     /// Opens a connection, giving up when `cancel` fires.
-    pub fn open(config: Config, cancel: &CancellationToken) -> GgsResult<Self> {
+    pub fn open(
+        config: Config,
+        entra: Option<EntraSignIn>,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -77,6 +84,7 @@ impl SqlServerConnection {
         let mut connection = Self {
             runtime,
             config,
+            entra,
             client: None,
             socket: Arc::new(Mutex::new(None)),
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -96,6 +104,10 @@ impl SqlServerConnection {
         self.client = None;
         self.cancelled.store(false, Ordering::SeqCst);
         self.statements_not_executed = false;
+        if let Some(entra) = &mut self.entra {
+            let token = entra.token(cancel)?.to_string();
+            self.config.authentication(AuthMethod::aad_token(token));
+        }
         let config = self.config.clone();
         let opened = self.runtime.block_on(async {
             tokio::select! {
@@ -177,6 +189,12 @@ impl SqlServerConnection {
         mut sink: Option<&mut StreamSink<'_>>,
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
         cancel.check()?;
+        // A Stop that landed after the previous batch had finished (or while the session was
+        // idle) shut the socket down behind a client that still looks usable: drop it now, so
+        // this command reconnects cleanly instead of failing on the dead wire as "cancelled".
+        if self.cancelled.swap(false, Ordering::SeqCst) {
+            self.drop_client();
+        }
         if std::mem::take(&mut self.transaction_lost) {
             return Err(transaction_lost_error());
         }
@@ -592,7 +610,7 @@ async fn collect(
                     }
                     let value = row
                         .cells()
-                        .map(|(column, data)| values::to_value(column.column_type(), data))
+                        .map(|(_, data)| values::to_value(data))
                         .collect();
                     let columns = sink.columns.as_deref().unwrap_or_default();
                     let handed = sink
@@ -611,7 +629,7 @@ async fn collect(
                 }
                 set.rows.push(
                     row.cells()
-                        .map(|(column, data)| values::to_value(column.column_type(), data))
+                        .map(|(_, data)| values::to_value(data))
                         .collect(),
                 );
             }

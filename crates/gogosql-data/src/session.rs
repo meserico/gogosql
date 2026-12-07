@@ -37,7 +37,53 @@ type SharedStateListener = Arc<dyn Fn(SessionState, SessionState) + Send + Sync>
 pub type SessionStateListener = Box<dyn Fn(SessionState, SessionState) + Send + Sync>;
 
 type SharedCancel = Arc<dyn Fn() + Send + Sync>;
-type Gate<'a> = MutexGuard<'a, Option<Box<dyn DriverConnection>>>;
+/// The held connection. Releasing it stamps the session's last activity, so the time a
+/// session has been idle is measured from the end of its last statement.
+struct Gate<'a> {
+    guard: MutexGuard<'a, Option<Box<dyn DriverConnection>>>,
+    activity: &'a Activity,
+}
+
+impl std::ops::Deref for Gate<'_> {
+    type Target = Option<Box<dyn DriverConnection>>;
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Gate<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guard
+    }
+}
+
+impl Drop for Gate<'_> {
+    fn drop(&mut self) {
+        self.activity.touch();
+    }
+}
+
+/// When the connection was last used for the user (any statement, read or write), lock-free.
+struct Activity {
+    origin: Instant,
+    last_ms: AtomicU64,
+}
+
+impl Activity {
+    fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+            last_ms: AtomicU64::new(0),
+        }
+    }
+    fn touch(&self) {
+        let ms = self.origin.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        self.last_ms.store(ms, Ordering::Release);
+    }
+    fn last(&self) -> Instant {
+        self.origin + Duration::from_millis(self.last_ms.load(Ordering::Acquire))
+    }
+}
 
 /// The cache key of the root nodes; no node id can be it.
 const ROOT_KEY: &str = "\0root";
@@ -48,6 +94,9 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// rollback, grid writes, opening over an old connection) waits for a busy connection before
 /// giving up with an error instead of hanging the caller for ever.
 const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// How long a keep-alive ping may take before the connection counts as dead.
+const PING_TIMEOUT_SECONDS: u32 = 5;
 
 /// What the session knows about transactions on its connection.
 #[derive(Debug, Default, Clone, Copy)]
@@ -186,6 +235,8 @@ pub struct Session {
     tunnel: Mutex<Option<gogosql_tunnel::Tunnel>>,
     /// When the keep-alive last pinged the connection.
     last_ping: Mutex<Instant>,
+    /// When a statement last released the connection (the keep-alive's pings do not count).
+    activity: Activity,
     /// Server-side cursors kept open over results cut at the row limit.
     cursors: Mutex<Vec<OpenCursor>>,
     next_cursor: AtomicU64,
@@ -241,6 +292,7 @@ impl Session {
             reconnected: AtomicBool::new(false),
             tunnel: Mutex::new(None),
             last_ping: Mutex::new(Instant::now()),
+            activity: Activity::new(),
             cursors: Mutex::new(Vec::new()),
             next_cursor: AtomicU64::new(1),
             cursor_transaction: AtomicBool::new(false),
@@ -353,13 +405,15 @@ impl Session {
                     }
                     *gate = Some(conn);
                     self.close_requested.store(false, Ordering::SeqCst);
+                    // Under the gate: a batch starting now must not have its cursor or
+                    // transaction flags wiped after it set them.
+                    self.forget_connection_state();
                 }
                 *self.running_cancel.lock() = cancel_handle;
                 *self.server_info.write() = Some(info);
                 *self.connected_as.write() = Some(Arc::new(effective));
                 self.metadata_cache.lock().clear();
                 *self.completion_cache.lock() = CompletionCache::default();
-                self.forget_connection_state();
                 self.set_state(SessionState::Open);
                 tracing::info!(session = %self.id, name = %self.descriptor.display_name, "session opened");
                 Ok(())
@@ -383,16 +437,16 @@ impl Session {
                 if let Some(mut conn) = gate.take() {
                     self.rollback_pending_quietly(conn.as_mut());
                 }
+                self.forget_connection_state();
             }
             // A command that will not stop does not keep the session open for ever: the
-            // connection is dropped by whoever takes the gate next.
+            // connection is dropped, and its state forgotten, by whoever takes the gate next.
             None => self.close_requested.store(true, Ordering::SeqCst),
         }
         *self.running_cancel.lock() = None;
         *self.connected_as.write() = None;
         self.metadata_cache.lock().clear();
         *self.completion_cache.lock() = CompletionCache::default();
-        self.forget_connection_state();
         self.set_state(SessionState::Disconnected);
         *self.tunnel.lock() = None;
         tracing::info!(session = %self.id, "session closed");
@@ -437,11 +491,17 @@ impl Session {
         let deadline = limit.map(|l| std::time::Instant::now() + l);
         loop {
             cancel.check()?;
-            if let Some(mut gate) = self.connection.try_lock_for(Duration::from_millis(50)) {
+            if let Some(guard) = self.connection.try_lock_for(Duration::from_millis(50)) {
+                let mut gate = Gate {
+                    guard,
+                    activity: &self.activity,
+                };
+                self.activity.touch();
                 if self.close_requested.swap(false, Ordering::SeqCst)
                     && let Some(mut conn) = gate.take()
                 {
                     self.rollback_pending_quietly(conn.as_mut());
+                    self.forget_connection_state();
                 }
                 return Ok(gate);
             }
@@ -474,7 +534,7 @@ impl Session {
     }
 
     /// After a failure: a connection that died takes the session to `Broken`.
-    fn check_alive(&self, gate: &mut Gate<'_>) {
+    fn check_alive(&self, gate: &mut Option<Box<dyn DriverConnection>>) {
         let dead = gate.as_mut().is_some_and(|c| !c.is_alive());
         if dead {
             gate.take();
@@ -486,6 +546,16 @@ impl Session {
             self.set_state(SessionState::Broken);
             tracing::warn!(session = %self.id, "the connection died; the session is broken");
         }
+    }
+
+    /// Never reuses the connection held now: called, with the gate held, by work that may have
+    /// left server state on it it could not clear (an MCP wrapper whose ROLLBACK failed). The
+    /// next use drops it, which ends its transaction on the server, and connects again.
+    pub(crate) fn discard_connection(&self) {
+        self.close_requested.store(true, Ordering::SeqCst);
+        self.reopen_on_use.store(true, Ordering::SeqCst);
+        self.set_state(SessionState::Broken);
+        tracing::warn!(session = %self.id, "the connection is discarded and will be reopened");
     }
 
     /// Reopens a connection that died under the session (SQL Server after a cancel, Oracle after
@@ -509,6 +579,16 @@ impl Session {
         self.reconnected.store(true, Ordering::SeqCst);
         tracing::info!(session = %self.id, "the connection was lost and has been reopened");
         Ok(())
+    }
+
+    /// When the session last finished (or started) using its connection for the user.
+    pub fn last_activity(&self) -> Instant {
+        self.activity.last()
+    }
+
+    /// Whether something holds the connection right now (a statement is running).
+    pub fn is_busy(&self) -> bool {
+        self.connection.is_locked()
     }
 
     /// Keep-alive: pings the connection when its interval has passed and nothing else holds it.
@@ -539,7 +619,19 @@ impl Session {
         };
         let sql = crate::connection_setup::ping_sql(self.provider.id().as_str());
         let failed = match gate.as_mut() {
-            Some(conn) => conn.execute(sql, &[]).is_err(),
+            // Bounded: a connection a firewall dropped silently would otherwise block here (and
+            // hold the gate) until the system's TCP timeout.
+            Some(conn) => conn
+                .execute_with(
+                    sql,
+                    &[],
+                    &CommandOptions {
+                        timeout_seconds: PING_TIMEOUT_SECONDS,
+                        ..CommandOptions::default()
+                    },
+                    &CancellationToken::none(),
+                )
+                .is_err(),
             None => false,
         };
         if failed {
@@ -582,7 +674,7 @@ impl Session {
 
     /// Runs a catalogue read on the connection, holding the gate. Unlike
     /// [`Session::with_connection`] it leaves open cursors alone: reads do not disturb them.
-    fn with_reader<R>(
+    pub(crate) fn with_reader<R>(
         &self,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
@@ -1322,16 +1414,19 @@ impl Session {
         rows: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<CursorBatch>> {
+        self.reopen_if_lost(cancel)?;
         let mut gate = self.enter(cancel)?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         let dialect = self.dialect();
-        let Some(position) = self.cursors.lock().iter().position(|c| c.id == cursor) else {
+        // Found and read under one lock, by id: the list may change between two locks.
+        let Some((handle, native, mut out)) = self
+            .cursors
+            .lock()
+            .iter_mut()
+            .find(|c| c.id == cursor)
+            .map(|c| (c.handle.clone(), c.native, std::mem::take(&mut c.ahead)))
+        else {
             return Ok(None);
-        };
-        let (handle, native, mut out) = {
-            let mut cursors = self.cursors.lock();
-            let c = &mut cursors[position];
-            (c.handle.clone(), c.native, std::mem::take(&mut c.ahead))
         };
         let options = CommandOptions {
             max_rows: 0,
@@ -1425,7 +1520,7 @@ impl Session {
 
     /// Closes a cursor (a result tab closed); quietly does nothing when it is gone already.
     pub fn close_cursor(&self, cursor: u64) {
-        if !self.has_cursor(cursor) {
+        if !self.has_cursor(cursor) || self.reopen_if_lost(&CancellationToken::none()).is_err() {
             return;
         }
         if let Ok(mut gate) = self.enter_bounded()
@@ -1548,11 +1643,21 @@ impl Session {
     }
 
     pub fn commit(&self) -> GgsResult<()> {
-        self.end_transaction(true)
+        self.end_transaction(true, &CancellationToken::none())
     }
 
     pub fn rollback(&self) -> GgsResult<()> {
-        self.end_transaction(false)
+        self.end_transaction(false, &CancellationToken::none())
+    }
+
+    /// Commits (`commit`) or rolls back what is pending; Stop (`cancel`) interrupts a COMMIT
+    /// or ROLLBACK that waits on the server.
+    pub fn end_transaction_cancellable(
+        &self,
+        commit: bool,
+        cancel: &CancellationToken,
+    ) -> GgsResult<()> {
+        self.end_transaction(commit, cancel)
     }
 
     /// "Commit every N": commits what a running batch has pending, on the batch's own
@@ -1571,14 +1676,18 @@ impl Session {
         Ok(())
     }
 
-    fn end_transaction(&self, commit: bool) -> GgsResult<()> {
-        let mut gate = self.enter_bounded()?;
+    fn end_transaction(&self, commit: bool, cancel: &CancellationToken) -> GgsResult<()> {
+        // A transaction lost with its connection is reported here (GGS-TX-0002), not as
+        // "session not open".
+        self.reopen_if_lost(cancel)?;
+        let mut gate = self.enter_within(cancel, Some(GATE_WAIT))?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_before(conn.as_mut());
         let tx = *self.transaction.lock();
         if !tx.pending() {
             return Ok(());
         }
+        let registration = self.register_cancel(cancel);
         let outcome = if tx.driver_transaction {
             if commit {
                 conn.commit()
@@ -1586,9 +1695,17 @@ impl Session {
                 conn.rollback()
             }
         } else {
-            conn.execute(if commit { "COMMIT" } else { "ROLLBACK" }, &[])
-                .map(|_| ())
+            conn.execute_with(
+                if commit { "COMMIT" } else { "ROLLBACK" },
+                &[],
+                &CommandOptions::default(),
+                cancel,
+            )
+            .map(|_| ())
         };
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
         match outcome {
             Ok(()) => {
                 self.transaction.lock().clear_pending();
@@ -1618,11 +1735,29 @@ impl Session {
     /// and intact; success releases the savepoint and leaves the transaction open. A driver without
     /// savepoints makes the work refused before anything runs (`Grid_CommitPendingFirst`, code
     /// GGS-TX-0001): the user's work is never rolled back silently.
+    ///
+    /// `cancel` interrupts the wait for the gate and, through the driver, a statement of the work
+    /// (one waiting on a row lock); the work passes the same token to its statements.
     pub fn run_in_transaction<R>(
         &self,
+        cancel: &CancellationToken,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        let mut gate = self.enter_bounded()?;
+        self.reopen_if_lost(cancel)?;
+        let mut gate = self.enter_within(cancel, Some(GATE_WAIT))?;
+        let registration = self.register_cancel(cancel);
+        let outcome = self.run_in_transaction_held(&mut gate, work);
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
+        outcome
+    }
+
+    fn run_in_transaction_held<R>(
+        &self,
+        gate: &mut Gate<'_>,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_before(conn.as_mut());
         let tx = *self.transaction.lock();
@@ -1660,7 +1795,7 @@ impl Session {
                             ))
                         }
                     };
-                    self.check_alive(&mut gate);
+                    self.check_alive(gate);
                     result
                 }
             };
@@ -1676,7 +1811,7 @@ impl Session {
                     tracing::warn!(session = %self.id, %error, "rolling back after a failed write failed");
                 }
                 self.transaction.lock().clear_pending();
-                self.check_alive(&mut gate);
+                self.check_alive(gate);
             }
             return outcome;
         }
@@ -1687,7 +1822,7 @@ impl Session {
                 Ok(()) => Ok(value),
                 Err(error) => {
                     let _ = conn.rollback();
-                    self.check_alive(&mut gate);
+                    self.check_alive(gate);
                     Err(error)
                 }
             },
@@ -1695,7 +1830,7 @@ impl Session {
                 if let Err(rollback_error) = conn.rollback() {
                     tracing::warn!(session = %self.id, %rollback_error, "rollback failed");
                 }
-                self.check_alive(&mut gate);
+                self.check_alive(gate);
                 Err(error)
             }
         }

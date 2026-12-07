@@ -22,6 +22,8 @@ const FORBIDDEN: &[&str] = &[
     "chat2db",
     // Libraries of the platform some behaviour came from: describe the behaviour instead.
     "csvhelper",
+    "enum.tryparse",
+    "microsoft.data.sqlite",
     "datagrip",
     "dbeaver",
     "dbforge",
@@ -34,6 +36,7 @@ const FORBIDDEN: &[&str] = &[
     "jetbrains",
     "management studio",
     "numberstyles",
+    "miniexcel",
     "mysql workbench",
     "navicat",
     "omnidb",

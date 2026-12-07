@@ -37,9 +37,22 @@ pub struct Toast {
     pub entry: NotificationEntry,
     pub shown_at: f64,
     pub leaving_since: Option<f64>,
+    /// The title and message in the language they were localized in (its version), so a
+    /// toast is not re-localized every frame it is shown.
+    texts: std::cell::RefCell<(u64, String, String)>,
 }
 
 impl Toast {
+    /// Its title and message, localized again only when the language changed.
+    fn texts(&self) -> std::cell::Ref<'_, (u64, String, String)> {
+        let version = gogosql_localization::version();
+        if self.texts.borrow().0 != version {
+            let n = &self.entry.notification;
+            *self.texts.borrow_mut() = (version, title_of(n), message_of(n));
+        }
+        self.texts.borrow()
+    }
+
     fn lifetime(&self) -> f64 {
         self.entry
             .notification
@@ -64,6 +77,7 @@ impl ToastQueue {
             entry,
             shown_at: now,
             leaving_since: None,
+            texts: std::cell::RefCell::new((u64::MAX, String::new(), String::new())),
         });
         while self
             .toasts
@@ -183,8 +197,8 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
         let opacity = enter * (1.0 - leave);
         let slide = SLIDE * (1.0 - enter) + SLIDE * leave;
 
-        let title = title_of(n);
-        let message = message_of(n);
+        let texts = toast.texts();
+        let (title, message) = (&texts.1, &texts.2);
         let id = Id::unique(("toast", toast.entry.id));
         if y > area.bottom() - 40.0 {
             break;
@@ -232,7 +246,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
                     ui.horizontal_wrapped(|ui| {
                         ui.label(RichText::new(icon).color(accent).size(15.0));
                         ui.label(
-                            RichText::new(&title)
+                            RichText::new(title)
                                 .family(theme::semibold_family())
                                 .color(p.foreground),
                         );
@@ -240,7 +254,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
                     if !message.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&message).color(p.foreground.gamma_multiply(0.8)),
+                                RichText::new(message).color(p.foreground.gamma_multiply(0.8)),
                             )
                             .wrap(),
                         );
@@ -291,7 +305,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
                     color,
                 );
                 let card = ui.interact(rect, id.with("card"), Sense::click());
-                card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
+                card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, title));
                 (
                     card.clicked() && !close.clicked(),
                     close

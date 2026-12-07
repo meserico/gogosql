@@ -20,6 +20,39 @@ pub struct ConnectionsTool {
     folder_edit: String,
     /// A folder being renamed: (old path, new name).
     renaming: Option<(String, String)>,
+    /// The saved connections grouped by folder and filtered, rebuilt only when the list or the
+    /// filter changes (never per frame).
+    view: Option<SavedView>,
+}
+
+/// The saved list as the panel shows it: indices into `source`, by folder.
+struct SavedView {
+    source: std::sync::Arc<Vec<ConnectionDescriptor>>,
+    filter: String,
+    folders: Vec<(String, Vec<usize>)>,
+}
+
+impl SavedView {
+    fn is_for(&self, source: &std::sync::Arc<Vec<ConnectionDescriptor>>, filter: &str) -> bool {
+        std::sync::Arc::ptr_eq(&self.source, source) && self.filter == filter
+    }
+
+    fn build(source: std::sync::Arc<Vec<ConnectionDescriptor>>, filter: &str) -> Self {
+        let needle = filter.trim().to_lowercase();
+        let mut map: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+        for (i, d) in source.iter().enumerate() {
+            if needle.is_empty() || d.display_name.to_lowercase().contains(&needle) {
+                let folder =
+                    gogosql_abstractions::connection_options::connection_folder(d).join("/");
+                map.entry(folder).or_default().push(i);
+            }
+        }
+        Self {
+            source,
+            filter: filter.to_string(),
+            folders: map.into_iter().collect(),
+        }
+    }
 }
 
 /// The drag-and-drop payload of a saved connection row.
@@ -61,7 +94,7 @@ pub(crate) fn drop_target(ui: &Ui, response: &egui::Response, state: &mut AppSta
 pub(crate) fn folder_query_entry(
     ui: &mut Ui,
     state: &mut AppState,
-    connections: &[ConnectionDescriptor],
+    connections: &[&ConnectionDescriptor],
 ) {
     let response = ui.add_enabled(
         !connections.is_empty(),
@@ -73,8 +106,8 @@ pub(crate) fn folder_query_entry(
     );
     if response.clicked() {
         ui.close();
-        let (dialog, connect) =
-            crate::admin::multi_query::MultiQuery::for_folder(state, connections);
+        let owned: Vec<ConnectionDescriptor> = connections.iter().map(|d| (*d).clone()).collect();
+        let (dialog, connect) = crate::admin::multi_query::MultiQuery::for_folder(state, &owned);
         for command in connect {
             state.send(command);
         }
@@ -82,16 +115,29 @@ pub(crate) fn folder_query_entry(
     }
 }
 
-/// Saved connections grouped by folder path (`""` for none), folders sorted.
-pub(crate) fn by_folder(
-    saved: &[ConnectionDescriptor],
-) -> std::collections::BTreeMap<String, Vec<ConnectionDescriptor>> {
-    let mut map: std::collections::BTreeMap<String, Vec<ConnectionDescriptor>> = Default::default();
-    for d in saved {
-        let folder = gogosql_abstractions::connection_options::connection_folder(d).join("/");
-        map.entry(folder).or_default().push(d.clone());
+/// The "Rename folder" field of a folder's context menu. The text being edited belongs to one
+/// folder: opening another folder's menu starts over from that folder's name. Returns
+/// `(from, to)` when OK was pressed.
+pub(crate) fn rename_folder_entry(
+    ui: &mut Ui,
+    renaming: &mut Option<(String, String)>,
+    folder: &str,
+) -> Option<(String, String)> {
+    if renaming.as_ref().is_none_or(|(of, _)| of != folder) {
+        *renaming = Some((folder.to_string(), folder.to_string()));
     }
-    map
+    ui.label(t("Connections_RenameFolder"));
+    if let Some(editing) = renaming.as_mut() {
+        crate::widgets::name_field(
+            ui.text_edit_singleline(&mut editing.1),
+            &t("Connections_RenameFolder"),
+        );
+    }
+    if ui.button(t("Common_Ok")).clicked() {
+        ui.close();
+        return renaming.take();
+    }
+    None
 }
 
 impl ConnectionsTool {
@@ -144,21 +190,22 @@ impl ConnectionsTool {
         let sessions = state.sessions();
         let open_of =
             |d: &ConnectionDescriptor| sessions.iter().find(|s| s.descriptor().id == d.id).cloned();
-        let needle = self.filter.trim().to_lowercase();
-        let saved: Vec<ConnectionDescriptor> = state
-            .saved_connections
-            .iter()
-            .filter(|d| needle.is_empty() || d.display_name.to_lowercase().contains(&needle))
-            .cloned()
-            .collect();
+        let all = state.saved_connections.clone();
+        if !self
+            .view
+            .as_ref()
+            .is_some_and(|v| v.is_for(&all, &self.filter))
+        {
+            self.view = Some(SavedView::build(all.clone(), &self.filter));
+        }
+        let view = self
+            .view
+            .take()
+            .unwrap_or_else(|| SavedView::build(all.clone(), ""));
+        let any_saved = view.folders.iter().any(|(_, l)| !l.is_empty());
         let unsaved: Vec<_> = sessions
             .iter()
-            .filter(|s| {
-                !state
-                    .saved_connections
-                    .iter()
-                    .any(|d| d.id == s.descriptor().id)
-            })
+            .filter(|s| !all.iter().any(|d| d.id == s.descriptor().id))
             .cloned()
             .collect();
 
@@ -168,7 +215,7 @@ impl ConnectionsTool {
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(6, 6))
                     .show(ui, |ui| {
-                        if saved.is_empty() && unsaved.is_empty() {
+                        if !any_saved && unsaved.is_empty() {
                             ui.add_space(20.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(RichText::new(icons::DATABASE).size(28.0).color(p.muted));
@@ -196,12 +243,17 @@ impl ConnectionsTool {
                                     .color(p.muted),
                             );
                             for session in &unsaved {
-                                let descriptor = session.descriptor().clone();
-                                self.row(ui, state, &descriptor, Some(session.clone()), None);
+                                self.row(
+                                    ui,
+                                    state,
+                                    session.descriptor(),
+                                    Some(session.clone()),
+                                    None,
+                                );
                             }
                             ui.add_space(8.0);
                         }
-                        if !saved.is_empty() {
+                        if any_saved {
                             // Dropping a connection on this heading takes it out of its folder.
                             let saved_header = ui.label(
                                 RichText::new(t("Connection_Saved"))
@@ -210,9 +262,11 @@ impl ConnectionsTool {
                                     .color(p.muted),
                             );
                             drop_target(ui, &saved_header, state, "");
-                            for (folder, list) in by_folder(&saved) {
+                            for (folder, indices) in &view.folders {
+                                let list: Vec<&ConnectionDescriptor> =
+                                    indices.iter().map(|&i| &all[i]).collect();
                                 if folder.is_empty() {
-                                    for descriptor in &list {
+                                    for descriptor in list.iter().copied() {
                                         let session = open_of(descriptor);
                                         self.row(ui, state, descriptor, session, Some(""));
                                     }
@@ -228,34 +282,26 @@ impl ConnectionsTool {
                                 .id_salt(("connection_folder", &folder))
                                 .default_open(true)
                                 .show(ui, |ui| {
-                                    for descriptor in &list {
+                                    for descriptor in list.iter().copied() {
                                         let session = open_of(descriptor);
-                                        self.row(ui, state, descriptor, session, Some(&folder));
+                                        self.row(ui, state, descriptor, session, Some(folder));
                                     }
                                 });
-                                drop_target(ui, &header.header_response, state, &folder);
+                                drop_target(ui, &header.header_response, state, folder);
                                 header.header_response.context_menu(|ui| {
                                     folder_query_entry(ui, state, &list);
                                     ui.separator();
-                                    let editing = self
-                                        .renaming
-                                        .get_or_insert_with(|| (folder.clone(), folder.clone()));
-                                    ui.label(t("Connections_RenameFolder"));
-                                    crate::widgets::name_field(
-                                        ui.text_edit_singleline(&mut editing.1),
-                                        &t("Connections_RenameFolder"),
-                                    );
-                                    if ui.button(t("Common_Ok")).clicked() {
-                                        if let Some((from, to)) = self.renaming.take() {
-                                            state.send(wb(W::RenameFolder { from, to }));
-                                        }
-                                        ui.close();
+                                    if let Some((from, to)) =
+                                        rename_folder_entry(ui, &mut self.renaming, folder)
+                                    {
+                                        state.send(wb(W::RenameFolder { from, to }));
                                     }
                                 });
                             }
                         }
                     });
             });
+        self.view = Some(view);
     }
 
     fn row(
@@ -285,7 +331,8 @@ impl ConnectionsTool {
         } else {
             egui::Sense::click()
         };
-        let response = widgets::list_row_sensing(ui, selected, 44.0, sense, |ui| {
+        let name = crate::workspace::connection_name(descriptor);
+        let response = widgets::list_row_sensing(ui, selected, 44.0, sense, &name, |ui| {
             let env = p.environment(descriptor.environment);
             // A status dot: green when open, the environment colour otherwise.
             let (dot, _) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), egui::Sense::hover());
@@ -301,8 +348,7 @@ impl ConnectionsTool {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 ui.horizontal(|ui| {
-                    let name = crate::workspace::connection_name(descriptor);
-                    let mut text = RichText::new(name).family(theme::semibold_family());
+                    let mut text = RichText::new(name.as_str()).family(theme::semibold_family());
                     // The user's colour is dropped in high contrast, where it could be unreadable.
                     if !crate::workspace::prefs::high_contrast()
                         && let Some([r, g, b]) =
@@ -333,7 +379,7 @@ impl ConnectionsTool {
                         ui,
                         state,
                         descriptor,
-                        &session,
+                        session.as_ref(),
                         saved,
                         &mut self.folder_edit,
                     );
@@ -396,7 +442,7 @@ pub(crate) fn connection_menu(
     ui: &mut Ui,
     state: &mut AppState,
     descriptor: &ConnectionDescriptor,
-    session: &Option<std::sync::Arc<gogosql_data::Session>>,
+    session: Option<&std::sync::Arc<gogosql_data::Session>>,
     saved: bool,
     folder_edit: &mut String,
 ) {
@@ -408,7 +454,7 @@ pub(crate) fn connection_menu(
             .clicked()
         {
             state.send(AppCommand::NewQuery(EditorRequest {
-                session: session.clone(),
+                session: session.cloned(),
                 ..Default::default()
             }));
             ui.close();
@@ -420,7 +466,7 @@ pub(crate) fn connection_menu(
                 t("Connection_Disconnect")
             ))
             .clicked()
-            && let Some(s) = &session
+            && let Some(s) = session
         {
             state.send(AppCommand::Disconnect(s.id()));
             ui.close();
@@ -481,5 +527,27 @@ pub(crate) fn connection_menu(
             state.send(AppCommand::DeleteConnection(descriptor.id));
             ui.close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rename_folder_entry;
+
+    #[test]
+    fn the_rename_field_belongs_to_the_folder_whose_menu_is_open() {
+        // (folder whose menu is open, the field's state)
+        let mut h = egui_kittest::Harness::new_ui_state(
+            |ui, s: &mut (String, Option<(String, String)>)| {
+                let _ = rename_folder_entry(ui, &mut s.1, &s.0);
+            },
+            ("A".to_string(), None),
+        );
+        h.run();
+        assert_eq!(h.state().1, Some(("A".into(), "A".into())));
+        // Folder A's menu closed without OK, folder B's opened: B is what gets renamed.
+        h.state_mut().0 = "B".into();
+        h.run();
+        assert_eq!(h.state().1, Some(("B".into(), "B".into())));
     }
 }

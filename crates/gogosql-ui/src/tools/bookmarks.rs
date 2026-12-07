@@ -45,11 +45,12 @@ impl BookmarksTool {
                     BookmarkKind::Object => ph::TABLE,
                     BookmarkKind::ScriptLine => ph::FILE_SQL,
                 };
-                let r = widgets::list_row(ui, false, 34.0, |ui| {
+                let label = crate::workspace::private_text(state, &b.label);
+                let r = widgets::list_row(ui, false, 34.0, &label, |ui| {
                     ui.label(RichText::new(icon).color(p.accent));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(crate::workspace::private_text(state, &b.label));
+                        ui.label(label.as_str());
                         if !b.connection_name.is_empty() {
                             ui.label(
                                 RichText::new(crate::workspace::private_text(
@@ -75,10 +76,20 @@ impl BookmarksTool {
                 }
             }
         });
-        if let Some(id) = remove
-            && let Err(error) = state.stores.bookmarks.remove(id)
-        {
-            state.report(&error, "Error_IoFailure");
+        if let Some(id) = remove {
+            // Written on the stores' background writer, like every bookmark change.
+            let store = state.stores.bookmarks.clone();
+            let reporter = state.reporter.clone();
+            state.stores.write_file("bookmarks", move || {
+                if let Err(error) = store.remove(id) {
+                    reporter.report(
+                        &error,
+                        "Error_IoFailure",
+                        gogosql_abstractions::CorrelationId::new(),
+                    );
+                }
+                Ok(())
+            });
         }
     }
 }

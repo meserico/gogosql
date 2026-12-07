@@ -6,9 +6,7 @@
 
 use crate::registry::ProviderRegistry;
 use crate::session::Session;
-use gogosql_abstractions::{
-    CancellationToken, ConnectionDescriptor, GgsError, GgsResult, ServerInfo,
-};
+use gogosql_abstractions::{CancellationToken, ConnectionDescriptor, GgsResult, ServerInfo};
 use parking_lot::RwLock;
 use std::sync::Arc;
 
@@ -97,9 +95,9 @@ impl ConnectionManager {
         let provider = self.registry.get_required(&descriptor.provider_id)?;
         let session = Session::new(provider, descriptor.clone());
         let outcome = session.open(cancel).and_then(|()| {
-            session.server_info().ok_or_else(|| {
-                GgsError::other("The session opened without reporting server information.")
-            })
+            session
+                .server_info()
+                .ok_or_else(crate::errors::no_server_info)
         });
         session.close();
         outcome

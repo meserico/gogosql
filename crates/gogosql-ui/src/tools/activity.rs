@@ -155,6 +155,44 @@ pub fn task_center(ui: &mut Ui, state: &mut AppState) {
         });
 }
 
+/// Each notification's title, time and message, localized once per change of the history or
+/// the language, not per frame.
+type NotificationTexts = std::sync::Arc<(u64, u64, Vec<(String, String, String)>)>;
+
+fn notification_texts(
+    ctx: &egui::Context,
+    state: &AppState,
+    history: &[gogosql_abstractions::NotificationEntry],
+) -> NotificationTexts {
+    let id = egui::Id::unique("notification_texts");
+    let key = (
+        state.notifications.version(),
+        gogosql_localization::version(),
+    );
+    if let Some(cached) = ctx.data(|d| d.get_temp::<NotificationTexts>(id))
+        && (cached.0, cached.1) == key
+        && cached.2.len() == history.len()
+    {
+        return cached;
+    }
+    let texts: NotificationTexts = std::sync::Arc::new((
+        key.0,
+        key.1,
+        history
+            .iter()
+            .map(|e| {
+                (
+                    title_of(&e.notification),
+                    e.timestamp.format("%H:%M:%S").to_string(),
+                    message_of(&e.notification),
+                )
+            })
+            .collect(),
+    ));
+    ctx.data_mut(|d| d.insert_temp(id, texts.clone()));
+    texts
+}
+
 pub fn notifications(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
     let history = state.notifications.snapshot();
@@ -190,13 +228,15 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
         widgets::placeholder(ui, t("NotificationCenter_Empty"));
         return;
     }
+    let texts = notification_texts(ui.ctx(), state, &history);
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(10, 8))
                 .show(ui, |ui| {
-                    for entry in history.iter().rev() {
+                    for (entry, (title, time, message)) in history.iter().zip(texts.2.iter()).rev()
+                    {
                         let n = &entry.notification;
                         let (icon, color) = match n.severity {
                             NotificationSeverity::Success => (icons::SUCCESS, p.success),
@@ -210,24 +250,19 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
                                 ui.vertical(|ui| {
                                     ui.spacing_mut().item_spacing.y = 1.0;
                                     ui.horizontal(|ui| {
-                                        let mut title = RichText::new(title_of(n));
+                                        let mut title = RichText::new(title.as_str());
                                         if !entry.is_read {
                                             title = title.family(theme::semibold_family());
                                         }
                                         ui.label(title);
                                         ui.label(
-                                            RichText::new(
-                                                entry.timestamp.format("%H:%M:%S").to_string(),
-                                            )
-                                            .size(11.0)
-                                            .color(p.muted),
+                                            RichText::new(time.as_str()).size(11.0).color(p.muted),
                                         );
                                     });
-                                    let message = message_of(n);
                                     if !message.is_empty() {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(message)
+                                                RichText::new(message.as_str())
                                                     .size(12.5)
                                                     .color(p.foreground.gamma_multiply(0.8)),
                                             )
@@ -263,13 +298,66 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
         });
 }
 
+/// One drawn line of the Messages tool: a message's first line carries its time and source,
+/// the lines after it only their text.
+struct MessageRow {
+    time: String,
+    source: String,
+    text: String,
+    is_error: bool,
+}
+
+/// The height of a line of the Messages tool (fixed, so only the lines in view are laid out).
+const MESSAGE_ROW: f32 = 18.0;
+
 #[derive(Default)]
 pub struct MessagesTool {
     errors_only: bool,
-    seen: usize,
+    /// The messages revision last shown: a newer one scrolls to the bottom.
+    seen: u64,
+    /// The lines as drawn, formatted once per change of the log, the privacy mode, the open
+    /// sessions (their names are redacted) or the filter.
+    rows: Vec<MessageRow>,
+    rows_key: Option<(u64, bool, u64, bool)>,
 }
 
 impl MessagesTool {
+    fn refresh(&mut self, state: &AppState) {
+        let key = (
+            state.messages_rev,
+            crate::workspace::privacy(state),
+            state.sessions_version,
+            self.errors_only,
+        );
+        if self.rows_key == Some(key) {
+            return;
+        }
+        self.rows_key = Some(key);
+        self.rows.clear();
+        for m in state
+            .messages
+            .iter()
+            .filter(|m| !self.errors_only || m.is_error)
+        {
+            let text = crate::workspace::redact_sessions(state, &m.text);
+            let mut lines = text.lines();
+            self.rows.push(MessageRow {
+                time: m.timestamp.format("%H:%M:%S").to_string(),
+                source: crate::workspace::private_text(state, &m.source),
+                text: lines.next().unwrap_or_default().to_string(),
+                is_error: m.is_error,
+            });
+            for line in lines {
+                self.rows.push(MessageRow {
+                    time: String::new(),
+                    source: String::new(),
+                    text: line.to_string(),
+                    is_error: m.is_error,
+                });
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         widgets::toolbar(ui, |ui| {
@@ -302,55 +390,59 @@ impl MessagesTool {
                 )
                 .clicked()
             {
-                state.messages.clear();
+                state.clear_messages();
             }
         });
         if state.messages.is_empty() {
             widgets::placeholder(ui, t("Messages_Empty"));
             return;
         }
-        let stick = state.messages.len() != self.seen;
-        self.seen = state.messages.len();
+        self.refresh(state);
+        let stick = state.messages_rev != self.seen;
+        self.seen = state.messages_rev;
+        let rows = &self.rows;
         egui::ScrollArea::both()
             .auto_shrink([false, false])
             .stick_to_bottom(stick)
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        for m in state
-                            .messages
-                            .iter()
-                            .filter(|m| !self.errors_only || m.is_error)
-                        {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(m.timestamp.format("%H:%M:%S").to_string())
+            .show_rows(ui, MESSAGE_ROW, rows.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for row in &rows[range] {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), MESSAGE_ROW),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.add_space(10.0);
+                            // Continuation lines line up under the first line's text.
+                            ui.add_sized(
+                                [58.0, MESSAGE_ROW],
+                                egui::Label::new(
+                                    RichText::new(row.time.as_str())
                                         .monospace()
                                         .size(11.5)
                                         .color(p.muted),
-                                );
+                                ),
+                            );
+                            if !row.source.is_empty() {
                                 ui.label(
-                                    RichText::new(crate::workspace::private_text(state, &m.source))
+                                    RichText::new(row.source.as_str())
                                         .size(12.0)
                                         .color(p.accent),
                                 );
-                                let color = if m.is_error { p.danger } else { p.foreground };
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(crate::workspace::redact_sessions(
-                                            state, &m.text,
-                                        ))
+                            }
+                            let color = if row.is_error { p.danger } else { p.foreground };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(row.text.as_str())
                                         .monospace()
                                         .size(12.0)
                                         .color(color),
-                                    )
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            });
-                        }
-                    });
+                                )
+                                .extend()
+                                .selectable(true),
+                            );
+                        },
+                    );
+                }
             });
     }
 }

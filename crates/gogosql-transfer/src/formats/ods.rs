@@ -31,6 +31,9 @@ const MAXIMUM_ROWS: usize = 1_048_576;
 const MAXIMUM_COLUMNS: usize = 16_384;
 /// The most cells repeat counts may expand a sheet to before reading is refused.
 const MAXIMUM_CELLS: usize = 50_000_000;
+/// The most bytes of text repeat counts may expand a sheet to: a long value repeated across
+/// cells is copied for each one, so the cell count alone does not bound the memory.
+const MAXIMUM_TEXT_BYTES: usize = 1 << 30;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenDocumentSpreadsheetFormat;
@@ -38,6 +41,9 @@ pub struct OpenDocumentSpreadsheetFormat;
 impl DataFormat for OpenDocumentSpreadsheetFormat {
     fn id(&self) -> FormatId {
         FormatId("ods".into())
+    }
+    fn is_text(&self) -> bool {
+        false
     }
     fn display_name_key(&self) -> &'static str {
         "Format_Ods"
@@ -184,7 +190,7 @@ fn read_rows(
     let mut paragraph_depth = 0usize;
     let mut cell_depth = 0usize;
     let mut pending_empty = 0usize;
-    let mut cells_read = 0usize;
+    let mut budget = ExpansionBudget::default();
     // The depth of nested tables inside a sheet that is not the one asked for.
     let mut skip_depth = 0usize;
 
@@ -249,7 +255,7 @@ fn read_rows(
                             row.take(),
                             &mut result,
                             &mut pending_empty,
-                            &mut cells_read,
+                            &mut budget,
                             max_rows,
                         )?;
                         if result.len() >= max_rows {
@@ -261,9 +267,12 @@ fn read_rows(
                     let typed = typed_value(start)?;
                     // A run of identical cells is stored once with a repeat count, so it has to be
                     // expanded or every column after a gap would shift left.
-                    let count = repeat_count(attribute(start, "number-columns-repeated")?, 1024);
+                    let count = repeat_count(
+                        attribute(start, "number-columns-repeated")?,
+                        MAXIMUM_COLUMNS,
+                    );
                     if empty {
-                        push_cells(row.as_mut(), typed.unwrap_or_default(), count);
+                        push_cells(row.as_mut(), typed.unwrap_or_default(), count, &mut budget)?;
                     } else {
                         cell = Some((typed, count, Vec::new()));
                         cell_depth = 0;
@@ -290,7 +299,7 @@ fn read_rows(
                         // The cell itself closes.
                         let (typed, count, paragraphs) = cell.take().expect("a cell is open");
                         let value = typed.unwrap_or_else(|| paragraphs.join("\n"));
-                        push_cells(row.as_mut(), value, count);
+                        push_cells(row.as_mut(), value, count, &mut budget)?;
                     } else {
                         if cell_depth == paragraph_depth {
                             paragraph_depth = 0;
@@ -302,7 +311,7 @@ fn read_rows(
                         row.take(),
                         &mut result,
                         &mut pending_empty,
-                        &mut cells_read,
+                        &mut budget,
                         max_rows,
                     )?;
                     if result.len() >= max_rows {
@@ -351,21 +360,54 @@ fn read_rows(
     })
 }
 
-fn push_cells(row: Option<&mut (Vec<String>, usize)>, value: String, count: usize) {
+/// What repeat counts have expanded the sheet to so far, in cells and in bytes of text. Repeat
+/// counts multiply: a small file can describe billions of cells, or one long value copied into
+/// thousands of them; reading stops past either budget.
+#[derive(Default)]
+struct ExpansionBudget {
+    cells: usize,
+    bytes: usize,
+}
+
+impl ExpansionBudget {
+    fn charge(&mut self, cells: usize, bytes: usize) -> GgsResult<()> {
+        self.cells = self.cells.saturating_add(cells);
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.cells > MAXIMUM_CELLS || self.bytes > MAXIMUM_TEXT_BYTES {
+            return Err(invalid_operation(format!(
+                "The sheet expands to more than {MAXIMUM_CELLS} cells or {MAXIMUM_TEXT_BYTES} bytes through repeated rows and cells; it is not read."
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn push_cells(
+    row: Option<&mut (Vec<String>, usize)>,
+    value: String,
+    count: usize,
+    budget: &mut ExpansionBudget,
+) -> GgsResult<()> {
     if let Some((cells, _)) = row {
-        // A sheet has at most 16,384 columns; repeated cells past that are padding.
+        // A sheet has at most 16,384 columns; repeated cells past that are padding. That bound
+        // is the only one on the count: a smaller one shifted every later value left.
         let count = count.min(MAXIMUM_COLUMNS.saturating_sub(cells.len()));
+        if count > 1 && !value.is_empty() {
+            // The copies beyond the first; the row's own cells are charged when it ends.
+            budget.charge(0, value.len().saturating_mul(count - 1))?;
+        }
         for _ in 0..count {
             cells.push(value.clone());
         }
     }
+    Ok(())
 }
 
 fn finish_row(
     row: Option<(Vec<String>, usize)>,
     result: &mut Vec<Vec<String>>,
     pending_empty: &mut usize,
-    cells_read: &mut usize,
+    budget: &mut ExpansionBudget,
     max_rows: usize,
 ) -> GgsResult<()> {
     let Some((mut cells, repeated)) = row else {
@@ -381,16 +423,12 @@ fn finish_row(
         *pending_empty = (*pending_empty + repeated).min(max_rows);
         return Ok(());
     }
-    // Repeat counts multiply: a small file can describe billions of cells. Refuse past a budget.
-    let expanded = cells
-        .len()
-        .saturating_mul(repeated.min(max_rows.saturating_sub(result.len())));
-    *cells_read = cells_read.saturating_add(expanded);
-    if *cells_read > MAXIMUM_CELLS {
-        return Err(invalid_operation(format!(
-            "The sheet expands to more than {MAXIMUM_CELLS} cells through repeated rows and cells; it is not read."
-        )));
-    }
+    let copies = repeated.min(max_rows.saturating_sub(result.len()));
+    let row_bytes: usize = cells.iter().map(String::len).sum();
+    budget.charge(
+        cells.len().saturating_mul(copies),
+        row_bytes.saturating_mul(copies.saturating_sub(1)),
+    )?;
     while *pending_empty > 0 && result.len() < max_rows {
         result.push(Vec::new());
         *pending_empty -= 1;
@@ -765,11 +803,11 @@ impl DataSink for OdsSink {
 impl MultiTableDataSink for OdsSink {
     fn begin_table(
         &mut self,
-        table_name: &str,
+        table: TableName<'_>,
         schema: &DataSchema,
         _cancel: &CancellationToken,
     ) -> GgsResult<()> {
-        self.begin(table_name, schema)
+        self.begin(table.display, schema)
     }
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
         self.add_rows(rows, cancel)
@@ -782,7 +820,6 @@ impl MultiTableDataSink for OdsSink {
     }
 }
 
-/// Reads a whole stream; used where a library needs the bytes at hand.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,6 +857,25 @@ mod tests {
     #[test]
     fn repeat_inflation_is_refused() {
         let doc = r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row table:number-rows-repeated="1000000"><table:table-cell table:number-columns-repeated="1000"><text:p>x</text:p></table:table-cell></table:table-row></table:table></r>"#;
+        assert!(read_rows(doc.as_bytes(), None, MAXIMUM_ROWS).is_err());
+    }
+
+    #[test]
+    fn a_long_run_of_empty_cells_keeps_later_columns_in_place() {
+        let doc = r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row><table:table-cell table:number-columns-repeated="2000"/><table:table-cell><text:p>v</text:p></table:table-cell></table:table-row></table:table></r>"#;
+        let rows = read_rows(doc.as_bytes(), None, MAXIMUM_ROWS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0].len(), 2001);
+        assert_eq!(rows[0][2000], "v");
+    }
+
+    #[test]
+    fn a_long_value_repeated_across_cells_is_bounded_by_bytes() {
+        let value = "x".repeat(1 << 20);
+        let doc = format!(
+            r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row><table:table-cell table:number-columns-repeated="16000"><text:p>{value}</text:p></table:table-cell></table:table-row></table:table></r>"#
+        );
         assert!(read_rows(doc.as_bytes(), None, MAXIMUM_ROWS).is_err());
     }
 

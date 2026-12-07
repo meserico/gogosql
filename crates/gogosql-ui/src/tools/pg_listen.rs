@@ -9,21 +9,59 @@ use crate::widgets;
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as ph;
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor};
 use gogosql_provider_postgresql::listener::{PgListener, PgNotification};
-use parking_lot::Mutex;
-use std::sync::Arc;
-
-type Connecting = Arc<Mutex<Option<Result<PgListener, String>>>>;
 
 #[derive(Default)]
 pub struct PgListenTool {
     session: Option<uuid::Uuid>,
     listener: Option<PgListener>,
-    connecting: Option<Connecting>,
+    /// The listening connection being opened on the task service, for the session it serves.
+    connecting: Option<(uuid::Uuid, crate::tasks::Pending<PgListener>)>,
     channel: String,
     payload: String,
     filter: String,
     error: Option<String>,
+    /// The listener's notifications, newest first, copied only when its version moves.
+    notes: Vec<PgNotification>,
+    notes_version: Option<u64>,
+    dropped: u64,
+    /// Indices into `notes` that pass `shown_filter`, recomputed when either changes.
+    shown: Vec<usize>,
+    shown_filter: Option<String>,
+}
+
+impl PgListenTool {
+    /// Copies the shared notifications when they changed since the last frame, and refilters
+    /// when they or the filter changed: nothing is cloned or lowered on an idle repaint.
+    fn refresh_notes(&mut self, listener: &PgListener) {
+        {
+            let s = listener.shared.lock();
+            if self.notes_version != Some(s.version()) {
+                self.notes_version = Some(s.version());
+                self.dropped = s.dropped();
+                self.notes.clear();
+                self.notes.extend(s.notifications().iter().rev().cloned());
+                self.shown_filter = None;
+            }
+        }
+        if self.shown_filter.as_deref() != Some(self.filter.as_str()) {
+            let needle = self.filter.to_lowercase();
+            self.shown.clear();
+            self.shown.extend(
+                self.notes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| {
+                        needle.is_empty()
+                            || n.channel.to_lowercase().contains(&needle)
+                            || n.payload.to_lowercase().contains(&needle)
+                    })
+                    .map(|(i, _)| i),
+            );
+            self.shown_filter = Some(self.filter.clone());
+        }
+    }
 }
 
 fn row_text(n: &PgNotification) -> String {
@@ -49,28 +87,29 @@ impl PgListenTool {
                     .eq_ignore_ascii_case(gogosql_provider_postgresql::PROVIDER_KEY)
             })
             .collect();
-        if let Some(slot) = &self.connecting
-            && let Some(result) = slot.lock().take()
-        {
-            match result {
-                Ok(listener) => self.listener = Some(listener),
-                Err(e) => self.error = Some(e),
-            }
-        }
-        if self
-            .connecting
-            .as_ref()
-            .is_some_and(|_| self.listener.is_some() || self.error.is_some())
-        {
-            self.connecting = None;
-        }
         let current = self
             .session
             .and_then(|id| sessions.iter().find(|s| s.id() == id).cloned());
         if self.session.is_some() && current.is_none() {
-            // The session closed: so does the listening connection.
+            // The session closed: so does the listening connection, and one still opening is
+            // dropped as soon as it is open (its handle goes with it).
             self.session = None;
             self.listener = None;
+            if let Some((_, pending)) = self.connecting.take() {
+                pending.cancel();
+            }
+        }
+        if let Some((for_session, pending)) = &self.connecting
+            && let Some(result) = pending.poll()
+        {
+            // A listener opened for a session no longer chosen is dropped (and disconnects).
+            if self.session == Some(*for_session) {
+                match result {
+                    Ok(listener) => self.listener = Some(listener),
+                    Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
+                }
+            }
+            self.connecting = None;
         }
         ui.horizontal(|ui| {
             ui.label(t("PgListen_Connection"));
@@ -93,21 +132,25 @@ impl PgListenTool {
                             self.session = Some(s.id());
                             self.listener = None;
                             self.error = None;
-                            let slot: Connecting = Arc::new(Mutex::new(None));
-                            self.connecting = Some(slot.clone());
+                            if let Some((_, old)) = self.connecting.take() {
+                                old.cancel();
+                            }
+                            // On the task service: shown in the Task Center, cancellable there.
                             let session = s.clone();
                             let ctx = ui.ctx().clone();
-                            std::thread::spawn(move || {
-                                let wake_ctx = ctx.clone();
-                                let result = session
-                                    .effective_descriptor()
-                                    .and_then(|d| {
-                                        PgListener::start(&d, move || wake_ctx.request_repaint())
-                                    })
-                                    .map_err(|e| e.to_string());
-                                *slot.lock() = Some(result);
+                            let task = BackgroundTaskDescriptor::new("PgListen_Opening")
+                                .category(BackgroundTaskCategory::Connection)
+                                .owner(s.id().to_string())
+                                .args(&[&s.descriptor().display_name]);
+                            let pending = state.spawn(task, move |_, _| {
+                                let wake = ctx.clone();
+                                let listener = session.effective_descriptor().and_then(|d| {
+                                    PgListener::start(&d, move || wake.request_repaint())
+                                });
                                 ctx.request_repaint();
+                                listener
                             });
+                            self.connecting = Some((s.id(), pending));
                         }
                     }
                 });
@@ -122,17 +165,18 @@ impl PgListenTool {
         if let Some(error) = &self.error {
             ui.label(RichText::new(error).color(p.danger));
         }
-        let Some(listener) = &self.listener else {
+        let Some(listener) = self.listener.take() else {
             return;
         };
-        let (channels, notifications, error, closed) = {
+        // Taken for the frame so the panel's own caches can be refreshed beside it.
+        self.listener_ui(ui, p, &listener);
+        self.listener = Some(listener);
+    }
+
+    fn listener_ui(&mut self, ui: &mut Ui, p: &Palette, listener: &PgListener) {
+        let (channels, error, closed) = {
             let s = listener.shared.lock();
-            (
-                s.channels.clone(),
-                s.notifications.clone(),
-                s.error.clone(),
-                s.closed,
-            )
+            (s.channels.clone(), s.error.clone(), s.closed)
         };
         if let Some(error) = &error {
             ui.label(RichText::new(error).color(p.danger));
@@ -203,36 +247,28 @@ impl PgListenTool {
                 ),
                 &t("PgListen_Filter"),
             );
-            let needle = self.filter.to_lowercase();
-            let shown: Vec<&PgNotification> = notifications
-                .iter()
-                .filter(|n| {
-                    needle.is_empty()
-                        || n.channel.to_lowercase().contains(&needle)
-                        || n.payload.to_lowercase().contains(&needle)
-                })
-                .collect();
+            // After the filter field, so a key typed this frame is already applied.
+            self.refresh_notes(listener);
+            let shown = &self.shown;
             ui.label(
                 RichText::new(tf("PgListen_Count", &[&shown.len().to_string()])).color(p.muted),
             );
             if widgets::button(ui, Some(ph::COPY), &t("Menu_Edit_Copy")).clicked() {
-                let text: Vec<String> = shown.iter().map(|n| row_text(n)).collect();
+                let text: Vec<String> = shown.iter().map(|&i| row_text(&self.notes[i])).collect();
                 ui.ctx().copy_text(text.join("\n"));
             }
             if widgets::button(ui, Some(ph::TRASH), &t("PgListen_Clear")).clicked() {
-                listener.shared.lock().notifications.clear();
+                listener.shared.lock().clear_notifications();
+                ui.ctx().request_repaint();
+            }
+            if self.dropped > 0 {
+                ui.label(
+                    RichText::new(tf("PgListen_Dropped", &[&self.dropped.to_string()]))
+                        .color(p.muted),
+                );
             }
         });
-        let needle = self.filter.to_lowercase();
-        let shown: Vec<&PgNotification> = notifications
-            .iter()
-            .rev()
-            .filter(|n| {
-                needle.is_empty()
-                    || n.channel.to_lowercase().contains(&needle)
-                    || n.payload.to_lowercase().contains(&needle)
-            })
-            .collect();
+        let (notes, shown) = (&self.notes, &self.shown);
         TableBuilder::new(ui)
             .striped(true)
             .column(Column::auto().at_least(90.0))
@@ -253,7 +289,7 @@ impl PgListenTool {
             })
             .body(|body| {
                 body.rows(20.0, shown.len(), |mut row| {
-                    let n = shown[row.index()];
+                    let n = &notes[shown[row.index()]];
                     row.col(|ui| {
                         ui.label(n.received.format("%H:%M:%S%.3f").to_string());
                     });

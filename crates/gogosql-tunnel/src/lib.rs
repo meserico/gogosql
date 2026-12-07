@@ -1,5 +1,5 @@
 //! Tunnels in front of a database connection: an SSH local forward (password, key with
-//! passphrase, agent, `~/.ssh/config`, one jump host, keep-alive, known-hosts check) and/or a
+//! passphrase, agent, `~/.ssh/config`, a chain of jump hosts, keep-alive, known-hosts check) and/or a
 //! SOCKS5 proxy. **Proxy** pattern (GoF): the engine's driver connects to `127.0.0.1:<port>` as
 //! if it were the server, and this crate carries the bytes to the real one.
 //!
@@ -202,7 +202,8 @@ async fn run(
                 .main
                 .disconnect(russh::Disconnect::ByApplication, "", "en")
                 .await;
-            if let Some(jump) = sessions.jump {
+            // The jump hosts close last-first, each after the session it carried.
+            for jump in sessions.jumps.iter().rev() {
                 let _ = jump
                     .disconnect(russh::Disconnect::ByApplication, "", "en")
                     .await;
@@ -245,7 +246,8 @@ async fn run(
 
 struct Sessions {
     main: Arc<client::Handle<HostKeyCheck>>,
-    jump: Option<Arc<client::Handle<HostKeyCheck>>>,
+    /// The ProxyJump hosts, in the order they are passed through.
+    jumps: Vec<Arc<client::Handle<HostKeyCheck>>>,
 }
 
 /// Checks the server's key against `~/.ssh/known_hosts`: a known key passes, a changed key is
@@ -360,9 +362,23 @@ fn resolve(host: &str, port: Option<u16>, user: &str, use_config: bool) -> (Hop,
         identity_files: Vec::new(),
     };
     let mut jump = None;
+    let local_user = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_default();
+    let mut identity_files = Vec::new();
     if use_config && let Some(found) = ssh_config::lookup(host) {
         if let Some(h) = found.host_name {
-            hop.host = h;
+            // In HostName, `%h` is the alias as typed.
+            hop.host = ssh_config::expand_tokens(
+                &h,
+                &ssh_config::Tokens {
+                    host,
+                    alias: host,
+                    port: hop.port,
+                    remote_user: user,
+                    local_user: &local_user,
+                },
+            );
         }
         if port.is_none()
             && let Some(p) = found.port
@@ -374,21 +390,30 @@ fn resolve(host: &str, port: Option<u16>, user: &str, use_config: bool) -> (Hop,
         {
             hop.user = u;
         }
-        hop.identity_files = found.identity_files.iter().map(|f| expand(f)).collect();
+        identity_files = found.identity_files;
         jump = found.proxy_jump;
     }
     if hop.user.is_empty() {
-        hop.user = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_default();
+        hop.user = local_user.clone();
     }
+    let tokens = ssh_config::Tokens {
+        host: &hop.host,
+        alias: host,
+        port: hop.port,
+        remote_user: &hop.user,
+        local_user: &local_user,
+    };
+    hop.identity_files = identity_files
+        .iter()
+        .map(|f| expand(&ssh_config::expand_tokens(f, &tokens)))
+        .collect();
     (hop, jump)
 }
 
 /// `[user@]host[:port]`, with an IPv6 host in brackets (`[::1]:2222`). The port is `None` when
 /// the text has none.
 fn parse_jump(text: &str) -> (String, String, Option<u16>) {
-    let text = text.split(',').next().unwrap_or("").trim();
+    let text = text.trim();
     let (user, rest) = match text.rsplit_once('@') {
         Some((u, r)) => (u.to_string(), r),
         None => (String::new(), text),
@@ -598,32 +623,49 @@ async fn open_ssh(options: &SshOptions, proxy: Option<&ProxyOptions>) -> Result<
     } else {
         Some(options.jump_host.clone())
     };
-    match jump_text {
-        None => {
-            let stream = dial(proxy, &hop.host, hop.port).await?;
-            let main = handshake(stream, &hop, options).await?;
-            Ok(Sessions {
-                main: Arc::new(main),
-                jump: None,
-            })
+    // `ProxyJump a,b` goes through a, then b: each hop is reached through the one before it.
+    let jump_texts: Vec<&str> = jump_text
+        .as_deref()
+        .map(|j| {
+            j.split(',')
+                .map(str::trim)
+                .filter(|j| !j.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut jumps: Vec<Arc<client::Handle<HostKeyCheck>>> = Vec::with_capacity(jump_texts.len());
+    for text in jump_texts {
+        let (user, host, port) = parse_jump(text);
+        let (mut jump_hop, _) = resolve(&host, port, &user, options.use_config);
+        if jump_hop.user.is_empty() {
+            jump_hop.user = hop.user.clone();
         }
-        Some(jump) => {
-            let (user, host, port) = parse_jump(&jump);
-            let (mut jump_hop, _) = resolve(&host, port, &user, options.use_config);
-            if jump_hop.user.is_empty() {
-                jump_hop.user = hop.user.clone();
-            }
-            let stream = dial(proxy, &jump_hop.host, jump_hop.port).await?;
-            let jump_session = handshake(stream, &jump_hop, options).await?;
-            let channel = jump_session
+        let session = through(jumps.last(), proxy, &jump_hop, options).await?;
+        jumps.push(Arc::new(session));
+    }
+    let main = through(jumps.last(), proxy, &hop, options).await?;
+    Ok(Sessions {
+        main: Arc::new(main),
+        jumps,
+    })
+}
+
+/// The SSH session with `hop`, reached directly (or through the proxy) when `previous` is
+/// `None`, else through a channel of the previous jump host.
+async fn through(
+    previous: Option<&Arc<client::Handle<HostKeyCheck>>>,
+    proxy: Option<&ProxyOptions>,
+    hop: &Hop,
+    options: &SshOptions,
+) -> Result<client::Handle<HostKeyCheck>, String> {
+    match previous {
+        None => handshake(dial(proxy, &hop.host, hop.port).await?, hop, options).await,
+        Some(previous) => {
+            let channel = previous
                 .channel_open_direct_tcpip(hop.host.clone(), u32::from(hop.port), "127.0.0.1", 0)
                 .await
                 .map_err(|e| format!("The jump host could not reach {}: {e}", hop.host))?;
-            let main = handshake(channel.into_stream(), &hop, options).await?;
-            Ok(Sessions {
-                main: Arc::new(main),
-                jump: Some(Arc::new(jump_session)),
-            })
+            handshake(channel.into_stream(), hop, options).await
         }
     }
 }

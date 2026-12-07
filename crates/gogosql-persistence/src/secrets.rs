@@ -126,7 +126,7 @@ impl KeyringSecretStore {
 }
 
 fn keyring_error(error: keyring::Error) -> GgsError {
-    GgsError::other(error.to_string())
+    crate::errors::secret_store_failed(error)
 }
 
 impl SecretStore for KeyringSecretStore {
@@ -153,7 +153,7 @@ impl SecretStore for KeyringSecretStore {
         // Read back: a password that silently was not saved is the failure that matters.
         match self.get(key)? {
             Some(stored) if stored == secret => Ok(()),
-            _ => Err(GgsError::other("The secret store did not keep the secret.")),
+            _ => Err(crate::errors::secret_not_kept()),
         }
     }
     fn delete(&self, key: &str) -> GgsResult<()> {
@@ -315,7 +315,7 @@ mod secret_tool {
     use std::process::{Command, Stdio};
 
     use super::{SERVICE_NAME, SecretStore};
-    use gogosql_abstractions::{GgsError, GgsResult};
+    use gogosql_abstractions::GgsResult;
 
     /// Whether a `secret-tool lookup` exit means the secret service is there.
     pub(crate) fn probe_answered(code: Option<i32>, stderr: &[u8]) -> bool {
@@ -428,9 +428,7 @@ mod secret_tool {
             if ok {
                 Ok(())
             } else {
-                Err(GgsError::other(format!(
-                    "The secret service refused to store the secret: {output}"
-                )))
+                Err(crate::errors::secret_store_failed(output))
             }
         }
         fn delete(&self, key: &str) -> GgsResult<()> {
@@ -453,7 +451,7 @@ mod dpapi {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
 
-    use gogosql_abstractions::{GgsError, GgsResult};
+    use gogosql_abstractions::GgsResult;
     use parking_lot::Mutex;
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
@@ -487,7 +485,9 @@ mod dpapi {
             }
             match cache.as_mut() {
                 Some(secrets) => f(secrets),
-                None => Err(GgsError::other("The secret cache could not be loaded.")),
+                None => Err(crate::errors::secret_store_failed(
+                    "the secret cache could not be loaded",
+                )),
             }
         }
 
@@ -514,9 +514,10 @@ mod dpapi {
         }
 
         fn flush(&self, secrets: &BTreeMap<String, String>) -> GgsResult<()> {
-            let plain = serde_json::to_vec(secrets).map_err(|e| GgsError::other(e.to_string()))?;
-            let protected = protect(&plain)
-                .ok_or_else(|| GgsError::other("DPAPI refused to protect the secrets."))?;
+            let plain = serde_json::to_vec(secrets).map_err(crate::errors::secret_store_failed)?;
+            let protected = protect(&plain).ok_or_else(|| {
+                crate::errors::secret_store_failed("DPAPI refused to protect the secrets")
+            })?;
             crate::json::write_atomic(&self.path, &protected)?;
             Ok(())
         }

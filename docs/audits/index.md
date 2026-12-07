@@ -30,3 +30,14 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: query builder, debugger, object editor, reports, printing (cycle 2)](2026-12-07-c2-ui-documents-large.md) | 3 | 7 | 8 | Fixed |
 | [Interface: results grid, charts, plans (cycle 2)](2026-12-07-c2-ui-results.md) | 4 | 8 | 14 | Fixed |
 | [Providers: Oracle and MySQL full read (cycle 2)](2026-12-07-c2-oracle-mysql.md) | 0 | 8 | 4 | Fixed |
+
+## Cycle 3 (2026-12-07)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Providers: PostgreSQL and SQL Server (cycle 3)](2026-12-07-c3-postgresql-sqlserver.md) | 0 | 6 | 6 | Fixed |
+| [gogosql-transfer and the import/export wizards (cycle 3)](2026-12-07-c3-transfer-wizards.md) | 1 | 9 | 13 | Fixed |
+| [Interface: shell, state and main tools (cycle 3)](2026-12-07-c3-ui-shell-tools.md) | 1 | 11 | 10 | Fixed |
+| [gogosql-data and gogosql-persistence (cycle 3)](2026-12-07-c3-data-persistence.md) | 2 | 6 | 6 | Fixed |
+| [Debugger, jobs, completion, admin (cycle 3)](2026-12-07-c3-debugger-jobs-completion.md) | 1 | 8 | 13 | Fixed |
+| [SQLite, DuckDB, ODBC, SSH tunnel, plugins (cycle 3)](2026-12-07-c3-sqlite-duckdb-odbc-tunnel-plugins.md) | 2 | 5 | 8 | Fixed |

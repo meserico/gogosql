@@ -66,13 +66,25 @@ impl ConnectionsIo {
                 Err(e) => self.message = Some((false, e.to_string())),
             }
         } else {
+            let registry = state.registry.clone();
+            // The engine's own parameters that load code (an ODBC driver by path).
+            let executable = |d: &ConnectionDescriptor| {
+                registry
+                    .find(&d.provider_id)
+                    .map(|p| p.executable_parameters(d))
+                    .unwrap_or_default()
+            };
             let outcome = std::fs::read(&path).map_err(Into::into).and_then(|bytes| {
-                gogosql_persistence::import_connections(&bytes, Some(self.passphrase.as_str()))
+                gogosql_persistence::import_connections(
+                    &bytes,
+                    Some(self.passphrase.as_str()),
+                    &executable,
+                )
             });
             match outcome {
-                Ok(list) => {
+                Ok(import) => {
                     let mut saved = 0;
-                    for d in &list {
+                    for d in &import.connections {
                         match state.stores.save_connection(d) {
                             Ok(()) => saved += 1,
                             Err(error) => {
@@ -87,7 +99,25 @@ impl ConnectionsIo {
                         Some("Connections_Imported"),
                         &[saved.to_string()],
                     );
-                    self.message = Some((true, tf("Connections_Imported", &[&saved])));
+                    let mut text = tf("Connections_Imported", &[&saved]);
+                    if !import.removed.is_empty() {
+                        // Settings that would run a command or SQL on connect are never
+                        // imported; the user is told which connections had them.
+                        let names: Vec<&str> =
+                            import.removed.iter().map(|(n, _)| n.as_str()).collect();
+                        text.push('\n');
+                        text.push_str(&tf(
+                            "Connections_ImportRemovedExecutable",
+                            &[&names.join(", ")],
+                        ));
+                        state.notify_simple(
+                            NotificationSeverity::Warning,
+                            "Connections_ImportedTitle",
+                            Some("Connections_ImportRemovedExecutable"),
+                            &[names.join(", ")],
+                        );
+                    }
+                    self.message = Some((true, text));
                 }
                 Err(e) => self.message = Some((false, e.to_string())),
             }

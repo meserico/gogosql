@@ -10,7 +10,7 @@ use gogosql_abstractions::{
     CancellationToken, ColumnDefinition, GgsError, GgsResult, MetadataNode, TableDefinition, Value,
 };
 use gogosql_data::Session;
-use gogosql_data::admin::{Engine, ObjectAdmin};
+use gogosql_data::admin::Engine;
 use gogosql_sql::Dialect;
 
 /// What happens to the target table before rows are written.
@@ -110,12 +110,35 @@ fn args_of(type_name: &str) -> Vec<u32> {
     }
 }
 
-/// The family of an engine type name.
+/// The family of a type name read without knowing its engine (generated data, generic sources).
+/// A copy knows where the column comes from and goes through [`family_of_engine`].
 pub fn family_of(type_name: &str) -> TypeFamily {
+    family_of_engine(type_name, Engine::Generic)
+}
+
+/// The family of a type name as `source` means it. The same name stands for different things on
+/// different engines: an Oracle `DATE` holds a time of day to the second, so it is a timestamp
+/// (mapping it to a date-only type dropped the time without an error); a SQL Server `timestamp`
+/// is a `rowversion`, eight bytes of binary, not a point in time.
+pub fn family_of_engine(type_name: &str, source: Engine) -> TypeFamily {
     let lower = type_name.trim().to_ascii_lowercase();
     let base = lower.split('(').next().unwrap_or("").trim().to_string();
     let args = args_of(&lower);
     let has = |w: &str| base.contains(w);
+    match (source, base.as_str()) {
+        (Engine::Oracle, "date") => return TypeFamily::Timestamp,
+        // A MySQL `BIT(n)` wider than one bit is a bit field its driver reads as an unsigned
+        // number: kept as that number (64 bits do not fit a signed BIGINT).
+        (Engine::MySql, "bit") if args.first().is_some_and(|n| *n > 1) => {
+            return if args[0] >= 64 {
+                TypeFamily::Decimal(20, 0)
+            } else {
+                TypeFamily::BigInt
+            };
+        }
+        (Engine::SqlServer, "timestamp" | "rowversion") => return TypeFamily::Binary,
+        _ => {}
+    }
     // The whole name is looked at: `timestamp(6) with time zone` has its precision before the
     // zone, so `base` stops at `timestamp`. A time of day with a zone stays a time.
     let zoned = lower.contains("with time zone") || lower.contains("with local time zone");
@@ -155,14 +178,17 @@ pub fn family_of(type_name: &str) -> TypeFamily {
             [p] => TypeFamily::Decimal(*p, 0),
             _ => TypeFamily::Decimal(38, 10),
         },
-        "decimal" | "numeric" | "money" | "smallmoney" => match args.as_slice() {
+        // SQL Server's money types are fixed-point with four decimals: exact, not 38,10.
+        "money" => TypeFamily::Decimal(19, 4),
+        "smallmoney" => TypeFamily::Decimal(10, 4),
+        "decimal" | "numeric" => match args.as_slice() {
             [p, s] => TypeFamily::Decimal(*p, *s),
             [p] => TypeFamily::Decimal(*p, 0),
             _ => TypeFamily::Decimal(38, 10),
         },
         "float" | "real" | "double" | "double precision" | "float4" | "float8"
         | "binary_double" | "binary_float" => TypeFamily::Double,
-        // A MySQL `BIT(n)` wider than one bit is a bit field, not a flag.
+        // A `BIT(n)` wider than one bit is a bit string, not a flag.
         "bit" if args.first().is_some_and(|n| *n > 1) => TypeFamily::Binary,
         "bool" | "boolean" | "bit" => TypeFamily::Bool,
         "date" => TypeFamily::Date,
@@ -175,7 +201,7 @@ pub fn family_of(type_name: &str) -> TypeFamily {
         "uuid" | "uniqueidentifier" => TypeFamily::Uuid,
         "json" | "jsonb" => TypeFamily::Json,
         "bytea" | "blob" | "longblob" | "mediumblob" | "tinyblob" | "varbinary" | "binary"
-        | "image" | "raw" | "long raw" => TypeFamily::Binary,
+        | "image" | "raw" | "long raw" | "rowversion" => TypeFamily::Binary,
         _ if has("char") || has("text") || has("string") || has("clob") || has("varchar") => {
             TypeFamily::Text(args.first().copied().filter(|n| *n > 0))
         }
@@ -277,7 +303,7 @@ pub fn map_type(type_name: &str, source: Engine, target: Engine) -> String {
     if source == target && source != Engine::Generic {
         type_name.to_string()
     } else {
-        render_family(family_of(type_name), target)
+        render_family(family_of_engine(type_name, source), target)
     }
 }
 
@@ -367,10 +393,25 @@ pub fn prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) ->
                 .collect()
         }
         TargetMode::Recreate => {
-            let mut v = vec![format!("DROP TABLE {name}")];
+            let engine = Engine::of(&target.provider().id());
+            let mut v = vec![drop_table_if_exists(engine, &name)];
             v.extend(create());
             v
         }
+    }
+}
+
+/// `DROP TABLE` that succeeds when the table is not there, so "drop and create" also works on a
+/// target that does not have the table yet. Oracle has no `IF EXISTS` before 23ai: its block
+/// ignores only ORA-00942 (table or view does not exist).
+fn drop_table_if_exists(engine: Engine, name: &str) -> String {
+    match engine {
+        Engine::Oracle => format!(
+            "BEGIN EXECUTE IMMEDIATE 'DROP TABLE {}'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -942 THEN RAISE; END IF; END;",
+            name.replace('\'', "''")
+        ),
+        Engine::Generic => format!("DROP TABLE {name}"),
+        _ => format!("DROP TABLE IF EXISTS {name}"),
     }
 }
 
@@ -587,26 +628,49 @@ pub fn copy_table(
     }
     // The source is read on a private connection, a batch at a time, so a large table is never
     // held in memory whole and the target (possibly the same session) stays free for the writes.
-    let outcome = (|| -> GgsResult<()> {
-        let mut reader = source.open_private_connection(cancel)?;
-        reader.stream_rows(
-            &select,
-            &[],
-            &gogosql_data::CommandOptions::default(),
-            batch,
-            cancel,
-            &mut |_, rows| {
-                cancel.check()?;
-                if rows.is_empty() {
-                    return Ok(());
-                }
+    // **Producer–consumer**: the writes run on their own thread, one batch in flight. A driver
+    // may call back from inside its own async runtime (SQL Server's does), where another
+    // driver's blocking client (PostgreSQL's) cannot run; the reader also keeps going while the
+    // target writes.
+    let outcome = std::thread::scope(|scope| -> GgsResult<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Vec<Value>>>(1);
+        let writer = scope.spawn(move || -> GgsResult<()> {
+            for rows in receiver {
                 write_block(&rows)?;
-                written += rows.len() as u64;
-                progress(written);
-                Ok(())
-            },
-        )
-    })();
+            }
+            Ok(())
+        });
+        let read = (|| -> GgsResult<()> {
+            let mut reader = source.open_private_connection(cancel)?;
+            reader.stream_rows(
+                &select,
+                &[],
+                &gogosql_data::CommandOptions::default(),
+                batch,
+                cancel,
+                &mut |_, rows| {
+                    cancel.check()?;
+                    if rows.is_empty() {
+                        return Ok(());
+                    }
+                    let count = rows.len() as u64;
+                    // A closed channel means the writer stopped on an error, reported below.
+                    sender
+                        .send(rows)
+                        .map_err(|_| GgsError::other("The target stopped accepting rows."))?;
+                    written += count;
+                    progress(written);
+                    Ok(())
+                },
+            )
+        })();
+        drop(sender);
+        let wrote = writer
+            .join()
+            .unwrap_or_else(|_| Err(GgsError::other("The target writer stopped unexpectedly.")));
+        // The writer's own error explains a read that stopped because of it.
+        wrote.and(read)
+    });
     if let Some(identity) = &identity
         && let Err(e) = target.with_connection(|c| c.execute(&identity.off, &[]))
     {
@@ -747,22 +811,6 @@ fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
         .join(", ")
 }
 
-/// Upsert statements for rows read from a file into a table with a primary key (import "update
-/// if exists"). `None` when the table has no key or the engine no upsert.
-pub fn upsert_statements(
-    admin: &dyn ObjectAdmin,
-    dialect: &dyn Dialect,
-    table: &TableDefinition,
-    rows: &[Vec<Value>],
-) -> Option<Vec<String>> {
-    rows.iter()
-        .map(|r| {
-            let values: Vec<String> = r.iter().map(|v| dialect.format_literal(v)).collect();
-            admin.upsert(dialect, table, &values)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -791,6 +839,43 @@ mod tests {
             Some("SET session_replication_role = DEFAULT")
         );
         assert!(restore(Engine::Generic, None).is_none());
+    }
+
+    #[test]
+    fn engine_specific_type_names_keep_their_meaning() {
+        // Oracle DATE keeps its time of day.
+        assert_eq!(
+            map_type("DATE", Engine::Oracle, Engine::PostgreSql),
+            "TIMESTAMP"
+        );
+        assert_eq!(
+            map_type("DATE", Engine::Oracle, Engine::MySql),
+            "DATETIME(6)"
+        );
+        assert_eq!(map_type("date", Engine::PostgreSql, Engine::Oracle), "DATE");
+        // SQL Server timestamp is a rowversion.
+        assert_eq!(
+            map_type("timestamp", Engine::SqlServer, Engine::PostgreSql),
+            "BYTEA"
+        );
+        assert_eq!(
+            map_type("rowversion", Engine::SqlServer, Engine::MySql),
+            "LONGBLOB"
+        );
+        assert_eq!(
+            map_type("timestamp", Engine::MySql, Engine::SqlServer),
+            "DATETIME2"
+        );
+    }
+
+    #[test]
+    fn recreate_drops_only_a_table_that_exists() {
+        assert_eq!(
+            drop_table_if_exists(Engine::PostgreSql, "\"s\".\"t\""),
+            "DROP TABLE IF EXISTS \"s\".\"t\""
+        );
+        let oracle = drop_table_if_exists(Engine::Oracle, "\"T\"");
+        assert!(oracle.contains("-942") && oracle.contains("DROP TABLE \"T\""));
     }
 
     #[test]
@@ -841,7 +926,19 @@ mod tests {
         );
         assert_eq!(
             map_type("bit(8)", Engine::MySql, Engine::PostgreSql),
-            "BYTEA"
+            "BIGINT"
+        );
+        assert_eq!(
+            map_type("bit(64)", Engine::MySql, Engine::SqlServer),
+            "NUMERIC(20, 0)"
+        );
+        assert_eq!(
+            map_type("money", Engine::SqlServer, Engine::PostgreSql),
+            "NUMERIC(19, 4)"
+        );
+        assert_eq!(
+            map_type("smallmoney", Engine::SqlServer, Engine::MySql),
+            "DECIMAL(10, 4)"
         );
         assert_eq!(
             map_type("bit", Engine::SqlServer, Engine::PostgreSql),

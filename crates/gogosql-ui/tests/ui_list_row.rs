@@ -17,6 +17,7 @@ fn buttons_inside_a_draggable_row_take_the_click() {
             false,
             44.0,
             egui::Sense::click_and_drag(),
+            "Saved connection",
             |ui| {
                 if ui.button("Connect").clicked() {
                     button.set(button.get() + 1);
@@ -32,4 +33,16 @@ fn buttons_inside_a_draggable_row_take_the_click() {
     h.run();
     assert_eq!(clicks.get(), 1, "the button inside the row was not clicked");
     assert_eq!(row_clicks.get(), 0, "the row took the button's click");
+}
+
+/// A clickable row is announced by its name, like any button.
+#[test]
+fn a_list_row_has_an_accessible_name() {
+    let mut h = Harness::new_ui(|ui| {
+        gogosql_ui::widgets::list_row(ui, false, 30.0, "Production database", |ui| {
+            ui.label("prod");
+        });
+    });
+    h.run();
+    h.get_by_label("Production database");
 }

@@ -217,7 +217,7 @@ impl Palette {
                 target: Target::Bookmark(b),
             });
         }
-        for d in &state.saved_connections {
+        for d in state.saved_connections.iter() {
             fixed.push(Entry {
                 icon: ph::PLUGS_CONNECTED,
                 text: crate::workspace::connection_name(d),
@@ -415,7 +415,7 @@ impl Overlay for Palette {
             .show(ui, |ui| {
                 for (index, entry) in entries.iter().enumerate() {
                     let selected = index == self.selected;
-                    let r = crate::widgets::list_row(ui, selected, 30.0, |ui| {
+                    let r = crate::widgets::list_row(ui, selected, 30.0, &entry.text, |ui| {
                         ui.label(RichText::new(entry.icon).color(p.accent));
                         ui.label(&entry.text);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

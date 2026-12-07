@@ -274,10 +274,42 @@ pub fn token_request(client_id: &str, assertion: &str) -> Vec<(&'static str, Str
     ]
 }
 
-/// Reads the access token, or Entra's error, from the token endpoint's JSON answer.
-pub fn read_token_response(body: &serde_json::Value) -> GgsResult<String> {
+/// How long Entra's token request may take; matches the TDS connect timeout.
+const TOKEN_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The lifetime assumed when Entra's answer leaves `expires_in` out.
+const DEFAULT_TOKEN_LIFETIME_SECS: u64 = 3600;
+
+/// An Entra access token and the moment it stops being accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessToken {
+    pub token: String,
+    pub expires_at: std::time::Instant,
+}
+
+impl AccessToken {
+    /// Still usable for a login at `now` with `margin` to spare.
+    pub fn fresh_at(&self, now: std::time::Instant, margin: std::time::Duration) -> bool {
+        now + margin < self.expires_at
+    }
+}
+
+/// Reads the access token, or Entra's error, from the token endpoint's JSON answer received at
+/// `now`.
+pub fn read_token_response(
+    body: &serde_json::Value,
+    now: std::time::Instant,
+) -> GgsResult<AccessToken> {
     if let Some(token) = body.get("access_token").and_then(|t| t.as_str()) {
-        return Ok(token.to_string());
+        // `expires_in` is a number of seconds, sent as a number or as a string.
+        let lifetime = body
+            .get("expires_in")
+            .and_then(|e| e.as_u64().or_else(|| e.as_str()?.trim().parse().ok()))
+            .unwrap_or(DEFAULT_TOKEN_LIFETIME_SECS);
+        return Ok(AccessToken {
+            token: token.to_string(),
+            expires_at: now + std::time::Duration::from_secs(lifetime),
+        });
     }
     let error = body
         .get("error_description")
@@ -289,13 +321,15 @@ pub fn read_token_response(body: &serde_json::Value) -> GgsResult<String> {
     )))
 }
 
-/// Signs in the service principal and returns an access token for Azure SQL.
+/// Signs in the service principal and returns an access token for Azure SQL. The request gives
+/// up after [`TOKEN_REQUEST_TIMEOUT`]; `cancel` is checked before it is sent and after it ends.
 pub fn acquire_token(
     identity: &Identity,
     authority: &str,
     tenant: &str,
     client_id: &str,
-) -> GgsResult<String> {
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<AccessToken> {
     if tenant.trim().is_empty() || client_id.trim().is_empty() {
         return Err(configuration_error(
             "Entra ID sign-in needs the tenant id and the application (client) id.",
@@ -309,9 +343,11 @@ pub fn acquire_token(
     let jti = uuid::Uuid::new_v4().to_string();
     let assertion = client_assertion(identity, client_id.trim(), &endpoint, now, &jti)?;
     let form = token_request(client_id.trim(), &assertion);
+    cancel.check()?;
     let mut response = ureq::post(&endpoint)
         .config()
         .http_status_as_error(false)
+        .timeout_global(Some(TOKEN_REQUEST_TIMEOUT))
         .build()
         .send_form(form.iter().map(|(k, v)| (*k, v.as_str())))
         .map_err(|e| configuration_error(format!("Entra ID cannot be reached: {e}")))?;
@@ -319,7 +355,8 @@ pub fn acquire_token(
         .body_mut()
         .read_json()
         .map_err(|e| configuration_error(format!("Entra ID's answer cannot be read: {e}")))?;
-    read_token_response(&body)
+    cancel.check()?;
+    read_token_response(&body, std::time::Instant::now())
 }
 
 #[cfg(test)]
@@ -350,11 +387,25 @@ mod tests {
 
     #[test]
     fn the_token_answer_gives_the_token_or_the_reason() {
-        let ok = serde_json::json!({"token_type": "Bearer", "access_token": "abc"});
-        assert_eq!(read_token_response(&ok).unwrap(), "abc");
+        let now = std::time::Instant::now();
+        let ok =
+            serde_json::json!({"token_type": "Bearer", "access_token": "abc", "expires_in": 600});
+        let token = read_token_response(&ok, now).unwrap();
+        assert_eq!(token.token, "abc");
+        assert_eq!(token.expires_at, now + std::time::Duration::from_secs(600));
+        let text = serde_json::json!({"access_token": "abc", "expires_in": "120"});
+        assert_eq!(
+            read_token_response(&text, now).unwrap().expires_at,
+            now + std::time::Duration::from_secs(120)
+        );
+        let bare = serde_json::json!({"access_token": "abc"});
+        assert_eq!(
+            read_token_response(&bare, now).unwrap().expires_at,
+            now + std::time::Duration::from_secs(DEFAULT_TOKEN_LIFETIME_SECS)
+        );
         let err = serde_json::json!({"error": "invalid_client", "error_description": "AADSTS700027: bad"});
         assert!(
-            read_token_response(&err)
+            read_token_response(&err, now)
                 .unwrap_err()
                 .to_string()
                 .contains("AADSTS700027")

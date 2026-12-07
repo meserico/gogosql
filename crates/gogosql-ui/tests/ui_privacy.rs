@@ -49,7 +49,7 @@ fn harness() -> Harness<'static, Screen> {
                 app.connections
                     .connect(&d, &Default::default())
                     .expect("sqlite opens");
-                app.saved_connections.push(d);
+                std::sync::Arc::make_mut(&mut app.saved_connections).push(d);
                 app
             });
             gogosql_ui::workspace::prefs::apply(ui.ctx(), &app.settings);

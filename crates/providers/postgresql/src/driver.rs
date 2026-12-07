@@ -63,7 +63,8 @@ impl PgConnection {
         }
     }
 
-    fn server_version_num(&mut self) -> i32 {
+    /// The cached `server_version_num`, which the catalogue's version gates also read.
+    pub(crate) fn server_version_num(&mut self) -> i32 {
         if let Some(v) = self.server_version {
             return v;
         }
@@ -443,6 +444,11 @@ impl PgConnection {
 }
 
 impl DriverConnection for PgConnection {
+    /// The catalogue reaches the cached server version through this.
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn run(
         &mut self,
         sql: &str,

@@ -8,6 +8,7 @@ license.workspace = true
 gogosql-abstractions.workspace = true
 gogosql-sql.workspace = true
 gogosql-data.workspace = true
+gogosql-localization.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 tracing.workspace = true

@@ -139,19 +139,13 @@ impl LastUsed {
     }
 }
 
-/// "2 connections · 3 tabs", singular forms included.
+/// "2 connections · 1 tab": the plural forms come from the string tables.
 pub fn counts(connections: usize, tabs: usize) -> String {
-    let c = if connections == 1 {
-        t("Sessions_OneConnection")
-    } else {
-        tf("Sessions_Connections", &[&connections])
-    };
-    let d = if tabs == 1 {
-        t("Sessions_OneTab")
-    } else {
+    format!(
+        "{} · {}",
+        tf("Sessions_Connections", &[&connections]),
         tf("Sessions_Tabs", &[&tabs])
-    };
-    format!("{c} · {d}")
+    )
 }
 
 #[cfg(test)]

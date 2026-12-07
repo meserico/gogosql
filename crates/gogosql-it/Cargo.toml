@@ -18,5 +18,7 @@ gogosql-provider-sqlserver.workspace = true
 gogosql-provider-mysql.workspace = true
 gogosql-provider-oracle.workspace = true
 gogosql-provider-odbc.workspace = true
+gogosql-provider-sqlite.workspace = true
+gogosql-provider-duckdb.workspace = true
 uuid.workspace = true
 tempfile.workspace = true

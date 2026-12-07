@@ -210,6 +210,7 @@ fn a_bad_row_is_recorded_when_skipping_and_stops_the_import_when_aborting() {
     let result = import(&db, &request).unwrap();
     assert_eq!(result.inserted_rows, 1);
     assert_eq!(result.rejected.len(), 1);
+    assert_eq!(result.rejected_count, 1);
     assert_eq!(result.rejected[0].row_number, 1);
     assert!(!result.rejected[0].reason.trim().is_empty());
 

@@ -60,7 +60,7 @@ fn explorer() -> Harness<'static, Screen> {
                 session
                     .with_connection(|c| c.execute("create table orders (id integer)", &[]))
                     .unwrap();
-                app.saved_connections.push(d);
+                std::sync::Arc::make_mut(&mut app.saved_connections).push(d);
                 app
             });
             s.tools.explorer.ui(ui, app);

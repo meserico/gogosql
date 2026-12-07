@@ -15,6 +15,9 @@ see [the plugin API](../development/plugin-api.md).
   - **Enabled** turns it on: its commands appear in the **Plugins** menu of the title bar and in
     the command palette.
   - **Remove** deletes it.
+  - A module that cannot be loaded (no manifest, or an id another loaded module already has) is
+    left out and listed with the reason. The enabled state and the consents are saved
+    atomically, so a crash while saving never loses them.
 
 | Permission | The plugin may |
 |---|---|

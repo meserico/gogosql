@@ -272,3 +272,73 @@ fn literals_are_cast_to_the_declared_type() {
         "WHILE (-1) = 0"
     );
 }
+
+#[test]
+fn a_cursor_cut_at_the_row_limit_stops_the_run() {
+    use crate::testing::{FakeConnection, FakeServer, people_rows};
+    const PROC: &str = "CREATE PROCEDURE `p`()
+BEGIN
+  DECLARE v INT;
+  DECLARE c CURSOR FOR SELECT id FROM big;
+  OPEN c;
+  FETCH c INTO v;
+END";
+    let server = FakeServer::new();
+    server.respond(|sql, _| {
+        let row = |cells: Vec<Value>| DriverResult::Rows {
+            columns: Vec::new(),
+            rows: vec![cells],
+            truncated: false,
+            describes_source: false,
+        };
+        Ok(if sql.contains("information_schema.ROUTINES") {
+            (vec![row(vec![Value::Text("PROCEDURE".into())])], vec![])
+        } else if sql.starts_with("SHOW CREATE") {
+            (
+                vec![row(vec![
+                    Value::Text("p".into()),
+                    Value::Text(String::new()),
+                    Value::Text(PROC.into()),
+                ])],
+                vec![],
+            )
+        } else if sql.contains("FROM big") {
+            (vec![people_rows(vec![vec![Value::Int(1)]], true)], vec![])
+        } else {
+            (vec![DriverResult::Affected(0)], vec![])
+        })
+    });
+    let debugger = EmulatedDebugger {
+        flavor: Flavor::MySql,
+    };
+    let mut protocol = debugger
+        .prepare(
+            Box::new(FakeConnection { server }),
+            "",
+            "it.p",
+            "CALL `it`.`p`();",
+            None,
+        )
+        .unwrap();
+    protocol.wait_for_target().unwrap();
+    let error = protocol.resume().unwrap_err();
+    match error {
+        GgsError::Detailed(d) => {
+            assert_eq!(d.code.as_deref(), Some("GGS-DBG-0012"));
+            assert_eq!(d.message_arguments.first().map(String::as_str), Some("5"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn mysql_text_with_a_backslash_reads_the_same_in_every_sql_mode() {
+    assert_eq!(
+        literal(Flavor::MySql, &Value::Text("a\\b".into()), ""),
+        "_utf8mb4 X'615C62'"
+    );
+    assert_eq!(
+        literal(Flavor::MySql, &Value::Text("ab".into()), ""),
+        "'ab'"
+    );
+}

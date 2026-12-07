@@ -86,7 +86,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 - **Notes:** the password travels in the tool's environment, never on its command line. The tool
   connects as the session did: through its SSH tunnel or proxy, with the password its password
-  command gave. Oracle and generic ODBC connections have no backup here.
+  command gave. Oracle and generic ODBC connections have no backup here. A database name is
+  always passed to the tools as a name (never read as an option or a connection string), the
+  sqlite3 restore takes file paths holding quotes, and the default backup file name replaces the
+  characters a file name cannot hold.
 
 ## Users and roles
 
@@ -152,7 +155,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   script (text, or a script file read at each run). Choose the First run (`YYYY-MM-DD HH:MM`) and
   Repeat: Once, Hourly, Daily, Weekly or Monthly. Tasks can be enabled, edited, deleted, or run
   with Run now; each run keeps its log and a failure raises a notification.
-- **Notes:** tasks run only while GoGoSql is open; a run missed while it was closed happens at the
+- **Notes:** a monthly task runs on the First run's day of the month, on the last day of
+  shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
+  when the clocks go forward runs one hour later. Tasks run only while GoGoSql is open; a run missed while it was closed happens at the
   next launch, marked as missed. Runs use their own connection, never the one you are working in.
 
 ## Server properties
@@ -171,7 +176,8 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **How:** the folder lists the jobs with their schedule. New job… (folder context menu) and
   Edit job (job context menu, or double-click) open the job editor: Scheduler (when the server
   has more than one), Name, Enabled, Schedule (No schedule, Every N minutes/hours/days, a
-  Scheduler expression, or Keep the current schedule when editing), Description, and the SQL to
+  Scheduler expression, or Keep the current schedule when editing; No schedule on an existing
+  job removes its schedule), Description, and the SQL to
   run; the statements are previewed as they are typed and Review and apply… shows them again,
   with the acknowledgement a Production connection needs. The job context menu also has
   Enable/Disable, Run now and Delete job (each previewed first).
@@ -179,10 +185,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 | Engine | Scheduler | Notes |
 |---|---|---|
-| SQL Server | SQL Server Agent (`msdb` jobs) | one T-SQL step in the current database; intervals only |
-| PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only; pg_cron: no description, needs a schedule, a rename schedules the job again, Run now runs its command in this session; a job scheduled without a name is listed under its id and is enabled, changed and dropped by it |
-| MySQL, MariaDB | events | needs a schedule; Run now runs a single-statement body in this session (a `BEGIN … END` body only runs inside the event) |
-| Oracle | `DBMS_SCHEDULER` | a statement is wrapped in a PL/SQL block; a job without a schedule is kept disabled and runs with Run now; a rename drops and recreates the job |
+| SQL Server | SQL Server Agent (`msdb` jobs) | one T-SQL step in the current database (editing a job moves its step to the current database); intervals only |
+| PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only, and no name, description or body may contain `$gogosql_job$`; pg_cron: no description, needs a schedule, a rename schedules the job again, Run now runs its command in this session; a job scheduled without a name is listed under its id and is enabled, changed and dropped by it |
+| MySQL, MariaDB | events | needs a schedule (No schedule is refused); Run now runs a single-statement body in this session (a `BEGIN … END` body only runs inside the event) |
+| Oracle | `DBMS_SCHEDULER` | a statement is wrapped in a PL/SQL block; a job without a schedule (new, or after No schedule) is kept disabled and runs with Run now; a rename copies the job under the new name, changes the copy and drops the old job last, so a failure leaves the old job as it was |
 | SQLite, DuckDB | — | no Jobs folder |
 
 - **Notes:** a read-only connection shows the jobs but not the actions that change them.

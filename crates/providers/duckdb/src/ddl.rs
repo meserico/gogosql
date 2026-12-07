@@ -385,8 +385,8 @@ fn creation_order(mut tables: Vec<TableDefinition>) -> Vec<TableDefinition> {
 /// The rebuild of a table other tables reference, as one transaction: the referencing tables
 /// (down the chain) are copied to temporary tables and dropped, the table is rebuilt, then they
 /// are created again — keys, constraints, indexes and defaults (their sequences are kept, as
-/// dropping a table leaves them) — and refilled; the views over any of them are dropped first
-/// and created again last. A key pointing at a renamed table or column follows the rename.
+/// dropping a table leaves them) — and refilled. DuckDB binds a view only when it is read, so
+/// the views over them need no care. A key pointing at a renamed table or column follows the rename.
 pub fn cascade_rebuild(
     g: &DuckDbDdlGenerator,
     dialect: &dyn Dialect,
@@ -397,9 +397,8 @@ pub fn cascade_rebuild(
     collect_dependents(original, &mut dependents);
     let dependents = creation_order(dependents);
 
-    // The table's own rebuild, without its transaction and views, which wrap everything here.
+    // The table's own rebuild, without its transaction, which wraps everything here.
     let mut alone_original = original.clone();
-    alone_original.dependents.views.clear();
     alone_original.dependents.referencing_tables.clear();
     alone_original.dependents.referencing_definitions.clear();
     let alone = g.rebuild_alone(dialect, &alone_original, modified);
@@ -419,28 +418,8 @@ pub fn cascade_rebuild(
         ],
     ));
 
-    // The views over the table or any dependent, each once, in the order read.
-    let mut views = Vec::new();
-    for view in std::iter::once(original)
-        .chain(dependents.iter())
-        .flat_map(|t| t.dependents.views.iter())
-    {
-        if !views
-            .iter()
-            .any(|v: &gogosql_abstractions::DependentView| v.name.eq_ignore_ascii_case(&view.name))
-        {
-            views.push(view.clone());
-        }
-    }
-
     let keep = |i: usize| dialect.quote_identifier(&format!("ggs_keep_{}", i + 1));
     let mut statements = vec!["BEGIN TRANSACTION;".to_string()];
-    for view in views.iter().rev() {
-        statements.push(format!(
-            "DROP VIEW IF EXISTS {};",
-            dialect.quote_identifier(&view.name)
-        ));
-    }
     for (i, table) in dependents.iter().enumerate() {
         statements.push(format!(
             "CREATE TEMPORARY TABLE {} AS SELECT * FROM {};",
@@ -483,9 +462,15 @@ pub fn cascade_rebuild(
                     .collect();
             }
         }
-        let created = g.generate_create(dialect, &table);
+        // The indexes come from the statements DuckDB kept, so expression indexes survive.
+        let bare = TableDefinition {
+            indexes: Vec::new(),
+            ..table.clone()
+        };
+        let created = g.generate_create(dialect, &bare);
         limitations.extend(created.limitations);
         statements.extend(created.statements);
+        let indexes = ansi::recreate_indexes(g, dialect, &table, &table, &mut limitations);
         let columns: Vec<String> = table
             .columns
             .iter()
@@ -500,9 +485,7 @@ pub fn cascade_rebuild(
             keep(i)
         ));
         statements.push(format!("DROP TABLE {};", keep(i)));
-    }
-    for view in &views {
-        statements.push(format!("{};", view.create_sql.trim().trim_end_matches(';')));
+        statements.extend(indexes);
     }
     statements.push("COMMIT;".to_string());
     DdlScript {

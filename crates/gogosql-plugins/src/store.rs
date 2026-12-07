@@ -103,6 +103,32 @@ impl PluginStore {
                 .map_err(|e| e.to_string())
                 .and_then(|wasm| read_manifest(&wasm, Some(&path)));
             match loaded {
+                // Two modules with one id would give duplicate menu entries and commands; the
+                // first (in file-name order) is kept, the other is listed as broken.
+                Ok(manifest) if self.plugins.iter().any(|p| p.manifest.id == manifest.id) => {
+                    let first = self
+                        .plugins
+                        .iter()
+                        .find(|p| p.manifest.id == manifest.id)
+                        .map(|p| {
+                            p.path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .unwrap_or_default();
+                    self.broken.push((
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into(),
+                        format!(
+                            "the id '{}' is already used by {first}; this module is not loaded",
+                            manifest.id
+                        ),
+                    ));
+                }
                 Ok(manifest) => {
                     let state = states
                         .plugins
@@ -135,9 +161,11 @@ impl PluginStore {
         let file = StateFile {
             plugins: self.plugins.iter().map(|p| p.state.clone()).collect(),
         };
-        std::fs::write(
-            self.state_path(),
-            serde_json::to_string_pretty(&file).unwrap_or_default(),
+        // Atomic: a crash mid-write must not leave invalid JSON, which would read back as every
+        // plugin disabled and every consent lost.
+        gogosql_persistence::write_atomic(
+            &self.state_path(),
+            &serde_json::to_vec_pretty(&file).unwrap_or_default(),
         )
     }
 
@@ -151,10 +179,10 @@ impl PluginStore {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let target = self.dir.join(format!("{}.wasm", manifest.id));
         // The manifest is written beside the copy too, so a sidecar manifest survives.
-        std::fs::write(&target, &wasm).map_err(|e| e.to_string())?;
-        std::fs::write(
-            target.with_extension("json"),
-            serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+        gogosql_persistence::write_atomic(&target, &wasm).map_err(|e| e.to_string())?;
+        gogosql_persistence::write_atomic(
+            &target.with_extension("json"),
+            &serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
         )
         .map_err(|e| e.to_string())?;
         let previous = self
@@ -256,5 +284,41 @@ mod tests {
                 .unwrap_err()
                 .contains("no manifest")
         );
+    }
+
+    #[test]
+    fn a_second_module_with_the_same_id_is_listed_as_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{"id":"demo.twin","name":"Twin","permissions":["commands"],"commands":[{"id":"hi","title":"Hi"}]}"#;
+        for name in ["a", "b"] {
+            std::fs::write(
+                dir.path().join(format!("{name}.wasm")),
+                wat::parse_str(MODULE).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(dir.path().join(format!("{name}.json")), manifest).unwrap();
+        }
+        let store = PluginStore::open(dir.path());
+        assert_eq!(store.plugins.len(), 1);
+        assert!(store.plugins[0].path.ends_with("a.wasm"));
+        assert_eq!(store.broken.len(), 1);
+        assert_eq!(store.broken[0].0, "b.wasm");
+        assert!(
+            store.broken[0].1.contains("demo.twin"),
+            "{:?}",
+            store.broken
+        );
+    }
+
+    #[test]
+    fn saving_the_state_leaves_no_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        PluginStore::open(dir.path()).save().unwrap();
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["plugins.json"]);
     }
 }

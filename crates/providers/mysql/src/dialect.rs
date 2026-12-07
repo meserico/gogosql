@@ -229,6 +229,20 @@ impl Dialect for MySqlDialect {
         ('`', '`')
     }
 
+    /// MySQL has no type keeping an offset, and refuses a literal carrying one outside the
+    /// `TIMESTAMP` range (before 1970-01-01 00:00:01 UTC). The instant is written in UTC and
+    /// moved to the session's time zone, which is what `DATETIME` and `TIMESTAMP` both read:
+    /// plain arithmetic, so any date works (`CONVERT_TZ` leaves out-of-range values unmoved).
+    fn datetime_tz_literal(&self, value: &chrono::DateTime<chrono::FixedOffset>) -> String {
+        format!(
+            "(CAST({} AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND)",
+            self.escape_literal(&gogosql_sql::dialect::format_timestamp(
+                &value.naive_utc(),
+                ' '
+            ))
+        )
+    }
+
     /// MySQL changes a view in place, keeping what was granted on it.
     fn view_replace_prefix(&self) -> &'static str {
         "ALTER VIEW"

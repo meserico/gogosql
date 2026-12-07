@@ -62,15 +62,17 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
                     .size(13.0)
                     .color(tint.unwrap_or(p.success)),
             );
-            let product = session
-                .server_info()
-                .map(|s| s.product_name)
-                .unwrap_or_else(|| descriptor.provider_id.to_string());
+            // Read once: the server information is behind a lock and cloned out of it.
+            let info = session.server_info();
+            let product = info
+                .as_ref()
+                .map(|s| s.product_name.as_str())
+                .unwrap_or_else(|| descriptor.provider_id.as_str());
             bar.label(small(format!(
                 "{} · {product}",
                 crate::workspace::connection_name(descriptor)
             )));
-            if let Some(info) = session.server_info()
+            if let Some(info) = info
                 && !info.server_version.is_empty()
             {
                 bar.label(small(info.server_version).color(p.muted));
@@ -100,22 +102,24 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
     bar.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let unread = state.notifications.unread_count();
         if unread > 0 {
-            let r = indicator(ui, |ui| {
+            let name = t("Menu_View_Notifications");
+            let r = indicator(ui, &name, |ui| {
                 widgets::badge(ui, &unread.to_string(), p.danger, p.on_danger());
             })
-            .on_hover_text(t("Menu_View_Notifications"));
+            .on_hover_text(name.as_str());
             if r.clicked() {
                 state.send(AppCommand::ShowTool(ToolKind::Notifications));
             }
         }
-        let active = state.tasks.active().len();
+        let active = state.tasks.active_count();
         if active > 0 {
-            let r = indicator(ui, |ui| {
+            let name = tf("StatusBar_TasksRunning", &[&active]);
+            let r = indicator(ui, &name, |ui| {
                 ui.label(small(active.to_string()));
                 ui.label(RichText::new(icons::TASKS).size(13.0).color(p.muted));
                 widgets::indeterminate_bar(ui, 70.0, 4.0);
             })
-            .on_hover_text(tf("StatusBar_TasksRunning", &[&active]));
+            .on_hover_text(name.as_str());
             if r.clicked() {
                 state.send(AppCommand::ShowTool(ToolKind::TaskCenter));
             }
@@ -137,7 +141,8 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
 }
 
 /// An indicator is a button without a button's chrome: it reads as part of the status bar.
-fn indicator(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> egui::Response {
+/// A clickable status-bar item; `name` is what a screen reader announces for it.
+fn indicator(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
     let p = Palette::of(ui.ctx());
     // The hover fill goes under the content, so its slot is reserved before the content is drawn.
     let background = ui.painter().add(egui::Shape::Noop);
@@ -150,6 +155,7 @@ fn indicator(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> egui::Response {
             });
         })
         .response;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     if response.hovered() {
         ui.painter().set(
             background,

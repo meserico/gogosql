@@ -13,7 +13,7 @@
 
 use crate::driver::{CancelHandle, CommandOptions, DriverConnection, DriverResult};
 use crate::information_schema::{int, text};
-use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, Value};
+use gogosql_abstractions::{CancellationToken, ErrorDetail, GgsError, GgsResult, Value};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -123,13 +123,15 @@ pub trait RoutineDebugger: Send + Sync {
     /// The identity of the target connection, so the breakpoint fires only there.
     fn target_identity(&self, target: &mut dyn DriverConnection) -> GgsResult<String>;
     /// Arms the proxy: from now on, `routine_id` called on the target stops at its first line.
-    /// `call_sql` is the statement the target will run (a self-hosted protocol runs it).
+    /// `call_sql` is the statement the target will run (a self-hosted protocol runs it);
+    /// `server_host` is the database host the connection names, when it names one.
     fn prepare(
         &self,
         proxy: Box<dyn DriverConnection>,
         target_identity: &str,
         routine_id: &str,
         call_sql: &str,
+        server_host: Option<&str>,
     ) -> GgsResult<Box<dyn DebugProtocol>>;
     /// Whether the protocol runs the call itself on the one connection it gets (no target
     /// connection, no target thread).
@@ -175,18 +177,23 @@ pub fn for_engine(engine: crate::admin::Engine) -> Result<Arc<dyn RoutineDebugge
 /// backend pid, so other sessions calling the routine are not stopped).
 pub struct PgDebugger;
 
-/// The SQL of the extension check: installed, and the plugin preloaded.
+/// The SQL of the extension check: installed, the plugin preloaded, and whether the preload list
+/// can be read at all. `shared_preload_libraries` is superuser-only: `current_setting` raises for
+/// other logins (its `missing_ok` does not cover that), while `pg_settings` just leaves the row
+/// out.
 const PG_READINESS: &str = "SELECT \
      EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pldbgapi'), \
      EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pldbgapi'), \
-     coalesce(current_setting('shared_preload_libraries', true), '') LIKE '%plugin_debugger%'";
+     coalesce(s.setting, '') LIKE '%plugin_debugger%', \
+     s.setting IS NOT NULL \
+     FROM (SELECT 1) one LEFT JOIN pg_settings s ON s.name = 'shared_preload_libraries'";
 
 fn digits(id: &str) -> GgsResult<&str> {
     let id = id.trim();
     if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
         Ok(id)
     } else {
-        Err(GgsError::other(format!("not a routine id: {id}")))
+        Err(crate::errors::debugger_bad_routine_id(id))
     }
 }
 
@@ -214,7 +221,7 @@ fn first_row(conn: &mut dyn DriverConnection, sql: &str) -> GgsResult<Vec<Value>
     let (_, rows) = conn.query(sql, &[])?;
     rows.into_iter()
         .next()
-        .ok_or_else(|| GgsError::other(format!("no row from: {sql}")))
+        .ok_or_else(|| crate::errors::debugger_no_answer(sql))
 }
 
 /// A boolean cell as PostgreSQL may hand it over (`true`, `t`, `1`).
@@ -231,7 +238,7 @@ pub fn bool_cell(row: &[Value], index: usize) -> bool {
 /// Reads a `breakpoint` row: `(func oid, linenumber int, targetname text)`.
 pub fn parse_location(row: &[Value]) -> GgsResult<DebugLocation> {
     Ok(DebugLocation {
-        routine_id: text(row, 0).ok_or_else(|| GgsError::other("debugger: no routine"))?,
+        routine_id: text(row, 0).ok_or_else(|| crate::errors::debugger_no_answer("breakpoint"))?,
         line: int(row, 1).unwrap_or(0),
         routine_name: text(row, 2).unwrap_or_default(),
     })
@@ -276,6 +283,7 @@ pub fn parse_variables(rows: &[Vec<Value>]) -> Vec<DebugVariable> {
 pub fn parse_readiness(row: &[Value]) -> DebugReadiness {
     let (installed, available, preloaded) =
         (bool_cell(row, 0), bool_cell(row, 1), bool_cell(row, 2));
+    let readable = bool_cell(row, 3);
     if !available {
         DebugReadiness::Missing {
             reason_key: "Debugger_NotAvailable",
@@ -285,6 +293,11 @@ pub fn parse_readiness(row: &[Value]) -> DebugReadiness {
         DebugReadiness::Missing {
             reason_key: "Debugger_ExtensionMissing",
             hint: Some("CREATE EXTENSION pldbgapi;".into()),
+        }
+    } else if !readable {
+        DebugReadiness::Missing {
+            reason_key: "Debugger_PreloadHidden",
+            hint: Some("GRANT pg_read_all_settings TO CURRENT_USER;".into()),
         }
     } else if !preloaded {
         DebugReadiness::Missing {
@@ -339,7 +352,7 @@ impl RoutineDebugger for PgDebugger {
 
     fn target_identity(&self, target: &mut dyn DriverConnection) -> GgsResult<String> {
         text(&first_row(target, "SELECT pg_backend_pid()")?, 0)
-            .ok_or_else(|| GgsError::other("no backend pid"))
+            .ok_or_else(|| crate::errors::debugger_no_answer("pg_backend_pid()"))
     }
 
     fn prepare(
@@ -348,6 +361,7 @@ impl RoutineDebugger for PgDebugger {
         target_identity: &str,
         routine_id: &str,
         _call_sql: &str,
+        _server_host: Option<&str>,
     ) -> GgsResult<Box<dyn DebugProtocol>> {
         let pid = digits(target_identity)?.to_string();
         let oid = digits(routine_id)?.to_string();
@@ -355,7 +369,7 @@ impl RoutineDebugger for PgDebugger {
             &first_row(proxy.as_mut(), "SELECT pldbg_create_listener()")?,
             0,
         )
-        .ok_or_else(|| GgsError::other("pldbg_create_listener returned nothing"))?;
+        .ok_or_else(|| crate::errors::debugger_no_answer("pldbg_create_listener()"))?;
         first_row(
             proxy.as_mut(),
             &format!("SELECT pldbg_set_global_breakpoint({handle}, {oid}, NULL, {pid})"),
@@ -479,7 +493,8 @@ pub struct DebugOutcome {
     /// Column names and rows (as text) of each row set.
     pub row_sets: Vec<(Vec<String>, Vec<Vec<String>>)>,
     pub messages: Vec<String>,
-    pub error: Option<String>,
+    /// The call's error, coded (the server's own text stays in its technical message).
+    pub error: Option<ErrorDetail>,
 }
 
 /// Where the debugging session is.
@@ -491,7 +506,8 @@ pub enum DebugPhase {
     Running,
     Paused(DebugLocation),
     Finished,
-    Failed(String),
+    /// The session failed: a coded, localizable error.
+    Failed(ErrorDetail),
     /// The server cannot debug: a localization key and the statement that would fix it.
     Unavailable {
         reason_key: &'static str,
@@ -516,7 +532,7 @@ pub struct DebugSnapshot {
     pub breakpoints_restored: bool,
     pub outcome: Option<DebugOutcome>,
     /// The last error of a command that did not end the session (a refused value).
-    pub notice: Option<String>,
+    pub notice: Option<ErrorDetail>,
     /// Bumped on every change, so the UI can tell.
     pub revision: u64,
 }
@@ -586,17 +602,12 @@ fn row_sets(results: Vec<DriverResult>) -> Vec<(Vec<String>, Vec<Vec<String>>)> 
 }
 
 impl DebugController {
-    /// Starts debugging: `open` hands out new connections (called twice, on the worker thread),
-    /// `call_sql` is the statement the target runs. `breakpoints` are set by routine id;
-    /// `nested` are lines remembered under a routine key ([`DebugProtocol::routine_key`]),
-    /// resolved to the routine's current id (and source) before the call runs.
+    /// Starts debugging `call`: `open` hands out new connections (called twice, on the worker
+    /// thread).
     pub fn start(
         debugger: Arc<dyn RoutineDebugger>,
         open: Box<dyn Fn() -> GgsResult<Box<dyn DriverConnection>> + Send>,
-        routine_id: String,
-        call_sql: String,
-        breakpoints: Vec<(String, i64)>,
-        nested: Vec<(String, Vec<i64>)>,
+        call: DebugCall,
         on_change: Box<dyn Fn() + Send + Sync>,
     ) -> Self {
         let shared = Arc::new(Mutex::new(DebugSnapshot::default()));
@@ -611,19 +622,7 @@ impl DebugController {
         };
         let _ = std::thread::Builder::new()
             .name("routine-debugger".into())
-            .spawn(move || {
-                worker.run(
-                    debugger,
-                    open,
-                    Call {
-                        routine_id,
-                        call_sql,
-                        breakpoints,
-                        nested,
-                    },
-                    rx,
-                )
-            });
+            .spawn(move || worker.run(debugger, open, call, rx));
         Self {
             shared,
             commands: tx,
@@ -673,13 +672,20 @@ impl Drop for DebugController {
 }
 
 /// What a session debugs.
-struct Call {
-    routine_id: String,
-    call_sql: String,
-    breakpoints: Vec<(String, i64)>,
-    nested: Vec<(String, Vec<i64>)>,
+/// What a debugging session runs.
+#[derive(Debug, Clone, Default)]
+pub struct DebugCall {
+    pub routine_id: String,
+    /// The statement the target runs.
+    pub call_sql: String,
+    /// The database host as the connection names it (the debugger may check who calls back).
+    pub server_host: Option<String>,
+    /// Breakpoints set by routine id.
+    pub breakpoints: Vec<(String, i64)>,
+    /// Lines remembered under a routine key ([`DebugProtocol::routine_key`]), resolved to the
+    /// routine's current id (and source) before the call runs.
+    pub nested: Vec<(String, Vec<i64>)>,
 }
-
 #[derive(Clone)]
 struct Worker {
     shared: Arc<Mutex<DebugSnapshot>>,
@@ -698,11 +704,11 @@ impl Worker {
         (self.on_change)();
     }
 
-    fn fail(&self, error: impl std::fmt::Display) {
-        let message = error.to_string();
+    fn fail(&self, error: GgsError) {
+        let detail = crate::errors::debugger_detail(&error);
         self.update(|s| {
             if !matches!(s.phase, DebugPhase::Finished) {
-                s.phase = DebugPhase::Failed(message);
+                s.phase = DebugPhase::Failed(detail);
             }
         });
     }
@@ -711,12 +717,13 @@ impl Worker {
         self,
         debugger: Arc<dyn RoutineDebugger>,
         open: Box<dyn Fn() -> GgsResult<Box<dyn DriverConnection>> + Send>,
-        call: Call,
+        call: DebugCall,
         commands: Receiver<DebugCommand>,
     ) {
-        let Call {
+        let DebugCall {
             routine_id,
             call_sql,
+            server_host,
             mut breakpoints,
             nested,
         } = call;
@@ -753,7 +760,13 @@ impl Worker {
                 (Some(target), identity)
             };
             *self.proxy_cancel.lock() = proxy.cancel_handle();
-            let protocol = debugger.prepare(proxy, &identity, &routine_id, &call_sql)?;
+            let protocol = debugger.prepare(
+                proxy,
+                &identity,
+                &routine_id,
+                &call_sql,
+                server_host.as_deref(),
+            )?;
             if let Some(handle) = protocol.interrupt_handle() {
                 *self.proxy_cancel.lock() = Some(handle);
             }
@@ -808,7 +821,7 @@ impl Worker {
                             error: None,
                         },
                         Err(e) => DebugOutcome {
-                            error: Some(e.to_string()),
+                            error: Some(crate::errors::debugger_detail(&e)),
                             ..DebugOutcome::default()
                         },
                     };
@@ -843,7 +856,7 @@ impl Worker {
             let done = protocol.set_breakpoint(&routine_id, line);
             self.update(|s| match done {
                 Ok(()) => s.breakpoints.push((routine_id, line)),
-                Err(e) => s.notice = Some(e.to_string()),
+                Err(e) => s.notice = Some(crate::errors::debugger_detail(&e)),
             });
         }
         self.update(|s| s.breakpoints_restored = true);
@@ -886,7 +899,7 @@ impl Worker {
                             .breakpoints
                             .retain(|(r, l)| !(*r == routine_id && *l == line)),
                         Ok(()) => s.breakpoints.push((routine_id, line)),
-                        Err(e) => s.notice = Some(e.to_string()),
+                        Err(e) => s.notice = Some(crate::errors::debugger_detail(&e)),
                     });
                 }
                 DebugCommand::Deposit { variable, value } => {
@@ -895,8 +908,10 @@ impl Worker {
                     self.update(|s| {
                         s.notice = match done {
                             Ok(true) => None,
-                            Ok(false) => Some("Debugger_DepositRefused".into()),
-                            Err(e) => Some(e.to_string()),
+                            Ok(false) => Some(crate::errors::debugger_detail(
+                                &crate::errors::debugger_deposit_refused(),
+                            )),
+                            Err(e) => Some(crate::errors::debugger_detail(&e)),
                         };
                         if let Ok(v) = variables {
                             s.variables = v;
@@ -1046,8 +1061,26 @@ mod tests {
 
     #[test]
     fn readiness_names_what_is_missing() {
-        let r = |a, b, c| parse_readiness(&[Value::Bool(a), Value::Bool(b), Value::Bool(c)]);
+        let r = |a, b, c| {
+            parse_readiness(&[
+                Value::Bool(a),
+                Value::Bool(b),
+                Value::Bool(c),
+                Value::Bool(true),
+            ])
+        };
         assert_eq!(r(true, true, true), DebugReadiness::Ready);
+        // The preload list hidden from a login without pg_read_all_settings.
+        assert!(matches!(
+            parse_readiness(&[
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(false),
+            ]),
+            DebugReadiness::Missing { reason_key: "Debugger_PreloadHidden", hint: Some(h) }
+                if h.contains("pg_read_all_settings")
+        ));
         assert!(matches!(
             r(false, true, true),
             DebugReadiness::Missing { reason_key: "Debugger_ExtensionMissing", hint: Some(h) }

@@ -1769,6 +1769,7 @@ pub fn apply_with_expressions(
     result: &gogosql_abstractions::ResultSet,
     changes: &[gogosql_abstractions::RowChange],
     options: gogosql_data::writer::WriteOptions,
+    limits: gogosql_data::writer::WriteLimits<'_>,
 ) -> GgsResult<gogosql_abstractions::RowChangeResult> {
     use crate::results::grid_tools::as_expression;
     use gogosql_abstractions::RowChangeKind;
@@ -1786,7 +1787,8 @@ pub fn apply_with_expressions(
         }
     }
     let terminator = dialect.statement_terminator().to_string();
-    session.run_in_transaction(|conn| {
+    let command = limits.command();
+    session.run_in_transaction(limits.cancel, |conn| {
         let mut affected = 0u64;
         let mut ran = Vec::new();
         for (index, (s, change)) in statements.into_iter().zip(changes).enumerate() {
@@ -1794,7 +1796,7 @@ pub fn apply_with_expressions(
                 .trim_end()
                 .trim_end_matches(terminator.as_str())
                 .to_string();
-            let rows = conn.execute(&sql, &[])?;
+            let rows = conn.execute_with(&sql, &[], &command, limits.cancel)?;
             if options.detect_concurrent_changes
                 && change.kind != RowChangeKind::Insert
                 && rows == 0

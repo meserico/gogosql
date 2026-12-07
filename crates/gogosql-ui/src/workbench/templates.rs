@@ -121,8 +121,8 @@ impl Overlay for TemplatesOverlay {
                             } else {
                                 format!("{}  ({})", template.name, template.trigger)
                             };
-                            if widgets::list_row(ui, i == self.selected, 26.0, |ui| {
-                                ui.label(label);
+                            if widgets::list_row(ui, i == self.selected, 26.0, &label, |ui| {
+                                ui.label(label.as_str());
                             })
                             .clicked()
                             {

@@ -29,7 +29,7 @@ pub fn resolve(
     let mut writable = Vec::new();
     let mut base_names: Vec<Option<String>> = vec![None; columns.len()];
     let mut origins: Vec<Option<gogosql_abstractions::ColumnSource>> = vec![None; columns.len()];
-    let mut written_columns: HashSet<String> = HashSet::new();
+    let mut written_columns: HashSet<&str> = HashSet::new();
     let mut expressions = false;
     let mut catalog_name: Option<String> = None;
     let mut schema_name: Option<String> = None;
@@ -60,15 +60,15 @@ pub fn resolve(
 
         // The table is named with its catalogue and schema: sales.items joined to archive.items
         // used to count as one table, and an edit meant for one was written, by key, into the other.
-        tables.insert(
-            format!(
-                "{}\u{1f}{}\u{1f}{}",
-                origin.catalog.as_deref().unwrap_or_default(),
-                origin.schema.as_deref().unwrap_or_default(),
-                origin.table
-            )
-            .to_lowercase(),
-        );
+        // The names are kept exactly as the engine reported them: on a case-sensitive engine
+        // "Orders" and orders are two tables, and an engine reports one table the same way for
+        // every column of it.
+        tables.insert(format!(
+            "{}\u{1f}{}\u{1f}{}",
+            origin.catalog.as_deref().unwrap_or_default(),
+            origin.schema.as_deref().unwrap_or_default(),
+            origin.table
+        ));
         if table_name.is_none() {
             table_name = Some(origin.table.clone());
         }
@@ -89,7 +89,7 @@ pub fn resolve(
         // depends on which assignment it happens to apply last.
         if !origin.is_expression
             && !origin.is_read_only
-            && written_columns.insert(origin.column.to_lowercase())
+            && written_columns.insert(origin.column.as_str())
         {
             writable.push(ordinal);
         }
@@ -217,6 +217,19 @@ mod tests {
         b.origin.as_mut().unwrap().schema = Some("archive".into());
         assert_eq!(
             resolve_plain(&[a, b]).reason,
+            ResultEditability::MultipleTables
+        );
+    }
+
+    #[test]
+    fn tables_differing_only_in_case_are_two_tables() {
+        assert_eq!(
+            resolve_plain(&[
+                col("id", "Orders", "id", true),
+                col("note", "Orders", "note", false),
+                col("note", "orders", "note", false),
+            ])
+            .reason,
             ResultEditability::MultipleTables
         );
     }

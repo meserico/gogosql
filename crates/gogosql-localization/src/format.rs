@@ -1,6 +1,7 @@
 //! The composite formatting the string tables use: placeholders
 //! `{index[,alignment][:format]}`, `{{`/`}}` escapes, and the numeric formats `N`, `F`, `D`, `P`,
-//! `G`, `X` plus simple custom patterns such as `0.##` and `#,##0.00`.
+//! `G`, `X` plus simple custom patterns such as `0.##` and `#,##0.00`, and the plural
+//! placeholder `{index, plural, one {...} other {...}}`.
 //!
 //! Arguments arrive as strings (the notification and error models carry them that way); a
 //! numeric format is applied when the argument parses as a number, otherwise the text is used
@@ -47,43 +48,142 @@ fn style(culture: &str) -> NumberStyle {
 /// Formats a composite template. Returns `None` for a malformed template or a placeholder that
 /// names a missing argument, so the caller can fall back to the raw
 /// template.
+///
+/// Besides the plain placeholders, a template can choose its words by the count an argument
+/// holds with a plural placeholder, `{0, plural, one {# row} other {# rows}}`: see
+/// [`crate::plural`] for the categories each culture uses.
 pub fn format_composite(template: &str, args: &[String], culture: &str) -> Option<String> {
     let mut out = String::with_capacity(template.len() + 16);
-    let mut chars = template.chars().peekable();
-    while let Some(c) = chars.next() {
+    write_composite(template, args, culture, None, &mut out)?;
+    Some(out)
+}
+
+/// Appends a formatted template to `out`. `count` is the argument a plural branch is being
+/// written for: inside a branch `#` stands for it.
+fn write_composite(
+    template: &str,
+    args: &[String],
+    culture: &str,
+    count: Option<&str>,
+    out: &mut String,
+) -> Option<()> {
+    let mut chars = template.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
         match c {
             '{' => {
-                if chars.peek() == Some(&'{') {
+                if chars.peek().map(|(_, c)| *c) == Some('{') {
                     chars.next();
                     out.push('{');
                     continue;
                 }
-                let mut body = String::new();
-                let mut closed = false;
-                for inner in chars.by_ref() {
-                    if inner == '}' {
-                        closed = true;
-                        break;
+                // The body runs to the matching brace: a plural placeholder nests its branches.
+                let start = at + 1;
+                let mut depth = 1usize;
+                let mut end = None;
+                for (inner_at, inner) in chars.by_ref() {
+                    match inner {
+                        '{' => depth += 1,
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = Some(inner_at);
+                                break;
+                            }
+                        }
+                        _ => {}
                     }
-                    body.push(inner);
                 }
-                if !closed {
-                    return None;
+                let body = &template[start..end?];
+                match plural_parts(body) {
+                    Some((index, branches)) => write_plural(index, branches, args, culture, out)?,
+                    None => out.push_str(&render_placeholder(body, args, culture)?),
                 }
-                out.push_str(&render_placeholder(&body, args, culture)?);
             }
             '}' => {
-                if chars.peek() == Some(&'}') {
+                if chars.peek().map(|(_, c)| *c) == Some('}') {
                     chars.next();
                     out.push('}');
                 } else {
                     return None;
                 }
             }
+            '#' if count.is_some() => out.push_str(count.unwrap_or_default()),
             other => out.push(other),
         }
     }
-    Some(out)
+    Some(())
+}
+
+/// Splits `0, plural, one {...} other {...}` into the argument index text and the branches;
+/// `None` when the body is not a plural placeholder.
+fn plural_parts(body: &str) -> Option<(&str, &str)> {
+    let (index, rest) = body.split_once(',')?;
+    let (kind, branches) = rest.split_once(',')?;
+    (kind.trim() == "plural").then_some((index, branches))
+}
+
+/// Writes the branch of a plural placeholder that matches its argument: an exact `=N` branch
+/// first, then the culture's category, then `other`, which every plural placeholder must have.
+fn write_plural(
+    index: &str,
+    branches: &str,
+    args: &[String],
+    culture: &str,
+    out: &mut String,
+) -> Option<()> {
+    let index: usize = index.trim().parse().ok()?;
+    let argument = args.get(index)?;
+    let parsed = parse_branches(branches)?;
+    let exact = parsed.iter().find(|(selector, _)| {
+        selector
+            .strip_prefix('=')
+            .is_some_and(|n| n.trim() == argument.trim())
+    });
+    let category = crate::plural::category(culture, argument).keyword();
+    let branch = exact
+        .or_else(|| parsed.iter().find(|(selector, _)| *selector == category))
+        .or_else(|| parsed.iter().find(|(selector, _)| *selector == "other"))?;
+    write_composite(branch.1, args, culture, Some(argument.trim()), out)
+}
+
+/// The `selector {text}` pairs of a plural placeholder. A selector is a CLDR category keyword
+/// or `=N`; a missing `other` branch, an unknown keyword or an unbalanced brace is malformed.
+fn parse_branches(branches: &str) -> Option<Vec<(&str, &str)>> {
+    let mut parsed = Vec::with_capacity(3);
+    let mut rest = branches.trim_start();
+    while !rest.is_empty() {
+        let open = rest.find('{')?;
+        let selector = rest[..open].trim();
+        let valid = crate::plural::KEYWORDS.contains(&selector)
+            || selector
+                .strip_prefix('=')
+                .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()));
+        if !valid {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (at, c) in rest[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + at);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let close = close?;
+        parsed.push((selector, &rest[open + 1..close]));
+        rest = rest[close + 1..].trim_start();
+    }
+    parsed
+        .iter()
+        .any(|(selector, _)| *selector == "other")
+        .then_some(parsed)
 }
 
 fn render_placeholder(body: &str, args: &[String], culture: &str) -> Option<String> {
@@ -327,6 +427,38 @@ mod tests {
         assert!(f("a } b", &["a"], "en").is_none());
         assert!(f("{1}", &["a"], "en").is_none());
         assert!(f("{x}", &["a"], "en").is_none());
+        assert!(f("{0, plural, one {# row}}", &["1"], "en").is_none());
+        assert!(f("{0, plural, single {a} other {b}}", &["1"], "en").is_none());
+        assert!(f("{0, plural, one {a} other {b}", &["1"], "en").is_none());
+    }
+
+    #[test]
+    fn plural_placeholders_pick_the_branch_of_the_count() {
+        let rows = "{0, plural, one {# row} other {# rows}}";
+        assert_eq!(f(rows, &["1"], "en").unwrap(), "1 row");
+        assert_eq!(f(rows, &["0"], "en").unwrap(), "0 rows");
+        assert_eq!(f(rows, &["2"], "en").unwrap(), "2 rows");
+        // French puts 0 in "one"; a non-number falls to "other".
+        assert_eq!(f(rows, &["0"], "fr").unwrap(), "0 row");
+        assert_eq!(f(rows, &["n/a"], "en").unwrap(), "n/a rows");
+        // Exact branches win, nested placeholders and escapes work inside a branch.
+        let tables = "{0, plural, =0 {none} one {one of {1:N0}} other {# of {1:N0} {{x}}}}";
+        assert_eq!(f(tables, &["0", "1500"], "en").unwrap(), "none");
+        assert_eq!(f(tables, &["1", "1500"], "de").unwrap(), "one of 1.500");
+        assert_eq!(f(tables, &["3", "1500"], "en").unwrap(), "3 of 1,500 {x}");
+        // `#` outside a plural branch stays literal.
+        assert_eq!(f("# {0}", &["1"], "en").unwrap(), "# 1");
+        // "many" falls back to "other" when a template has no such branch.
+        assert_eq!(f(rows, &["1000000"], "it").unwrap(), "1000000 rows");
+        assert_eq!(
+            f(
+                "{0, plural, one {a} many {m} other {o}}",
+                &["1000000"],
+                "es"
+            )
+            .unwrap(),
+            "m"
+        );
     }
 
     #[test]

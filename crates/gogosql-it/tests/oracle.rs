@@ -425,7 +425,10 @@ END;";
     let proxy = provider().connect(&descriptor, &none).unwrap();
     let identity = debugger.target_identity(target.as_mut()).unwrap();
     let call = "DECLARE r NUMBER; BEGIN ggs_dbg(3, r); END;";
-    let mut protocol = debugger.prepare(proxy, &identity, id, call).unwrap();
+    let host = descriptor.parameter("Host", "");
+    let mut protocol = debugger
+        .prepare(proxy, &identity, id, call, Some(host.as_str()))
+        .unwrap();
     let prelude = protocol.target_prelude().expect("a prelude");
     let epilogue = protocol.target_epilogue().expect("an epilogue");
     let (done_tx, done_rx) = std::sync::mpsc::channel();

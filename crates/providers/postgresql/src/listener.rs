@@ -5,7 +5,7 @@
 //! in a shared list the UI reads. Dropping the [`PgListener`] closes the connection.
 
 use crate::driver::map_error;
-use crate::{PostgreSqlProvider, SSL_MODE_PARAMETER, SslMode, tls_connector_for};
+use crate::{PostgreSqlProvider, SSL_MODE_PARAMETER, SslMode, TlsFiles, tls_connector};
 use gogosql_abstractions::{ConnectionDescriptor, GgsResult};
 use parking_lot::Mutex;
 use postgres::fallible_iterator::FallibleIterator;
@@ -28,14 +28,56 @@ enum Order {
     Notify(String, String),
 }
 
+/// How many notifications are kept; older ones are dropped (and counted) beyond it, so a busy
+/// channel cannot grow the list without limit.
+pub const MAX_NOTIFICATIONS: usize = 10_000;
+
 /// What the listening thread shares with the UI.
 #[derive(Default)]
 pub struct ListenerShared {
-    pub notifications: Vec<PgNotification>,
+    /// The newest [`MAX_NOTIFICATIONS`], oldest first. Changed only through
+    /// [`ListenerShared::push_notifications`] and [`ListenerShared::clear_notifications`], which
+    /// bump `version`.
+    notifications: std::collections::VecDeque<PgNotification>,
+    /// How many notifications were dropped to keep the cap since the last clear.
+    dropped: u64,
+    /// Bumped on every change to the notifications, so a reader copies them only when it moved.
+    version: u64,
     pub channels: Vec<String>,
     /// The last error (a failed LISTEN, a lost connection).
     pub error: Option<String>,
     pub closed: bool,
+}
+
+impl ListenerShared {
+    /// Appends what arrived, dropping the oldest beyond [`MAX_NOTIFICATIONS`].
+    pub fn push_notifications(&mut self, arrived: impl IntoIterator<Item = PgNotification>) {
+        self.notifications.extend(arrived);
+        let excess = self.notifications.len().saturating_sub(MAX_NOTIFICATIONS);
+        if excess > 0 {
+            self.notifications.drain(..excess);
+            self.dropped += excess as u64;
+        }
+        self.version += 1;
+    }
+
+    pub fn clear_notifications(&mut self) {
+        self.notifications.clear();
+        self.dropped = 0;
+        self.version += 1;
+    }
+
+    pub fn notifications(&self) -> &std::collections::VecDeque<PgNotification> {
+        &self.notifications
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    pub fn version(&self) -> u64 {
+        self.version
+    }
 }
 
 pub struct PgListener {
@@ -55,7 +97,7 @@ impl PgListener {
         wake: impl Fn() + Send + 'static,
     ) -> GgsResult<Self> {
         let mode = SslMode::parse(&descriptor.parameter(SSL_MODE_PARAMETER, "Prefer"));
-        let tls = tls_connector_for(mode, descriptor)?;
+        let tls = tls_connector(mode, &TlsFiles::from_descriptor(descriptor))?;
         let mut config = PostgreSqlProvider::build_config(descriptor);
         config.application_name("GoGoSql (LISTEN)");
         let client = config.connect(tls).map_err(|e| map_error(&e, None))?;
@@ -152,7 +194,7 @@ fn run(
         }
         if !arrived.is_empty() || failed.is_some() {
             let mut s = shared.lock();
-            s.notifications.extend(arrived);
+            s.push_notifications(arrived);
             if let Some(error) = failed {
                 s.error = Some(error);
                 s.closed = true;
@@ -178,5 +220,26 @@ mod tests {
     #[test]
     fn channels_are_quoted() {
         assert_eq!(super::quote_channel("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn the_notification_list_is_bounded_and_versioned() {
+        use super::{ListenerShared, MAX_NOTIFICATIONS, PgNotification};
+        let note = |pid: i32| PgNotification {
+            received: chrono::Local::now(),
+            channel: "c".into(),
+            pid,
+            payload: String::new(),
+        };
+        let mut shared = ListenerShared::default();
+        assert_eq!(shared.version(), 0);
+        shared.push_notifications((0..MAX_NOTIFICATIONS as i32 + 5).map(note));
+        assert_eq!(shared.notifications().len(), MAX_NOTIFICATIONS);
+        assert_eq!(shared.dropped(), 5);
+        assert_eq!(shared.notifications().front().map(|n| n.pid), Some(5));
+        assert_eq!(shared.version(), 1);
+        shared.clear_notifications();
+        assert!(shared.notifications().is_empty());
+        assert_eq!((shared.dropped(), shared.version()), (0, 2));
     }
 }

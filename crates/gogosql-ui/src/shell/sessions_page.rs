@@ -158,7 +158,11 @@ impl SessionsPage {
                 },
             );
         }
-        painter.rect_filled(rect, radius, crate::motion::lerp(p.card, p.hover, lift));
+        painter.rect_filled(
+            rect,
+            radius,
+            crate::theme::lerp_color(p.card, p.hover, lift),
+        );
         let border = if s.active {
             Stroke::new(2.0, color)
         } else {

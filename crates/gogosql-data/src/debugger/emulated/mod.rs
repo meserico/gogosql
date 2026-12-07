@@ -13,6 +13,7 @@ use super::{
     RoutineDebugger, VariableClass, first_row, row_sets, sql_literal,
 };
 use crate::driver::{CommandOptions, DriverConnection, DriverResult};
+use crate::errors;
 use crate::information_schema::text;
 use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, Value};
 use parse::{Node, Parser, Routine, Text, TokKind, Unsupported};
@@ -620,7 +621,7 @@ pub fn literal(flavor: Flavor, value: &Value, type_name: &str) -> String {
         other => other.to_invariant_string().unwrap_or_default(),
     };
     let quoted = match flavor {
-        Flavor::MySql => sql_literal(&raw.replace('\\', "\\\\")),
+        Flavor::MySql => crate::admin::mysql_text_literal(&raw),
         Flavor::SqlServer => format!("N{}", sql_literal(&raw)),
     };
     match cast_type(flavor, type_name) {
@@ -710,9 +711,13 @@ struct EmulatedProtocol {
     outcome: Option<DebugOutcome>,
 }
 
+/// The most rows a cursor of the emulated run holds: the run reads each cursor whole when it is
+/// opened, and refuses a larger one rather than end its FETCH loop early.
+pub const MAX_CURSOR_ROWS: usize = 100_000;
+
 fn options() -> CommandOptions {
     CommandOptions {
-        max_rows: 100_000,
+        max_rows: MAX_CURSOR_ROWS,
         ..CommandOptions::default()
     }
 }
@@ -884,16 +889,23 @@ impl EmulatedProtocol {
                 }
             }
             Op::Jump { target } => self.run.pc = target,
-            Op::Open { cursor, .. } => {
+            Op::Open { cursor, line } => {
                 let query = self.run.program.cursors[cursor].1.clone();
-                let rows = self
+                let (rows, truncated) = self
                     .exec(&query)?
                     .into_iter()
                     .find_map(|r| match r {
-                        DriverResult::Rows { rows, .. } => Some(rows),
+                        DriverResult::Rows {
+                            rows, truncated, ..
+                        } => Some((rows, truncated)),
                         _ => None,
                     })
                     .unwrap_or_default();
+                // A cut cursor would end its FETCH loop early, as if the data ended there:
+                // the run would do different work than the routine. Stop instead.
+                if truncated {
+                    return Err(errors::debugger_cursor_too_large(line, MAX_CURSOR_ROWS));
+                }
                 self.run
                     .cursors
                     .insert(cursor, OpenCursor { rows, next: 0 });
@@ -905,9 +917,11 @@ impl EmulatedProtocol {
                 line,
             } => {
                 let row = {
-                    let c = self.run.cursors.get_mut(&cursor).ok_or_else(|| {
-                        GgsError::other(format!("line {line}: the cursor is not open"))
-                    })?;
+                    let c = self
+                        .run
+                        .cursors
+                        .get_mut(&cursor)
+                        .ok_or_else(|| errors::debugger_cursor_not_open(line))?;
                     let row = c.rows.get(c.next).cloned();
                     if row.is_some() {
                         c.next += 1;
@@ -918,9 +932,13 @@ impl EmulatedProtocol {
                     Some(row) => {
                         self.run.fetch_status = 0;
                         if row.len() < into.len() {
-                            return Err(GgsError::other(format!(
-                                "line {line}: incorrect number of FETCH variables"
-                            )));
+                            // The server's own error for it (MySQL 1328).
+                            return Err(GgsError::Database {
+                                message: "Incorrect number of FETCH variables".into(),
+                                sql_state: Some("HY000".into()),
+                                engine_code: Some("1328".into()),
+                                position: None,
+                            });
                         }
                         for (var, value) in into.into_iter().zip(row) {
                             self.assign_value(var, value)?;
@@ -930,9 +948,14 @@ impl EmulatedProtocol {
                         self.run.fetch_status = -1;
                         if self.flavor == Flavor::MySql {
                             let Some(h) = handler else {
-                                return Err(GgsError::other(format!(
-                                    "line {line}: No data - zero rows fetched, selected, or processed"
-                                )));
+                                // The server's own error for it (MySQL 1329).
+                                return Err(GgsError::Database {
+                                    message: "No data - zero rows fetched, selected, or processed"
+                                        .into(),
+                                    sql_state: Some("02000".into()),
+                                    engine_code: Some("1329".into()),
+                                    position: None,
+                                });
                             };
                             let handler = self.run.program.handlers[h].clone();
                             for op in handler.ops {
@@ -1022,14 +1045,15 @@ impl EmulatedProtocol {
     fn fail(&mut self, line: Option<i64>, error: GgsError) -> GgsError {
         self.run.finished = true;
         let mut outcome = std::mem::take(&mut self.run.outcome);
-        let message = match line {
-            Some(l) => format!("line {l}: {error}"),
-            None => error.to_string(),
+        // A coded error already says where; a server's error gets its line.
+        let error = match (line, &error) {
+            (Some(l), e) if !matches!(e, GgsError::Detailed(_)) => errors::debugger_failed_at(l, e),
+            _ => error,
         };
-        outcome.error = Some(message.clone());
+        outcome.error = Some(errors::debugger_detail(&error));
         self.cleanup();
         self.outcome = Some(outcome);
-        GgsError::other(message)
+        error
     }
 
     fn is_stop(&self, pc: usize) -> bool {
@@ -1043,13 +1067,13 @@ impl EmulatedProtocol {
     /// Runs until the next stop (`any`) or the next breakpoint; `Err` once the routine ended.
     fn advance(&mut self, any: bool) -> GgsResult<DebugLocation> {
         if self.run.finished {
-            return Err(GgsError::other("the routine ended"));
+            return Err(errors::debugger_routine_ended());
         }
         let mut first = true;
         loop {
             if self.run.pc >= self.run.program.ops.len() {
                 self.finish();
-                return Err(GgsError::other("the routine ended"));
+                return Err(errors::debugger_routine_ended());
             }
             let pc = self.run.pc;
             if !first && self.is_stop(pc) {
@@ -1169,7 +1193,7 @@ impl DebugProtocol for EmulatedProtocol {
             }
             None => {
                 self.finish();
-                Err(GgsError::other("the routine ended"))
+                Err(errors::debugger_routine_ended())
             }
         }
     }
@@ -1188,7 +1212,7 @@ impl DebugProtocol for EmulatedProtocol {
 
     fn abort(&mut self) -> GgsResult<()> {
         if !self.run.finished {
-            let _ = self.fail(None, GgsError::other("stopped by the debugger"));
+            let _ = self.fail(None, errors::debugger_stopped());
         }
         Ok(())
     }
@@ -1270,7 +1294,7 @@ impl DebugProtocol for EmulatedProtocol {
             .enumerate()
             .any(|(i, op)| op.line() == Some(line) && self.is_stop(i));
         if !has_statement {
-            return Err(GgsError::other(format!("line {line} has no statement")));
+            return Err(errors::debugger_no_statement_at(line));
         }
         if !self.breakpoints.contains(&line) {
             self.breakpoints.push(line);
@@ -1308,7 +1332,7 @@ fn split_routine(routine_id: &str) -> GgsResult<(String, String)> {
         .split_once('.')
         .map(|(s, n)| (s.to_string(), n.to_string()))
         .filter(|(s, n)| !s.is_empty() && !n.is_empty())
-        .ok_or_else(|| GgsError::other(format!("not a routine id: {routine_id}")))
+        .ok_or_else(|| errors::debugger_bad_routine_id(routine_id))
 }
 
 impl EmulatedDebugger {
@@ -1407,11 +1431,13 @@ impl RoutineDebugger for EmulatedDebugger {
         _target_identity: &str,
         routine_id: &str,
         call_sql: &str,
+        _server_host: Option<&str>,
     ) -> GgsResult<Box<dyn DebugProtocol>> {
         let source = self
             .definition(conn.as_mut(), routine_id)?
-            .ok_or_else(|| GgsError::other("the routine's source cannot be read"))?;
-        let program = compile(&source, self.flavor).map_err(|e| GgsError::other(e.to_string()))?;
+            .ok_or_else(errors::debugger_source_unreadable)?;
+        let program = compile(&source, self.flavor)
+            .map_err(|e| errors::debugger_failed_at(e.line, &GgsError::other(e.what)))?;
         let n = program.vars.len();
         let (_, name) = split_routine(routine_id)?;
         let mut protocol = EmulatedProtocol {

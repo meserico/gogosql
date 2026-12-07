@@ -59,6 +59,9 @@ pub enum WorkbenchCommand {
     // ---- connections (phase 1)
     /// Opens a saved connection with a password typed for this time only.
     ConnectWithPassword(ConnectionDescriptor),
+    /// A connect of this saved connection will not happen (prompt cancelled, connect failed):
+    /// what a restore was waiting on it for is dropped.
+    ConnectAbandoned(uuid::Uuid),
     ExportConnections,
     ImportConnections,
     CopyConnectionUrl(uuid::Uuid),
@@ -77,6 +80,8 @@ pub enum WorkbenchCommand {
     TogglePrivacy,
     /// Lets the run with this approval key through once (see `safety::approval_key`).
     ApproveNextRun(u64),
+    /// The deployment cart's "Copy to" this session (checked against its safety rules first).
+    CartCopyTo(uuid::Uuid),
 
     // ---- work sessions
     /// Shows the work sessions page in the main area.
@@ -153,6 +158,7 @@ impl WorkbenchCommand {
             Self::OpenPath(..) => "OpenPath",
             Self::OpenDataFiltered { .. } => "OpenDataFiltered",
             Self::ConnectWithPassword(_) => "ConnectWithPassword",
+            Self::ConnectAbandoned(_) => "ConnectAbandoned",
             Self::ExportConnections => "ExportConnections",
             Self::ImportConnections => "ImportConnections",
             Self::CopyConnectionUrl(_) => "CopyConnectionUrl",
@@ -161,6 +167,7 @@ impl WorkbenchCommand {
             Self::RenameFolder { .. } => "RenameFolder",
             Self::TogglePrivacy => "TogglePrivacy",
             Self::ApproveNextRun(_) => "ApproveNextRun",
+            Self::CartCopyTo(_) => "CartCopyTo",
             Self::ShowWorkSessions => "ShowWorkSessions",
             Self::HideWorkSessions => "HideWorkSessions",
             Self::StartRenameWorkSession(_) => "StartRenameWorkSession",

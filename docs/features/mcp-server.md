@@ -163,7 +163,12 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   is rolled back, read-only where the engine allows it. It is refused (`GGS-MCP-0001`) while the
   user has a transaction open on the connection, an implicit one included (MySQL after
   `SET autocommit = 0`, SQL Server after `SET IMPLICIT_TRANSACTIONS ON`): beginning its own
-  would commit or roll back the user's work.
+  would commit or roll back the user's work. The check is made while the connection is held,
+  so a script cannot begin a transaction in between. The closing ROLLBACK is sent even when the
+  read is cancelled or stopped; if it fails, the connection is dropped (which ends the
+  transaction on the server) and reopened on the next use, never left inside the read's
+  transaction. Looking up a bare SQL Server name and checking Oracle functions for autonomous
+  transactions are catalogue reads: they leave the user's open result cursors alone.
 
   | Engine | How a read runs | What is still possible |
   |---|---|---|

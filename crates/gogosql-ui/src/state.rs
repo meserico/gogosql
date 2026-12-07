@@ -36,8 +36,15 @@ pub struct AppState {
     pub events: Arc<EventBus>,
     pub stores: Stores,
     pub settings: UserSettings,
-    pub saved_connections: Vec<ConnectionDescriptor>,
+    /// Shared, so a view can hold the list while it acts on the state; changed only through
+    /// `Arc::make_mut` or a new list, so a view holding the old one sees a different pointer.
+    pub saved_connections: Arc<Vec<ConnectionDescriptor>>,
     pub messages: Vec<MessageEntry>,
+    /// Bumped by every change to `messages` (an append, a clear): the log is capped, so its
+    /// length stops telling when a line arrived.
+    pub messages_rev: u64,
+    /// The deployment cart (see `tools::cart`), shared by the explorer and the cart panel.
+    pub cart: Arc<parking_lot::Mutex<crate::tools::cart::Slot>>,
     /// The session the explorer shows; the database menu falls back to it.
     pub explorer_session: Option<uuid::Uuid>,
     /// The session of the document in front (the status bar and the database menu follow it).
@@ -95,8 +102,10 @@ impl AppState {
             events: Arc::new(EventBus::new()),
             stores,
             settings,
-            saved_connections: Vec::new(),
+            saved_connections: Arc::default(),
             messages: Vec::new(),
+            messages_rev: 0,
+            cart: Default::default(),
             explorer_session: None,
             active_session: None,
             sessions_version: 0,
@@ -178,12 +187,7 @@ impl AppState {
         message_key: Option<&str>,
         args: &[String],
     ) {
-        let mut n = Notification::new(title_key, severity).dismiss_after(Duration::from_secs(6));
-        if let Some(key) = message_key {
-            n.message_key = Some(key.to_string());
-            n.message_arguments = args.to_vec();
-        }
-        self.notify(n);
+        self.notify(simple_notification(severity, title_key, message_key, args));
     }
 
     /// Appends a line to the Messages tool.
@@ -204,10 +208,33 @@ impl AppState {
             let excess = self.messages.len() - 2000;
             self.messages.drain(..excess);
         }
+        self.messages_rev += 1;
+    }
+
+    /// Empties the Messages tool.
+    pub fn clear_messages(&mut self) {
+        self.messages.clear();
+        self.messages_rev += 1;
     }
 
     /// Saves the settings, reporting a failure.
     pub fn save_settings(&self) {
         self.stores.save_settings(&self.settings, &self.reporter);
     }
+}
+
+/// A short-lived notification with a title key and an optional message: what
+/// [`AppState::notify_simple`] posts, for work that posts from another thread.
+pub fn simple_notification(
+    severity: NotificationSeverity,
+    title_key: &str,
+    message_key: Option<&str>,
+    args: &[String],
+) -> Notification {
+    let mut n = Notification::new(title_key, severity).dismiss_after(Duration::from_secs(6));
+    if let Some(key) = message_key {
+        n.message_key = Some(key.to_string());
+        n.message_arguments = args.to_vec();
+    }
+    n
 }

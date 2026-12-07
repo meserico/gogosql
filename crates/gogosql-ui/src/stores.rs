@@ -86,6 +86,8 @@ pub struct Stores {
     history_written: Arc<std::sync::atomic::AtomicU64>,
     /// The writer thread, joined at shutdown so no write is lost.
     writer_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The window placement as last written (or read at start).
+    placement_written: std::sync::Mutex<Option<WindowPlacement>>,
 }
 
 /// **Command** (GoF): one write for the background writer. Sent through a single channel, so a
@@ -99,6 +101,12 @@ enum StoreWrite {
         text: String,
     },
     WorkSessions(Box<gogosql_persistence::WorkSessions>),
+    /// Any other small file the interface keeps (the deployment cart, the explorer's
+    /// favourites, bookmarks, the window placement): the write itself, run in order with the rest.
+    File {
+        what: &'static str,
+        write: Box<dyn FnOnce() -> GgsResult<()> + Send>,
+    },
 }
 
 /// The stores the writer thread writes to.
@@ -120,6 +128,12 @@ impl WriterTargets {
             }
             StoreWrite::WorkSessions(sessions) => {
                 (self.work.save(&sessions), "work sessions", false)
+            }
+            StoreWrite::File { what, write } => {
+                if let Err(error) = write() {
+                    tracing::warn!(target: "gogosql_ui", "The {what} could not be written: {error}");
+                }
+                return;
             }
         };
         if let Err(error) = result {
@@ -174,6 +188,7 @@ impl Stores {
             writer: std::sync::Mutex::new(None),
             history_written: Arc::default(),
             writer_thread: std::sync::Mutex::new(None),
+            placement_written: std::sync::Mutex::new(None),
         }
     }
 
@@ -248,6 +263,19 @@ impl Stores {
         self.write(StoreWrite::LocalHistory { path, text });
     }
 
+    /// Runs a small file write on the background writer, after every write queued before it
+    /// (and before the quit completes). `what` names the file in the log when it fails.
+    pub fn write_file(
+        &self,
+        what: &'static str,
+        write: impl FnOnce() -> GgsResult<()> + Send + 'static,
+    ) {
+        self.write(StoreWrite::File {
+            what,
+            write: Box::new(write),
+        });
+    }
+
     /// Writes the work sessions in the background (after any write queued before).
     pub fn save_work_sessions(&self, sessions: gogosql_persistence::WorkSessions) {
         self.write(StoreWrite::WorkSessions(Box::new(sessions)));
@@ -289,11 +317,30 @@ impl Stores {
     }
 
     pub fn load_window_placement(&self) -> Option<WindowPlacement> {
-        self.persistence.window.load()
+        let placement = self.persistence.window.load();
+        if let Ok(mut last) = self.placement_written.lock() {
+            *last = placement;
+        }
+        placement
     }
 
+    /// Writes the window placement in the background, only when it differs from the one last
+    /// written (the periodic autosave calls this while nothing moved).
     pub fn save_window_placement(&self, placement: WindowPlacement) {
-        self.persistence.window.save(&placement);
+        {
+            let Ok(mut last) = self.placement_written.lock() else {
+                return;
+            };
+            if *last == Some(placement) {
+                return;
+            }
+            *last = Some(placement);
+        }
+        let store = self.persistence.window.clone();
+        self.write_file("window placement", move || {
+            store.save(&placement);
+            Ok(())
+        });
     }
 
     pub fn add_history(&self, item: HistoryItem) {

@@ -490,12 +490,8 @@ impl SqlEditorDocument {
         .category(BackgroundTaskCategory::Query)
         .owner(session.id().to_string())
         .args(&[&crate::workspace::connection_name(session.descriptor())]);
-        self.transaction = Some(state.spawn(descriptor, move |_, _| {
-            if commit {
-                session.commit()
-            } else {
-                session.rollback()
-            }
+        self.transaction = Some(state.spawn(descriptor, move |_, cancel| {
+            session.end_transaction_cancellable(commit, cancel)
         }));
     }
 
@@ -1008,11 +1004,16 @@ pub fn spawn_apply(
             .any(|v| crate::results::grid_tools::as_expression(v).is_some())
     });
     let options = write_options(state, &session);
-    state.spawn(descriptor, move |_, _| {
+    let timeout_seconds = crate::workspace::safety::timeout_seconds(state);
+    state.spawn(descriptor, move |_, cancel| {
+        let limits = gogosql_data::writer::WriteLimits {
+            cancel,
+            timeout_seconds,
+        };
         if expressions {
-            apply_with_expressions(&session, &result, &changes, options)
+            apply_with_expressions(&session, &result, &changes, options, limits)
         } else {
-            gogosql_data::writer::apply_with(&session, &result, &changes, options)
+            gogosql_data::writer::apply_limited(&session, &result, &changes, options, limits)
         }
     })
 }
@@ -1053,6 +1054,27 @@ impl Document for SqlEditorDocument {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             TitleSource::Custom(title) => title.clone(),
+        }
+    }
+
+    fn hash_title(&self, h: &mut dyn std::hash::Hasher) {
+        match &self.title {
+            TitleSource::Untitled(n) => {
+                h.write_u8(0);
+                h.write_usize(*n);
+            }
+            TitleSource::Script(name) => {
+                h.write_u8(1);
+                h.write(name.as_bytes());
+            }
+            TitleSource::File(path) => {
+                h.write_u8(2);
+                h.write(path.as_os_str().as_encoded_bytes());
+            }
+            TitleSource::Custom(title) => {
+                h.write_u8(3);
+                h.write(title.as_bytes());
+            }
         }
     }
 

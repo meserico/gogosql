@@ -20,8 +20,8 @@ use gogosql_abstractions::{
 };
 use gogosql_data::Session;
 use gogosql_data::debugger::{
-    DebugCommand, DebugController, DebugPhase, DebugSnapshot, DebugVariable, RoutineDebugger,
-    VariableClass,
+    DebugCall, DebugCommand, DebugController, DebugPhase, DebugSnapshot, DebugVariable,
+    RoutineDebugger, VariableClass,
 };
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -484,15 +484,20 @@ impl RoutineDebuggerDocument {
             return;
         };
         let session = self.session.clone();
+        let server_host =
+            Some(session.descriptor().parameter("Host", "")).filter(|h| !h.trim().is_empty());
         let repaint = ctx.clone();
         let (breakpoints, nested) = self.saved_lines.clone().unwrap_or_default();
         let controller = DebugController::start(
             debugger,
             Box::new(move || session.open_private_connection(&CancellationToken::none())),
-            routine,
-            self.call_sql().to_string(),
-            breakpoints,
-            nested,
+            DebugCall {
+                routine_id: routine,
+                call_sql: self.call_sql().to_string(),
+                server_host,
+                breakpoints,
+                nested,
+            },
             Box::new(move || repaint.request_repaint()),
         );
         self.snapshot = DebugSnapshot::default();
@@ -843,7 +848,7 @@ impl RoutineDebuggerDocument {
         let mut select = None;
         for (index, frame) in self.snapshot.stack.iter().enumerate() {
             let selected = self.selected_frame.unwrap_or(0) == index;
-            if widgets::list_row(ui, selected, 22.0, |ui| {
+            if widgets::list_row(ui, selected, 22.0, &frame.routine_name, |ui| {
                 ui.label(format!("{}  :{}", frame.routine_name, frame.line));
             })
             .on_hover_text(&frame.arguments)
@@ -921,15 +926,15 @@ impl RoutineDebuggerDocument {
             self.send(DebugCommand::Deposit { variable, value });
         }
         if let Some(notice) = &self.snapshot.notice {
-            widgets::field_error(ui, t_or_raw(notice));
+            widgets::field_error(ui, crate::results::cards::coded_error_text(notice));
         }
     }
 
     fn outcome_ui(&self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
         match &self.snapshot.phase {
-            DebugPhase::Failed(message) => {
-                widgets::field_error(ui, message.clone());
+            DebugPhase::Failed(error) => {
+                widgets::field_error(ui, crate::results::cards::coded_error_text(error));
             }
             DebugPhase::Unavailable { reason_key, hint } => {
                 ui.label(RichText::new(t(reason_key)).color(p.danger));
@@ -949,7 +954,7 @@ impl RoutineDebuggerDocument {
         };
         widgets::section_header(ui, t("Debugger_Result"));
         if let Some(error) = &outcome.error {
-            widgets::field_error(ui, error.clone());
+            widgets::field_error(ui, crate::results::cards::coded_error_text(error));
         }
         for message in &outcome.messages {
             ui.label(RichText::new(message).color(p.muted));
@@ -978,15 +983,6 @@ fn shortcut(default: &egui::KeyboardShortcut) -> String {
     gestures::text(&gestures::effective(default))
 }
 
-/// A localization key when the text is one, else the text itself.
-fn t_or_raw(text: &str) -> String {
-    if text.starts_with("Debugger_") {
-        t(text)
-    } else {
-        text.to_string()
-    }
-}
-
 impl Document for RoutineDebuggerDocument {
     fn id(&self) -> DocumentId {
         self.id
@@ -994,6 +990,10 @@ impl Document for RoutineDebuggerDocument {
 
     fn title(&self) -> String {
         tf("Debugger_Title", &[&self.node.name])
+    }
+
+    fn hash_title(&self, h: &mut dyn std::hash::Hasher) {
+        h.write(self.node.name.as_bytes());
     }
 
     fn icon(&self) -> &'static str {

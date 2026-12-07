@@ -1026,3 +1026,20 @@ fn the_run_plan_repeats_only_its_range() {
     assert_eq!(order, [("A", 1), ("B", 1), ("B", 2), ("B", 3), ("C", 1)]);
     assert_eq!(req.run_count(), order.len());
 }
+
+#[test]
+fn the_last_activity_moves_when_a_statement_releases_the_connection() {
+    let provider = FakeProvider::new();
+    let session = open(&provider, false);
+    let before = session.last_activity();
+    thread::sleep(std::time::Duration::from_millis(15));
+    assert!(!session.is_busy());
+    session
+        .with_connection(|c| c.execute("select 1", &[]))
+        .unwrap();
+    assert!(
+        session.last_activity() > before,
+        "running a statement did not count as activity"
+    );
+    assert!(session.last_activity().elapsed() < std::time::Duration::from_secs(5));
+}

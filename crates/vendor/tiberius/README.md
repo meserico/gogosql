@@ -3,8 +3,8 @@
 This is tiberius 0.12.3 from crates.io (MIT/Apache-2.0, see the licence files), used through
 `[patch.crates-io]` in the workspace `Cargo.toml`. Upstream 0.12.3 builds its rustls client with
 `with_no_client_auth()` and offers no way to check the server certificate other than the
-system roots, one CA file, or no check at all. The patch adds two `Config` methods and nothing
-else; every other file is unchanged.
+system roots, one CA file, or no check at all. The patch adds two `Config` methods and the
+fixes listed below; every other file is unchanged.
 
 ## What changed
 
@@ -31,6 +31,10 @@ untouched upstream code builds quietly as a path dependency.
 
 `src/tds/codec/token/token_env_change.rs`: the `Database` change is printed as `from '<old>'
 to '<new>'`; upstream swapped the two, and the SQL Server driver reads the new database from it.
+
+`src/tds/codec/column_data/money.rs`: `money` and `smallmoney` decode to an exact
+`ColumnData::Numeric` with scale 4 (the raw scaled integer) instead of an `f64` divided by
+10 000, which lost the last digits above about 9×10^11. NULL is still `ColumnData::F64(None)`.
 
 The native-tls / OpenSSL backend is not patched (GoGoSql builds tiberius with `rustls` only).
 

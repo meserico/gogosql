@@ -7,10 +7,9 @@ use crate::util::{Row, query};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ConnectionDescriptor, DetailProperty, DetailTable,
     ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
-    MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, RoutineParameterDirection,
-    TableDefinition,
+    MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, TableDefinition,
 };
-use gogosql_data::information_schema::{TypeSource, postgresql_type_expression};
+use gogosql_data::information_schema::{TypeSource, direction_of, postgresql_type_expression};
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
 
@@ -25,23 +24,45 @@ pub const TRIGGERS_SUFFIX: &str = "/triggers";
 pub struct PostgreSqlCatalog;
 
 /// The server's `server_version_num` (e.g. 160002); 0 when it cannot be read, which the gates
-/// below treat as "old", keeping to columns every version has.
+/// below treat as "old", keeping to columns every version has. A [`PgConnection`] answers from
+/// its cache, so the gates cost no round trip after the first.
+///
+/// [`PgConnection`]: crate::driver::PgConnection
 pub fn server_version(conn: &mut dyn DriverConnection) -> i32 {
+    if let Some(pg) = conn
+        .as_any_mut()
+        .and_then(|any| any.downcast_mut::<crate::driver::PgConnection>())
+    {
+        return pg.server_version_num();
+    }
     query(conn, "SELECT current_setting('server_version_num')", &[])
         .ok()
         .and_then(|rows| rows.first().and_then(|r| r.text(0).trim().parse().ok()))
         .unwrap_or(0)
 }
 
+/// The join to `pg_sequence` (PostgreSQL 10) that gives an owned sequence's start and step.
+const SEQUENCE_JOIN: &str = "JOIN pg_catalog.pg_sequence s ON s.seqrelid = dep.objid";
+/// The start and step read through [`SEQUENCE_JOIN`].
+const SEQUENCE_START_STEP: &str = "s.seqstart, s.seqincrement";
+
 /// Replaces catalogue columns the server is too old to have with the value they would hold:
-/// `attidentity` (PostgreSQL 10) and `attgenerated` (12) read as empty.
+/// `attidentity` (PostgreSQL 10) and `attgenerated` (12) read as empty, and before 10 the
+/// [`SEQUENCE_JOIN`] is left out with [`SEQUENCE_START_STEP`] read as NULL (only identity
+/// columns, which such a server does not have, use them).
 pub fn gate_columns(sql: &str, version: i32) -> String {
     let mut sql = sql.to_string();
     if version < 120_000 {
         sql = sql.replace("a.attgenerated", "''::\"char\"");
     }
     if version < 100_000 {
-        sql = sql.replace("a.attidentity", "''::\"char\"");
+        sql = sql
+            .replace("a.attidentity", "''::\"char\"")
+            .replace(SEQUENCE_JOIN, "")
+            .replace(
+                SEQUENCE_START_STEP,
+                "NULL::bigint AS seqstart, NULL::bigint AS seqincrement",
+            );
     }
     sql
 }
@@ -601,21 +622,11 @@ fn routine_from_rows(
                 RoutineParameter {
                     name: row.text(0),
                     type_name: row.text(1),
-                    direction: direction_of(row.opt_text(2).as_deref(), position),
+                    direction: direction_of(row.opt_text(2).as_deref(), position as i64),
                     position,
                 }
             })
             .collect(),
-    }
-}
-
-/// The direction the information schema reports; a function's return value sits at zero.
-pub fn direction_of(mode: Option<&str>, position: usize) -> RoutineParameterDirection {
-    match mode {
-        Some(m) if m.eq_ignore_ascii_case("OUT") => RoutineParameterDirection::Out,
-        Some(m) if m.eq_ignore_ascii_case("INOUT") => RoutineParameterDirection::InOut,
-        _ if position == 0 => RoutineParameterDirection::Return,
-        _ => RoutineParameterDirection::In,
     }
 }
 
@@ -632,7 +643,7 @@ pub fn read_table_definition(
                 CASE WHEN a.attgenerated = '' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
                 k.position, a.attidentity::text, \
                 CASE WHEN a.attgenerated = 's' THEN pg_catalog.pg_get_expr(d.adbin, d.adrelid) END, \
-                seq.seqstart, seq.seqincrement, seq.seqstart IS NOT NULL AND a.attidentity = '', \
+                seq.seqstart, seq.seqincrement, seq.seqrelid IS NOT NULL AND a.attidentity = '', \
                 pg_catalog.col_description(a.attrelid, a.attnum) \
          FROM pg_catalog.pg_attribute a \
          JOIN pg_catalog.pg_class c ON c.oid = a.attrelid \
@@ -643,7 +654,7 @@ pub fn read_table_definition(
              CROSS JOIN LATERAL unnest(p.conkey) WITH ORDINALITY AS u(attnum, position) \
              WHERE p.contype = 'p') k ON k.conrelid = a.attrelid AND k.attnum = a.attnum \
          LEFT JOIN LATERAL ( \
-             SELECT s.seqstart, s.seqincrement FROM pg_catalog.pg_depend dep \
+             SELECT dep.objid AS seqrelid, s.seqstart, s.seqincrement FROM pg_catalog.pg_depend dep \
              JOIN pg_catalog.pg_sequence s ON s.seqrelid = dep.objid \
              WHERE dep.refobjid = a.attrelid AND dep.refobjsubid = a.attnum \
                AND dep.classid = 'pg_catalog.pg_class'::regclass AND dep.deptype IN ('a', 'i') \
@@ -894,7 +905,7 @@ pub fn group_indexes(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gogosql_abstractions::Value;
+    use gogosql_abstractions::{RoutineParameterDirection, Value};
 
     #[test]
     fn a_serial_column_is_scripted_as_serial_without_its_default() {

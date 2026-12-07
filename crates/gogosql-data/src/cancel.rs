@@ -121,12 +121,7 @@ pub fn guarded<T>(
 
 /// The error of a command cancelled by its timeout, the same for every engine.
 pub fn timeout_error(seconds: u32) -> GgsError {
-    GgsError::Database {
-        message: format!("The command did not finish within {seconds} seconds and was cancelled."),
-        sql_state: Some(TIMEOUT_SQLSTATE.into()),
-        engine_code: None,
-        position: None,
-    }
+    crate::errors::command_timed_out(seconds)
 }
 
 #[cfg(test)]
@@ -166,8 +161,9 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         match outcome {
-            Err(GgsError::Database { sql_state, .. }) => {
-                assert_eq!(sql_state.as_deref(), Some(TIMEOUT_SQLSTATE))
+            Err(GgsError::Detailed(detail)) => {
+                assert_eq!(detail.code.as_deref(), Some("GGS-SES-0007"));
+                assert_eq!(detail.sql_state.as_deref(), Some(TIMEOUT_SQLSTATE));
             }
             other => panic!("unexpected {other:?}"),
         }

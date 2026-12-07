@@ -849,7 +849,7 @@ impl DashboardDocument {
                                     None,
                                     t("Dashboard_DashboardConnection"),
                                 );
-                                for d in &state.saved_connections {
+                                for d in state.saved_connections.iter() {
                                     ui.selectable_value(
                                         &mut spec.connection,
                                         Some(d.id),
@@ -906,6 +906,10 @@ impl Document for DashboardDocument {
 
     fn title(&self) -> String {
         self.spec.name.clone()
+    }
+
+    fn hash_title(&self, h: &mut dyn std::hash::Hasher) {
+        h.write(self.spec.name.as_bytes());
     }
 
     fn icon(&self) -> &'static str {

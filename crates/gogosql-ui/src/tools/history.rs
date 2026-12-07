@@ -42,11 +42,9 @@ impl HistoryTool {
 
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
-        let key = (
-            state.history_version,
-            state.stores.history_written(),
-            self.search.clone(),
-        );
+        let (version, written) = (state.history_version, state.stores.history_written());
+        // Compared in place: the search text is copied only when a search starts.
+        let is_key = |k: &LoadKey, search: &str| k.0 == version && k.1 == written && k.2 == search;
         let settled = self
             .typed_at
             .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250));
@@ -55,9 +53,16 @@ impl HistoryTool {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
         if settled
-            && self.loaded_for.as_ref() != Some(&key)
-            && self.searching.as_ref().is_none_or(|(_, k)| *k != key)
+            && !self
+                .loaded_for
+                .as_ref()
+                .is_some_and(|k| is_key(k, &self.search))
+            && self
+                .searching
+                .as_ref()
+                .is_none_or(|(_, k)| !is_key(k, &self.search))
         {
+            let key = (version, written, self.search.clone());
             self.typed_at = None;
             if let Some((old, _)) = self.searching.take() {
                 old.cancel();
@@ -132,7 +137,7 @@ impl HistoryTool {
                     let item = &self.items[index];
                     let (first_line, meta) = &self.lines[index];
                     let selected = self.selected == Some(item.id);
-                    let response = widgets::list_row(ui, selected, ROW_HEIGHT, |ui| {
+                    let response = widgets::list_row(ui, selected, ROW_HEIGHT, first_line, |ui| {
                         let (icon, color) = if item.succeeded {
                             (icons::SUCCESS, p.success)
                         } else {

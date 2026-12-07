@@ -35,6 +35,25 @@ fn default_of(provider: &dyn DatabaseProvider, name: &str) -> Option<&'static st
 /// never get must not hang the connect, the reconnect or the keep-alive for good.
 pub const PASSWORD_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// The system shell running `command`. On Windows the text goes to `cmd /C` as is: the usual
+/// argument quoting escapes `"` as `\"`, which `cmd` does not understand, so a quoted path
+/// (`"C:\Program Files\…\tool.exe" show entry`) would reach it mangled.
+#[cfg(windows)]
+fn shell_command(command: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = Command::new("cmd");
+    c.arg("/C").raw_arg(command);
+    c
+}
+
+/// The system shell running `command`.
+#[cfg(not(windows))]
+fn shell_command(command: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.args(["-c", command]);
+    c
+}
+
 /// Runs the password command and returns what it printed (first line, trimmed). It reads no
 /// input (stdin is closed, so a command that prompts fails at once), is stopped when `cancel`
 /// fires or after `timeout`, and its output is read on helper threads so a large output cannot
@@ -44,16 +63,7 @@ pub fn run_password_command(
     cancel: &CancellationToken,
     timeout: Duration,
 ) -> GgsResult<String> {
-    let mut shell = if cfg!(windows) {
-        let mut c = Command::new("cmd");
-        c.args(["/C", command]);
-        c
-    } else {
-        let mut c = Command::new("sh");
-        c.args(["-c", command]);
-        c
-    };
-    let mut child = shell
+    let mut child = shell_command(command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -232,6 +242,19 @@ pub fn ping_sql(provider_id: &str) -> &'static str {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// A quoted program path reaches `cmd` intact (no `\"` escaping).
+    #[cfg(windows)]
+    #[test]
+    fn a_quoted_program_path_runs_on_windows() {
+        let out = run_password_command(
+            r#""%SystemRoot%\System32\cmd.exe" /C echo secret"#,
+            &CancellationToken::none(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        assert_eq!(out, "secret");
+    }
 
     #[test]
     fn the_password_command_prints_its_first_line() {

@@ -220,7 +220,7 @@ impl ApplySql {
             };
             let mut out = RunOutcome::default();
             if atomic {
-                run_atomic(&session, &request.statements, &mut out);
+                run_atomic(&session, &request.statements, cancel, &mut out);
                 return Ok(out);
             }
             let result = session.execute(&request, context, cancel, &mut |r| {
@@ -246,10 +246,19 @@ impl ApplySql {
 
 /// Runs `statements` in one transaction through the session's gate: a failure rolls every one
 /// of them back, and the log says so.
-fn run_atomic(session: &Session, statements: &[StatementInfo], out: &mut RunOutcome) {
+fn run_atomic(
+    session: &Session,
+    statements: &[StatementInfo],
+    cancel: &gogosql_abstractions::CancellationToken,
+    out: &mut RunOutcome,
+) {
     let terminator = session.dialect().statement_terminator().to_string();
     let mut ran = Vec::with_capacity(statements.len());
-    let result = session.run_in_transaction(|conn| {
+    let options = gogosql_data::CommandOptions {
+        in_transaction: true,
+        ..Default::default()
+    };
+    let result = session.run_in_transaction(cancel, |conn| {
         for statement in statements {
             let text = statement.text.trim_end();
             // A statement sent through the driver is already one statement.
@@ -257,7 +266,7 @@ fn run_atomic(session: &Session, statements: &[StatementInfo], out: &mut RunOutc
                 Some(rest) if !terminator.is_empty() => rest,
                 _ => text,
             };
-            conn.execute(text, &[])?;
+            conn.execute_with(text, &[], &options, cancel)?;
             ran.push(first_line(text));
         }
         Ok(())

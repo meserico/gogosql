@@ -76,16 +76,53 @@ pub struct OverlayStack {
     closed_at: Option<f64>,
     /// The input time of the last frame drawn, for closes that arrive between frames.
     last_now: f64,
+    /// A dialog that must stay on top of every other (the lock screen): dialogs pushed while
+    /// it is open go underneath it and show once it closes.
+    barrier: Option<u64>,
 }
 
 impl OverlayStack {
-    pub fn push(&mut self, overlay: Box<dyn Overlay>, now: f64) {
+    /// Opens a dialog on top (under the barrier, when one is open); returns its id.
+    pub fn push(&mut self, overlay: Box<dyn Overlay>, now: f64) -> u64 {
         self.next += 1;
-        self.stack.push((self.next, overlay, now));
+        let at = self
+            .barrier
+            .and_then(|b| self.stack.iter().position(|(id, ..)| *id == b))
+            .unwrap_or(self.stack.len());
+        self.stack.insert(at, (self.next, overlay, now));
+        self.next
+    }
+
+    /// Opens a dialog that stays on top of every dialog pushed after it until it closes.
+    pub fn push_barrier(&mut self, overlay: Box<dyn Overlay>, now: f64) -> u64 {
+        let id = self.push(overlay, now);
+        self.barrier = Some(id);
+        id
+    }
+
+    /// Closes the top dialog that is not the barrier: a close asked by a command can never
+    /// take the lock screen away (only typing the PIN does).
+    pub fn pop_command(&mut self) {
+        let index = self
+            .stack
+            .iter()
+            .rposition(|(id, ..)| self.barrier != Some(*id));
+        if let Some(index) = index {
+            self.stack.remove(index);
+            self.closed_at = Some(self.last_now);
+        }
+    }
+
+    /// Whether the dialog with this id is still open.
+    pub fn contains(&self, id: u64) -> bool {
+        self.stack.iter().any(|(i, ..)| *i == id)
     }
 
     pub fn pop(&mut self) {
-        if self.stack.pop().is_some() {
+        if let Some((id, ..)) = self.stack.pop() {
+            if self.barrier == Some(id) {
+                self.barrier = None;
+            }
             self.closed_at = Some(self.last_now);
         }
     }
@@ -302,5 +339,38 @@ impl OverlayStack {
         if close_top {
             self.pop();
         }
+    }
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+
+    struct Dummy;
+    impl Overlay for Dummy {
+        fn ui(&mut self, _ui: &mut Ui, _state: &mut AppState) -> OverlayResult {
+            OverlayResult::Keep
+        }
+    }
+
+    #[test]
+    fn dialogs_pushed_under_a_barrier_wait_beneath_it() {
+        let mut stack = OverlayStack::default();
+        let before = stack.push(Box::new(Dummy), 0.0);
+        let lock = stack.push_barrier(Box::new(Dummy), 0.0);
+        let quit = stack.push(Box::new(Dummy), 0.0);
+        let order: Vec<u64> = stack.stack.iter().map(|(id, ..)| *id).collect();
+        assert_eq!(
+            order,
+            vec![before, quit, lock],
+            "the barrier must stay on top"
+        );
+        // A command's close never removes the barrier.
+        stack.pop_command();
+        assert!(stack.contains(lock) && !stack.contains(quit));
+        // Closing the barrier itself lifts it: later dialogs go on top again.
+        stack.pop();
+        let next = stack.push(Box::new(Dummy), 0.0);
+        assert_eq!(stack.stack.last().map(|(id, ..)| *id), Some(next));
     }
 }

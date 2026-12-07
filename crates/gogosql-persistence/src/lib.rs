@@ -8,6 +8,7 @@
 //! overwritten.
 
 mod connections;
+mod errors;
 mod history;
 mod json;
 mod query_history;
@@ -36,9 +37,9 @@ pub use secrets::{
 pub use settings::{SettingsStore, SettingsSubscription};
 pub use window::WindowPlacementStore;
 pub use workspace::{
-    Bookmark, BookmarkKind, BookmarkStore, LocalHistoryStore, Revision, WorkSessionRecord,
-    WorkSessionStore, WorkSessions, decrypt_bytes, encrypt_bytes, export_connections,
-    import_connections, salted_hash, verify_salted_hash,
+    Bookmark, BookmarkKind, BookmarkStore, ConnectionImport, LocalHistoryStore, Revision,
+    WorkSessionRecord, WorkSessionStore, WorkSessions, decrypt_bytes, encrypt_bytes,
+    export_connections, import_connections, salted_hash, verify_salted_hash,
 };
 
 /// A store failure the caller must tell apart from a plain I/O error.

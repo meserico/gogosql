@@ -4,49 +4,33 @@
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Datelike, Duration, Local, TimeZone, Utc};
-use gogosql_abstractions::{ExportHistoryEntry, GgsError, GgsResult};
-use parking_lot::Mutex;
+use gogosql_abstractions::{ExportHistoryEntry, GgsResult};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::json::{set_aside, write_atomic};
+use crate::json::{JsonFile, write_atomic};
 
-/// A list of records kept in one JSON file.
+/// A list of records kept in one JSON file; a file that could not be read is never saved over
+/// (see [`JsonFile`]).
 pub struct JsonListStore<T> {
-    path: PathBuf,
-    gate: Mutex<()>,
+    file: JsonFile,
     _t: std::marker::PhantomData<fn() -> T>,
 }
 
 impl<T: Serialize + DeserializeOwned + Clone> JsonListStore<T> {
     pub fn at(path: PathBuf) -> Self {
         Self {
-            path,
-            gate: Mutex::new(()),
+            file: JsonFile::new(path),
             _t: std::marker::PhantomData,
         }
     }
 
     pub fn load(&self) -> Vec<T> {
-        let _gate = self.gate.lock();
-        let Ok(bytes) = std::fs::read(&self.path) else {
-            return Vec::new();
-        };
-        match serde_json::from_slice(&bytes) {
-            Ok(list) => list,
-            Err(error) => {
-                tracing::warn!(target: "gogosql_persistence", "{} is unreadable: {error}", self.path.display());
-                set_aside(&self.path);
-                Vec::new()
-            }
-        }
+        self.file.load()
     }
 
     pub fn save(&self, list: &[T]) -> GgsResult<()> {
-        let _gate = self.gate.lock();
-        let bytes = serde_json::to_vec_pretty(list).map_err(|e| GgsError::other(e.to_string()))?;
-        write_atomic(&self.path, &bytes)
-            .map_err(|e| GgsError::other(format!("{}: {e}", self.path.display())))
+        self.file.save(list)
     }
 }
 
@@ -168,52 +152,78 @@ impl ScheduledTask {
         self.runs.truncate(Self::KEPT_RUNS);
         self.next_run = self
             .next_run
-            .and_then(|due| next_after(self.recurrence, due, now));
+            .and_then(|due| next_after(self.recurrence, self.start, due, now));
     }
 }
 
-/// The first occurrence after `now` of a schedule last due at `due`.
+/// The first occurrence after `now` (and after `due`, when it was last due) of a schedule that
+/// started at `start`.
+///
+/// Monthly occurrences are counted from `start`, in local time: the n-th is n months after it on
+/// the same day of the month, clamped to the month's length, so a task on the 31st runs on the
+/// 28th in February and on the 31st again in March. A local time that does not exist (the
+/// hour skipped when clocks go forward) moves to the same time one hour later, so a schedule
+/// never stops.
 pub fn next_after(
     recurrence: Recurrence,
+    start: DateTime<Utc>,
     due: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Option<DateTime<Utc>> {
-    let step = |at: DateTime<Utc>| -> Option<DateTime<Utc>> {
-        match recurrence {
-            Recurrence::Once => None,
-            Recurrence::Hourly => Some(at + Duration::hours(1)),
-            Recurrence::Daily => Some(at + Duration::days(1)),
-            Recurrence::Weekly => Some(at + Duration::weeks(1)),
-            Recurrence::Monthly => {
-                // Same day of the month in local time, clamped to the month's length.
-                let local = at.with_timezone(&Local);
-                let (y, m) = if local.month() == 12 {
-                    (local.year() + 1, 1)
-                } else {
-                    (local.year(), local.month() + 1)
-                };
-                let mut day = local.day();
-                loop {
-                    if let Some(date) = chrono::NaiveDate::from_ymd_opt(y, m, day) {
-                        let naive = date.and_time(local.time());
-                        return Local
-                            .from_local_datetime(&naive)
-                            .earliest()
-                            .map(|d| d.with_timezone(&Utc));
-                    }
-                    day -= 1;
-                }
-            }
-        }
+    let after = due.max(now);
+    let step = match recurrence {
+        Recurrence::Once => return None,
+        Recurrence::Hourly => Duration::hours(1),
+        Recurrence::Daily => Duration::days(1),
+        Recurrence::Weekly => Duration::weeks(1),
+        Recurrence::Monthly => return next_month(start, due, after),
     };
-    let mut next = step(due)?;
-    // Hourly tasks after a long pause: jump rather than loop through every missed hour.
-    let mut guard = 0;
-    while next <= now && guard < 100_000 {
-        next = step(next)?;
-        guard += 1;
-    }
-    Some(next)
+    // Straight to the first step past `after`: no loop through every missed hour.
+    let missed = (after - due).num_seconds() / step.num_seconds() + 1;
+    Some(due + step * i32::try_from(missed).ok()?)
+}
+
+fn next_month(
+    start: DateTime<Utc>,
+    due: DateTime<Utc>,
+    after: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let start = start.with_timezone(&Local);
+    let due_local = due.with_timezone(&Local);
+    let months_of = |d: &DateTime<Local>| i64::from(d.year()) * 12 + i64::from(d.month0());
+    // The occurrence `due` was, give or take one month, then onwards.
+    let first = (months_of(&due_local) - months_of(&start) - 1).max(0);
+    (first..first + 10_000)
+        .filter_map(|n| month_occurrence(&start, n))
+        .find(|next| *next > after)
+}
+
+/// The n-th monthly occurrence after `start` (0 is `start`'s own month).
+fn month_occurrence(start: &DateTime<Local>, n: i64) -> Option<DateTime<Utc>> {
+    let total = i64::from(start.year()) * 12 + i64::from(start.month0()) + n;
+    let year = i32::try_from(total.div_euclid(12)).ok()?;
+    let month = u32::try_from(total.rem_euclid(12)).ok()? + 1;
+    let first = chrono::NaiveDate::from_ymd_opt(year, month, 1)?;
+    let last_day = first
+        .checked_add_months(chrono::Months::new(1))?
+        .pred_opt()?
+        .day();
+    let date = chrono::NaiveDate::from_ymd_opt(year, month, start.day().min(last_day))?;
+    local_to_utc(date.and_time(start.time()))
+}
+
+/// A local wall-clock time as UTC: the earlier of two (clocks going back), or one hour later
+/// when it does not exist (clocks going forward).
+fn local_to_utc(naive: chrono::NaiveDateTime) -> Option<DateTime<Utc>> {
+    Local
+        .from_local_datetime(&naive)
+        .earliest()
+        .or_else(|| {
+            Local
+                .from_local_datetime(&(naive + Duration::hours(1)))
+                .earliest()
+        })
+        .map(|d| d.with_timezone(&Utc))
 }
 
 pub type ScheduledTaskStore = JsonListStore<ScheduledTask>;
@@ -246,19 +256,95 @@ pub struct Cart {
 
 impl Cart {
     pub fn load_from(path: &Path) -> GgsResult<Self> {
-        let bytes =
-            std::fs::read(path).map_err(|e| GgsError::other(format!("{}: {e}", path.display())))?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| GgsError::other(format!("{}: {e}", path.display())))
+        let bytes = std::fs::read(path).map_err(|e| crate::errors::file_failed(path, e))?;
+        serde_json::from_slice(&bytes).map_err(|e| crate::errors::file_failed(path, e))
     }
 
     pub fn save_to(&self, path: &Path) -> GgsResult<()> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| GgsError::other(e.to_string()))?;
-        write_atomic(path, &bytes).map_err(|e| GgsError::other(format!("{}: {e}", path.display())))
+        let bytes =
+            serde_json::to_vec_pretty(self).map_err(|e| crate::errors::file_failed(path, e))?;
+        write_atomic(path, &bytes).map_err(|e| crate::errors::file_failed(path, e))
     }
 
     /// The cart kept between launches.
     pub fn default_path(paths: &gogosql_core::AppPaths) -> PathBuf {
         paths.user_data_dir().join("deployment-cart.json")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::GgsError;
+
+    fn local(y: i32, m: u32, d: u32, h: u32) -> DateTime<Utc> {
+        Local
+            .with_ymd_and_hms(y, m, d, h, 0, 0)
+            .earliest()
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_monthly_task_on_the_31st_keeps_its_day() {
+        let start = local(2027, 1, 31, 10);
+        let mut due = start;
+        let mut days = Vec::new();
+        for _ in 0..4 {
+            due = next_after(Recurrence::Monthly, start, due, due).unwrap();
+            days.push(due.with_timezone(&Local).day());
+        }
+        assert_eq!(days, [28, 31, 30, 31]);
+    }
+
+    #[test]
+    fn missed_runs_jump_past_now_once() {
+        let start = local(2027, 3, 1, 9);
+        let now = start + Duration::hours(50) + Duration::minutes(5);
+        let next = next_after(Recurrence::Hourly, start, start, now).unwrap();
+        assert_eq!(next, start + Duration::hours(51));
+        let monthly = next_after(Recurrence::Monthly, start, start, local(2027, 7, 15, 0));
+        assert_eq!(
+            monthly.map(|d| (
+                d.with_timezone(&Local).month(),
+                d.with_timezone(&Local).day()
+            )),
+            Some((8, 1))
+        );
+        assert_eq!(next_after(Recurrence::Once, start, start, now), None);
+    }
+
+    #[test]
+    fn a_time_skipped_by_the_clock_moves_on_rather_than_stopping() {
+        // Whatever the zone, a missing local time resolves; an existing one is kept.
+        let naive = chrono::NaiveDate::from_ymd_opt(2027, 3, 28)
+            .unwrap()
+            .and_hms_opt(2, 30, 0)
+            .unwrap();
+        assert!(local_to_utc(naive).is_some());
+    }
+
+    #[test]
+    fn a_list_that_could_not_be_read_is_not_saved_over() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the file should be: reading it fails with something other than
+        // "not found", as a locked file does.
+        let path = dir.path().join("tasks.json");
+        std::fs::create_dir(&path).unwrap();
+        let store: JsonListStore<String> = JsonListStore::at(path.clone());
+        assert!(store.load().is_empty());
+        let refused = store.save(&["new".to_string()]).unwrap_err();
+        match refused {
+            GgsError::Detailed(d) => assert_eq!(d.code.as_deref(), Some("GGS-STORE-0002")),
+            other => panic!("{other:?}"),
+        }
+        // A second value over the same file refuses too.
+        let again: JsonListStore<String> = JsonListStore::at(path.clone());
+        assert!(again.save(&[]).is_err());
+        // Once it reads, saving works again.
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"[\"old\"]").unwrap();
+        assert_eq!(again.load(), vec!["old".to_string()]);
+        again.save(&["old".to_string(), "new".to_string()]).unwrap();
     }
 }

@@ -2864,10 +2864,12 @@ version = "0.5.0"
 dependencies = [
  "gogosql-abstractions",
  "gogosql-data",
+ "gogosql-provider-duckdb",
  "gogosql-provider-mysql",
  "gogosql-provider-odbc",
  "gogosql-provider-oracle",
  "gogosql-provider-postgresql",
+ "gogosql-provider-sqlite",
  "gogosql-provider-sqlserver",
  "gogosql-sql",
  "gogosql-transfer",
@@ -2912,6 +2914,7 @@ dependencies = [
 name = "gogosql-plugins"
 version = "0.5.0"
 dependencies = [
+ "gogosql-persistence",
  "serde",
  "serde_json",
  "tempfile",
@@ -2981,6 +2984,7 @@ dependencies = [
 name = "gogosql-provider-postgresql"
 version = "0.5.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "chrono",
  "gogosql-abstractions",
@@ -2990,6 +2994,7 @@ dependencies = [
  "parking_lot",
  "postgres",
  "postgres-native-tls",
+ "rustls-pemfile",
  "serde_json",
  "tracing",
  "uuid",
@@ -3069,6 +3074,7 @@ dependencies = [
  "csv",
  "gogosql-abstractions",
  "gogosql-data",
+ "gogosql-localization",
  "gogosql-sql",
  "parquet",
  "quick-xml 0.38.4",

@@ -832,14 +832,16 @@ pub fn read_routine<H: InformationSchemaHooks + ?Sized>(
     }))
 }
 
-/// The direction the information schema reports for one parameter; a function's return value
-/// sits at position zero.
+/// The direction the information schema reports for one parameter, shared by every engine that
+/// reads it. A function's return value sits at position zero whatever its mode says: SQL Server
+/// reports it with mode `OUT` (and `IS_RESULT = 'YES'`), the others with no mode.
 pub fn direction_of(mode: Option<&str>, position: i64) -> RoutineParameterDirection {
-    match mode.map(str::to_ascii_uppercase).as_deref() {
-        None if position == 0 => RoutineParameterDirection::Return,
-        Some("OUT") => RoutineParameterDirection::Out,
-        Some("INOUT") => RoutineParameterDirection::InOut,
-        _ if position == 0 => RoutineParameterDirection::Return,
+    if position == 0 {
+        return RoutineParameterDirection::Return;
+    }
+    match mode {
+        Some(m) if m.eq_ignore_ascii_case("OUT") => RoutineParameterDirection::Out,
+        Some(m) if m.eq_ignore_ascii_case("INOUT") => RoutineParameterDirection::InOut,
         _ => RoutineParameterDirection::In,
     }
 }
@@ -1444,6 +1446,10 @@ mod tests {
     #[test]
     fn routine_directions() {
         assert_eq!(direction_of(None, 0), RoutineParameterDirection::Return);
+        assert_eq!(
+            direction_of(Some("OUT"), 0),
+            RoutineParameterDirection::Return
+        );
         assert_eq!(direction_of(Some("OUT"), 1), RoutineParameterDirection::Out);
         assert_eq!(
             direction_of(Some("INOUT"), 2),

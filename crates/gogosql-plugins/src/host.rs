@@ -320,11 +320,13 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
             Ok(())
         },
     )?;
+    /// A host value handed to the plugin. The text is taken out of the invocation for the copy
+    /// and put back after, so a grid of many megabytes is never cloned on the host.
     fn getter(
         l: &mut Linker<HostState>,
         name: &str,
         permission: Permission,
-        get: fn(&Invocation) -> Option<String>,
+        field: fn(&mut Invocation) -> &mut Option<String>,
     ) -> Result<(), Error> {
         l.func_wrap(
             "gogosql",
@@ -333,25 +335,25 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
                 if !check(&caller, Some(permission))? {
                     return Ok(DENIED);
                 }
-                match get(&caller.data().invocation) {
-                    Some(text) => give(&mut caller, text.as_bytes()),
-                    None => Ok(UNAVAILABLE),
-                }
+                let Some(text) = field(&mut caller.data_mut().invocation).take() else {
+                    return Ok(UNAVAILABLE);
+                };
+                let given = give(&mut caller, text.as_bytes());
+                *field(&mut caller.data_mut().invocation) = Some(text);
+                given
             },
         )?;
         Ok(())
     }
-    getter(&mut l, "grid_json", Permission::GridRead, |i| {
-        i.grid.clone()
-    })?;
+    getter(&mut l, "grid_json", Permission::GridRead, |i| &mut i.grid)?;
     getter(&mut l, "editor_text", Permission::EditorRead, |i| {
-        i.editor_text.clone()
+        &mut i.editor_text
     })?;
     getter(&mut l, "editor_selection", Permission::EditorRead, |i| {
-        i.editor_selection.clone()
+        &mut i.editor_selection
     })?;
     getter(&mut l, "export_settings", Permission::Export, |i| {
-        i.export_settings.clone()
+        &mut i.export_settings
     })?;
     l.func_wrap(
         "gogosql",

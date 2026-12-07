@@ -63,8 +63,8 @@ fn harness() -> Harness<'static, Screen> {
                     .connect(&target, &Default::default())
                     .expect("sqlite opens");
                 app.explorer_session = Some(session.id());
-                app.saved_connections.push(source);
-                app.saved_connections.push(target);
+                std::sync::Arc::make_mut(&mut app.saved_connections).push(source);
+                std::sync::Arc::make_mut(&mut app.saved_connections).push(target);
                 s.app = Some(app);
             }
             let app = s.app.as_mut().unwrap();

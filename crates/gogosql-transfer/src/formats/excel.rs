@@ -19,8 +19,10 @@ pub const HAS_HEADER_SETTING: &str = "HasHeader";
 const MAX_SHEET_NAME_LENGTH: usize = 31;
 /// The longest text a cell holds.
 const MAX_CELL_TEXT: usize = 32_767;
-/// The number format dates and times are shown with, as MiniExcel wrote them.
+/// The number format dates and times are shown with: ISO date, then the time to the second.
 const DATE_TIME_FORMAT: &str = "yyyy-mm-dd hh:mm:ss";
+/// The number format times of day are shown with.
+const TIME_FORMAT: &str = "hh:mm:ss";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ExcelDataFormat;
@@ -28,6 +30,9 @@ pub struct ExcelDataFormat;
 impl DataFormat for ExcelDataFormat {
     fn id(&self) -> FormatId {
         FormatId("xlsx".into())
+    }
+    fn is_text(&self) -> bool {
+        false
     }
     fn display_name_key(&self) -> &'static str {
         "Format_Xlsx"
@@ -305,6 +310,8 @@ struct ExcelSink {
     next_row: u32,
     started: bool,
     date_format: Format,
+    /// Built once, like `date_format`, rather than for every time cell.
+    time_format: Format,
 }
 
 impl ExcelSink {
@@ -319,6 +326,7 @@ impl ExcelSink {
             next_row: 0,
             started: false,
             date_format: Format::new().set_num_format(DATE_TIME_FORMAT),
+            time_format: Format::new().set_num_format(TIME_FORMAT),
         }
     }
 
@@ -357,6 +365,7 @@ impl ExcelSink {
         }
         let count = self.workbook.worksheets().len();
         let date_format = self.date_format.clone();
+        let time_format = self.time_format.clone();
         let sheet = self
             .workbook
             .worksheet_from_index(count - 1)
@@ -401,7 +410,7 @@ impl ExcelSink {
                         NaiveDate::from_ymd_opt(1899, 12, 31)
                             .unwrap_or_default()
                             .and_time(*t),
-                        &Format::new().set_num_format("hh:mm:ss"),
+                        &time_format,
                     ),
                     Value::DateTime(dt) => {
                         sheet.write_datetime_with_format(r, col, *dt, &date_format)
@@ -487,11 +496,11 @@ impl DataSink for ExcelSink {
 impl MultiTableDataSink for ExcelSink {
     fn begin_table(
         &mut self,
-        table_name: &str,
+        table: TableName<'_>,
         schema: &DataSchema,
         _cancel: &CancellationToken,
     ) -> GgsResult<()> {
-        self.begin(table_name, schema)
+        self.begin(table.display, schema)
     }
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
         self.add_rows(rows, cancel)

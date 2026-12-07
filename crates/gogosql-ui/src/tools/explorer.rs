@@ -49,9 +49,60 @@ struct Tree {
     /// Row counts and sizes per schema key, then per table name.
     counts: HashMap<String, HashMap<String, String>>,
     counts_loading: HashMap<String, Pending<HashMap<String, String>>>,
+    /// Bumped whenever `expanded` changes.
+    expanded_rev: u64,
+    /// The rows the tree shows, in order, for what they were computed from: rebuilt only when
+    /// the catalogue, the open levels, the filter or the display switches change, so a frame
+    /// draws only the rows in view (a schema of thousands of tables costs a few rows).
+    flat: Option<(FlatKey, Vec<FlatRow>)>,
 }
 
+/// What the flat rows were computed from.
+#[derive(Clone, PartialEq, Eq)]
+struct FlatKey {
+    version: u64,
+    expanded: u64,
+    filter: String,
+    view: u64,
+    loading: usize,
+    errors: usize,
+    depth: usize,
+    culture: u64,
+}
+
+/// One row of the tree as drawn.
+enum FlatRow {
+    Node {
+        node: Box<MetadataNode>,
+        depth: usize,
+        expanded: bool,
+        caption: String,
+        /// The schema key and lower-cased name its row count is looked up by.
+        count_key: Option<(String, String)>,
+    },
+    /// A level that failed to read; `retry` when nothing of it was read.
+    Error {
+        id: String,
+        text: String,
+        depth: usize,
+        retry: bool,
+    },
+    Loading {
+        text: String,
+        depth: usize,
+    },
+}
+
+/// The height of every row of the tree (fixed, so only the rows in view are laid out).
+const ROW_HEIGHT: f32 = 24.0;
+
 impl Tree {
+    fn toggle(&mut self, id: &str) {
+        if !self.expanded.remove(id) {
+            self.expanded.insert(id.to_string());
+        }
+        self.expanded_rev += 1;
+    }
     /// Drops what was read; expanded nodes and the selection stay, so a refresh comes back to
     /// where the user was.
     fn reset(&mut self) {
@@ -79,7 +130,8 @@ pub struct ExplorerTool {
     /// Favourites, hidden patterns and display switches, saved per connection.
     prefs: Option<ExplorerPrefs>,
     favorites_only: bool,
-    hidden_text: String,
+    /// The hidden-patterns field: the connection it edits, and its text.
+    hidden_text: (String, String),
     /// Connections (descriptor ids) shown expanded by the unified and grouped layouts.
     expanded_connections: HashSet<uuid::Uuid>,
     /// A connection being opened from a layout, selected once it is open.
@@ -117,12 +169,16 @@ impl ExplorerPrefs {
             .unwrap_or_default()
     }
 
+    /// Written on the stores' background writer (a keystroke in the hidden patterns saves).
     fn save(&self, state: &AppState) {
-        if let Ok(json) = serde_json::to_vec_pretty(self)
-            && let Err(e) = std::fs::write(Self::path(state), json)
-        {
-            tracing::warn!(target: "gogosql_ui", "Could not save explorer preferences: {e}");
-        }
+        let Ok(json) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        let path = Self::path(state);
+        state.stores.write_file("explorer preferences", move || {
+            gogosql_persistence::write_atomic(&path, &json)
+                .map_err(|e| gogosql_abstractions::GgsError::Io(e.to_string()))
+        });
     }
 }
 
@@ -136,6 +192,8 @@ struct ViewOptions {
     /// The preference lists this was built from, to tell when it is stale.
     favorites_src: Vec<String>,
     hidden_src: Vec<String>,
+    /// Different for every build, so the flat rows know the switches changed.
+    rev: u64,
 }
 
 impl ViewOptions {
@@ -175,6 +233,10 @@ impl ViewOptions {
                 .collect(),
             favorites_src,
             hidden_src,
+            rev: {
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            },
         }
     }
 
@@ -542,16 +604,21 @@ impl ExplorerTool {
             if let Some(key) = &conn_key {
                 ui.separator();
                 ui.label(RichText::new(t("Explorer_HiddenPatterns")).size(12.0));
-                if self.hidden_text.is_empty() {
-                    self.hidden_text = prefs
-                        .hidden
-                        .get(key)
-                        .map(|v| v.join(", "))
-                        .unwrap_or_default();
+                // The text belongs to one connection: another connection's menu starts from
+                // that connection's own patterns.
+                if self.hidden_text.0 != *key {
+                    self.hidden_text = (
+                        key.clone(),
+                        prefs
+                            .hidden
+                            .get(key)
+                            .map(|v| v.join(", "))
+                            .unwrap_or_default(),
+                    );
                 }
                 let r = crate::widgets::name_field(
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.hidden_text)
+                        egui::TextEdit::singleline(&mut self.hidden_text.1)
                             .hint_text("tmp_*, *_old")
                             .desired_width(220.0),
                     ),
@@ -560,6 +627,7 @@ impl ExplorerTool {
                 if r.changed() {
                     let list: Vec<String> = self
                         .hidden_text
+                        .1
                         .split(',')
                         .map(|p| p.trim().to_string())
                         .filter(|p| !p.is_empty())
@@ -730,6 +798,7 @@ impl ExplorerTool {
                                     if response.clicked() {
                                         // Revealed: every level above it opens (and is read if it was not).
                                         tree.expanded.extend(path.iter().cloned());
+                                        tree.expanded_rev += 1;
                                         tree.selected = Some(node.id.clone());
                                         tree.scroll_to = Some(node.id.clone());
                                     }
@@ -847,26 +916,26 @@ impl ExplorerTool {
                             RichText::new(format!("{}  {error}", icons::ERROR)).color(p.danger),
                         );
                     }
-                    // Borrowed out of the tree for the walk (no per-frame copy) and put back after.
-                    let roots = tree.roots.take().unwrap_or_default();
-                    let mut shown = 0;
-                    for node in &roots {
-                        shown += node_ui(
-                            ui,
-                            tree,
-                            session,
-                            node,
-                            depth,
-                            filter,
-                            visible,
-                            false,
-                            &mut actions,
-                            &mut to_load,
-                            view,
-                            &mut to_count,
-                        );
-                    }
-                    tree.roots = Some(roots);
+                    let key = FlatKey {
+                        version: tree.version,
+                        expanded: tree.expanded_rev,
+                        filter: filter.to_string(),
+                        view: view.rev,
+                        loading: tree.loading.len(),
+                        errors: tree.errors.len(),
+                        depth,
+                        culture: gogosql_localization::version(),
+                    };
+                    let rows = match tree.flat.take() {
+                        Some((k, rows)) if k == key => rows,
+                        _ => flatten(tree, depth, filter, visible, view, &mut to_load),
+                    };
+                    let shown = rows
+                        .iter()
+                        .filter(|r| matches!(r, FlatRow::Node { .. }))
+                        .count();
+                    draw_rows(ui, tree, session, &rows, &mut actions, view, &mut to_count);
+                    tree.flat = Some((key, rows));
                     shown_total = shown;
                     if shown == 0 && !filter.is_empty() {
                         ui.add_space(12.0);
@@ -1098,46 +1167,283 @@ fn open_command(session: &Arc<Session>, node: &MetadataNode) -> Option<AppComman
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn node_ui(
-    ui: &mut Ui,
-    tree: &mut Tree,
-    session: &Arc<Session>,
-    node: &MetadataNode,
+/// The rows the tree shows, in order: the nodes the display switches and the filter keep, the
+/// open levels' children, and a line for a level that failed or is being read. Levels open but
+/// never read are added to `to_load`.
+fn flatten(
+    tree: &Tree,
     depth: usize,
     filter: &str,
     visible: &HashMap<String, bool>,
-    parent_matched: bool,
-    actions: &mut Vec<NodeAction>,
+    view: &ViewOptions,
     to_load: &mut Vec<MetadataNode>,
+) -> Vec<FlatRow> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        tree: &Tree,
+        node: &MetadataNode,
+        depth: usize,
+        filter: &str,
+        visible: &HashMap<String, bool>,
+        parent_matched: bool,
+        view: &ViewOptions,
+        out: &mut Vec<FlatRow>,
+        to_load: &mut Vec<MetadataNode>,
+    ) {
+        if !view.keeps(node) {
+            return;
+        }
+        let self_matches =
+            parent_matched || filter.is_empty() || visible.get(&node.id) == Some(&true);
+        if !self_matches && !visible.contains_key(&node.id) {
+            return;
+        }
+        // While filtering, folders whose contents are already read open by themselves so the
+        // matches below them show; a level never read is not fetched just because of the filter
+        // (that would read the whole catalogue on the first keystroke).
+        let expanded = tree.expanded.contains(&node.id)
+            || (!filter.is_empty()
+                && !self_matches
+                && node.has_children
+                && tree.children.contains_key(&node.id));
+        let count_key = (view.show_counts && node.kind == MetadataNodeKind::Table).then(|| {
+            (
+                node.schema_name.clone().unwrap_or_default(),
+                node.name.to_lowercase(),
+            )
+        });
+        out.push(FlatRow::Node {
+            node: Box::new(node.clone()),
+            depth,
+            expanded,
+            caption: node_caption(node),
+            count_key,
+        });
+        if !(expanded && node.has_children) {
+            return;
+        }
+        match tree.children.get(&node.id) {
+            Some(children) => {
+                if let Some(error) = tree.errors.get(&node.id) {
+                    out.push(FlatRow::Error {
+                        id: node.id.clone(),
+                        text: error.clone(),
+                        depth,
+                        retry: false,
+                    });
+                }
+                for child in children {
+                    walk(
+                        tree,
+                        child,
+                        depth + 1,
+                        filter,
+                        visible,
+                        self_matches && !filter.is_empty(),
+                        view,
+                        out,
+                        to_load,
+                    );
+                }
+            }
+            None if tree.loading.contains_key(&node.id) => out.push(FlatRow::Loading {
+                text: tf("Metadata_LoadingChildren", &[&node_caption(node)]),
+                depth,
+            }),
+            None => match tree.errors.get(&node.id) {
+                Some(error) => out.push(FlatRow::Error {
+                    id: node.id.clone(),
+                    text: error.clone(),
+                    depth,
+                    retry: true,
+                }),
+                None => to_load.push(node.clone()),
+            },
+        }
+    }
+    let mut out = Vec::new();
+    for node in tree.roots.as_deref().unwrap_or_default() {
+        walk(
+            tree, node, depth, filter, visible, false, view, &mut out, to_load,
+        );
+    }
+    out
+}
+
+/// Draws the rows in view; the others only take their space.
+fn draw_rows(
+    ui: &mut Ui,
+    tree: &mut Tree,
+    session: &Arc<Session>,
+    rows: &[FlatRow],
+    actions: &mut Vec<NodeAction>,
     view: &ViewOptions,
     to_count: &mut Vec<Option<String>>,
-) -> usize {
-    if !view.keeps(node) {
-        return 0;
+) {
+    let top = ui.cursor().top();
+    let clip = ui.clip_rect();
+    let width = ui.available_width().max(200.0);
+    let first = (((clip.top() - top) / ROW_HEIGHT).floor().max(0.0) as usize).min(rows.len());
+    let last =
+        ((((clip.bottom() - top) / ROW_HEIGHT).ceil().max(0.0) as usize) + 1).min(rows.len());
+    let last = last.max(first);
+    // A row asked to come into view (a server search result) is scrolled to even off screen.
+    if let Some(target) = tree.scroll_to.clone()
+        && let Some(index) = rows
+            .iter()
+            .position(|r| matches!(r, FlatRow::Node { node, .. } if node.id == target))
+        && !(first..last).contains(&index)
+    {
+        let y = top + index as f32 * ROW_HEIGHT;
+        ui.scroll_to_rect(
+            egui::Rect::from_min_size(
+                egui::pos2(ui.cursor().left(), y),
+                Vec2::new(width, ROW_HEIGHT),
+            ),
+            Some(egui::Align::Center),
+        );
     }
-    let self_matches = parent_matched || filter.is_empty() || visible.get(&node.id) == Some(&true);
-    if !self_matches && !visible.contains_key(&node.id) {
-        return 0;
+    #[cfg(feature = "demo")]
+    demo_target(ui, tree, session, rows, actions);
+    if first > 0 {
+        ui.allocate_space(Vec2::new(width, first as f32 * ROW_HEIGHT));
     }
+    for row in &rows[first..last] {
+        match row {
+            FlatRow::Node {
+                node,
+                depth,
+                expanded,
+                caption,
+                count_key,
+            } => {
+                let draw = RowDraw {
+                    node,
+                    depth: *depth,
+                    expanded: *expanded,
+                    caption,
+                    count_key: count_key.as_ref(),
+                };
+                row_ui(ui, tree, session, &draw, actions, view, to_count);
+            }
+            FlatRow::Error {
+                id,
+                text,
+                depth,
+                retry,
+            } => {
+                let p = Palette::of(ui.ctx());
+                ui.allocate_ui(Vec2::new(width, ROW_HEIGHT), |ui| {
+                    ui.set_height(ROW_HEIGHT);
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(32.0 + *depth as f32 * 16.0);
+                        ui.label(RichText::new(text).size(12.0).color(p.danger));
+                        if *retry && ui.small_button(t("Common_Retry")).clicked() {
+                            tree.errors.remove(id);
+                        }
+                    });
+                });
+            }
+            FlatRow::Loading { text, depth } => {
+                let p = Palette::of(ui.ctx());
+                ui.allocate_ui(Vec2::new(width, ROW_HEIGHT), |ui| {
+                    ui.set_height(ROW_HEIGHT);
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(32.0 + *depth as f32 * 16.0);
+                        ui.label(RichText::new(text).size(12.0).color(p.muted));
+                    });
+                });
+            }
+        }
+    }
+    if last < rows.len() {
+        ui.allocate_space(Vec2::new(width, (rows.len() - last) as f32 * ROW_HEIGHT));
+    }
+}
+
+/// Scripted screenshots act on a row by name: unfold it or select it, and publish where it is.
+#[cfg(feature = "demo")]
+fn demo_target(
+    ui: &mut Ui,
+    tree: &mut Tree,
+    session: &Arc<Session>,
+    rows: &[FlatRow],
+    actions: &mut Vec<NodeAction>,
+) {
+    let target = egui::Id::unique("ggs_demo_target");
+    let Some((name, act)) = ui.data(|d| d.get_temp::<(String, u8)>(target)) else {
+        return;
+    };
+    if act == 0 {
+        return;
+    }
+    let top = ui.cursor().top();
+    let Some((index, node)) = rows.iter().enumerate().find_map(|(i, r)| match r {
+        FlatRow::Node { node, caption, .. } if caption.eq_ignore_ascii_case(&name) => {
+            Some((i, node))
+        }
+        _ => None,
+    }) else {
+        return;
+    };
+    match act {
+        1 => {
+            tree.expanded.insert(node.id.clone());
+            tree.expanded_rev += 1;
+        }
+        2 => {
+            tree.selected = Some(node.id.clone());
+            actions.push(NodeAction::Command(AppCommand::ShowProperties {
+                session: session.clone(),
+                node: node.clone(),
+            }));
+        }
+        _ => {}
+    }
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(ui.cursor().left(), top + index as f32 * ROW_HEIGHT),
+        Vec2::new(ui.available_width().max(200.0), ROW_HEIGHT),
+    );
+    ui.data_mut(|d| {
+        d.insert_temp(target, (name, 0u8));
+        d.insert_temp(target.with("rect"), rect);
+    });
+}
+
+/// A node row as `draw_rows` hands it over.
+struct RowDraw<'a> {
+    node: &'a MetadataNode,
+    depth: usize,
+    expanded: bool,
+    caption: &'a str,
+    count_key: Option<&'a (String, String)>,
+}
+
+fn row_ui(
+    ui: &mut Ui,
+    tree: &mut Tree,
+    session: &Arc<Session>,
+    row: &RowDraw<'_>,
+    actions: &mut Vec<NodeAction>,
+    view: &ViewOptions,
+    to_count: &mut Vec<Option<String>>,
+) {
+    let RowDraw {
+        node,
+        depth,
+        expanded,
+        caption,
+        count_key,
+    } = *row;
     let p = Palette::of(ui.ctx());
-    // While filtering, folders whose contents are already read open by themselves so the
-    // matches below them show; a level never read is not fetched just because of the filter
-    // (that would read the whole catalogue on the first keystroke).
-    let expanded = tree.expanded.contains(&node.id)
-        || (!filter.is_empty()
-            && !self_matches
-            && node.has_children
-            && tree.children.contains_key(&node.id));
     let selected = tree.selected.as_deref() == Some(node.id.as_str())
         || tree.multi.iter().any(|m| m.id == node.id);
-    let height = 24.0;
     let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width().max(200.0), height),
+        Vec2::new(ui.available_width().max(200.0), ROW_HEIGHT),
         Sense::click_and_drag(),
     );
-    crate::widgets::tree_item(&response, &node_caption(node));
-    if ui.is_rect_visible(rect) {
+    crate::widgets::tree_item(&response, caption);
+    {
         let fill = crate::widgets::row_fill(ui, &response, selected);
         ui.painter().rect_filled(
             rect.shrink2(Vec2::new(4.0, 1.0)),
@@ -1176,10 +1482,11 @@ fn node_ui(
             icon_color,
         );
         x += 20.0;
-        let caption = node_caption(node);
-        let galley =
-            ui.painter()
-                .layout_no_wrap(caption, egui::FontId::proportional(13.0), p.foreground);
+        let galley = ui.painter().layout_no_wrap(
+            caption.to_string(),
+            egui::FontId::proportional(13.0),
+            p.foreground,
+        );
         let w = galley.size().x;
         ui.painter().galley(
             egui::pos2(x, y - galley.size().y / 2.0),
@@ -1206,11 +1513,10 @@ fn node_ui(
             );
             right -= 16.0;
         }
-        if view.show_counts && node.kind == MetadataNodeKind::Table {
-            let key = node.schema_name.clone().unwrap_or_default();
-            match tree.counts.get(&key) {
+        if let Some((schema, name)) = count_key {
+            match tree.counts.get(schema) {
                 Some(map) => {
-                    if let Some(text) = map.get(&node.name.to_lowercase()) {
+                    if let Some(text) = map.get(name) {
                         ui.painter().text(
                             egui::pos2(right, y),
                             egui::Align2::RIGHT_CENTER,
@@ -1231,33 +1537,6 @@ fn node_ui(
                 egui::FontId::proportional(12.0),
                 p.muted,
             );
-        }
-    }
-    // Scripted screenshots act on a row by name: unfold it or select it, and publish where it is.
-    #[cfg(feature = "demo")]
-    {
-        let target = egui::Id::unique("ggs_demo_target");
-        let wanted = ui.data(|d| d.get_temp::<(String, u8)>(target));
-        if let Some((name, act)) = wanted
-            && name.eq_ignore_ascii_case(&node_caption(node))
-        {
-            match act {
-                1 => {
-                    tree.expanded.insert(node.id.clone());
-                }
-                2 => {
-                    tree.selected = Some(node.id.clone());
-                    actions.push(NodeAction::Command(AppCommand::ShowProperties {
-                        session: session.clone(),
-                        node: node.clone(),
-                    }));
-                }
-                _ => {}
-            }
-            ui.data_mut(|d| {
-                d.insert_temp(target, (name, 0u8));
-                d.insert_temp(target.with("rect"), rect);
-            });
         }
     }
     // Dragged onto a SQL editor, the node is dropped there as its name.
@@ -1357,11 +1636,7 @@ fn node_ui(
     if (caret_hit || (response.double_clicked() && node.has_children && !node.is_relation()))
         && node.has_children
     {
-        if tree.expanded.contains(&node.id) {
-            tree.expanded.remove(&node.id);
-        } else {
-            tree.expanded.insert(node.id.clone());
-        }
+        tree.toggle(&node.id);
     } else if response.double_clicked()
         && let Some(command) = open_command(session, node)
     {
@@ -1390,66 +1665,6 @@ fn node_ui(
             );
         }
     });
-
-    let mut shown = 1;
-    if expanded && node.has_children {
-        match tree.children.remove(&node.id) {
-            Some(children) => {
-                if let Some(error) = tree.errors.get(&node.id) {
-                    ui.horizontal(|ui| {
-                        ui.add_space(32.0 + depth as f32 * 16.0);
-                        ui.label(RichText::new(error).size(12.0).color(p.danger));
-                    });
-                }
-                for child in &children {
-                    shown += node_ui(
-                        ui,
-                        tree,
-                        session,
-                        child,
-                        depth + 1,
-                        filter,
-                        visible,
-                        self_matches && !filter.is_empty(),
-                        actions,
-                        to_load,
-                        view,
-                        to_count,
-                    );
-                }
-                tree.children.insert(node.id.clone(), children);
-            }
-            None => {
-                if !tree.loading.contains_key(&node.id) {
-                    if tree.errors.contains_key(&node.id) {
-                        ui.horizontal(|ui| {
-                            ui.add_space(32.0 + depth as f32 * 16.0);
-                            ui.label(
-                                RichText::new(tree.errors[&node.id].clone())
-                                    .size(12.0)
-                                    .color(p.danger),
-                            );
-                            if ui.small_button(t("Common_Retry")).clicked() {
-                                tree.errors.remove(&node.id);
-                            }
-                        });
-                    } else {
-                        to_load.push(node.clone());
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.add_space(32.0 + depth as f32 * 16.0);
-                        ui.label(
-                            RichText::new(tf("Metadata_LoadingChildren", &[&node_caption(node)]))
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                    });
-                }
-            }
-        }
-    }
-    shown
 }
 
 fn context_menu(

@@ -797,6 +797,10 @@ impl Document for ReportsDocument {
         t("Reports_Title")
     }
 
+    fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
+        // A fixed localized caption: only the language changes it.
+    }
+
     fn icon(&self) -> &'static str {
         egui_phosphor::regular::CHART_PIE_SLICE
     }

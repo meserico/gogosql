@@ -260,6 +260,20 @@ pub struct TableDependents {
     /// Whether the connection enforced foreign keys when the table was read (SQLite), so a
     /// rebuild that switches them off can put back what was there; `None` when unknown.
     pub foreign_keys_enforced: Option<bool>,
+    /// The statements the engine keeps for the table's indexes, so a rebuild can create an
+    /// index again exactly as it was (partial, expression and collated indexes included)
+    /// rather than from the designer's description of it.
+    pub indexes: Vec<StoredIndex>,
+}
+
+/// An index and the statement that creates it again, as the engine keeps it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredIndex {
+    pub name: String,
+    pub create_sql: String,
+    /// The designer's description of the index (unique flag, plain columns, direction) says
+    /// everything the statement does; `false` for a partial, expression or collated index.
+    pub described_exactly: bool,
 }
 
 /// A view and the statement that creates it again.

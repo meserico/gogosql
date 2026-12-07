@@ -175,20 +175,35 @@ pub fn routine_drop(node: &MetadataNode, qualified: &str) -> String {
     format!("DROP {keyword} {qualified}({});", identity_arguments(node))
 }
 
-/// A sequence's CREATE from `pg_sequence`, with the start value it was declared with rather than
-/// the one it has reached, so two copies of the same sequence compare equal.
+/// A sequence's CREATE, with the start value it was declared with rather than the one it has
+/// reached, so two copies of the same sequence compare equal. From PostgreSQL 10 it is read from
+/// `pg_sequence`; older servers have no such catalogue (nor `AS type`), and keep the same values
+/// in the sequence relation itself, which `qualified` (quoted by the dialect) names.
 fn script_sequence(conn: &mut dyn DriverConnection, qualified: &str) -> GgsResult<Option<String>> {
-    let rows = query(
-        conn,
-        "SELECT pg_catalog.format_type(s.seqtypid, NULL), s.seqincrement::text, s.seqmin::text, \
-         s.seqmax::text, s.seqstart::text, s.seqcache::text, \
-         CASE WHEN s.seqcycle THEN 'CYCLE' ELSE 'NO CYCLE' END \
-         FROM pg_catalog.pg_sequence s WHERE s.seqrelid = to_regclass(@p0)",
-        &[qualified],
-    )?;
+    let modern = crate::catalog::server_version(conn) >= 100_000;
+    let rows = if modern {
+        query(
+            conn,
+            "SELECT ' AS ' || pg_catalog.format_type(s.seqtypid, NULL), s.seqincrement::text, \
+             s.seqmin::text, s.seqmax::text, s.seqstart::text, s.seqcache::text, \
+             CASE WHEN s.seqcycle THEN 'CYCLE' ELSE 'NO CYCLE' END \
+             FROM pg_catalog.pg_sequence s WHERE s.seqrelid = to_regclass(@p0)",
+            &[qualified],
+        )?
+    } else {
+        query(
+            conn,
+            &format!(
+                "SELECT '', increment_by::text, min_value::text, max_value::text, \
+                 start_value::text, cache_value::text, \
+                 CASE WHEN is_cycled THEN 'CYCLE' ELSE 'NO CYCLE' END FROM {qualified}"
+            ),
+            &[],
+        )?
+    };
     Ok(rows.first().map(|r| {
         format!(
-            "CREATE SEQUENCE {qualified} AS {}\n    INCREMENT BY {}\n    MINVALUE {}\n    \
+            "CREATE SEQUENCE {qualified}{}\n    INCREMENT BY {}\n    MINVALUE {}\n    \
              MAXVALUE {}\n    START WITH {}\n    CACHE {}\n    {};",
             r.text(0),
             r.text(1),

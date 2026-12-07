@@ -68,7 +68,8 @@ impl DataFormat for FixedWidthDataFormat {
             declared: parse_widths(options),
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             names: Vec::new(),
-            rows: Vec::new(),
+            measured: Vec::new(),
+            spool: None,
         }))
     }
 }
@@ -230,7 +231,11 @@ struct FixedWidthSink {
     declared: Vec<usize>,
     has_header: bool,
     names: Vec<String>,
-    rows: Vec<Vec<String>>,
+    /// The widest value seen so far in each column, header included, while rows are spooled.
+    measured: Vec<usize>,
+    /// The formatted rows, on disk, while some width still has to be measured: the file is
+    /// written at the end without holding the export in memory.
+    spool: Option<crate::spool::RowSpool>,
 }
 
 impl FixedWidthSink {
@@ -239,19 +244,26 @@ impl FixedWidthSink {
             .then(|| compose(&self.names, widths) + NEW_LINE)
     }
 
-    fn measure_widths(&self) -> Vec<usize> {
-        let mut measured: Vec<usize> = self.names.iter().map(|n| n.chars().count()).collect();
-        for row in &self.rows {
-            for (i, cell) in row.iter().enumerate().take(measured.len()) {
-                measured[i] = measured[i].max(cell.chars().count());
-            }
-        }
-        // One trailing space keeps neighbouring columns from running into each other.
-        measured
-            .into_iter()
-            .map(|w| w.max(MINIMUM_WIDTH) + 1)
+    /// The widths the file is written with: the declared ones, then the measured ones for the
+    /// columns past them. One trailing space keeps neighbouring measured columns apart.
+    fn effective_widths(&self) -> Vec<usize> {
+        self.measured
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                self.declared
+                    .get(i)
+                    .copied()
+                    .unwrap_or_else(|| (*w).max(MINIMUM_WIDTH) + 1)
+            })
             .collect()
     }
+}
+
+fn spool_error(error: std::io::Error) -> gogosql_abstractions::GgsError {
+    invalid_operation(format!(
+        "The rows could not be buffered to measure the fixed widths: {error}"
+    ))
 }
 
 /// Keeps a value on its line. A fixed-width file has no quoting, so a line break inside a value
@@ -287,8 +299,20 @@ fn compose(cells: &[String], widths: &[usize]) -> String {
 impl DataSink for FixedWidthSink {
     fn start(&mut self, schema: &DataSchema, _cancel: &CancellationToken) -> GgsResult<()> {
         self.names = schema.names();
+        // More widths than columns is a mistake in the settings, not something to ignore.
+        if self.declared.len() > self.names.len() {
+            return Err(invalid_operation(format!(
+                "{} widths were declared for {} columns.",
+                self.declared.len(),
+                self.names.len()
+            )));
+        }
         self.widths = self.declared.clone();
-        if self.widths.len() == self.names.len() {
+        self.measured = self.names.iter().map(|n| n.chars().count()).collect();
+        if self.widths.len() < self.names.len() {
+            // The columns without a declared width are measured: the rows wait on disk.
+            self.spool = Some(crate::spool::RowSpool::new().map_err(spool_error)?);
+        } else {
             let mut writer = BufWriter::new(
                 self.output
                     .take()
@@ -314,8 +338,12 @@ impl DataSink for FixedWidthSink {
             if let Some(writer) = self.streaming.as_mut() {
                 let line = compose(&cells, &self.widths) + NEW_LINE;
                 writer.write_all(line.as_bytes()).map_err(io_error)?;
-            } else {
-                self.rows.push(cells);
+            } else if let Some(spool) = self.spool.as_mut() {
+                for (width, cell) in self.measured.iter_mut().zip(&cells) {
+                    *width = (*width).max(cell.chars().count());
+                }
+                let values: Vec<Value> = cells.into_iter().map(Value::Text).collect();
+                spool.push(&values).map_err(spool_error)?;
             }
         }
         // Each batch reaches the file as it arrives rather than waiting for the end.
@@ -325,14 +353,14 @@ impl DataSink for FixedWidthSink {
         Ok(())
     }
 
-    fn complete(&mut self, _cancel: &CancellationToken) -> GgsResult<()> {
+    fn complete(&mut self, cancel: &CancellationToken) -> GgsResult<()> {
         if let Some(writer) = self.streaming.as_mut() {
             return writer.flush().map_err(io_error);
         }
-        // With no declared widths the file is sized from the data, so a written file is always
-        // wide enough to hold every value it contains and can be read back with the widths the
-        // header line makes obvious. That needs every row first, so they were held until now.
-        let effective = self.measure_widths();
+        // A column without a declared width is sized from the data, so the file is wide enough
+        // to hold every value in it and reads back with the widths the header line makes
+        // obvious. That needs every row first: they were spooled to disk until now.
+        let effective = self.effective_widths();
         let output = self
             .output
             .take()
@@ -341,9 +369,20 @@ impl DataSink for FixedWidthSink {
         if let Some(header) = self.header(&effective) {
             writer.write_all(header.as_bytes()).map_err(io_error)?;
         }
-        for row in std::mem::take(&mut self.rows) {
-            let line = compose(&row, &effective) + NEW_LINE;
-            writer.write_all(line.as_bytes()).map_err(io_error)?;
+        if let Some(mut spool) = self.spool.take() {
+            let mut cells: Vec<String> = Vec::with_capacity(effective.len());
+            for (index, row) in spool.read().map_err(spool_error)?.enumerate() {
+                if index % 4096 == 0 {
+                    check(cancel)?;
+                }
+                cells.clear();
+                cells.extend(row.map_err(spool_error)?.into_iter().map(|v| match v {
+                    Value::Text(t) => t,
+                    _ => String::new(),
+                }));
+                let line = compose(&cells, &effective) + NEW_LINE;
+                writer.write_all(line.as_bytes()).map_err(io_error)?;
+            }
         }
         writer.flush().map_err(io_error)
     }
@@ -361,5 +400,55 @@ mod tests {
             parse_widths(&options),
             [MINIMUM_WIDTH, 12, MAXIMUM_WIDTH, MINIMUM_WIDTH]
         );
+    }
+
+    fn export(widths: &str) -> GgsResult<String> {
+        let cancel = CancellationToken::new();
+        let mut options = FixedWidthDataFormat.create_options();
+        options.set(WIDTHS_SETTING, widths);
+        let path = std::env::temp_dir().join(format!("ggs-fw-{}.txt", uuid_like()));
+        {
+            let mut sink = FixedWidthDataFormat.create_sink(
+                Box::new(std::fs::File::create(&path).unwrap()),
+                &options,
+                &TransferContext::none(),
+            )?;
+            let schema = DataSchema {
+                columns: vec![column("a".into()), column("b".into()), column("c".into())],
+            };
+            sink.start(&schema, &cancel)?;
+            sink.write(
+                &[vec![
+                    Value::Text("1".into()),
+                    Value::Text("long value".into()),
+                    Value::Null,
+                ]],
+                &cancel,
+            )?;
+            sink.complete(&cancel)?;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        Ok(text)
+    }
+
+    fn uuid_like() -> String {
+        format!(
+            "{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+
+    #[test]
+    fn missing_widths_are_measured_and_extra_ones_refused() {
+        // Two declared, the third measured from its header "c".
+        let text = export("3, 4").unwrap();
+        let first = text.lines().nth(1).unwrap();
+        assert!(first.starts_with("1  long"), "{first:?}");
+        assert!(export("1, 2, 3, 4").is_err());
     }
 }

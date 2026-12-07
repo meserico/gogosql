@@ -339,11 +339,11 @@ fn decode_inet(raw: &[u8]) -> Option<String> {
     let is_cidr = *raw.get(2)? != 0;
     let len = usize::from(*raw.get(3)?);
     let addr = raw.get(4..4 + len)?;
+    // The family byte and the address length must agree: a malformed value reads as unknown
+    // instead of indexing past a short address.
     let (text, max) = if family == 2 || len == 4 {
-        (
-            std::net::Ipv4Addr::new(addr[0], addr[1], addr[2], addr[3]).to_string(),
-            32,
-        )
+        let octets: [u8; 4] = addr.try_into().ok()?;
+        (std::net::Ipv4Addr::from(octets).to_string(), 32)
     } else {
         let octets: [u8; 16] = addr.try_into().ok()?;
         (std::net::Ipv6Addr::from(octets).to_string(), 128)
@@ -413,6 +413,11 @@ pub fn decode_array(element: &Type, raw: &[u8]) -> Option<String> {
     if ndim == 0 {
         return Some("{}".into());
     }
+    // Every dimension takes 8 header bytes and every element at least 4, so a header claiming
+    // more than the buffer holds is refused before anything is allocated for it.
+    if ndim > raw.len() / 8 {
+        return None;
+    }
     let mut dims = Vec::with_capacity(ndim);
     let mut bounds = Vec::with_capacity(ndim);
     for d in 0..ndim {
@@ -420,8 +425,10 @@ pub fn decode_array(element: &Type, raw: &[u8]) -> Option<String> {
         bounds.push(be_i32(raw, 16 + d * 8)?);
     }
     let mut at = 12 + ndim * 8;
-    let total: usize = dims.iter().product();
-    let mut items = Vec::with_capacity(total);
+    let total = dims
+        .iter()
+        .try_fold(1usize, |product, d| product.checked_mul(*d))?;
+    let mut items = Vec::with_capacity(total.min(raw.len() / 4));
     for _ in 0..total {
         let (value, next) = read_element(raw, at)?;
         items.push(element_text(element, value, &[',', '{', '}']));
@@ -509,6 +516,32 @@ mod tests {
             v.extend_from_slice(&d.to_be_bytes());
         }
         v
+    }
+
+    #[test]
+    fn malformed_inet_and_array_headers_read_as_unknown_without_a_panic() {
+        // IPv4 family with a two-byte address.
+        assert_eq!(decode_inet(&[2, 32, 0, 2, 10, 0]), None);
+        assert_eq!(
+            decode_inet(&[2, 32, 0, 4, 10, 0, 0, 1]).as_deref(),
+            Some("10.0.0.1")
+        );
+        // Two dimensions whose sizes multiply past usize.
+        let mut raw = Vec::new();
+        for v in [2i32, 0, 23] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        for _ in 0..2 {
+            raw.extend_from_slice(&i32::MAX.to_be_bytes());
+            raw.extend_from_slice(&1i32.to_be_bytes());
+        }
+        assert_eq!(decode_array(&Type::INT4, &raw), None);
+        // A dimension count far beyond the buffer.
+        let mut raw = Vec::new();
+        for v in [i32::MAX, 0, 23] {
+            raw.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(decode_array(&Type::INT4, &raw), None);
     }
 
     #[test]

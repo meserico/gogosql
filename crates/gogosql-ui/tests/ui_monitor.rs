@@ -107,16 +107,16 @@ fn a_monitor_compares_one_query_across_connections() {
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "replica")
         .click();
     h.run_steps(2);
-    wait(&mut h, "1 differences");
+    wait(&mut h, "1 difference");
     assert!(h.query_by_label_contains("Baseline").is_some());
     // Same rows, different order: matched by key they are equal but for the changed value.
     h.get_by_label("Match rows by first column").click();
     h.run_steps(2);
-    assert!(h.query_by_label_contains("1 differences").is_some());
+    assert!(h.query_by_label_contains("1 difference").is_some());
     h.get_by_label_contains("Connections (2)").click();
     h.run_steps(2);
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "replica")
         .click();
     h.run_steps(3);
-    assert!(h.query_by_label_contains("differences").is_none());
+    assert!(h.query_by_label_contains("difference").is_none());
 }

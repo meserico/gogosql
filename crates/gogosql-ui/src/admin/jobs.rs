@@ -16,7 +16,9 @@ use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
 use gogosql_abstractions::MetadataNode;
 use gogosql_data::Session;
-use gogosql_data::jobs::{FLAVOUR_ATTRIBUTE, IntervalUnit, Job, JobFlavour, JobSpec, Schedule};
+use gogosql_data::jobs::{
+    FLAVOUR_ATTRIBUTE, IntervalUnit, Job, JobFlavour, JobSpec, Schedule, ScheduleChange,
+};
 use std::sync::Arc;
 
 /// How the editor sets the schedule.
@@ -128,9 +130,10 @@ impl JobEditor {
             name: self.name.trim().to_string(),
             enabled: self.enabled,
             schedule: match self.mode {
-                ScheduleMode::Keep | ScheduleMode::None => None,
-                ScheduleMode::Every => Some(Schedule::Every(self.every, self.unit)),
-                ScheduleMode::Native => Some(Schedule::Native(self.native.clone())),
+                ScheduleMode::Keep => ScheduleChange::Keep,
+                ScheduleMode::None => ScheduleChange::Remove,
+                ScheduleMode::Every => ScheduleChange::Set(Schedule::Every(self.every, self.unit)),
+                ScheduleMode::Native => ScheduleChange::Set(Schedule::Native(self.native.clone())),
             },
             body: self.body.clone(),
             description: self.description.clone(),

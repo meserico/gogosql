@@ -831,7 +831,7 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
     Ok(json!({
         "applied": true,
         "rows": done.inserted_rows,
-        "rejected": done.rejected.len(),
+        "rejected": done.rejected_count,
     }))
 }
 

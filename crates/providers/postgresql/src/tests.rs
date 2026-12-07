@@ -124,7 +124,7 @@ fn ssl_modes_keep_their_saved_meaning() {
         SslMode::VerifyCa,
         SslMode::VerifyFull,
     ] {
-        assert!(tls_connector(mode).is_ok());
+        assert!(tls_connector(mode, &crate::TlsFiles::default()).is_ok());
     }
 }
 
@@ -468,7 +468,7 @@ fn live_notices_errors_batches_and_cancel() {
         .query("SELECT * FROM no_such_table_here", &[])
         .unwrap_err();
     match error {
-        GgsError::Database {
+        gogosql_abstractions::GgsError::Database {
             sql_state,
             position,
             ..
@@ -575,6 +575,19 @@ fn catalogue_columns_newer_than_the_server_are_gated() {
         "SELECT ''::\"char\", a.attidentity FROM pg_catalog.pg_attribute a"
     );
     assert!(!crate::catalog::gate_columns(sql, 90_600).contains("a.att"));
+}
+
+#[test]
+fn the_sequence_catalogue_is_left_out_before_postgresql_10() {
+    let sql = "SELECT dep.objid AS seqrelid, s.seqstart, s.seqincrement FROM pg_catalog.pg_depend dep \
+               JOIN pg_catalog.pg_sequence s ON s.seqrelid = dep.objid WHERE true";
+    assert_eq!(crate::catalog::gate_columns(sql, 100_000), sql);
+    let old = crate::catalog::gate_columns(sql, 90_600);
+    assert!(!old.contains("pg_sequence"), "{old}");
+    assert!(
+        old.contains("NULL::bigint AS seqstart, NULL::bigint AS seqincrement"),
+        "{old}"
+    );
 }
 
 #[test]

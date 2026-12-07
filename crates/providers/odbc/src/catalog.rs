@@ -8,6 +8,7 @@
 //! provider is still usable.
 
 use crate::driver::{OdbcConnection, map_error, primary_key_columns};
+use crate::ffi::{catalogue_rows, number};
 use gogosql_abstractions::{
     ColumnDefinition, ConnectionDescriptor, DetailProperty, DetailTable, ForeignKeyAction,
     ForeignKeyDefinition, GgsError, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
@@ -15,7 +16,6 @@ use gogosql_abstractions::{
 };
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
-use odbc_api::parameter::VarCharArray;
 
 pub const TABLES_FOLDER_ID: &str = "folder:tables";
 pub const VIEWS_FOLDER_ID: &str = "folder:views";
@@ -79,13 +79,9 @@ fn native(conn: &mut dyn DriverConnection) -> GgsResult<&mut OdbcConnection> {
         .ok_or_else(|| GgsError::other("The ODBC catalogue needs an ODBC connection."))
 }
 
-fn text<const N: usize>(field: &VarCharArray<N>) -> String {
-    field
-        .as_str()
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-        .to_string()
+/// A catalogue field as text; SQL NULL is empty.
+fn field(row: &[Option<String>], index: usize) -> String {
+    row.get(index).cloned().flatten().unwrap_or_default()
 }
 
 /// The catalogue to look in. `odbc-api` takes no NULL for these arguments, and an empty catalogue
@@ -106,19 +102,20 @@ impl OdbcCatalogReader {
     ) -> GgsResult<Vec<MetadataNode>> {
         let odbc = native(conn)?;
         let catalog = current_catalog(odbc);
-        let mut rows = Vec::new();
         // Every table is listed and filtered here: drivers disagree on whether the
         // type filter must be quoted, and an empty answer is worse than a longer one.
-        for row in odbc
+        let cursor = odbc
             .native()
-            .tables(&catalog, "%", "%", "")
+            .preallocate()
             .map_err(map_error)?
-        {
-            let row = row.map_err(map_error)?;
-            if text(&row.table_type).eq_ignore_ascii_case(table_type) {
-                rows.push((text(&row.schema), text(&row.table)));
-            }
-        }
+            .into_tables_cursor(&catalog, "%", "%", "")
+            .map_err(map_error)?;
+        // TABLE_SCHEM, TABLE_NAME, TABLE_TYPE.
+        let rows: Vec<(String, String)> = catalogue_rows(cursor, &[2, 3, 4])?
+            .into_iter()
+            .filter(|row| field(row, 2).eq_ignore_ascii_case(table_type))
+            .map(|row| (field(&row, 0), field(&row, 1)))
+            .collect();
         let mut nodes: Vec<MetadataNode> = rows
             .into_iter()
             .filter(|(_, name)| !name.is_empty())
@@ -141,36 +138,39 @@ impl OdbcCatalogReader {
         } else {
             schema.as_str()
         };
-        let mut columns = Vec::new();
-        for row in odbc
+        let cursor = odbc
             .native()
-            .columns(&catalog, schema_pattern, &node.name, "%")
+            .preallocate()
             .map_err(map_error)?
-        {
-            let row = row.map_err(map_error)?;
-            let name = text(&row.column_name);
+            .into_columns_cursor(&catalog, schema_pattern, &node.name, "%")
+            .map_err(map_error)?;
+        // TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, DATA_TYPE, TYPE_NAME, COLUMN_SIZE,
+        // DECIMAL_DIGITS, COLUMN_DEF, ORDINAL_POSITION, IS_NULLABLE.
+        let mut columns = Vec::new();
+        for row in catalogue_rows(cursor, &[2, 3, 4, 5, 6, 7, 9, 13, 17, 18])? {
+            let name = field(&row, 2);
             if name.is_empty() {
                 continue;
             }
             // The arguments are search patterns, where an underscore stands for any character:
             // the columns of order_item also listed those of orderXitem, and of a same-named table
             // in another schema. Only the table asked for is kept.
-            if text(&row.table) != node.name || (!schema.is_empty() && text(&row.schema) != schema)
-            {
+            if field(&row, 1) != node.name || (!schema.is_empty() && field(&row, 0) != schema) {
                 continue;
             }
-            let default = text(&row.column_default);
+            let default = field(&row, 7);
+            let small = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
             columns.push((
-                row.ordinal_position,
+                number(&row[8]).unwrap_or(0),
                 OdbcColumn {
                     name,
                     type_name: declared_type(
-                        &text(&row.type_name),
-                        row.data_type,
-                        row.column_size.into_opt(),
-                        row.decimal_digits.into_opt(),
+                        &field(&row, 4),
+                        small(3).unwrap_or(0),
+                        number(&row[5]).and_then(|n| i32::try_from(n).ok()),
+                        small(6),
                     ),
-                    is_nullable: text(&row.is_nullable).eq_ignore_ascii_case("YES"),
+                    is_nullable: field(&row, 9).eq_ignore_ascii_case("YES"),
                     default: (!default.is_empty()).then_some(default),
                 },
             ));
@@ -209,24 +209,28 @@ pub fn read_table_definition(
         crate::ffi::statistics(native, &catalog, &schema, &node.name)?,
         &key,
     );
-    let mut foreign_keys: Vec<(String, ForeignKeyDefinition)> = Vec::new();
-    for row in native
-        .foreign_keys("", "", "", &catalog, &schema, &node.name)
+    let cursor = native
+        .preallocate()
         .map_err(map_error)?
-    {
-        let row = row.map_err(map_error)?;
-        if text(&row.fk_table) != node.name {
+        .into_foreign_keys_cursor("", "", "", &catalog, &schema, &node.name)
+        .map_err(map_error)?;
+    // PKTABLE_SCHEM, PKTABLE_NAME, PKCOLUMN_NAME, FKTABLE_NAME, FKCOLUMN_NAME, UPDATE_RULE,
+    // DELETE_RULE, FK_NAME.
+    let mut foreign_keys: Vec<(String, ForeignKeyDefinition)> = Vec::new();
+    for row in catalogue_rows(cursor, &[2, 3, 4, 7, 8, 10, 11, 12])? {
+        if field(&row, 3) != node.name {
             continue;
         }
-        let name = text(&row.fk_name);
-        let (column, referenced) = (text(&row.fk_column), text(&row.pk_column));
+        let name = field(&row, 7);
+        let (column, referenced) = (field(&row, 4), field(&row, 2));
         match foreign_keys.iter_mut().find(|(n, _)| *n == name) {
             Some((_, fk)) => {
                 fk.columns.push(column);
                 fk.referenced_columns.push(referenced);
             }
             None => {
-                let referenced_schema = text(&row.pk_schema);
+                let referenced_schema = field(&row, 0);
+                let rule = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
                 foreign_keys.push((
                     name.clone(),
                     ForeignKeyDefinition {
@@ -235,10 +239,10 @@ pub fn read_table_definition(
                         columns: vec![column],
                         referenced_schema: (!referenced_schema.is_empty())
                             .then_some(referenced_schema),
-                        referenced_table: text(&row.pk_table),
+                        referenced_table: field(&row, 1),
                         referenced_columns: vec![referenced],
-                        on_delete: foreign_key_action(row.delete_rule.into_opt()),
-                        on_update: foreign_key_action(row.update_rule.into_opt()),
+                        on_delete: foreign_key_action(rule(6)),
+                        on_update: foreign_key_action(rule(5)),
                     },
                 ));
             }

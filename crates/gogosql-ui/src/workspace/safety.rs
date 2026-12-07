@@ -255,6 +255,76 @@ pub fn approve(
     false
 }
 
+/// What a bulk operation that is not a typed script (the deployment cart's "Copy to") does to
+/// a connection: the same rules as a run decide whether it is refused or asked about.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Operation {
+    /// Creates or changes objects.
+    pub structure: bool,
+    /// Loads rows in bulk.
+    pub import: bool,
+    /// Runs several statements the user wrote (pre/post scripts).
+    pub scripts: bool,
+}
+
+impl Operation {
+    /// The block of `rules` that refuses this operation, as its message key.
+    pub fn refusal(&self, rules: &SafetyRules) -> Option<&'static str> {
+        if self.structure && rules.block_structure {
+            Some("Safety_BlockedStructure")
+        } else if self.import && rules.block_import {
+            Some("Safety_BlockedImport")
+        } else if self.scripts && rules.block_scripts {
+            Some("Safety_BlockedScripts")
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks an [`Operation`] on `session` against its rules, like [`approve`] does for a run.
+/// Returns `true` when it may start now; otherwise it was refused (with the notification) or a
+/// confirmation was queued (on a connection whose rules ask before writes, Production by
+/// default) that approves `key` and sends `rerun`.
+pub fn approve_operation(
+    state: &mut AppState,
+    session: &Session,
+    operation: Operation,
+    key: u64,
+    message: String,
+    rerun: AppCommand,
+) -> bool {
+    let descriptor = session.descriptor();
+    let rules = rules(state, descriptor);
+    if let Some(refusal) = operation.refusal(&rules) {
+        state.notify_simple(
+            NotificationSeverity::Warning,
+            "Safety_BlockedTitle",
+            Some(refusal),
+            std::slice::from_ref(&descriptor.display_name),
+        );
+        return false;
+    }
+    let bypass = state
+        .ctx
+        .data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(BYPASS)))
+        == Some(key);
+    if bypass || rules.confirm == ConfirmStatements::Never {
+        return true;
+    }
+    let confirmation = Confirmation::new(
+        t("Safety_ConfirmTitle"),
+        message,
+        t("Execution_RunAnyway"),
+        vec![
+            crate::workspace::wb(crate::workspace::WorkbenchCommand::ApproveNextRun(key)),
+            rerun,
+        ],
+    );
+    state.send(AppCommand::ShowConfirmation(Box::new(confirmation)));
+    false
+}
+
 /// The statement timeout of the preferences (0 = none).
 pub fn timeout_seconds(state: &AppState) -> u32 {
     state.settings.ext.statement_timeout_seconds
@@ -263,6 +333,34 @@ pub fn timeout_seconds(state: &AppState) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::is_unbounded_write as u;
+
+    #[test]
+    fn operations_are_refused_by_the_matching_block() {
+        use super::Operation;
+        use gogosql_abstractions::SafetyRules;
+        let copy = Operation {
+            structure: true,
+            import: true,
+            scripts: false,
+        };
+        let free = SafetyRules::default();
+        assert_eq!(copy.refusal(&free), None);
+        let rules = SafetyRules {
+            block_import: true,
+            ..SafetyRules::default()
+        };
+        assert_eq!(copy.refusal(&rules), Some("Safety_BlockedImport"));
+        let rules = SafetyRules {
+            block_scripts: true,
+            ..SafetyRules::default()
+        };
+        assert_eq!(copy.refusal(&rules), None);
+        let scripted = Operation {
+            scripts: true,
+            ..Operation::default()
+        };
+        assert_eq!(scripted.refusal(&rules), Some("Safety_BlockedScripts"));
+    }
 
     #[test]
     fn writes_without_where_are_found() {

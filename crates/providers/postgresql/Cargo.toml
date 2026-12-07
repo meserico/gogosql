@@ -16,4 +16,6 @@ parking_lot.workspace = true
 postgres = "0.19"
 postgres-native-tls = "0.5"
 native-tls = "0.2"
+rustls-pemfile = "1"
+base64 = "0.22"
 bytes = "1"

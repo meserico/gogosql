@@ -58,7 +58,10 @@ Reaches a database server through an SSH host.
   - **Read ~/.ssh/config** takes host, user, key and port from your SSH configuration; a
     **Port** typed in the connection, 22 included, wins over the configuration's.
   - **Jump host** goes through an intermediate host (`[user@]host[:port]`; an IPv6 host in
-    brackets, `[::1]:2222`).
+    brackets, `[::1]:2222`), or through several in turn when they are separated by commas
+    (`a,b`), each reached through the one before it, as `ProxyJump` in the SSH configuration is.
+  - In the SSH configuration, `HostName` and `IdentityFile` expand `%h`, `%n`, `%p`, `%r`, `%u`
+    and `%%`.
   - **SSH keep-alive (s)** keeps idle tunnels open.
   - **Refuse unknown host keys** refuses hosts not already in the known hosts. Without it a new
     host is remembered on first use, but only when the known hosts file is missing or readable:
@@ -89,6 +92,13 @@ Client certificates and a custom certificate authority for encrypted connections
 - **Notes:** on SQL Server the CA file (PEM or DER) replaces "Trust server certificate", and
   **Server certificate SHA-256 fingerprint** pins the server certificate; the client
   certificate can be PEM with its key or `.pfx`/`.p12` with its password.
+- **Notes:** on PostgreSQL the client key may be PKCS#8, PKCS#1 (`BEGIN RSA PRIVATE KEY`) or
+  SEC1 (`BEGIN EC PRIVATE KEY`), in **Key file** or in the **Client certificate** file itself
+  (leave **Key file** empty).
+- **Notes:** with **Authentication** set to **Entra ID service principal (certificate)**
+  (SQL Server), the access token is requested with a 15-second limit and Cancel stops waiting
+  for it; it is kept for the session and renewed before it expires, so a reconnect after Stop or
+  a timeout in a long session signs in with a valid token.
 
 ## Password source
 
@@ -101,7 +111,9 @@ Where the password comes from.
   - **From a command**: the **Password command** runs in the shell and the first line it prints
     is used (handy for short-lived cloud tokens). It gets no input (a command that prompts fails
     at once), Cancel stops it, and one still running after 120 seconds is stopped with an error
-    (`GGS-CONN-0002`), so a reconnect or the keep-alive never hangs on it. Backups, restores and
+    (`GGS-CONN-0002`), so a reconnect or the keep-alive never hangs on it. On Windows the
+    command goes to `cmd /C` exactly as typed, so a quoted program path
+    (`"C:\Program Files\…\tool.exe" show entry`) works. Backups, restores and
     the native terminal use the password it gave and the connection's tunnel.
 - **Notes:** Preferences > General > **Remember passwords** decides whether passwords are kept at
   all.
@@ -117,7 +129,9 @@ Options applied to every new connection to the server.
     session default schema, so there the field is labelled **Default database** and names the
     database `USE`d after connecting.
   - **SQL run after connecting**: any statements, run in order after connecting.
-  - **Keep-alive (s)**: pings the idle connection at that interval.
+  - **Keep-alive (s)**: pings the idle connection at that interval. A ping that gets no answer
+    within 5 seconds counts as a dropped connection, so a connection a firewall dropped silently
+    is noticed instead of blocking the session.
   - **When the connection drops**: Never reconnect, Reconnect, or Reconnect and retry the
     statement.
 - **Notes:** if the connection drops with a transaction open, GoGoSql says the server rolled it
@@ -135,7 +149,12 @@ Moves saved connections between machines.
   wrong passphrase or damaged file, `GGS-IMP-0003` passphrase needed, `GGS-IMP-0004` not a
   connection export).
 - **Notes:** passwords are left out by default; without encryption they are readable by anyone
-  with the file.
+  with the file. An export file can come from anyone, so nothing in it runs when you connect:
+  on import the **Password command** and the **SQL run after connecting** are removed (a
+  password taken from a command becomes **Ask every time**), and so is an ODBC connection
+  string whose `Driver` or `Setup` names a library by path. The message after the import names
+  the connections that had such settings ("Settings that run a command or SQL when connecting
+  … were not imported for: …"); set them again by hand if you trust the file.
 
 ## Environments and safety rules
 
@@ -152,7 +171,9 @@ override them.
   - **Confirm grid edits** before saving changes made in the data grid.
   - **Auto-commit** default; with it off, the status bar shows "Manual commit on …".
   - **Roll back idle transactions after (s, 0 = never)**: a warning comes first, then the open
-    transaction is rolled back.
+    transaction is rolled back. Idle time runs from the end of the last statement on the
+    connection: any statement starts it over, and a connection running something is never
+    idle.
   - **Block data editing**, **Block structure changes**, **Block scripts**, **Block imports**:
     the action is refused with "Not allowed on this connection".
   - **Detect concurrent changes**: saving a grid edit checks the row's other original values,
@@ -200,15 +221,22 @@ Reaches any engine that has an ODBC driver when GoGoSql has no native provider f
   (DSN)** and **ODBC connection string** (the connection string takes precedence), user name and
   password.
 - **How:**
-  - The identifier quote and the row-limit syntax are asked of the driver once connected.
+  - The identifier quote and the row-limit syntax are asked of the driver once connected; a
+    backtick or bracket quote is also how the script splitter reads quoted names, so a `;` or
+    `--` inside one does not end a statement.
   - The explorer lists **Tables** and **Views** (each annotated with its schema) and their
-    columns, through the driver's catalogue functions.
+    columns, through the driver's catalogue functions, read in the wide (Unicode) encoding so
+    a name in any code page and of any length is listed whole.
+  - The connection shown in diagnostics masks every key that holds a secret (any key naming a
+    password, passphrase, secret, token or credential).
   - **Design table** reads the columns (with length and precision), the primary key, the
     indexes (unique ones included) and the foreign keys from the driver's catalogue, and writes
     standard ALTER TABLE statements.
   - Results are editable when the driver reports which table and column each result column
     comes from and the table's primary key can be read; concurrent changes are detected as on
-    the other engines.
+    the other engines. Sources and keys are read from the prepared statement before it runs, so
+    a result kept open for "Load more" stays editable on drivers that allow one active
+    statement per connection.
   - Failures carry the code `GGS-ODBC-0001` and a remedy chosen from the SQLSTATE (driver not
     installed, wrong user or password, unknown table or column).
 - **Notes:**

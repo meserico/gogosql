@@ -298,11 +298,14 @@ impl DataSink for SqlInsertSink {
 impl MultiTableDataSink for SqlInsertSink {
     fn begin_table(
         &mut self,
-        table_name: &str,
+        table: TableName<'_>,
         schema: &DataSchema,
         _cancel: &CancellationToken,
     ) -> GgsResult<()> {
-        self.begin(table_name, true, schema)
+        match table.quoted {
+            Some(quoted) => self.begin(quoted, true, schema),
+            None => self.begin(table.display, false, schema),
+        }
     }
 
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {

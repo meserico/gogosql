@@ -128,8 +128,9 @@ impl Overlay for LocalHistory {
                     .show(ui, |ui| {
                         for (index, r) in self.revisions.iter().enumerate() {
                             let selected = self.selected == Some(index);
-                            if widgets::list_row(ui, selected, 26.0, |ui| {
-                                ui.label(r.when.format("%Y-%m-%d %H:%M:%S").to_string());
+                            let when = r.when.format("%Y-%m-%d %H:%M:%S").to_string();
+                            if widgets::list_row(ui, selected, 26.0, &when, |ui| {
+                                ui.label(when.as_str());
                             })
                             .clicked()
                             {

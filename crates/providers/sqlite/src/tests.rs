@@ -1162,8 +1162,11 @@ fn the_timeout_interrupts_a_long_query() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
     match outcome {
-        Err(GgsError::Database { message, .. }) => {
-            assert!(message.contains("1 seconds"), "{message}")
+        // The coded timeout error of every driver (`errors::command_timed_out`).
+        Err(GgsError::Detailed(d)) => {
+            assert_eq!(d.code.as_deref(), Some("GGS-SES-0007"));
+            assert_eq!(d.sql_state.as_deref(), Some("57014"));
+            assert_eq!(d.message_arguments, vec!["1".to_string()]);
         }
         other => panic!("expected a timeout, got {other:?}"),
     }
@@ -1724,4 +1727,186 @@ fn sqlcmd_go_n_repeats_a_batch_on_sqlite() {
         .with_connection(|conn| conn.query_strings("SELECT count(*) FROM t", &[]))
         .unwrap();
     assert_eq!(count, ["8"]);
+}
+
+#[test]
+fn a_rebuild_replays_partial_expression_and_collated_indexes() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    use gogosql_data::DriverConnection;
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT, b TEXT, deleted INT);
+         CREATE UNIQUE INDEX ux_live ON t (email) WHERE deleted = 0;
+         CREATE UNIQUE INDEX ux_expr ON t (id, lower(b));
+         CREATE INDEX ix_nocase ON t (b COLLATE NOCASE);
+         CREATE INDEX ix_plain ON t (email DESC);
+         INSERT INTO t (email, b, deleted) VALUES ('a', 'X', 1), ('a', 'x', 1), ('a', 'y', 0);",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "t", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    let exact: Vec<(&str, bool)> = original
+        .dependents
+        .indexes
+        .iter()
+        .map(|s| (s.name.as_str(), s.described_exactly))
+        .collect();
+    assert_eq!(
+        exact,
+        [
+            ("ix_nocase", false),
+            ("ix_plain", true),
+            ("ux_expr", false),
+            ("ux_live", false)
+        ]
+    );
+    let before = conn
+        .query_strings(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' ORDER BY name",
+            &[],
+        )
+        .unwrap();
+    let mut modified = original.clone();
+    modified
+        .constraints
+        .push(TableConstraintDefinition::check("ck_id", "id > 0"));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    // Every index is back exactly as it was declared.
+    assert_eq!(
+        conn.query_strings(
+            "SELECT sql FROM sqlite_master WHERE type = 'index' ORDER BY name",
+            &[],
+        )
+        .unwrap(),
+        before
+    );
+    // Deleted rows may still share an email.
+    run(
+        &mut conn,
+        "INSERT INTO t (email, b, deleted) VALUES ('a', 'z', 1)",
+    );
+}
+
+#[test]
+fn an_index_changed_in_the_design_says_its_where_clause_is_lost() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE t (a INT, deleted INT);
+         CREATE INDEX ix_live ON t (a) WHERE deleted = 0;",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "t", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    let mut modified = original.clone();
+    modified.indexes[0].is_unique = true;
+    modified
+        .constraints
+        .push(TableConstraintDefinition::check("ck_a", "a > 0"));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    assert!(
+        script
+            .limitations
+            .iter()
+            .any(|l| l.message_key == "Ddl_IndexRewrittenFromDesign"),
+        "{:?}",
+        script.limitations
+    );
+}
+
+#[test]
+fn a_foreign_key_without_a_column_list_points_at_the_parent_key() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    use gogosql_data::DriverConnection;
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    run(
+        &mut conn,
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE child (n INT, parent_id INTEGER REFERENCES parent);
+         INSERT INTO parent VALUES (1);
+         INSERT INTO child VALUES (1, 1);",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "child", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.foreign_keys[0].referenced_columns, ["id"]);
+    let mut modified = original.clone();
+    modified
+        .constraints
+        .push(TableConstraintDefinition::check("ck_n", "n > 0"));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    run(&mut conn, "INSERT INTO child VALUES (2, 1)");
+    assert!(
+        conn.execute("INSERT INTO child VALUES (3, 9)", &[])
+            .is_err()
+    );
+}
+
+#[test]
+fn a_view_saved_with_an_error_keeps_the_old_view() {
+    use gogosql_data::DriverConnection;
+    let mut conn = open();
+    let dialect = SqliteDialect::instance();
+    let script = dialect.write_view_replace(None, "adults", "SELECT no_such_column FROM people");
+    let mut failed = false;
+    for statement in dialect.split(&script) {
+        if conn
+            .run(
+                &statement.text,
+                &[],
+                &CommandOptions::default(),
+                &CancellationToken::none(),
+            )
+            .is_err()
+        {
+            failed = true;
+            break;
+        }
+    }
+    assert!(failed);
+    assert_eq!(
+        conn.query_strings("SELECT count(*) FROM adults", &[])
+            .unwrap(),
+        ["3"]
+    );
+    // A good definition replaces it, written as a whole statement or as its query.
+    for definition in [
+        "SELECT name FROM people WHERE age > 40",
+        "CREATE VIEW adults AS SELECT name FROM people WHERE age > 40;",
+    ] {
+        let script = dialect.write_view_replace(None, "adults", definition);
+        for statement in dialect.split(&script) {
+            run(&mut conn, &statement.text);
+        }
+        assert_eq!(
+            conn.query_strings("SELECT count(*) FROM adults", &[])
+                .unwrap(),
+            ["2"]
+        );
+    }
 }

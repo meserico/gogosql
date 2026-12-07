@@ -482,7 +482,7 @@ impl Overlay for SearchOverlay {
             .max_height(320.0)
             .show(ui, |ui| {
                 for hit in &hits {
-                    let r = widgets::list_row(ui, false, 38.0, |ui| {
+                    let r = widgets::list_row(ui, false, 38.0, &hit.node.name, |ui| {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
                             ui.label(

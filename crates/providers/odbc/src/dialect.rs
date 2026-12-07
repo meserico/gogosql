@@ -39,8 +39,15 @@ impl OdbcDialect {
         let quote = quote
             .filter(|c| !c.is_whitespace() && *c != '\0')
             .unwrap_or('"');
+        // A backtick or bracket quote makes those names: the splitter must not read a `;` or
+        // `--` inside one as the end of a statement or a comment.
+        let splitter = SplitterOptions {
+            supports_backtick_identifiers: quote == '`',
+            supports_bracket_identifiers: quote == '[',
+            ..SplitterOptions::ansi()
+        };
         OdbcDialect {
-            splitter: SplitterOptions::ansi(),
+            splitter,
             ddl: OdbcDdlGenerator,
             quote,
             row_limit: row_limit_for(dbms_name),

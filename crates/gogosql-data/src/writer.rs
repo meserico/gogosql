@@ -6,11 +6,11 @@
 //! writes each value as a literal for a human to read and is never executed; applying builds
 //! bound commands from scratch with the engine's own placeholders.
 
-use crate::driver::Parameter;
+use crate::driver::{CommandOptions, Parameter};
 use crate::session::Session;
 use gogosql_abstractions::{
-    ErrorDetail, ErrorSeverity, GgsError, GgsResult, ResultColumn, ResultSet, RowChange,
-    RowChangeKind, RowChangeResult, Value, ValueKind,
+    CancellationToken, ErrorDetail, ErrorSeverity, GgsError, GgsResult, ResultColumn, ResultSet,
+    RowChange, RowChangeKind, RowChangeResult, Value, ValueKind,
 };
 use gogosql_sql::Dialect;
 
@@ -30,6 +30,35 @@ pub struct WriteOptions {
     /// a row someone else changed since it was read matches nothing, and the write reports a
     /// conflict ([`concurrent_change`]) instead of overwriting their change.
     pub detect_concurrent_changes: bool,
+}
+
+/// What bounds a write: Stop and the command timeout of each statement (zero: none), so a
+/// write waiting on a row lock another session holds can be stopped or gives up, instead of
+/// holding the connection for ever.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteLimits<'a> {
+    pub cancel: &'a CancellationToken,
+    pub timeout_seconds: u32,
+}
+
+impl WriteLimits<'_> {
+    /// No Stop, no timeout: tests and callers without a task.
+    pub fn none() -> WriteLimits<'static> {
+        static NONE: std::sync::OnceLock<CancellationToken> = std::sync::OnceLock::new();
+        WriteLimits {
+            cancel: NONE.get_or_init(CancellationToken::none),
+            timeout_seconds: 0,
+        }
+    }
+
+    /// How each write statement runs: inside the write's transaction, under the timeout.
+    pub fn command(&self) -> CommandOptions {
+        CommandOptions {
+            timeout_seconds: self.timeout_seconds,
+            in_transaction: true,
+            ..CommandOptions::default()
+        }
+    }
 }
 
 /// The error for a row that no longer matches what was read. `row` is one-based, in the order
@@ -150,6 +179,17 @@ pub fn apply_with(
     changes: &[RowChange],
     options: WriteOptions,
 ) -> GgsResult<RowChangeResult> {
+    apply_limited(session, result, changes, options, WriteLimits::none())
+}
+
+/// [`apply_with`] within Stop and the command timeout.
+pub fn apply_limited(
+    session: &Session,
+    result: &ResultSet,
+    changes: &[RowChange],
+    options: WriteOptions,
+    limits: WriteLimits<'_>,
+) -> GgsResult<RowChangeResult> {
     require(result)?;
     if session.descriptor().is_read_only {
         return Err(crate::errors::grid_read_only());
@@ -168,7 +208,9 @@ pub fn apply_with(
     // set and never the user's own uncommitted work (see `Session::run_in_transaction`).
     // Holding the gate for the whole set: a transaction begun under a query's open reader fails,
     // or worse, on some drivers.
-    session.run_in_transaction(|conn| {
+    let command = limits.command();
+    let cancel = limits.cancel;
+    session.run_in_transaction(cancel, |conn| {
         let mut affected: u64 = 0;
         let mut statements = Vec::with_capacity(changes.len());
         for (index, change) in changes.iter().enumerate() {
@@ -185,7 +227,7 @@ pub fn apply_with(
 
             // No terminator: a statement sent through the driver is already one statement, and
             // Oracle rejects a trailing semicolon outright.
-            let rows = conn.execute(&built.sql, &params)?;
+            let rows = conn.execute_with(&built.sql, &params, &command, cancel)?;
             if options.detect_concurrent_changes
                 && change.kind != RowChangeKind::Insert
                 && rows == 0

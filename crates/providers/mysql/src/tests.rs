@@ -192,6 +192,21 @@ fn bytes_and_booleans_are_literals_mysql_reads() {
 }
 
 #[test]
+fn an_offset_timestamp_is_written_in_utc_and_moved_to_the_session_zone() {
+    use chrono::{FixedOffset, NaiveDate, TimeZone};
+    let offset = FixedOffset::east_opt(2 * 3600).unwrap();
+    let local = NaiveDate::from_ymd_opt(1970, 1, 1)
+        .unwrap()
+        .and_hms_opt(1, 0, 0)
+        .unwrap();
+    let value = offset.from_local_datetime(&local).unwrap();
+    assert_eq!(
+        dialect().format_literal(&Value::DateTimeTz(value)),
+        "(CAST('1969-12-31 23:00:00' AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND)"
+    );
+}
+
+#[test]
 fn a_procedure_is_called_with_call() {
     let procedure = RoutineDefinition {
         name: "purge".into(),

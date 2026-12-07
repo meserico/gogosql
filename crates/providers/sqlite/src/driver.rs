@@ -18,11 +18,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a statement waits for a lock held by another connection, as Microsoft.Data.Sqlite's
-/// default command timeout did.
+/// How long a statement waits for a lock held by another connection before it fails as busy.
 const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Microsoft.Data.Sqlite's `SqliteOpenMode`, the values of the `Mode` connection parameter.
+/// How the database file is opened: the values of the `Mode` connection parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
     ReadWriteCreate,
@@ -32,7 +31,7 @@ pub enum OpenMode {
 }
 
 impl OpenMode {
-    /// Reads the parameter as `Enum.TryParse` did: case-insensitive, unknown text is `None`.
+    /// Reads the parameter case-insensitively; unknown text is `None`.
     pub fn parse(text: &str) -> Option<Self> {
         match text.trim().to_ascii_lowercase().as_str() {
             "readwritecreate" => Some(Self::ReadWriteCreate),
@@ -503,7 +502,7 @@ pub fn convert(value: ValueRef<'_>) -> Value {
 }
 
 /// A value as SQLite stores it. Dates and times are text in the shape SQLite's own date
-/// functions read, as Microsoft.Data.Sqlite wrote them.
+/// functions read.
 pub fn to_sql_value(value: &Value) -> SqlValue {
     match value {
         Value::Null => SqlValue::Null,
@@ -555,7 +554,7 @@ fn bind_parameters(stmt: &mut rusqlite::Statement<'_>, params: &[Parameter]) -> 
         Ok(())
     } else {
         Err(GgsError::database(format!(
-            "Must add values for the following parameters: {}",
+            "Values were not supplied for the parameters: {}",
             missing.join(", ")
         )))
     }

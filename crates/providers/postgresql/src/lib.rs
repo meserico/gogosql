@@ -12,22 +12,23 @@ pub mod listener;
 pub mod params;
 pub mod plan;
 pub mod scripter;
+pub mod tls;
 pub mod util;
 pub mod value;
 
 pub use dialect::{PROVIDER_KEY, PostgreSqlDialect};
+pub use tls::{TlsFiles, tls_connector};
 
 use catalog::PostgreSqlCatalog;
 use driver::{PgConnection, map_error};
 use gogosql_abstractions::{
     CancellationToken, ConnectionDescriptor, ConnectionParameter, ConnectionParameterKind,
-    ExceptionTranslator, GgsError, GgsResult, ProviderCapabilities, ProviderId,
+    ExceptionTranslator, GgsResult, ProviderCapabilities, ProviderId,
 };
 use gogosql_data::{CatalogReader, DatabaseProvider, DriverConnection, ObjectScripter, PlanReader};
 use gogosql_sql::Dialect;
 use parking_lot::Mutex;
 use plan::PostgreSqlPlanReader;
-use postgres_native_tls::MakeTlsConnector;
 use scripter::PostgreSqlScripter;
 use std::sync::Arc;
 use std::time::Duration;
@@ -76,78 +77,6 @@ impl SslMode {
             Self::Require | Self::VerifyCa | Self::VerifyFull => postgres::config::SslMode::Require,
         }
     }
-}
-
-/// Builds the TLS connector a mode needs. Prefer and Require encrypt without judging the
-/// certificate, exactly as libpq's `sslmode=require` does: they protect against eavesdropping,
-/// not against a man in the middle. VerifyCa checks the chain against the system roots and
-/// VerifyFull also the host name; only those two authenticate the server.
-pub fn tls_connector(mode: SslMode) -> GgsResult<MakeTlsConnector> {
-    let mut builder = native_tls::TlsConnector::builder();
-    match mode {
-        SslMode::Prefer | SslMode::Require | SslMode::Disable => {
-            builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyCa => {
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyFull => {}
-    }
-    let connector = builder
-        .build()
-        .map_err(|e| GgsError::other(format!("TLS could not be initialized: {e}")))?;
-    Ok(MakeTlsConnector::new(connector))
-}
-
-/// [`tls_connector`] plus the connection's TLS files: a CA certificate the server's chain must
-/// lead to (added to the system roots), and a client certificate and key (PEM) to present.
-pub fn tls_connector_for(
-    mode: SslMode,
-    descriptor: &ConnectionDescriptor,
-) -> GgsResult<MakeTlsConnector> {
-    use gogosql_abstractions::connection_options::{SSL_CA_FILE, SSL_CERT_FILE, SSL_KEY_FILE};
-    let ca = descriptor.parameter(SSL_CA_FILE, "");
-    let cert = descriptor.parameter(SSL_CERT_FILE, "");
-    let key = descriptor.parameter(SSL_KEY_FILE, "");
-    if ca.trim().is_empty() && cert.trim().is_empty() {
-        return tls_connector(mode);
-    }
-    let read = |path: &str| {
-        std::fs::read(path.trim())
-            .map_err(|e| GgsError::other(format!("The TLS file {path} could not be read: {e}")))
-    };
-    let mut builder = native_tls::TlsConnector::builder();
-    match mode {
-        SslMode::Prefer | SslMode::Require | SslMode::Disable => {
-            builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyCa => {
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyFull => {}
-    }
-    if !ca.trim().is_empty() {
-        let certificate = native_tls::Certificate::from_pem(&read(&ca)?)
-            .map_err(|e| GgsError::other(format!("The CA certificate is not valid PEM: {e}")))?;
-        builder.add_root_certificate(certificate);
-    }
-    if !cert.trim().is_empty() {
-        let identity =
-            native_tls::Identity::from_pkcs8(&read(&cert)?, &read(&key)?).map_err(|e| {
-                GgsError::other(format!(
-                    "The client certificate or key is not valid PEM: {e}"
-                ))
-            })?;
-        builder.identity(identity);
-    }
-    let connector = builder
-        .build()
-        .map_err(|e| GgsError::other(format!("TLS could not be initialized: {e}")))?;
-    Ok(MakeTlsConnector::new(connector))
 }
 
 pub struct PostgreSqlProvider {
@@ -293,7 +222,7 @@ impl DatabaseProvider for PostgreSqlProvider {
     ) -> GgsResult<Box<dyn DriverConnection>> {
         cancel.check()?;
         let mode = SslMode::parse(&descriptor.parameter(SSL_MODE_PARAMETER, "Prefer"));
-        let tls = tls_connector_for(mode, descriptor)?;
+        let tls = tls_connector(mode, &TlsFiles::from_descriptor(descriptor))?;
         let notices = Arc::new(Mutex::new(Vec::new()));
         let mut config = Self::build_config(descriptor);
         let sink = notices.clone();

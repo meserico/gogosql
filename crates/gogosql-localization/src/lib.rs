@@ -7,8 +7,14 @@
 //!
 //! The string tables are the flat JSON files in `resources/`, the source of truth, edited
 //! directly and embedded at compile time.
+//!
+//! A string that shows a count chooses its words with a plural placeholder,
+//! `{0, plural, one {# row} other {# rows}}`, resolved by [`trf`] with the CLDR rules of the
+//! current culture ([`plural`]): a key stays one key whatever the count, and callers simply pass
+//! the number.
 
 mod format;
+pub mod plural;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -187,12 +193,48 @@ mod tests {
         catalog().tables.get(code).expect("table")
     }
 
+    /// The argument indices a value uses (plain and plural placeholders alike).
     fn placeholders(value: &str) -> BTreeSet<String> {
-        let pattern = Regex::new(r"\{\d+(?::[^}]*)?\}").unwrap();
+        let pattern = Regex::new(r"\{(\d+)\s*[,:}]").unwrap();
         pattern
-            .find_iter(value)
-            .map(|m| m.as_str().to_owned())
+            .captures_iter(value)
+            .map(|c| c[1].to_owned())
             .collect()
+    }
+
+    /// Every value formats with numeric arguments in its own culture: a malformed plural
+    /// placeholder (no `other`, unknown keyword, unbalanced brace) fails here.
+    #[test]
+    fn every_template_is_well_formed() {
+        let args: Vec<String> = (0..10).map(|n| n.to_string()).collect();
+        for (code, _) in SOURCES {
+            for (key, value) in table(code) {
+                if value.contains(", plural,") {
+                    assert!(
+                        format_composite(value, &args, code).is_some(),
+                        "{code}: {key} is malformed"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counts_agree_in_every_language() {
+        let cases = [
+            ("en", ["0 rows", "1 row", "2 rows", "1000000 rows"]),
+            ("it", ["0 righe", "1 riga", "2 righe", "1000000 righe"]),
+            ("es", ["0 filas", "1 fila", "2 filas", "1000000 filas"]),
+            ("fr", ["0 ligne", "1 ligne", "2 lignes", "1000000 lignes"]),
+            ("de", ["0 Zeilen", "1 Zeile", "2 Zeilen", "1000000 Zeilen"]),
+        ];
+        for (code, expected) in cases {
+            let template = &table(code)["Results_RowCount"];
+            for (count, want) in ["0", "1", "2", "1000000"].iter().zip(expected) {
+                let got = format_composite(template, &[(*count).to_owned()], code).unwrap();
+                assert_eq!(got, want, "{code} {count}");
+            }
+        }
     }
 
     #[test]

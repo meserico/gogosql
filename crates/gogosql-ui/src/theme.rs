@@ -631,11 +631,13 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_theme(egui::ThemePreference::System);
 }
 
-/// Linear interpolation between two colours, used by the gradients.
+/// Linear interpolation between two colours (gradients, data bars, animated fills): the one
+/// colour blend of the interface. It blends the premultiplied channels `Color32` stores and
+/// keeps them premultiplied, so a translucent stop is never premultiplied a second time.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         mix(a.r(), b.r()),
         mix(a.g(), b.g()),
         mix(a.b(), b.b()),
@@ -665,6 +667,17 @@ pub fn gradient_at(stops: &[(f32, Color32)], t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lerp_keeps_ends_and_translucent_colours() {
+        let (a, b) = (Color32::BLACK, Color32::WHITE);
+        assert_eq!(lerp_color(a, b, 0.0), a);
+        assert_eq!(lerp_color(a, b, 1.0), b);
+        assert_eq!(lerp_color(a, b, 5.0), b);
+        // A translucent colour blended with itself stays itself (no second premultiply).
+        let half = Color32::from_rgba_unmultiplied(200, 40, 0, 128);
+        assert_eq!(lerp_color(half, half, 0.5), half);
+    }
 
     #[test]
     fn accent_matches_the_brief() {

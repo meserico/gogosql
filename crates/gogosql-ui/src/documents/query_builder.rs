@@ -1216,7 +1216,7 @@ impl QueryBuilderDocument {
                     } else {
                         icons::VIEW
                     };
-                    let response = widgets::list_row(ui, false, 24.0, |ui| {
+                    let response = widgets::list_row(ui, false, 24.0, &node.name, |ui| {
                         ui.label(RichText::new(icon).color(p.muted));
                         ui.label(&node.name);
                         if let Some(schema) = &node.schema_name {
@@ -1739,6 +1739,10 @@ impl Document for QueryBuilderDocument {
 
     fn title(&self) -> String {
         t("Query_Title")
+    }
+
+    fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
+        // A fixed localized caption: only the language changes it.
     }
 
     fn icon(&self) -> &'static str {

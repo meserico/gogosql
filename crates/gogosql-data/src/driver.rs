@@ -290,12 +290,23 @@ pub trait DriverConnection: Send {
 
     /// Convenience: runs a statement and returns the rows affected.
     fn execute(&mut self, sql: &str, params: &[Parameter]) -> GgsResult<i64> {
-        let (results, _) = self.run(
+        self.execute_with(
             sql,
             params,
             &CommandOptions::default(),
             &CancellationToken::none(),
-        )?;
+        )
+    }
+
+    /// [`DriverConnection::execute`] under a timeout and a token: what may wait on a lock.
+    fn execute_with(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<i64> {
+        let (results, _) = self.run(sql, params, options, cancel)?;
         Ok(results
             .iter()
             .filter_map(|r| {

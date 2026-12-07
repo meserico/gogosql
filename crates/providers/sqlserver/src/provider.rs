@@ -2,6 +2,7 @@
 //! driver connection, catalogue reader, scripter and plan reader.
 
 use crate::catalog::SqlServerCatalog;
+use crate::credentials::AccessToken;
 use crate::dialect::{PROVIDER_KEY, SqlServerDialect};
 use crate::driver::{SqlServerConnection, configuration_error};
 use crate::plan::SqlServerPlanReader;
@@ -91,10 +92,60 @@ pub struct EntraCertificate {
 
 impl EntraCertificate {
     /// Signs the service principal in and returns the Azure SQL access token.
-    pub fn acquire_token(&self) -> GgsResult<String> {
+    pub fn acquire_token(&self, cancel: &CancellationToken) -> GgsResult<AccessToken> {
         let identity =
             crate::credentials::load_identity(&self.certificate_file, "", &self.password)?;
-        crate::credentials::acquire_token(&identity, &self.authority, &self.tenant, &self.client_id)
+        crate::credentials::acquire_token(
+            &identity,
+            &self.authority,
+            &self.tenant,
+            &self.client_id,
+            cancel,
+        )
+    }
+}
+
+/// A token younger than its expiry by less than this is renewed before a login.
+const TOKEN_RENEWAL_MARGIN: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// **Proxy** (GoF): stands in front of Entra's token endpoint for one connection. Every login
+/// (the first and each transparent reconnect after Stop or a timeout) asks it for a token; it
+/// hands back the cached one while it is fresh and signs in again when it is about to expire.
+#[derive(Debug)]
+pub struct EntraSignIn {
+    certificate: EntraCertificate,
+    token: Option<AccessToken>,
+}
+
+impl EntraSignIn {
+    pub fn new(certificate: EntraCertificate) -> Self {
+        Self {
+            certificate,
+            token: None,
+        }
+    }
+
+    /// A token valid for a login now, renewed first when needed.
+    pub fn token(&mut self, cancel: &CancellationToken) -> GgsResult<&str> {
+        self.token_with(cancel, std::time::Instant::now(), |c, cancel| {
+            c.acquire_token(cancel)
+        })
+    }
+
+    fn token_with(
+        &mut self,
+        cancel: &CancellationToken,
+        now: std::time::Instant,
+        acquire: impl FnOnce(&EntraCertificate, &CancellationToken) -> GgsResult<AccessToken>,
+    ) -> GgsResult<&str> {
+        let fresh = self
+            .token
+            .as_ref()
+            .is_some_and(|t| t.fresh_at(now, TOKEN_RENEWAL_MARGIN));
+        if !fresh {
+            self.token = Some(acquire(&self.certificate, cancel)?);
+        }
+        Ok(self.token.as_ref().map_or("", |t| t.token.as_str()))
     }
 }
 
@@ -444,11 +495,9 @@ impl DatabaseProvider for SqlServerProvider {
         // the vendored tiberius (crates/vendor/tiberius) sends the client certificate and runs
         // the pin check.
         let endpoint = Endpoint::from_descriptor(descriptor)?;
-        let mut config = endpoint.config()?;
-        if let Some(entra) = &endpoint.entra {
-            config.authentication(AuthMethod::aad_token(entra.acquire_token()?));
-        }
-        Ok(Box::new(SqlServerConnection::open(config, cancel)?))
+        let config = endpoint.config()?;
+        let entra = endpoint.entra.map(EntraSignIn::new);
+        Ok(Box::new(SqlServerConnection::open(config, entra, cancel)?))
     }
 
     fn catalog(&self) -> Arc<dyn CatalogReader> {
@@ -494,6 +543,43 @@ impl DatabaseProvider for SqlServerProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entra_tokens_are_reused_while_fresh_and_renewed_before_expiry() {
+        use std::time::{Duration, Instant};
+        let mut sign_in = EntraSignIn::new(EntraCertificate {
+            tenant: "t".into(),
+            client_id: "c".into(),
+            certificate_file: String::new(),
+            password: String::new(),
+            authority: String::new(),
+        });
+        let cancel = CancellationToken::none();
+        let start = Instant::now();
+        let issue = |name: &str, at: Instant| AccessToken {
+            token: name.into(),
+            expires_at: at + Duration::from_secs(3600),
+        };
+        let first = sign_in
+            .token_with(&cancel, start, |_, _| Ok(issue("one", start)))
+            .unwrap()
+            .to_string();
+        assert_eq!(first, "one");
+        // A reconnect half an hour later keeps the same token without signing in.
+        let later = start + Duration::from_secs(1800);
+        let kept = sign_in
+            .token_with(&cancel, later, |_, _| panic!("must not sign in again"))
+            .unwrap()
+            .to_string();
+        assert_eq!(kept, "one");
+        // One within the renewal margin of expiry (after a long session) gets a new token.
+        let late = start + Duration::from_secs(3500);
+        let renewed = sign_in
+            .token_with(&cancel, late, |_, _| Ok(issue("two", late)))
+            .unwrap()
+            .to_string();
+        assert_eq!(renewed, "two");
+    }
     use gogosql_abstractions::ConnectionEnvironment;
     use std::collections::BTreeMap;
 

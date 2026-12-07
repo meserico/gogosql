@@ -20,6 +20,17 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 ROOT = Path(__file__).resolve().parent.parent
 ENGINES = ["postgres", "mssql", "mysql", "oracle", "odbc"]
 
+# Optional older servers, beside the engines above: old-server engine -> (its provider folder, the
+# provider files whose version-gated catalogue code it checks). A old-server engine runs only when one
+# of those files (or its own test file) changes, or when it is named; then all of its tests run,
+# since each of those files feeds several areas. Nothing shared (the lock file, the data layer)
+# selects it, and it is not in the default run.
+OLD_SERVER_ENGINES: Dict[str, Tuple[str, List[str]]] = {
+    # PostgreSQL 9.6: no pg_sequence, no identity or generated columns (catalog.rs gates them).
+    "postgres96": ("postgresql", ["catalog.rs", "ddl.rs", "scripter.rs"]),
+}
+ALL_ENGINES = ENGINES + list(OLD_SERVER_ENGINES)
+
 # Area -> the test names it owns (fnmatch patterns, matched against the test function's name).
 AREAS: Dict[str, List[str]] = {
     "connect": ["connect_*", "tls_*", "*prerequisite*"],
@@ -42,6 +53,14 @@ EVERY_AREA = sorted(AREAS)
 SHARED_TEST_FILES: Dict[str, Dict[str, str]] = {
     "prerequisites": {"postgres": "prerequisite_postgresql_", "oracle": "prerequisite_oracle_"},
 }
+
+# Live test files of crates/gogosql-it whose tests need several engines at once (a copy from one
+# engine to another): each test is named `<area>_<source>_to_<target>_…`, and the engines with a
+# server among <source> and <target> are started together for it (SQLite and DuckDB need none).
+CROSS_ENGINE_TEST_FILES: List[str] = ["transfer_engines"]
+
+# Engine words a cross-engine test name may use beside the server engines.
+LOCAL_ENGINES = ["sqlite", "duckdb"]
 
 # Live test files of crates/gogosql-ui/tests (the interface's own code run against a server): file
 # stem -> the area of its tests. Each test's name starts with its engine (see UI_ENGINE_PREFIX);
@@ -78,6 +97,7 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-abstractions/*", ["*"]),
     ("crates/gogosql-it/tests/common/*", ["*"]),
     ("crates/gogosql-it/src/*", ["*"]),
+    ("crates/gogosql-it/tests/transfer_engines.rs", ["transfer"]),
     ("crates/gogosql-it/Cargo.toml", ["*"]),
     ("scripts/integration-tests.py", ["*"]),
     ("scripts/it_areas.py", ["*"]),
@@ -174,13 +194,16 @@ def classify(path: str, selection: Selection) -> None:
     # A provider: only its engine. SQLite and DuckDB have no server to test against.
     if len(parts) >= 3 and parts[0] == "crates" and parts[1] == "providers":
         engine = PROVIDER_ENGINE.get(parts[2])
+        name = parts[-1]
         if engine is not None:
-            name = parts[-1]
             _add(selection, [engine], PROVIDER_FILES.get(name, ["*"]))
+        for old, (folder, files) in OLD_SERVER_ENGINES.items():
+            if parts[2] == folder and name in files:
+                _add(selection, [old], ["*"])
         return
     # An engine's own integration test file: all of that engine.
     match = re.fullmatch(r"crates/gogosql-it/tests/(\w+)\.rs", path)
-    if match and match.group(1) in ENGINES:
+    if match and match.group(1) in ALL_ENGINES:
         _add(selection, [match.group(1)], ["*"])
         return
     # A shared test file: the areas of its tests, for the engines it has tests for.
@@ -231,8 +254,11 @@ def ui_test_file(stem: str) -> Path:
 
 def ui_tests(engine: str, areas: Optional[Set[str]]) -> Dict[str, List[str]]:
     """The live tests of crates/gogosql-ui to run for `engine`, by test target (the file stem):
-    those named after the engine, in the files of `areas` (every file when None)."""
-    prefix = UI_ENGINE_PREFIX[engine]
+    those named after the engine, in the files of `areas` (every file when None). A old-server engine
+    has none."""
+    prefix = UI_ENGINE_PREFIX.get(engine)
+    if prefix is None:
+        return {}
     found: Dict[str, List[str]] = {}
     for stem, area in UI_TEST_FILES.items():
         if areas is not None and area not in areas:
@@ -253,3 +279,31 @@ def area_of(test: str) -> Optional[str]:
 def tests_for(names: Iterable[str], areas: Set[str]) -> List[str]:
     """The tests among `names` that belong to `areas`; a test of no known area always runs."""
     return [n for n in names if area_of(n) in areas or area_of(n) is None]
+
+
+def cross_engines(test: str) -> Optional[List[str]]:
+    """The server engines a cross-engine test needs, read from its name
+    (`<area>_<source>_to_<target>_…`); None when the name does not say."""
+    words = ALL_ENGINES + LOCAL_ENGINES
+    match = re.fullmatch(r"[a-z]+_(%s)_to_(%s)(_\w*)?" % ("|".join(words), "|".join(words)), test)
+    if match is None:
+        return None
+    return sorted({e for e in (match.group(1), match.group(2)) if e in ALL_ENGINES})
+
+
+def cross_engine_tests(file_stem: str, engines: Iterable[str],
+                       plan: Optional[Selection]) -> Dict[Tuple[str, ...], List[str]]:
+    """The live tests of a cross-engine file to run, grouped by the servers they need: those whose
+    servers are all among `engines` and, with a plan, whose area it selects for one of them."""
+    allowed = set(engines)
+    groups: Dict[Tuple[str, ...], List[str]] = {}
+    path = ROOT / "crates" / "gogosql-it" / "tests" / f"{file_stem}.rs"
+    for name in test_names(path):
+        needed = cross_engines(name)
+        if not needed or not set(needed) <= allowed:
+            continue
+        area = area_of(name)
+        if plan is not None and not any(area in plan.get(e, set()) for e in needed):
+            continue
+        groups.setdefault(tuple(needed), []).append(name)
+    return groups

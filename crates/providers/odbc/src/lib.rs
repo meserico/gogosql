@@ -76,17 +76,13 @@ impl OdbcConnectionString {
                 .to_string();
             if i >= chars.len() || chars[i] == ';' {
                 if !key.is_empty() {
-                    return Err(format!(
-                        "Format of the initialization string does not conform to specification starting at index {start}."
-                    ));
+                    return Err(malformed(start));
                 }
                 i += 1;
                 continue;
             }
             if key.is_empty() {
-                return Err(format!(
-                    "Format of the initialization string does not conform to specification starting at index {start}."
-                ));
+                return Err(malformed(start));
             }
             i += 1; // '='
             while i < chars.len() && chars[i] == ' ' {
@@ -111,17 +107,13 @@ impl OdbcConnectionString {
                     i += 1;
                 }
                 if !closed {
-                    return Err(format!(
-                        "Format of the initialization string does not conform to specification starting at index {start}."
-                    ));
+                    return Err(malformed(start));
                 }
                 while i < chars.len() && chars[i] == ' ' {
                     i += 1;
                 }
                 if i < chars.len() && chars[i] != ';' {
-                    return Err(format!(
-                        "Format of the initialization string does not conform to specification starting at index {start}."
-                    ));
+                    return Err(malformed(start));
                 }
             } else {
                 while i < chars.len() && chars[i] != ';' {
@@ -166,7 +158,7 @@ impl OdbcConnectionString {
     /// The string without its secrets, for diagnostics.
     pub fn render_masked(&self) -> String {
         self.render_with(|k, v| {
-            if k.eq_ignore_ascii_case("Pwd") || k.eq_ignore_ascii_case("Password") {
+            if is_secret_key(k) {
                 "********".into()
             } else {
                 v.into()
@@ -181,6 +173,27 @@ impl OdbcConnectionString {
             .collect::<Vec<_>>()
             .join(";")
     }
+}
+
+/// The parse error of a connection string that breaks the `key=value;` form at `start`.
+fn malformed(start: usize) -> String {
+    format!("The connection string is malformed at character {start}: expected key=value.")
+}
+
+/// Whether a connection-string key holds a secret: any key naming a password, a secret or a
+/// token (`Pwd`, `Password`, `KeyPassword`, `ClientSecret`, `AccessToken`, `SecretKey`...).
+pub fn is_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    [
+        "pwd",
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "credential",
+    ]
+    .iter()
+    .any(|word| key.contains(word))
 }
 
 /// Braces a value that would otherwise end early or be trimmed.
@@ -288,6 +301,25 @@ impl DatabaseProvider for OdbcProvider {
             ConnectionParameter::new(PASSWORD_PARAMETER, "Connection_Password")
                 .kind(ConnectionParameterKind::Password),
         ]
+    }
+
+    /// A connection string whose `Driver` (or `Setup`) names a library by path makes the driver
+    /// manager load that file: such a string is never taken from an imported file.
+    fn executable_parameters(&self, descriptor: &ConnectionDescriptor) -> Vec<String> {
+        let text = descriptor.parameter(CONNECTION_STRING_PARAMETER, "");
+        let by_path = |v: &str| v.contains('/') || v.contains('\\');
+        let loads_a_file = match OdbcConnectionString::parse(&text) {
+            Ok(parsed) => ["Driver", "Setup"]
+                .iter()
+                .any(|k| parsed.get(k).is_some_and(by_path)),
+            // Unparsable: nothing proves it safe.
+            Err(_) => !text.trim().is_empty(),
+        };
+        if loads_a_file {
+            vec![CONNECTION_STRING_PARAMETER.to_string()]
+        } else {
+            Vec::new()
+        }
     }
 
     /// The connection string with the password masked; empty when no target was given.

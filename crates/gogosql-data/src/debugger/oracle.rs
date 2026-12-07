@@ -13,11 +13,12 @@ use super::{
     VariableClass, first_row, sql_literal,
 };
 use crate::driver::{CancelHandle, DriverConnection};
+use crate::errors;
 use crate::information_schema::text;
-use gogosql_abstractions::{GgsError, GgsResult};
+use gogosql_abstractions::GgsResult;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -27,11 +28,154 @@ use std::time::{Duration, Instant};
 pub const CALLBACK_HOST_ENV: &str = "GOGOSQL_DEBUG_CALLBACK_HOST";
 /// A fixed listening port (for a firewall), instead of any free one.
 pub const CALLBACK_PORT_ENV: &str = "GOGOSQL_DEBUG_CALLBACK_PORT";
+/// The local address the listener binds (`0.0.0.0` for every interface), instead of the one
+/// chosen by [`bind_address`].
+pub const BIND_ADDRESS_ENV: &str = "GOGOSQL_DEBUG_BIND_ADDRESS";
+/// The addresses (comma-separated) allowed to attach, instead of the database host's.
+pub const PEER_ADDRESS_ENV: &str = "GOGOSQL_DEBUG_PEER_ADDRESS";
 
 /// How long the listener waits for the target session to attach.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct OracleDebugger;
+
+// ---- network -------------------------------------------------------------------------------
+
+fn env_value(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// The addresses a host name resolves to (none when it does not resolve).
+fn resolve(host: &str) -> Vec<IpAddr> {
+    let host = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return vec![ip];
+    }
+    (host, 0)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|a| a.ip()).collect())
+        .unwrap_or_default()
+}
+
+fn unspecified_like(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+    }
+}
+
+/// The local address the system routes packets for `to` from (a UDP `connect` sends nothing).
+fn route_from(to: IpAddr) -> Option<IpAddr> {
+    let socket = UdpSocket::bind((unspecified_like(to), 0)).ok()?;
+    socket.connect((to, 9)).ok()?;
+    socket
+        .local_addr()
+        .ok()
+        .map(|a| a.ip())
+        .filter(|ip| !ip.is_unspecified())
+}
+
+/// Whether `ip` is an address of this machine (it can be bound).
+fn is_local(ip: IpAddr) -> bool {
+    ip.is_loopback() || TcpListener::bind((ip, 0)).is_ok()
+}
+
+/// The network facts the listener is chosen from.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DebugNetwork {
+    /// The database host's addresses (empty when the connection names no host, a TNS alias).
+    pub servers: Vec<IpAddr>,
+    /// The addresses of the host the server calls back (`CALLBACK_HOST_ENV`, or the client
+    /// address the server sees).
+    pub callback: Vec<IpAddr>,
+    /// [`BIND_ADDRESS_ENV`], when set.
+    pub bind: Option<String>,
+    /// [`PEER_ADDRESS_ENV`], when set.
+    pub peers: Option<String>,
+}
+
+impl DebugNetwork {
+    fn read(server_host: Option<&str>, callback_host: &str) -> Self {
+        Self {
+            servers: server_host.map(resolve).unwrap_or_default(),
+            callback: resolve(callback_host),
+            bind: env_value(BIND_ADDRESS_ENV),
+            peers: env_value(PEER_ADDRESS_ENV),
+        }
+    }
+
+    /// The one local address the listener binds: the address the database server reaches
+    /// this client at, never every interface unless [`BIND_ADDRESS_ENV`] asks for it.
+    ///
+    /// In order: the configured address; the callback host, when it is an address of this
+    /// machine; the local interface the system routes to the database server from; and, for a
+    /// server on loopback (a local container behind a forwarded port, which calls back from
+    /// its own network), the interface routing to the callback host or else the default
+    /// route's.
+    pub fn bind_address(&self) -> GgsResult<IpAddr> {
+        if let Some(value) = &self.bind {
+            return value
+                .parse::<IpAddr>()
+                .map_err(|_| errors::debugger_bad_bind_address(value));
+        }
+        if let Some(ip) = self.callback.iter().copied().find(|ip| is_local(*ip)) {
+            return Ok(ip);
+        }
+        let routed = self.servers.iter().copied().find_map(route_from);
+        if let Some(ip) = routed.filter(|ip| !ip.is_loopback()) {
+            return Ok(ip);
+        }
+        let default_route = || {
+            // Documentation-only addresses: nothing is sent, the route is only looked up.
+            route_from(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)))
+                .or_else(|| route_from(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1))))
+        };
+        Ok(self
+            .callback
+            .iter()
+            .copied()
+            .find_map(route_from)
+            .filter(|ip| !ip.is_loopback())
+            .or_else(default_route)
+            .or(routed)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)))
+    }
+
+    /// Whether a connection from `peer` may be the database server's: one of the configured
+    /// peers, one of the server's addresses, or (for a server on this machine, a local
+    /// container behind a forwarded port) an address of this machine. With no server address
+    /// known and none configured, any peer is taken.
+    pub fn accepts(&self, peer: IpAddr) -> bool {
+        let peer = canonical(peer);
+        if let Some(list) = &self.peers {
+            return list
+                .split(',')
+                .flat_map(resolve)
+                .any(|ip| canonical(ip) == peer);
+        }
+        if self.servers.is_empty() {
+            return true;
+        }
+        if self.servers.iter().any(|ip| canonical(*ip) == peer) {
+            return true;
+        }
+        self.servers
+            .iter()
+            .any(|ip| ip.is_loopback() || is_local(*ip))
+            && is_local(peer)
+    }
+}
+
+/// An IPv4 address mapped into IPv6 as the IPv4 address, so both spellings compare equal.
+fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
 
 /// `OWNER.NAME` of a routine id (the debugged routine's id is `OWNER.NAME`; units stepped
 /// into carry their type after `#`, e.g. `HR.PKG#PACKAGE BODY`).
@@ -43,7 +187,7 @@ pub fn split_id(routine_id: &str) -> GgsResult<(String, String, Option<String>)>
     let (owner, name) = unit
         .split_once('.')
         .filter(|(o, n)| !o.is_empty() && !n.is_empty())
-        .ok_or_else(|| GgsError::other(format!("not a routine id: {routine_id}")))?;
+        .ok_or_else(|| errors::debugger_bad_routine_id(routine_id))?;
     Ok((owner.to_string(), name.to_string(), unit_type))
 }
 
@@ -281,21 +425,26 @@ impl RoutineDebugger for OracleDebugger {
         target_identity: &str,
         routine_id: &str,
         _call_sql: &str,
+        server_host: Option<&str>,
     ) -> GgsResult<Box<dyn DebugProtocol>> {
-        let port: u16 = std::env::var(CALLBACK_PORT_ENV)
-            .ok()
-            .and_then(|p| p.trim().parse().ok())
+        split_id(routine_id)?;
+        let port: u16 = env_value(CALLBACK_PORT_ENV)
+            .and_then(|p| p.parse().ok())
             .unwrap_or(0);
-        let listener = TcpListener::bind(("0.0.0.0", port))
-            .map_err(|e| GgsError::other(format!("debugger: cannot listen: {e}")))?;
+        let network = DebugNetwork::read(server_host, target_identity);
+        let address = network.bind_address()?;
+        let listener = TcpListener::bind((address, port)).map_err(|e| {
+            errors::debugger_cannot_listen(&format!("{address}:{port}"), &e.to_string())
+        })?;
         let port = listener
             .local_addr()
-            .map_err(|e| GgsError::other(e.to_string()))?
+            .map_err(|e| errors::debugger_cannot_listen(&address.to_string(), &e.to_string()))?
             .port();
-        split_id(routine_id)?;
+        tracing::info!(%address, port, "debugger: listening for the Oracle session");
         Ok(Box::new(OracleProtocol {
             proxy,
             listener: Some(listener),
+            network,
             client: None,
             host: target_identity.to_string(),
             port,
@@ -322,6 +471,8 @@ struct Breakpoint {
 struct OracleProtocol {
     proxy: Box<dyn DriverConnection>,
     listener: Option<TcpListener>,
+    /// Who may attach.
+    network: DebugNetwork,
     client: Option<Client<TcpStream>>,
     host: String,
     port: u16,
@@ -339,8 +490,8 @@ struct OracleProtocol {
     step: Option<i32>,
 }
 
-fn ended() -> GgsError {
-    GgsError::other("the debugged session ended")
+fn ended() -> gogosql_abstractions::GgsError {
+    errors::debugger_session_ended()
 }
 
 impl OracleProtocol {
@@ -505,7 +656,7 @@ impl OracleProtocol {
             .frames(thread)?
             .into_iter()
             .next()
-            .ok_or_else(|| GgsError::other("no frame"))
+            .ok_or_else(|| errors::debugger_no_answer("StackFrame"))
     }
 
     /// The display text of a value (PL/SQL values are objects with a `_value` field).
@@ -591,30 +742,32 @@ impl DebugProtocol for OracleProtocol {
         let listener = self.listener.take().ok_or_else(ended)?;
         listener
             .set_nonblocking(true)
-            .map_err(|e| GgsError::other(e.to_string()))?;
+            .map_err(errors::debugger_protocol)?;
         let started = Instant::now();
         let stream = loop {
             if self.cancelled.load(Ordering::SeqCst) {
                 return Err(ended());
             }
             match listener.accept() {
-                Ok((s, _)) => break s,
+                // Only the database server may attach: anyone else is dropped, and the wait
+                // goes on.
+                Ok((s, peer)) if self.network.accepts(peer.ip()) => break s,
+                Ok((s, peer)) => {
+                    tracing::warn!(%peer, "debugger: refused a connection not from the database server");
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     if started.elapsed() > ATTACH_TIMEOUT {
-                        return Err(GgsError::other(format!(
-                            "the session did not attach to {}:{} (set {CALLBACK_HOST_ENV} to an \
-                             address the server can reach)",
-                            self.host, self.port
-                        )));
+                        return Err(errors::debugger_attach_timeout(&self.host, self.port));
                     }
                     std::thread::sleep(Duration::from_millis(100));
                 }
-                Err(e) => return Err(GgsError::other(e.to_string())),
+                Err(e) => return Err(errors::debugger_protocol(e)),
             }
         };
         stream
             .set_nonblocking(false)
-            .map_err(|e| GgsError::other(e.to_string()))?;
+            .map_err(errors::debugger_protocol)?;
         let _ = stream.set_nodelay(true);
         *self.socket.lock() = stream.try_clone().ok();
         let mut client = Client::open(stream)?;
@@ -763,7 +916,7 @@ impl DebugProtocol for OracleProtocol {
         if let Some(class) = self.class_of(routine_id) {
             let at = self
                 .location_of(class, line)?
-                .ok_or_else(|| GgsError::other(format!("line {line} has no code")))?;
+                .ok_or_else(|| errors::debugger_no_statement_at(line))?;
             request = Some(self.client()?.set_breakpoint(&at)?);
         }
         self.breakpoints.push(Breakpoint {
@@ -827,6 +980,68 @@ mod tests {
         let sql = source_sql("IT.P").unwrap();
         assert!(sql.contains("FROM all_source") && sql.contains("'PROCEDURE', 'FUNCTION'"));
         assert!(source_sql("O'X.P#TRIGGER").unwrap().contains("'O''X'"));
+    }
+
+    #[test]
+    fn only_the_database_server_may_attach() {
+        let remote: IpAddr = "203.0.113.7".parse().unwrap();
+        let stranger: IpAddr = "198.51.100.9".parse().unwrap();
+        let network = DebugNetwork {
+            servers: vec![remote],
+            ..DebugNetwork::default()
+        };
+        assert!(network.accepts(remote));
+        assert!(network.accepts("::ffff:203.0.113.7".parse().unwrap()));
+        assert!(!network.accepts(stranger));
+        assert!(!network.accepts(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        // A server on this machine (a forwarded container) calls back from a local address.
+        let local = DebugNetwork {
+            servers: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ..DebugNetwork::default()
+        };
+        assert!(local.accepts(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!local.accepts(stranger));
+        // Configured peers replace the server's addresses.
+        let configured = DebugNetwork {
+            servers: vec![remote],
+            peers: Some("198.51.100.9, 192.0.2.4".into()),
+            ..DebugNetwork::default()
+        };
+        assert!(configured.accepts(stranger));
+        assert!(!configured.accepts(remote));
+    }
+
+    #[test]
+    fn the_listener_binds_one_address() {
+        let configured = DebugNetwork {
+            bind: Some("0.0.0.0".into()),
+            ..DebugNetwork::default()
+        };
+        assert!(configured.bind_address().unwrap().is_unspecified());
+        assert!(
+            DebugNetwork {
+                bind: Some("not an address".into()),
+                ..DebugNetwork::default()
+            }
+            .bind_address()
+            .is_err()
+        );
+        // A loopback callback host is an address of this machine: bound as it is.
+        let local = DebugNetwork {
+            servers: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            callback: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            ..DebugNetwork::default()
+        };
+        assert_eq!(
+            local.bind_address().unwrap(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        // Never every interface by default.
+        let remote = DebugNetwork {
+            servers: vec!["203.0.113.7".parse().unwrap()],
+            ..DebugNetwork::default()
+        };
+        assert!(!remote.bind_address().unwrap().is_unspecified());
     }
 
     #[test]

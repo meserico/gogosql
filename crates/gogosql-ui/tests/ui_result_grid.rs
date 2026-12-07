@@ -183,7 +183,7 @@ fn pending_edits_survive_a_page_change_and_come_back_with_their_page() {
     assert!(h.query_by_label_contains("edited").is_none());
     // The footer still counts the edit waiting for page 1.
     assert!(
-        h.query_by_label_contains("1 pending changes").is_some(),
+        h.query_by_label_contains("1 pending change").is_some(),
         "the pending total includes the other page"
     );
 

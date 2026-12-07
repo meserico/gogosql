@@ -8,8 +8,8 @@ use gogosql_abstractions::{
     MetadataNode, MetadataNodeKind, ObjectDetail, TableDefinition, Value,
 };
 use gogosql_data::information_schema::{
-    ForeignKeyRow, IndexRow, action_of, group_foreign_keys, group_indexes, int,
-    text as opt_text_at, text_or_empty as text_at,
+    ForeignKeyRow, action_of, group_foreign_keys, int, text as opt_text_at,
+    text_or_empty as text_at,
 };
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
@@ -235,18 +235,40 @@ impl SqliteCatalogReader {
         name: &str,
     ) -> GgsResult<Vec<gogosql_abstractions::ForeignKeyDefinition>> {
         let (_, rows) = conn.query(
-            "SELECT id, \"table\", \"from\", \"to\", on_delete, on_update\nFROM pragma_foreign_key_list($p0)\nORDER BY id, seq",
+            "SELECT id, \"table\", \"from\", \"to\", on_delete, on_update, seq\nFROM pragma_foreign_key_list($p0)\nORDER BY id, seq",
             &[param("$p0", name)],
         )?;
+        // `REFERENCES parent` with no column list points at the parent's primary key: SQLite
+        // reports the target as NULL, and the key's columns are the parent's, in key order.
+        let mut parent_keys: Vec<(String, Vec<String>)> = Vec::new();
+        for row in &rows {
+            let parent = text_at(row, 1);
+            if opt_text_at(row, 3).is_none() && !parent_keys.iter().any(|(p, _)| *p == parent) {
+                let (_, keys) = conn.query(
+                    "SELECT name FROM pragma_table_info($p0) WHERE pk > 0 ORDER BY pk",
+                    &[param("$p0", &parent)],
+                )?;
+                parent_keys.push((parent, keys.iter().map(|k| text_at(k, 0)).collect()));
+            }
+        }
         Ok(group_foreign_keys(rows.iter().map(|row| {
             let from = text_at(row, 2);
-            // A key that names no column on the other side points at that table's own key.
-            let to = opt_text_at(row, 3).unwrap_or_else(|| from.clone());
+            let parent = text_at(row, 1);
+            let to = opt_text_at(row, 3).unwrap_or_else(|| {
+                let seq = usize::try_from(int_at(row, 6)).unwrap_or(0);
+                parent_keys
+                    .iter()
+                    .find(|(p, _)| *p == parent)
+                    .and_then(|(_, keys)| keys.get(seq).cloned())
+                    // A parent without a declared key: the engine refuses the key anyway, so
+                    // the column keeps the child's name rather than none.
+                    .unwrap_or_else(|| from.clone())
+            });
             ForeignKeyRow {
                 name: format!("fk_{name}_{}", int_at(row, 0)),
                 column: from,
                 referenced_schema: None,
-                referenced_table: text_at(row, 1),
+                referenced_table: parent,
                 referenced_column: to,
                 on_delete: action_of(opt_text_at(row, 4).as_deref()),
                 on_update: action_of(opt_text_at(row, 5).as_deref()),
@@ -256,21 +278,55 @@ impl SqliteCatalogReader {
 
     /// The table's indexes: only those the schema declares with CREATE INDEX. SQLite also lists
     /// the ones it makes for a UNIQUE column and for the key itself, and neither can be dropped
-    /// on its own.
+    /// on its own. Beside the designer's description (plain columns only), each index keeps the
+    /// statement `sqlite_master` holds for it, so a rebuild can replay a partial, expression or
+    /// collated index as it was.
     fn read_indexes(
         conn: &mut dyn DriverConnection,
         name: &str,
-    ) -> GgsResult<Vec<gogosql_abstractions::IndexDefinition>> {
+    ) -> GgsResult<(
+        Vec<gogosql_abstractions::IndexDefinition>,
+        Vec<gogosql_abstractions::StoredIndex>,
+    )> {
         let (_, rows) = conn.query(
-            "SELECT l.name, l.\"unique\", x.name, x.desc\nFROM pragma_index_list($p0) AS l\nJOIN pragma_index_xinfo(l.name) AS x\nWHERE l.origin = 'c' AND x.key = 1 AND x.name IS NOT NULL\nORDER BY l.name, x.seqno",
+            "SELECT l.name, l.\"unique\", x.name, x.desc, x.coll, l.partial, m.sql\nFROM pragma_index_list($p0) AS l\nJOIN pragma_index_xinfo(l.name) AS x\nJOIN sqlite_master AS m ON m.type = 'index' AND m.name = l.name\nWHERE l.origin = 'c' AND x.key = 1\nORDER BY l.name, x.seqno",
             &[param("$p0", name)],
         )?;
-        Ok(group_indexes(rows.iter().map(|row| IndexRow {
-            index: text_at(row, 0),
-            is_unique: int_at(row, 1) != 0,
-            column: text_at(row, 2),
-            is_descending: int_at(row, 3) != 0,
-        })))
+        let mut indexes: Vec<gogosql_abstractions::IndexDefinition> = Vec::new();
+        let mut stored: Vec<gogosql_abstractions::StoredIndex> = Vec::new();
+        for row in &rows {
+            let index = text_at(row, 0);
+            if stored.last().is_none_or(|s| s.name != index) {
+                indexes.push(gogosql_abstractions::IndexDefinition {
+                    original_name: Some(index.clone()),
+                    name: index.clone(),
+                    is_unique: int_at(row, 1) != 0,
+                    columns: Vec::new(),
+                });
+                stored.push(gogosql_abstractions::StoredIndex {
+                    name: index,
+                    create_sql: text_at(row, 6),
+                    described_exactly: int_at(row, 5) == 0,
+                });
+            }
+            let (Some(definition), Some(statement)) = (indexes.last_mut(), stored.last_mut())
+            else {
+                continue;
+            };
+            let collated = opt_text_at(row, 4).is_some_and(|c| !c.eq_ignore_ascii_case("BINARY"));
+            if collated {
+                statement.described_exactly = false;
+            }
+            match opt_text_at(row, 2) {
+                Some(column) => definition.columns.push(gogosql_abstractions::IndexColumn {
+                    name: column,
+                    is_descending: int_at(row, 3) != 0,
+                }),
+                // An expression has no column name: only the statement says what it is.
+                None => statement.described_exactly = false,
+            }
+        }
+        Ok((indexes, stored))
     }
 }
 
@@ -472,11 +528,13 @@ impl CatalogReader for SqliteCatalogReader {
             .filter_map(|r| Some((opt_text_at(r, 0)?, opt_text_at(r, 1)?)))
             .collect();
         let (_, enforced) = conn.query("PRAGMA foreign_keys", &[])?;
+        let (indexes, stored_indexes) = Self::read_indexes(conn, &node.name)?;
         let dependents = gogosql_abstractions::TableDependents {
             referencing_tables: Vec::new(),
             referencing_definitions: Vec::new(),
             views: gogosql_sql::ddl::dependent_views(&node.name, &views),
             foreign_keys_enforced: enforced.first().map(|r| int_at(r, 0) != 0),
+            indexes: stored_indexes,
         };
         Ok(Some(TableDefinition {
             dependents,
@@ -487,7 +545,7 @@ impl CatalogReader for SqliteCatalogReader {
             name: node.name.clone(),
             schema_name: None,
             columns,
-            indexes: Self::read_indexes(conn, &node.name)?,
+            indexes,
             foreign_keys: Self::read_foreign_keys(conn, &node.name)?,
             // SQLite keeps CHECK and UNIQUE constraints only in the CREATE TABLE statement.
             constraints: gogosql_sql::ddl_reader::read_table_constraints(&created),

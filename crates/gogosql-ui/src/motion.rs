@@ -97,20 +97,8 @@ pub fn fill(ctx: &Context, id: Id, active_now: bool, rest: Color32, active: Colo
     } else if t >= 1.0 {
         active
     } else {
-        lerp(rest, active, t)
+        crate::theme::lerp_color(rest, active, t)
     }
-}
-
-/// Linear blend of two colours, premultiplied channels; `t` is clamped.
-pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_premultiplied(
-        mix(a.r(), b.r()),
-        mix(a.g(), b.g()),
-        mix(a.b(), b.b()),
-        mix(a.a(), b.a()),
-    )
 }
 
 #[cfg(test)]
@@ -160,13 +148,5 @@ mod tests {
         let ctx = Context::default();
         assert!(since(&ctx, 0.05, 0.0, Speed::Gentle) < 1.0);
         assert_eq!(since(&ctx, 1.0, 0.0, Speed::Gentle), 1.0);
-    }
-
-    #[test]
-    fn lerp_ends() {
-        let (a, b) = (Color32::BLACK, Color32::WHITE);
-        assert_eq!(lerp(a, b, 0.0), a);
-        assert_eq!(lerp(a, b, 1.0), b);
-        assert_eq!(lerp(a, b, 5.0), b);
     }
 }

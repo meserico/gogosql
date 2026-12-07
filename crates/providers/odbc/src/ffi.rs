@@ -1,5 +1,6 @@
 //! The two ODBC calls `odbc-api` does not wrap: `SQLStatistics` (a table's indexes) and the
-//! string fields of `SQLColAttribute` (where a result column comes from).
+//! string fields of `SQLColAttribute` (where a result column comes from), and the reading of
+//! every catalogue result set in the system's wide encoding.
 //!
 //! **Adapter** (GoF): both are exposed as safe functions over the handles `odbc-api` already
 //! owns. The text encoding follows the one `odbc-api` is built with ([`text`]): UTF-16 entry
@@ -178,35 +179,61 @@ pub fn statistics(
         return Err(statement_error(&statement, "SQLStatistics"));
     }
     // SAFETY: the statement now has an open result set, which is what a cursor wraps.
-    let mut cursor = unsafe { CursorImpl::new(statement) };
+    let cursor = unsafe { CursorImpl::new(statement) };
+    // NON_UNIQUE, INDEX_NAME, TYPE, ORDINAL_POSITION, COLUMN_NAME, ASC_OR_DESC.
+    let rows = catalogue_rows(cursor, &[4, 6, 7, 8, 9, 10])?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let [non_unique, index_name, kind, ordinal, column, order] =
+                <[Option<String>; 6]>::try_from(row).ok()?;
+            let (index_name, column) = (index_name.unwrap_or_default(), column.unwrap_or_default());
+            let kind = number(&kind).unwrap_or(-1);
+            if kind == i64::from(SQL_TABLE_STAT) || index_name.is_empty() || column.is_empty() {
+                return None;
+            }
+            Some(StatisticsRow {
+                index_name,
+                is_unique: matches!(
+                    non_unique.as_deref().map(str::trim),
+                    Some("0" | "f" | "false" | "FALSE")
+                ),
+                ordinal: number(&ordinal)
+                    .and_then(|n| i16::try_from(n).ok())
+                    .unwrap_or(0),
+                column,
+                is_descending: order.is_some_and(|o| o.trim().eq_ignore_ascii_case("D")),
+            })
+        })
+        .collect())
+}
+
+/// A catalogue field holding a number, as text.
+pub fn number(field: &Option<String>) -> Option<i64> {
+    field.as_deref().and_then(|f| f.trim().parse().ok())
+}
+
+/// The given fields (1-based, ascending, as `SQLGetData` wants them on most drivers) of every
+/// row of a catalogue result set, read in the system's wide encoding: a name in any code page
+/// and of any length comes back whole, where fixed narrow buffers dropped or cut it. `None` is
+/// SQL NULL.
+pub fn catalogue_rows(
+    mut cursor: impl Cursor,
+    columns: &[u16],
+) -> GgsResult<Vec<Vec<Option<String>>>> {
     let mut rows = Vec::new();
     let mut buffer = Vec::new();
-    let mut field = |row: &mut odbc_api::CursorRow<'_>, column: u16| -> GgsResult<String> {
-        buffer.clear();
-        // Through `text`, the one place that knows this system's encoding (narrow on macOS).
-        Ok(
-            if text::fetch(row, column, &mut buffer).map_err(map_error)? {
-                text::decode(&buffer)
-            } else {
-                String::new()
-            },
-        )
-    };
     while let Some(mut row) = cursor.next_row().map_err(map_error)? {
-        let kind = field(&mut row, 7)?.trim().parse::<i16>().unwrap_or(-1);
-        let index_name = field(&mut row, 6)?;
-        let column = field(&mut row, 9)?;
-        if kind == SQL_TABLE_STAT || index_name.is_empty() || column.is_empty() {
-            continue;
+        let mut fields = Vec::with_capacity(columns.len());
+        for &column in columns {
+            buffer.clear();
+            fields.push(
+                text::fetch(&mut row, column, &mut buffer)
+                    .map_err(map_error)?
+                    .then(|| text::decode(&buffer)),
+            );
         }
-        let non_unique = field(&mut row, 4)?;
-        rows.push(StatisticsRow {
-            index_name,
-            is_unique: matches!(non_unique.trim(), "0" | "f" | "false" | "FALSE"),
-            ordinal: field(&mut row, 8)?.trim().parse().unwrap_or(0),
-            column,
-            is_descending: field(&mut row, 10)?.trim().eq_ignore_ascii_case("D"),
-        });
+        rows.push(fields);
     }
     Ok(rows)
 }
@@ -270,8 +297,11 @@ fn numeric_attribute(statement: HStmt, column: u16, field: Desc) -> Option<Len> 
 }
 
 /// The source of each of the `count` columns of the cursor's current result set.
-pub fn column_sources(cursor: &mut impl Cursor, count: u16) -> Vec<ColumnSourceAttributes> {
-    let statement = cursor.as_stmt_ref().as_sys();
+pub fn column_sources(
+    result: &mut impl odbc_api::handles::AsStatementRef,
+    count: u16,
+) -> Vec<ColumnSourceAttributes> {
+    let statement = result.as_stmt_ref().as_sys();
     (1..=count)
         .map(|column| ColumnSourceAttributes {
             catalog: string_attribute(statement, column, Desc::CatalogName),

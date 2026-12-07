@@ -71,6 +71,10 @@ The start screen and the place where sessions are managed.
     object of each designer, ER diagram, query builder, activity monitor and debugger), the
     tab in front, the panel layout and the explorer layout.
 - **Notes:** the active work session cannot be deleted. The first session is called "Default".
+  When the sessions file cannot be read at start (another program holds it), it is never saved
+  over during that run (`GGS-STORE-0002`), so the sessions in it are not lost; a damaged file is
+  set aside as `work-sessions.json.unreadable-<time>`. Bookmarks, scheduled tasks, saved
+  exports and the preferences follow the same rule.
 
 ## Reconnecting a session's connections
 
@@ -90,9 +94,12 @@ Unsaved scripts are never lost, and modified tabs are marked.
     open transactions, designers).
   - Scripts never saved to a file are kept in the app data and come back next time; you decide
     later whether to save them.
-  - On quit, GoGoSql only asks about what cannot come back live: an open transaction, with
-    **Commit and quit** or **Roll back and quit**. The commit or rollback runs in the
-    background; if it fails the quit stops and the error is shown.
+  - On quit, GoGoSql only asks about what cannot come back live: open transactions, pending
+    grid edits and unapplied designer changes, listed by name. With an open transaction the
+    choice is **Commit and quit** or **Roll back and quit** (the other listed changes are
+    discarded either way); without one it is **Discard and quit**. The commit or rollback runs
+    in the background; if it fails the quit stops and the error is shown. Closing the window
+    again while the question is open asks nothing more.
   - Quitting (File > Exit or closing the window) saves the work session and closes the
     connections in the background; the window closes when they are closed, or after 5 seconds
     when a server does not answer.

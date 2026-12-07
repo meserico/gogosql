@@ -31,6 +31,10 @@ impl Document for WelcomeDocument {
         t("Document_Welcome")
     }
 
+    fn hash_title(&self, _h: &mut dyn std::hash::Hasher) {
+        // A fixed localized caption: only the language changes it.
+    }
+
     fn icon(&self) -> &'static str {
         icons::APP
     }

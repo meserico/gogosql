@@ -22,7 +22,7 @@ pub use copy::{COPY_FORMATS, copy_rows_as};
 pub use endpoint::{CatalogueSource, TransferEndpoint};
 pub use format::{
     Batches, DataFormat, DataSink, DataSource, Input, MultiTableDataSink, Output, ReadSeek,
-    TransferContext,
+    TableName, TransferContext,
 };
 pub use formats::{
     CsvDataFormat, ExcelDataFormat, FixedWidthDataFormat, HtmlDataFormat, JsonDataFormat,

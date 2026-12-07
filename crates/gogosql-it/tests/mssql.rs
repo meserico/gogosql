@@ -136,6 +136,13 @@ fn connect_and_query() {
     let r = s.with_connection(|c| c.query("SELECT value FROM sys.configurations", &[]));
     assert!(r.is_err(), "sql_variant read?");
     assert_eq!(rows(&s, "SELECT 42")[0][0].as_deref(), Some("42"));
+    // money beyond 2^53 units keeps every digit (the vendored tiberius decodes it exactly).
+    let r = rows(
+        &s,
+        "SELECT CAST(123456789012345.6789 AS money), CAST(-214748.3648 AS smallmoney)",
+    );
+    assert_eq!(r[0][0].as_deref(), Some("123456789012345.6789"));
+    assert_eq!(r[0][1].as_deref(), Some("-214748.3648"));
 }
 
 #[test]
@@ -159,8 +166,23 @@ fn metadata_tree() {
     assert!(find(&s, "meta", MetadataNodeKind::Table, &opener).is_some());
     assert!(find(&s, "meta_v", MetadataNodeKind::View, &opener).is_some());
     let p = find(&s, "meta_p", MetadataNodeKind::Procedure, &opener).expect("procedure");
-    assert!(find(&s, "meta_f", MetadataNodeKind::Function, &opener).is_some());
+    let f = find(&s, "meta_f", MetadataNodeKind::Function, &opener).expect("function");
     assert!(s.routine_definition(&p).unwrap().is_some());
+    // The function's result (position 0, reported with mode OUT) is its return value, not an
+    // extra OUT parameter.
+    let routine = s
+        .routine_definition(&f)
+        .unwrap()
+        .expect("function definition");
+    let directions: Vec<_> = routine.parameters.iter().map(|p| p.direction).collect();
+    assert_eq!(
+        directions,
+        vec![
+            gogosql_abstractions::RoutineParameterDirection::Return,
+            gogosql_abstractions::RoutineParameterDirection::In
+        ],
+        "{routine:?}"
+    );
     let t = node(&s, "meta");
     let def = s.table_definition(&t).unwrap().unwrap();
     assert_eq!(def.columns.len(), 4);
@@ -318,7 +340,13 @@ END";
         )
         .unwrap();
     let mut protocol = debugger
-        .prepare(conn, "", id, "EXEC [dbo].[ggs_dbg] @n = 3, @total = 0;")
+        .prepare(
+            conn,
+            "",
+            id,
+            "EXEC [dbo].[ggs_dbg] @n = 3, @total = 0;",
+            None,
+        )
         .unwrap();
     let first = protocol.wait_for_target().unwrap();
     assert_eq!(first.line, line_of("SET NOCOUNT ON"));

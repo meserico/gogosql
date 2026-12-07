@@ -33,6 +33,8 @@ const MAX_DECIMAL_SCALE: usize = 28;
 const DECIMAL_PRECISION: i32 = 38;
 /// Rows per row group: large enough for good compression, small enough to hold in memory.
 const ROW_GROUP_ROWS: usize = 65_536;
+/// How often the planning pass over the spool looks at the cancel token.
+const CANCEL_CHECK_ROWS: usize = 4096;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ParquetDataFormat;
@@ -40,6 +42,9 @@ pub struct ParquetDataFormat;
 impl DataFormat for ParquetDataFormat {
     fn id(&self) -> FormatId {
         FormatId("parquet".into())
+    }
+    fn is_text(&self) -> bool {
+        false
     }
     fn display_name_key(&self) -> &'static str {
         "Format_Parquet"
@@ -218,8 +223,22 @@ fn to_timestamp(value: &Value) -> Option<NaiveDateTime> {
 
 fn accepts(storage: Storage, value: &Value) -> bool {
     match storage {
-        Storage::Boolean => to_bool(value).is_some(),
-        Storage::Int64 => to_i64(value).is_some(),
+        // Only values the type holds exactly: 2 is not a boolean, and 1.5 is not an integer,
+        // though the conversions would round them.
+        Storage::Boolean => match value {
+            Value::Int(i) => matches!(i, 0 | 1),
+            Value::UInt(u) => matches!(u, 0 | 1),
+            Value::Float(f) => *f == 0.0 || *f == 1.0,
+            Value::Decimal(d) => d.parse::<f64>().is_ok_and(|f| f == 0.0 || f == 1.0),
+            _ => to_bool(value).is_some(),
+        },
+        Storage::Int64 => match value {
+            Value::Float(f) => f.fract() == 0.0 && to_i64(value).is_some(),
+            Value::Decimal(d) => {
+                d.parse::<f64>().is_ok_and(|f| f.fract() == 0.0) && to_i64(value).is_some()
+            }
+            _ => to_i64(value).is_some(),
+        },
         Storage::Double => to_f64(value).is_some(),
         Storage::Decimal { scale } => to_unscaled(value, scale).is_some(),
         Storage::Timestamp { .. } => to_timestamp(value).is_some(),
@@ -279,7 +298,7 @@ impl ParquetSink {
     /// a decimal column gets the scale its values have, and a column holding a value its type
     /// cannot take — text in an INTEGER column, as SQLite allows — is stored as text rather than
     /// having that value silently written as missing.
-    fn plan(&mut self) -> GgsResult<Vec<Storage>> {
+    fn plan(&mut self, cancel: &CancellationToken) -> GgsResult<Vec<Storage>> {
         let mut plan: Vec<Storage> = self
             .schema
             .columns
@@ -295,7 +314,10 @@ impl ParquetSink {
         let Some(spool) = self.spool.as_mut() else {
             return Ok(plan);
         };
-        for row in spool.read().map_err(spool_error)? {
+        for (index, row) in spool.read().map_err(spool_error)?.enumerate() {
+            if index % CANCEL_CHECK_ROWS == 0 {
+                check(cancel)?;
+            }
             let row = row.map_err(spool_error)?;
             for (storage, value) in plan.iter_mut().zip(&row) {
                 if !value.is_null() && !accepts(*storage, value) {
@@ -306,7 +328,12 @@ impl ParquetSink {
         Ok(plan)
     }
 
-    fn write_file(&mut self, plan: &[Storage], output: &mut Output) -> GgsResult<()> {
+    fn write_file(
+        &mut self,
+        plan: &[Storage],
+        output: &mut Output,
+        cancel: &CancellationToken,
+    ) -> GgsResult<()> {
         let fields = self
             .schema
             .columns
@@ -335,6 +362,7 @@ impl ParquetSink {
         let mut group_rows: Vec<DataRow> = Vec::with_capacity(ROW_GROUP_ROWS.min(1024));
         let mut wrote_group = false;
         loop {
+            check(cancel)?;
             group_rows.clear();
             if let Some(rows) = rows.as_mut() {
                 for row in rows.by_ref().take(ROW_GROUP_ROWS) {
@@ -472,12 +500,12 @@ impl DataSink for ParquetSink {
                 "A Parquet file needs at least one column.",
             ));
         }
-        let plan = self.plan()?;
+        let plan = self.plan(cancel)?;
         let mut output = self
             .output
             .take()
             .ok_or_else(|| invalid_operation("The file was already completed."))?;
-        self.write_file(&plan, &mut output)?;
+        self.write_file(&plan, &mut output, cancel)?;
         self.spool = None;
         output.flush().map_err(io_error)
     }
@@ -541,6 +569,17 @@ impl ChunkReader for SeekableChunks {
         input
             .seek(SeekFrom::Start(start))
             .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+        // The length comes from the file: a damaged or crafted one must not make the reader
+        // allocate more than the file holds.
+        if start
+            .checked_add(length as u64)
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(parquet::errors::ParquetError::EOF(format!(
+                "{length} bytes at {start} go past the end of the file ({} bytes)",
+                self.length
+            )));
+        }
         let mut buffer = vec![0u8; length];
         input
             .read_exact(&mut buffer)
@@ -696,8 +735,14 @@ fn read_typed<T: DataType>(
     let mut values: Vec<T::T> = Vec::new();
     let mut total = 0;
     while total < rows {
-        let (records, _, _) =
-            reader.read_records(rows - total, Some(&mut defs), None, &mut values)?;
+        // In bounded steps, so memory grows with the values actually decoded, never with the
+        // count the file claims.
+        let (records, _, _) = reader.read_records(
+            (rows - total).min(READ_STEP_ROWS),
+            Some(&mut defs),
+            None,
+            &mut values,
+        )?;
         if records == 0 {
             break;
         }
@@ -705,6 +750,9 @@ fn read_typed<T: DataType>(
     }
     Ok(present(&defs, max_def, values, total))
 }
+
+/// The most records asked of a column reader at once.
+const READ_STEP_ROWS: usize = 65_536;
 
 /// Reads one column of a row group as values.
 fn read_column(
@@ -890,7 +938,18 @@ impl ParquetSource {
             .get_row_group(self.next_group)
             .map_err(parquet_error)?;
         self.next_group += 1;
-        let count = usize::try_from(group_reader.metadata().num_rows()).unwrap_or(0);
+        let metadata = group_reader.metadata();
+        let count = usize::try_from(metadata.num_rows()).unwrap_or(0);
+        // The count comes from the file: every column chunk must hold at least that many values
+        // (a flat column has one per row, a missing one included), or the file is damaged.
+        if (0..metadata.num_columns())
+            .any(|i| usize::try_from(metadata.column(i).num_values()).unwrap_or(0) < count)
+        {
+            return Err(invalid_operation(format!(
+                "Row group {} says it has {count} rows, but its columns hold fewer values; the file is damaged.",
+                self.next_group
+            )));
+        }
         // The file stores columns; the pipeline moves rows, so the group is transposed.
         let mut read: Vec<std::vec::IntoIter<Value>> = Vec::with_capacity(columns.len());
         for (index, column) in columns.iter().enumerate() {
@@ -903,7 +962,9 @@ impl ParquetSource {
                     .into_iter(),
             );
         }
-        let rows: Vec<DataRow> = (0..count)
+        // Only the rows every column actually returned: never the count the file claims.
+        let rows_read = read.iter().map(|c| c.len()).min().unwrap_or(0);
+        let rows: Vec<DataRow> = (0..rows_read)
             .map(|_| {
                 read.iter_mut()
                     .map(|c| c.next().unwrap_or(Value::Null))
@@ -943,6 +1004,17 @@ impl DataSource for ParquetSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_values_keep_an_integer_or_boolean_column() {
+        assert!(accepts(Storage::Int64, &Value::Float(2.0)));
+        assert!(!accepts(Storage::Int64, &Value::Float(1.5)));
+        assert!(!accepts(Storage::Int64, &Value::Decimal("1.5".into())));
+        assert!(accepts(Storage::Int64, &Value::Decimal("3.000".into())));
+        assert!(accepts(Storage::Boolean, &Value::Int(1)));
+        assert!(!accepts(Storage::Boolean, &Value::Int(2)));
+        assert!(!accepts(Storage::Boolean, &Value::Float(0.5)));
+    }
 
     #[test]
     fn decimals_scale_and_unscale() {

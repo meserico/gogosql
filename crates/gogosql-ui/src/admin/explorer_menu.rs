@@ -13,7 +13,8 @@ use egui::Ui;
 use gogosql_abstractions::{GgsError, MetadataNode, MetadataNodeKind, ScriptKind};
 use gogosql_data::Session;
 use gogosql_data::admin::{
-    AdminView, DataScript, DropBehaviour, MaintenanceOp, ObjectAdmin, ddl_with_commented_drop,
+    AdminView, CheckRoute, DataScript, DropBehaviour, MaintenanceOp, ObjectAdmin,
+    ddl_with_commented_drop,
 };
 use std::sync::Arc;
 
@@ -417,16 +418,25 @@ fn constraint_entries(
             .input(label.to_string(), initial.to_string(), f)
             .boxed()
     };
-    let check_ok = admin
-        .add_check_constraint(d.as_ref(), node, "c", "1 = 1")
-        .is_some();
-    if entry(
+    let route = admin.check_constraint_route();
+    let (check_ok, check_reason) = match route {
+        CheckRoute::Unavailable(key) => (false, t(key)),
+        _ => (true, unsupported()),
+    };
+    let clicked = entry(
         ui,
         icons::CHECK,
         &t("Admin_AddCheck"),
         check_ok,
-        &unsupported(),
-    ) {
+        &check_reason,
+    );
+    if clicked && route == CheckRoute::TableRebuild {
+        // Added in the table designer, whose Apply rebuilds the table.
+        out.push(AppCommand::OpenTableDesigner {
+            session: session.clone(),
+            node: node.clone(),
+        });
+    } else if clicked {
         let (s, n, a) = (session.clone(), node.clone(), admin.clone());
         let name = format!("ck_{}", node.name);
         out.push(mk(

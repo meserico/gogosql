@@ -100,13 +100,6 @@ pub fn scaled_to_text(value: i128, scale: u8) -> String {
     out
 }
 
-/// Money arrives as a float divided by 10 000 (that is how tiberius decodes it); four decimals
-/// is its own exact scale, so it is written back with exactly those.
-pub fn money_to_text(value: f64) -> String {
-    let scaled = (value * 10_000.0).round() as i128;
-    scaled_to_text(scaled, 4)
-}
-
 fn days_from(start_year: i32, days: i64) -> Option<NaiveDate> {
     NaiveDate::from_ymd_opt(start_year, 1, 1)?.checked_add_signed(Duration::days(days))
 }
@@ -119,20 +112,16 @@ fn time_from_increments(increments: u64, scale: u8) -> Option<NaiveTime> {
         .into()
 }
 
-/// Converts one cell. `column_type` decides between a float and money, which TDS hands over the
-/// same way.
-pub fn to_value(column_type: ColumnType, data: &ColumnData<'_>) -> Value {
+/// Converts one cell; the decoded data alone decides its kind.
+pub fn to_value(data: &ColumnData<'_>) -> Value {
     match data {
         ColumnData::U8(v) => v.map_or(Value::Null, |v| Value::Int(i64::from(v))),
         ColumnData::I16(v) => v.map_or(Value::Null, |v| Value::Int(i64::from(v))),
         ColumnData::I32(v) => v.map_or(Value::Null, |v| Value::Int(i64::from(v))),
         ColumnData::I64(v) => v.map_or(Value::Null, Value::Int),
         ColumnData::F32(v) => v.map_or(Value::Null, |v| Value::Float(f64::from(v))),
-        ColumnData::F64(v) => match (v, column_type) {
-            (None, _) => Value::Null,
-            (Some(v), ColumnType::Money | ColumnType::Money4) => Value::Decimal(money_to_text(*v)),
-            (Some(v), _) => Value::Float(*v),
-        },
+        // Money arrives as an exact scale-4 `Numeric` (patched tiberius), so it needs no case.
+        ColumnData::F64(v) => v.map_or(Value::Null, Value::Float),
         ColumnData::Bit(v) => v.map_or(Value::Null, Value::Bool),
         ColumnData::String(v) => v
             .as_ref()
@@ -288,22 +277,17 @@ mod tests {
     }
 
     #[test]
-    fn money_is_written_with_its_four_decimals() {
-        assert_eq!(money_to_text(12.5), "12.5000");
-        assert_eq!(money_to_text(-0.0001), "-0.0001");
-        // tiberius divides the 64-bit integer by 10 000 as an f64; every integer below 2^53
-        // survives that and the rounding back exactly, which covers money to about 9e11.
-        for raw in [
-            1_i64,
-            123_456_789_012_i64,
-            (1_i64 << 53) - 1,
-            -(1_i64 << 53) + 1,
-        ] {
-            assert_eq!(
-                money_to_text(raw as f64 / 10_000.0),
-                scaled_to_text(i128::from(raw), 4)
-            );
-        }
+    fn money_beyond_two_to_the_53_keeps_every_digit() {
+        // money as patched tiberius hands it over: the raw integer at scale 4.
+        let raw = 1_234_567_890_123_456_789_i64;
+        assert_eq!(
+            to_value(&ColumnData::Numeric(Some(Numeric::new_with_scale(
+                i128::from(raw),
+                4
+            )))),
+            Value::Decimal("123456789012345.6789".into())
+        );
+        assert_eq!(to_value(&ColumnData::F64(None)), Value::Null);
     }
 
     #[test]
@@ -317,30 +301,16 @@ mod tests {
 
     #[test]
     fn cells_convert_to_their_kind() {
+        assert_eq!(to_value(&ColumnData::F64(Some(3.25))), Value::Float(3.25));
         assert_eq!(
-            to_value(ColumnType::Money, &ColumnData::F64(Some(3.25))),
-            Value::Decimal("3.2500".into())
-        );
-        assert_eq!(
-            to_value(ColumnType::Float8, &ColumnData::F64(Some(3.25))),
-            Value::Float(3.25)
-        );
-        assert_eq!(
-            to_value(
-                ColumnType::Numericn,
-                &ColumnData::Numeric(Some(Numeric::new_with_scale(-1250, 2)))
-            ),
+            to_value(&ColumnData::Numeric(Some(Numeric::new_with_scale(
+                -1250, 2
+            )))),
             Value::Decimal("-12.50".into())
         );
         let uuid = uuid::Uuid::nil();
-        assert_eq!(
-            to_value(ColumnType::Guid, &ColumnData::Guid(Some(uuid))),
-            Value::Uuid(uuid)
-        );
-        assert_eq!(
-            to_value(ColumnType::NVarchar, &ColumnData::String(None)),
-            Value::Null
-        );
+        assert_eq!(to_value(&ColumnData::Guid(Some(uuid))), Value::Uuid(uuid));
+        assert_eq!(to_value(&ColumnData::String(None)), Value::Null);
         assert_eq!(value_kind(ColumnType::Decimaln), ValueKind::Decimal);
         assert_eq!(
             value_kind(ColumnType::DatetimeOffsetn),
@@ -355,24 +325,15 @@ mod tests {
             .and_hms_micro_opt(3, 4, 5, 120_000)
             .unwrap();
         let data = dt.into_sql();
-        assert_eq!(to_value(ColumnType::Datetime2, &data), Value::DateTime(dt));
+        assert_eq!(to_value(&data), Value::DateTime(dt));
 
         let tz = FixedOffset::east_opt(2 * 3600).unwrap();
         let dto = chrono::DateTime::<FixedOffset>::from_naive_utc_and_offset(dt, tz);
-        assert_eq!(
-            to_value(ColumnType::DatetimeOffsetn, &dto.into_sql()),
-            Value::DateTimeTz(dto)
-        );
+        assert_eq!(to_value(&dto.into_sql()), Value::DateTimeTz(dto));
 
         let date = NaiveDate::from_ymd_opt(1999, 12, 31).unwrap();
-        assert_eq!(
-            to_value(ColumnType::Daten, &date.into_sql()),
-            Value::Date(date)
-        );
+        assert_eq!(to_value(&date.into_sql()), Value::Date(date));
         let time = NaiveTime::from_hms_opt(23, 59, 1).unwrap();
-        assert_eq!(
-            to_value(ColumnType::Timen, &time.into_sql()),
-            Value::Time(time)
-        );
+        assert_eq!(to_value(&time.into_sql()), Value::Time(time));
     }
 }

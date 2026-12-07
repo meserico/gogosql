@@ -33,6 +33,23 @@ class ProviderFiles(unittest.TestCase):
     def test_file_only_provider_has_no_server(self):
         self.assertEqual(select("crates/providers/sqlite/src/lib.rs"), {})
 
+    def test_gated_provider_file_also_selects_its_old_server_engine(self):
+        self.assertEqual(select("crates/providers/postgresql/src/catalog.rs"),
+                         {"postgres": {"metadata", "schema_compare", "admin"},
+                          "postgres96": set(it_areas.EVERY_AREA)})
+        self.assertEqual(set(select("crates/providers/postgresql/src/scripter.rs")),
+                         {"postgres", "postgres96"})
+        # Other provider files leave the older server alone.
+        self.assertEqual(set(select("crates/providers/postgresql/src/driver.rs")), {"postgres"})
+
+    def test_old_server_test_file_selects_its_engine(self):
+        self.assertEqual(select("crates/gogosql-it/tests/postgres96.rs"),
+                         {"postgres96": set(it_areas.EVERY_AREA)})
+
+    def test_shared_files_leave_old_server_engines_alone(self):
+        self.assertNotIn("postgres96", select("Cargo.lock", "crates/gogosql-data/src/session.rs"))
+        self.assertEqual(it_areas.ui_tests("postgres96", None), {})
+
     def test_provider_file_with_no_live_effect_selects_nothing(self):
         self.assertEqual(select("crates/providers/postgresql/src/listener.rs"), {})
 
@@ -85,16 +102,46 @@ class TestNames(unittest.TestCase):
         self.assertEqual(it_areas.tests_for(names, {"cursor"}), ["cursor_load_more", "odd_one"])
 
     def test_every_live_test_has_an_area_and_an_engine(self):
-        known = set(it_areas.ENGINES) | set(it_areas.SHARED_TEST_FILES)
+        known = set(it_areas.ALL_ENGINES) | set(it_areas.SHARED_TEST_FILES)
         for path in sorted(TESTS.glob("*.rs")):
             names = it_areas.test_names(path)
-            if not names:
+            if not names or path.stem in it_areas.CROSS_ENGINE_TEST_FILES:
                 continue
             self.assertIn(path.stem, known, f"{path.name} has live tests no engine runs")
             prefixes = tuple(it_areas.SHARED_TEST_FILES.get(path.stem, {}).values()) or ("",)
             for name in names:
                 self.assertIsNotNone(it_areas.area_of(name), f"{path.name}: {name} has no area")
                 self.assertTrue(name.startswith(prefixes), f"{path.name}: {name} names no engine")
+
+    def test_every_cross_engine_test_names_its_servers_and_area(self):
+        for stem in it_areas.CROSS_ENGINE_TEST_FILES:
+            names = it_areas.test_names(TESTS / f"{stem}.rs")
+            self.assertTrue(names, f"{stem}.rs has no live tests")
+            for name in names:
+                self.assertIsNotNone(it_areas.area_of(name), f"{stem}.rs: {name} has no area")
+                self.assertTrue(it_areas.cross_engines(name), f"{stem}.rs: {name} names no server")
+
+    def test_cross_engines_read_from_the_name(self):
+        self.assertEqual(it_areas.cross_engines("transfer_oracle_to_postgres_types"),
+                         ["oracle", "postgres"])
+        self.assertEqual(it_areas.cross_engines("transfer_postgres_to_sqlite"), ["postgres"])
+        self.assertEqual(it_areas.cross_engines("transfer_sqlite_to_duckdb"), [])
+        self.assertIsNone(it_areas.cross_engines("export_import_roundtrip"))
+
+    def test_cross_engine_tests_need_all_their_servers_and_the_area(self):
+        groups = it_areas.cross_engine_tests("transfer_engines", ["postgres"], None)
+        self.assertIn(("postgres",), groups)
+        self.assertNotIn(("oracle", "postgres"), groups)
+        both = it_areas.cross_engine_tests("transfer_engines", ["oracle", "postgres"],
+                                           {"oracle": {"transfer"}, "postgres": {"cursor"}})
+        self.assertIn(("oracle", "postgres"), both)
+        none = it_areas.cross_engine_tests("transfer_engines", ["oracle", "postgres"],
+                                           {"oracle": {"cursor"}, "postgres": {"cursor"}})
+        self.assertEqual(none, {})
+
+    def test_cross_engine_file_selects_transfer(self):
+        self.assertEqual(select("crates/gogosql-it/tests/transfer_engines.rs"),
+                         {e: {"transfer"} for e in it_areas.ENGINES})
 
     def test_every_live_interface_test_has_its_area_and_an_engine(self):
         prefixes = tuple(it_areas.UI_ENGINE_PREFIX.values())

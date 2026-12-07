@@ -48,7 +48,9 @@ Each editor can switch off auto-commit, so changes stay in an open transaction u
 - **Where:** "Auto-commit" check box in the editor header, with Commit and Rollback buttons.
 - **How:** clear "Auto-commit"; run your statements; press Commit or Rollback.
 - **Notes:** grid changes cannot be saved while the transaction is pending: commit or roll back
-  first.
+  first. Stop interrupts a Commit or Rollback that waits on the server. When the connection was
+  lost with the transaction open, Commit says the server rolled it back (`GGS-TX-0002`) and the
+  next command reconnects.
 
 ## Run options: stop on error, commit every N
 
@@ -219,6 +221,8 @@ Every statement that ran is recorded and searchable.
 - **Where:** View > Query History.
 - **How:** search by statement, connection or error; open an entry in a new editor; "Remove from
   history"; "Clear history" (asks first).
+- **Limits:** the newest 5000 statements, and at most 32 MB of text in all (the oldest go
+  first). A statement longer than 64 KB is kept cut, ending with `/* … truncated */`.
 
 ## Query with its own connection
 
@@ -255,6 +259,8 @@ Listen to PostgreSQL notification channels and send notifications.
   and Payload; filter by channel or payload; Notify sends one; Stop listening (UNLISTEN).
 - **Engines:** PostgreSQL.
 - **Notes:** listening uses a connection of its own, so the session stays free for queries.
+  The newest 10,000 notifications are kept; older ones are discarded and counted beside
+  **Clear**.
 
 ## Client statistics
 

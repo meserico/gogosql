@@ -745,8 +745,11 @@ fn the_timeout_interrupts_a_long_query() {
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(30));
     match outcome {
-        Err(GgsError::Database { message, .. }) => {
-            assert!(message.contains("1 seconds"), "{message}")
+        // The coded timeout error of every driver (`errors::command_timed_out`).
+        Err(GgsError::Detailed(d)) => {
+            assert_eq!(d.code.as_deref(), Some("GGS-SES-0007"));
+            assert_eq!(d.sql_state.as_deref(), Some("57014"));
+            assert_eq!(d.message_arguments, vec!["1".to_string()]);
         }
         other => panic!("expected a timeout, got {other:?}"),
     }
@@ -1596,4 +1599,131 @@ fn a_column_comment_is_set_read_back_and_removed() {
         run(&mut conn, statement);
     }
     assert_eq!(read(&mut conn).columns[1].comment, None);
+}
+
+// ---- audit cycle 3 -----------------------------------------------------------------------------
+
+#[test]
+fn a_rebuild_replays_expression_and_quoted_indexes() {
+    let mut conn = DuckDbConnection::open_in_memory().unwrap();
+    run_all(
+        &mut conn,
+        &[
+            "CREATE TABLE people (id INTEGER, email VARCHAR, n INTEGER)",
+            "CREATE INDEX ix_lower ON people (lower(email))",
+            "CREATE INDEX \"ix\"\"q\" ON people (\"id\")",
+            "INSERT INTO people VALUES (1, 'A', 1)",
+        ],
+    );
+    let dialect = DuckDbDialect::instance();
+    let original = load(&mut conn, "people");
+    let names: Vec<&str> = original.indexes.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(names, ["ix\"q", "ix_lower"]);
+    assert_eq!(original.indexes[0].columns[0].name, "id");
+    let script =
+        dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), &original, &add_unique(&original, "n"));
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    assert_eq!(
+        conn.query_strings(
+            "SELECT index_name FROM duckdb_indexes() WHERE table_name = 'people' ORDER BY 1",
+            &[]
+        )
+        .unwrap(),
+        ["ix\"q", "ix_lower"]
+    );
+}
+
+#[test]
+fn index_columns_read_a_doubled_quote_inside_a_name() {
+    let columns = catalog::index_columns("CREATE INDEX ix ON t (\"a\"\"b\" DESC, c)").unwrap();
+    assert_eq!(columns[0].name, "a\"b");
+    assert!(columns[0].is_descending);
+    assert_eq!(columns[1].name, "c");
+}
+
+#[test]
+fn a_failing_statement_keeps_the_results_before_it() {
+    let mut conn = DuckDbConnection::open_in_memory().unwrap();
+    run(&mut conn, "CREATE TABLE t (a INTEGER)");
+    let mut results = Vec::new();
+    let outcome = conn.run_streaming(
+        "INSERT INTO t VALUES (1), (2); SELECT no_such_column FROM t",
+        &[],
+        &CommandOptions::default(),
+        &CancellationToken::none(),
+        &mut |r| results.push(r),
+        &mut |_| {},
+    );
+    assert!(outcome.is_err());
+    assert!(
+        matches!(results.as_slice(), [DriverResult::Affected(2)]),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn a_streamed_write_still_reports_its_count() {
+    let mut conn = DuckDbConnection::open_in_memory().unwrap();
+    run(&mut conn, "CREATE TABLE t (a INTEGER)");
+    let mut seen = Vec::new();
+    conn.stream_rows(
+        "INSERT INTO t VALUES (1), (2), (3)",
+        &[],
+        &CommandOptions::default(),
+        100,
+        &CancellationToken::none(),
+        &mut |columns, rows| {
+            seen.push((columns.len(), rows.len()));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(seen, [(0, 0)]);
+    assert_eq!(
+        conn.query_strings("SELECT count(*) FROM t", &[]).unwrap(),
+        ["3"]
+    );
+}
+
+/// The process's peak resident memory, in kilobytes (Linux only).
+#[cfg(target_os = "linux")]
+fn peak_resident_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("VmHWM:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn stream_rows_does_not_materialize_the_result() {
+    let mut conn = DuckDbConnection::open_in_memory().unwrap();
+    run(&mut conn, "SET threads = 1");
+    let before = peak_resident_kb();
+    let mut batches = 0;
+    // Materialized, this result is well over half a gigabyte; streamed, the first batch comes
+    // back after a few chunks and the read stops there.
+    let outcome = conn.stream_rows(
+        "SELECT i, repeat('x', 200) || i::VARCHAR AS s FROM range(3000000) t(i)",
+        &[],
+        &CommandOptions::default(),
+        1000,
+        &CancellationToken::none(),
+        &mut |_, rows| {
+            batches += 1;
+            assert_eq!(rows.len(), 1000);
+            Err(GgsError::other("enough"))
+        },
+    );
+    assert!(outcome.is_err());
+    assert_eq!(batches, 1);
+    let grown_mb = (peak_resident_kb() - before) / 1024;
+    assert!(grown_mb < 150, "peak memory grew by {grown_mb} MB");
 }

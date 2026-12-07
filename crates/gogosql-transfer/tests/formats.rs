@@ -5,7 +5,8 @@ mod common;
 
 use common::TestDialect;
 use gogosql_abstractions::{
-    CancellationToken, DataColumn, DataRow, DataSchema, FormatOptions, Value, ValueKind,
+    CancellationToken, DataColumn, DataRow, DataSchema, ExportSource, FormatOptions, Value,
+    ValueKind,
 };
 use gogosql_transfer::formats::{csv, fixed_width, json, sql_insert};
 use gogosql_transfer::text::format_value;
@@ -705,7 +706,7 @@ fn sheet_names_are_made_valid_and_unique_in_a_workbook() {
             )
             .unwrap();
         for name in ["a/b", "A_B", "x".repeat(40).as_str()] {
-            sink.begin_table(name, &text_schema(&["c"]), &cancel)
+            sink.begin_table(TableName::display(name), &text_schema(&["c"]), &cancel)
                 .unwrap();
             sink.write(&[texts(&[Some("v")])], &cancel).unwrap();
             sink.end_table(&cancel).unwrap();
@@ -878,4 +879,41 @@ fn a_spreadsheet_read_with_a_row_limit_stops_after_those_rows() {
         assert_eq!(rows.len(), 5, "{}", format.extensions()[0]);
         assert_eq!(shown(&rows[4][0]), "r4");
     }
+}
+
+#[test]
+fn a_multi_table_script_keeps_dots_inside_each_tables_own_name() {
+    let format = SqlInsertDataFormat;
+    let cancel = CancellationToken::new();
+    let file = TempFile::new(&format);
+    {
+        let mut sink = format
+            .create_multi_table_sink(
+                Box::new(File::create(&file.0).unwrap()),
+                &format.create_options(),
+                &context(),
+            )
+            .unwrap();
+        let sales = ExportSource::Table {
+            qualified_name: "\"dbo\".\"sales.2024\"".into(),
+            display_name: "dbo.sales.2024".into(),
+        };
+        let query = ExportSource::Query {
+            sql: "SELECT 1".into(),
+            display_name: "a.b".into(),
+        };
+        for source in [&sales, &query] {
+            sink.begin_table(TableName::of(source), &text_schema(&["c"]), &cancel)
+                .unwrap();
+            sink.write(&[texts(&[Some("v")])], &cancel).unwrap();
+            sink.end_table(&cancel).unwrap();
+        }
+        sink.complete(&cancel).unwrap();
+    }
+    let text = std::fs::read_to_string(&file.0).unwrap();
+    assert!(
+        text.contains("INSERT INTO \"dbo\".\"sales.2024\" (\"c\")"),
+        "{text}"
+    );
+    assert!(text.contains("INSERT INTO \"a.b\" (\"c\")"), "{text}");
 }

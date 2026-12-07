@@ -5,11 +5,15 @@
 //! command) or `error code u16` (a reply, flag 0x80). Object, reference type, method and field
 //! ids have the sizes the VM answers to `IDSizes`; frame ids too.
 
-use gogosql_abstractions::{GgsError, GgsResult};
+use crate::errors::debugger_protocol;
+use gogosql_abstractions::GgsResult;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 
 pub const HANDSHAKE: &[u8] = b"JDWP-Handshake";
+
+/// The most event packets queued while a command waits for its reply.
+pub const MAX_QUEUED_EVENTS: usize = 1024;
 
 /// Command sets and commands used here.
 pub mod cmd {
@@ -192,8 +196,8 @@ pub struct In<'a> {
     sizes: IdSizes,
 }
 
-fn short() -> GgsError {
-    GgsError::other("JDWP: packet too short")
+fn short() -> gogosql_abstractions::GgsError {
+    debugger_protocol("packet too short")
 }
 
 impl<'a> In<'a> {
@@ -287,7 +291,9 @@ pub fn parse_events(body: &[u8], sizes: IdSizes) -> GgsResult<(u8, Vec<Event>)> 
     let mut r = In::new(body, sizes);
     let policy = r.u8()?;
     let n = r.count()?;
-    let mut events = Vec::with_capacity(n);
+    // The count comes from the wire: the list grows with the events actually read, so a
+    // garbage count cannot ask for gigabytes up front (an allocation failure aborts the app).
+    let mut events = Vec::new();
     for _ in 0..n {
         let k = r.u8()?;
         let request = r.i32()?;
@@ -353,7 +359,7 @@ pub fn read_packet(stream: &mut impl Read) -> GgsResult<Packet> {
     let mut head = [0u8; 9];
     stream
         .read_exact(&mut head)
-        .map_err(|e| GgsError::other(format!("JDWP: connection lost ({e})")))?;
+        .map_err(|e| debugger_protocol(format!("connection lost ({e})")))?;
     let len = u32::from_be_bytes(head[0..4].try_into().unwrap()) as usize;
     let id = u32::from_be_bytes(head[4..8].try_into().unwrap());
     let body = len.checked_sub(9).ok_or_else(short)?;
@@ -363,9 +369,9 @@ pub fn read_packet(stream: &mut impl Read) -> GgsResult<Packet> {
     stream
         .take(body as u64)
         .read_to_end(&mut rest)
-        .map_err(|e| GgsError::other(format!("JDWP: connection lost ({e})")))?;
+        .map_err(|e| debugger_protocol(format!("connection lost ({e})")))?;
     if rest.len() != body {
-        return Err(GgsError::other("JDWP: connection lost (truncated packet)"));
+        return Err(debugger_protocol("connection lost (truncated packet)"));
     }
     Ok(Packet {
         id,
@@ -386,12 +392,12 @@ pub struct Client<S: Read + Write> {
 impl<S: Read + Write> Client<S> {
     /// Exchanges the handshake and reads the id sizes.
     pub fn open(mut stream: S) -> GgsResult<Self> {
-        let io = |e: std::io::Error| GgsError::other(format!("JDWP handshake: {e}"));
+        let io = |e: std::io::Error| debugger_protocol(format!("handshake: {e}"));
         stream.write_all(HANDSHAKE).map_err(io)?;
         let mut answer = [0u8; 14];
         stream.read_exact(&mut answer).map_err(io)?;
         if answer != HANDSHAKE {
-            return Err(GgsError::other("JDWP: bad handshake"));
+            return Err(debugger_protocol("bad handshake"));
         }
         let mut client = Self {
             stream,
@@ -401,7 +407,14 @@ impl<S: Read + Write> Client<S> {
         };
         let reply = client.command(cmd::VM, cmd::VM_ID_SIZES, &[])?;
         let mut r = In::new(&reply, client.sizes);
-        let mut n = || r.count();
+        // The sizes come from the peer: an id is at most 8 bytes (`Id` is a `u64`), so anything
+        // else would overflow the id readers and writers.
+        let mut n = || {
+            r.count().and_then(|size| match size {
+                1..=8 => Ok(size),
+                _ => Err(debugger_protocol(format!("unsupported id size {size}"))),
+            })
+        };
         client.sizes = IdSizes {
             field: n()?,
             method: n()?,
@@ -422,7 +435,7 @@ impl<S: Read + Write> Client<S> {
         self.next_id += 1;
         self.stream
             .write_all(&command_packet(id, set, command, body))
-            .map_err(|e| GgsError::other(format!("JDWP: {e}")))?;
+            .map_err(debugger_protocol)?;
         loop {
             let packet = read_packet(&mut self.stream)?;
             if packet.is_reply() && packet.id == id {
@@ -431,14 +444,18 @@ impl<S: Read + Write> Client<S> {
                     None => return Err(short()),
                 };
                 if code != 0 {
-                    return Err(GgsError::other(format!(
-                        "JDWP error {code} ({})",
+                    return Err(debugger_protocol(format!(
+                        "error {code} ({})",
                         error_name(code)
                     )));
                 }
                 return Ok(data.to_vec());
             }
             if !packet.is_reply() {
+                // A peer flooding events before it replies must not grow memory without bound.
+                if self.events.len() >= MAX_QUEUED_EVENTS {
+                    return Err(debugger_protocol("too many events before a reply"));
+                }
                 self.events.push_back(packet.rest);
             }
         }
@@ -727,6 +744,65 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    fn packet(id: u32, flags: u8, rest: &[u8]) -> Vec<u8> {
+        let mut out = ((rest.len() + 9) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&id.to_be_bytes());
+        out.push(flags);
+        out.extend_from_slice(rest);
+        out
+    }
+
+    #[test]
+    fn a_huge_event_count_with_a_short_body_is_an_error_not_an_abort() {
+        // policy, then a count of i32::MAX and nothing else.
+        let body = [0u8, 0x7F, 0xFF, 0xFF, 0xFF];
+        assert!(parse_events(&body, SIZES).is_err());
+    }
+
+    #[test]
+    fn id_sizes_above_eight_are_refused() {
+        let mut bytes = HANDSHAKE.to_vec();
+        let mut sizes = Vec::new();
+        for size in [4i32, 4, 9, 4, 8] {
+            sizes.extend_from_slice(&size.to_be_bytes());
+        }
+        let mut reply = vec![0, 0];
+        reply.extend_from_slice(&sizes);
+        bytes.extend(packet(1, 0x80, &reply));
+        assert!(Client::open(Replay(std::io::Cursor::new(bytes))).is_err());
+    }
+
+    #[test]
+    fn id_sizes_of_zero_are_refused() {
+        let mut bytes = HANDSHAKE.to_vec();
+        let mut reply = vec![0, 0];
+        for size in [0i32, 4, 4, 4, 8] {
+            reply.extend_from_slice(&size.to_be_bytes());
+        }
+        bytes.extend(packet(1, 0x80, &reply));
+        assert!(Client::open(Replay(std::io::Cursor::new(bytes))).is_err());
+    }
+
+    #[test]
+    fn a_flood_of_events_before_the_reply_is_refused() {
+        let mut bytes = Vec::new();
+        for _ in 0..=MAX_QUEUED_EVENTS {
+            bytes.extend(packet(
+                7,
+                0,
+                &[cmd::EVENT, cmd::EVENT_COMPOSITE, 0, 0, 0, 0, 0],
+            ));
+        }
+        bytes.extend(packet(1, 0x80, &[0, 0]));
+        let mut client = Client {
+            stream: Replay(std::io::Cursor::new(bytes)),
+            next_id: 1,
+            sizes: SIZES,
+            events: VecDeque::new(),
+        };
+        assert!(client.command(1, 1, &[]).is_err());
     }
 
     #[test]

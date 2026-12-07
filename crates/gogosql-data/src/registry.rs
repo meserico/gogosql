@@ -1,7 +1,7 @@
 //! The engines the application knows, registered explicitly at start-up.
 
 use crate::provider::DatabaseProvider;
-use gogosql_abstractions::{GgsError, GgsResult, ProviderId};
+use gogosql_abstractions::{GgsResult, ProviderId};
 use std::sync::Arc;
 
 pub struct ProviderRegistry {
@@ -20,6 +20,6 @@ impl ProviderRegistry {
     }
     pub fn get_required(&self, id: &ProviderId) -> GgsResult<Arc<dyn DatabaseProvider>> {
         self.find(id)
-            .ok_or_else(|| GgsError::other(format!("No provider is registered for '{id}'.")))
+            .ok_or_else(|| crate::errors::no_provider(id.as_str()))
     }
 }
