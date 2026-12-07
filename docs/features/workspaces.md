@@ -89,6 +89,11 @@ The start screen and the place where sessions are managed.
   **Reconnect all**, **Reconnect selected** (tick the ones you want) or **Don't connect**.
   **Remember my answer** stores the choice in the preference above; a remembered answer is all
   or none, so **Reconnect selected** is disabled while the box is ticked.
+- A restored SQL editor only ever takes the connection it was saved with: whichever connection
+  answers first, an editor waiting for another one stays unconnected until its own opens, so a
+  script written for one server never lands on another.
+- Reopen closed tab (Ctrl+Shift+T) on a tab whose connection was deleted shows "The tab cannot
+  be reopened" (a SQL editor still reopens, unconnected).
 
 ## Unsaved work
 
@@ -100,12 +105,18 @@ Unsaved scripts are never lost, and modified tabs are marked.
     open transactions, designers).
   - Scripts never saved to a file are kept in the app data and come back next time; you decide
     later whether to save them.
-  - On quit, GoGoSql only asks about what cannot come back live: open transactions, pending
-    grid edits and unapplied designer changes, listed by name. With an open transaction the
-    choice is **Commit and quit** or **Roll back and quit** (the other listed changes are
-    discarded either way); without one it is **Discard and quit**. The commit or rollback runs
-    in the background; if it fails the quit stops and the error is shown. Closing the window
-    again while the question is open asks nothing more.
+  - On quit, GoGoSql only asks about what cannot come back live: open transactions, result
+    grid edits never applied to the database, and unapplied designer changes, listed by name.
+    Data editor edits not yet applied travel with the work session and come back with the tab,
+    so they are not asked about.
+  - Result grid edits are not a transaction, so they are asked about first and never
+    "committed": **Review edits** stops the quit and brings the first edited tab to the front,
+    where the grid's Apply and Revert decide; **Discard edits and quit** forgets them and quits
+    (**Discard edits and continue** when a transaction is open too, which is asked about next).
+  - With an open transaction the choice is **Commit and quit** or **Roll back and quit** (the
+    other listed changes are discarded either way); without one it is **Discard and quit**. The
+    commit or rollback runs in the background; if it fails the quit stops and the error is
+    shown. Closing the window again while the question is open asks nothing more.
   - Quitting (File > Exit or closing the window) saves the work session and closes the
     connections in the background; the window closes when they are closed, or after 5 seconds
     when a server does not answer.

@@ -30,7 +30,11 @@ confirm; transfers and comparisons run in the background with a live log.
     fails, also copy the file's text to the clipboard (offered only for one file in a text
     format, not for a workbook, Parquet, a script or an archive; read in the background; a file
     over 32 MB is not copied and the task reports why).
-  - The Summary page lists everything before you press Export.
+  - The Summary page lists everything before you press Export. Repeating an export whose format
+    is no longer offered (a plugin's, removed since) names it in the summary ("… is no longer
+    available: choose a format") instead of using another one.
+  - The object list lays out only the rows on screen, so a catalogue of tens of thousands of
+    tables scrolls as freely as a short one.
 - **Notes:** rows are read from the server and written in batches on every engine, so a large
   table is never held in memory whole. A file already there is replaced only once the new one is complete. File names for
   several objects never use a name Windows reserves for a device (`CON`, `NUL`, `COM1`…): such a
@@ -38,20 +42,30 @@ confirm; transfers and comparisons run in the background with a live log.
   script of a table inserts into its schema-qualified name, also when several tables go into one
   script; a dot inside a table's own name stays part of it. A script with Structure and data on SQL
   Server switches `IDENTITY_INSERT` on and off around the rows of a table with an identity
-  column. Fixed-width widths are kept between 1 and 65535; columns past the declared widths are
-  measured from the data (the rows wait in a temporary file, not in memory), and more widths
-  than columns is refused. Formula protection in CSV also covers values starting with a tab or
-  a carriage return. Parquet keeps an integer or boolean column only when every value fits it
-  exactly (1.5 or 2 turn the column to text rather than being rounded), and a Parquet export can
-  be cancelled while the file is being written.
+  column. Fixed-width widths are whole numbers kept between 1 and 65535 (a width that is not a
+  number, such as `1O`, is refused and named); columns past the declared widths are measured
+  from the data (the rows wait in a temporary file, not in memory) and are bounded the same way,
+  longer values being cut, and more widths than columns is refused. CSV and fixed-width text
+  are written in the chosen Encoding (utf-8, utf-8-bom, latin1); a character Latin-1 cannot
+  hold stops the export with an error naming it rather than becoming `?`. Formula protection in
+  CSV also covers values starting with a tab or a carriage return. Excel cells hold numbers,
+  booleans, dates and times as such; a date Excel cannot hold (before 1900 or after 9999, such
+  as the `0001-01-01` placeholder) is written as its ISO text. A table named `History`, a name
+  Excel reserves, gets the sheet `History (2)`. LibreOffice Calc cells are typed the same way
+  (numbers, dates, times, booleans; a number with more than 15 significant digits stays text).
+  Parquet keeps an integer or boolean column only when every value fits it exactly (1.5 or 2
+  turn the column to text rather than being rounded); a timestamp with a time zone is stored
+  as its instant in UTC and read back as a timestamp with an offset, so importing it into a
+  `timestamptz` column gives the same instant whatever the session's time zone. A Parquet export
+  can be cancelled while the file is being written.
 
 ## Repeatable exports and export history
 
 ![Recent exports](../screenshots/19-export-history.png)
 
 - **Where:** last step of the export wizard > Save as repeatable task; Tools > Recent exports….
-- **How:** a saved export keeps its choices under a name, to run again by hand or from a
-  scheduled task (see [Administration](administration.md)). Recent exports lists the exports that
+- **How:** a saved export keeps its choices under a name (written in the background), to run
+  again by hand or from a scheduled task (see [Administration](administration.md)). Recent exports lists the exports that
   ran, newest first; Repeat opens the wizard on its summary with the same choices. When the
   export's connection is saved but not open, Repeat opens it the usual way (asking for the
   password of an **Ask every time** connection, without opening an editor) and the wizard
@@ -66,22 +80,37 @@ confirm; transfers and comparisons run in the background with a live log.
 - **How:**
   - Read from CSV, Excel, LibreOffice Calc, JSON, XML, Parquet or fixed-width text, with a
     preview; the preview of an Excel or Calc sheet reads only its first rows, not the whole
-    sheet.
+    sheet, and the preview of a JSON or XML file collects column names from the rows it reads
+    only. CSV and fixed-width text are read in the chosen Encoding; a line that is not valid
+    UTF-8 stops the read with an error naming the line and suggesting the latin1 encoding,
+    instead of storing replacement characters.
   - Destination: an existing table, or a new table shaped after the file, with column types
-    proposed from the data and an editable CREATE TABLE (Regenerate rebuilds it).
+    proposed from the data and an editable CREATE TABLE (Regenerate rebuilds it). The types are
+    proposed from up to 10,000 rows read in the background with the preview (20 of them are
+    shown), so a value that first appears further down still decides the type. Timestamps with
+    an offset propose the engine's zoned type (`timestamptz`, `datetimeoffset`,
+    `TIMESTAMP WITH TIME ZONE`).
   - Column mapping from file columns to table columns.
   - Existing rows: add the rows, or replace every row in the table (asks first; stronger warning
     on production).
   - Update if exists (upsert): choose key columns; rows whose key exists are updated.
   - If a row is rejected: stop at the first failing row, or skip failing rows and report them,
     optionally writing them with the reason to a rejected rows CSV (row number, reason, then the
-    mapped file columns, in mapping order). The file is written as rows are skipped; the result
-    keeps the first 1000 reasons and counts the rest. A failure to write the file never hides
-    the import's own error.
+    mapped file columns, in mapping order). Choosing to skip proposes a name next to the source
+    that no file holds yet (`orders_rejected.csv`, then `orders_rejected_2.csv`…), and the Summary
+    shows it. The file is always a new one: an existing file is refused with "already exists and
+    was left untouched", unless it was chosen with Browse…, whose dialog asks before replacing
+    it; the file being imported is never accepted. An empty file is removed at the end only when
+    the import created it. The file is written as rows are skipped; the result keeps the first
+    1000 reasons and counts the rest. A failure to write the file never hides the import's own
+    error.
   - During the import: disable constraint checks, indexes (rebuilt afterwards) or triggers, where
     the engine allows it. Checks that can fail at once (no upsert on the engine, replacing every
-    row while skipping bad ones without savepoints) run before anything is disabled; once
-    something is, it is switched back on however the import ends, cancelled or failed.
+    row while skipping bad ones without savepoints) run before the new table is created and
+    before anything is disabled; once something is, it is switched back on however the import
+    ends, cancelled or failed. A new table the import created is dropped again when the import
+    fails or is cancelled. Each value is converted for the type of its own target column, found
+    by its exact name first (`ID` and `id` may be two columns).
   - Files are read as a stream: JSON, XML and Parquet hold one record or one row group at a time,
     and the type sample is read once and reused by the import. A Parquet file whose row count
     does not match its columns is refused as damaged. A LibreOffice Calc sheet keeps long runs of
@@ -91,8 +120,10 @@ confirm; transfers and comparisons run in the background with a live log.
     dots included (`sales.2024.csv` gives `sales.2024`).
 - **Notes:** Save definition… stores every choice in a `.ggsimport` file (key columns for
   update if exists, the rejected rows file, what is disabled during the import and the edited
-  CREATE TABLE included), and so does the import history; Tools > Open import
-  definition… and Tools > Recent imports… run an import again.
+  CREATE TABLE included), written in the background, and so does the import history; Tools >
+  Open import definition… and Tools > Recent imports… run an import again. Whether the file of
+  a restored import is still there is asked in the background; when it is gone the wizard opens
+  on its first step. A restored import never replaces an existing rejected rows file.
 
 ## Transfer data between databases
 
@@ -107,7 +138,7 @@ Copies tables from one connection to another, of the same engine or a different 
   - Mapping of tables and columns, with names and types translated for the target engine (all
     editable); the DDL to run on the target is shown.
   - Target table: Create, Append, Empty first, or Drop and create (which also works when the
-    table is not there yet).
+    table is not there yet, on every engine: through ODBC the table is looked for first).
   - Source filter (WHERE), Commit every N rows, Disable foreign-key checks while loading, and
     Update rows whose key exists (upsert).
   - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
@@ -121,11 +152,12 @@ Copies tables from one connection to another, of the same engine or a different 
     (`IDENTITY_INSERT` is switched on for the copy).
   - Type translation reads a type as its source engine means it: an Oracle `DATE` holds a time
     and becomes a timestamp, and a SQL Server `timestamp` (`rowversion`) is binary. It keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
-    time, maps unsigned 64-bit integers to `NUMERIC(20, 0)`, a MySQL `BIT(n)` wider than one bit
+    time, maps unsigned 64-bit integers to `NUMERIC(20, 0)` (DuckDB `UBIGINT` included) and DuckDB `HUGEINT` to `NUMERIC(38, 0)`, a MySQL `BIT(n)` wider than one bit
     to the number it holds (`BIGINT`, `NUMERIC(20, 0)` for 64 bits), SQL Server `money` and
     `smallmoney` to exact decimals with four places (`NUMERIC(19, 4)`, `NUMERIC(10, 4)`), keeps the scale of a decimal within its precision, and writes long MySQL text as
     `TEXT` beyond 1024 characters.
-- **Notes:** a production target needs an explicit acknowledgement. Dropped tables open the
+- **Notes:** a read-only target is refused with the same coded error as an import
+  (`GGS-RO-0002`). A production target needs an explicit acknowledgement. Dropped tables open the
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
   the tables' own connection take no drop.
@@ -216,7 +248,10 @@ Collects objects from several connections and deploys them together.
     (Production by default) asks first ("Copy the … objects of the cart to …?"). A read-only
     target is refused (`GGS-CART-0002`), and an object whose connection is not open stops the
     action (`GGS-CART-0001`).
-  - Compare compares the cart's tables with a connection's.
+  - Compare compares the cart's tables with a connection's: each table is listed as
+    "only in the cart", "identical" or "different", with the script that would align it.
+  - Object and connection names written into the script's comments have their line breaks
+    replaced, so a quoted name can never end a comment and become SQL.
   - Save the cart to a file, Open a cart file, Empty the cart. The cart is kept between launches;
     every file is read and written in the background (the kept cart once typing pauses).
 

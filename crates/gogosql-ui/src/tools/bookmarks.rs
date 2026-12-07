@@ -2,19 +2,70 @@
 
 use crate::i18n::t;
 use crate::state::AppState;
+use crate::tasks::Pending;
 use crate::theme::Palette;
 use crate::widgets::{self, IconButton};
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::{RichText, Ui};
 use egui_phosphor::regular as ph;
+use gogosql_abstractions::BackgroundTaskDescriptor;
 use gogosql_persistence::{Bookmark, BookmarkKind};
 
 #[derive(Default)]
 pub struct BookmarksTool {
     filter: String,
+    /// The first read of the file, on a background task.
+    loading: Option<Pending<()>>,
+    /// The rows shown, for what they were computed from.
+    view: Option<View>,
+}
+
+/// The filtered rows, rebuilt only when the bookmarks, the filter or privacy mode change.
+struct View {
+    revision: u64,
+    filter: String,
+    privacy: bool,
+    rows: Vec<Row>,
+}
+
+struct Row {
+    bookmark: Bookmark,
+    /// The label and connection name as shown (masked in privacy mode).
+    label: String,
+    connection: String,
 }
 
 impl BookmarksTool {
+    /// The rows for the current state, recomputed only on change.
+    fn rows(&mut self, state: &AppState) -> &[Row] {
+        let store = &state.stores.bookmarks;
+        let revision = store.revision();
+        let privacy = crate::workspace::privacy(state);
+        let current = self.view.as_ref().is_some_and(|v| {
+            v.revision == revision && v.privacy == privacy && v.filter == self.filter
+        });
+        if !current {
+            let filter = self.filter.to_lowercase();
+            let rows = store
+                .load()
+                .into_iter()
+                .filter(|b| filter.is_empty() || b.label.to_lowercase().contains(&filter))
+                .map(|b| Row {
+                    label: crate::workspace::private_text(state, &b.label),
+                    connection: crate::workspace::private_text(state, &b.connection_name),
+                    bookmark: b,
+                })
+                .collect();
+            self.view = Some(View {
+                revision,
+                filter: self.filter.clone(),
+                privacy,
+                rows,
+            });
+        }
+        self.view.as_ref().map_or(&[], |v| v.rows.as_slice())
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         crate::workspace::keyboard::named(
@@ -26,39 +77,49 @@ impl BookmarksTool {
             crate::i18n::t("Bookmarks_Filter"),
         );
         ui.add_space(4.0);
-        let filter = self.filter.to_lowercase();
-        let all: Vec<Bookmark> = state
-            .stores
-            .bookmarks
-            .load()
-            .into_iter()
-            .filter(|b| filter.is_empty() || b.label.to_lowercase().contains(&filter))
-            .collect();
+        // The file is read once, off the interface thread.
+        if !state.stores.bookmarks.is_loaded() {
+            if self.loading.as_ref().is_none_or(Pending::is_finished) {
+                let store = state.stores.bookmarks.clone();
+                let task = BackgroundTaskDescriptor::new("Bookmarks_Loading").not_cancellable();
+                self.loading = Some(state.spawn(task, move |_, _| {
+                    store.load();
+                    Ok(())
+                }));
+            }
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(t("Bookmarks_Loading")).color(p.muted));
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        self.loading = None;
+        let all = self.rows(state);
         if all.is_empty() {
             ui.label(RichText::new(t("Bookmarks_Empty")).color(p.muted));
             return;
         }
         let mut remove = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for b in &all {
+            for row in all {
+                let b = &row.bookmark;
                 let icon = match b.kind {
                     BookmarkKind::Object => ph::TABLE,
                     BookmarkKind::ScriptLine => ph::FILE_SQL,
                 };
-                let label = crate::workspace::private_text(state, &b.label);
-                let r = widgets::list_row(ui, false, 34.0, &label, |ui| {
+                let label = row.label.as_str();
+                let r = widgets::list_row(ui, false, 34.0, label, |ui| {
                     ui.label(RichText::new(icon).color(p.accent));
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(label.as_str());
-                        if !b.connection_name.is_empty() {
+                        ui.label(label);
+                        if !row.connection.is_empty() {
                             ui.label(
-                                RichText::new(crate::workspace::private_text(
-                                    state,
-                                    &b.connection_name,
-                                ))
-                                .size(11.0)
-                                .color(p.muted),
+                                RichText::new(row.connection.as_str())
+                                    .size(11.0)
+                                    .color(p.muted),
                             );
                         }
                     });

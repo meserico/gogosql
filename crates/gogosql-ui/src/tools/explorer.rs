@@ -54,15 +54,15 @@ struct Tree {
     /// The rows the tree shows, in order, for what they were computed from: rebuilt only when
     /// the catalogue, the open levels, the filter or the display switches change, so a frame
     /// draws only the rows in view (a schema of thousands of tables costs a few rows).
-    flat: Option<(FlatKey, Vec<FlatRow>)>,
+    flat: Option<(FlatKey, String, Vec<FlatRow>)>,
 }
 
-/// What the flat rows were computed from.
-#[derive(Clone, PartialEq, Eq)]
+/// What the flat rows were computed from (the filter text is kept beside it, so a frame
+/// compares it as `&str` without allocating).
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct FlatKey {
     version: u64,
     expanded: u64,
-    filter: String,
     view: u64,
     loading: usize,
     errors: usize,
@@ -359,6 +359,28 @@ pub fn kind_icon(kind: MetadataNodeKind) -> &'static str {
         MetadataNodeKind::User => icons::USER,
         MetadataNodeKind::Role => icons::ROLE,
         MetadataNodeKind::Job => icons::JOB,
+    }
+}
+
+/// The localization key of a kind of catalogue object (hover cards, the details panel).
+pub fn node_kind_key(kind: MetadataNodeKind) -> &'static str {
+    match kind {
+        MetadataNodeKind::Folder => "NodeKind_Folder",
+        MetadataNodeKind::Database => "NodeKind_Database",
+        MetadataNodeKind::Schema => "NodeKind_Schema",
+        MetadataNodeKind::Table => "NodeKind_Table",
+        MetadataNodeKind::View => "NodeKind_View",
+        MetadataNodeKind::MaterializedView => "NodeKind_MaterializedView",
+        MetadataNodeKind::Column => "NodeKind_Column",
+        MetadataNodeKind::Index => "NodeKind_Index",
+        MetadataNodeKind::Constraint => "NodeKind_Constraint",
+        MetadataNodeKind::Trigger => "NodeKind_Trigger",
+        MetadataNodeKind::Procedure => "NodeKind_Procedure",
+        MetadataNodeKind::Function => "NodeKind_Function",
+        MetadataNodeKind::Sequence => "NodeKind_Sequence",
+        MetadataNodeKind::User => "NodeKind_User",
+        MetadataNodeKind::Role => "NodeKind_Role",
+        MetadataNodeKind::Job => "NodeKind_Job",
     }
 }
 
@@ -867,17 +889,22 @@ impl ExplorerTool {
         };
         let view_cache = {
             let prefs = self.prefs.get_or_insert_with(Default::default);
-            let conn_key = session.descriptor().id.to_string();
+            let mut buffer = uuid::Uuid::encode_buffer();
+            let conn_key: &str = session
+                .descriptor()
+                .id
+                .hyphenated()
+                .encode_lower(&mut buffer);
             let mut slot = tree.view.take();
             ViewOptions::refresh(
                 &mut slot,
                 prefs,
-                &conn_key,
+                conn_key,
                 self.favorites_only,
                 prefs.show_counts,
             );
             slot.unwrap_or_else(|| {
-                ViewOptions::build(prefs, &conn_key, self.favorites_only, prefs.show_counts)
+                ViewOptions::build(prefs, conn_key, self.favorites_only, prefs.show_counts)
             })
         };
         let view = &view_cache;
@@ -919,23 +946,25 @@ impl ExplorerTool {
                     let key = FlatKey {
                         version: tree.version,
                         expanded: tree.expanded_rev,
-                        filter: filter.to_string(),
                         view: view.rev,
                         loading: tree.loading.len(),
                         errors: tree.errors.len(),
                         depth,
                         culture: gogosql_localization::version(),
                     };
-                    let rows = match tree.flat.take() {
-                        Some((k, rows)) if k == key => rows,
-                        _ => flatten(tree, depth, filter, visible, view, &mut to_load),
+                    let (rows, rows_filter) = match tree.flat.take() {
+                        Some((k, f, rows)) if k == key && f == filter => (rows, f),
+                        _ => (
+                            flatten(tree, depth, filter, visible, view, &mut to_load),
+                            filter.to_string(),
+                        ),
                     };
                     let shown = rows
                         .iter()
                         .filter(|r| matches!(r, FlatRow::Node { .. }))
                         .count();
                     draw_rows(ui, tree, session, &rows, &mut actions, view, &mut to_count);
-                    tree.flat = Some((key, rows));
+                    tree.flat = Some((key, rows_filter, rows));
                     shown_total = shown;
                     if shown == 0 && !filter.is_empty() {
                         ui.add_space(12.0);
@@ -1000,7 +1029,9 @@ impl ExplorerTool {
         session: &Arc<Session>,
         actions: Vec<NodeAction>,
     ) {
-        let conn_key = session.descriptor().id.to_string();
+        if actions.is_empty() {
+            return;
+        }
         let tree = self.trees.entry(session.id()).or_default();
         for action in actions {
             match action {
@@ -1025,7 +1056,10 @@ impl ExplorerTool {
                 }
                 NodeAction::ToggleFavorite(id) => {
                     if let Some(prefs) = self.prefs.as_mut() {
-                        let list = prefs.favorites.entry(conn_key.clone()).or_default();
+                        let list = prefs
+                            .favorites
+                            .entry(session.descriptor().id.to_string())
+                            .or_default();
                         if let Some(i) = list.iter().position(|x| *x == id) {
                             list.remove(i);
                         } else {
@@ -1539,8 +1573,9 @@ fn row_ui(
             );
         }
     }
-    // Dragged onto a SQL editor, the node is dropped there as its name.
-    if node.kind != MetadataNodeKind::Folder {
+    // Dragged onto a SQL editor, the node is dropped there as its name (cloned only when a
+    // drag starts, never per frame).
+    if node.kind != MetadataNodeKind::Folder && response.drag_started() {
         response.dnd_set_drag_payload(node.clone());
     }
     // Tables dragged onto another connection start a transfer: the drag remembers its session

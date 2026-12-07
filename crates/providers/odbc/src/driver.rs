@@ -227,6 +227,64 @@ impl OdbcConnection {
         Ok(statement)
     }
 
+    /// Where the columns of `sql` come from and their tables' keys, read from the prepared (not
+    /// executed) statement: no result set is open yet, so this works on drivers that allow one
+    /// active statement per connection. `Ok(None)` when the driver cannot describe a statement
+    /// before it runs. Drivers may ask the server to describe it, so every statement used here
+    /// is published (Stop reaches it) and bounded by the command timeout, and Stop is checked
+    /// between the key lookups.
+    fn origins_before_execution(
+        &self,
+        sql: &str,
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Origins>> {
+        let mut prepared = self.published_statement(options)?.into_handle();
+        let described = match prepared.prepare(&odbc_api::handles::SqlText::new(sql)) {
+            odbc_api::handles::SqlResult::Success(())
+            | odbc_api::handles::SqlResult::SuccessWithInfo(()) => {
+                match prepared.num_result_cols() {
+                    odbc_api::handles::SqlResult::Success(count)
+                    | odbc_api::handles::SqlResult::SuccessWithInfo(count) => {
+                        u16::try_from(count).ok().filter(|&c| c > 0)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let sources = described.map(|count| column_sources(&mut prepared, count));
+        drop(prepared);
+        cancel.check()?;
+        let Some(sources) = sources.filter(|s| s.iter().any(|s| !s.base_table.is_empty())) else {
+            return Ok(None);
+        };
+        let mut keys: Vec<TableKey> = Vec::new();
+        for source in sources.iter().filter(|s| !s.base_table.is_empty()) {
+            let table = (
+                source.catalog.clone(),
+                source.schema.clone(),
+                source.base_table.clone(),
+            );
+            if keys.iter().any(|(t, _)| *t == table) {
+                continue;
+            }
+            cancel.check()?;
+            let key = primary_key_columns(
+                self.published_statement(options)?,
+                &table.0,
+                &table.1,
+                &table.2,
+            );
+            cancel.check()?;
+            match key {
+                Ok(key) => keys.push((table, key)),
+                Err(_) => return Ok(Some((sources, None))),
+            }
+        }
+        Ok(Some((sources, Some(keys))))
+    }
+
     /// Runs one command, handing over each result set as soon as it is read: a later result
     /// set that fails must not take the earlier ones with it.
     fn run_statement(
@@ -352,7 +410,8 @@ fn read_table_keys(
         }
         keys.push((
             table.clone(),
-            primary_key_columns(connection, &table.0, &table.1, &table.2).ok()?,
+            primary_key_columns(connection.preallocate().ok()?, &table.0, &table.1, &table.2)
+                .ok()?,
         ));
     }
     (!keys.is_empty()).then_some(keys)
@@ -390,28 +449,9 @@ fn attach_origins(
     apply_origins(connection, columns, sources, keys.as_deref())
 }
 
-/// Where the columns of `sql` come from and their tables' keys, read from the prepared (not
-/// executed) statement: no result set is open yet, so this works on drivers that allow one
-/// active statement per connection. `None` when the driver cannot describe a statement before
-/// it runs.
-fn origins_before_execution(
-    connection: &Connection<'_>,
-    sql: &str,
-) -> Option<(Vec<ColumnSourceAttributes>, Option<Vec<TableKey>>)> {
-    use odbc_api::ResultSetMetadata;
-    let mut prepared = connection.prepare(sql).ok()?;
-    let count = u16::try_from(prepared.num_result_cols().ok()?).ok()?;
-    if count == 0 {
-        return None;
-    }
-    let sources = column_sources(&mut prepared, count);
-    drop(prepared);
-    if sources.iter().all(|s| s.base_table.is_empty()) {
-        return None;
-    }
-    let keys = read_table_keys(connection, &sources);
-    Some((sources, keys))
-}
+/// Where each result column comes from, and its base tables' keys (`None` when one could not
+/// be read).
+type Origins = (Vec<ColumnSourceAttributes>, Option<Vec<TableKey>>);
 
 /// The origin of one column: none for an expression (no base table or column named).
 fn origin_of(
@@ -443,15 +483,13 @@ fn origin_of(
 }
 
 /// The primary key's columns of one table, in key order (empty for none).
-pub(crate) fn primary_key_columns(
-    connection: &Connection<'_>,
+pub(crate) fn primary_key_columns<S: Statement>(
+    statement: odbc_api::Preallocated<S>,
     catalog: &str,
     schema: &str,
     table: &str,
 ) -> GgsResult<Vec<String>> {
-    let cursor = connection
-        .preallocate()
-        .map_err(map_error)?
+    let cursor = statement
         .into_primary_keys_cursor(
             (!catalog.is_empty()).then_some(catalog),
             (!schema.is_empty()).then_some(schema),
@@ -745,7 +783,7 @@ impl DriverConnection for OdbcConnection {
         cancel.check()?;
         // Sources and keys are read before the cursor opens: while it is open, a driver with
         // one active statement per connection refuses the key lookups.
-        let before = origins_before_execution(&self.connection, sql);
+        let before = self.origins_before_execution(sql, options, cancel)?;
         // Published (and bounded by the timeout) while it executes, so Stop reaches it; its
         // failure is the statement's error, never a reason to run it again.
         let statement = self.published_statement(options)?;

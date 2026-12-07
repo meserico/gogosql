@@ -426,7 +426,7 @@ impl GoGoSqlApp {
     }
 
     fn connected(&mut self, session: Arc<Session>, open_editor: bool) {
-        let open_editor = open_editor && !work::take_quiet(self, &session);
+        let quiet = work::take_quiet(self, &session);
         work::on_connected(self, &session);
         self.state.sessions_version += 1;
         self.state.explorer_session = Some(session.id());
@@ -439,14 +439,10 @@ impl GoGoSqlApp {
             false,
         );
         docking::show_tool(&mut self.dock, ToolKind::Explorer);
-        // An editor in front without a connection takes the new one, as a user would expect.
-        if let Some(editor) = self.active_editor()
-            && editor.session_ref().is_none()
-        {
-            editor.set_session(Some(session));
+        if work::bind_front_editor(self, &session, quiet) {
             return;
         }
-        if open_editor {
+        if open_editor && !quiet {
             self.new_query(EditorRequest {
                 session: Some(session),
                 ..Default::default()
@@ -652,6 +648,9 @@ impl GoGoSqlApp {
                     vec![("SQL".into(), vec!["sql".into(), "txt".into()])],
                 );
                 self.dialogs.push(dialog);
+            }
+            AppCommand::SaveExportAsTask(export) => {
+                crate::admin::scheduler::add_saved_export(&self.state, *export);
             }
             AppCommand::SaveActive | AppCommand::SaveActiveAs => {
                 let save_as = matches!(command, AppCommand::SaveActiveAs);
@@ -1224,15 +1223,18 @@ impl eframe::App for GoGoSqlApp {
         statusbar::show(ui, status_rect, &mut self.state, &status);
 
         resize::handles(ui, crate::shell::window_frame::resize_rect(window, full));
-        // A document capturing its own pixels this frame keeps dialogs and toasts out of it.
-        if !crate::shell::take_overlay_suppression(&ctx) {
+        // A document capturing its own pixels this frame keeps dialogs and toasts out of it,
+        // never the lock screen: a locked workspace is covered in every frame, captures too.
+        let suppressed = crate::shell::take_overlay_suppression(&ctx);
+        if !suppressed || work::is_locked(self) {
             self.overlays.show(&ctx, full, &mut self.state);
             // Notifications wait behind the lock screen: they would show query text,
             // connection names and results over the cover.
             if !work::is_locked(self) {
                 toasts::show(&ctx, middle, &mut self.toasts, &mut self.state);
             }
-        } else {
+        }
+        if suppressed {
             ctx.request_repaint();
         }
 
@@ -1427,5 +1429,64 @@ fn sort_most_specific_first<T>(table: &mut [(egui::KeyboardShortcut, T)]) {
             table.swap(j - 1, j);
             j -= 1;
         }
+    }
+}
+
+/// Hooks for the headless interface tests: they drive the shell's own paths (restore binding,
+/// connect completion) without a real work-session file or racing background connects.
+#[doc(hidden)]
+impl GoGoSqlApp {
+    /// Opens an unconnected SQL editor restored with `connection` as its saved connection, and
+    /// returns its id.
+    pub fn test_restored_editor(&mut self, connection: uuid::Uuid) -> DocumentId {
+        let id = self.ids.next_id();
+        self.untitled += 1;
+        let editor = SqlEditorDocument::new(
+            id,
+            TitleSource::Untitled(self.untitled),
+            String::new(),
+            None,
+        );
+        self.open(Box::new(editor));
+        work::await_connection(self, id, connection);
+        id
+    }
+
+    /// Opens any document (a test double) in front, with a fresh id from `make`.
+    pub fn test_open(&mut self, make: impl FnOnce(DocumentId) -> Box<dyn Document>) -> DocumentId {
+        let id = self.ids.next_id();
+        self.open(make(id));
+        id
+    }
+
+    /// The document in front.
+    pub fn test_active_document(&self) -> Option<DocumentId> {
+        self.active_document
+    }
+
+    /// Brings a document to the front.
+    pub fn test_focus(&mut self, id: DocumentId) {
+        docking::focus_document(&mut self.dock, id);
+        self.active_document = Some(id);
+    }
+
+    /// Completes a connect as the background poll does; `quiet` marks it as a restore's.
+    pub fn test_connected(&mut self, session: Arc<Session>, quiet: bool) {
+        if quiet {
+            work::mark_quiet(self, session.descriptor().id);
+        }
+        self.connected(session, true);
+    }
+
+    /// The saved connection id of the session a SQL editor is bound to.
+    pub fn test_editor_connection(&mut self, id: DocumentId) -> Option<uuid::Uuid> {
+        docking::document_mut(&mut self.dock, id)
+            .and_then(|d| d.as_sql_editor())
+            .and_then(|e| e.session_ref().map(|s| s.descriptor().id))
+    }
+
+    /// The shared application state.
+    pub fn test_state(&mut self) -> &mut AppState {
+        &mut self.state
     }
 }

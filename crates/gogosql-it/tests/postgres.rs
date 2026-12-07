@@ -242,6 +242,51 @@ fn export_import_roundtrip() {
 
 #[test]
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn transfer_parquet_zoned_timestamps_keep_their_instant() {
+    // A database whose sessions run in a time zone away from UTC: a zoned value bound without
+    // its offset would land one or two hours off.
+    let admin = session();
+    try_raw(&admin, "CREATE DATABASE it_rome");
+    exec_raw(
+        &admin,
+        "ALTER DATABASE it_rome SET timezone TO 'Europe/Rome'",
+    );
+    let mut params = parameters();
+    for (key, value) in params.iter_mut() {
+        if *key == pg::DATABASE_PARAMETER {
+            *value = "it_rome".into();
+        }
+    }
+    let s = open(provider(), &params);
+    assert_eq!(
+        rows(&s, "SHOW timezone")[0][0].as_deref(),
+        Some("Europe/Rome")
+    );
+    exec_raw(&s, "DROP TABLE IF EXISTS public.zoned_src");
+    exec_raw(&s, "DROP TABLE IF EXISTS public.zoned_copy");
+    exec_raw(
+        &s,
+        "CREATE TABLE public.zoned_src (id integer PRIMARY KEY, at timestamptz)",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO public.zoned_src VALUES (1, '2024-01-15 08:00:00+00'), \
+         (2, '2024-07-15 23:30:00.123456-05'), (3, NULL)",
+    );
+    transfer_parquet_zoned_timestamps(&s, "public.zoned_src", "public.zoned_copy");
+    assert_eq!(
+        rows(
+            &s,
+            "SELECT data_type FROM information_schema.columns \
+             WHERE table_name = 'zoned_copy' AND column_name = 'at'"
+        )[0][0]
+            .as_deref(),
+        Some("timestamp with time zone")
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
 fn routine_debugger_session() {
     let s = session();
     exec_raw(&s, "CREATE EXTENSION IF NOT EXISTS pldbgapi");

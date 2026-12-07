@@ -6,11 +6,14 @@
 use crate::commands::{AppCommand, EditorRequest};
 use crate::i18n::t;
 use crate::state::AppState;
+use crate::tasks::Pending;
 use crate::theme::Palette;
 use crate::widgets::{self, AccentButton};
 use crate::workspace::ai::{self, Task};
 use egui::{RichText, Ui};
-use std::sync::mpsc::{Receiver, channel};
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, GgsResult};
+use gogosql_data::Session;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct AssistantTool {
@@ -18,7 +21,8 @@ pub struct AssistantTool {
     context: Option<String>,
     answer: String,
     sql: Option<String>,
-    waiting: Option<Receiver<Result<String, String>>>,
+    /// The question in flight, on the task service (shown in the Task Center, cancellable).
+    waiting: Option<Pending<String>>,
     task: Option<Task>,
 }
 
@@ -27,33 +31,41 @@ impl AssistantTool {
         self.context = context.filter(|c| !c.trim().is_empty());
     }
 
-    fn schema_summary(state: &AppState) -> String {
-        let Some(session) = state.active_session.and_then(|id| state.find_session(id)) else {
-            return String::new();
-        };
-        let tables = crate::documents::canvas::collect_tables(&session, None).unwrap_or_default();
+    /// The tables of the session and their columns, at most 200, read on the task's thread.
+    fn schema_summary(
+        session: &Session,
+        cancel: &gogosql_abstractions::CancellationToken,
+    ) -> GgsResult<String> {
+        use std::fmt::Write;
+        let tables = crate::documents::canvas::collect_tables(session, None).unwrap_or_default();
         let mut out = String::new();
         for n in tables.iter().take(200) {
-            out.push_str(&n.qualified_name.clone().unwrap_or(n.name.clone()));
+            cancel.check()?;
+            out.push_str(n.qualified_name.as_deref().unwrap_or(&n.name));
             if let Ok(Some(def)) = session.table_definition(n) {
-                let cols: Vec<String> = def
-                    .columns
-                    .iter()
-                    .map(|c| format!("{} {}", c.name, c.type_name))
-                    .collect();
-                out.push_str(&format!("({})", cols.join(", ")));
+                out.push('(');
+                for (i, c) in def.columns.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{} {}", c.name, c.type_name);
+                }
+                out.push(')');
             }
             out.push('\n');
         }
-        out
+        Ok(out)
     }
 
+    /// Starts a question. The schema read, the keychain read and the HTTP call all run in one
+    /// background task, so the window never waits on the catalogue, the keychain or the network.
     fn ask(&mut self, state: &AppState, task: Task) {
         let settings = state.settings.ext.ai.clone();
-        let key = state.stores.app_secret(ai::KEY_SECRET).unwrap_or_default();
-        let engine = state
-            .active_session
-            .and_then(|id| state.find_session(id))
+        let secrets = state.stores.app_secrets();
+        let session: Option<Arc<Session>> =
+            state.active_session.and_then(|id| state.find_session(id));
+        let engine = session
+            .as_ref()
             .map(|s| s.provider().id().to_string())
             .unwrap_or_default();
         let mut user = self.prompt.clone();
@@ -61,18 +73,24 @@ impl AssistantTool {
             user.push_str("\n\n---\n");
             user.push_str(c);
         }
-        if task == Task::WriteSql && settings.send_schema {
-            user.push_str("\n\nSchema:\n");
-            user.push_str(&Self::schema_summary(state));
-        }
+        let schema = (task == Task::WriteSql && settings.send_schema)
+            .then_some(session)
+            .flatten();
         let system = ai::system_prompt(task, &engine);
-        let (tx, rx) = channel();
-        let ctx = state.ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(ai::ask(&settings, &key, &system, &user).map_err(|e| e.to_string()));
-            ctx.request_repaint();
-        });
-        self.waiting = Some(rx);
+        let descriptor = BackgroundTaskDescriptor::new("Assistant_Asking")
+            .category(BackgroundTaskCategory::General);
+        self.waiting = Some(state.spawn(descriptor, move |_, cancel| {
+            if let Some(session) = schema {
+                user.push_str("\n\nSchema:\n");
+                user.push_str(&Self::schema_summary(&session, cancel)?);
+            }
+            cancel.check()?;
+            let key = secrets.read(ai::KEY_SECRET)?.unwrap_or_default();
+            let answer = ai::ask(&settings, &key, &system, &user)?;
+            // A question cancelled while the server answered is dropped, not shown.
+            cancel.check()?;
+            Ok(answer)
+        }));
         self.task = Some(task);
         self.answer.clear();
         self.sql = None;
@@ -87,9 +105,7 @@ impl AssistantTool {
             }
             return;
         }
-        if let Some(rx) = &self.waiting
-            && let Ok(outcome) = rx.try_recv()
-        {
+        if let Some(outcome) = self.waiting.as_ref().and_then(Pending::poll) {
             self.waiting = None;
             match outcome {
                 Ok(text) => {
@@ -109,7 +125,15 @@ impl AssistantTool {
                         }));
                     }
                 }
-                Err(e) => self.answer = format!("{}: {e}", t("Assistant_Failed")),
+                Err(e) if e.is_cancelled() => {}
+                // The task service reported it too; the panel keeps the coded message in view.
+                Err(e) => {
+                    self.answer = format!(
+                        "{}: {}",
+                        t("Assistant_Failed"),
+                        crate::results::file_io::error_text(&e)
+                    )
+                }
             }
         }
         if let Some(c) = &self.context {
@@ -149,7 +173,14 @@ impl AssistantTool {
             }
         });
         if busy {
-            widgets::indeterminate_bar(ui, 120.0, 3.0);
+            ui.horizontal(|ui| {
+                widgets::indeterminate_bar(ui, 120.0, 3.0);
+                if widgets::button(ui, None, t("Common_Cancel")).clicked()
+                    && let Some(pending) = self.waiting.take()
+                {
+                    pending.cancel();
+                }
+            });
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(200));
         }

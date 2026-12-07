@@ -140,6 +140,7 @@ impl Dialect for OracleDialect {
             // Oracle has no boolean column type before 23c, so the portable choice is a small number.
             InferredColumnType::Boolean => "NUMBER(1)",
             InferredColumnType::Date | InferredColumnType::DateTime => "TIMESTAMP",
+            InferredColumnType::ZonedDateTime => "TIMESTAMP WITH TIME ZONE",
             InferredColumnType::Text => "VARCHAR2(4000)",
         }
         .to_string()

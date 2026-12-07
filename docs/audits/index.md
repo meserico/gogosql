@@ -67,3 +67,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Providers: PostgreSQL and SQL Server (cycle 6)](2026-12-07-c6-postgresql-sqlserver.md) | 0 | 3 | 7 | Fixed |
 | [gogosql-data and gogosql-persistence (cycle 6)](2026-12-07-c6-data-persistence.md) | 1 | 3 | 7 | Fixed |
 | [Core, abstractions, localization, app (cycle 6)](2026-12-07-c6-core-localization.md) | 0 | 3 | 10 | Fixed |
+
+## Cycle 7 (2026-12-07)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [gogosql-transfer and the import/export wizards (cycle 7)](2026-12-07-c7-transfer-wizards.md) | 2 | 6 | 15 | Fixed |
+| [Interface: shell, app and tools (cycle 7)](2026-12-07-c7-ui-shell-tools.md) | 1 | 4 | 8 | Fixed |
+| [SQLite, DuckDB, ODBC, SSH tunnel, plugins (cycle 7)](2026-12-07-c7-sqlite-duckdb-odbc-tunnel-plugins.md) | 0 | 3 | 6 | Fixed |

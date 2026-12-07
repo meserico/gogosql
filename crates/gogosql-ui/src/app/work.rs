@@ -890,6 +890,51 @@ pub fn take_quiet(app: &mut GoGoSqlApp, session: &Session) -> bool {
     app.work.quiet.remove(&session.descriptor().id)
 }
 
+/// The one rule for handing a session that just opened to the SQL editor in front; `true` when
+/// the editor took it.
+///
+/// An editor restored with a saved connection (listed in `awaiting`) only ever takes that
+/// connection: a restore that opens another connection first must never bind a script written
+/// for one server to another. A connection opened quietly by a restore binds no other editor.
+/// Otherwise an editor in front without a connection takes the new one, as a user expects.
+pub fn bind_front_editor(app: &mut GoGoSqlApp, session: &Arc<Session>, quiet: bool) -> bool {
+    let Some(front) = app.active_document else {
+        return false;
+    };
+    let connection = session.descriptor().id;
+    let waiting_for = app
+        .work
+        .awaiting
+        .iter()
+        .find(|(d, _)| *d == front)
+        .map(|(_, c)| *c);
+    match waiting_for {
+        Some(c) if c != connection => return false,
+        Some(_) => {}
+        None if quiet => return false,
+        None => {}
+    }
+    let Some(editor) = app.active_editor() else {
+        return false;
+    };
+    if editor.session_ref().is_some() {
+        return false;
+    }
+    editor.set_session(Some(session.clone()));
+    app.work.awaiting.retain(|(d, _)| *d != front);
+    true
+}
+
+/// Marks a SQL editor as restored unconnected, waiting for its saved connection.
+pub(super) fn await_connection(app: &mut GoGoSqlApp, document: DocumentId, connection: uuid::Uuid) {
+    app.work.awaiting.push((document, connection));
+}
+
+/// Marks a connect as a restore's quiet reconnect.
+pub(super) fn mark_quiet(app: &mut GoGoSqlApp, connection: uuid::Uuid) {
+    app.work.quiet.insert(connection);
+}
+
 /// A connect will not happen: the quiet-reconnect marker and the documents a restore deferred
 /// for it go, so a later manual connect opens its editor and nothing pops up unasked.
 pub fn connect_abandoned(app: &mut GoGoSqlApp, connection: uuid::Uuid) {
@@ -938,42 +983,60 @@ pub fn on_saved_file(app: &GoGoSqlApp, path: std::path::PathBuf, text: String) {
     app.state.stores.add_local_history(path, text);
 }
 
-/// What quitting would lose: the titles of documents whose state cannot be restored as it is
-/// (open transactions, pending grid edits, unapplied designer changes), and whether any of them
-/// is an open transaction (which can be committed or rolled back first).
-fn at_risk(app: &GoGoSqlApp) -> (Vec<String>, bool) {
-    let mut out = Vec::new();
-    let mut transactions = false;
-    let mut check = |dock: &DockState<Tab>| {
+/// What quitting would lose, by kind: each needs its own answer.
+#[derive(Default)]
+struct Risks {
+    /// The titles of every document or session whose state cannot come back as it is.
+    titles: Vec<String>,
+    /// Open database transactions (committed or rolled back before quitting).
+    transactions: bool,
+    /// The first document of the front work session holding grid edits never applied to the
+    /// database (reviewed or discarded, never "committed": they are not a transaction).
+    grid_edits: Option<DocumentId>,
+    /// Some work session holds unapplied grid edits.
+    any_grid_edits: bool,
+}
+
+/// What quitting would lose: open transactions, unapplied grid edits, and documents whose unsaved
+/// work does not travel in the work session (designers with unapplied changes).
+fn at_risk(app: &GoGoSqlApp) -> Risks {
+    let mut risks = Risks::default();
+    let mut check = |dock: &DockState<Tab>, front: bool| {
         for d in docking::documents(dock) {
-            let restorable_text = matches!(d.snapshot(), Some(DocumentSnapshot::SqlEditor { .. }));
-            let uncommitted = d.has_uncommitted_changes();
-            if uncommitted || (d.has_unsaved_work() && !restorable_text) {
-                out.push(d.title());
+            let transaction = d.status().pending_transaction;
+            let edits = d.has_unapplied_grid_edits();
+            if transaction || edits || (d.has_unsaved_work() && !d.restores_unsaved_work()) {
+                risks.titles.push(d.title());
             }
-            transactions |= uncommitted;
+            risks.transactions |= transaction;
+            if edits {
+                risks.any_grid_edits = true;
+                if front && risks.grid_edits.is_none() {
+                    risks.grid_edits = Some(d.id());
+                }
+            }
         }
     };
-    check(&app.dock);
+    check(&app.dock, true);
     for parked in app.work.parked.values() {
-        check(&parked.dock);
+        check(&parked.dock, false);
     }
     // A transaction opened outside any tab (a session in manual-commit mode).
     for s in app.state.sessions() {
         if s.has_pending_transaction() {
-            transactions = true;
+            risks.transactions = true;
             let name = tf("Quit_OpenTransaction", &[&s.descriptor().display_name]);
-            if !out.contains(&name) {
-                out.push(name);
+            if !risks.titles.contains(&name) {
+                risks.titles.push(name);
             }
         }
     }
-    (out, transactions)
+    risks
 }
 
 /// Whether closing the window must be stopped to ask first.
 pub fn blocks_window_close(app: &GoGoSqlApp) -> bool {
-    !at_risk(app).0.is_empty()
+    !at_risk(app).titles.is_empty()
 }
 
 /// Whether the quit confirmation is already open (a second close request adds nothing).
@@ -983,27 +1046,41 @@ pub fn quit_dialog_open(app: &GoGoSqlApp) -> bool {
         .is_some_and(|id| app.overlays.contains(id))
 }
 
-/// File ▸ Exit and closing the window. Work sessions keep unsaved scripts, so they are not
-/// asked about; only state that cannot come back is: with an open transaction the user commits
-/// or rolls back before quitting, otherwise the changes are discarded.
+/// File ▸ Exit and closing the window. Work sessions keep unsaved scripts and data-editor edits,
+/// so they are not asked about; only state that cannot come back is. Unapplied result-grid
+/// edits come first (review them, or discard them), then open transactions (commit or roll
+/// back), then anything else (discard and quit).
 pub fn on_quit(app: &mut GoGoSqlApp) {
     if quit_dialog_open(app) {
         return;
     }
-    let (risky, transactions) = at_risk(app);
-    if risky.is_empty() {
+    let risks = at_risk(app);
+    if risks.titles.is_empty() {
         app.dispatch(AppCommand::ForceQuit);
         return;
     }
-    let message = format!(
-        "{}\n\n• {}",
-        t("Quit_UncommittedMessage"),
-        risky.join("\n• ")
-    );
-    let confirmation = if transactions {
+    let message = |intro: &str| format!("{}\n\n• {}", t(intro), risks.titles.join("\n• "));
+    let confirmation = if risks.any_grid_edits {
+        let discard = if risks.transactions {
+            t("Quit_DiscardEditsAndContinue")
+        } else {
+            t("Quit_DiscardEditsAndQuit")
+        };
+        let review = risks
+            .grid_edits
+            .map(|id| vec![wb(W::QuitReviewEdits(id))])
+            .unwrap_or_default();
+        Confirmation::new(
+            t("Quit_UnappliedTitle"),
+            message("Quit_UnappliedMessage"),
+            discard,
+            vec![wb(W::QuitDiscardEdits)],
+        )
+        .alternative(t("Quit_ReviewEdits"), review)
+    } else if risks.transactions {
         Confirmation::new(
             t("Quit_UncommittedTitle"),
-            message,
+            message("Quit_UncommittedMessage"),
             t("Quit_CommitAndQuit"),
             vec![wb(W::QuitResolving(true))],
         )
@@ -1011,13 +1088,37 @@ pub fn on_quit(app: &mut GoGoSqlApp) {
     } else {
         Confirmation::new(
             t("Shell_UnsavedTitle"),
-            message,
+            message("Quit_UncommittedMessage"),
             t("Shell_DiscardAndQuit"),
             vec![AppCommand::ForceQuit],
         )
     };
     let now = app.now();
     app.work.quit_dialog = Some(app.overlays.push(Box::new(confirmation), now));
+}
+
+/// "Discard edits": every unapplied grid edit of every work session is forgotten, then the
+/// quit carries on (asking about open transactions, if any).
+fn quit_discarding_edits(app: &mut GoGoSqlApp) {
+    let docks =
+        std::iter::once(&mut app.dock).chain(app.work.parked.values_mut().map(|p| &mut p.dock));
+    for dock in docks {
+        for (_, tab) in dock.iter_all_tabs_mut() {
+            if let Tab::Document(d) = tab {
+                d.discard_grid_edits();
+            }
+        }
+    }
+    // The dialog that asked is closing: the next question must not be taken for it.
+    app.work.quit_dialog = None;
+    on_quit(app);
+}
+
+/// "Review edits": the quit stops and the first document with unapplied edits comes to the
+/// front, where its grid's Apply and Revert decide.
+fn quit_reviewing_edits(app: &mut GoGoSqlApp, id: DocumentId) {
+    docking::focus_document(&mut app.dock, id);
+    app.active_document = Some(id);
 }
 
 /// Intercepts commands the workbench has a say on; `None` when it took the command over.
@@ -1157,16 +1258,12 @@ pub fn frame(app: &mut GoGoSqlApp, ctx: &egui::Context) {
     }
     if app.work.last_revisions.elapsed() >= REVISIONS {
         app.work.last_revisions = Instant::now();
+        // Only the scripts that changed are copied (no snapshot of every document).
         for doc in docking::documents(&app.dock) {
-            if let Some(DocumentSnapshot::SqlEditor {
-                path: Some(path),
-                text,
-                saved_text,
-                ..
-            }) = doc.snapshot()
-                && text != saved_text
+            if let (Some(path), Some(text)) = (doc.file_path(), doc.script_text())
+                && doc.has_unsaved_work()
             {
-                on_saved_file(app, path, text);
+                on_saved_file(app, path.to_path_buf(), text.to_string());
             }
         }
     }
@@ -1467,6 +1564,14 @@ fn reopen(app: &mut GoGoSqlApp, snapshot: DocumentSnapshot) {
                 app.work.quiet.insert(c);
                 app.work.deferred.push(snapshot);
                 app.dispatch(AppCommand::Connect(d));
+            } else {
+                // Its connection was deleted: the tab cannot come back, and the user is told.
+                app.state.notify_simple(
+                    NotificationSeverity::Warning,
+                    "Reopen_ConnectionGoneTitle",
+                    Some("Reopen_ConnectionGone"),
+                    &[],
+                );
             }
         }
     }
@@ -1760,24 +1865,19 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             }
         }
         W::RenameFolder { from, to } => {
-            let ids: Vec<uuid::Uuid> = app
+            use crate::tools::connections::renamed_folder;
+            let to = to.trim().to_string();
+            let moves: Vec<(uuid::Uuid, String)> = app
                 .state
                 .saved_connections
                 .iter()
-                .filter(|d| {
-                    let f = d.parameter(opts::FOLDER, "");
-                    f == from || f.starts_with(&format!("{from}/"))
+                .filter_map(|d| {
+                    renamed_folder(&d.parameter(opts::FOLDER, ""), &from, &to).map(|r| (d.id, r))
                 })
-                .map(|d| d.id)
                 .collect();
-            for id in ids {
-                let from = from.clone();
-                let to = to.trim().to_string();
+            for (id, renamed) in moves {
                 update_connection(app, id, move |d| {
-                    let f = d.parameter(opts::FOLDER, "");
-                    let renamed = format!("{to}{}", &f[from.len()..]);
-                    d.parameters
-                        .insert(opts::FOLDER.into(), renamed.trim_matches('/').to_string());
+                    d.parameters.insert(opts::FOLDER.into(), renamed);
                 });
             }
         }
@@ -1944,6 +2044,8 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
             }
         }
         W::QuitResolving(commit) => app.quit_resolving(commit),
+        W::QuitDiscardEdits => quit_discarding_edits(app),
+        W::QuitReviewEdits(id) => quit_reviewing_edits(app, id),
         W::Lock => {
             if app.work.locked || app.state.settings.ext.lock_pin_hash.is_empty() {
                 return;
@@ -2078,7 +2180,7 @@ fn open_bookmark(app: &mut GoGoSqlApp, bookmark: gogosql_persistence::Bookmark) 
             let path = std::path::PathBuf::from(&bookmark.target);
             // Already open: jump there.
             let open = docking::documents(&app.dock)
-                .find(|d| matches!(d.snapshot(), Some(DocumentSnapshot::SqlEditor { path: Some(p), .. }) if p == path))
+                .find(|d| d.file_path() == Some(path.as_path()))
                 .map(|d| d.id());
             match open {
                 Some(id) => {

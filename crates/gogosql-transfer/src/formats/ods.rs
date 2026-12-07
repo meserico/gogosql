@@ -7,7 +7,8 @@
 use crate::format::*;
 use crate::formats::xml::resolve_reference;
 use crate::text::{
-    format_value, unique_sheet_name, xml_escape_attribute, xml_escape_text, xml_sanitize,
+    MAX_EXACT, decimal_fits_double, format_value, unique_sheet_name, xml_escape_attribute,
+    xml_escape_text, xml_sanitize,
 };
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
@@ -164,7 +165,7 @@ fn typed_value(start: &BytesStart<'_>) -> GgsResult<Option<String>> {
     Ok(match kind.as_deref() {
         Some("float" | "percentage" | "currency") => attribute(start, "value")?,
         Some("date") => attribute(start, "date-value")?,
-        Some("time") => attribute(start, "time-value")?,
+        Some("time") => attribute(start, "time-value")?.map(time_of_duration),
         Some("boolean") => attribute(start, "boolean-value")?,
         _ => None,
     })
@@ -645,12 +646,16 @@ impl OdsSink {
         self.sheet = SheetState::Empty;
         if self.has_header {
             let names = schema.names();
-            self.write_row(names.iter().map(String::as_str))?;
+            self.write_row(names.iter().map(|n| (None, n.as_str())))?;
         }
         Ok(())
     }
 
-    fn write_row<'a>(&mut self, cells: impl Iterator<Item = &'a str>) -> GgsResult<()> {
+    /// Writes one row: each cell is its typed value (`None` for text) and its displayed text.
+    fn write_row<'a>(
+        &mut self,
+        cells: impl Iterator<Item = (Option<Typed>, &'a str)>,
+    ) -> GgsResult<()> {
         let mut out = std::mem::take(&mut self.buffer);
         out.clear();
         if self.sheet == SheetState::Empty {
@@ -660,9 +665,20 @@ impl OdsSink {
         let start = out.len();
         out.push_str("<table:table-row>");
         let mut any = false;
-        for cell in cells {
+        for (typed, cell) in cells {
             any = true;
-            out.push_str("<table:table-cell office:value-type=\"string\">");
+            match typed {
+                Some(typed) => {
+                    out.push_str("<table:table-cell office:value-type=\"");
+                    out.push_str(typed.kind);
+                    out.push_str("\" office:");
+                    out.push_str(typed.attribute);
+                    out.push_str("=\"");
+                    xml_escape_attribute(&typed.value, &mut out);
+                    out.push_str("\">");
+                }
+                None => out.push_str("<table:table-cell office:value-type=\"string\">"),
+            }
             // A cell holding several lines is several paragraphs; within one, spaces and tabs
             // are written as the elements ODF defines for them, because a raw run of spaces is
             // collapsed to one and a raw tab or newline is ignored by every spreadsheet that
@@ -692,15 +708,15 @@ impl OdsSink {
             ));
         }
         let columns = self.columns;
+        let mut cells: Vec<(Option<Typed>, String)> = Vec::with_capacity(columns);
         for row in rows {
             check(cancel)?;
-            let cells: Vec<String> = (0..columns)
-                .map(|i| match row.get(i) {
-                    None | Some(Value::Null) => String::new(),
-                    Some(v) => format_value(v),
-                })
-                .collect();
-            self.write_row(cells.iter().map(String::as_str))?;
+            cells.clear();
+            cells.extend((0..columns).map(|i| match row.get(i) {
+                None | Some(Value::Null) => (None, String::new()),
+                Some(v) => (Typed::of(v), format_value(v)),
+            }));
+            self.write_row(cells.iter_mut().map(|(t, s)| (t.take(), s.as_str())))?;
         }
         Ok(())
     }
@@ -736,6 +752,80 @@ impl OdsSink {
 }
 
 /// Writes one line of a cell as an ODF paragraph.
+/// The typed value of a cell: numbers, dates, times and booleans are stored as such, so the
+/// spreadsheet sorts, sums and aligns them as it does the Excel export's. A number a double
+/// cannot hold exactly stays text, by the same rule as the Excel export.
+struct Typed {
+    kind: &'static str,
+    attribute: &'static str,
+    value: String,
+}
+
+impl Typed {
+    fn of(value: &Value) -> Option<Self> {
+        let typed = |kind, attribute, value| {
+            Some(Self {
+                kind,
+                attribute,
+                value,
+            })
+        };
+        match value {
+            Value::Bool(b) => typed("boolean", "boolean-value", b.to_string()),
+            Value::Int(i) if i.unsigned_abs() <= MAX_EXACT => {
+                typed("float", "value", i.to_string())
+            }
+            Value::UInt(u) if *u <= MAX_EXACT => typed("float", "value", u.to_string()),
+            Value::Float(f) if f.is_finite() => {
+                typed("float", "value", crate::text::format_double(*f))
+            }
+            Value::Decimal(d) if decimal_fits_double(d) && d.trim().parse::<f64>().is_ok() => {
+                typed("float", "value", d.trim().to_string())
+            }
+            Value::Date(d) => typed("date", "date-value", d.format("%Y-%m-%d").to_string()),
+            Value::DateTime(dt) => typed(
+                "date",
+                "date-value",
+                dt.format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
+            ),
+            // A spreadsheet has no zones; the instant is written in UTC.
+            Value::DateTimeTz(dt) => typed(
+                "date",
+                "date-value",
+                dt.naive_utc().format("%Y-%m-%dT%H:%M:%S%.f").to_string(),
+            ),
+            Value::Time(t) => typed("time", "time-value", t.format("PT%HH%MM%S%.fS").to_string()),
+            _ => None,
+        }
+    }
+}
+
+/// An ODF time value (`PT13H05M09.5S`, a duration since midnight) as `hh:mm:ss[.f]`; other
+/// text is returned as it is.
+fn time_of_duration(value: String) -> String {
+    let parse = || -> Option<String> {
+        let rest = value.strip_prefix("PT")?;
+        let (hours, rest) = rest.split_once('H')?;
+        let (minutes, rest) = rest.split_once('M')?;
+        let seconds = rest.strip_suffix('S')?;
+        let hours: u32 = hours.parse().ok()?;
+        let minutes: u32 = minutes.parse().ok()?;
+        let (whole, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));
+        let whole: u32 = whole.parse().ok()?;
+        if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut text = format!("{hours:02}:{minutes:02}:{whole:02}");
+        let fraction = fraction.trim_end_matches('0');
+        if !fraction.is_empty() {
+            text.push('.');
+            text.push_str(fraction);
+        }
+        Some(text)
+    };
+    parse().unwrap_or(value)
+}
+
 fn paragraph(line: &str, out: &mut String) {
     let chars: Vec<char> = line.chars().collect();
     let mut literal = String::new();

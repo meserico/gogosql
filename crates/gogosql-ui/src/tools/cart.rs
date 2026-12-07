@@ -248,7 +248,7 @@ fn deployment_script(
     if !cart.pre_script.trim().is_empty() {
         part(
             out,
-            &format!("-- Pre-deployment\n{}", cart.pre_script.trim()),
+            &format!("-- {}\n{}", t("Cart_ScriptPre"), cart.pre_script.trim()),
         )?;
     }
     for item in &cart.items {
@@ -257,7 +257,11 @@ fn deployment_script(
         let dialect = session.dialect();
         part(
             out,
-            &format!("-- {} ({})", item.node.name, item.connection_name),
+            &format!(
+                "-- {} ({})",
+                comment_safe(&item.node.name),
+                comment_safe(&item.connection_name)
+            ),
         )?;
         if item.include_ddl
             && let Some(ddl) = session.script(&item.node, ScriptKind::Create)?
@@ -311,7 +315,7 @@ fn deployment_script(
     if !cart.post_script.trim().is_empty() {
         part(
             out,
-            &format!("-- Post-deployment\n{}", cart.post_script.trim()),
+            &format!("-- {}\n{}", t("Cart_ScriptPost"), cart.post_script.trim()),
         )?;
     }
     out.write_all(b"\n")?;
@@ -407,9 +411,7 @@ fn copy_to(
                 )?;
                 log.push(tf("Cart_LogRows", &[&item.node.name, &rows]));
             } else if item.include_ddl {
-                for sql in gogosql_transfer::db_copy::prepare_statements(target, &map, mode) {
-                    target.with_connection(|c| c.execute(&sql, &[]))?;
-                }
+                gogosql_transfer::db_copy::run_prepare_statements(target, &map, mode)?;
                 log.push(tf("Cart_LogCreated", &[&item.node.name]));
             }
         } else if item.include_ddl {
@@ -459,7 +461,7 @@ fn compare_with(sessions: &[Arc<Session>], cart: &Cart, target: &Session) -> Ggs
         match existing.and_then(|n| target.table_definition(&n).ok().flatten()) {
             None => {
                 wanted.foreign_keys.clear();
-                out.push(format!("-- {}: only in the cart", item.node.name));
+                out.push(comment_line("Cart_CompareOnlyInCart", &item.node.name));
                 out.extend(td.ddl().generate_create(td.as_ref(), &wanted).statements);
             }
             Some(current) => {
@@ -481,9 +483,9 @@ fn compare_with(sessions: &[Arc<Session>], cart: &Cart, target: &Session) -> Ggs
                     .generate_alter(td.as_ref(), &original, &wanted)
                     .statements;
                 if script.is_empty() {
-                    out.push(format!("-- {}: identical", item.node.name));
+                    out.push(comment_line("Cart_CompareIdentical", &item.node.name));
                 } else {
-                    out.push(format!("-- {}: different", item.node.name));
+                    out.push(comment_line("Cart_CompareDifferent", &item.node.name));
                     out.extend(script);
                 }
             }
@@ -682,7 +684,10 @@ impl CartTool {
                     ui.ctx(),
                     DialogPurpose::Other("cart-open".into()),
                     t("Cart_Open").to_string(),
-                    vec![("GoGoSql cart".into(), vec!["ggscart".into(), "json".into()])],
+                    vec![(
+                        t("Cart_FileType").to_string(),
+                        vec!["ggscart".into(), "json".into()],
+                    )],
                 ));
             }
             if ui
@@ -695,7 +700,7 @@ impl CartTool {
                     DialogPurpose::Other("cart-save".into()),
                     t("Cart_Save").to_string(),
                     "deployment.ggscart".into(),
-                    vec![("GoGoSql cart".into(), vec!["ggscart".into()])],
+                    vec![(t("Cart_FileType").to_string(), vec!["ggscart".into()])],
                 ));
             }
             if ui
@@ -916,18 +921,46 @@ impl CartTool {
     }
 }
 
-/// A size for the log: KB below a megabyte, MB above.
+/// A size for the log: KB below a megabyte, MB above (units localized).
 fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 * 1024 {
-        format!("{} KB", bytes.div_ceil(1024))
+        tf("Cart_SizeKb", &[&bytes.div_ceil(1024).to_string()])
     } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        tf(
+            "Cart_SizeMb",
+            &[&format!("{:.1}", bytes as f64 / (1024.0 * 1024.0))],
+        )
     }
+}
+
+/// A name made safe for a `--` comment: a quoted identifier may hold a line break, which would
+/// end the comment and turn the rest of the name into SQL of a script the user then runs.
+fn comment_safe(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.contains(['\r', '\n']) {
+        std::borrow::Cow::Owned(name.replace(['\r', '\n'], " "))
+    } else {
+        std::borrow::Cow::Borrowed(name)
+    }
+}
+
+/// A localized comment line about an object (`-- name: …`), its name made comment-safe.
+fn comment_line(key: &str, name: &str) -> String {
+    format!("-- {}", tf(key, &[&comment_safe(name)]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_in_comments_cannot_end_the_comment() {
+        assert_eq!(comment_safe("plain"), "plain");
+        assert_eq!(comment_safe("a\nDROP TABLE x;\r--"), "a DROP TABLE x; --");
+        gogosql_localization::set_culture("en");
+        let line = comment_line("Cart_CompareIdentical", "t\ndrop table users");
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.starts_with("-- "), "{line}");
+    }
 
     fn item(ddl: bool, data: bool, kind: MetadataNodeKind) -> CartItem {
         CartItem {

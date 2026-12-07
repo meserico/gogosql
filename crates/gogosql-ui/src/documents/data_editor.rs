@@ -468,8 +468,9 @@ impl Document for DataEditorDocument {
         })
     }
 
-    fn has_uncommitted_changes(&self) -> bool {
-        self.has_unsaved_work()
+    /// Pending edits travel in the snapshot and are restored with the tab.
+    fn restores_unsaved_work(&self) -> bool {
+        true
     }
 
     fn session(&self) -> Option<Arc<Session>> {

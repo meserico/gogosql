@@ -115,6 +115,9 @@ pub enum AppCommand {
     OpenFile,
     SaveActive,
     SaveActiveAs,
+    /// Saves an export definition as a repeatable task (the scheduler writes it off the
+    /// interface thread).
+    SaveExportAsTask(Box<gogosql_persistence::scheduler::SavedExport>),
     /// Closes a document; `force` skips the unsaved-work question.
     CloseDocument {
         id: crate::documents::DocumentId,
@@ -273,6 +276,7 @@ impl AppCommand {
             Self::OpenFile => "OpenFile",
             Self::SaveActive => "SaveActive",
             Self::SaveActiveAs => "SaveActiveAs",
+            Self::SaveExportAsTask(_) => "SaveExportAsTask",
             Self::CloseDocument { .. } => "CloseDocument",
             Self::SaveAndCloseDocument(_) => "SaveAndCloseDocument",
             Self::Quit => "Quit",

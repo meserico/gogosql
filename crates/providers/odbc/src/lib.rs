@@ -213,7 +213,7 @@ impl OdbcProvider {
         if explicit.trim().is_empty() && dsn.trim().is_empty() {
             return Err(GgsError::detailed(
                 ErrorDetail::new("Error_OdbcTargetRequired")
-                    .code("GGS-ODBC-0001")
+                    .code("GGS-ODBC-0003")
                     .remediation("Remediation_SupplyDsnOrConnectionString")
                     .technical("Neither a DSN nor a connection string was supplied for the ODBC connection."),
             ));

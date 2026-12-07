@@ -385,6 +385,15 @@ impl ResultsPane {
         self.add(ResultContent::Plan(PlanView::new(plan, statement)), true);
     }
 
+    /// Forgets the unapplied edits of every grid (quitting chose to discard them).
+    pub fn discard_pending_edits(&mut self) {
+        for tab in &mut self.tabs {
+            if let ResultContent::Grid(g) = &mut tab.content {
+                g.revert();
+            }
+        }
+    }
+
     /// Whether any grid holds changes that were never written.
     pub fn has_pending_edits(&self) -> bool {
         self.tabs

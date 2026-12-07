@@ -278,6 +278,8 @@ impl Dialect for MySqlDialect {
             InferredColumnType::Boolean => "TINYINT(1)",
             InferredColumnType::Date => "DATE",
             InferredColumnType::DateTime => "DATETIME",
+            // MySQL has no type that keeps an offset: the value is stored as written.
+            InferredColumnType::ZonedDateTime => "DATETIME",
             // A MySQL index cannot cover an unbounded TEXT column, so a bounded type is chosen.
             InferredColumnType::Text => "VARCHAR(1000)",
         }

@@ -376,6 +376,79 @@ fn an_imported_text_value_is_bound_as_the_type_of_its_column() {
 }
 
 #[test]
+fn a_json_or_xml_preview_scans_only_the_rows_it_shows() {
+    let path = Temp::file(".json");
+    std::fs::write(&path.0, r#"[{"a":1},{"a":2},{"a":3,"late":true}]"#).unwrap();
+    let (schema, rows) = service()
+        .preview(
+            &path.0,
+            &JsonDataFormat,
+            &JsonDataFormat.create_options(),
+            2,
+            &c(),
+        )
+        .unwrap();
+    assert_eq!(schema.names(), ["a"]);
+    assert_eq!(rows.len(), 2);
+    let (schema, _) = service()
+        .preview(
+            &path.0,
+            &JsonDataFormat,
+            &JsonDataFormat.create_options(),
+            3,
+            &c(),
+        )
+        .unwrap();
+    assert_eq!(schema.names(), ["a", "late"]);
+}
+
+#[test]
+fn a_failed_import_drops_the_table_it_created() {
+    let db = setup();
+    let path = Temp::file(".csv");
+    std::fs::write(&path.0, "id,name\n1,Ada\n").unwrap();
+    let mut request = ImportRequest::new(&path.0, csv(), "\"fresh\"");
+    request.create_target_if_missing = true;
+    // The edited CREATE TABLE refuses the file's second column: the insert fails.
+    request.create_statement = Some("CREATE TABLE fresh (id INTEGER)".into());
+    assert!(import(&db, &request).is_err());
+    assert!(
+        service()
+            .read_target_schema(&db, "\"fresh\"", &c())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_rejected_rows_file_never_overwrites_an_existing_file() {
+    let db = setup();
+    let path = Temp::file(".csv");
+    std::fs::write(&path.0, "id,name\n1,Ada\n2,Grace\n").unwrap();
+    db.execute("CREATE TABLE strict2 (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO strict2 VALUES (1, 'existing');");
+    let notes = Temp::file(".csv");
+    std::fs::write(&notes.0, "keep me").unwrap();
+    let mut request = ImportRequest::new(&path.0, csv(), "\"strict2\"");
+    request.error_policy = ImportErrorPolicy::SkipRow;
+    request.rejected_rows_file = Some(notes.0.clone());
+    assert!(import(&db, &request).is_err());
+    assert_eq!(std::fs::read_to_string(&notes.0).unwrap(), "keep me");
+    // The source file itself is refused even when replacing was confirmed.
+    request.rejected_rows_file = Some(path.0.clone());
+    request.overwrite_rejected_rows_file = true;
+    assert!(import(&db, &request).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path.0).unwrap(),
+        "id,name\n1,Ada\n2,Grace\n"
+    );
+    // Nothing was inserted by the refused imports.
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM strict2").as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
 fn an_import_is_refused_on_a_connection_tagged_read_only() {
     let db = setup();
     let mut read_only = TestDatabase::with_read_only(true);

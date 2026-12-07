@@ -17,7 +17,9 @@ functions and exports the entry points its manifest needs, then copies it to
 `<user data>/plugins/<id>.wasm`. Enabled state and query consents are kept in
 `<user data>/plugins/plugins.json`, written atomically (a temporary file moved into place). A
 second module whose manifest declares an id already loaded is not loaded: it is listed among the
-broken plugins with the reason.
+broken plugins with the reason. The id `plugins` (in any case) is reserved for that state file.
+Installing a plugin again replaces any earlier copy of it, even one dropped into the folder under
+another file name.
 
 ## Manifest
 

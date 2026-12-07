@@ -55,7 +55,8 @@ fn classify(value: &Value) -> InferredColumnType {
         Value::Int(_) | Value::UInt(_) => InferredColumnType::WholeNumber,
         Value::Float(_) | Value::Decimal(_) => InferredColumnType::FractionalNumber,
         Value::Date(_) => InferredColumnType::Date,
-        Value::DateTime(_) | Value::DateTimeTz(_) => InferredColumnType::DateTime,
+        Value::DateTime(_) => InferredColumnType::DateTime,
+        Value::DateTimeTz(_) => InferredColumnType::ZonedDateTime,
         Value::Text(text) => classify_text(text),
         _ => InferredColumnType::Text,
     }
@@ -75,7 +76,7 @@ fn classify_text(text: &str) -> InferredColumnType {
     if trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("false") {
         return InferredColumnType::Boolean;
     }
-    // The invariant culture is deliberate: a file's meaning must not depend on the machine
+    // One spelling (a dot as decimal separator, no grouping) is deliberate: a file's meaning must not depend on the machine
     // reading it, and a comma decimal separator would otherwise turn "1,5" into an integer on one
     // machine and text on another.
     if parse_long(trimmed).is_some() {
@@ -90,8 +91,11 @@ fn classify_text(text: &str) -> InferredColumnType {
     if NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok() && trimmed.len() == 10 {
         return InferredColumnType::Date;
     }
-    if parse_timestamp_shape(trimmed, true).is_some() {
-        return InferredColumnType::DateTime;
+    if let Some((_, offset)) = parse_timestamp_shape(trimmed, true) {
+        return match offset {
+            Some(_) => InferredColumnType::ZonedDateTime,
+            None => InferredColumnType::DateTime,
+        };
     }
     InferredColumnType::Text
 }
@@ -111,11 +115,12 @@ fn widen(current: InferredColumnType, seen: InferredColumnType) -> InferredColum
     if current == seen {
         return current;
     }
-    // Whole numbers fit in a decimal column, and a date fits in a timestamp. Nothing else
-    // combines, so the column becomes text.
+    // Whole numbers fit in a decimal column, and a date fits in a timestamp; a column mixing
+    // zoned and plain timestamps is a plain timestamp, the only type every value fits. Nothing
+    // else combines, so the column becomes text.
     match (current, seen) {
         (WholeNumber, FractionalNumber) | (FractionalNumber, WholeNumber) => FractionalNumber,
-        (Date, DateTime) | (DateTime, Date) => DateTime,
+        (Date | DateTime | ZonedDateTime, Date | DateTime | ZonedDateTime) => DateTime,
         _ => Text,
     }
 }
@@ -193,7 +198,7 @@ fn parse_timestamp_shape(text: &str, strict: bool) -> Option<(NaiveDateTime, Opt
     Some((date.and_time(time), offset))
 }
 
-/// A date and time with or without a zone, read loosely in the invariant shapes files carry; a bare date is midnight.
+/// A date and time with or without a zone, read loosely in the shapes files carry (`yyyy-mm-dd`, then the time); a bare date is midnight.
 pub fn parse_date_time_offset(text: &str) -> Option<(NaiveDateTime, Option<FixedOffset>)> {
     let t = text.trim();
     if t.len() == 10 {
@@ -220,8 +225,8 @@ pub fn parse_datetime_loose(text: &str) -> Option<NaiveDateTime> {
 /// Reads text from a file as the type its target column holds.
 ///
 /// A text format yields only strings, and PostgreSQL has no implicit cast from text to a number, a
-/// boolean or a date: every row of every typed column was refused (42804). The value is parsed in
-/// the invariant culture, which is how every export of this application writes it; text that does
+/// boolean or a date: every row of every typed column was refused (42804). The value is parsed with
+/// a dot as the decimal separator and no grouping, which is how every export of this application writes it; text that does
 /// not parse is passed on unchanged, so the engine's own refusal is what the user sees for that
 /// row, rather than a guess. Values that are not text are bound as they are.
 pub fn convert_for_column(value: Value, target: Option<(ValueKind, &str)>) -> Value {
@@ -357,6 +362,10 @@ mod tests {
             infer_kind(&["2026-01-04T10:30:00.1234567+02:00", "2026-01-04 10:30:00.5"]),
             DateTime
         );
+        assert_eq!(
+            infer_kind(&["2026-01-04T10:30:00Z", "2026-01-04T10:30:00+02:00"]),
+            ZonedDateTime
+        );
     }
 
     #[test]
@@ -397,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn numbers_are_read_with_the_invariant_culture() {
+    fn numbers_are_read_with_a_dot_and_no_grouping() {
         assert_eq!(infer_kind(&["1,5", "2,5"]), Text);
         assert_eq!(infer_kind(&["1.5", "2.5"]), FractionalNumber);
     }

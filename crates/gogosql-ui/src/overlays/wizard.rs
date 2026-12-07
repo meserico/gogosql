@@ -226,6 +226,74 @@ pub fn format_settings(
         });
 }
 
+/// The open connections a wizard offers, read again only when the list of sessions changed
+/// rather than copied and filtered on every frame.
+#[derive(Default)]
+pub struct OpenSessions {
+    key: Option<(u64, usize)>,
+    list: Vec<std::sync::Arc<gogosql_data::Session>>,
+}
+
+impl OpenSessions {
+    pub fn new(state: &crate::state::AppState) -> Self {
+        let mut sessions = Self::default();
+        sessions.refresh(state);
+        sessions
+    }
+
+    /// Brings the list up to date with the connections opened or closed since the last call.
+    pub fn refresh(&mut self, state: &crate::state::AppState) {
+        let key = (state.connections.revision(), state.closing_sessions.len());
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.list = state
+                .sessions()
+                .into_iter()
+                .filter(|s| s.is_open())
+                .collect();
+        }
+    }
+
+    pub fn list(&self) -> &[std::sync::Arc<gogosql_data::Session>] {
+        &self.list
+    }
+}
+
+/// The formats a wizard offers, with their ids and translated names, built once with the
+/// wizard instead of on every frame of the format step.
+pub struct FormatChoices {
+    pub formats: Vec<std::sync::Arc<dyn gogosql_transfer::DataFormat>>,
+    pub ids: Vec<String>,
+    names: Vec<String>,
+}
+
+impl FormatChoices {
+    pub fn new(formats: Vec<std::sync::Arc<dyn gogosql_transfer::DataFormat>>) -> Self {
+        let ids = formats.iter().map(|f| f.id().0).collect();
+        let names = formats
+            .iter()
+            .map(|f| t(f.display_name_key()).to_string())
+            .collect();
+        Self {
+            formats,
+            ids,
+            names,
+        }
+    }
+
+    /// The translated name of the format `id` (the id itself when it is not offered).
+    pub fn name<'a>(&'a self, id: &'a str) -> &'a str {
+        self.ids
+            .iter()
+            .position(|i| i == id)
+            .map_or(id, |i| self.names[i].as_str())
+    }
+
+    pub fn find(&self, id: &str) -> Option<&std::sync::Arc<dyn gogosql_transfer::DataFormat>> {
+        self.formats.iter().find(|f| f.id().0 == id)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

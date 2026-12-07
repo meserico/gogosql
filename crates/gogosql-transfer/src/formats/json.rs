@@ -53,13 +53,14 @@ impl DataFormat for JsonDataFormat {
         &self,
         input: Input,
         _options: &FormatOptions,
-        _context: &TransferContext,
+        context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
         Ok(Box::new(JsonSource {
             input: Some(input),
             records: None,
             schema: None,
             index: HashMap::new(),
+            row_limit: context.row_limit,
         }))
     }
     fn create_sink(
@@ -546,6 +547,9 @@ struct JsonSource {
     schema: Option<DataSchema>,
     /// Each column's position, by property name.
     index: HashMap<String, usize>,
+    /// A preview reads only this many rows, so only they are scanned for column names: the
+    /// whole of a multi-gigabyte file is not read to show twenty rows.
+    row_limit: Option<usize>,
 }
 
 impl JsonSource {
@@ -565,8 +569,12 @@ impl JsonSource {
         // introduce a property the first one omitted, and dropping it would lose data.
         let mut names: Vec<String> = Vec::new();
         let mut scanner = RecordScanner::new(&mut reader);
-        while let Some(record) = scanner.next_record().map_err(invalid_operation)? {
+        let mut scanned = 0usize;
+        while self.row_limit.is_none_or(|limit| scanned < limit)
+            && let Some(record) = scanner.next_record().map_err(invalid_operation)?
+        {
             check(cancel)?;
+            scanned += 1;
             if let Json::Object(members) = record {
                 for (key, _) in members {
                     if !self.index.contains_key(&key) {

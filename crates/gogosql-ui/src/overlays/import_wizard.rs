@@ -21,10 +21,10 @@ use crate::theme::Palette;
 use crate::widgets;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnMapping, DataRow, DataSchema,
-    FormatOptions, ImportConflictPolicy, ImportErrorPolicy, ImportHistoryEntry, ImportResult,
-    ImportedColumn, InferredColumn, InferredColumnType, MetadataNode, MetadataNodeKind,
-    Notification, NotificationSeverity, import_definition,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnMapping, DataSchema, FormatOptions,
+    ImportConflictPolicy, ImportErrorPolicy, ImportHistoryEntry, ImportResult, ImportedColumn,
+    InferredColumn, InferredColumnType, MetadataNode, MetadataNodeKind, Notification,
+    NotificationSeverity, import_definition,
 };
 use gogosql_data::Session;
 use gogosql_transfer::{DataFormat, ImportRequest};
@@ -44,6 +44,9 @@ const STEP_HEADERS: [&str; 5] = [
     "Wizard_Import_Summary",
 ];
 const PREVIEW_ROWS: usize = 20;
+/// How many rows the background preview reads to propose the column types of a new table: far
+/// more than it shows, so a value that only turns up on row 21 still decides the type.
+const TYPE_SAMPLE_ROWS: usize = 10_000;
 const COLUMNS_SHOWN: usize = 12;
 
 /// One file column and where it goes.
@@ -52,6 +55,8 @@ pub struct ColumnMappingRow {
     pub source_column: String,
     pub source_index: usize,
     pub inferred: InferredColumnType,
+    /// The translated name of `inferred`, written once with the mapping.
+    pub inferred_label: String,
     pub is_included: bool,
     pub target_column: String,
     pub type_name: String,
@@ -97,7 +102,10 @@ pub struct ImportModel {
     pub format_id: Option<String>,
     pub options: FormatOptions,
     pub schema: Option<DataSchema>,
-    pub rows: Vec<DataRow>,
+    /// The preview's rows as shown (`None` for a null), formatted once when they arrive.
+    pub preview_cells: Vec<Vec<Option<String>>>,
+    /// The column types proposed from the sampled rows, one per column of `schema`.
+    pub inferred: Vec<InferredColumnType>,
     pub preview_loading: bool,
     pub preview_failure: Option<String>,
     pub tables: Vec<MetadataNode>,
@@ -124,6 +132,9 @@ pub struct ImportModel {
     pub mapping_failure: Option<String>,
     /// Where skipped rows are written (empty: not written).
     pub rejected_file: String,
+    /// The rejected-rows file was chosen in a save dialog, which asked before replacing it;
+    /// a typed or restored path never replaces an existing file.
+    pub rejected_overwrite: bool,
     /// What is switched off on the target while the rows go in.
     pub relax: Vec<gogosql_data::admin::RelaxKind>,
     /// The CREATE TABLE for a new target, as the user edited it.
@@ -413,7 +424,10 @@ impl ImportModel {
             }
         } else if self.new_table_name.trim().is_empty() {
             errors.push(t("Validation_TableNameRequired").to_string());
-        } else if self.new_table_name.split('.').any(|p| p.trim().is_empty()) {
+        } else if split_name(&self.new_table_name)
+            .iter()
+            .any(|p| p.is_empty())
+        {
             // "sales." or ".orders" names a schema without a table, or a table in no schema.
             errors.push(t("Validation_TableNameParts").to_string());
         } else if let Some(existing) = self.find_table(self.new_table_name.trim()) {
@@ -423,7 +437,19 @@ impl ImportModel {
                 &[&table_display(&self.tables[existing])],
             ));
         }
+        if self.writes_rejected_file()
+            && std::path::Path::new(self.rejected_file.trim())
+                == std::path::Path::new(self.source_path.trim())
+        {
+            // Writing the skipped rows over the file being read would destroy it.
+            errors.push(t("Validation_RejectedIsSource").to_string());
+        }
         errors
+    }
+
+    /// Whether skipped rows go to a file.
+    pub fn writes_rejected_file(&self) -> bool {
+        self.error_policy == ImportErrorPolicy::SkipRow && !self.rejected_file.trim().is_empty()
     }
 
     pub fn mapping_key(&self, session: Option<uuid::Uuid>) -> MappingKey {
@@ -479,6 +505,7 @@ impl ImportModel {
                 source_column: source.clone(),
                 source_index: index,
                 inferred: kind,
+                inferred_label: t(&format!("ColumnType_{kind:?}")).to_string(),
                 is_included: !self.target_exists || matched.is_some(),
                 target_column: matched.unwrap_or_else(|| {
                     if self.target_exists {
@@ -674,6 +701,23 @@ impl ImportModel {
     }
 }
 
+/// What the preview task reads: the file's columns, the rows shown (already formatted), and the
+/// column types proposed from a larger sample.
+type PreviewSample = (
+    DataSchema,
+    Vec<Vec<Option<String>>>,
+    Vec<InferredColumnType>,
+);
+
+/// What the relax support was asked for: the connection and the target table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelaxKey {
+    session: uuid::Uuid,
+    is_new_table: bool,
+    selected_table: Option<usize>,
+    new_table_name: String,
+}
+
 /// Where a restored import is on its way to the summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Restore {
@@ -690,12 +734,17 @@ pub struct ImportWizard {
     replace_armed: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub model: ImportModel,
     nav: WizardNav,
-    sessions: Vec<Arc<Session>>,
+    sessions: wizard::OpenSessions,
     session: Option<Arc<Session>>,
-    formats: Vec<Arc<dyn DataFormat>>,
+    formats: wizard::FormatChoices,
     revealed: bool,
     tables: Option<Pending<Vec<MetadataNode>>>,
-    preview: Option<Pending<(DataSchema, Vec<DataRow>)>>,
+    preview: Option<Pending<PreviewSample>>,
+    /// A free rejected-rows path next to the source, looked for off the interface thread.
+    rejected_proposal: Option<std::sync::mpsc::Receiver<std::path::PathBuf>>,
+    /// Which engine hooks can switch things off for the target, and for which target: asked
+    /// once per connection and target rather than on every frame.
+    relax_support: Option<(RelaxKey, Vec<bool>)>,
     target: Option<(Pending<Option<DataSchema>>, MappingKey)>,
     running: Option<Pending<ImportResult>>,
     dialog: Option<PendingDialog>,
@@ -717,17 +766,13 @@ impl ImportWizard {
         session: Option<Arc<Session>>,
         target: Option<MetadataNode>,
     ) -> Self {
-        let sessions: Vec<Arc<Session>> = state
-            .sessions()
-            .into_iter()
-            .filter(|s| s.is_open())
-            .collect();
+        let sessions = wizard::OpenSessions::new(state);
         let session = session
             .filter(|s| s.is_open())
-            .or_else(|| sessions.first().cloned());
-        let formats = state.transfer.registry().readable();
+            .or_else(|| sessions.list().first().cloned());
+        let formats = wizard::FormatChoices::new(state.transfer.registry().readable());
         let mut model = ImportModel::default();
-        if let Some(first) = formats.first() {
+        if let Some(first) = formats.formats.first() {
             model.format_id = Some(first.id().0);
             model.options = first.create_options();
         }
@@ -745,6 +790,8 @@ impl ImportWizard {
             revealed: false,
             tables: None,
             preview: None,
+            rejected_proposal: None,
+            relax_support: None,
             target: None,
             running: None,
             dialog: None,
@@ -841,6 +888,7 @@ impl ImportWizard {
         wizard.model.source_path = entry.source_path.clone();
         if let Some(format) = wizard
             .formats
+            .formats
             .iter()
             .find(|f| f.id().0.eq_ignore_ascii_case(&entry.format_id))
         {
@@ -865,11 +913,10 @@ impl ImportWizard {
         } else {
             wizard.model.new_table_name = entry.target_table.clone();
         }
-        if !wizard
-            .model
-            .file_errors(|p| std::path::Path::new(p).is_file())
-            .is_empty()
-        {
+        // Whether the file is still there is asked off the interface thread: the restore waits
+        // for the answer with the preview, and goes back to the file step when it is gone.
+        wizard.file_probe.is_file(wizard.model.source_path.trim());
+        if !wizard.model.file_errors(|_| true).is_empty() {
             wizard.nav.current = STEP_FILE;
             wizard.revealed = true;
             return wizard;
@@ -918,7 +965,7 @@ impl ImportWizard {
 
     fn format(&self) -> Option<Arc<dyn DataFormat>> {
         let id = self.model.format_id.as_deref()?;
-        self.formats.iter().find(|f| f.id().0 == id).cloned()
+        self.formats.find(id).cloned()
     }
 
     fn quote(&self) -> impl Fn(&str) -> String + use<> {
@@ -982,14 +1029,38 @@ impl ImportWizard {
                 self.model.preview_loading = true;
                 self.model.preview_failure = None;
                 self.model.schema = None;
-                self.model.rows.clear();
+                self.model.preview_cells.clear();
+                self.model.inferred.clear();
                 let path = std::path::PathBuf::from(self.model.source_path.trim());
                 let options = self.model.options.clone();
                 let transfer = state.transfer.clone();
                 let descriptor = BackgroundTaskDescriptor::new("Wizard_Import_Preview")
                     .category(BackgroundTaskCategory::Import);
                 self.preview = Some(state.spawn(descriptor, move |_, cancel| {
-                    transfer.preview(&path, format.as_ref(), &options, PREVIEW_ROWS, cancel)
+                    // One read serves both: the first rows are shown, and the whole sample
+                    // proposes the column types the summary's CREATE TABLE declares.
+                    let (schema, rows) = transfer.preview(
+                        &path,
+                        format.as_ref(),
+                        &options,
+                        TYPE_SAMPLE_ROWS,
+                        cancel,
+                    )?;
+                    let inferred = gogosql_transfer::infer_column_types(&schema, &rows)
+                        .into_iter()
+                        .map(|c| c.kind)
+                        .collect();
+                    let cells = rows
+                        .iter()
+                        .take(PREVIEW_ROWS)
+                        .map(|row| {
+                            row.iter()
+                                .take(PREVIEW_COLUMNS)
+                                .map(|v| (!v.is_null()).then(|| crate::results::copy::display(v)))
+                                .collect()
+                        })
+                        .collect();
+                    Ok((schema, cells, inferred))
                 }));
             }
             STEP_MAPPING => {
@@ -1022,14 +1093,10 @@ impl ImportWizard {
     }
 
     fn build_mapping(&mut self, key: MappingKey, existing: Option<DataSchema>) {
-        let Some(schema) = self.model.schema.clone() else {
+        if self.model.schema.is_none() {
             return;
-        };
-        let inferred: Vec<InferredColumnType> =
-            gogosql_transfer::infer_column_types(&schema, &self.model.rows)
-                .into_iter()
-                .map(|c| c.kind)
-                .collect();
+        }
+        let inferred = self.model.inferred.clone();
         let dialect = self.session.as_ref().map(|s| s.dialect());
         let engine_types: Vec<String> = dialect
             .as_ref()
@@ -1073,9 +1140,10 @@ impl ImportWizard {
         if let Some(result) = take_finished(&mut self.preview) {
             self.model.preview_loading = false;
             match result {
-                Ok((schema, rows)) => {
+                Ok((schema, cells, inferred)) => {
                     self.model.schema = Some(schema);
-                    self.model.rows = rows;
+                    self.model.preview_cells = cells;
+                    self.model.inferred = inferred;
                 }
                 Err(error) => {
                     if !error.is_cancelled() {
@@ -1124,9 +1192,20 @@ impl ImportWizard {
                     }
                     DialogPurpose::Other(tag) if tag == "import-rejected" => {
                         self.model.rejected_file = path.to_string_lossy().into_owned();
+                        // The save dialog asked before replacing a file that is there.
+                        self.model.rejected_overwrite = true;
                     }
                     _ => {}
                 }
+            }
+        }
+        if let Some(rx) = &self.rejected_proposal
+            && let Ok(path) = rx.try_recv()
+        {
+            self.rejected_proposal = None;
+            if self.model.rejected_file.trim().is_empty() {
+                self.model.rejected_file = path.to_string_lossy().into_owned();
+                self.model.rejected_overwrite = false;
             }
         }
         if let Some(result) = take_finished(&mut self.running)
@@ -1149,8 +1228,16 @@ impl ImportWizard {
     /// A restored import moves on by itself as far as its choices are still valid.
     fn advance_restore(&mut self, state: &AppState) {
         match self.restore {
-            Some(Restore::Preview) if self.preview.is_none() && self.tables.is_none() => {
-                if !self.model.preview_errors().is_empty() {
+            Some(Restore::Preview)
+                if self.preview.is_none()
+                    && self.tables.is_none()
+                    && !self.file_probe.is_pending() =>
+            {
+                if !self.file_probe.is_file(self.model.source_path.trim()) {
+                    self.restore = None;
+                    self.nav.current = STEP_FILE;
+                    self.revealed = true;
+                } else if !self.model.preview_errors().is_empty() {
                     self.restore = None;
                     self.nav.current = STEP_PREVIEW;
                     self.revealed = true;
@@ -1235,8 +1322,9 @@ impl ImportWizard {
             m.conflict_policy
         };
         request.error_policy = m.error_policy;
-        if m.error_policy == ImportErrorPolicy::SkipRow && !m.rejected_file.trim().is_empty() {
+        if m.writes_rejected_file() {
             request.rejected_rows_file = Some(m.rejected_file.trim().into());
+            request.overwrite_rejected_rows_file = m.rejected_overwrite;
         }
         if request.create_target_if_missing {
             request.create_statement = m
@@ -1270,21 +1358,76 @@ impl ImportWizard {
         }));
     }
 
+    /// Writes the definition file on a background task: a slow or network folder never stalls
+    /// a frame. A failure is reported by the task service, success by a notification.
     fn save_definition(&self, state: &AppState, path: &std::path::Path) {
         let Some(session) = &self.session else { return };
         let Some(entry) = self.model.describe(session.descriptor(), 0) else {
             return;
         };
-        match import_definition::write(path, &entry) {
-            Ok(()) => state.notify(
-                Notification::new("ImportDefinition_SavedTitle", NotificationSeverity::Success)
-                    .message("ImportDefinition_Saved", &[&path.display()])
-                    .dismiss_after(Duration::from_secs(6)),
-            ),
-            Err(error) => {
-                state.report(&error.into(), "ImportDefinition_SaveFailed");
-            }
+        let path = path.to_path_buf();
+        let notifications = state.notifications.clone();
+        let descriptor = BackgroundTaskDescriptor::new("ImportDefinition_SaveTitle")
+            .category(BackgroundTaskCategory::Import);
+        state
+            .spawn(descriptor, move |_, _| {
+                import_definition::write(&path, &entry)?;
+                notifications.notify(
+                    Notification::new("ImportDefinition_SavedTitle", NotificationSeverity::Success)
+                        .message("ImportDefinition_Saved", &[&path.display()])
+                        .dismiss_after(Duration::from_secs(6)),
+                );
+                Ok(())
+            })
+            .detach();
+    }
+
+    /// Proposes a rejected-rows file next to the source under a name no file holds yet, found
+    /// off the interface thread.
+    fn propose_rejected_file(&mut self) {
+        if !self.model.rejected_file.trim().is_empty()
+            || self.rejected_proposal.is_some()
+            || self.model.source_path.trim().is_empty()
+        {
+            return;
         }
+        let source = std::path::PathBuf::from(self.model.source_path.trim());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(gogosql_transfer::fresh_rejected_rows_path(&source));
+        });
+        self.rejected_proposal = Some(rx);
+    }
+
+    /// Which relax kinds the engine supports for the current target, asked again only when the
+    /// connection or the target changed.
+    fn relax_support(&mut self) -> Option<&[bool]> {
+        let session = self.session.as_ref()?;
+        let fresh = self.relax_support.as_ref().is_none_or(|(key, _)| {
+            key.session != session.id()
+                || key.is_new_table != self.model.is_new_table
+                || key.selected_table != self.model.selected_table
+                || key.new_table_name != self.model.new_table_name
+        });
+        if fresh {
+            let admin = session.provider().admin();
+            let dialect = session.dialect();
+            let node = self.target_node();
+            let supported = gogosql_data::admin::RelaxKind::ALL
+                .into_iter()
+                .map(|kind| admin.import_relax(dialect.as_ref(), &node, kind).is_some())
+                .collect();
+            self.relax_support = Some((
+                RelaxKey {
+                    session: session.id(),
+                    is_new_table: self.model.is_new_table,
+                    selected_table: self.model.selected_table,
+                    new_table_name: self.model.new_table_name.clone(),
+                },
+                supported,
+            ));
+        }
+        self.relax_support.as_ref().map(|(_, s)| s.as_slice())
     }
 
     // ---- steps -------------------------------------------------------------------------------
@@ -1331,6 +1474,7 @@ impl ImportWizard {
         if browse {
             let mut extensions: Vec<String> = self
                 .formats
+                .formats
                 .iter()
                 .flat_map(|f| {
                     f.extensions()
@@ -1347,13 +1491,8 @@ impl ImportWizard {
                 vec![(t("Wizard_Format").to_string(), extensions)],
             ));
         }
-        let ids: Vec<String> = self.formats.iter().map(|f| f.id().0).collect();
-        let names: Vec<(String, String)> = self
-            .formats
-            .iter()
-            .map(|f| (f.id().0, t(f.display_name_key()).to_string()))
-            .collect();
         let mut chosen = self.model.format_id.clone().unwrap_or_default();
+        let formats = &self.formats;
         let format_error = errors
             .contains(&"Validation_ChooseFormat")
             .then(|| t("Validation_ChooseFormat"));
@@ -1363,21 +1502,15 @@ impl ImportWizard {
                 "import_format",
                 t("Wizard_Format"),
                 &mut chosen,
-                &ids,
+                &formats.ids,
                 260.0,
-                |id| {
-                    names
-                        .iter()
-                        .find(|(i, _)| i == id)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| id.clone())
-                },
+                |id| formats.name(id).to_string(),
             );
             widgets::hint(ui, t("Hint_Import_Format"));
             changed
         });
         if changed {
-            if let Some(format) = self.formats.iter().find(|f| f.id().0 == chosen) {
+            if let Some(format) = self.formats.find(&chosen) {
                 self.model.options = format.create_options();
             }
             self.model.format_id = Some(chosen);
@@ -1430,16 +1563,14 @@ impl ImportWizard {
                                 );
                             }
                             ui.end_row();
-                            for row in &self.model.rows {
-                                for value in row.iter().take(PREVIEW_COLUMNS) {
-                                    let text = crate::results::copy::display(value);
-                                    if value.is_null() {
-                                        ui.label(
+                            for row in &self.model.preview_cells {
+                                for cell in row {
+                                    match cell {
+                                        Some(text) => ui.label(text.as_str()),
+                                        None => ui.label(
                                             RichText::new("NULL").italics().color(p.null_text),
-                                        );
-                                    } else {
-                                        ui.label(text);
-                                    }
+                                        ),
+                                    };
                                 }
                                 ui.end_row();
                             }
@@ -1472,7 +1603,7 @@ impl ImportWizard {
                 .width(320.0)
                 .selected_text(label)
                 .show_ui(ui, |ui| {
-                    for s in &self.sessions {
+                    for s in self.sessions.list() {
                         if ui
                             .selectable_label(
                                 Some(s.id()) == current,
@@ -1576,28 +1707,39 @@ impl ImportWizard {
                 });
             }
         }
+        let mut skip_chosen = false;
         widgets::field(ui, t("Wizard_Import_OnError"), None, |ui| {
-            for policy in [ImportErrorPolicy::Abort, ImportErrorPolicy::SkipRow] {
-                widgets::radio_value(
-                    ui,
-                    &mut self.model.error_policy,
-                    policy,
-                    t(&format!("Enum_ImportErrorPolicy_{policy:?}")),
-                );
+            for (policy, key) in [
+                (ImportErrorPolicy::Abort, "Enum_ImportErrorPolicy_Abort"),
+                (ImportErrorPolicy::SkipRow, "Enum_ImportErrorPolicy_SkipRow"),
+            ] {
+                if widgets::radio_value(ui, &mut self.model.error_policy, policy, t(key))
+                    && policy == ImportErrorPolicy::SkipRow
+                {
+                    skip_chosen = true;
+                }
             }
         });
+        if skip_chosen {
+            self.propose_rejected_file();
+        }
         if self.model.error_policy == ImportErrorPolicy::SkipRow {
             let mut browse = false;
             widgets::field(ui, t("Wizard_Import_RejectedFile"), None, |ui| {
                 ui.horizontal(|ui| {
-                    crate::widgets::name_field(
+                    if crate::widgets::name_field(
                         ui.add(
                             egui::TextEdit::singleline(&mut self.model.rejected_file)
                                 .hint_text(t("Wizard_Import_RejectedHint"))
                                 .desired_width(300.0),
                         ),
                         t("Wizard_Import_RejectedFile"),
-                    );
+                    )
+                    .changed()
+                    {
+                        // A typed path never replaces a file that is there.
+                        self.model.rejected_overwrite = false;
+                    }
                     browse = ui.button(t("Connection_Browse")).clicked();
                 });
             });
@@ -1615,14 +1757,13 @@ impl ImportWizard {
                 ));
             }
         }
-        if let Some(session) = &self.session {
-            let admin = session.provider().admin();
-            let node = self.target_node();
-            let dialect = session.dialect();
+        if let Some(support) = self.relax_support().map(<[bool]>::to_vec) {
             widgets::field(ui, t("Wizard_Import_Relax"), None, |ui| {
                 ui.vertical(|ui| {
-                    for kind in gogosql_data::admin::RelaxKind::ALL {
-                        let supported = admin.import_relax(dialect.as_ref(), &node, kind).is_some();
+                    for (kind, supported) in gogosql_data::admin::RelaxKind::ALL
+                        .into_iter()
+                        .zip(support.iter().copied())
+                    {
                         let mut on = self.model.relax.contains(&kind);
                         let r = ui
                             .add_enabled(
@@ -1717,7 +1858,7 @@ impl ImportWizard {
                             ui.vertical(|ui| {
                                 ui.label(&mapping.source_column);
                                 ui.label(
-                                    RichText::new(t(&format!("ColumnType_{:?}", mapping.inferred)))
+                                    RichText::new(mapping.inferred_label.as_str())
                                         .size(11.0)
                                         .color(p.muted),
                                 );
@@ -1855,6 +1996,16 @@ impl ImportWizard {
             t("Wizard_Import_OnError"),
             t(&format!("Enum_ImportErrorPolicy_{:?}", m.error_policy)).to_string(),
         ));
+        if m.error_policy == ImportErrorPolicy::SkipRow {
+            lines.push((
+                t("Wizard_Import_RejectedFile"),
+                if m.writes_rejected_file() {
+                    m.rejected_file.trim().to_string()
+                } else {
+                    t("Wizard_Import_Summary_RejectedNone").to_string()
+                },
+            ));
+        }
         lines.push((t("Wizard_Import_Summary_Columns"), m.columns_summary()));
         wizard::summary(ui, &lines);
         if m.is_new_table && !m.target_exists {
@@ -1959,11 +2110,7 @@ impl Overlay for ImportWizard {
             self.run(state);
         }
         // Connections opened or closed while the wizard is up show in its list.
-        self.sessions = state
-            .sessions()
-            .into_iter()
-            .filter(|s| s.is_open())
-            .collect();
+        self.sessions.refresh(state);
         self.poll(state);
         if self.done {
             return OverlayResult::Close;
@@ -2090,6 +2237,7 @@ impl Overlay for ImportWizard {
             || self.target.is_some()
             || self.running.is_some()
             || self.file_probe.is_pending()
+            || self.rejected_proposal.is_some()
         {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
@@ -2272,6 +2420,27 @@ mod tests {
         assert!(m.mapping_is_current(&key(&m)));
         m.new_table_name = "other".into();
         assert!(!m.mapping_is_current(&key(&m)));
+    }
+
+    #[test]
+    fn a_new_table_name_is_checked_part_by_part_and_never_names_the_source_for_rejects() {
+        let mut m = model_with_file();
+        m.new_table_name = "\"\".orders".into();
+        assert!(
+            m.target_errors(true)
+                .contains(&t("Validation_TableNameParts").to_string())
+        );
+        // A dot inside quotes belongs to the name.
+        m.new_table_name = "\"sales.2024\"".into();
+        assert!(m.target_errors(true).is_empty());
+        m.error_policy = ImportErrorPolicy::SkipRow;
+        m.rejected_file = " f.csv ".into();
+        assert!(
+            m.target_errors(true)
+                .contains(&t("Validation_RejectedIsSource").to_string())
+        );
+        m.rejected_file = "f_rejected.csv".into();
+        assert!(m.target_errors(true).is_empty());
     }
 
     #[test]

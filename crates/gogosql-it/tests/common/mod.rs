@@ -12,7 +12,7 @@ use gogosql_abstractions::{
 use gogosql_data::admin::{AdminView, MaintenanceOp};
 use gogosql_data::{DatabaseProvider, Session};
 use gogosql_transfer::{
-    CsvDataFormat, ExportRequest, ImportRequest, JsonDataFormat, TransferService,
+    CsvDataFormat, ExportRequest, ImportRequest, JsonDataFormat, ParquetDataFormat, TransferService,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -585,6 +585,61 @@ pub fn transfer_roundtrip(
         };
         assert_eq!(norm(&got), norm(&expected), "{ext} roundtrip");
     }
+}
+
+/// Zoned timestamps through Parquet: `source` (a table whose `at` column holds zoned values,
+/// ordered by `id`) is exported to a Parquet file and imported into `target`, a table the import
+/// creates. Every value must come back as the same instant, whatever the session's time zone.
+pub fn transfer_parquet_zoned_timestamps(session: &Arc<Session>, source: &str, target: &str) {
+    let service = TransferService::default();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zoned.parquet");
+    let format: Arc<dyn gogosql_transfer::DataFormat> = Arc::new(ParquetDataFormat);
+    let request = ExportRequest::new(
+        ExportSource::Table {
+            qualified_name: source.to_string(),
+            display_name: "zoned".into(),
+        },
+        format.clone(),
+        &path,
+    );
+    service
+        .export(
+            session.as_ref(),
+            &request,
+            &NullTaskContext,
+            &CancellationToken::none(),
+        )
+        .unwrap_or_else(|e| panic!("export: {e}"));
+    let mut import = ImportRequest::new(&path, format, target);
+    import.create_target_if_missing = true;
+    service
+        .import(
+            session.as_ref(),
+            &import,
+            &NullTaskContext,
+            &CancellationToken::none(),
+        )
+        .unwrap_or_else(|e| panic!("import: {e}"));
+    let instants = |table: &str| -> Vec<Value> {
+        let (_, rows) = session
+            .with_connection(|c| c.query(&format!("SELECT at FROM {table} ORDER BY id"), &[]))
+            .unwrap_or_else(|e| panic!("{table}: {e}"));
+        rows.into_iter().map(|mut r| r.remove(0)).collect()
+    };
+    let expected = instants(source);
+    assert!(
+        expected
+            .iter()
+            .all(|v| matches!(v, Value::DateTimeTz(_) | Value::Null)),
+        "{expected:?}"
+    );
+    // Zoned values compare as instants: the offsets may differ, the moments may not.
+    assert_eq!(
+        instants(target),
+        expected,
+        "zoned roundtrip through Parquet"
+    );
 }
 
 /// "Load more" through a server-side cursor: a query cut at the row limit keeps its cursor, the

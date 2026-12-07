@@ -432,7 +432,9 @@ impl ShellTabViewer<'_> {
                 d.hash_title(&mut h);
                 // A buffer never saved holds unsaved work too: the dot marks every tab whose
                 // work exists nowhere else.
-                let dirty = d.has_unsaved_work() || d.has_uncommitted_changes();
+                let dirty = d.has_unsaved_work()
+                    || d.has_unapplied_grid_edits()
+                    || d.status().pending_transaction;
                 // A connection with its own colour tints its tabs with a stripe-like dot.
                 let color = d.session().and_then(|s| {
                     gogosql_abstractions::connection_options::connection_color(s.descriptor())

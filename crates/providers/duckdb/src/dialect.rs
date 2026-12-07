@@ -66,6 +66,7 @@ impl Dialect for DuckDbDialect {
             InferredColumnType::Boolean => "BOOLEAN",
             InferredColumnType::Date => "DATE",
             InferredColumnType::DateTime => "TIMESTAMP",
+            InferredColumnType::ZonedDateTime => "TIMESTAMPTZ",
             InferredColumnType::Text => "VARCHAR",
         }
         .to_string()

@@ -115,6 +115,34 @@ pub(crate) fn folder_query_entry(
     }
 }
 
+/// The new path of folder `path` when folder `from` is renamed to `to`: the folder itself and
+/// every folder below it move (`from` → `to`, `from/sub` → `to/sub`); `None` for any other.
+/// The one rule for connections and for the explorer's empty user folders alike.
+pub(crate) fn renamed_folder(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = path.strip_prefix(from)?;
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return None;
+    }
+    Some(format!("{to}{rest}").trim_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::renamed_folder;
+
+    #[test]
+    fn a_rename_moves_the_folder_and_what_is_below_it_only() {
+        assert_eq!(renamed_folder("a", "a", "b").as_deref(), Some("b"));
+        assert_eq!(renamed_folder("a/sub", "a", "b").as_deref(), Some("b/sub"));
+        assert_eq!(
+            renamed_folder("a/x/y", "a", "b/c").as_deref(),
+            Some("b/c/x/y")
+        );
+        assert_eq!(renamed_folder("ab", "a", "b"), None);
+        assert_eq!(renamed_folder("other", "a", "b"), None);
+    }
+}
+
 /// The "Rename folder" field of a folder's context menu. The text being edited belongs to one
 /// folder: opening another folder's menu starts over from that folder's name. Returns
 /// `(from, to)` when OK was pressed.

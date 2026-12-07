@@ -636,10 +636,8 @@ async fn open_ssh(options: &SshOptions, proxy: Option<&ProxyOptions>) -> Result<
     let mut jumps: Vec<Arc<client::Handle<HostKeyCheck>>> = Vec::with_capacity(jump_texts.len());
     for text in jump_texts {
         let (user, host, port) = parse_jump(text);
-        let (mut jump_hop, _) = resolve(&host, port, &user, options.use_config);
-        if jump_hop.user.is_empty() {
-            jump_hop.user = hop.user.clone();
-        }
+        // As OpenSSH: the jump's own configured user, else the local user (never the target's).
+        let (jump_hop, _) = resolve(&host, port, &user, options.use_config);
         let session = through(jumps.last(), proxy, &jump_hop, options).await?;
         jumps.push(Arc::new(session));
     }

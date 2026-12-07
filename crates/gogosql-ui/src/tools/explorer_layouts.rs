@@ -5,7 +5,7 @@
 //! connection menu of the Connections tool and its drag-and-drop folders.
 
 use super::{
-    ExplorerTool, NodeAction, ROOT, ViewOptions, context_menu, find_node, kind_icon, node_caption,
+    ExplorerTool, NodeAction, ROOT, ViewOptions, context_menu, kind_icon, node_caption,
     open_command,
 };
 use crate::commands::AppCommand;
@@ -35,9 +35,171 @@ pub(super) struct LayoutView {
     folder_edit: String,
     /// Folders the user closed (unified layout).
     collapsed_folders: HashSet<String>,
-    /// The node ids selected in each column, for `columns_session` (columns layout).
-    columns: Vec<String>,
+    /// The nodes selected in each column, for `columns_session` (columns layout). Kept whole,
+    /// so neither the details panel nor the level reads look a node up in the tree per frame.
+    columns: Vec<MetadataNode>,
     columns_session: Option<uuid::Uuid>,
+    /// The kept, filtered rows of each column (columns layout), rebuilt only on change.
+    column_rows: Vec<ColumnRows>,
+    /// The connection list every layout but the default draws, rebuilt only on change.
+    entries: EntryCache,
+}
+
+/// The rows of one column of the columns layout: the indices of the nodes the display
+/// switches and the filter keep, with their captions, for what they were computed from.
+#[derive(Default)]
+struct ColumnRows {
+    key: Option<ColumnKey>,
+    /// The filter text it was computed for (compared as `&str`, never cloned per frame).
+    filter: String,
+    /// The parent node id (`ROOT` for the first level).
+    parent: String,
+    rows: Vec<(usize, String)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColumnKey {
+    version: u64,
+    view: u64,
+    culture: u64,
+}
+
+/// A row of the connection list by index: borrowed back into an [`Entry`] each frame, so the
+/// list is built once per change of the saved connections, the open sessions or the folders.
+struct EntryRow {
+    source: Source,
+    session: Option<usize>,
+    /// The folder of a saved connection (`""` for none); `None` for an unsaved session.
+    folder: Option<String>,
+}
+
+/// Where an entry's descriptor comes from.
+#[derive(Clone, Copy)]
+enum Source {
+    /// An index into the saved connections.
+    Saved(usize),
+    /// An index into the open sessions (a session never saved).
+    Unsaved(usize),
+}
+
+/// **Proxy** (GoF) over the connection list: a cached view keyed by the saved list's identity
+/// (`Arc::ptr_eq`), the open sessions and the user's own folders.
+#[derive(Default)]
+struct EntryCache {
+    saved: Option<Arc<Vec<ConnectionDescriptor>>>,
+    sessions: Vec<uuid::Uuid>,
+    user_folders: Vec<String>,
+    rows: Vec<EntryRow>,
+    /// The folders in order (user folders included), with the rows inside each.
+    folders: Vec<(String, Vec<usize>)>,
+    /// The rows at the top level.
+    loose: Vec<usize>,
+}
+
+impl EntryCache {
+    fn refresh(
+        &mut self,
+        saved: &Arc<Vec<ConnectionDescriptor>>,
+        sessions: &[Arc<Session>],
+        user_folders: &[String],
+    ) {
+        let current = self.saved.as_ref().is_some_and(|s| Arc::ptr_eq(s, saved))
+            && self.sessions.len() == sessions.len()
+            && self
+                .sessions
+                .iter()
+                .zip(sessions)
+                .all(|(a, b)| *a == b.id())
+            && self.user_folders.as_slice() == user_folders;
+        if current {
+            return;
+        }
+        self.saved = Some(saved.clone());
+        self.sessions = sessions.iter().map(|s| s.id()).collect();
+        self.user_folders = user_folders.to_vec();
+        self.rows.clear();
+        for (i, s) in sessions.iter().enumerate() {
+            if !saved.iter().any(|d| d.id == s.descriptor().id) {
+                self.rows.push(EntryRow {
+                    source: Source::Unsaved(i),
+                    session: Some(i),
+                    folder: None,
+                });
+            }
+        }
+        for (i, d) in saved.iter().enumerate() {
+            self.rows.push(EntryRow {
+                source: Source::Saved(i),
+                session: sessions.iter().position(|s| s.descriptor().id == d.id),
+                folder: Some(
+                    gogosql_abstractions::connection_options::connection_folder(d).join("/"),
+                ),
+            });
+        }
+        let mut names: BTreeSet<&str> = user_folders.iter().map(String::as_str).collect();
+        names.extend(
+            self.rows
+                .iter()
+                .filter_map(|r| r.folder.as_deref())
+                .filter(|f| !f.is_empty()),
+        );
+        self.folders = names
+            .into_iter()
+            .map(|f| {
+                let inside = (0..self.rows.len())
+                    .filter(|&i| self.rows[i].folder.as_deref() == Some(f))
+                    .collect();
+                (f.to_string(), inside)
+            })
+            .collect();
+        self.loose = (0..self.rows.len())
+            .filter(|&i| self.rows[i].folder.as_deref().is_none_or(str::is_empty))
+            .collect();
+    }
+
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Row `i`, borrowed from the lists it indexes.
+    fn entry<'a>(
+        &'a self,
+        i: usize,
+        saved: &'a [ConnectionDescriptor],
+        sessions: &'a [Arc<Session>],
+    ) -> Entry<'a> {
+        let row = &self.rows[i];
+        let session = row.session.and_then(|s| sessions.get(s));
+        let descriptor = match row.source {
+            Source::Saved(d) => &saved[d],
+            Source::Unsaved(s) => sessions[s].descriptor(),
+        };
+        Entry {
+            descriptor,
+            session,
+            folder: row.folder.as_deref(),
+        }
+    }
+}
+
+/// The connection list of the frame, from the cache (taken out of the tool while drawing, so
+/// the rows can call back into it, and put back by [`put_entries`]).
+fn take_entries(
+    tool: &mut ExplorerTool,
+    state: &AppState,
+    sessions: &[Arc<Session>],
+) -> EntryCache {
+    let mut cache = std::mem::take(&mut tool.layout_view.entries);
+    let folders = tool
+        .prefs
+        .as_ref()
+        .map_or(&[][..], |p| p.folders.as_slice());
+    cache.refresh(&state.saved_connections, sessions, folders);
+    cache
+}
+
+fn put_entries(tool: &mut ExplorerTool, cache: EntryCache) {
+    tool.layout_view.entries = cache;
 }
 
 /// The Strategy interface: draws the explorer panel in one arrangement.
@@ -82,31 +244,13 @@ pub(super) fn strategy(layout: ExplorerLayout) -> &'static dyn LayoutStrategy {
 }
 
 /// A connection as the layouts list it: open sessions that were never saved first, then the
-/// saved connections (with their folder). Borrowed from the session list and the saved list the
-/// layout holds for the frame: nothing is cloned per frame.
+/// saved connections (with their folder). Borrowed from the cached list, the session list and
+/// the saved list: nothing is cloned per frame.
 struct Entry<'a> {
     descriptor: &'a ConnectionDescriptor,
     session: Option<&'a Arc<Session>>,
     /// The folder of a saved connection (`""` for none); `None` for an unsaved session.
-    folder: Option<String>,
-}
-
-fn entries<'a>(saved: &'a [ConnectionDescriptor], sessions: &'a [Arc<Session>]) -> Vec<Entry<'a>> {
-    let mut out: Vec<Entry> = sessions
-        .iter()
-        .filter(|s| !saved.iter().any(|d| d.id == s.descriptor().id))
-        .map(|s| Entry {
-            descriptor: s.descriptor(),
-            session: Some(s),
-            folder: None,
-        })
-        .collect();
-    out.extend(saved.iter().map(|d| Entry {
-        descriptor: d,
-        session: sessions.iter().find(|s| s.descriptor().id == d.id),
-        folder: Some(gogosql_abstractions::connection_options::connection_folder(d).join("/")),
-    }));
-    out
+    folder: Option<&'a str>,
 }
 
 fn current_session(state: &AppState, sessions: &[Arc<Session>]) -> Option<Arc<Session>> {
@@ -288,7 +432,7 @@ fn connection_row(
             &mut tool.layout_view.folder_edit,
         );
     });
-    if let Some(folder) = &entry.folder {
+    if let Some(folder) = entry.folder {
         response.dnd_set_drag_payload(DraggedConnection(id));
         drop_target(ui, &response, state, folder);
     }
@@ -445,33 +589,19 @@ impl LayoutStrategy for Unified {
         if let Some(s) = &current {
             tool.found_panel(ui, state, s);
         }
+        let cache = take_entries(tool, state, sessions);
         let saved = state.saved_connections.clone();
-        let list = entries(&saved, sessions);
-        let mut folders: BTreeSet<String> = tool
-            .prefs
-            .as_ref()
-            .map(|p| p.folders.iter().cloned().collect())
-            .unwrap_or_default();
-        folders.extend(
-            list.iter()
-                .filter_map(|e| e.folder.clone())
-                .filter(|f| !f.is_empty()),
-        );
         egui::ScrollArea::both()
             .id_salt("explorer_unified")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if list.is_empty() {
+                if cache.len() == 0 {
                     ExplorerTool::no_connection(ui, state);
                     return;
                 }
-                for folder in &folders {
+                for (folder, inside) in &cache.folders {
                     let open = !tool.layout_view.collapsed_folders.contains(folder);
-                    let inside: Vec<&Entry> = list
-                        .iter()
-                        .filter(|e| e.folder.as_deref() == Some(folder.as_str()))
-                        .collect();
                     let r = folder_row(ui, folder, open, inside.len());
                     if r.clicked() {
                         if open {
@@ -481,28 +611,34 @@ impl LayoutStrategy for Unified {
                         }
                     }
                     drop_target(ui, &r, state, folder);
-                    r.context_menu(|ui| folder_menu(tool, ui, state, folder, &inside));
+                    r.context_menu(|ui| {
+                        let entries: Vec<Entry> = inside
+                            .iter()
+                            .map(|&i| cache.entry(i, &saved, sessions))
+                            .collect();
+                        folder_menu(tool, ui, state, folder, &entries);
+                    });
                     if open {
-                        for entry in inside {
-                            if connection_row(tool, ui, state, entry, 1, false)
-                                && let Some(s) = &entry.session
+                        for &i in inside {
+                            let entry = cache.entry(i, &saved, sessions);
+                            if connection_row(tool, ui, state, &entry, 1, false)
+                                && let Some(s) = entry.session
                             {
                                 tool.tree_ui(ui, state, s, 2);
                             }
                         }
                     }
                 }
-                for entry in list
-                    .iter()
-                    .filter(|e| e.folder.as_deref().is_none_or(str::is_empty))
-                {
-                    if connection_row(tool, ui, state, entry, 0, false)
-                        && let Some(s) = &entry.session
+                for &i in &cache.loose {
+                    let entry = cache.entry(i, &saved, sessions);
+                    if connection_row(tool, ui, state, &entry, 0, false)
+                        && let Some(s) = entry.session
                     {
                         tool.tree_ui(ui, state, s, 1);
                     }
                 }
             });
+        put_entries(tool, cache);
     }
 }
 
@@ -512,7 +648,7 @@ fn folder_menu(
     ui: &mut Ui,
     state: &mut AppState,
     folder: &str,
-    inside: &[&Entry],
+    inside: &[Entry],
 ) {
     let descriptors: Vec<_> = inside.iter().map(|e| e.descriptor).collect();
     crate::tools::connections::folder_query_entry(ui, state, &descriptors);
@@ -522,15 +658,22 @@ fn folder_menu(
     {
         let to = to.trim().trim_matches('/').to_string();
         if !to.is_empty() && to != from {
+            // The folder and the empty user folders below it move together, by the same rule
+            // the connections inside them follow.
             if let Some(prefs) = tool.prefs.as_mut() {
-                for f in prefs.folders.iter_mut().filter(|f| **f == from) {
-                    f.clone_from(&to);
+                for f in prefs.folders.iter_mut() {
+                    if let Some(renamed) = crate::tools::connections::renamed_folder(f, &from, &to)
+                    {
+                        *f = renamed;
+                    }
                 }
                 prefs.save(state);
             }
-            if tool.layout_view.collapsed_folders.remove(&from) {
-                tool.layout_view.collapsed_folders.insert(to.clone());
-            }
+            let collapsed = std::mem::take(&mut tool.layout_view.collapsed_folders);
+            tool.layout_view.collapsed_folders = collapsed
+                .into_iter()
+                .map(|f| crate::tools::connections::renamed_folder(&f, &from, &to).unwrap_or(f))
+                .collect();
             state.send(wb(W::RenameFolder { from, to }));
         }
     }
@@ -573,20 +716,21 @@ impl LayoutStrategy for Grouped {
         if let Some(s) = &current {
             tool.found_panel(ui, state, s);
         }
+        let cache = take_entries(tool, state, sessions);
         let saved = state.saved_connections.clone();
-        let list = entries(&saved, sessions);
         egui::ScrollArea::both()
             .id_salt("explorer_grouped")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                if list.is_empty() {
+                if cache.len() == 0 {
                     ExplorerTool::no_connection(ui, state);
                     return;
                 }
-                for entry in &list {
-                    if connection_row(tool, ui, state, entry, 0, true)
-                        && let Some(s) = &entry.session
+                for i in 0..cache.len() {
+                    let entry = cache.entry(i, &saved, sessions);
+                    if connection_row(tool, ui, state, &entry, 0, true)
+                        && let Some(s) = entry.session
                     {
                         tool.tree_ui(ui, state, s, 0);
                         ui.add_space(4.0);
@@ -594,6 +738,7 @@ impl LayoutStrategy for Grouped {
                     ui.add_space(2.0);
                 }
             });
+        put_entries(tool, cache);
     }
 }
 
@@ -629,8 +774,8 @@ impl LayoutStrategy for Selector {
         sessions: &[Arc<Session>],
     ) {
         let current = current_session(state, sessions);
+        let cache = take_entries(tool, state, sessions);
         let saved = state.saved_connections.clone();
-        let list = entries(&saved, sessions);
         toolbar(tool, ui, state, current.as_ref(), |tool, ui, state| {
             let label = current
                 .as_ref()
@@ -641,7 +786,8 @@ impl LayoutStrategy for Selector {
                 .selected_text(format!("{}  {label}", icons::DATABASE))
                 .width((ui.available_width() - 100.0).max(80.0))
                 .show_ui(ui, |ui| {
-                    for entry in &list {
+                    for i in 0..cache.len() {
+                        let entry = cache.entry(i, &saved, sessions);
                         let selected = entry
                             .session
                             .as_ref()
@@ -676,6 +822,7 @@ impl LayoutStrategy for Selector {
                 });
             crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
         });
+        put_entries(tool, cache);
         single_tree(tool, ui, state, current);
     }
 }
@@ -692,8 +839,8 @@ impl LayoutStrategy for Tabs {
     ) {
         let p = Palette::of(ui.ctx());
         let current = current_session(state, sessions);
+        let cache = take_entries(tool, state, sessions);
         let saved = state.saved_connections.clone();
-        let list = entries(&saved, sessions);
         egui::Frame::new()
             .fill(p.chrome)
             .inner_margin(egui::Margin::symmetric(6, 4))
@@ -726,7 +873,10 @@ impl LayoutStrategy for Tabs {
                         }
                     }
                     ui.menu_button(icons::PLUS, |ui| {
-                        for entry in list.iter().filter(|e| e.session.is_none()) {
+                        for entry in (0..cache.len())
+                            .map(|i| cache.entry(i, &saved, sessions))
+                            .filter(|e| e.session.is_none())
+                        {
                             let name = crate::workspace::connection_name(entry.descriptor);
                             if ui.button(format!("{}  {name}", icons::CONNECT)).clicked() {
                                 connect(tool, state, entry.descriptor);
@@ -750,6 +900,7 @@ impl LayoutStrategy for Tabs {
                     .on_hover_text(t("Explorer_OpenConnection"));
                 });
             });
+        put_entries(tool, cache);
         toolbar(tool, ui, state, current.as_ref(), |_, _, _| {});
         single_tree(tool, ui, state, current);
     }
@@ -828,24 +979,47 @@ fn node_color(p: &Palette, kind: MetadataNodeKind) -> egui::Color32 {
     }
 }
 
-/// A column: a fixed-width, independently scrolled list.
-fn column(ui: &mut Ui, salt: impl std::hash::Hash + std::fmt::Debug, add: impl FnOnce(&mut Ui)) {
+/// The height of a column row (fixed, so a column lays out only the rows in view).
+const COLUMN_ROW_HEIGHT: f32 = 22.0;
+
+/// A column: a fixed-width, independently scrolled list of `rows` rows, of which only those in
+/// view are drawn (`show_rows`), and an optional line above them (loading, empty).
+fn column(
+    ui: &mut Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    rows: usize,
+    header: impl FnOnce(&mut Ui),
+    mut add: impl FnMut(&mut Ui, usize),
+) {
     let height = ui.available_height();
     ui.allocate_ui_with_layout(
         Vec2::new(COLUMN_WIDTH, height),
         egui::Layout::top_down(egui::Align::Min),
         |ui| {
             ui.set_min_size(Vec2::new(COLUMN_WIDTH, height));
+            header(ui);
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
                 .id_salt(salt)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_rows(ui, COLUMN_ROW_HEIGHT, rows, |ui, range| {
                     ui.spacing_mut().item_spacing.y = 0.0;
-                    add(ui);
+                    for row in range {
+                        add(ui, row);
+                    }
                 });
         },
     );
     ui.separator();
+}
+
+/// The caption of a catalogue attribute key in the details panel; `None` for the engine's
+/// internal keys (object ids, flags), which mean nothing to a reader.
+fn attribute_caption(key: &str) -> Option<&'static str> {
+    match key {
+        "table" => Some("NodeKind_Table"),
+        _ => None,
+    }
 }
 
 fn details(ui: &mut Ui, node: Option<&MetadataNode>) {
@@ -866,31 +1040,66 @@ fn details(ui: &mut Ui, node: Option<&MetadataNode>) {
                 .num_columns(2)
                 .spacing([12.0, 2.0])
                 .show(ui, |ui| {
-                    let row = |ui: &mut Ui, k: String, v: &str| {
+                    let row = |ui: &mut Ui, k: &str, v: &str| {
                         ui.label(RichText::new(k).color(p.muted));
                         ui.label(v);
                         ui.end_row();
                     };
-                    row(ui, t("Detail_Name").to_string(), &node_caption(node));
-                    row(
-                        ui,
-                        t("Explorer_Kind").to_string(),
-                        &format!("{:?}", node.kind),
-                    );
+                    row(ui, t("Detail_Name"), &node_caption(node));
+                    row(ui, t("Explorer_Kind"), t(super::node_kind_key(node.kind)));
                     if let Some(schema) = node.schema_name.as_deref().filter(|s| !s.is_empty()) {
-                        row(ui, t("Explorer_Schema").to_string(), schema);
+                        row(ui, t("Explorer_Schema"), schema);
                     }
                     if let Some(q) = &node.qualified_name {
-                        row(ui, "SQL".into(), q);
+                        row(ui, t("Explorer_QualifiedName"), q);
                     }
                     if let Some(a) = &node.annotation {
-                        row(ui, String::new(), a);
+                        row(ui, "", a);
                     }
                     for (k, v) in &node.attributes {
-                        row(ui, k.clone(), v);
+                        if let Some(key) = attribute_caption(k) {
+                            row(ui, t(key), v);
+                        }
                     }
                 });
         });
+}
+
+/// The rows of a column: rebuilt only when the catalogue, the display switches, the filter or
+/// the language changed, never per frame.
+fn column_rows<'a>(
+    cache: &'a mut ColumnRows,
+    key: ColumnKey,
+    parent: &str,
+    filter: &str,
+    nodes: &[MetadataNode],
+    view: &ViewOptions,
+) -> &'a [(usize, String)] {
+    if cache.key == Some(key) && cache.filter == filter && cache.parent == parent {
+        return &cache.rows;
+    }
+    cache.key = Some(key);
+    cache.filter.clear();
+    cache.filter.push_str(filter);
+    cache.parent.clear();
+    cache.parent.push_str(parent);
+    cache.rows.clear();
+    for (i, node) in nodes.iter().enumerate() {
+        if !view.keeps(node) {
+            continue;
+        }
+        let caption = node_caption(node);
+        let filtered = !filter.is_empty()
+            && !matches!(
+                node.kind,
+                MetadataNodeKind::Folder | MetadataNodeKind::Database | MetadataNodeKind::Schema
+            )
+            && !caption.to_lowercase().contains(filter);
+        if !filtered {
+            cache.rows.push((i, caption));
+        }
+    }
+    &cache.rows
 }
 
 impl LayoutStrategy for Columns {
@@ -905,8 +1114,8 @@ impl LayoutStrategy for Columns {
         let current = current_session(state, sessions);
         toolbar(tool, ui, state, current.as_ref(), |_, _, _| {});
         tool.filter_bar(ui, state, None);
+        let cache = take_entries(tool, state, sessions);
         let saved = state.saved_connections.clone();
-        let list = entries(&saved, sessions);
         let session_id = current.as_ref().map(|s| s.id());
         if tool.layout_view.columns_session != session_id {
             tool.layout_view.columns.clear();
@@ -932,15 +1141,15 @@ impl LayoutStrategy for Columns {
             if tree.roots.is_none() && !tree.loading.contains_key(ROOT) {
                 ExplorerTool::load(tree, state, s, None);
             }
-            // Every level on the selected path is read when it is not yet.
-            for id in &layout_view.columns {
-                if !tree.children.contains_key(id)
-                    && !tree.loading.contains_key(id)
-                    && !tree.errors.contains_key(id)
-                    && let Some(node) = find_node(tree, id)
-                    && node.has_children
+            // Every level on the selected path is read when it is not yet (the nodes are kept
+            // whole, so no lookup is needed).
+            for node in &layout_view.columns {
+                if node.has_children
+                    && !tree.children.contains_key(&node.id)
+                    && !tree.loading.contains_key(&node.id)
+                    && !tree.errors.contains_key(&node.id)
                 {
-                    ExplorerTool::load(tree, state, s, Some(&node));
+                    ExplorerTool::load(tree, state, s, Some(node));
                 }
             }
             if !tree.loading.is_empty() {
@@ -950,46 +1159,49 @@ impl LayoutStrategy for Columns {
             tree
         });
         let empty_prefs;
-        let (prefs, key) = match (&current, prefs.as_ref()) {
-            (Some(s), Some(prefs)) => (prefs, s.descriptor().id.to_string()),
+        let mut buffer = uuid::Uuid::encode_buffer();
+        let (prefs, key): (&super::ExplorerPrefs, &str) = match (&current, prefs.as_ref()) {
+            (Some(s), Some(prefs)) => (
+                prefs,
+                s.descriptor().id.hyphenated().encode_lower(&mut buffer),
+            ),
             _ => {
                 empty_prefs = super::ExplorerPrefs::default();
-                (&empty_prefs, String::new())
+                (&empty_prefs, "")
             }
         };
         let favorites_only = current.is_some() && *favorites_only;
-        let view = ViewOptions::refresh(
-            &mut layout_view.columns_view,
-            prefs,
-            &key,
-            favorites_only,
-            false,
-        );
-        let selected_node = tree.as_ref().and_then(|tree| {
-            layout_view
-                .columns
-                .last()
-                .and_then(|id| find_node(tree, id))
-        });
+        let LayoutView {
+            columns_view,
+            columns,
+            column_rows: rows_cache,
+            folder_edit,
+            ..
+        } = layout_view;
+        let view = ViewOptions::refresh(columns_view, prefs, key, favorites_only, false);
         egui::Panel::bottom(egui::Id::unique("explorer_columns_details"))
             .resizable(true)
             .default_size(110.0)
             .frame(egui::Frame::new().inner_margin(egui::Margin::symmetric(8, 6)))
-            .show(ui, |ui| details(ui, selected_node.as_ref()));
+            .show(ui, |ui| details(ui, columns.last()));
         egui::ScrollArea::horizontal()
             .id_salt("explorer_columns")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
-                    column(ui, "explorer_col_connections", |ui| {
-                        if list.is_empty() {
-                            ui.label(RichText::new(t("Connections_Empty")).color(p.muted));
-                        }
-                        for entry in &list {
-                            let selected = entry
-                                .session
-                                .as_ref()
-                                .is_some_and(|s| Some(s.id()) == session_id);
+                    column(
+                        ui,
+                        "explorer_col_connections",
+                        cache.len(),
+                        |ui| {
+                            if cache.len() == 0 {
+                                ui.label(RichText::new(t("Connections_Empty")).color(p.muted));
+                            }
+                        },
+                        |ui, i| {
+                            let entry = cache.entry(i, &saved, sessions);
+                            let selected =
+                                entry.session.is_some_and(|s| Some(s.id()) == session_id);
                             let name = crate::workspace::connection_name(entry.descriptor);
                             let dot = if entry.session.is_some() {
                                 p.success
@@ -998,7 +1210,7 @@ impl LayoutStrategy for Columns {
                             };
                             let r = column_row(ui, "●", dot, &name, selected, true);
                             if r.clicked() {
-                                match &entry.session {
+                                match entry.session {
                                     Some(s) => select_session = Some(s.id()),
                                     None => connect_to = Some(entry.descriptor.clone()),
                                 }
@@ -1010,65 +1222,77 @@ impl LayoutStrategy for Columns {
                                     entry.descriptor,
                                     entry.session,
                                     entry.folder.is_some(),
-                                    &mut layout_view.folder_edit,
+                                    folder_edit,
                                 );
                             });
-                        }
-                    });
+                        },
+                    );
                     let (Some(session), Some(tree)) = (&current, tree.as_ref()) else {
                         return;
                     };
-                    let levels = layout_view.columns.len() + 1;
+                    let levels = columns.len() + 1;
+                    if rows_cache.len() < levels {
+                        rows_cache.resize_with(levels, ColumnRows::default);
+                    }
                     for level in 0..levels {
+                        let parent = if level == 0 {
+                            ROOT
+                        } else {
+                            columns[level - 1].id.as_str()
+                        };
                         let nodes = if level == 0 {
                             tree.roots.as_ref()
                         } else {
-                            tree.children.get(&layout_view.columns[level - 1])
+                            tree.children.get(parent)
                         };
-                        let parent_loading = if level == 0 {
-                            tree.loading.contains_key(ROOT)
-                        } else {
-                            tree.loading.contains_key(&layout_view.columns[level - 1])
-                        };
-                        if nodes.is_none() && !parent_loading {
+                        if nodes.is_none() && !tree.loading.contains_key(parent) {
                             // A leaf was selected: no further column.
                             break;
                         }
-                        let chosen = layout_view.columns.get(level);
-                        column(ui, ("explorer_col", level), |ui| {
-                            let Some(nodes) = nodes else {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(RichText::new(t("Metadata_Loading")).color(p.muted));
-                                });
-                                return;
-                            };
-                            for node in nodes {
-                                if !view.keeps(node) {
-                                    continue;
-                                }
-                                let caption = node_caption(node);
-                                let filtered = !filter.is_empty()
-                                    && !matches!(
-                                        node.kind,
-                                        MetadataNodeKind::Folder
-                                            | MetadataNodeKind::Database
-                                            | MetadataNodeKind::Schema
-                                    )
-                                    && !caption.to_lowercase().contains(filter);
-                                if filtered {
-                                    continue;
-                                }
-                                let selected = chosen == Some(&node.id);
+                        let chosen = columns.get(level).map(|n| n.id.as_str());
+                        let Some(nodes) = nodes else {
+                            column(
+                                ui,
+                                ("explorer_col", level),
+                                0,
+                                |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(t("Metadata_Loading")).color(p.muted),
+                                        );
+                                    });
+                                },
+                                |_, _| {},
+                            );
+                            continue;
+                        };
+                        let key = ColumnKey {
+                            version: tree.version,
+                            view: view.rev,
+                            culture: gogosql_localization::version(),
+                        };
+                        let rows =
+                            column_rows(&mut rows_cache[level], key, parent, filter, nodes, view);
+                        column(
+                            ui,
+                            ("explorer_col", level),
+                            rows.len(),
+                            |_| {},
+                            |ui, row| {
+                                let (index, caption) = &rows[row];
+                                let node = &nodes[*index];
+                                let selected = chosen == Some(node.id.as_str());
                                 let r = column_row(
                                     ui,
                                     kind_icon(node.kind),
                                     node_color(p, node.kind),
-                                    &caption,
+                                    caption,
                                     selected,
                                     node.has_children,
                                 );
-                                if node.kind != MetadataNodeKind::Folder {
+                                // Cloned only when a drag starts, never per frame.
+                                if node.kind != MetadataNodeKind::Folder && r.drag_started() {
                                     r.dnd_set_drag_payload(node.clone());
                                 }
                                 if r.clicked() {
@@ -1088,11 +1312,12 @@ impl LayoutStrategy for Columns {
                                         view.favorites.contains(&node.id),
                                     );
                                 });
-                            }
-                        });
+                            },
+                        );
                     }
                 });
             });
+        put_entries(tool, cache);
         if let Some(id) = select_session {
             state.explorer_session = Some(id);
         }
@@ -1101,7 +1326,7 @@ impl LayoutStrategy for Columns {
         }
         if let Some((level, node)) = clicked {
             tool.layout_view.columns.truncate(level);
-            tool.layout_view.columns.push(node.id.clone());
+            tool.layout_view.columns.push(node.clone());
             if let Some(s) = &current {
                 let tree = tool.trees.entry(s.id()).or_default();
                 tree.selected = Some(node.id.clone());

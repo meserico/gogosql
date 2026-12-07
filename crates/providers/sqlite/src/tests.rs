@@ -1691,6 +1691,41 @@ fn a_write_is_never_run_through_a_cursor() {
     assert_eq!(count.rows.rows[0][0], Value::Int(1));
 }
 
+/// A result kept for "Load more" holds no read lock: another connection writes the same file
+/// at once, and the next page reads on.
+#[test]
+fn a_kept_result_does_not_block_other_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kept.db");
+    let reader = file_session(&path);
+    run_script(&reader, "CREATE TABLE big (v INTEGER)");
+    run_script(
+        &reader,
+        "WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 50) \
+         INSERT INTO big SELECT g FROM s",
+    );
+    let none = CancellationToken::none();
+    let set = first_set(&reader, "SELECT v FROM big ORDER BY v", 10);
+    let cursor = set.rows.cursor.expect("the result is kept");
+    let other = SqliteConnection::open(path.to_str().unwrap(), OpenMode::ReadWrite).unwrap();
+    other
+        .native()
+        .busy_timeout(std::time::Duration::from_millis(200))
+        .unwrap();
+    other
+        .native()
+        .execute_batch("UPDATE big SET v = v + 1000 WHERE v > 40")
+        .expect("no lock is held between pages");
+    let batch = reader.fetch_cursor(cursor, 5, &none).unwrap().unwrap();
+    assert_eq!(batch.rows[0][0], Value::Int(11));
+    assert!(batch.more);
+    other
+        .native()
+        .execute_batch("DELETE FROM big WHERE v < 5")
+        .unwrap();
+    drop(other);
+}
+
 /// SQLCMD `GO n` the editor's way: expanded, split once, repeated by the runner.
 #[test]
 fn sqlcmd_go_n_repeats_a_batch_on_sqlite() {

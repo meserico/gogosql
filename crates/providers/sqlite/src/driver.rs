@@ -70,11 +70,9 @@ impl OpenMode {
 
 /// One open SQLite database.
 pub struct SqliteConnection {
-    /// The query kept open for "Load more". Declared before `connection` so it is dropped (and
-    /// its statement finalized) first.
+    /// The query kept for "Load more" (no statement stays open between pages).
     cursor: Option<SqliteCursor>,
-    /// Boxed so its address is stable: the open cursor's statement refers to it.
-    connection: Box<Connection>,
+    connection: Connection,
     data_source: String,
     /// `PRAGMA foreign_keys` as it was when the running script started (see
     /// [`DriverConnection::script_started`]).
@@ -84,53 +82,59 @@ pub struct SqliteConnection {
     restore_foreign_keys: Option<bool>,
 }
 
-/// A prepared query stepped a batch at a time: **Iterator** (GoF) over a result left open on the
-/// connection between "Load more" requests. The statement is heap-allocated and owned here; the
-/// row cursor borrows it, so the two are torn down by hand, the rows first.
+/// A query read a page at a time: **Iterator** (GoF) over a result kept for "Load more".
+///
+/// SQLite holds a read transaction (a SHARED lock, or a pinned WAL snapshot) for as long as a
+/// statement is stepped and not reset, which would block every other writer of the file while
+/// the grid offers more rows. So no statement is left open between pages: each page prepares the
+/// query again (from the connection's statement cache), steps past the rows already shown, reads
+/// the page, probes for one row more and resets the statement, releasing the lock. The skipped
+/// rows are only stepped, never converted. A page therefore reflects the data as it is when the
+/// page is read: rows written in between may shift what the next page shows.
 struct SqliteCursor {
-    rows: std::mem::ManuallyDrop<rusqlite::Rows<'static>>,
-    stmt: *mut rusqlite::Statement<'static>,
-    count: usize,
-}
-
-// SAFETY: the bundled SQLite is built thread-safe (SQLITE_THREADSAFE=1, serialized), so its
-// statement handles may move between threads; the cursor is only ever used through
-// `&mut SqliteConnection`, one thread at a time, like the connection itself.
-unsafe impl Send for SqliteCursor {}
-
-impl Drop for SqliteCursor {
-    fn drop(&mut self) {
-        // SAFETY: `rows` borrows `*stmt`, so it goes first (resetting the statement); `stmt`
-        // came from `Box::into_raw` in `open_row_cursor` and is freed exactly once, here.
-        unsafe {
-            std::mem::ManuallyDrop::drop(&mut self.rows);
-            drop(Box::from_raw(self.stmt));
-        }
-    }
+    sql: String,
+    /// Rows already handed over.
+    offset: usize,
 }
 
 impl SqliteCursor {
-    /// Up to `limit` rows (all for zero) and whether the result is exhausted.
+    /// Up to `limit` rows (all for zero) after those already read, and whether the result is
+    /// exhausted. The statement is reset before this returns.
     fn read(
         &mut self,
+        connection: &Connection,
         limit: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<(Vec<Vec<Value>>, bool)> {
+        let mut stmt = connection.prepare_cached(&self.sql).map_err(map_error)?;
+        let count = stmt.column_count();
+        let mut rows = stmt.raw_query();
+        for skipped in 0..self.offset {
+            if skipped % 4096 == 4095 {
+                cancel.check()?;
+            }
+            if rows.next().map_err(map_error)?.is_none() {
+                return Ok((Vec::new(), true));
+            }
+        }
         let mut out = Vec::with_capacity(limit.min(4096));
         while limit == 0 || out.len() < limit {
             if out.len() % 512 == 511 {
                 cancel.check()?;
             }
-            let Some(row) = self.rows.next().map_err(map_error)? else {
+            let Some(row) = rows.next().map_err(map_error)? else {
+                self.offset += out.len();
                 return Ok((out, true));
             };
-            let mut values = Vec::with_capacity(self.count);
-            for index in 0..self.count {
+            let mut values = Vec::with_capacity(count);
+            for index in 0..count {
                 values.push(convert(row.get_ref(index).map_err(map_error)?));
             }
             out.push(values);
         }
-        Ok((out, false))
+        self.offset += out.len();
+        let exhausted = rows.next().map_err(map_error)?.is_none();
+        Ok((out, exhausted))
     }
 }
 
@@ -147,7 +151,7 @@ impl SqliteConnection {
             .map_err(map_error)?;
         Ok(Self {
             cursor: None,
-            connection: Box::new(connection),
+            connection,
             data_source: data_source.to_string(),
             script_foreign_keys: None,
             restore_foreign_keys: None,
@@ -207,7 +211,7 @@ impl SqliteConnection {
         };
         let handle = Arc::new(self.connection.get_interrupt_handle());
         let watch = CancelWatch::start(cancel, timeout_seconds, move || handle.interrupt());
-        let outcome = cursor.read(limit, cancel);
+        let outcome = cursor.read(&self.connection, limit, cancel);
         let timed_out = watch.finish(cancel);
         match outcome {
             Ok((rows, exhausted)) => {
@@ -658,8 +662,8 @@ impl DriverConnection for SqliteConnection {
         }
     }
 
-    /// The statement stays prepared and stepped on the session's own connection; other commands
-    /// may run meanwhile (SQLite allows several statements in progress on one connection).
+    /// Pages are read on a fresh statement each time (see [`SqliteCursor`]), so a kept result
+    /// never holds the database's read lock between "Load more" requests.
     fn open_row_cursor(
         &mut self,
         sql: &str,
@@ -668,24 +672,18 @@ impl DriverConnection for SqliteConnection {
     ) -> GgsResult<Option<DriverResult>> {
         self.cursor = None;
         cancel.check()?;
-        // SAFETY: the connection is boxed (stable address) and outlives the cursor, which is
-        // dropped first (field order, and every replacement of `self.cursor`).
-        let conn: &'static Connection = unsafe { &*(&*self.connection as *const Connection) };
-        let Ok(stmt) = conn.prepare(sql) else {
-            return Ok(None);
+        let described = {
+            let Ok(stmt) = self.connection.prepare_cached(sql) else {
+                return Ok(None);
+            };
+            if stmt.column_count() == 0 || !stmt.readonly() {
+                return Ok(None);
+            }
+            describe_columns(&self.connection, &stmt)
         };
-        if stmt.column_count() == 0 || !stmt.readonly() {
-            return Ok(None);
-        }
-        let described = describe_columns(conn, &stmt);
-        let count = stmt.column_count();
-        let stmt = Box::into_raw(Box::new(stmt));
-        // SAFETY: `stmt` stays allocated until the cursor drops `rows` and then frees it.
-        let rows = unsafe { (*stmt).raw_query() };
         self.cursor = Some(SqliteCursor {
-            rows: std::mem::ManuallyDrop::new(rows),
-            stmt,
-            count,
+            sql: sql.to_string(),
+            offset: 0,
         });
         let Some((rows, exhausted)) =
             self.read_cursor(options.max_rows, options.timeout_seconds, cancel)?

@@ -117,11 +117,30 @@ pub trait Document {
         None
     }
 
-    /// Changes that live only on the server connection or in memory and cannot be restored as
-    /// they are (an open transaction, grid edits not applied): the tab is marked and quitting
-    /// asks about them.
-    fn has_uncommitted_changes(&self) -> bool {
-        self.status().pending_transaction
+    /// Whether the document's unsaved work comes back from its snapshot (a script's text, a
+    /// data editor's pending edits): quitting keeps it in the work session instead of asking.
+    fn restores_unsaved_work(&self) -> bool {
+        false
+    }
+
+    /// Grid edits that were never applied to the database and do not come back from the
+    /// snapshot (a result grid edited in place). They are not a transaction: quitting offers to
+    /// review or discard them, never to commit them.
+    fn has_unapplied_grid_edits(&self) -> bool {
+        false
+    }
+
+    /// Forgets those unapplied grid edits (the user chose to discard them when quitting).
+    fn discard_grid_edits(&mut self) {}
+
+    /// The file a script document is bound to, if any (cheap: no snapshot).
+    fn file_path(&self) -> Option<&std::path::Path> {
+        None
+    }
+
+    /// A script document's current text, borrowed (no snapshot copy).
+    fn script_text(&self) -> Option<&str> {
+        None
     }
 }
 

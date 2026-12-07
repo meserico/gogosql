@@ -169,7 +169,10 @@ pub fn family_of_engine(type_name: &str, source: Engine) -> TypeFamily {
             }
         }
         "int" | "integer" | "int4" | "mediumint" | "serial" => TypeFamily::Int,
-        "bigint" | "int8" | "bigserial" | "hugeint" | "ubigint" => TypeFamily::BigInt,
+        "bigint" | "int8" | "bigserial" => TypeFamily::BigInt,
+        // Past the signed 64-bit range: only a decimal column holds every value.
+        "hugeint" => TypeFamily::Decimal(38, 0),
+        "ubigint" => TypeFamily::Decimal(20, 0),
         "number" => match args.as_slice() {
             [p, 0] | [p] if *p <= 4 => TypeFamily::SmallInt,
             [p, 0] | [p] if *p <= 9 => TypeFamily::Int,
@@ -401,6 +404,27 @@ pub fn prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) ->
     }
 }
 
+/// Runs [`prepare_statements`] on the target. The generic (ODBC) engine has no portable
+/// `DROP TABLE IF EXISTS`: there the drop of "drop and create" runs only when a
+/// `SELECT * … WHERE 1 = 0` probe finds the table, so a target without it is created rather than
+/// failing on the drop.
+pub fn run_prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) -> GgsResult<()> {
+    let mut statements = prepare_statements(target, map, mode);
+    if mode == TargetMode::Recreate && Engine::of(&target.provider().id()) == Engine::Generic {
+        let dialect = target.dialect();
+        let name = dialect.qualified_name(map.target_schema.as_deref(), &map.target_name);
+        let probe = target
+            .with_connection(|c| c.execute(&format!("SELECT * FROM {name} WHERE 1 = 0"), &[]));
+        if crate::service::table_probe(probe)?.is_none() && !statements.is_empty() {
+            statements.remove(0);
+        }
+    }
+    for sql in statements {
+        target.with_connection(|c| c.execute(&sql, &[]))?;
+    }
+    Ok(())
+}
+
 /// `DROP TABLE` that succeeds when the table is not there, so "drop and create" also works on a
 /// target that does not have the table yet. Oracle has no `IF EXISTS` before 23ai: its block
 /// ignores only ORA-00942 (table or view does not exist).
@@ -492,7 +516,7 @@ pub fn copy_table(
     progress: &mut dyn FnMut(u64),
 ) -> GgsResult<u64> {
     if target.descriptor().is_read_only {
-        return Err(GgsError::other("The target connection is read-only."));
+        return Err(crate::service::read_only_refusal("A database copy"));
     }
     let columns: Vec<&ColumnMap> = map.columns.iter().filter(|c| c.include).collect();
     if columns.is_empty() {
@@ -503,9 +527,7 @@ pub fn copy_table(
     let target_engine = Engine::of(&target.provider().id());
     let target_name = td.qualified_name(map.target_schema.as_deref(), &map.target_name);
 
-    for sql in prepare_statements(target, map, options.mode) {
-        target.with_connection(|c| c.execute(&sql, &[]))?;
-    }
+    run_prepare_statements(target, map, options.mode)?;
 
     let source_name = sd.qualified_name(
         map.source_definition.schema_name.as_deref(),
@@ -880,6 +902,14 @@ mod tests {
 
     #[test]
     fn types_cross_engines() {
+        assert_eq!(
+            map_type("HUGEINT", Engine::DuckDb, Engine::PostgreSql),
+            "NUMERIC(38, 0)"
+        );
+        assert_eq!(
+            map_type("UBIGINT", Engine::DuckDb, Engine::SqlServer),
+            "NUMERIC(20, 0)"
+        );
         assert_eq!(
             map_type("nvarchar(50)", Engine::SqlServer, Engine::PostgreSql),
             "VARCHAR(50)"

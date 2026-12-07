@@ -113,6 +113,7 @@ pub trait Dialect: Send + Sync {
             InferredColumnType::Boolean => "BOOLEAN",
             InferredColumnType::Date => "DATE",
             InferredColumnType::DateTime => "TIMESTAMP",
+            InferredColumnType::ZonedDateTime => "TIMESTAMP WITH TIME ZONE",
             InferredColumnType::Text => "VARCHAR(4000)",
         }
         .to_string()

@@ -93,6 +93,8 @@ pub struct Bookmark {
 pub struct BookmarkStore {
     file: JsonFile,
     cache: Mutex<Option<Vec<Bookmark>>>,
+    /// Bumped on every change, so a view rebuilds its rows only when something changed.
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl BookmarkStore {
@@ -102,7 +104,18 @@ impl BookmarkStore {
         Self {
             file: JsonFile::new(paths.user_data_dir().join(Self::FILE_NAME)),
             cache: Mutex::new(None),
+            revision: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Whether the file was read already (a later [`Self::load`] does no I/O).
+    pub fn is_loaded(&self) -> bool {
+        self.cache.lock().is_some()
+    }
+
+    /// Changes with every write of the bookmarks.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn load(&self) -> Vec<Bookmark> {
@@ -113,6 +126,8 @@ impl BookmarkStore {
     pub fn save_all(&self, bookmarks: Vec<Bookmark>) -> GgsResult<()> {
         self.file.save(&bookmarks)?;
         *self.cache.lock() = Some(bookmarks);
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
 

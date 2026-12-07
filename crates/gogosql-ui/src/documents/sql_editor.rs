@@ -1118,8 +1118,25 @@ impl Document for SqlEditorDocument {
         })
     }
 
-    fn has_uncommitted_changes(&self) -> bool {
-        self.status().pending_transaction || self.results.has_pending_edits()
+    /// The text travels in the snapshot and is restored with the tab.
+    fn restores_unsaved_work(&self) -> bool {
+        true
+    }
+
+    fn has_unapplied_grid_edits(&self) -> bool {
+        self.results.has_pending_edits()
+    }
+
+    fn discard_grid_edits(&mut self) {
+        self.results.discard_pending_edits();
+    }
+
+    fn file_path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    fn script_text(&self) -> Option<&str> {
+        Some(self.editor.text())
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {

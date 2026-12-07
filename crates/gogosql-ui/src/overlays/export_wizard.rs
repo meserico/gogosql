@@ -122,7 +122,20 @@ pub struct ExportModel {
 struct GroupsCache {
     key: (String, u64, usize, bool),
     groups: Arc<Vec<(String, Vec<usize>)>>,
+    /// The groups flattened into the lines of the object list, labels written once.
+    rows: Arc<Vec<ObjectRow>>,
     offered: usize,
+}
+
+/// One line of the object list: a schema heading or an object with its checkbox label.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ObjectRow {
+    Schema(String),
+    Object {
+        index: usize,
+        label: String,
+        indented: bool,
+    },
 }
 
 impl Default for ExportModel {
@@ -214,6 +227,12 @@ impl ExportModel {
         self.cached_groups().groups
     }
 
+    /// The visible groups as the lines of the object list, so only the lines on screen are laid
+    /// out and none formats its label while being drawn.
+    pub fn visible_rows(&self) -> Arc<Vec<ObjectRow>> {
+        self.cached_groups().rows
+    }
+
     /// Replaces the objects, so every cache built from them is recomputed.
     fn set_objects(&mut self, objects: Vec<ExportObject>) {
         self.objects = objects;
@@ -232,13 +251,40 @@ impl ExportModel {
         {
             return cache.clone();
         }
+        let groups = self.compute_groups(&key.0);
+        let rows = self.object_rows(&groups);
         let cache = GroupsCache {
-            groups: Arc::new(self.compute_groups(&key.0)),
+            groups: Arc::new(groups),
+            rows: Arc::new(rows),
             offered: self.objects.iter().filter(|o| self.is_offered(o)).count(),
             key,
         };
         *self.groups.borrow_mut() = Some(cache.clone());
         cache
+    }
+
+    fn object_rows(&self, groups: &[(String, Vec<usize>)]) -> Vec<ObjectRow> {
+        let mut rows = Vec::with_capacity(groups.iter().map(|(_, i)| i.len() + 1).sum());
+        for (schema, items) in groups {
+            if !schema.is_empty() {
+                rows.push(ObjectRow::Schema(format!("{}  {schema}", icons::SCHEMA)));
+            }
+            for &index in items {
+                let node = &self.objects[index].node;
+                let icon = match node.kind {
+                    MetadataNodeKind::View | MetadataNodeKind::MaterializedView => icons::VIEW,
+                    MetadataNodeKind::Procedure => icons::PROCEDURE,
+                    MetadataNodeKind::Function => icons::FUNCTION,
+                    _ => icons::TABLE,
+                };
+                rows.push(ObjectRow::Object {
+                    index,
+                    label: format!("{icon}  {}", node.name),
+                    indented: !schema.is_empty(),
+                });
+            }
+        }
+        rows
     }
 
     fn compute_groups(&self, text: &str) -> Vec<(String, Vec<usize>)> {
@@ -557,9 +603,11 @@ pub struct ExportWizard {
     title_key: &'static str,
     pub model: ExportModel,
     nav: WizardNav,
-    sessions: Vec<Arc<Session>>,
+    sessions: wizard::OpenSessions,
     session: Option<Arc<Session>>,
-    formats: Vec<Arc<dyn DataFormat>>,
+    formats: wizard::FormatChoices,
+    /// The format of a restored export that is no longer offered (a plugin's, removed since).
+    missing_format: Option<String>,
     loading: Option<Pending<Vec<MetadataNode>>>,
     /// Errors are shown once the user tried to leave the step.
     revealed: bool,
@@ -574,14 +622,10 @@ pub struct ExportWizard {
 
 impl ExportWizard {
     pub fn new(state: &AppState, session: Option<Arc<Session>>) -> Self {
-        let sessions: Vec<Arc<Session>> = state
-            .sessions()
-            .into_iter()
-            .filter(|s| s.is_open())
-            .collect();
+        let sessions = wizard::OpenSessions::new(state);
         let session = session
             .filter(|s| s.is_open())
-            .or_else(|| sessions.first().cloned());
+            .or_else(|| sessions.list().first().cloned());
         let mut formats = state.transfer.registry().writable();
         formats.extend(crate::workspace::plugins::export_formats(state));
         let mut model = ExportModel::default();
@@ -597,7 +641,8 @@ impl ExportWizard {
             nav: WizardNav::new(STEP_HEADERS.len()),
             sessions,
             session: None,
-            formats,
+            formats: wizard::FormatChoices::new(formats),
+            missing_format: None,
             loading: None,
             revealed: false,
             running: None,
@@ -655,12 +700,19 @@ impl ExportWizard {
         if let Some(format) = entry.format_id.as_deref().and_then(|id| {
             wizard
                 .formats
+                .formats
                 .iter()
                 .find(|f| f.id().0.eq_ignore_ascii_case(id))
         }) {
             wizard.model.format_id = Some(format.id().0);
             wizard.model.options = format.create_options();
             wizard.model.options.apply_map(&entry.format_settings);
+        } else if entry.content == ExportContent::Data {
+            // The format the export used is gone: no other one stands in for it silently. The
+            // summary names it and asks for a choice, as running the saved export refuses it.
+            wizard.model.format_id = None;
+            wizard.model.options = FormatOptions::default();
+            wizard.missing_format = entry.format_id.clone();
         }
         wizard.model.include_drop = entry.include_drop;
         wizard.model.include_indexes = entry.include_indexes;
@@ -715,7 +767,7 @@ impl ExportWizard {
 
     fn format(&self) -> Option<Arc<dyn DataFormat>> {
         let id = self.model.format_id.as_deref()?;
-        self.formats.iter().find(|f| f.id().0 == id).cloned()
+        self.formats.find(id).cloned()
     }
 
     fn skipped(&self, step: usize) -> bool {
@@ -1005,7 +1057,7 @@ impl ExportWizard {
                     .width(320.0)
                     .selected_text(label)
                     .show_ui(ui, |ui| {
-                        for s in &self.sessions {
+                        for s in self.sessions.list() {
                             if ui
                                 .selectable_label(
                                     Some(s.id()) == current,
@@ -1110,56 +1162,61 @@ impl ExportWizard {
             );
         });
         let groups = self.model.visible_groups();
+        let rows = self.model.visible_rows();
+        let message = if self.model.loading {
+            Some(t("Wizard_Export_LoadingObjects"))
+        } else if self.model.load_failed {
+            Some(t("Wizard_Export_LoadFailed"))
+        } else if self.session.is_some() && self.model.offered_count() == 0 {
+            Some(t("Wizard_Export_NoObjects"))
+        } else if groups.is_empty() && self.model.offered_count() > 0 {
+            Some(t("Wizard_Export_NoMatch"))
+        } else {
+            None
+        };
         widgets::card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
+            if let Some(message) = message {
+                if self.model.loading {
+                    widgets::indeterminate_bar(ui, 120.0, 4.0);
+                }
+                ui.label(RichText::new(message).color(p.muted));
+            }
+            // Only the lines on screen are laid out: a catalogue of tens of thousands of objects
+            // costs no more a frame than one of twenty.
+            let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
             egui::ScrollArea::vertical()
                 .id_salt("export_objects")
                 .max_height(260.0)
                 .min_scrolled_height(260.0)
-                .show(ui, |ui| {
+                .show_rows(ui, row_height, rows.len(), |ui, range| {
                     ui.set_width(ui.available_width());
-                    let message = if self.model.loading {
-                        Some(t("Wizard_Export_LoadingObjects"))
-                    } else if self.model.load_failed {
-                        Some(t("Wizard_Export_LoadFailed"))
-                    } else if self.session.is_some() && self.model.offered_count() == 0 {
-                        Some(t("Wizard_Export_NoObjects"))
-                    } else if groups.is_empty() && self.model.offered_count() > 0 {
-                        Some(t("Wizard_Export_NoMatch"))
-                    } else {
-                        None
-                    };
-                    if let Some(message) = message {
-                        if self.model.loading {
-                            widgets::indeterminate_bar(ui, 120.0, 4.0);
-                        }
-                        ui.label(RichText::new(message).color(p.muted));
-                    }
-                    for (schema, items) in groups.iter() {
-                        if !schema.is_empty() {
-                            ui.label(
-                                RichText::new(format!("{}  {schema}", icons::SCHEMA))
-                                    .family(crate::theme::semibold_family())
-                                    .size(12.0),
-                            );
-                        }
-                        for &index in items {
-                            let object = &mut self.model.objects[index];
-                            let icon = match object.node.kind {
-                                MetadataNodeKind::View | MetadataNodeKind::MaterializedView => {
-                                    icons::VIEW
-                                }
-                                MetadataNodeKind::Procedure => icons::PROCEDURE,
-                                MetadataNodeKind::Function => icons::FUNCTION,
-                                _ => icons::TABLE,
-                            };
-                            ui.horizontal(|ui| {
-                                ui.add_space(if schema.is_empty() { 0.0 } else { 14.0 });
-                                ui.checkbox(
-                                    &mut object.selected,
-                                    format!("{icon}  {}", object.node.name),
+                    for row in &rows[range] {
+                        match row {
+                            ObjectRow::Schema(label) => {
+                                ui.add_sized(
+                                    [
+                                        ui.available_width(),
+                                        row_height - ui.spacing().item_spacing.y,
+                                    ],
+                                    egui::Label::new(
+                                        RichText::new(label)
+                                            .family(crate::theme::semibold_family())
+                                            .size(12.0),
+                                    ),
                                 );
-                            });
+                            }
+                            ObjectRow::Object {
+                                index,
+                                label,
+                                indented,
+                            } => {
+                                let object = &mut self.model.objects[*index];
+                                ui.horizontal(|ui| {
+                                    ui.add_space(if *indented { 14.0 } else { 0.0 });
+                                    ui.checkbox(&mut object.selected, label.as_str());
+                                });
+                            }
                         }
                     }
                 });
@@ -1178,35 +1235,25 @@ impl ExportWizard {
         } else {
             Vec::new()
         };
-        let ids: Vec<String> = self.formats.iter().map(|f| f.id().0).collect();
-        let names: Vec<(String, String)> = self
-            .formats
-            .iter()
-            .map(|f| (f.id().0, t(f.display_name_key()).to_string()))
-            .collect();
         let mut chosen = self.model.format_id.clone().unwrap_or_default();
+        let formats = &self.formats;
         let changed = widgets::field(ui, t("Wizard_Format"), errors.first().map(|k| t(k)), |ui| {
             widgets::combo(
                 ui,
                 "export_format",
                 t("Wizard_Format"),
                 &mut chosen,
-                &ids,
+                &formats.ids,
                 260.0,
-                |id| {
-                    names
-                        .iter()
-                        .find(|(i, _)| i == id)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| id.clone())
-                },
+                |id| formats.name(id).to_string(),
             )
         });
         if changed {
             // The settings belong to the format, so switching format replaces them wholesale.
-            if let Some(format) = self.formats.iter().find(|f| f.id().0 == chosen) {
+            if let Some(format) = self.formats.find(&chosen) {
                 self.model.options = format.create_options();
             }
+            self.missing_format = None;
             self.model.format_id = Some(chosen);
             // A path proposed for the old format's extension is proposed again.
         }
@@ -1420,6 +1467,11 @@ impl ExportWizard {
                 lines.push((
                     t("Wizard_Format").to_string(),
                     t(format.display_name_key()).to_string(),
+                ));
+            } else if let Some(missing) = &self.missing_format {
+                lines.push((
+                    t("Wizard_Format").to_string(),
+                    tf("Wizard_Export_FormatMissing", &[missing]),
                 ));
             }
             for setting in &m.options.settings {
@@ -1659,11 +1711,7 @@ impl Overlay for ExportWizard {
         }
         self.poll_exists_check(state);
         // Connections opened or closed while the wizard is up show in its list.
-        self.sessions = state
-            .sessions()
-            .into_iter()
-            .filter(|s| s.is_open())
-            .collect();
+        self.sessions.refresh(state);
         self.poll(state);
         if self.done {
             return OverlayResult::Close;
@@ -1716,26 +1764,13 @@ impl Overlay for ExportWizard {
                 .first()
                 .map(|o| o.name.clone())
                 .unwrap_or_else(|| t("Export_SavedQuery").to_string());
-            let store = gogosql_persistence::scheduler::saved_exports(&state.paths);
-            let mut list = store.load();
-            list.push(gogosql_persistence::scheduler::SavedExport {
-                id: uuid::Uuid::new_v4(),
-                name: format!("{name} ({})", session.descriptor().display_name),
-                entry,
-            });
-            let saved = store.save(&list);
-            crate::admin::scheduler::saved_exports_changed();
-            match saved {
-                Ok(()) => state.notify_simple(
-                    gogosql_abstractions::NotificationSeverity::Success,
-                    "Export_TaskSaved",
-                    None,
-                    &[],
-                ),
-                Err(error) => {
-                    state.report(&error, "Export_TaskSaveFailed");
-                }
-            }
+            state.send(crate::commands::AppCommand::SaveExportAsTask(Box::new(
+                gogosql_persistence::scheduler::SavedExport {
+                    id: uuid::Uuid::new_v4(),
+                    name: format!("{name} ({})", session.descriptor().display_name),
+                    entry,
+                },
+            )));
         }
         match action {
             WizardAction::Next => {

@@ -3,9 +3,9 @@
 //! every catalogue result set in the system's wide encoding.
 //!
 //! **Adapter** (GoF): both are exposed as safe functions over the handles `odbc-api` already
-//! owns. The text encoding follows the one `odbc-api` is built with ([`text`]): UTF-16 entry
-//! points with unixODBC and Windows, narrow (UTF-8) ones with macOS's iODBC, whose wide
-//! characters are 32-bit.
+//! owns. The text encoding matches the one `odbc-api` is built with ([`text`], and the `wide`
+//! and `iodbc` features in Cargo.toml): UTF-16 entry points with unixODBC and Windows, narrow
+//! (UTF-8) ones with macOS's iODBC, whose wide characters are 32-bit.
 
 use crate::driver::map_error;
 use gogosql_abstractions::{GgsError, GgsResult};

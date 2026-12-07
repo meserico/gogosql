@@ -127,6 +127,7 @@ impl Dialect for SqlServerDialect {
             InferredColumnType::Boolean => "bit",
             InferredColumnType::Date => "date",
             InferredColumnType::DateTime => "datetime2",
+            InferredColumnType::ZonedDateTime => "datetimeoffset",
             InferredColumnType::Text => "nvarchar(4000)",
         }
         .to_string()

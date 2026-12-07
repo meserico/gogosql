@@ -39,7 +39,10 @@ Read more of a result than the row limit allowed.
   - PostgreSQL: a `DECLARE … CURSOR`, inside the user's transaction or one of its own.
   - SQL Server: an API cursor (`sp_cursoropen` / `sp_cursorfetch`).
   - Oracle: the statement's result set stays open and is fetched further.
-  - SQLite: the prepared statement stays open and is stepped further.
+  - SQLite: no statement stays open between pages, because an open one would hold the
+    database's read lock and block every other writer of the file. Each page prepares the query
+    again, steps past the rows already shown and reads the next ones, so a page reflects the
+    data as it is when it is read: rows written in between can shift what the next page shows.
   - DuckDB: the query runs in streaming mode and its chunks are read as asked.
   - MySQL and MariaDB: the rows the server is still sending are read as asked. A query that
     fails is reported with its error and is not run a second time.

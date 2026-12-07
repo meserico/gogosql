@@ -8,7 +8,7 @@ use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, ExportSource, FormatOptions, Value,
     ValueKind,
 };
-use gogosql_transfer::formats::{csv, fixed_width, json, sql_insert};
+use gogosql_transfer::formats::{csv, excel, fixed_width, json, sql_insert};
 use gogosql_transfer::text::format_value;
 use gogosql_transfer::*;
 use std::fs::File;
@@ -504,6 +504,86 @@ fn parquet_keeps_every_decimal_place_the_data_has() {
 }
 
 #[test]
+fn parquet_keeps_zoned_timestamps_as_instants() {
+    use chrono::{DateTime, NaiveDate};
+    let format = ParquetDataFormat;
+    let schema = DataSchema {
+        columns: vec![
+            DataColumn {
+                name: "at".into(),
+                kind: ValueKind::DateTimeTz,
+                is_nullable: true,
+            },
+            DataColumn {
+                name: "local".into(),
+                kind: ValueKind::DateTime,
+                is_nullable: true,
+            },
+        ],
+    };
+    let zoned = DateTime::parse_from_rfc3339("2024-03-10T14:30:00.123456+02:00").unwrap();
+    let naive = NaiveDate::from_ymd_opt(2024, 3, 10)
+        .unwrap()
+        .and_hms_opt(14, 30, 0)
+        .unwrap();
+    let file = TempFile::new(&format);
+    write_with(
+        &format,
+        &file.0,
+        &format.create_options(),
+        &schema,
+        &[vec![Value::DateTimeTz(zoned), Value::DateTime(naive)]],
+    );
+    let (read_schema, rows) = read(&format, &file.0, None).unwrap();
+    assert_eq!(read_schema.columns[0].kind, ValueKind::DateTimeTz);
+    assert_eq!(read_schema.columns[1].kind, ValueKind::DateTime);
+    match &rows[0][0] {
+        // The same instant, given in UTC.
+        Value::DateTimeTz(at) => {
+            assert_eq!(*at, zoned);
+            assert_eq!(at.offset().local_minus_utc(), 0);
+        }
+        other => panic!("expected a zoned timestamp, got {other:?}"),
+    }
+    assert_eq!(rows[0][1], Value::DateTime(naive));
+}
+
+#[test]
+fn excel_keeps_dates_it_cannot_hold_as_text_and_avoids_reserved_sheet_names() {
+    use chrono::NaiveDate;
+    let format = ExcelDataFormat;
+    let schema = DataSchema {
+        columns: vec![DataColumn {
+            name: "d".into(),
+            kind: ValueKind::Date,
+            is_nullable: true,
+        }],
+    };
+    let sentinel = NaiveDate::from_ymd_opt(1, 1, 1).unwrap();
+    let file = TempFile::new(&format);
+    let cancel = CancellationToken::new();
+    {
+        let mut options = format.create_options();
+        options.set(excel::SHEET_NAME_SETTING, "History");
+        let mut sink = format
+            .create_sink(
+                Box::new(File::create(&file.0).unwrap()),
+                &options,
+                &context(),
+            )
+            .unwrap();
+        sink.start(&schema, &cancel).unwrap();
+        sink.write(&[vec![Value::Date(sentinel)]], &cancel).unwrap();
+        sink.complete(&cancel).unwrap();
+    }
+    let (_, rows) = read(&format, &file.0, None).unwrap();
+    assert_eq!(shown(&rows[0][0]), "0001-01-01");
+    use calamine::Reader;
+    let workbook: calamine::Xlsx<_> = calamine::open_workbook(&file.0).unwrap();
+    assert_eq!(workbook.sheet_names(), ["History (2)"]);
+}
+
+#[test]
 fn parquet_stores_a_column_as_text_when_a_value_is_not_of_its_type() {
     let format = ParquetDataFormat;
     let schema = DataSchema {
@@ -648,6 +728,69 @@ fn an_open_document_sheet_is_read_for_its_values_and_its_repeated_rows() {
     assert_eq!(rows.len(), 3);
     assert!(rows.iter().all(|r| shown(&r[0]) == "1234.5"));
     assert!(rows.iter().all(|r| shown(&r[1]) == "a   b"));
+}
+
+#[test]
+fn an_open_document_export_types_numbers_dates_times_and_booleans() {
+    use chrono::NaiveDate;
+    use std::io::Read;
+    let format = OpenDocumentSpreadsheetFormat;
+    let column = |name: &str, kind| DataColumn {
+        name: name.into(),
+        kind,
+        is_nullable: true,
+    };
+    let schema = DataSchema {
+        columns: vec![
+            column("n", ValueKind::Int),
+            column("d", ValueKind::Decimal),
+            column("day", ValueKind::Date),
+            column("at", ValueKind::DateTime),
+            column("t", ValueKind::Time),
+            column("b", ValueKind::Bool),
+            column("big", ValueKind::Decimal),
+        ],
+    };
+    let day = NaiveDate::from_ymd_opt(2024, 3, 10).unwrap();
+    let at = day.and_hms_milli_opt(14, 5, 9, 500).unwrap();
+    let row = vec![
+        Value::Int(42),
+        Value::Decimal("12.50".into()),
+        Value::Date(day),
+        Value::DateTime(at),
+        Value::Time(at.time()),
+        Value::Bool(true),
+        Value::Decimal("12345678901234567890.5".into()),
+    ];
+    let file = TempFile::new(&format);
+    write_with(&format, &file.0, &format.create_options(), &schema, &[row]);
+    let mut content = String::new();
+    zip::ZipArchive::new(File::open(&file.0).unwrap())
+        .unwrap()
+        .by_name("content.xml")
+        .unwrap()
+        .read_to_string(&mut content)
+        .unwrap();
+    for expected in [
+        r#"office:value-type="float" office:value="42""#,
+        r#"office:value-type="float" office:value="12.50""#,
+        r#"office:value-type="date" office:date-value="2024-03-10""#,
+        r#"office:value-type="date" office:date-value="2024-03-10T14:05:09.500""#,
+        r#"office:value-type="time" office:time-value="PT14H05M09.500S""#,
+        r#"office:value-type="boolean" office:boolean-value="true""#,
+    ] {
+        assert!(content.contains(expected), "{expected}\n{content}");
+    }
+    // Too many digits for a spreadsheet number: kept as text.
+    assert!(content.contains(
+        r#"<table:table-cell office:value-type="string"><text:p>12345678901234567890.5"#
+    ));
+    let (_, rows) = read(&format, &file.0, None).unwrap();
+    let shown_row: Vec<String> = rows[0].iter().map(shown).collect();
+    assert_eq!(shown_row[0], "42");
+    assert_eq!(shown_row[2], "2024-03-10");
+    assert_eq!(shown_row[4], "14:05:09.5");
+    assert_eq!(shown_row[5], "true");
 }
 
 #[test]

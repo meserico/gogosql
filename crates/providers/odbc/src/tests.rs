@@ -87,7 +87,7 @@ fn no_target_is_a_readable_error() {
         OdbcProvider::connection_string(&descriptor(&[("Username", "ada")])).unwrap_err(),
     );
     assert_eq!(detail.message_key, "Error_OdbcTargetRequired");
-    assert_eq!(detail.code.as_deref(), Some("GGS-ODBC-0001"));
+    assert_eq!(detail.code.as_deref(), Some("GGS-ODBC-0003"));
     assert_eq!(
         detail.remediation_keys,
         ["Remediation_SupplyDsnOrConnectionString"]
@@ -600,4 +600,57 @@ fn the_splitter_follows_the_drivers_identifier_quote() {
     assert_eq!(backtick.split("SELECT `a;--b` FROM t; SELECT 2").len(), 2);
     let bracket = OdbcDialect::for_dbms("Microsoft SQL Server", Some('['));
     assert_eq!(bracket.split("SELECT [a;--b] FROM t; SELECT 2").len(), 2);
+}
+
+/// Unnamed foreign keys (FK_NAME NULL, as file drivers report them) stay apart: a new key starts
+/// where KEY_SEQ restarts or the referenced table changes, and columns follow KEY_SEQ.
+#[test]
+fn unnamed_foreign_keys_are_kept_apart() {
+    let row = |pk_table: &str, pk_col: &str, fk_col: &str, seq: &str, name: Option<&str>| {
+        vec![
+            None,
+            Some(pk_table.to_string()),
+            Some(pk_col.to_string()),
+            Some("order_line".to_string()),
+            Some(fk_col.to_string()),
+            Some(seq.to_string()),
+            Some("1".to_string()),
+            Some("0".to_string()),
+            name.map(str::to_string),
+        ]
+    };
+    let keys = catalog::group_foreign_keys(
+        vec![
+            row("orders", "id", "order_id", "1", None),
+            row("products", "id", "product_id", "1", None),
+            row("lots", "b", "lot_b", "2", None),
+            row("lots", "a", "lot_a", "1", None),
+            row("lots", "x", "lot_x", "1", None),
+            row("named", "k2", "n2", "2", Some("fk_n")),
+            row("named", "k1", "n1", "1", Some("fk_n")),
+        ],
+        "order_line",
+    );
+    let shape: Vec<(String, Vec<String>, Vec<String>)> = keys
+        .iter()
+        .map(|k| {
+            (
+                k.referenced_table.clone(),
+                k.columns.clone(),
+                k.referenced_columns.clone(),
+            )
+        })
+        .collect();
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(
+        shape,
+        vec![
+            ("orders".into(), s(&["order_id"]), s(&["id"])),
+            ("products".into(), s(&["product_id"]), s(&["id"])),
+            ("lots".into(), s(&["lot_b"]), s(&["b"])),
+            ("lots".into(), s(&["lot_a"]), s(&["a"])),
+            ("lots".into(), s(&["lot_x"]), s(&["x"])),
+            ("named".into(), s(&["n1", "n2"]), s(&["k1", "k2"])),
+        ]
+    );
 }

@@ -63,7 +63,12 @@ read or opened.
 | Tabs layout | One tab per open connection above its tree |
 
 In the unified layout you can create, rename and delete folders (New folder, Delete folder) and
-drag connections into them.
+drag connections into them. Renaming a folder moves the folders below it too, empty ones
+included.
+
+The Columns layout draws only the rows in view of each column, so a schema of thousands of
+objects scrolls as freely as the default tree. Its Details pane shows Name, Type (the localized
+kind of object), Schema and Qualified name.
 
 ## Properties panel
 

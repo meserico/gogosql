@@ -1727,3 +1727,34 @@ fn stream_rows_does_not_materialize_the_result() {
     let grown_mb = (peak_resident_kb() - before) / 1024;
     assert!(grown_mb < 150, "peak memory grew by {grown_mb} MB");
 }
+
+#[test]
+fn time_at_the_end_of_the_day_is_not_midnight() {
+    let mut conn = open();
+    let (_, rows) = conn
+        .query("SELECT TIME '24:00:00', TIME '00:00:00'", &[])
+        .unwrap();
+    assert_eq!(rows[0][0], Value::Text("24:00:00".into()));
+    assert_eq!(rows[0][1], Value::Time(chrono::NaiveTime::MIN));
+}
+
+/// Only the first row set of a streamed batch is handed over; later ones are read and dropped.
+#[test]
+fn a_streamed_batch_hands_over_only_its_first_row_set() {
+    let mut conn = open();
+    let mut batches = Vec::new();
+    conn.stream_rows(
+        "SELECT 1 AS a; SELECT * FROM range(100000); SELECT 2",
+        &[],
+        &CommandOptions::default(),
+        1000,
+        &CancellationToken::none(),
+        &mut |columns, rows| {
+            batches.push((columns.len(), rows));
+            Ok(())
+        },
+    )
+    .unwrap();
+    let rows: Vec<_> = batches.into_iter().flat_map(|(_, r)| r).collect();
+    assert_eq!(rows, vec![vec![Value::Int(1)]]);
+}

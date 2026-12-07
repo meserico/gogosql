@@ -169,10 +169,13 @@ pub fn run_saved_export(
         request.include_data = entry.content == ExportContent::StructureAndData;
         request.max_rows = entry.max_rows as usize;
         let result = service.export_script(session, &request, context, cancel)?;
-        return Ok(format!(
-            "{} object(s) scripted to {}",
-            result.scripted_count(),
-            result.destination_path.display()
+        return Ok(trf(
+            "Transfer_ScriptSummary",
+            &[
+                result.scripted_count().to_string(),
+                result.row_count().to_string(),
+                result.destination_path.display().to_string(),
+            ],
         ));
     }
     let format = entry

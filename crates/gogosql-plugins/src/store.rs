@@ -56,6 +56,9 @@ pub struct PluginStore {
     pub broken: Vec<(String, String)>,
 }
 
+/// The name (without `.json`) of the store's state file; no plugin may take it as its id.
+pub const STATE_STEM: &str = "plugins";
+
 /// The manifest of a module: its custom section, else a `.json` file beside it
 /// (`plugin.wasm` + `plugin.json`).
 pub fn read_manifest(wasm: &[u8], path: Option<&Path>) -> Result<Manifest, String> {
@@ -87,7 +90,7 @@ impl PluginStore {
     }
 
     fn state_path(&self) -> PathBuf {
-        self.dir.join("plugins.json")
+        self.dir.join(format!("{STATE_STEM}.json"))
     }
 
     pub fn reload(&mut self) {
@@ -224,6 +227,14 @@ impl PluginStore {
             state = old.state;
             state.enabled = false;
         }
+        // A previous copy of the same plugin under another file name (dropped in by hand) would
+        // otherwise be loaded first at the next start and the new one listed as broken.
+        if let Some(old) = self.plugins.iter().find(|p| p.manifest.id == manifest.id)
+            && old.path != target
+        {
+            let _ = std::fs::remove_file(&old.path);
+            let _ = std::fs::remove_file(old.path.with_extension("json"));
+        }
         self.plugins.retain(|p| p.manifest.id != manifest.id);
         self.plugins.push(Installed {
             manifest: manifest.clone(),
@@ -341,5 +352,30 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["plugins.json"]);
+    }
+
+    #[test]
+    fn reinstalling_replaces_a_copy_under_another_name() {
+        let manifest = r#"{"id":"demo.moved","name":"Moved","permissions":["commands"],"commands":[{"id":"hi","title":"Hi"}]}"#;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.wasm"), wat::parse_str(MODULE).unwrap()).unwrap();
+        std::fs::write(dir.path().join("a.json"), manifest).unwrap();
+        let src = tempfile::tempdir().unwrap();
+        let wasm = src.path().join("moved.wasm");
+        std::fs::write(&wasm, wat::parse_str(MODULE).unwrap()).unwrap();
+        std::fs::write(src.path().join("moved.json"), manifest).unwrap();
+        let mut store = PluginStore::open(dir.path());
+        assert!(store.get("demo.moved").unwrap().path.ends_with("a.wasm"));
+        store.install(&wasm).unwrap();
+        assert!(!dir.path().join("a.wasm").exists() && !dir.path().join("a.json").exists());
+        let again = PluginStore::open(dir.path());
+        assert!(again.broken.is_empty(), "{:?}", again.broken);
+        assert!(
+            again
+                .get("demo.moved")
+                .unwrap()
+                .path
+                .ends_with("demo.moved.wasm")
+        );
     }
 }

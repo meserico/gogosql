@@ -79,6 +79,32 @@ pub fn saved_exports_changed() {
     SCHEDULER.lock().saved = None;
 }
 
+/// Adds an export to the saved ones ("Save as repeatable task"). The list is read and written
+/// on a background task, so a slow profile folder never stalls a frame; a failure is reported
+/// by the task service, success by a notification.
+pub fn add_saved_export(state: &AppState, export: SavedExport) {
+    let paths = state.paths.clone();
+    let notifications = state.notifications.clone();
+    let descriptor = gogosql_abstractions::BackgroundTaskDescriptor::new("Export_SaveAsTask")
+        .category(gogosql_abstractions::BackgroundTaskCategory::Export);
+    state
+        .spawn(descriptor, move |_, _| {
+            let store = saved_exports(&paths);
+            let mut list = store.load();
+            list.push(export);
+            store.save(&list)?;
+            saved_exports_changed();
+            notifications.notify(crate::state::simple_notification(
+                gogosql_abstractions::NotificationSeverity::Success,
+                "Export_TaskSaved",
+                None,
+                &[],
+            ));
+            Ok(())
+        })
+        .detach();
+}
+
 /// Replaces the saved exports and writes them.
 fn save_exports(state: &AppState, list: Vec<SavedExport>) {
     if let Err(error) = saved_exports(&state.paths).save(&list) {

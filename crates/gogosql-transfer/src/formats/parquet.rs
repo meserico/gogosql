@@ -10,7 +10,7 @@
 use crate::format::*;
 use crate::spool::RowSpool;
 use crate::text::{decimal_scale, format_value, parse_decimal};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, Utc};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, GgsResult, Value,
     ValueKind,
@@ -617,6 +617,15 @@ fn kind_of(column: &ColumnDescriptor) -> ValueKind {
             _ => ValueKind::Int,
         },
         PhysicalType::INT64 => match (converted, &logical) {
+            // A timestamp adjusted to UTC is an instant: read back as one, so a zoned column
+            // keeps its meaning whatever the session time zone of the database it goes into.
+            (
+                _,
+                Some(LogicalType::Timestamp {
+                    is_adjusted_to_u_t_c: true,
+                    ..
+                }),
+            ) => ValueKind::DateTimeTz,
             (ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS, _)
             | (_, Some(LogicalType::Timestamp { .. })) => ValueKind::DateTime,
             (ConvertedType::TIME_MICROS, _) | (_, Some(LogicalType::Time { .. })) => {
@@ -808,13 +817,22 @@ fn read_column(
             .map(|v| {
                 or_null(v.map(|n| match kind {
                     ValueKind::Decimal => Value::Decimal(scaled_text(i128::from(n), scale)),
-                    ValueKind::DateTime => {
+                    ValueKind::DateTime | ValueKind::DateTimeTz => {
                         let unit = if column.converted_type() == ConvertedType::TIMESTAMP_MILLIS {
                             1_000
                         } else {
                             time_unit_divisor(column, true)
                         };
-                        timestamp(to_micros(n, unit))
+                        let value = timestamp(to_micros(n, unit));
+                        match value {
+                            Value::DateTime(utc) if kind == ValueKind::DateTimeTz => {
+                                Value::DateTimeTz(DateTime::from_naive_utc_and_offset(
+                                    utc,
+                                    Utc.fix(),
+                                ))
+                            }
+                            other => other,
+                        }
                     }
                     ValueKind::Time => time_of_day(to_micros(n, time_unit_divisor(column, true))),
                     ValueKind::UInt => Value::UInt(n as u64),

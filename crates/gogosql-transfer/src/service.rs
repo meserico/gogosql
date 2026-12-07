@@ -249,6 +249,10 @@ pub struct ImportRequest {
     /// Where the rows skipped under [`ImportErrorPolicy::SkipRow`] are written (CSV: the row
     /// number, the reason and the row's values), so they can be fixed and imported again.
     pub rejected_rows_file: Option<PathBuf>,
+    /// The user chose [`Self::rejected_rows_file`] in a save dialog and confirmed replacing it;
+    /// without this an existing file at that path refuses the import instead of being
+    /// overwritten.
+    pub overwrite_rejected_rows_file: bool,
     /// The CREATE TABLE to run when the target is created, as the user edited it; `None` writes
     /// it from the inferred columns.
     pub create_statement: Option<String>,
@@ -280,6 +284,7 @@ impl ImportRequest {
             upsert_keys: Vec::new(),
             batch_size: 500,
             rejected_rows_file: None,
+            overwrite_rejected_rows_file: false,
             create_statement: None,
             before_statements: Vec::new(),
             after_statements: Vec::new(),
@@ -569,12 +574,7 @@ impl TransferService {
     ) -> GgsResult<ImportResult> {
         if endpoint.descriptor().is_read_only {
             // An import writes, and a connection tagged read-only promised it would not.
-            return Err(GgsError::detailed(
-                ErrorDetail::new("Error_ReadOnlyConnection")
-                    .code("GGS-RO-0002")
-                    .remediation("Remediation_UseWritableConnection")
-                    .technical("An import was requested on a connection tagged read-only."),
-            ));
+            return Err(read_only_refusal("An import"));
         }
         let started = Instant::now();
         let dialect = endpoint.dialect();
@@ -595,41 +595,8 @@ impl TransferService {
         }
 
         let target = &request.target_qualified_name;
-        if request.create_target_if_missing && !target_exists(conn.as_mut(), target, cancel)? {
-            let columns = if request.target_columns.is_empty() {
-                let (columns, sample) = infer_columns(request, &schema, source.as_mut(), cancel)?;
-                if !sample.is_empty() {
-                    source = Box::new(Replayed {
-                        read: sample.into_iter(),
-                        rest: source,
-                    });
-                }
-                columns
-            } else {
-                request.target_columns.clone()
-            };
-            match request
-                .create_statement
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(statement) => {
-                    execute(conn.as_mut(), statement.trim_end_matches(';'), &[], cancel)
-                        .map(|_| ())?
-                }
-                None => create_target(
-                    conn.as_mut(),
-                    dialect.as_ref(),
-                    target,
-                    &mappings,
-                    &columns,
-                    cancel,
-                )?,
-            }
-        }
-        // Everything that can be refused in advance is checked before any "before" statement runs:
-        // those may change the database for good (triggers or constraints switched off), and once
+        // Everything that can be refused in advance is checked before the table is created and
+        // before any "before" statement runs: those may change the database for good (triggers or constraints switched off), and once
         // one has run the "after" statements must run whatever happens.
         let skip_rows = request.error_policy == ImportErrorPolicy::SkipRow;
         let has_savepoints = conn.supports_savepoints();
@@ -663,6 +630,41 @@ impl TransferService {
             })?
         };
 
+        let created =
+            request.create_target_if_missing && !target_exists(conn.as_mut(), target, cancel)?;
+        if created {
+            let columns = if request.target_columns.is_empty() {
+                let (columns, sample) = infer_columns(request, &schema, source.as_mut(), cancel)?;
+                if !sample.is_empty() {
+                    source = Box::new(Replayed {
+                        read: sample.into_iter(),
+                        rest: source,
+                    });
+                }
+                columns
+            } else {
+                request.target_columns.clone()
+            };
+            match request
+                .create_statement
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(statement) => {
+                    execute(conn.as_mut(), statement.trim_end_matches(';'), &[], cancel)
+                        .map(|_| ())?
+                }
+                None => create_target(
+                    conn.as_mut(),
+                    dialect.as_ref(),
+                    target,
+                    &mappings,
+                    &columns,
+                    cancel,
+                )?,
+            }
+        }
         let mut inserted = 0u64;
         let mut row_number = 0u64;
         let mut rejected = Vec::new();
@@ -678,11 +680,16 @@ impl TransferService {
                 execute(conn.as_mut(), statement, &[], cancel)?;
             }
             if skip_rows && let Some(path) = &request.rejected_rows_file {
-                rejected_file = Some(RejectedRowsFile::create(path, &mappings)?);
+                rejected_file = Some(RejectedRowsFile::create(
+                    path,
+                    &request.source_path,
+                    request.overwrite_rejected_rows_file,
+                    &mappings,
+                )?);
             }
             // Read once the table is certainly there, created or not, and before the transaction:
             // the types decide how each text value from the file is bound.
-            let target_types = read_column_types(conn.as_mut(), target, cancel)?;
+            let target_types = read_column_types(conn.as_mut(), target, &mappings, cancel)?;
             if use_transaction {
                 conn.begin()?;
                 began = true;
@@ -758,6 +765,18 @@ impl TransferService {
             // what failed. The engine then discards the transaction on its own, and the error
             // worth reporting is the one that caused all this.
             let _ = conn.rollback();
+        }
+        if outcome.is_err() && created {
+            // The table this import created holds nothing the user had before: a failed or
+            // cancelled import leaves the database as it found it.
+            if let Err(e) = execute(
+                conn.as_mut(),
+                &format!("DROP TABLE {target}"),
+                &[],
+                &CancellationToken::none(),
+            ) {
+                tracing::warn!(target: "gogosql_transfer", "Dropping the new table failed: {e}");
+            }
         }
         for statement in &request.after_statements {
             // Switched back on whatever happened; a failure here must not hide the import's own.
@@ -844,6 +863,20 @@ pub fn export_result_set(
 }
 
 // ---- helpers -------------------------------------------------------------------------------------
+
+/// The refusal of a transfer that would write through a connection tagged read-only: one coded,
+/// localized error for the import and the database copy alike. `what` names the operation in the
+/// technical message.
+pub(crate) fn read_only_refusal(what: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_ReadOnlyConnection")
+            .code("GGS-RO-0002")
+            .remediation("Remediation_UseWritableConnection")
+            .technical(format!(
+                "{what} was requested on a connection tagged read-only."
+            )),
+    )
+}
 
 fn report(context: &dyn TaskContext, fraction: Option<f64>, key: &str, args: Vec<String>) {
     context.report(TaskProgress {
@@ -1468,7 +1501,7 @@ fn target_exists(
 /// the statement's target means the table is not there (`None`), an ordinary answer the import
 /// uses to decide whether to create it; a cancel or a lost connection is a failure, never a
 /// missing table, so the import does not propose creating a table that exists.
-fn table_probe<T>(result: GgsResult<T>) -> GgsResult<Option<T>> {
+pub(crate) fn table_probe<T>(result: GgsResult<T>) -> GgsResult<Option<T>> {
     match result {
         Ok(v) => Ok(Some(v)),
         Err(e) if !is_row_error(&e) => Err(e),
@@ -1565,18 +1598,57 @@ fn mapped_values(mappings: &[ColumnMapping], row: &DataRow) -> DataRow {
 }
 
 /// The rejected-rows CSV, written as rows are skipped. Created before the first row, so a path
-/// that cannot be written fails the import at once; removed at the end when no row was skipped.
+/// that cannot be written fails the import at once; removed at the end when no row was skipped,
+/// but only when the import itself created it.
 struct RejectedRowsFile {
     path: PathBuf,
     writer: std::io::BufWriter<File>,
+    /// The file did not exist before the import: only then may an empty one be removed.
+    created: bool,
 }
 
 impl RejectedRowsFile {
-    fn create(path: &Path, mappings: &[ColumnMapping]) -> GgsResult<Self> {
-        let file = File::create(path).map_err(|e| Self::error(path, e))?;
+    /// Opens the file. It is never the import's own source, and an existing file is refused
+    /// unless `overwrite` says the user chose it and confirmed replacing it.
+    fn create(
+        path: &Path,
+        source: &Path,
+        overwrite: bool,
+        mappings: &[ColumnMapping],
+    ) -> GgsResult<Self> {
+        if same_file(path, source) {
+            return Err(GgsError::detailed(
+                ErrorDetail::new("Error_RejectedFileIsSource")
+                    .code("GGS-TRF-0001")
+                    .arg(path.display())
+                    .technical(format!(
+                        "The rejected-rows file {} is the file being imported.",
+                        path.display()
+                    )),
+            ));
+        }
+        let (file, created) = match File::create_new(path) {
+            Ok(file) => (file, true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && overwrite => {
+                (File::create(path).map_err(|e| Self::error(path, e))?, false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(GgsError::detailed(
+                    ErrorDetail::new("Error_RejectedFileExists")
+                        .code("GGS-TRF-0002")
+                        .arg(path.display())
+                        .technical(format!(
+                            "The rejected-rows file {} already exists.",
+                            path.display()
+                        )),
+                ));
+            }
+            Err(e) => return Err(Self::error(path, e)),
+        };
         let mut this = Self {
             path: path.to_path_buf(),
             writer: std::io::BufWriter::new(file),
+            created,
         };
         let mut header = String::from("row_number,reason");
         for m in mappings {
@@ -1616,7 +1688,7 @@ impl RejectedRowsFile {
 
     /// Flushes the file, or removes it when no row was skipped.
     fn finish(mut self, rejected: u64) -> GgsResult<()> {
-        if rejected == 0 {
+        if rejected == 0 && self.created {
             drop(self.writer);
             try_delete(&self.path);
             return Ok(());
@@ -1627,6 +1699,36 @@ impl RejectedRowsFile {
     fn error(path: &Path, e: std::io::Error) -> GgsError {
         GgsError::other(format!("{}: {e}", path.display()))
     }
+}
+
+/// Whether two paths name the same file: compared after resolving links and relative parts, and
+/// as written when either cannot be resolved (a file not created yet).
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// A rejected-rows path next to `source` that no file holds yet: `<stem>_rejected.csv`, then
+/// `<stem>_rejected_2.csv` and so on. Asks the file system, so it belongs on a background thread.
+pub fn fresh_rejected_rows_path(source: &Path) -> PathBuf {
+    let folder = source.parent().unwrap_or_else(|| Path::new(""));
+    let stem = source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "import".into());
+    (1u32..)
+        .map(|n| {
+            let suffix = if n == 1 {
+                String::new()
+            } else {
+                format!("_{n}")
+            };
+            folder.join(format!("{stem}_rejected{suffix}.csv"))
+        })
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| folder.join(format!("{stem}_rejected.csv")))
 }
 
 /// The CREATE TABLE an import would run for a missing target, for the user to review and edit.
@@ -1679,34 +1781,42 @@ fn create_target(
     execute(conn, &statement, &[], cancel).map(|_| ())
 }
 
-/// The kind and engine type of each target column, by lower-cased name; empty when the driver
-/// cannot say. The engine's type name goes with the kind: both timestamp and timestamptz may
-/// arrive as the same kind, and each takes a different value.
+/// The kind and engine type of the target column each mapping writes, in mapping order; `None`
+/// where the driver cannot say. The engine's type name goes with the kind: both timestamp and
+/// timestamptz may arrive as the same kind, and each takes a different value. A column is found
+/// by its exact name first, and only then ignoring case: `ID` and `id` may be two columns.
 fn read_column_types(
     conn: &mut dyn DriverConnection,
     qualified_name: &str,
+    mappings: &[ColumnMapping],
     cancel: &CancellationToken,
-) -> GgsResult<HashMap<String, (ValueKind, String)>> {
-    let mut types = HashMap::new();
-    match query(
+) -> GgsResult<Vec<Option<(ValueKind, String)>>> {
+    let columns = match query(
         conn,
         &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
         0,
         cancel,
     ) {
-        Ok((columns, _)) => {
-            for c in columns {
-                types
-                    .entry(c.name.to_lowercase())
-                    .or_insert((c.kind, c.engine_type_name));
-            }
-        }
+        Ok((columns, _)) => columns,
         Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
         // Without the types the values go in as read, which every engine but the strictly typed
         // ones accepts; the insert itself then says what it refuses.
-        Err(_) => {}
-    }
-    Ok(types)
+        Err(_) => Vec::new(),
+    };
+    Ok(mappings
+        .iter()
+        .map(|m| {
+            columns
+                .iter()
+                .find(|c| c.name == m.target_column)
+                .or_else(|| {
+                    columns
+                        .iter()
+                        .find(|c| c.name.eq_ignore_ascii_case(&m.target_column))
+                })
+                .map(|c| (c.kind, c.engine_type_name.clone()))
+        })
+        .collect())
 }
 
 /// The parameterized INSERT every row of an import runs, built once.
@@ -1735,7 +1845,7 @@ fn insert_row(
     dialect: &dyn Dialect,
     sql: &str,
     mappings: &[ColumnMapping],
-    target_types: &HashMap<String, (ValueKind, String)>,
+    target_types: &[Option<(ValueKind, String)>],
     row: DataRow,
     cancel: &CancellationToken,
 ) -> GgsResult<()> {
@@ -1745,7 +1855,8 @@ fn insert_row(
         let value = match row.get(mapping.source_index) {
             Some(v) if !v.is_null() => {
                 let target = target_types
-                    .get(&mapping.target_column.to_lowercase())
+                    .get(index)
+                    .and_then(Option::as_ref)
                     .map(|(k, t)| (*k, t.as_str()));
                 convert_for_column(v.clone(), target)
             }
@@ -2301,11 +2412,12 @@ mod tests {
         assert_eq!(kept, vec![Value::Int(3), Value::Int(1)]);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rejected.csv");
-        let mut file = RejectedRowsFile::create(&path, &mappings).unwrap();
+        let source = dir.path().join("source.csv");
+        let mut file = RejectedRowsFile::create(&path, &source, false, &mappings).unwrap();
         file.write(7, "bad", &kept).unwrap();
         file.finish(1).unwrap();
         let empty = dir.path().join("none.csv");
-        RejectedRowsFile::create(&empty, &mappings)
+        RejectedRowsFile::create(&empty, &source, false, &mappings)
             .unwrap()
             .finish(0)
             .unwrap();
@@ -2313,6 +2425,56 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             "row_number,reason,c,a\n7,bad,3,1\n"
+        );
+    }
+
+    #[test]
+    fn the_rejected_rows_file_never_replaces_or_removes_an_existing_file() {
+        let mappings = vec![ColumnMapping {
+            source_column: "a".into(),
+            target_column: "a".into(),
+            source_index: 0,
+        }];
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("data.csv");
+        std::fs::write(&source, "a\n1\n").unwrap();
+        let code = |e: GgsError| match e {
+            GgsError::Detailed(d) => d.code,
+            _ => None,
+        };
+        // The source itself, even spelled another way.
+        let spelled = dir.path().join(".").join("data.csv");
+        let refused = RejectedRowsFile::create(&spelled, &source, true, &mappings);
+        assert_eq!(
+            code(refused.err().unwrap()).as_deref(),
+            Some("GGS-TRF-0001")
+        );
+        assert_eq!(std::fs::read_to_string(&source).unwrap(), "a\n1\n");
+        // Another existing document: refused unless the user confirmed replacing it.
+        let notes = dir.path().join("notes.csv");
+        std::fs::write(&notes, "keep me").unwrap();
+        let refused = RejectedRowsFile::create(&notes, &source, false, &mappings);
+        assert_eq!(
+            code(refused.err().unwrap()).as_deref(),
+            Some("GGS-TRF-0002")
+        );
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
+        // Confirmed: replaced, and kept even when no row was skipped.
+        RejectedRowsFile::create(&notes, &source, true, &mappings)
+            .unwrap()
+            .finish(0)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&notes).unwrap(),
+            "row_number,reason,a\n"
+        );
+        // A fresh name is free and next to the source.
+        let fresh = fresh_rejected_rows_path(&source);
+        assert_eq!(fresh, dir.path().join("data_rejected.csv"));
+        std::fs::write(&fresh, "").unwrap();
+        assert_eq!(
+            fresh_rejected_rows_path(&source),
+            dir.path().join("data_rejected_2.csv")
         );
     }
 

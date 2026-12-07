@@ -309,6 +309,24 @@ fn export_import_roundtrip() {
 
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn transfer_parquet_zoned_timestamps_keep_their_instant() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.zoned_src");
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.zoned_copy");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.zoned_src (id int PRIMARY KEY, at datetimeoffset(6))",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO dbo.zoned_src VALUES (1, '2024-01-15 08:00:00 +00:00'), \
+         (2, '2024-07-15 23:30:00.123456 -05:00'), (3, NULL)",
+    );
+    transfer_parquet_zoned_timestamps(&s, "dbo.zoned_src", "dbo.zoned_copy");
+}
+
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
 fn emulated_debugger_session() {
     use gogosql_data::debugger::{DebugReadiness, DebugVariable};
     let s = session();

@@ -153,6 +153,11 @@ impl Manifest {
         if !ok_id(&self.id) {
             return Err(format!("manifest: invalid id '{}'", self.id));
         }
+        // The module is stored as `<id>.wasm` beside `<id>.json`: the id the store's own state
+        // file takes is reserved (in any case, for case-insensitive file systems).
+        if self.id.eq_ignore_ascii_case(crate::store::STATE_STEM) {
+            return Err(format!("manifest: the id '{}' is reserved", self.id));
+        }
         if self.name.trim().is_empty() {
             return Err("manifest: the name is missing".into());
         }
@@ -284,6 +289,7 @@ mod tests {
         let m = Manifest::parse(ok).unwrap();
         assert!(m.has(Permission::EditorWrite) && !m.has(Permission::Query));
         assert!(Manifest::parse(r#"{"id":"../x","name":"n"}"#).is_err());
+        assert!(Manifest::parse(r#"{"id":"Plugins","name":"n"}"#).is_err());
         assert!(
             Manifest::parse(r#"{"id":"a","name":"n","commands":[{"id":"c","title":"t"}]}"#)
                 .is_err()

@@ -1,12 +1,13 @@
 //! Fixed-width text, the shape mainframe and banking exports still arrive in. Columns are padded to a declared width and no separator is written.
 
+use crate::encoding::{ENCODING_CHOICES, ENCODING_SETTING, Encoding, decode};
 use crate::format::*;
 use crate::text::{NEW_LINE, format_value};
 use gogosql_abstractions::{
-    CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
-    GgsResult, Value, ValueKind,
+    CancellationToken, DataColumn, DataRow, DataSchema, ErrorDetail, FormatId, FormatOptions,
+    FormatSetting, GgsError, GgsResult, Value, ValueKind,
 };
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 
 pub const WIDTHS_SETTING: &str = "Widths";
 pub const HAS_HEADER_SETTING: &str = "HasHeader";
@@ -39,6 +40,12 @@ impl DataFormat for FixedWidthDataFormat {
             FormatSetting::text(WIDTHS_SETTING, "Format_ColumnWidths", "")
                 .hint("Format_ColumnWidths_Hint"),
             FormatSetting::flag(HAS_HEADER_SETTING, "Format_HasHeader", true),
+            FormatSetting::choice(
+                ENCODING_SETTING,
+                "Format_Encoding",
+                "utf-8",
+                ENCODING_CHOICES,
+            ),
         ])
     }
     fn open_source(
@@ -50,7 +57,9 @@ impl DataFormat for FixedWidthDataFormat {
         Ok(Box::new(FixedWidthSource {
             input: Some(input),
             reader: None,
-            widths: parse_widths(options),
+            encoding: Encoding::of(options),
+            line: 0,
+            widths: parse_widths(options)?,
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             schema: None,
         }))
@@ -65,7 +74,9 @@ impl DataFormat for FixedWidthDataFormat {
             output: Some(output),
             streaming: None,
             widths: Vec::new(),
-            declared: parse_widths(options),
+            declared: parse_widths(options)?,
+            encoding: Encoding::of(options),
+            bytes: Vec::new(),
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             names: Vec::new(),
             measured: Vec::new(),
@@ -74,11 +85,12 @@ impl DataFormat for FixedWidthDataFormat {
     }
 }
 
-/// Parses the declared, comma-separated widths; empty when none were declared.
-pub fn parse_widths(options: &FormatOptions) -> Vec<usize> {
+/// Parses the declared, comma-separated widths; empty when none were declared. A width that is
+/// not a whole number is refused, named: read as some default it would shift every later column.
+pub fn parse_widths(options: &FormatOptions) -> GgsResult<Vec<usize>> {
     let text = options.text(WIDTHS_SETTING, "");
     if text.trim().is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     text.split(',')
         .map(str::trim)
@@ -86,14 +98,24 @@ pub fn parse_widths(options: &FormatOptions) -> Vec<usize> {
         .map(|p| {
             p.parse::<i64>()
                 .map(|w| w.clamp(MINIMUM_WIDTH as i64, MAXIMUM_WIDTH as i64) as usize)
-                .unwrap_or(MINIMUM_WIDTH)
+                .map_err(|_| {
+                    GgsError::detailed(
+                        ErrorDetail::new("Error_FixedWidthNotNumber")
+                            .code("GGS-TRF-0005")
+                            .arg(p)
+                            .technical(format!("The column width '{p}' is not a whole number.")),
+                    )
+                })
         })
         .collect()
 }
 
 struct FixedWidthSource {
     input: Option<Input>,
-    reader: Option<BufReader<Input>>,
+    reader: Option<BufReader<Box<dyn Read + Send>>>,
+    encoding: Encoding,
+    /// The 1-based number of the last line read, for the error of a line that does not decode.
+    line: u64,
     widths: Vec<usize>,
     has_header: bool,
     schema: Option<DataSchema>,
@@ -112,11 +134,8 @@ impl FixedWidthSource {
                 bytes.pop();
             }
         }
-        let mut line = String::from_utf8_lossy(&bytes).into_owned();
-        if line.starts_with('\u{FEFF}') {
-            line.remove(0);
-        }
-        Ok(Some(line))
+        self.line += 1;
+        Ok(Some(decode(&bytes, self.line)?.to_owned()))
     }
 
     /// Cuts a line into the declared widths, padding a short line rather than failing.
@@ -154,7 +173,9 @@ impl DataSource for FixedWidthSource {
             .input
             .take()
             .ok_or_else(|| invalid_operation("The file was already read."))?;
-        self.reader = Some(BufReader::new(input));
+        self.reader = Some(BufReader::new(
+            self.encoding.reader(input).map_err(io_error)?,
+        ));
         let header = if self.has_header {
             self.read_line()?
         } else {
@@ -236,6 +257,9 @@ struct FixedWidthSink {
     /// The formatted rows, on disk, while some width still has to be measured: the file is
     /// written at the end without holding the export in memory.
     spool: Option<crate::spool::RowSpool>,
+    encoding: Encoding,
+    /// One line in the chosen encoding, reused for every line.
+    bytes: Vec<u8>,
 }
 
 impl FixedWidthSink {
@@ -245,7 +269,9 @@ impl FixedWidthSink {
     }
 
     /// The widths the file is written with: the declared ones, then the measured ones for the
-    /// columns past them. One trailing space keeps neighbouring measured columns apart.
+    /// columns past them. One trailing space keeps neighbouring measured columns apart. A
+    /// measured width is bounded like a declared one: a single 5 MB value would otherwise pad
+    /// every line of the file to 5 MB. Longer values are cut, as with a declared width.
     fn effective_widths(&self) -> Vec<usize> {
         self.measured
             .iter()
@@ -254,9 +280,21 @@ impl FixedWidthSink {
                 self.declared
                     .get(i)
                     .copied()
-                    .unwrap_or_else(|| (*w).max(MINIMUM_WIDTH) + 1)
+                    .unwrap_or_else(|| ((*w).max(MINIMUM_WIDTH) + 1).min(MAXIMUM_WIDTH))
             })
             .collect()
+    }
+
+    /// Writes one line in the chosen encoding.
+    fn put(
+        writer: &mut BufWriter<Output>,
+        encoding: Encoding,
+        bytes: &mut Vec<u8>,
+        line: &str,
+    ) -> GgsResult<()> {
+        bytes.clear();
+        encoding.encode_into(line, bytes)?;
+        writer.write_all(bytes).map_err(io_error)
     }
 }
 
@@ -318,8 +356,11 @@ impl DataSink for FixedWidthSink {
                     .take()
                     .ok_or_else(|| invalid_operation("Already started."))?,
             );
+            writer
+                .write_all(self.encoding.preamble())
+                .map_err(io_error)?;
             if let Some(header) = self.header(&self.widths) {
-                writer.write_all(header.as_bytes()).map_err(io_error)?;
+                Self::put(&mut writer, self.encoding, &mut self.bytes, &header)?;
             }
             self.streaming = Some(writer);
         }
@@ -337,10 +378,12 @@ impl DataSink for FixedWidthSink {
                 .collect();
             if let Some(writer) = self.streaming.as_mut() {
                 let line = compose(&cells, &self.widths) + NEW_LINE;
-                writer.write_all(line.as_bytes()).map_err(io_error)?;
+                Self::put(writer, self.encoding, &mut self.bytes, &line)?;
             } else if let Some(spool) = self.spool.as_mut() {
                 for (width, cell) in self.measured.iter_mut().zip(&cells) {
-                    *width = (*width).max(cell.chars().count());
+                    if *width < MAXIMUM_WIDTH {
+                        *width = (*width).max(cell.chars().count());
+                    }
                 }
                 let values: Vec<Value> = cells.into_iter().map(Value::Text).collect();
                 spool.push(&values).map_err(spool_error)?;
@@ -366,8 +409,11 @@ impl DataSink for FixedWidthSink {
             .take()
             .ok_or_else(|| invalid_operation("The file was already completed."))?;
         let mut writer = BufWriter::new(output);
+        writer
+            .write_all(self.encoding.preamble())
+            .map_err(io_error)?;
         if let Some(header) = self.header(&effective) {
-            writer.write_all(header.as_bytes()).map_err(io_error)?;
+            Self::put(&mut writer, self.encoding, &mut self.bytes, &header)?;
         }
         if let Some(mut spool) = self.spool.take() {
             let mut cells: Vec<String> = Vec::with_capacity(effective.len());
@@ -381,7 +427,7 @@ impl DataSink for FixedWidthSink {
                     _ => String::new(),
                 }));
                 let line = compose(&cells, &effective) + NEW_LINE;
-                writer.write_all(line.as_bytes()).map_err(io_error)?;
+                Self::put(&mut writer, self.encoding, &mut self.bytes, &line)?;
             }
         }
         writer.flush().map_err(io_error)
@@ -395,11 +441,20 @@ mod tests {
     #[test]
     fn declared_widths_are_kept_within_bounds() {
         let mut options = FixedWidthDataFormat.create_options();
-        options.set(WIDTHS_SETTING, "0, 12, 1000000000, x");
+        options.set(WIDTHS_SETTING, "0, 12, 1000000000");
         assert_eq!(
-            parse_widths(&options),
-            [MINIMUM_WIDTH, 12, MAXIMUM_WIDTH, MINIMUM_WIDTH]
+            parse_widths(&options).unwrap(),
+            [MINIMUM_WIDTH, 12, MAXIMUM_WIDTH]
         );
+        // A typo is named, not read as some width that shifts every later column.
+        options.set(WIDTHS_SETTING, "10, 1O, 5");
+        match parse_widths(&options).unwrap_err() {
+            GgsError::Detailed(d) => {
+                assert_eq!(d.code.as_deref(), Some("GGS-TRF-0005"));
+                assert_eq!(d.message_arguments, ["1O"]);
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     fn export(widths: &str) -> GgsResult<String> {
@@ -441,6 +496,41 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         )
+    }
+
+    #[test]
+    fn a_measured_width_is_bounded_like_a_declared_one() {
+        let cancel = CancellationToken::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.txt");
+        {
+            let mut sink = FixedWidthDataFormat
+                .create_sink(
+                    Box::new(std::fs::File::create(&path).unwrap()),
+                    &FixedWidthDataFormat.create_options(),
+                    &TransferContext::none(),
+                )
+                .unwrap();
+            let schema = DataSchema {
+                columns: vec![column("notes".into()), column("n".into())],
+            };
+            sink.start(&schema, &cancel).unwrap();
+            let huge = "x".repeat(MAXIMUM_WIDTH * 3);
+            sink.write(
+                &[
+                    vec![Value::Text(huge), Value::Text("1".into())],
+                    vec![Value::Text("short".into()), Value::Text("2".into())],
+                ],
+                &cancel,
+            )
+            .unwrap();
+            sink.complete(&cancel).unwrap();
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|l| l.chars().count() <= MAXIMUM_WIDTH + 2));
+        assert!(lines[2].starts_with("short ") && lines[2].ends_with('2'));
     }
 
     #[test]

@@ -1,9 +1,11 @@
 //! Excel workbooks: read with calamine, written with rust_xlsxwriter.
 
 use crate::format::*;
-use crate::text::{format_interval_text, unique_sheet_name};
+use crate::text::{
+    MAX_EXACT, decimal_fits_double, format_interval_text, format_value, unique_sheet_name,
+};
 use calamine::{Data, Reader};
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
     GgsResult, Interval, Value, ValueKind, base64_lite,
@@ -162,7 +164,7 @@ fn first_rows<RS: std::io::Read + std::io::Seek>(
     while let Some(cell) = reader.next_cell().map_err(excel_error)? {
         let (row, column) = cell.get_position();
         let first = *first_row.get_or_insert(row);
-        if (row - first) as usize >= rows {
+        if row.saturating_sub(first) as usize >= rows {
             break;
         }
         cells.push(calamine::Cell::new(
@@ -321,7 +323,8 @@ impl ExcelSink {
             workbook: Workbook::new(),
             default_sheet: options.text(SHEET_NAME_SETTING, "Data"),
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
-            taken: HashSet::new(),
+            // Excel reserves "History" for its own sheet, though the writer does not check it.
+            taken: HashSet::from(["history".to_string()]),
             columns: 0,
             next_row: 0,
             started: false,
@@ -398,6 +401,11 @@ impl ExcelSink {
                     Value::Text(s) => sheet.write_string(r, col, clip(s)),
                     // Bytes have no cell type; they are kept as the base64 every export writes.
                     Value::Bytes(b) => sheet.write_string(r, col, clip(&base64_lite::encode(b))),
+                    // A date Excel cannot hold as a serial number (before 1900 or after 9999)
+                    // would arrive as a negative number shown as #######: it is kept as text.
+                    Value::Date(d) if !excel_holds(d.and_time(NaiveTime::MIN)) => {
+                        sheet.write_string(r, col, format_value(&Value::Date(*d)))
+                    }
                     Value::Date(d) => sheet.write_datetime_with_format(
                         r,
                         col,
@@ -412,8 +420,14 @@ impl ExcelSink {
                             .and_time(*t),
                         &time_format,
                     ),
+                    Value::DateTime(dt) if !excel_holds(*dt) => {
+                        sheet.write_string(r, col, format_value(&Value::DateTime(*dt)))
+                    }
                     Value::DateTime(dt) => {
                         sheet.write_datetime_with_format(r, col, *dt, &date_format)
+                    }
+                    Value::DateTimeTz(dt) if !excel_holds(dt.naive_utc()) => {
+                        sheet.write_string(r, col, format_value(&Value::DateTimeTz(*dt)))
                     }
                     // A workbook has no zones; the instant is written in UTC.
                     Value::DateTimeTz(dt) => {
@@ -432,9 +446,11 @@ impl ExcelSink {
     fn finish(&mut self) -> GgsResult<()> {
         if self.workbook.worksheets().is_empty() {
             // A workbook needs a sheet to open at all.
+            let name =
+                unique_sheet_name(&self.default_sheet, &mut self.taken, MAX_SHEET_NAME_LENGTH);
             self.workbook
                 .add_worksheet()
-                .set_name(self.default_sheet.clone())
+                .set_name(name)
                 .map_err(io_error)?;
         }
         // The zip is assembled in a temporary file (the writer needs to seek), then copied out,
@@ -451,24 +467,15 @@ impl ExcelSink {
     }
 }
 
-/// The largest integer a double holds exactly (2^53).
-const MAX_EXACT: u64 = 1 << 53;
 /// A worksheet's limits.
 const MAX_ROWS: u32 = 1_048_576;
 const MAX_COLUMNS: usize = 16_384;
 
 /// Whether a decimal's spelling survives a round trip through a double: at most 15 significant
 /// digits, as Excel itself keeps.
-fn decimal_fits_double(text: &str) -> bool {
-    let t = text.trim().trim_start_matches(['-', '+']);
-    if t.contains(['e', 'E']) {
-        return false;
-    }
-    let digits: String = t.chars().filter(|c| *c != '.').collect();
-    if !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    digits.trim_start_matches('0').trim_end_matches('0').len() <= 15
+/// Whether Excel can hold the moment as a date serial number: 1900-01-01 to 9999-12-31.
+fn excel_holds(moment: NaiveDateTime) -> bool {
+    (1900..=9999).contains(&chrono::Datelike::year(&moment))
 }
 
 /// A cell holds at most 32,767 characters; longer text is cut rather than failing the workbook.
@@ -515,7 +522,21 @@ impl MultiTableDataSink for ExcelSink {
 
 #[cfg(test)]
 mod tests {
-    use super::{column_letters, decimal_fits_double};
+    #[test]
+    fn only_dates_excel_can_hold_are_written_as_dates() {
+        let at = |y| {
+            chrono::NaiveDate::from_ymd_opt(y, 1, 1)
+                .unwrap()
+                .and_time(chrono::NaiveTime::MIN)
+        };
+        assert!(!super::excel_holds(at(1)));
+        assert!(!super::excel_holds(at(1850)));
+        assert!(super::excel_holds(at(1900)));
+        assert!(super::excel_holds(at(9999)));
+    }
+
+    use super::column_letters;
+    use crate::text::decimal_fits_double;
 
     #[test]
     fn columns_are_lettered_like_excel() {

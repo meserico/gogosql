@@ -155,22 +155,29 @@ impl DuckDbConnection {
         let statements = DuckDbDialect::instance().split(sql);
         if statements.len() <= 1 {
             let kind = statements.first().map(|s| s.kind).unwrap_or_default();
-            on_result(self.run_statement(sql, kind, params, options, &mut None)?);
+            on_result(self.run_statement(sql, kind, params, options, &mut RowSink::Collect)?);
             return Ok(());
         }
         for s in &statements {
-            on_result(self.run_statement(&s.text, s.kind, params, options, &mut None)?);
+            on_result(self.run_statement(
+                &s.text,
+                s.kind,
+                params,
+                options,
+                &mut RowSink::Collect,
+            )?);
         }
         Ok(())
     }
 
+    /// Runs one statement; `sink` says what becomes of its rows (see [`RowSink`]).
     fn run_statement(
         &mut self,
         sql: &str,
         kind: StatementKind,
         params: &[Parameter],
         options: &CommandOptions,
-        stream: &mut Option<gogosql_data::RowBatcher<'_>>,
+        sink: &mut RowSink<'_>,
     ) -> GgsResult<DriverResult> {
         let mut stmt = self
             .connection
@@ -179,7 +186,7 @@ impl DuckDbConnection {
         let values = ordered_parameters(&stmt, params)?;
         // A row set asked for as a stream is produced chunk by chunk (streaming execution);
         // otherwise DuckDB materializes the result and reports the rows a write changed.
-        let changed = if stream.is_some() {
+        let changed = if !matches!(sink, RowSink::Collect) {
             stmt.stream_arrow(duckdb::params_from_iter(values))
                 .map(drop)
                 .map_err(map_error)?;
@@ -214,7 +221,13 @@ impl DuckDbConnection {
             && names[0] == "Count"
             && types[0].0 == LogicalTypeId::Bigint
             && reports_changed_rows(sql, kind);
-        if !is_count && let Some(mut batcher) = stream.take() {
+        if !is_count && !matches!(sink, RowSink::Collect) {
+            let RowSink::Stream(mut batcher) = std::mem::replace(sink, RowSink::Drain) else {
+                // A row set after the streamed one is read and dropped, never kept.
+                let mut rows = stmt.raw_query();
+                while rows.next().map_err(map_error)?.is_some() {}
+                return Ok(DriverResult::Affected(-1));
+            };
             let columns: Vec<DriverColumn> = names
                 .iter()
                 .zip(&types)
@@ -384,12 +397,36 @@ fn epoch_date() -> NaiveDate {
     NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default()
 }
 
+/// What [`DuckDbConnection::run_statement`] does with a row set: **Strategy** (GoF).
+enum RowSink<'a> {
+    /// Kept in the result (`run`).
+    Collect,
+    /// Handed over batch by batch; the first row set of a streamed batch takes it.
+    Stream(gogosql_data::RowBatcher<'a>),
+    /// Read and dropped: the row sets of a streamed batch after the streamed one.
+    Drain,
+}
+
 fn timestamp_from_micros(micros: i64) -> Option<NaiveDateTime> {
     DateTime::<Utc>::from_timestamp_micros(micros).map(|d| d.naive_utc())
 }
 
+/// A TIME read as microseconds since midnight. DuckDB's range ends at `24:00:00` (exactly one
+/// day), which no `NaiveTime` holds, so it is kept as that text rather than folded to midnight;
+/// any other value outside a day is shown as its raw count.
+fn time_value(micros: i64) -> Value {
+    const DAY: i64 = 86_400_000_000;
+    match micros {
+        DAY => Value::Text("24:00:00".to_string()),
+        0..DAY => {
+            time_from_micros(micros).map_or_else(|| Value::Text(micros.to_string()), Value::Time)
+        }
+        _ => Value::Text(micros.to_string()),
+    }
+}
+
+/// Microseconds since midnight (within one day) as a time.
 fn time_from_micros(micros: i64) -> Option<NaiveTime> {
-    let micros = micros.rem_euclid(86_400_000_000);
     NaiveTime::from_num_seconds_from_midnight_opt(
         (micros / 1_000_000) as u32,
         ((micros % 1_000_000) * 1000) as u32,
@@ -446,10 +483,7 @@ pub fn convert(value: ValueRef<'_>, id: LogicalTypeId) -> Value {
                 None => Value::Text(days.to_string()),
             }
         }
-        ValueRef::Time64(unit, v) => match time_from_micros(unit.to_micros(v)) {
-            Some(t) => Value::Time(t),
-            None => Value::Text(v.to_string()),
-        },
+        ValueRef::Time64(unit, v) => time_value(unit.to_micros(v)),
         ValueRef::Interval {
             months,
             days,
@@ -534,8 +568,7 @@ fn convert_owned(value: &DuckValue) -> Value {
         DuckValue::Date32(days) => epoch_date()
             .checked_add_signed(ChronoDuration::days(i64::from(*days)))
             .map_or_else(|| Value::Text(days.to_string()), Value::Date),
-        DuckValue::Time64(unit, v) => time_from_micros(unit.to_micros(*v))
-            .map_or_else(|| Value::Text(v.to_string()), Value::Time),
+        DuckValue::Time64(unit, v) => time_value(unit.to_micros(*v)),
         DuckValue::Interval {
             months,
             days,
@@ -706,7 +739,8 @@ impl DriverConnection for DuckDbConnection {
                 cancel.check()?;
                 on_batch(columns, rows)
             };
-            let mut stream = Some(gogosql_data::RowBatcher::new(batch_size, &mut counting));
+            let mut stream =
+                RowSink::Stream(gogosql_data::RowBatcher::new(batch_size, &mut counting));
             let statements = DuckDbDialect::instance().split(sql);
             if statements.len() <= 1 {
                 let kind = statements.first().map(|s| s.kind).unwrap_or_default();

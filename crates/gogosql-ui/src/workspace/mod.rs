@@ -113,6 +113,10 @@ pub enum WorkbenchCommand {
     },
     /// Quitting with open transactions: commit (true) or roll back (false) them, then quit.
     QuitResolving(bool),
+    /// Quitting with unapplied grid edits: forget them, then go on quitting.
+    QuitDiscardEdits,
+    /// Quitting with unapplied grid edits: stop and bring this document to the front.
+    QuitReviewEdits(crate::documents::DocumentId),
 
     // ---- lock (phase 11)
     Lock,
@@ -183,6 +187,8 @@ impl WorkbenchCommand {
             Self::DeleteWorkSession(_) => "DeleteWorkSession",
             Self::Reconnect { .. } => "Reconnect",
             Self::QuitResolving(_) => "QuitResolving",
+            Self::QuitDiscardEdits => "QuitDiscardEdits",
+            Self::QuitReviewEdits(_) => "QuitReviewEdits",
             Self::Lock => "Lock",
             Self::Unlocked => "Unlocked",
             Self::ShowAssistant => "ShowAssistant",

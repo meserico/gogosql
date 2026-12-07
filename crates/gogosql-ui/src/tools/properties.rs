@@ -226,18 +226,18 @@ impl PropertiesTool {
         let finish = |p: &mut Option<Pending<Grid>>, out: &mut Option<Result<Grid, String>>| {
             if let Some(r) = p.as_ref().and_then(|x| x.poll()) {
                 *p = None;
-                *out = Some(r.map_err(|e| e.to_string()));
+                *out = Some(r.map_err(|e| crate::results::file_io::error_text(&e)));
             }
         };
         finish(&mut self.statistics, &mut self.statistics_grid);
         finish(&mut self.dependencies, &mut self.dependencies_grid);
         if let Some(r) = self.ddl.as_ref().and_then(|x| x.poll()) {
             self.ddl = None;
-            self.ddl_text = Some(r.map_err(|e| e.to_string()));
+            self.ddl_text = Some(r.map_err(|e| crate::results::file_io::error_text(&e)));
         }
         if let Some(r) = self.references.as_ref().and_then(|x| x.poll()) {
             self.references = None;
-            self.references_found = Some(r.map_err(|e| e.to_string()));
+            self.references_found = Some(r.map_err(|e| crate::results::file_io::error_text(&e)));
         }
     }
 

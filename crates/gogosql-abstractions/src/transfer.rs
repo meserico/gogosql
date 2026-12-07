@@ -15,6 +15,8 @@ pub enum InferredColumnType {
     Boolean,
     Date,
     DateTime,
+    /// A timestamp with its UTC offset: an instant, declared with the engine's zoned type.
+    ZonedDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

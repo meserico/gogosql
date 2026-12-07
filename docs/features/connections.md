@@ -61,7 +61,9 @@ Reaches a database server through an SSH host.
     brackets, `[::1]:2222`), or through several in turn when they are separated by commas
     (`a,b`), each reached through the one before it, as `ProxyJump` in the SSH configuration is.
   - In the SSH configuration, `HostName` and `IdentityFile` expand `%h`, `%n`, `%p`, `%r`, `%u`
-    and `%%`.
+    and `%%`. `Include` directives are read in place: a relative path is under `~/.ssh`, `~`
+    is the home folder, `*` and `?` match file names (read in name order), and includes nest
+    up to 16 levels. A jump host takes its own configured user, else the local user.
   - **SSH keep-alive (s)** keeps idle tunnels open.
   - **Refuse unknown host keys** refuses hosts not already in the known hosts. Without it a new
     host is remembered on first use, but only when the known hosts file is missing or readable:
@@ -256,9 +258,14 @@ Reaches any engine that has an ODBC driver when GoGoSql has no native provider f
     comes from and the table's primary key can be read; concurrent changes are detected as on
     the other engines. Sources and keys are read from the prepared statement before it runs, so
     a result kept open for "Load more" stays editable on drivers that allow one active
-    statement per connection.
-  - Failures carry the code `GGS-ODBC-0001` and a remedy chosen from the SQLSTATE (driver not
-    installed, wrong user or password, unknown table or column).
+    statement per connection. That description is published like the statement itself: Stop
+    and the command timeout reach it while the driver asks the server.
+  - Foreign keys the driver reports without a name are told apart by their key sequence and
+    referenced table, so each keeps its own columns.
+  - Driver failures carry the code `GGS-ODBC-0001` and a remedy chosen from the SQLSTATE (driver
+    not installed, wrong user or password, unknown table or column). A connection string that
+    cannot be parsed is `GGS-ODBC-0002`; neither a DSN nor a connection string is
+    `GGS-ODBC-0003`.
 - **Notes:**
   - The driver's catalogue has no CHECK constraints: the **CHECK / UNIQUE constraints** tab of
     an existing table says the existing ones are not listed (UNIQUE constraints appear among

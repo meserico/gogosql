@@ -210,6 +210,7 @@ impl Dialect for PostgreSqlDialect {
             InferredColumnType::Boolean => "boolean",
             InferredColumnType::Date => "date",
             InferredColumnType::DateTime => "timestamp",
+            InferredColumnType::ZonedDateTime => "timestamptz",
             InferredColumnType::Text => "text",
         }
         .to_string()

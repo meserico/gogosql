@@ -191,7 +191,12 @@ pub fn read_table_definition(
     let catalog = current_catalog(odbc);
     let schema = node.schema_name.clone().unwrap_or_default();
     let native = odbc.native();
-    let key = primary_key_columns(native, &catalog, &schema, &node.name)?;
+    let key = primary_key_columns(
+        native.preallocate().map_err(map_error)?,
+        &catalog,
+        &schema,
+        &node.name,
+    )?;
     let columns = columns
         .into_iter()
         .map(|c| {
@@ -214,52 +219,103 @@ pub fn read_table_definition(
         .map_err(map_error)?
         .into_foreign_keys_cursor("", "", "", &catalog, &schema, &node.name)
         .map_err(map_error)?;
-    // PKTABLE_SCHEM, PKTABLE_NAME, PKCOLUMN_NAME, FKTABLE_NAME, FKCOLUMN_NAME, UPDATE_RULE,
-    // DELETE_RULE, FK_NAME.
-    let mut foreign_keys: Vec<(String, ForeignKeyDefinition)> = Vec::new();
-    for row in catalogue_rows(cursor, &[2, 3, 4, 7, 8, 10, 11, 12])? {
-        if field(&row, 3) != node.name {
-            continue;
-        }
-        let name = field(&row, 7);
-        let (column, referenced) = (field(&row, 4), field(&row, 2));
-        match foreign_keys.iter_mut().find(|(n, _)| *n == name) {
-            Some((_, fk)) => {
-                fk.columns.push(column);
-                fk.referenced_columns.push(referenced);
-            }
-            None => {
-                let referenced_schema = field(&row, 0);
-                let rule = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
-                foreign_keys.push((
-                    name.clone(),
-                    ForeignKeyDefinition {
-                        original_name: Some(name.clone()),
-                        name,
-                        columns: vec![column],
-                        referenced_schema: (!referenced_schema.is_empty())
-                            .then_some(referenced_schema),
-                        referenced_table: field(&row, 1),
-                        referenced_columns: vec![referenced],
-                        on_delete: foreign_key_action(rule(6)),
-                        on_update: foreign_key_action(rule(5)),
-                    },
-                ));
-            }
-        }
-    }
+    let foreign_keys = group_foreign_keys(catalogue_rows(cursor, &FOREIGN_KEY_FIELDS)?, &node.name);
     Ok(TableDefinition {
         name: node.name.clone(),
         schema_name: node.schema_name.clone(),
         columns,
         indexes,
-        foreign_keys: foreign_keys.into_iter().map(|(_, fk)| fk).collect(),
+        foreign_keys,
         ..Default::default()
     })
 }
 
 /// `SQLStatistics` rows (one per index column) as indexes in key order; the index that is the
 /// primary key (unique, over exactly its columns) is left out, as the design keeps it apart.
+/// The `SQLForeignKeys` fields read: PKTABLE_SCHEM, PKTABLE_NAME, PKCOLUMN_NAME, FKTABLE_NAME,
+/// FKCOLUMN_NAME, KEY_SEQ, UPDATE_RULE, DELETE_RULE, FK_NAME.
+pub const FOREIGN_KEY_FIELDS: [u16; 9] = [2, 3, 4, 7, 8, 9, 10, 11, 12];
+
+/// Folds `SQLForeignKeys` rows (read as [`FOREIGN_KEY_FIELDS`]) of `table` into its keys.
+///
+/// Rows are grouped by FK_NAME when the driver reports one. The ODBC specification lets it be
+/// NULL, so an unnamed row starts a new key whenever KEY_SEQ restarts (is not above the previous
+/// row's) or the referenced table changes; otherwise it continues the current unnamed key.
+/// Columns are ordered by KEY_SEQ within each key.
+pub fn group_foreign_keys(
+    rows: Vec<Vec<Option<String>>>,
+    table: &str,
+) -> Vec<ForeignKeyDefinition> {
+    // Each key with its columns' KEY_SEQ, for the final ordering.
+    let mut keys: Vec<(ForeignKeyDefinition, Vec<i64>)> = Vec::new();
+    // The unnamed key rows are being added to, with its last KEY_SEQ.
+    let mut open_unnamed: Option<(usize, i64)> = None;
+    for row in rows {
+        if field(&row, 3) != table {
+            continue;
+        }
+        let name = field(&row, 8);
+        let referenced_table = field(&row, 1);
+        let sequence = number(&row[5]).unwrap_or(0);
+        let (column, referenced) = (field(&row, 4), field(&row, 2));
+        let existing = if name.is_empty() {
+            match open_unnamed {
+                Some((index, last))
+                    if sequence > last && keys[index].0.referenced_table == referenced_table =>
+                {
+                    Some(index)
+                }
+                _ => None,
+            }
+        } else {
+            keys.iter().position(|(fk, _)| fk.name == name)
+        };
+        let index = match existing {
+            Some(index) => {
+                let (fk, sequences) = &mut keys[index];
+                fk.columns.push(column);
+                fk.referenced_columns.push(referenced);
+                sequences.push(sequence);
+                index
+            }
+            None => {
+                let referenced_schema = field(&row, 0);
+                let rule = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
+                keys.push((
+                    ForeignKeyDefinition {
+                        original_name: Some(name.clone()),
+                        name: name.clone(),
+                        columns: vec![column],
+                        referenced_schema: (!referenced_schema.is_empty())
+                            .then_some(referenced_schema),
+                        referenced_table,
+                        referenced_columns: vec![referenced],
+                        on_delete: foreign_key_action(rule(7)),
+                        on_update: foreign_key_action(rule(6)),
+                    },
+                    vec![sequence],
+                ));
+                keys.len() - 1
+            }
+        };
+        open_unnamed = name.is_empty().then_some((index, sequence));
+    }
+    keys.into_iter()
+        .map(|(mut fk, sequences)| {
+            if sequences.windows(2).any(|w| w[0] > w[1]) {
+                let mut order: Vec<usize> = (0..sequences.len()).collect();
+                order.sort_by_key(|&i| sequences[i]);
+                fk.columns = order.iter().map(|&i| fk.columns[i].clone()).collect();
+                fk.referenced_columns = order
+                    .iter()
+                    .map(|&i| fk.referenced_columns[i].clone())
+                    .collect();
+            }
+            fk
+        })
+        .collect()
+}
+
 pub fn group_indexes(rows: Vec<crate::ffi::StatisticsRow>, key: &[String]) -> Vec<IndexDefinition> {
     let mut grouped: Vec<(IndexDefinition, Vec<i16>)> = Vec::new();
     for row in rows {

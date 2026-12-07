@@ -295,3 +295,19 @@ Per-run measures to compare one version of a query with the previous one.
 - **Where:** Query > Client statistics.
 - **How:** total time, server time, statements, result sets, rows read and affected, round trips,
   bytes received (approx.) and errors for the last runs side by side, with the average.
+
+## Assistant
+
+- **Where:** Tools > Assistant (Ctrl+Shift+I). Off until turned on in Preferences > Assistant,
+  with your own key or a local Ollama.
+- **How:**
+  - **Write SQL**, **Explain query** and **Explain error** send the request (with the editor's
+    text as context when there is one) to the chosen assistant.
+  - The table list is read, the API key is taken from the system keychain and the request is
+    sent in one background task, "Asking the assistant" in the Task Center: the window never
+    waits, and **Cancel** (in the panel or the Task Center) drops the question.
+  - Failures carry a code and a translated message: no API key (`GGS-AI-0001`), assistant not
+    reachable (`GGS-AI-0002`), answer unreadable (`GGS-AI-0003`), an error status from the
+    service (`GGS-AI-0004`), an answer that is not JSON (`GGS-AI-0005`).
+  - **Open in a new editor** opens the SQL of the answer; a single read-only statement runs by
+    itself when **Run generated reads automatically** is on.

@@ -8,9 +8,10 @@ use std::collections::HashSet;
 /// The platform's own line break, so the files read naturally on each system.
 pub const NEW_LINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
-/// Formats a value for a text file. The invariant spelling is
-/// deliberate: a file whose numbers and dates depend on the machine that produced it cannot be read
-/// back reliably anywhere else. Dates use the round-trip `O` shape, seven fractional digits.
+/// Formats a value for a text file. One spelling whatever the machine (a dot as the decimal
+/// separator, no digit grouping) is deliberate: a file whose numbers and dates depend on the
+/// machine that produced it cannot be read back reliably anywhere else. Timestamps are written as
+/// `yyyy-mm-ddThh:mm:ss.fffffff`, seven fractional digits.
 pub fn format_value(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
@@ -51,7 +52,7 @@ pub fn format_time_round_trip(value: &NaiveTime) -> String {
     format!("{}.{ticks:07}", value.format("%H:%M:%S"))
 }
 
-/// An interval as text: a fixed duration in the constant `[-][d.]hh:mm:ss` format, one with months in
+/// An interval as text: a fixed duration as `[-][d.]hh:mm:ss`, one with months in
 /// PostgreSQL-style words (`1 year 2 months 3 days 04:05:06`), which [`parse_interval`] reads back.
 pub fn format_interval_text(value: &Interval) -> String {
     match value.as_duration_micros() {
@@ -66,7 +67,7 @@ pub fn parse_interval(text: &str) -> Option<Interval> {
     Interval::parse(text).or_else(|| parse_time_span(text).map(Interval::from_micros))
 }
 
-/// `[-][d.]hh:mm:ss[.fffffff]`, the constant format of a duration.
+/// A duration as `[-][d.]hh:mm:ss[.fffffff]`: an optional sign, an optional day count, the time.
 pub fn format_time_span(micros: i64) -> String {
     let negative = micros < 0;
     let total = micros.unsigned_abs();
@@ -248,7 +249,7 @@ pub fn to_element_name(name: &str) -> String {
     out
 }
 
-/// Reads a decimal number in the invariant culture (optional sign, digits,
+/// Reads a decimal number written with a dot as the decimal separator and no grouping (optional sign, digits,
 /// optional fraction, optional exponent, surrounding spaces) and returns its plain spelling, or
 /// `None` when it is not one or does not fit a 96-bit decimal (28 to 29 significant digits).
 pub fn parse_decimal(text: &str) -> Option<String> {
@@ -383,6 +384,23 @@ pub fn parse_time_span(text: &str) -> Option<i64> {
     Some(if negative { -total } else { total })
 }
 
+/// The largest integer a double holds exactly (2^53).
+pub(crate) const MAX_EXACT: u64 = 1 << 53;
+
+/// Whether a decimal written as a spreadsheet number keeps every digit: at most 15 significant
+/// digits and no exponent. Longer ones stay text, as the database has them.
+pub(crate) fn decimal_fits_double(text: &str) -> bool {
+    let t = text.trim().trim_start_matches(['-', '+']);
+    if t.contains(['e', 'E']) {
+        return false;
+    }
+    let digits: String = t.chars().filter(|c| *c != '.').collect();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    digits.trim_start_matches('0').trim_end_matches('0').len() <= 15
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,7 +429,7 @@ mod tests {
     }
 
     #[test]
-    fn decimals_parse_in_the_invariant_culture() {
+    fn decimals_parse_with_a_dot_and_no_grouping() {
         assert_eq!(parse_decimal("1.50").as_deref(), Some("1.50"));
         assert_eq!(parse_decimal("1e3").as_deref(), Some("1000"));
         assert_eq!(parse_decimal("-0.25").as_deref(), Some("-0.25"));

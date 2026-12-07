@@ -55,13 +55,14 @@ impl DataFormat for XmlDataFormat {
         &self,
         input: Input,
         _options: &FormatOptions,
-        _context: &TransferContext,
+        context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
         Ok(Box::new(XmlSource {
             input: Some(input),
             records: None,
             schema: None,
             index: HashMap::new(),
+            row_limit: context.row_limit,
         }))
     }
     fn create_sink(
@@ -97,6 +98,9 @@ struct XmlSource {
     schema: Option<DataSchema>,
     /// Each column's position, by name.
     index: HashMap<String, usize>,
+    /// A preview reads only this many rows, so only they are scanned for column names: the
+    /// whole of a multi-gigabyte file is not read to show twenty rows.
+    row_limit: Option<usize>,
 }
 
 /// A pull reader over the row elements of a file, one at a time. **Iterator** (GoF) over the
@@ -214,13 +218,17 @@ impl XmlSource {
         let mut names: Vec<String> = Vec::new();
         let mut records = XmlRecords::new(BufReader::with_capacity(1 << 16, input));
         let index = &mut self.index;
-        while records.next_record(|name, _| {
-            if !index.contains_key(&name) {
-                index.insert(name.clone(), names.len());
-                names.push(name);
-            }
-        })? {
+        let mut scanned = 0usize;
+        while self.row_limit.is_none_or(|limit| scanned < limit)
+            && records.next_record(|name, _| {
+                if !index.contains_key(&name) {
+                    index.insert(name.clone(), names.len());
+                    names.push(name);
+                }
+            })?
+        {
             check(cancel)?;
+            scanned += 1;
         }
         let mut input = records.reader.into_inner();
         input.seek(SeekFrom::Start(0)).map_err(io_error)?;

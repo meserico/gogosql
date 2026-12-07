@@ -92,25 +92,7 @@ const HOVER_CACHE_LIMIT: usize = 256;
 
 /// The localized name of a kind of catalogue object, as shown on a hover card.
 pub(crate) fn node_kind_label(kind: MetadataNodeKind) -> String {
-    t(match kind {
-        MetadataNodeKind::Folder => "NodeKind_Folder",
-        MetadataNodeKind::Database => "NodeKind_Database",
-        MetadataNodeKind::Schema => "NodeKind_Schema",
-        MetadataNodeKind::Table => "NodeKind_Table",
-        MetadataNodeKind::View => "NodeKind_View",
-        MetadataNodeKind::MaterializedView => "NodeKind_MaterializedView",
-        MetadataNodeKind::Column => "NodeKind_Column",
-        MetadataNodeKind::Index => "NodeKind_Index",
-        MetadataNodeKind::Constraint => "NodeKind_Constraint",
-        MetadataNodeKind::Trigger => "NodeKind_Trigger",
-        MetadataNodeKind::Procedure => "NodeKind_Procedure",
-        MetadataNodeKind::Function => "NodeKind_Function",
-        MetadataNodeKind::Sequence => "NodeKind_Sequence",
-        MetadataNodeKind::User => "NodeKind_User",
-        MetadataNodeKind::Role => "NodeKind_Role",
-        MetadataNodeKind::Job => "NodeKind_Job",
-    })
-    .to_string()
+    t(crate::tools::explorer::node_kind_key(kind)).to_string()
 }
 
 /// What [`SqlEditorDocument::prepare_run`] hands to the runner.

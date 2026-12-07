@@ -6,6 +6,7 @@ pub mod catalogue;
 pub mod colors;
 pub mod copy;
 pub mod db_copy;
+pub mod encoding;
 pub mod endpoint;
 pub mod format;
 pub mod formats;
@@ -35,4 +36,5 @@ pub use service::{
     ExportBatchRequest, ExportBatchResult, ExportErrorPolicy, ExportExistingFilePolicy,
     ExportRequest, ExportResult, ExportScriptRequest, ExportScriptResult, ImportRequest,
     ScriptedObjectResult, TransferService, export_result_set, file_names_for,
+    fresh_rejected_rows_path,
 };

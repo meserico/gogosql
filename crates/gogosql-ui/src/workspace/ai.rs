@@ -3,7 +3,7 @@
 //! chat-completions endpoint, or a local Ollama, chosen in the preferences. The key is the user's
 //! own and stays in the system keychain.
 
-use gogosql_abstractions::{AiProvider, AiSettings, GgsError, GgsResult};
+use gogosql_abstractions::{AiProvider, AiSettings, ErrorDetail, GgsError, GgsResult};
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -53,6 +53,18 @@ pub fn default_model(provider: AiProvider) -> &'static str {
     }
 }
 
+/// An assistant failure with its code and localized message; `technical` keeps the transport's
+/// own words for the details.
+fn ai_error(key: &str, code: &str, technical: impl Into<String>) -> GgsError {
+    let technical = technical.into();
+    GgsError::detailed(
+        ErrorDetail::new(key)
+            .code(code)
+            .arg(&technical)
+            .technical(technical),
+    )
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(180)))
@@ -68,20 +80,21 @@ fn post(url: &str, headers: &[(&str, String)], body: &Value) -> GgsResult<Value>
     }
     let mut response = request
         .send_json(body)
-        .map_err(|e| GgsError::other(format!("The assistant could not be reached: {e}")))?;
+        .map_err(|e| ai_error("Assistant_ErrorUnreachable", "GGS-AI-0002", e.to_string()))?;
     let status = response.status();
     let text = response
         .body_mut()
         .read_to_string()
-        .map_err(|e| GgsError::other(format!("The assistant's answer could not be read: {e}")))?;
+        .map_err(|e| ai_error("Assistant_ErrorUnreadable", "GGS-AI-0003", e.to_string()))?;
     if !status.is_success() {
-        return Err(GgsError::other(format!(
-            "The assistant answered {status}: {}",
-            text.chars().take(600).collect::<String>()
-        )));
+        return Err(ai_error(
+            "Assistant_ErrorStatus",
+            "GGS-AI-0004",
+            format!("{status}: {}", text.chars().take(600).collect::<String>()),
+        ));
     }
     serde_json::from_str(&text)
-        .map_err(|e| GgsError::other(format!("The assistant's answer is not JSON: {e}")))
+        .map_err(|e| ai_error("Assistant_ErrorNotJson", "GGS-AI-0005", e.to_string()))
 }
 
 /// Asks once and returns the answer's text.
@@ -99,8 +112,8 @@ pub fn ask(settings: &AiSettings, api_key: &str, system: &str, user: &str) -> Gg
     match settings.provider {
         AiProvider::Anthropic => {
             if api_key.is_empty() {
-                return Err(GgsError::other(
-                    "The assistant needs an API key (Preferences > Assistant).",
+                return Err(GgsError::detailed(
+                    ErrorDetail::new("Assistant_ErrorNoKey").code("GGS-AI-0001"),
                 ));
             }
             let body = json!({
