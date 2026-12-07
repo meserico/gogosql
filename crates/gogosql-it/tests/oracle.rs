@@ -862,3 +862,63 @@ fn mcp_q_quotes_hide_no_function() {
     let read = read_only(&format!("SELECT q'[it's; ok]' AS v, name FROM {t}")).expect("a read");
     assert!(!read.is_empty());
 }
+
+/// Audit cycle 9: a function declared `PRAGMA AUTONOMOUS_TRANSACTION` is refused when called
+/// without brackets, package-qualified or not, and through a view that selects it.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn mcp_cycle_nine_bare_autonomous_calls_are_refused() {
+    let s = session();
+    let t = table(&s, "mcp_cycle9");
+    exec_raw(
+        &s,
+        &format!(
+            "CREATE OR REPLACE FUNCTION mcp_auto RETURN NUMBER IS \
+             PRAGMA AUTONOMOUS_TRANSACTION; \
+             BEGIN DELETE FROM {t}; COMMIT; RETURN 1; END;"
+        ),
+    );
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE PACKAGE mcp_pkg AS FUNCTION f RETURN NUMBER; END;",
+    );
+    exec_raw(
+        &s,
+        &format!(
+            "CREATE OR REPLACE PACKAGE BODY mcp_pkg AS FUNCTION f RETURN NUMBER IS \
+             PRAGMA AUTONOMOUS_TRANSACTION; \
+             BEGIN DELETE FROM {t}; COMMIT; RETURN 1; END; END;"
+        ),
+    );
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE VIEW mcp_auto_v AS SELECT mcp_auto AS v FROM dual",
+    );
+    let read_only = |sql: &str| {
+        gogosql_data::mcp_exec::run_checked(
+            &s,
+            sql,
+            gogosql_data::mcp_exec::McpGrant {
+                powers: gogosql_abstractions::McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &gogosql_abstractions::CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        "SELECT mcp_auto FROM dual".to_string(),
+        "SELECT mcp_pkg.f FROM dual".to_string(),
+        format!("SELECT name FROM {t} WHERE mcp_auto = 1"),
+        "SELECT v FROM mcp_auto_v".to_string(),
+    ] {
+        assert!(read_only(&sql).is_err(), "must be refused: {sql}");
+        assert_eq!(
+            rows(&s, &format!("SELECT COUNT(*) AS n FROM {t}")),
+            vec![vec![Some("3".to_string())]],
+            "nothing deleted: {sql}"
+        );
+    }
+    read_only(&format!("SELECT name FROM {t} WHERE id = 1")).expect("a plain read");
+}

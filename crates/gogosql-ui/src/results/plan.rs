@@ -101,8 +101,8 @@ impl PlanTable {
                 t("Plan_Inclusive").to_string(),
                 t("Plan_RowsActual").to_string(),
                 t("Plan_RowsEstimated").to_string(),
-                t("Plan_Loops").to_string().to_string(),
-                t("Plan_Operation").to_string().to_string(),
+                t("Plan_Loops").to_string(),
+                t("Plan_Operation").to_string(),
             ]
         } else {
             vec![

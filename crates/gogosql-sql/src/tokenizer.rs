@@ -46,9 +46,10 @@ pub fn tokenize<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Toke
     tokenize_checked(sql, options).0
 }
 
-/// [`tokenize`], and whether every comment, string and quote was closed. A fail-closed reader
-/// (the MCP guard, the read-only check) refuses text that is not complete, since the server
-/// may read an unterminated construct differently.
+/// [`tokenize`], and whether every comment, string and quote was closed and nothing was met that
+/// servers read in more than one way (see [`crate::lexer`]). A fail-closed reader (the MCP guard,
+/// the read-only check) refuses text that is not complete, since the server may read it
+/// differently.
 pub fn tokenize_checked<'a>(
     sql: &'a str,
     options: Option<&SplitterOptions>,
@@ -111,7 +112,7 @@ pub fn tokenize_checked<'a>(
             // them, and on SQL Server N 'x' is a column called N with an alias.
             let quote = if index == start + 1
                 && matches!(current, 'U' | 'u')
-                && sql[index..].starts_with("&'")
+                && (sql[index..].starts_with("&'") || sql[index..].starts_with("&\""))
             {
                 Some(index + 1)
             } else if byte_at(sql, index) == b'\''
@@ -144,12 +145,17 @@ pub fn tokenize_checked<'a>(
         push(TokenKind::Punctuation, start, index);
     }
 
-    let complete = state.is_complete();
+    // `UESCAPE` picks another escape character for `U&` text: refused rather than modelled.
+    let complete = state.is_complete()
+        && !crate::lexer::has_ambiguous_characters(sql)
+        && !tokens
+            .iter()
+            .any(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("UESCAPE"));
     (tokens, complete)
 }
 
 pub(crate) fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '#')
+    crate::lex::is_identifier_char(c) || matches!(c, '@' | '#')
 }
 
 fn is_literal_prefix(word: &str, q_quotes: bool) -> bool {
@@ -353,7 +359,8 @@ mod tests {
         };
         let (tokens, complete) =
             tokenize_checked("SELECT 1 /*!50100 DROP */ \"a\\\"b\"", Some(&mysql));
-        assert!(complete);
+        // A versioned body is code on some servers only.
+        assert!(!complete);
         let seen: Vec<_> = tokens
             .iter()
             .filter(|t| t.is_significant())

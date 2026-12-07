@@ -14,8 +14,14 @@ Any result can be drawn as a chart.
   - Choose the X column and one or more numeric series.
   - Zoom and pan on the X axis; Reset zoom.
   - Export as PNG or Export as SVG (written as a background task shown in the Task Center).
-- **Notes:** at least one numeric series is needed. The chart is laid out again only when its
-  rows, kind, axes, zoom or size change.
+- **Notes:** at least one numeric series is needed. Only the X column and the series are
+  copied from the rows, again only when the rows shown or the columns charted change; the
+  chart is laid out again only when its rows, kind, axes, zoom or size change, and each frame
+  reuses the shapes laid out. A chart stays light whatever the rows: lines, areas and bars keep
+  about two samples per pixel of the zoomed range (each bucket's lowest and highest value of the
+  first series), a scatter at most 5000 points and a pie the 59 largest slices plus one "Other";
+  the chart then says "Showing N of M rows: zoom in to see every row" or "N smallest slices
+  grouped as Other".
 
 ## Chart directive in a script
 

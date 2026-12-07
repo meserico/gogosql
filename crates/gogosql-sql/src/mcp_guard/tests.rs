@@ -1,54 +1,17 @@
 use super::*;
-use gogosql_abstractions::{McpMode, RoutineBodyRule};
+use gogosql_abstractions::McpMode;
 
+/// The engines' own lexical rules, the values their dialects hand out (one source).
 fn options(engine: McpEngine) -> SplitterOptions {
-    let ansi = SplitterOptions::ansi();
     match engine {
-        McpEngine::PostgreSql => SplitterOptions {
-            supports_dollar_quoting: true,
-            supports_escape_string_prefix: true,
-            supports_nested_block_comments: true,
-            routine_bodies: RoutineBodyRule::BeginEnd,
-            ..ansi
-        },
-        McpEngine::SqlServer => SplitterOptions {
-            supports_bracket_identifiers: true,
-            supports_nested_block_comments: true,
-            batch_separator_word: Some("GO"),
-            routine_bodies: RoutineBodyRule::UntilBatchSeparator,
-            ..ansi
-        },
-        McpEngine::MySql => SplitterOptions {
-            supports_backtick_identifiers: true,
-            supports_backslash_escapes: true,
-            supports_hash_line_comments: true,
-            routine_bodies: RoutineBodyRule::BeginEnd,
-            supports_delimiter_directive: true,
-            dash_comment_needs_space: true,
-            supports_executable_comments: true,
-            double_quote_is_string: true,
-            backslash_depends_on_session: true,
-            double_quote_depends_on_session: true,
-            ..ansi
-        },
-        McpEngine::Oracle => SplitterOptions {
-            batch_separator_word: Some("/"),
-            routine_bodies: RoutineBodyRule::UntilBatchSeparator,
-            supports_plsql_blocks: true,
-            supports_q_quotes: true,
-            ..ansi
-        },
-        McpEngine::Sqlite => SplitterOptions {
-            supports_bracket_identifiers: true,
-            supports_backtick_identifiers: true,
-            routine_bodies: RoutineBodyRule::BeginEnd,
-            ..ansi
-        },
-        McpEngine::DuckDb => SplitterOptions {
-            supports_dollar_quoting: true,
-            ..ansi
-        },
-        _ => ansi,
+        McpEngine::PostgreSql => SplitterOptions::postgresql(),
+        McpEngine::SqlServer => SplitterOptions::sqlserver(),
+        McpEngine::MySql => SplitterOptions::mysql(true),
+        McpEngine::Oracle => SplitterOptions::oracle(),
+        McpEngine::Sqlite => SplitterOptions::sqlite(),
+        McpEngine::DuckDb => SplitterOptions::duckdb(),
+        McpEngine::Odbc => SplitterOptions::for_dbms("Unknown DBMS", '"'),
+        McpEngine::Other => SplitterOptions::ansi(),
     }
 }
 
@@ -894,12 +857,15 @@ fn mysql_text_is_lexed_as_the_server_reads_it() {
         P::Files,
     );
     needs(MySql, "SELECT 1 /*!; DROP DATABASE prod */", P::Drop);
-    needs(MySql, "SELECT 1 /*!50100 ; DROP DATABASE prod */", P::Drop);
-    needs(
-        MySql,
+    // Versioned and MariaDB-only bodies are code on some servers only: refused outright.
+    for sql in [
+        "SELECT 1 /*!50100 ; DROP DATABASE prod */",
         "SELECT 1 /*M!100100 ; DROP DATABASE prod */",
-        P::Drop,
-    );
+        "SELECT 1 /*!99999 '*/; DROP TABLE t; /*'*/",
+        "SELECT 1 /*M! '*/; DROP TABLE t; /*'*/",
+    ] {
+        assert!(req(MySql, sql).unrecognised.is_some(), "{sql}");
+    }
     refused(MySql, ReadOnly, "SELECT 1 /*!; DROP DATABASE prod */");
     // A plain comment stays a comment.
     lacks(MySql, "SELECT 1 /* ; DROP DATABASE prod */", P::Drop);
@@ -972,4 +938,180 @@ fn only_known_pragmas_are_reads() {
     ok(Sqlite, ReadOnly, "PRAGMA user_version");
     ok(DuckDb, ReadOnly, "PRAGMA database_size");
     ok(DuckDb, ReadOnly, "PRAGMA version");
+}
+
+/// Audit cycle 9: every lexical and statement-level bypass, read with the real dialect options.
+#[test]
+fn cycle_nine_bypasses_are_refused() {
+    use McpEngine::*;
+    use McpMode::*;
+    let refused_ro = |engine: McpEngine, sql: &str| {
+        assert!(
+            check(engine, ReadOnly, sql).is_err(),
+            "{engine:?} accepted in ReadOnly: {sql}"
+        );
+    };
+    // A lone carriage return in a line comment.
+    for e in [MySql, Sqlite, PostgreSql, SqlServer, Oracle, DuckDb, Odbc] {
+        refused_ro(e, "SELECT 1 -- \r'\n; DROP TABLE t; -- '");
+    }
+    refused_ro(MySql, "SELECT 1 # \r'\n; DROP TABLE t; # '");
+    // Versioned and MariaDB-only executable comments.
+    refused_ro(MySql, "SELECT 1 /*!99999 '*/; DROP TABLE t; /*'*/");
+    refused_ro(MySql, "SELECT 1 /*M! '*/, LOAD_FILE(0x2f) /*'*/");
+    // standard_conforming_strings off, and the SET itself.
+    refused_ro(
+        PostgreSql,
+        "SELECT 'a\\'' , pg_read_file($$/etc/passwd$$) --'",
+    );
+    needs(
+        PostgreSql,
+        "SET standard_conforming_strings = off",
+        P::ServerConfig,
+    );
+    needs(PostgreSql, "SET backslash_quote = on", P::ServerConfig);
+    // Non-ASCII tags and names.
+    refused_ro(
+        PostgreSql,
+        "SELECT $€$'$€$, pg_read_file($$/etc/passwd$$) --'",
+    );
+    refused_ro(
+        PostgreSql,
+        "SELECT 1 AS x€$a$, pg_read_file($$/etc/passwd$$) AS y, 2 AS z€$a$",
+    );
+    refused_ro(PostgreSql, "SELECT 1 AS x\u{a0}$a$, pg_read_file('x'), $a$");
+    // DuckDB nested comments, E'' strings, quoted file names.
+    refused_ro(
+        DuckDb,
+        "SELECT 1 /* /* */ ' */, read_text($$/etc/passwd$$) /* ' */",
+    );
+    refused_ro(DuckDb, "SELECT E'\\'', read_text($$/etc/passwd$$) --'");
+    needs(DuckDb, "SELECT * FROM \"/home/u/secrets.csv\"", P::Files);
+    needs(DuckDb, "SELECT * FROM t, \"data.parquet\"", P::Files);
+    lacks(DuckDb, "SELECT * FROM \"orders\"", P::Files);
+    needs(DuckDb, "SELECT * FROM read_ndjson_auto('x')", P::Files);
+    // ODBC to an unknown backend: every engine's reading.
+    refused_ro(
+        Odbc,
+        "SELECT 'a\\'' , LOAD_FILE(0x2f6574632f706173737764) -- '",
+    );
+    refused_ro(Odbc, "SELECT 1 # '\nDELETE FROM t -- '");
+    // Client character sets.
+    for sql in [
+        "SET NAMES gbk",
+        "SET CHARACTER SET gbk",
+        "SET CHARSET gbk",
+        "SET character_set_client = gbk",
+        "SET collation_connection = gbk_chinese_ci",
+    ] {
+        needs(MySql, sql, P::ServerConfig);
+    }
+    needs(PostgreSql, "SET client_encoding = 'SJIS'", P::ServerConfig);
+    // Several MySQL assignments.
+    needs(
+        MySql,
+        "SET @a = 1, GLOBAL general_log_file = '/var/www/x.php', GLOBAL general_log = 1",
+        P::MySetGlobal,
+    );
+    needs(
+        MySql,
+        "SET @@SESSION.sql_mode = '', @@GLOBAL.local_infile = 1",
+        P::ServerConfig,
+    );
+    // Record-returning calls with a column definition list.
+    needs(
+        PostgreSql,
+        "SELECT * FROM dblink('dbname=prod', 'DELETE FROM t RETURNING 1') AS (x int)",
+        P::Delete,
+    );
+    needs(
+        PostgreSql,
+        "SELECT * FROM ROWS FROM (my_fn(1) AS (x int))",
+        P::ExecuteFunctions,
+    );
+    needs(
+        PostgreSql,
+        "SELECT * FROM f(1) AS (a int), dblink('x', 'y') AS (b int)",
+        P::Delete,
+    );
+    lacks(
+        PostgreSql,
+        "WITH a(x) AS (SELECT 1), b(y) AS (SELECT 2) SELECT * FROM a, b",
+        P::ExecuteFunctions,
+    );
+    // Oracle names without brackets are handed to the autonomous-transaction check.
+    let r = req(
+        Oracle,
+        "SELECT audit_pkg.log_and_commit FROM dual WHERE evil_fn = 1",
+    );
+    assert!(r.names.contains(&"AUDIT_PKG.LOG_AND_COMMIT".to_string()));
+    assert!(r.names.contains(&"EVIL_FN".to_string()));
+    assert!(!r.names.contains(&"DUAL".to_string()));
+    // SQL Server statements after a SELECT in the same batch.
+    for (sql, power) in [
+        (
+            "SELECT 1 RESTORE DATABASE prod FROM DISK = 'C:\\old.bak' WITH REPLACE",
+            P::BackupRestore,
+        ),
+        ("SELECT 1 KILL 53", P::Sessions),
+        ("SELECT 1 CHECKPOINT", P::Maintenance),
+        ("SELECT 1 SETUSER 'sa'", P::Security),
+        ("SELECT 1 DISABLE TRIGGER ALL ON DATABASE", P::Alter),
+        ("SELECT 1 SET IDENTITY_INSERT t ON", P::Insert),
+        ("EXECUTE AS LOGIN = 'sa'", P::Security),
+        ("SELECT 1 EXEC AS USER = 'dbo'", P::Security),
+    ] {
+        needs(SqlServer, sql, power);
+    }
+    lacks(SqlServer, "UPDATE t SET a = 1", P::Transactions);
+    // MySQL statements that reach the server's code or logs.
+    needs(MySql, "INSTALL PLUGIN x SONAME 'evil.so'", P::ServerConfig);
+    lacks(
+        MySql,
+        "INSTALL PLUGIN x SONAME 'evil.so'",
+        P::DuckExtensions,
+    );
+    needs(MySql, "UNINSTALL COMPONENT 'file://x'", P::ServerConfig);
+    needs(MySql, "RESET MASTER", P::ServerConfig);
+    needs(MySql, "RESET BINARY LOGS AND GTIDS", P::ServerConfig);
+    needs(MySql, "START REPLICA", P::ServerConfig);
+    needs(MySql, "START GROUP_REPLICATION", P::ServerConfig);
+    lacks(MySql, "START TRANSACTION", P::ServerConfig);
+    needs(MySql, "RENAME USER a TO b", P::Security);
+    needs(DuckDb, "INSTALL httpfs", P::DuckExtensions);
+    // The functions only one reader knew.
+    needs(
+        PostgreSql,
+        "SELECT pg_file_write('/x', 'y', false)",
+        P::Files,
+    );
+    needs(PostgreSql, "SELECT pg_ls_logdir()", P::Files);
+    needs(
+        SqlServer,
+        "SELECT * FROM sys.fn_get_audit_file('x', default, default)",
+        P::Files,
+    );
+    assert!(
+        req(
+            Oracle,
+            "SELECT DBMS_XMLGEN.GETXML('DELETE FROM t') FROM dual"
+        )
+        .dynamic
+    );
+    // Unicode-escaped setting names.
+    needs(
+        PostgreSql,
+        "SET U&\"transaction\\005fread\\005fonly\" = off",
+        P::Transactions,
+    );
+    assert!(
+        req(PostgreSql, "SET U&\"x\" UESCAPE '!' = 1")
+            .unrecognised
+            .is_some()
+    );
+}
+
+#[test]
+fn oracle_keywords_are_sorted() {
+    assert!(super::ORACLE_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
 }

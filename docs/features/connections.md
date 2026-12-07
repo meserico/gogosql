@@ -207,7 +207,9 @@ Statements that change every row are flagged while you type and again before the
 - **Notes:** `WHERE CURRENT OF` counts as a WHERE. Only a WHERE of the statement itself counts,
   not one inside parentheses (a sub-query or a CTE): `WITH x AS (SELECT … WHERE …) DELETE FROM t`
   is flagged. Behind a `WITH`, the statement's own verb decides: `WITH … SELECT … FOR UPDATE` is
-  a read and is not flagged. Quoted names are not read as words: `[where]` on engines that
+  a read and is not flagged. A data-modifying CTE is a write of its own:
+  `WITH d AS (DELETE FROM orders RETURNING *) SELECT count(*) FROM d` is flagged, as is an
+  `UPDATE … SET` inside a CTE without its own WHERE. Quoted names are not read as words: `[where]` on engines that
   quote with brackets (SQL Server, SQLite), `` `where` `` on engines that quote with backticks; a
   backslash-escaped quote (`'it\'s'`) stays inside its literal where the engine honours
   backslash escapes. The statement is read with the engine's own SQL tokenizer, so a WHERE

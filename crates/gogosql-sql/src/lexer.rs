@@ -14,8 +14,13 @@
 //! - PostgreSQL: `E'…'` escape strings and `$tag$ … $tag$` bodies.
 //!
 //! Where a server setting can change the reading (`sql_mode` on MySQL, `standard_conforming_strings`
-//! on PostgreSQL), [`readings`] lists every reading the server could make, so a fail-closed check
-//! can require all of them to pass.
+//! on PostgreSQL) or the engine is not known (an ODBC driver naming an unknown DBMS), [`readings`]
+//! lists every reading the server could make, so a fail-closed check can require all of them to
+//! pass. What no reading can model is reported as uncertain ([`LexState::is_complete`] is false)
+//! and refused by those checks: a carriage return standing alone (engines disagree on whether it
+//! ends a line comment), whitespace outside ASCII and NUL (read as part of a name by some
+//! engines), and MySQL's versioned or MariaDB-only executable comments (`/*!NNNNN … */`,
+//! `/*M! … */`), whose body is code or a comment depending on the server.
 
 use crate::lex::{byte_at, is_identifier_char, next_index, prev_char, prev_index};
 use crate::tokenizer::TokenKind;
@@ -35,6 +40,7 @@ pub(crate) struct LexRules {
     pub executable_comments: bool,
     pub double_quote_is_string: bool,
     pub q_quotes: bool,
+    pub line_comment_ends_at_cr: bool,
 }
 
 impl LexRules {
@@ -60,14 +66,30 @@ impl LexRules {
             executable_comments: o.supports_executable_comments,
             double_quote_is_string: o.double_quote_is_string,
             q_quotes: o.supports_q_quotes,
+            line_comment_ends_at_cr: o.line_comment_ends_at_cr,
         }
     }
 }
 
 /// Every reading a server could make of a text under `options`: the options themselves, then
 /// each variant a session setting can switch to (backslash escapes on or off, `"` a string or an
-/// identifier). A fail-closed check passes a text only when every reading passes.
+/// identifier). For an unknown backend ([`SplitterOptions::any_backend`]), the readings of every
+/// engine. A fail-closed check passes a text only when every reading passes.
 pub fn readings(options: &SplitterOptions) -> Vec<SplitterOptions> {
+    if options.any_backend {
+        let mut all = vec![SplitterOptions {
+            any_backend: false,
+            ..options.clone()
+        }];
+        for engine in SplitterOptions::every_engine() {
+            for reading in readings(&engine) {
+                if !all.contains(&reading) {
+                    all.push(reading);
+                }
+            }
+        }
+        return all;
+    }
     let mut all = vec![options.clone()];
     if options.backslash_depends_on_session {
         let flipped = all
@@ -92,19 +114,34 @@ pub fn readings(options: &SplitterOptions) -> Vec<SplitterOptions> {
     all
 }
 
-/// State carried across a scan: an open executable comment (whose `*/` closes it) and whether
-/// anything was left unterminated.
+/// State carried across a scan: an open executable comment (whose `*/` closes it), whether
+/// anything was left unterminated, and whether something was met that servers may read in more
+/// than one way.
 #[derive(Debug, Default)]
 pub(crate) struct LexState {
     in_executable_comment: bool,
     pub incomplete: bool,
+    pub uncertain: bool,
 }
 
 impl LexState {
-    /// Whether the scan ended with every comment, string and quote closed.
+    /// Whether the scan ended with every comment, string and quote closed and nothing read in a
+    /// way the server might not share. Fail-closed readers refuse text where this is false.
     pub fn is_complete(&self) -> bool {
-        !self.incomplete && !self.in_executable_comment
+        !self.incomplete && !self.in_executable_comment && !self.uncertain
     }
+}
+
+/// Whether `sql` holds a character the engines do not agree on: a carriage return not followed
+/// by a line feed (it ends a line comment on some engines only), NUL, or whitespace outside
+/// ASCII (a name character to PostgreSQL's and MySQL's scanners, a separator to others).
+pub(crate) fn has_ambiguous_characters(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let lone_cr = bytes
+        .iter()
+        .enumerate()
+        .any(|(i, &b)| (b == b'\r' && bytes.get(i + 1) != Some(&b'\n')) || b == 0);
+    lone_cr || (!sql.is_ascii() && sql.chars().any(|c| !c.is_ascii() && c.is_whitespace()))
 }
 
 /// Reads the comment, string, quoted identifier or dollar-quoted body starting at `index`: its
@@ -124,14 +161,18 @@ pub(crate) fn scan_enclosed(
         {
             // MySQL wants a space or a control character (or the end) after `--`; `5--1` is
             // five minus minus one. Byte 0 past the end counts as the end.
-            Some((TokenKind::Comment, scan_to_end_of_line(sql, index)))
+            Some((TokenKind::Comment, scan_to_end_of_line(sql, index, rules)))
         }
-        b'#' if rules.hash_comments => Some((TokenKind::Comment, scan_to_end_of_line(sql, index))),
+        b'#' if rules.hash_comments => {
+            Some((TokenKind::Comment, scan_to_end_of_line(sql, index, rules)))
+        }
         b'/' if next == b'*' => {
             if rules.executable_comments
-                && let Some(end) = executable_comment_opener(sql, index)
+                && let Some((end, conditional)) = executable_comment_opener(sql, index)
             {
                 state.in_executable_comment = true;
+                // Code or a comment depending on the server's version or product.
+                state.uncertain |= conditional;
                 return Some((TokenKind::Comment, end));
             }
             let (end, closed) = scan_block_comment(sql, index, rules.nested_comments);
@@ -173,11 +214,13 @@ pub(crate) fn scan_enclosed(
     }
 }
 
-/// The end of `/*!`, `/*!NNNNN`, `/*M!` or `/*M!NNNNNN` at `index` (where the body starts), or
-/// `None` when the comment is an ordinary one.
-fn executable_comment_opener(sql: &str, index: usize) -> Option<usize> {
+/// The end of `/*!`, `/*!NNNNN`, `/*M!` or `/*M!NNNNNN` at `index` (where the body starts), and
+/// whether the body is code only on some servers (a version number, or MariaDB's `M`); `None`
+/// when the comment is an ordinary one.
+fn executable_comment_opener(sql: &str, index: usize) -> Option<(usize, bool)> {
     let mut cursor = index + 2;
-    if matches!(byte_at(sql, cursor), b'M' | b'm') && byte_at(sql, cursor + 1) == b'!' {
+    let mariadb = matches!(byte_at(sql, cursor), b'M' | b'm') && byte_at(sql, cursor + 1) == b'!';
+    if mariadb {
         cursor += 1;
     }
     if byte_at(sql, cursor) != b'!' {
@@ -189,7 +232,7 @@ fn executable_comment_opener(sql: &str, index: usize) -> Option<usize> {
         .take(6)
         .take_while(|b| b.is_ascii_digit())
         .count();
-    Some(cursor + digits)
+    Some((cursor + digits, mariadb || digits > 0))
 }
 
 /// A single-quoted literal whose quote is at `quote`: an Oracle `q'X…X'` where the dialect has
@@ -264,12 +307,13 @@ fn honours_backslash(sql: &str, quote: usize, rules: &LexRules) -> bool {
         && !is_identifier_char(prev_char(sql, prev_index(sql, quote)))
 }
 
-/// A line comment ends at the line break. `\r` ends it too, as on the engines that accept it:
-/// stopping early is the safe side, a comment read longer than the server's would hide code.
-fn scan_to_end_of_line(sql: &str, index: usize) -> usize {
+/// A line comment ends at the line feed, and at a lone carriage return where the dialect says
+/// so (PostgreSQL, DuckDB). Fail-closed readers refuse a lone carriage return on every engine
+/// ([`has_ambiguous_characters`]).
+fn scan_to_end_of_line(sql: &str, index: usize, rules: &LexRules) -> usize {
     sql.as_bytes()[index..]
         .iter()
-        .position(|&b| b == b'\n' || b == b'\r')
+        .position(|&b| b == b'\n' || (rules.line_comment_ends_at_cr && b == b'\r'))
         .map_or(sql.len(), |p| index + p)
 }
 
@@ -344,7 +388,7 @@ fn read_dollar_tag(sql: &str, index: usize) -> Option<&str> {
         return None;
     }
     while let Some(c) = crate::lex::char_at(sql, cursor) {
-        if !(c.is_alphanumeric() || c == '_') {
+        if !crate::lex::is_tag_char(c) {
             break;
         }
         cursor += c.len_utf8();
@@ -355,22 +399,54 @@ fn read_dollar_tag(sql: &str, index: usize) -> Option<&str> {
     Some(&sql[index..=cursor])
 }
 
+/// Where a comment, string or quoted identifier left open at the end of `text` starts, and
+/// whether it is a comment; `None` when everything is closed. Used to carry the lexical state
+/// across lines by readers that work line by line.
+pub fn open_construct(text: &str, options: &SplitterOptions) -> Option<(usize, bool)> {
+    let rules = LexRules::of(Some(options));
+    let mut state = LexState::default();
+    let mut index = 0;
+    while index < text.len() {
+        match scan_enclosed(text, index, &rules, &mut state) {
+            Some((kind, end)) => {
+                if state.incomplete {
+                    return Some((index, kind == TokenKind::Comment));
+                }
+                index = end;
+            }
+            None => index = next_index(text, index),
+        }
+    }
+    None
+}
+
+/// `sql` ended by `terminator` (`;`, or nothing): trailing whitespace, semicolons and terminators are dropped, and when
+/// the text ends inside a line comment the terminator goes on a line of its own, or it would be
+/// part of the comment and the next statement would run on into this one.
+pub fn terminate(sql: &str, terminator: &str, options: Option<&SplitterOptions>) -> String {
+    // A `;` already there goes too, whatever this dialect ends statements with.
+    let chars: Vec<char> = terminator.chars().chain([';']).collect();
+    let body = sql.trim_end().trim_end_matches(chars.as_slice()).trim_end();
+    let ends_in_line_comment = crate::tokenizer::tokenize(body, options)
+        .last()
+        .is_some_and(|t| {
+            t.kind == TokenKind::Comment && !(t.text.starts_with("/*") && t.text.ends_with("*/"))
+        });
+    let mut out = String::with_capacity(body.len() + terminator.len() + 1);
+    out.push_str(body);
+    if ends_in_line_comment && !terminator.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(terminator);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn mysql() -> SplitterOptions {
-        SplitterOptions {
-            supports_backtick_identifiers: true,
-            supports_backslash_escapes: true,
-            supports_hash_line_comments: true,
-            dash_comment_needs_space: true,
-            supports_executable_comments: true,
-            double_quote_is_string: true,
-            backslash_depends_on_session: true,
-            double_quote_depends_on_session: true,
-            ..SplitterOptions::ansi()
-        }
+        SplitterOptions::mysql(true)
     }
 
     fn scan(sql: &str, options: &SplitterOptions) -> Option<(TokenKind, usize)> {
@@ -380,6 +456,29 @@ mod tests {
             &LexRules::of(Some(options)),
             &mut LexState::default(),
         )
+    }
+
+    #[test]
+    fn a_terminator_after_a_line_comment_goes_on_its_own_line() {
+        let sqlite = SplitterOptions::sqlite();
+        assert_eq!(
+            terminate("CREATE VIEW v AS SELECT 1 -- note", ";", Some(&sqlite)),
+            "CREATE VIEW v AS SELECT 1 -- note\n;"
+        );
+        assert_eq!(
+            terminate("CREATE VIEW v AS SELECT 1;  ", ";", Some(&sqlite)),
+            "CREATE VIEW v AS SELECT 1;"
+        );
+        assert_eq!(
+            terminate("SELECT 1 /* c */", ";", Some(&sqlite)),
+            "SELECT 1 /* c */;"
+        );
+        // Split again, the next statement stays apart.
+        let script = format!(
+            "{}\n\nCREATE TEMP TABLE g (x);",
+            terminate("CREATE VIEW v AS SELECT 1 -- note", ";", Some(&sqlite))
+        );
+        assert_eq!(crate::splitter::split(&script, &sqlite).len(), 2);
     }
 
     #[test]
@@ -396,10 +495,10 @@ mod tests {
 
     #[test]
     fn executable_comment_markers_are_comments_around_code() {
-        for (sql, end) in [
-            ("/*! x */", 3),
-            ("/*!50100 x */", 8),
-            ("/*M!100100 x */", 10),
+        for (sql, end, conditional) in [
+            ("/*! x */", 3, false),
+            ("/*!50100 x */", 8, true),
+            ("/*M!100100 x */", 10, true),
         ] {
             let mut state = LexState::default();
             let rules = LexRules::of(Some(&mysql()));
@@ -413,7 +512,8 @@ mod tests {
                 scan_enclosed(sql, close, &rules, &mut state),
                 Some((TokenKind::Comment, sql.len()))
             );
-            assert!(state.is_complete());
+            // A versioned or MariaDB-only body is code on some servers only: uncertain.
+            assert_eq!(state.is_complete(), !conditional, "{sql}");
         }
         // Elsewhere it is a plain comment.
         assert_eq!(
@@ -456,6 +556,47 @@ mod tests {
     fn readings_cover_every_session_mode() {
         assert_eq!(readings(&mysql()).len(), 4);
         assert_eq!(readings(&SplitterOptions::ansi()).len(), 1);
+        // standard_conforming_strings can be switched off.
+        assert_eq!(readings(&SplitterOptions::postgresql()).len(), 2);
+        // An unknown ODBC backend is read the way of every engine.
+        let any = readings(&SplitterOptions::for_dbms("Unknown DB", '"'));
+        for engine in SplitterOptions::every_engine() {
+            for reading in readings(&engine) {
+                assert!(any.contains(&reading));
+            }
+        }
+    }
+
+    #[test]
+    fn line_comments_end_at_a_lone_cr_only_where_the_engine_says_so() {
+        let sql = "-- a\rb\nc";
+        assert_eq!(scan(sql, &mysql()), Some((TokenKind::Comment, 6)));
+        assert_eq!(
+            scan(sql, &SplitterOptions::postgresql()),
+            Some((TokenKind::Comment, 4))
+        );
+        assert!(has_ambiguous_characters("SELECT 1 -- \r'"));
+        assert!(!has_ambiguous_characters("SELECT 1 -- x\r\nSELECT 2"));
+        assert!(has_ambiguous_characters("SELECT 1\u{a0}"));
+        assert!(has_ambiguous_characters("SELECT 1\0"));
+        assert!(!has_ambiguous_characters("SELECT 'città €'"));
+    }
+
+    #[test]
+    fn non_ascii_characters_belong_to_tags_and_names() {
+        let pg = SplitterOptions::postgresql();
+        // `$€$` is a tag, as PostgreSQL reads it.
+        assert_eq!(
+            scan("$€$'$€$ x", &pg),
+            Some((TokenKind::Literal, "$€$'$€$".len()))
+        );
+        // In `x€$a$` the dollars belong to the name.
+        let rules = LexRules::of(Some(&pg));
+        let sql = "x€$a$";
+        assert_eq!(
+            scan_enclosed(sql, "x€".len(), &rules, &mut LexState::default()),
+            None
+        );
     }
 
     #[test]

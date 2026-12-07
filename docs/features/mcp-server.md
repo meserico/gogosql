@@ -32,7 +32,8 @@ window and no port open. The tools use the **saved connections** (passwords come
 keychain); each opens on first use and closes when the agent ends the process.
 
 - **`--connection NAME`** (also `-c NAME` or `--connection=NAME`; repeatable) narrows the connections the preferences allow. It never
-  widens them: a connection must be allowed by both.
+  widens them: a connection must be allowed by both. Both lists are matched against the saved
+  connections, so a name on one side and an id on the other still meet.
 - **`--allow-writes`** keeps the powers that write. Without it they are dropped from the mode:
   nobody is there to approve a statement, so starting with the flag is the approval.
 - **`--max-rows N`** lowers the row cap of the preferences; a larger number keeps the cap of
@@ -85,7 +86,12 @@ while the server is off); it is kept in the system keychain. The keychain is rea
 background, when the server is turned on. A token that is missing is created and stored; a
 keychain that cannot be read leaves the stored token as it is, keeps the server off with
 "The MCP access token could not be read from the system keychain…" (`GGS-MCP-0003`) and tries
-again every 10 seconds. A port retry reuses the token in hand without reading the keychain. Requests from web pages
+again every 10 seconds. A port retry reuses the token in hand without reading the keychain.
+**New token** writes a fresh token to the keychain in the background; only once it is stored does
+the running server switch to it ("Access token replaced. Give the new one to your clients."). If
+the keychain refuses it, the server keeps the old token, which is still the stored one, and
+"The new MCP access token could not be saved in the system keychain. The server keeps the old
+token." (`GGS-MCP-0003`) is shown. Requests from web pages
 of other sites are refused. **Accept connections from other computers** listens on every network
 interface; leave it off unless you need it. Switching it waits for the old listener to close
 before opening the new one, and a port still held elsewhere is tried again every second.
@@ -98,7 +104,21 @@ claude mcp add --transport http gogosql http://127.0.0.1:7431/mcp \
 ```
 
 Here the tools use the connections **open in the app**, and every statement that writes waits
-for you to click **Run it** in an approval window; it is refused after five minutes.
+for you to click **Run it** in an approval window; it is refused after five minutes. Only one
+approval window is shown at a time, the oldest request first; when several wait it says
+"Request 1 of N", and the next appears once this one is answered.
+
+### Files
+
+Every tool that reads or writes a file (`import_csv`, its preview included, `export_query`,
+`backup`, `restore`) follows one rule, for reading as for writing: the path must be absolute,
+without `..`, not a hidden file nor inside a hidden folder of the home folder (`~/.ssh`,
+`~/.config`), and end in an extension the tool expects (`import_csv`: `.csv`, `.tsv`, `.txt`;
+`export_query`: `.csv`, `.json`, `.txt`; `backup` and `restore`: the engine's backup extension,
+`.sql`, `.bak` on SQL Server, `.db` on SQLite, none for a DuckDB export folder). The user approves
+the access first: the window starts with "Read <path>" or "Write <path>" (and whether an existing
+file is replaced). The activity log records the path. A `backup` or `restore` is stopped after
+one hour.
 
 ## Modes and powers
 
@@ -156,12 +176,21 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   (a lone bracket, a statement cut short, an unterminated string, comment or quote) is refused
   as well.
 - **Text is read as the server reads it.** One lexer owns the rules of every engine: on MySQL and
-  MariaDB `--` is a comment only when a space follows it (`5--1` is a subtraction), `/*! … */`,
-  `/*!50100 … */` and `/*M! … */` are executable comments whose body is classified as code, and
-  `"…"` is a string with backslash escapes; Oracle's `q'[…]'` / `nq'{…}'` quoting is one literal
-  with any delimiter; PostgreSQL's `E'…'` and `$tag$` bodies are literals. Where a session setting
-  can change the reading (`ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` on MySQL), the text is
-  classified under every reading and needs the powers of all of them.
+  MariaDB `--` is a comment only when a space follows it (`5--1` is a subtraction), `/*! … */` is
+  an executable comment whose body is classified as code, and `"…"` is a string with backslash
+  escapes; Oracle's `q'[…]'` / `nq'{…}'` quoting is one literal with any delimiter; PostgreSQL's
+  and DuckDB's `E'…'` strings, `$tag$` bodies and nested `/* /* */ */` comments are read as their
+  servers read them, and any character outside ASCII belongs to a name or a dollar tag
+  (`$€$…$€$`, `x€$a$`). Where a session setting can change the reading (`ANSI_QUOTES` and
+  `NO_BACKSLASH_ESCAPES` on MySQL, `standard_conforming_strings` on PostgreSQL), the text is
+  classified under every reading and needs the powers of all of them. An ODBC connection is read
+  with the rules of the engine its driver names; for an engine GoGoSql does not know, the text
+  is classified under the readings of every engine.
+- **What cannot be read for certain is refused.** A carriage return not followed by a line
+  feed (engines disagree on whether it ends a line comment), whitespace outside ASCII, a NUL
+  character, `UESCAPE`, and MySQL's versioned or MariaDB-only executable comments
+  (`/*!50100 … */`, `/*M! … */`, code or comment depending on the server) are refused as
+  unrecognised input.
 - **PRAGMA is a read only when it is known to be one.** SQLite and DuckDB pragmas that only report
   a value (`PRAGMA user_version`, `table_info(t)`, `database_size`…) are metadata reads; any other
   (`optimize`, `wal_checkpoint`, `force_checkpoint`, `foreign_keys(0)`, `= value`, a name it does
@@ -176,8 +205,21 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   view, and the expressions of an index are classified like any query, so the functions they
   call need their powers.
 - **DuckDB file sources.** A string in a table position (`FROM 'data.parquet'`, `JOIN 'x.csv'`,
-  `DESCRIBE 'x.csv'`, `SUMMARIZE 'x.csv'`) reads a file and needs the file-access power, like
-  `read_csv(…)`. MySQL's `TABLE t INTO OUTFILE` needs it too.
+  `DESCRIBE 'x.csv'`, `SUMMARIZE 'x.csv'`), or a quoted name that looks like a path
+  (`FROM "data.csv"`, `FROM "/home/u/x"`), reads a file and needs the file-access power, like
+  `read_csv(…)`, `read_ndjson_auto(…)`, `parquet_metadata(…)`, `sqlite_scan(…)`, `st_read(…)`,
+  `delta_scan(…)` or `iceberg_scan(…)`. MySQL's `TABLE t INTO OUTFILE` needs it too.
+- **One list of special functions.** The guard and the read-only connection check share one
+  table of functions that do more than compute a value: SQL from a string or another connection
+  (`dblink*`, `query_to_xml`, Oracle's `DBMS_SQL`, `DBMS_XMLGEN`, `UTL_FILE`, `UTL_HTTP`…) is
+  dynamic SQL; server files (`pg_read_file`, `pg_ls_logdir`, `pg_file_write`, `lo_export`,
+  `LOAD_FILE`, `fn_get_audit_file`, `fn_xe_file_target_read_file`…) need file access; large
+  objects, sequences and advisory locks need the power of what they change. A record-returning
+  call with a column list (`dblink(…) AS (x int)`) is a call, not a CTE header.
+- **Every statement of a T-SQL batch.** After a `SELECT`, the statements T-SQL runs without a
+  separator (`RESTORE`, `BACKUP`, `KILL`, `CHECKPOINT`, `SETUSER`, `SET …`, `DISABLE TRIGGER`,
+  `WRITETEXT`, `SEND`, `RECEIVE`…) are each classified. `EXECUTE AS LOGIN / USER` needs the
+  security power.
 - **Reads cannot write behind its back.** A statement that only reads runs in a transaction that
   is rolled back, read-only where the engine allows it. It is refused (`GGS-MCP-0001`) while the
   user has a transaction open on the connection, an implicit one included (MySQL after
@@ -192,10 +234,11 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   | Engine | How a read runs | What is still possible |
   |---|---|---|
   | PostgreSQL | read-only transaction, rolled back | extensions that open their own connection are blocked by name only (`dblink*`) |
-  | MySQL, MariaDB | read-only transaction, rolled back | non-transactional and temporary tables can still be written |
-  | Oracle | read-only transaction, rolled back | functions with autonomous transactions are refused beforehand |
+  | MySQL, MariaDB | `SET NAMES utf8mb4`, then a read-only transaction, rolled back | non-transactional and temporary tables can still be written |
+  | Oracle | read-only transaction, rolled back | functions with autonomous transactions are refused beforehand: every name of the statement is checked (a function without parameters is called without brackets), and so is everything a named view depends on |
   | SQL Server | transaction, rolled back | extended procedures and OPENQUERY are not covered |
-  | SQLite, DuckDB | transaction, rolled back | functions cannot write |
+  | SQLite | transaction with `PRAGMA query_only` on, rolled back (and `query_only` off again) | functions cannot write |
+  | DuckDB | transaction, rolled back | functions cannot write |
   | ODBC | the connection is switched to read-only for the read, and back after it; if switching back fails the connection is dropped and reopened on the next use | some drivers take it as a hint; the settings page shows what each driver answered |
 
 - **Locking reads** (`SELECT … FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `UPDLOCK` and
@@ -206,15 +249,26 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   remove them. `ALTER COLUMN … DROP DEFAULT / NOT NULL` needs ALTER only.
 - **Session settings.** `SET ROLE`, `SET SESSION ROLE`, `SET LOCAL ROLE`,
   `SET SESSION AUTHORIZATION`, `SET PASSWORD` and `SET DEFAULT ROLE` need the security power;
-  `SET GLOBAL / PERSIST` and `SET RESOURCE GROUP` need server configuration; a setting that
+  `SET GLOBAL / PERSIST`, `SET RESOURCE GROUP` and settings that change how the server reads
+  text or bypasses integrity (`SET NAMES`, `SET CHARACTER SET`, `character_set_client`,
+  `collation_connection`, `client_encoding`, `standard_conforming_strings`, `backslash_quote`,
+  `session_replication_role`, `foreign_key_checks`…) need server configuration; a setting that
   changes transactions or read-only mode (`transaction_read_only`, `autocommit`…) needs
-  transaction control, however it is written (quoted, or as `@@SESSION.name` / `@@name`). Other
-  `SET` statements count as reads.
+  transaction control, however it is written (quoted, `U&"…"` with Unicode escapes, or as
+  `@@SESSION.name` / `@@name`). Every assignment of a MySQL `SET` is read
+  (`SET @a = 1, GLOBAL x = 1` needs server configuration). Other `SET` statements count as reads.
+- **Server statements.** MySQL `INSTALL` / `UNINSTALL PLUGIN` or `COMPONENT`, `RESET MASTER`,
+  `RESET REPLICA`, `START REPLICA` / `GROUP_REPLICATION` need server configuration; `RENAME USER`
+  needs the security power. DuckDB `INSTALL` / `LOAD` need the extensions power.
 - **Allowed connections.** *Connections MCP clients may use* is a menu of the saved connections,
   each with a check box; with none ticked it reads *All connections* and every connection is
   allowed. A name kept in the list that matches no saved connection stays listed so it can be
   cleared.
-- **Read-only connections stay read-only**, whatever the mode.
+- **Read-only connections stay read-only**, whatever the mode. They use the same classifier: a
+  statement runs on one only when nothing in it needs a writing power (transaction statements
+  aside), runs a procedure or dynamic SQL, could lift the read-only mode (`READ WRITE`), or sets
+  anything but a harmless session setting (search path, time zone, timeouts, output formats,
+  user variables).
 - **Approval.** Over HTTP, anything that writes waits for **Run it**, also on production
   connections and whatever the mode.
 - **Pending transactions.** A read is refused, with the reason, when the connection has a
@@ -232,20 +286,20 @@ An agent sees only the tools whose powers are granted, and each call is checked 
 | `list_connections`, `connect`, `disconnect` | metadata | the connections (stdio opens and closes saved ones) |
 | `browse` | metadata | the object tree, one level at a time |
 | `list_objects`, `describe_table`, `object_ddl`, `search_objects` | metadata | objects, definitions, CREATE scripts, search by name |
-| `search_data` | read data | rows where a text column contains a text |
+| `search_data` | read data | rows where a column contains a text: every column but binary, JSON and XML ones is read as text by the engine's dialect (a uuid or number column too), case is ignored, and `%` and `_` in the text match only themselves |
 | `run_query` | read data, plus the powers of each statement | runs SQL, paged with `offset` (at most 100 000) and `limit` |
-| `explain` | read data | the execution plan, without running the statement |
+| `explain` | read data | the execution plan, without running the statement, within the MCP command timeout (120 s) |
 | `classify_sql` | metadata | the powers a SQL text needs, and whether it would run |
 | `apply_ddl` | the powers of each statement | the table designer: preview, then apply |
 | `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply; each statement runs within the MCP command timeout (120 s) |
-| `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused. The path must be absolute, without `..`, not a hidden file nor inside a hidden folder of the home folder (`~/.ssh`), and end in `.csv`, `.json` or `.txt`; the user approves the file (the window says whether it replaces an existing one) |
-| `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview, then apply |
+| `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused. The path follows the file rule above |
+| `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview (the first 20 rows, after the user approves reading the file), then apply |
 | `schema_compare` | metadata | compares two schemas and returns the synchronisation script, without running it |
 | `data_compare` | read data | compares two tables by key, with numeric tolerance and ignored columns; counts, sample keys and the synchronisation script, without running it |
 | `transfer_table` | read data, INSERT (and TRUNCATE, CREATE, DROP, UPDATE, MERGE by option) | copies a table between connections, also between engines; preview, then apply |
-| `admin_view` | metadata | server variables, sizes, locks, users and roles, log, jobs, expensive queries, waits |
+| `admin_view` | metadata (read data too for locks, log and expensive queries, which hold statement texts) | server variables, sizes, locks, users and roles, log, jobs, expensive queries, waits |
 | `list_sessions`, `kill_session` | metadata, session management | the activity monitor; the approval window shows the exact statement the engine runs, and an id the engine rejects is refused before asking |
-| `backup`, `restore` | backup and restore (restore also DROP, CREATE, INSERT) | preview, then apply |
+| `backup`, `restore` | backup and restore (restore also DROP, CREATE, INSERT) | preview, then apply; the path follows the file rule above (on SQL Server it is a path on the server) |
 | `grant` | security | GRANT and REVOKE; preview, then apply |
 | `query_history`, `saved_queries`, `work_sessions` | read data, metadata | the app's history, saved queries and snippets, workspaces, limited to the connections the allow-list (and `--connection`) lets through |
 | `er_diagram` | metadata | an ER diagram of a schema, as SVG |

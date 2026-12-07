@@ -88,3 +88,40 @@ fn explain_analyze_reads_the_json_plan() {
         .expect("the table's node");
     assert_eq!(scan.actual_rows, Some(3.0), "{scan:?}");
 }
+
+/// Audit cycle 9 on MariaDB: `/*M! … */` is code here and a comment on MySQL, and a versioned
+/// comment depends on the server's version: both are refused in read-only mode.
+#[test]
+#[ignore = "needs MariaDB (scripts/integration-tests.py mariadb)"]
+fn mcp_cycle_nine_executable_comments_are_refused() {
+    let s = session();
+    let t = table(&s, "mcp_cycle9");
+    let read_only = |sql: &str| {
+        gogosql_data::mcp_exec::run_checked(
+            &s,
+            sql,
+            gogosql_data::mcp_exec::McpGrant {
+                powers: gogosql_abstractions::McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &gogosql_abstractions::CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        format!("SELECT 1 /*M! '*/; DROP TABLE {t}; /*'*/"),
+        format!("SELECT 1 /*M!100100 ; DROP TABLE {t} */"),
+        format!("SELECT 1 /*!99999 '*/; DROP TABLE {t}; /*'*/"),
+        format!("SELECT 1 -- \r'\n; DROP TABLE {t}; -- '"),
+        "SET NAMES big5".to_string(),
+    ] {
+        assert!(read_only(&sql).is_err(), "must be refused: {sql}");
+        assert_eq!(
+            rows(&s, &format!("SELECT COUNT(*) FROM {t}")).len(),
+            1,
+            "the table survives: {sql}"
+        );
+    }
+    read_only(&format!("SELECT name FROM {t}")).expect("a plain read");
+}

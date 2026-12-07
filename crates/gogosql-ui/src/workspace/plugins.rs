@@ -1032,10 +1032,9 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
     } else if view.dialog.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
-    if let Some(done) = view.install.as_ref().and_then(|j| j.poll()) {
-        view.install = None;
+    if let Some(done) = super::file_job::take_finished(&mut view.install) {
         view.message = Some(
-            match done.and_then(|prepared| {
+            match done.and_then(|done| done).and_then(|prepared| {
                 // The old module (an update) is dropped from the cache: the next run reads the copy.
                 modules::forget(&prepared.target);
                 with_store(state, |store| store.register(prepared))

@@ -339,9 +339,13 @@ mod tests {
         assert_eq!(resolve_supported("DE"), "de");
     }
 
+    /// Serializes the tests that change the global culture or compare two lookups across it.
+    static CULTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A found key borrows the static table: the same pointer twice, no copy.
     #[test]
     fn tr_borrows_the_static_table() {
+        let _culture = CULTURE.lock().unwrap_or_else(|e| e.into_inner());
         let first = tr("About_System");
         let second = tr("About_System");
         assert!(matches!(first, Cow::Borrowed(_)));
@@ -384,7 +388,9 @@ mod tests {
 
     #[test]
     fn culture_switch_and_argument_translation() {
-        // A single test touches the global culture so parallel tests cannot race on it.
+        // A single test changes the global culture; tests that compare two lookups hold the
+        // same lock so the table cannot change between them.
+        let _culture = CULTURE.lock().unwrap_or_else(|e| e.into_inner());
         set_culture("en");
         let before = version();
         set_culture("en");

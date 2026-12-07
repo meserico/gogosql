@@ -10,9 +10,9 @@ use gogosql_abstractions::{
     QuerySource, QueryValueKind, RowLimitPlacement, SelectQuery,
 };
 use std::collections::HashSet;
-use std::fmt;
 
-/// Why a query cannot be written.
+/// Why a query cannot be written. Callers decide what to show; there is no English text here,
+/// since every visible string is localized by the interface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WriteError {
     /// The query refers to an alias that is none of its sources.
@@ -21,22 +21,6 @@ pub enum WriteError {
     /// than rewritten into a COUNT(*) the user did not ask for.
     StarAggregate(AggregateFunction),
 }
-
-impl fmt::Display for WriteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnknownAlias(alias) => write!(
-                f,
-                "The query refers to '{alias}', which is not one of its sources."
-            ),
-            Self::StarAggregate(aggregate) => {
-                write!(f, "{aggregate:?} cannot be applied to '*': only COUNT can.")
-            }
-        }
-    }
-}
-
-impl std::error::Error for WriteError {}
 
 /// Writes the query; empty when it has no source yet, or when it names an alias that is none of
 /// its sources (see [`try_write`] for the reason).
@@ -826,7 +810,7 @@ mod tests {
             ..base()
         };
         let error = try_write(&TestDialect::ansi(), &query).unwrap_err();
-        assert!(error.to_string().contains("t9"));
+        assert_eq!(error, WriteError::UnknownAlias("t9".into()));
         assert_eq!(sql(&query), "");
     }
 

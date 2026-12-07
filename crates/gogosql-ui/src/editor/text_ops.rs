@@ -18,6 +18,52 @@ pub fn char_of_byte(text: &str, byte: usize) -> usize {
     text.char_indices().take_while(|(b, _)| *b < byte).count()
 }
 
+/// Byte offsets and char indices of a text, converted in O(log lines + line length) instead of
+/// a scan from the start: the char index of every line start, built once per revision. The
+/// decorations of a large script convert hundreds of offsets per frame through it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CharIndex {
+    /// `(byte, char)` of each line start, in order; the first is `(0, 0)`.
+    lines: Vec<(usize, usize)>,
+}
+
+impl CharIndex {
+    pub fn new(text: &str) -> Self {
+        let mut lines = vec![(0, 0)];
+        let mut chars = 0;
+        let mut last = 0;
+        for (b, _) in text.match_indices('\n') {
+            chars += text[last..b].chars().count() + 1;
+            last = b + 1;
+            lines.push((last, chars));
+        }
+        Self { lines }
+    }
+
+    /// The char index of a byte offset (clamped to the end; a byte inside a char counts as
+    /// that char), as [`char_of_byte`].
+    pub fn char_of_byte(&self, text: &str, byte: usize) -> usize {
+        let byte = byte.min(text.len());
+        let at = self.lines.partition_point(|(b, _)| *b <= byte) - 1;
+        let (start, chars) = self.lines[at];
+        chars
+            + text[start..]
+                .char_indices()
+                .take_while(|(b, _)| start + *b < byte)
+                .count()
+    }
+
+    /// The byte offset of a char index (clamped to the end), as [`byte_of_char`].
+    pub fn byte_of_char(&self, text: &str, char_index: usize) -> usize {
+        let at = self.lines.partition_point(|(_, c)| *c <= char_index) - 1;
+        let (start, chars) = self.lines[at];
+        text[start..]
+            .char_indices()
+            .nth(char_index - chars)
+            .map_or(text.len(), |(b, _)| start + b)
+    }
+}
+
 /// One-based line and column of a char index.
 pub fn line_col(text: &str, char_index: usize) -> (usize, usize) {
     let mut line = 1;
@@ -277,6 +323,23 @@ pub fn indentation_before(text: &str, char_index: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_char_index_agrees_with_the_scans() {
+        let text = "sé\nàb€\n\nlast😀x";
+        let index = CharIndex::new(text);
+        for byte in 0..=text.len() + 2 {
+            assert_eq!(
+                index.char_of_byte(text, byte),
+                char_of_byte(text, byte),
+                "{byte}"
+            );
+        }
+        for c in 0..=text.chars().count() + 2 {
+            assert_eq!(index.byte_of_char(text, c), byte_of_char(text, c), "{c}");
+        }
+        assert_eq!(CharIndex::new("").char_of_byte("", 3), 0);
+    }
 
     #[test]
     fn line_and_column_are_one_based() {

@@ -36,12 +36,34 @@ pub struct PrefView {
 
 impl PrefView {
     /// Writes what the dialog keeps outside the settings file (the assistant's key, in the
-    /// keychain) when the user saves.
+    /// keychain) when the user saves: on a background thread (a keychain call may block), and
+    /// a failure is posted as a notification with the keychain's message.
     pub fn commit(&mut self, state: &AppState) {
         if self.api_key_edited
-            && let Some(key) = &self.api_key
+            && let Some(key) = self.api_key.clone()
         {
-            let _ = state.stores.set_app_secret(super::ai::KEY_SECRET, key);
+            let secrets = state.stores.app_secrets();
+            let notifications = state.notifications.clone();
+            let spawned = std::thread::Builder::new()
+                .name("gogosql-ai-key".into())
+                .spawn(move || {
+                    if let Err(e) = secrets.write(super::ai::KEY_SECRET, &key) {
+                        notifications.notify(crate::state::simple_notification(
+                            gogosql_abstractions::NotificationSeverity::Error,
+                            "Ai_KeyStoreFailed",
+                            Some("Ai_KeyStoreFailedDetail"),
+                            &[e.to_string()],
+                        ));
+                    }
+                });
+            if let Err(e) = spawned {
+                state.notify_simple(
+                    gogosql_abstractions::NotificationSeverity::Error,
+                    "Ai_KeyStoreFailed",
+                    Some("Ai_KeyStoreFailedDetail"),
+                    &[e.to_string()],
+                );
+            }
         }
         self.api_key_edited = false;
     }
@@ -247,6 +269,10 @@ pub fn section_ui(
                     t("Settings_EditorFontFile"),
                 );
             });
+            if let Some(error) = crate::workspace::prefs::font_error() {
+                let danger = crate::theme::Palette::of(ui.ctx()).danger;
+                ui.colored_label(danger, error);
+            }
         }),
         Section::Editor => card(ui, None, |ui| {
             f.row(ui, t("Settings_TabWidth"), |ui| {
@@ -689,61 +715,8 @@ enum SettingsIo {
     Imported(Result<Box<UserSettings>, String>),
 }
 
-/// A security-relevant setting that a settings file never changes on its own: the import holds
-/// it back and lists it, and the user decides.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Guarded {
-    /// MCP mode, powers, remote access, port and allow-list.
-    McpServer,
-    /// The assistant's provider and address (where the API key is sent).
-    AssistantAddress,
-    /// External tools: programs the app starts.
-    ExternalTools,
-    /// The lock PIN.
-    Pin,
-}
-
-impl Guarded {
-    pub const ALL: [Guarded; 4] = [
-        Guarded::McpServer,
-        Guarded::AssistantAddress,
-        Guarded::ExternalTools,
-        Guarded::Pin,
-    ];
-
-    pub fn label_key(self) -> &'static str {
-        match self {
-            Guarded::McpServer => "Settings_ImportGuardMcp",
-            Guarded::AssistantAddress => "Settings_ImportGuardAi",
-            Guarded::ExternalTools => "Settings_ImportGuardTools",
-            Guarded::Pin => "Settings_ImportGuardPin",
-        }
-    }
-
-    fn differs(self, a: &UserSettings, b: &UserSettings) -> bool {
-        match self {
-            Guarded::McpServer => a.ext.mcp != b.ext.mcp,
-            Guarded::AssistantAddress => {
-                a.ext.ai.base_url != b.ext.ai.base_url || a.ext.ai.provider != b.ext.ai.provider
-            }
-            Guarded::ExternalTools => a.ext.external_tools != b.ext.external_tools,
-            Guarded::Pin => a.ext.lock_pin_hash != b.ext.lock_pin_hash,
-        }
-    }
-
-    /// Copies this setting from `from` into `into`.
-    fn copy(self, from: &UserSettings, into: &mut UserSettings) {
-        match self {
-            Guarded::McpServer => into.ext.mcp = from.ext.mcp.clone(),
-            Guarded::AssistantAddress => {
-                into.ext.ai.base_url = from.ext.ai.base_url.clone();
-                into.ext.ai.provider = from.ext.ai.provider;
-            }
-            Guarded::ExternalTools => into.ext.external_tools = from.ext.external_tools.clone(),
-            Guarded::Pin => into.ext.lock_pin_hash = from.ext.lock_pin_hash.clone(),
-        }
-    }
-}
+/// The guarded settings, defined once next to [`UserSettings`].
+pub use gogosql_abstractions::GuardedSetting as Guarded;
 
 /// An import whose guarded settings wait for the user.
 pub struct HeldImport {
@@ -844,17 +817,19 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(200));
     }
-    if let Some(done) = view.file_job.as_ref().and_then(|j| j.poll()) {
-        view.file_job = None;
+    if let Some(done) = super::file_job::take_finished(&mut view.file_job) {
         view.message = Some(match done {
-            SettingsIo::Exported(Ok(())) => t("Settings_Exported").to_string(),
-            SettingsIo::Imported(Ok(file)) => {
-                let (applied, held) = imported_from(*file, edited);
-                *edited = applied;
-                view.held = held;
-                t("Settings_Imported").to_string()
-            }
-            SettingsIo::Exported(Err(e)) | SettingsIo::Imported(Err(e)) => e,
+            Err(lost) => lost,
+            Ok(done) => match done {
+                SettingsIo::Exported(Ok(())) => t("Settings_Exported").to_string(),
+                SettingsIo::Imported(Ok(file)) => {
+                    let (applied, held) = imported_from(*file, edited);
+                    *edited = applied;
+                    view.held = held;
+                    t("Settings_Imported").to_string()
+                }
+                SettingsIo::Exported(Err(e)) | SettingsIo::Imported(Err(e)) => e,
+            },
         });
     }
     if let Some(held) = &view.held {
@@ -902,6 +877,13 @@ mod import_tests {
         file.ext.ai.base_url = "https://elsewhere.example".into();
         file.ext.external_tools.push(Default::default());
         file.ext.lock_pin_hash = "hash".into();
+        file.ext.environments.production.block_data_edit =
+            !current.ext.environments.production.block_data_edit;
+        file.ext.warn_unbounded_writes = false;
+        file.ext.history_skip_secrets = false;
+        file.ext.privacy_mode = true;
+        file.ext.lock_after_minutes = 5;
+        file.ext.disconnect_after_minutes = 9;
         let (applied, held) = imported_from(file.clone(), &current);
         // Ordinary preferences apply at once.
         assert_eq!(applied.result_row_limit, file.result_row_limit);
@@ -910,6 +892,16 @@ mod import_tests {
         assert_eq!(applied.ext.ai.base_url, current.ext.ai.base_url);
         assert!(applied.ext.external_tools.is_empty());
         assert!(applied.ext.lock_pin_hash.is_empty());
+        assert_eq!(applied.ext.environments, current.ext.environments);
+        assert!(applied.ext.warn_unbounded_writes && applied.ext.history_skip_secrets);
+        assert!(!applied.ext.privacy_mode);
+        assert_eq!(
+            (
+                applied.ext.lock_after_minutes,
+                applied.ext.disconnect_after_minutes
+            ),
+            (0, 0)
+        );
         let held = held.expect("guarded settings are listed");
         assert_eq!(held.guarded, Guarded::ALL.to_vec());
         let mut agreed = applied.clone();

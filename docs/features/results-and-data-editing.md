@@ -17,6 +17,7 @@ columns.
   - Column header menu: Sort ascending, Sort descending, Original order, Size columns to content.
     The sort orders NULL first, then booleans, numbers, dates and times, intervals, text (ignoring
     case) and binary values, so a column mixing kinds (SQLite) or holding NaN sorts consistently.
+    Sorting, from the header or its menu, clears the selection (it would cover other rows).
   - The header shows a pencil (editable) or a lock (read-only) and the column's type.
   - "First N rows only" warns when the result was cut at the row limit.
   - PostgreSQL `money` is shown with the number of decimals of the session's `lc_monetary`
@@ -109,6 +110,9 @@ Filter rows by conditions on columns.
     in the background; when it holds no text the footer says "The clipboard holds no text that
     could be read". "Paste as new rows" reads it the same way.
   - "Save filter" keeps a named filter per table; "Saved filters" reapplies it.
+  - "Condition" and "Filter on this column" add a condition on the first shown column (or the
+    column clicked) with no value: a condition whose operator takes a value filters nothing,
+    in the grid and in the WHERE clause, until one is typed.
 - **Notes:** in the results grid filters apply to the rows already read; in the data editor "Use
   the column filter as WHERE (read on the server)" adds the filter to the WHERE already typed
   (`(typed) AND (filter)`), so the server returns the rows the grid showed. One rule decides case, in the grid and in the
@@ -139,9 +143,10 @@ Group the rows by one or more columns with counts and percentages.
 - **Where:** column header menu; Columns manager.
 - **How:**
   - Hide column, Pin to the left / Unpin, move Left / Right, Show all columns; "Columns" lists
-    them with a search box. Left / Right swap the column with its visible neighbour (hidden
-    columns are skipped); a pinned column moves among the pinned ones and never crosses into the
-    unpinned ones.
+    them with a search box. Left / Right, and Move up / Move down in "Columns", follow one rule:
+    they swap the column with its visible neighbour (hidden columns are skipped, and a hidden
+    column cannot be moved); a pinned column moves among the pinned ones and never crosses into
+    the unpinned ones.
   - Format: Default, Thousands separated, Percent, Hexadecimal, Unix time (s), Unix time (ms),
     Check boxes for booleans.
 
@@ -189,8 +194,8 @@ A cell in full, for what the grid cannot show.
   format (SRID prefix + WKB), SpatiaLite blobs (compressed ones too) and GeoPackage blobs. The
   format recognised and the SRID are shown above the drawing. Optional "Map background" draws map
   tiles behind longitude/latitude shapes. Points with an infinite or NaN coordinate are left out;
-  vertex dots are drawn for shapes of up to 2000 points, and the projected shape is kept until the
-  viewer is resized.
+  vertex dots are drawn for shapes of up to 2000 points, and the projected shape, drawn as one
+  mesh made once, is kept until the viewer is resized.
 - **Notes:** map tiles are off by default; nothing is downloaded until you turn them on and give
   a tile URL. The last 256 tiles are kept in memory; a tile that failed to download is tried
   again after 30 seconds.
@@ -202,7 +207,8 @@ Results of a single table edit in place; changes are held as pending until appli
 - **Where:** grid; cell context menu; grid bar.
 - **How:**
   - Edit value, Add row, Delete row, Duplicate rows, "Paste as new rows" (tab-separated text from
-    a spreadsheet).
+    a spreadsheet; a cell in double quotes may hold tabs, line breaks and `""` for a quote, as
+    spreadsheets copy it).
   - Set value on many cells: Set to NULL, DEFAULT, NOW(), Empty text.
   - "Write an SQL expression (\func)" stores a SQL expression instead of a literal.
   - Undo (Ctrl+Z) / Redo (Ctrl+Y or Ctrl+Shift+Z) of pending edits; Discard changes. The
@@ -213,6 +219,11 @@ Results of a single table edit in place; changes are held as pending until appli
   - "Preview SQL" shows the statements; "Apply changes" runs them. Stop interrupts a write that
     waits, for example on a row another session has locked, and each statement is bounded by
     the command timeout (Preferences); either way the whole set is rolled back.
+  - While changes are being applied the grid takes no edit: typing, Set value, Replace, Undo
+    and the like are refused with "Changes are being applied; make this edit again once they
+    are written.". A file read ("Load from file…") or a clipboard read ("Paste as new rows") that
+    lands meanwhile waits for the apply to end and is then used on the same row. Only the
+    changes the apply sent become the rows; anything else stays pending.
 - **Notes:** a row changed or deleted by someone else since it was read is not overwritten. The
   grid says why a result is read-only (computed columns, several tables, no key, read-only
   connection, or a driver that did not report which table the rows came from). On ODBC a result
@@ -258,11 +269,15 @@ columns that identify a row.
 - **Where:** results tab menu > Compare with.
 - **How:** rows matched by key columns or by position; differences marked; "Numeric tolerance";
   "Ignore columns"; "Only differences"; summary "N same · N changed · N only left · N only right".
-- **Notes:** the comparison runs in the background (a spinner shows meanwhile); dragging the
-  tolerance compares again when the drag ends. Columns are matched by name; a column only the
+- **Notes:** the comparison runs as a background task (a spinner shows meanwhile, and it is
+  listed in the Task Center as "Comparing results"); a change of keys, ignored columns or
+  tolerance cancels the comparison running and starts a new one; dragging the tolerance compares
+  again when the drag ends. Key columns need not be unique: the rows of a key are paired in
+  order (the first left row with the first right row, and so on), the rows left over are only
+  left or only right, and the bar says how many right rows share their key with another. Columns are matched by name; a column only the
   right result has is added at the end and counts as changed on matched rows. Binary values
   compare byte by byte and keys use the full value, never the shortened text shown. NaN equals
-  NaN with or without a tolerance. Without a tolerance, integers and decimals compare digit by digit (ids past 2^53 and
+  NaN, and an infinity equals the same infinity, with or without a tolerance. Without a tolerance, integers and decimals compare digit by digit (ids past 2^53 and
   decimals with more than 15 digits are told apart; `7.50` equals `7.5`); a tolerance compares
   them as numbers.
 

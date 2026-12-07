@@ -34,21 +34,35 @@ fn field_label(ui: &mut Ui, label: &str) {
 fn text(ui: &mut Ui, v: &mut Values, k: &str, label: &str, password: bool, hint: &str) {
     ui.horizontal(|ui| {
         field_label(ui, label);
-        let mut s = get(v, k).to_string();
-        if crate::widgets::name_field(
-            ui.add(
-                egui::TextEdit::singleline(&mut s)
-                    .password(password)
-                    .hint_text(hint)
-                    .desired_width(f32::INFINITY),
-            ),
-            label,
-        )
-        .changed()
-        {
-            v.insert(k.to_string(), s);
-        }
+        edit_value(v, k, |s| {
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(s)
+                        .password(password)
+                        .hint_text(hint)
+                        .desired_width(f32::INFINITY),
+                ),
+                label,
+            )
+            .changed()
+        });
     });
+}
+
+/// Edits the value of `k` in place (no copy per frame); a key not yet in the map is added
+/// only once `edit` reports a change, so untouched fields never become empty parameters.
+fn edit_value(v: &mut Values, k: &str, edit: impl FnOnce(&mut String) -> bool) {
+    match v.get_mut(k) {
+        Some(value) => {
+            edit(value);
+        }
+        None => {
+            let mut value = String::new();
+            if edit(&mut value) {
+                v.insert(k.to_string(), value);
+            }
+        }
+    }
 }
 
 fn flag(ui: &mut Ui, v: &mut Values, k: &str, label: &str) -> bool {
@@ -439,20 +453,18 @@ pub fn tab(
                 "",
             );
             ui.label(t("ConnectionForm_StartupSql"));
-            let mut sql = get(v, o::STARTUP_SQL).to_string();
-            if crate::widgets::name_field(
-                ui.add(
-                    egui::TextEdit::multiline(&mut sql)
-                        .code_editor()
-                        .desired_rows(3)
-                        .desired_width(f32::INFINITY),
-                ),
-                t("ConnectionForm_StartupSql"),
-            )
-            .changed()
-            {
-                v.insert(o::STARTUP_SQL.into(), sql);
-            }
+            edit_value(v, o::STARTUP_SQL, |sql| {
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::multiline(sql)
+                            .code_editor()
+                            .desired_rows(3)
+                            .desired_width(f32::INFINITY),
+                    ),
+                    t("ConnectionForm_StartupSql"),
+                )
+                .changed()
+            });
             text(
                 ui,
                 v,
@@ -461,13 +473,12 @@ pub fn tab(
                 false,
                 "0",
             );
-            let d = descriptor_view(v);
             if let Some(r) = combo(
                 ui,
                 "cf_reconnect",
                 t("ConnectionForm_Reconnect"),
                 &ReconnectPolicy::ALL,
-                ReconnectPolicy::of(&d),
+                ReconnectPolicy::from_parameters(v),
                 ReconnectPolicy::key,
             ) {
                 v.insert(o::RECONNECT_POLICY.into(), r.as_str().into());
@@ -477,12 +488,12 @@ pub fn tab(
                 "cf_pwsrc",
                 t("ConnectionForm_PasswordSource"),
                 &PasswordSource::ALL,
-                PasswordSource::of(&d),
+                PasswordSource::from_parameters(v),
                 PasswordSource::key,
             ) {
                 v.insert(o::PASSWORD_SOURCE.into(), s.as_str().into());
             }
-            if PasswordSource::of(&descriptor_view(v)) == PasswordSource::Command {
+            if PasswordSource::from_parameters(v) == PasswordSource::Command {
                 text(
                     ui,
                     v,
@@ -550,14 +561,24 @@ pub fn tab(
     parsed
 }
 
-/// A descriptor around the values, for the option readers that take one.
-fn descriptor_view(v: &Values) -> gogosql_abstractions::ConnectionDescriptor {
-    gogosql_abstractions::ConnectionDescriptor {
-        id: uuid::Uuid::nil(),
-        display_name: String::new(),
-        provider_id: gogosql_abstractions::ProviderId::new(""),
-        parameters: v.clone(),
-        environment: Default::default(),
-        is_read_only: false,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn untouched_fields_add_no_parameter() {
+        let mut v = Values::new();
+        edit_value(&mut v, "a", |_| false);
+        assert!(v.is_empty());
+        edit_value(&mut v, "a", |s| {
+            s.push('x');
+            true
+        });
+        assert_eq!(get(&v, "a"), "x");
+        edit_value(&mut v, "a", |s| {
+            s.push('y');
+            true
+        });
+        assert_eq!(get(&v, "a"), "xy");
     }
 }

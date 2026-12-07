@@ -21,6 +21,8 @@ pub struct ReadDdl {
 struct Tok {
     text: String,
     kind: TokenKind,
+    /// A string literal's value, decoded with the dialect's escapes.
+    literal: Option<String>,
 }
 
 impl Tok {
@@ -313,7 +315,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             i += 1;
         } else if t.is("COMMENT") {
             if let Some(c) = item.get(i + 1).filter(|c| c.kind == TokenKind::Literal) {
-                column.comment = Some(c.text.trim_matches('\'').replace("''", "'"));
+                column.comment = c.literal.clone();
             }
             i += 2;
         } else if t.is("CHECK") {
@@ -474,23 +476,19 @@ fn read_create_index(tokens: &[Tok], tables: &mut [TableDefinition]) -> bool {
     true
 }
 
-/// Reads every CREATE TABLE and CREATE INDEX of `script`.
-pub fn read(script: &str) -> ReadDdl {
-    // The shared splitter cuts the script: `;`, and SQL Server's `GO` only alone on its line,
-    // so a table called `go` stays inside its statement.
-    let options = SplitterOptions {
-        supports_bracket_identifiers: true,
-        supports_backtick_identifiers: true,
-        batch_separator_word: Some("GO"),
-        ..SplitterOptions::ansi()
-    };
-    let statements: Vec<Vec<Tok>> = crate::splitter::split(script, &options)
+/// Reads every CREATE TABLE and CREATE INDEX of `script`, written for the engine whose lexical
+/// rules are `options` (a MySQL dump's `'it\'s'` and `#` comments, SQL Server's `GO`).
+pub fn read(script: &str, options: &SplitterOptions) -> ReadDdl {
+    let statements: Vec<Vec<Tok>> = crate::splitter::split(script, options)
         .iter()
         .map(|statement| {
-            tokenize(&statement.text, Some(&options))
+            tokenize(&statement.text, Some(options))
                 .into_iter()
                 .filter(|t| t.is_significant())
                 .map(|t| Tok {
+                    literal: (t.kind == TokenKind::Literal)
+                        .then(|| crate::lex::decode_literal(t.text, options))
+                        .flatten(),
                     text: t.text.to_string(),
                     kind: t.kind,
                 })
@@ -532,6 +530,7 @@ pub fn read_table_constraints(create_sql: &str) -> Vec<TableConstraintDefinition
         .map(|t| Tok {
             text: t.text.to_string(),
             kind: t.kind,
+            literal: None,
         })
         .collect();
     let Some(table_at) = tokens.iter().position(|t| t.is("TABLE")) else {
@@ -640,7 +639,7 @@ mod tests {
             CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS ix ON s.t USING btree (a DESC, b);\n\
             ALTER TABLE s.t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES p (id);";
         for (end, _) in script.char_indices() {
-            let _ = read(&script[..end]);
+            let _ = read(&script[..end], &SplitterOptions::postgresql());
         }
         for short in [
             "CREATE TABLE IF;",
@@ -648,7 +647,7 @@ mod tests {
             "CREATE INDEX i ON t USING",
             "CREATE INDEX i ON",
         ] {
-            let _ = read(short);
+            let _ = read(short, &SplitterOptions::sqlserver());
         }
         let words: Vec<&str> = script.split_whitespace().collect();
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -661,8 +660,27 @@ mod tests {
                 sql.push_str(words[(seed.rotate_left(k as u32 * 7) as usize) % words.len()]);
                 sql.push(' ');
             }
-            let _ = read(&sql);
+            let _ = read(&sql, &SplitterOptions::mysql(true));
         }
+    }
+
+    #[test]
+    fn reads_with_the_dialect_rules_and_decodes_comments() {
+        let ddl = read(
+            "# a dump\nCREATE TABLE t (a int COMMENT 'it\\'s; here', b int);\nCREATE TABLE u (c int);",
+            &SplitterOptions::mysql(true),
+        );
+        assert_eq!(ddl.tables.len(), 2);
+        assert_eq!(
+            ddl.tables[0].columns[0].comment.as_deref(),
+            Some("it's; here")
+        );
+        let ddl = read(
+            "CREATE TABLE t (a int COMMENT N'x''y')\nGO\nCREATE TABLE go (b int)",
+            &SplitterOptions::sqlserver(),
+        );
+        assert_eq!(ddl.tables.len(), 2);
+        assert_eq!(ddl.tables[0].columns[0].comment.as_deref(), Some("x'y"));
     }
 
     #[test]
@@ -671,6 +689,7 @@ mod tests {
             "CREATE TABLE IF NOT EXISTS public.customer (\n  id integer NOT NULL,\n  name varchar(100) DEFAULT 'x',\n  CONSTRAINT pk PRIMARY KEY (id)\n);\n\
              CREATE TABLE \"order\" (id int PRIMARY KEY, customer_id int REFERENCES public.customer(id) ON DELETE CASCADE, total numeric(10, 2));\n\
              CREATE UNIQUE INDEX ix_name ON public.customer (name);",
+            &SplitterOptions::postgresql(),
         );
         assert_eq!(ddl.tables.len(), 2);
         let c = &ddl.tables[0];

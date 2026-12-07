@@ -262,8 +262,8 @@ fn no_input_makes_a_scanner_panic() {
                 );
                 let _ = crate::classifier::is_read_only_safe(
                     &statement.text,
-                    statement.kind,
-                    Some(options),
+                    crate::mcp_guard::McpEngine::Other,
+                    options,
                 );
             }
         }

@@ -181,7 +181,9 @@ Copies tables from one connection to another, of the same engine or a different 
 - **Where:** Database > Compare schemas…; context menu on a schema or database > Compare,
   transfer and document > Compare schemas….
 - **How:**
-  - Source: a Connection and its Schema (empty: the default one), or a DDL script file; Target:
+  - Source: a Connection and its Schema (empty: the default one), or a DDL script file (read
+    with the target engine's lexical rules: a MySQL dump's backslash escapes and `#` comments,
+    SQL Server's `GO`; column comments decoded with them); Target:
     any open connection and its schema. From the Database menu both start on the connection in
     front; from the explorer the source is the schema clicked.
   - Ignore: Whitespace, Comments, Case, Column order, Collation, Permissions (grants, revokes

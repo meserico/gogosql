@@ -13,6 +13,7 @@
 //! or a materialized view and the expressions of an index are read like any query. The guard
 //! never panics: malformed input is classified as needing every power.
 
+use crate::functions::Effect;
 use crate::splitter::split;
 use crate::tokenizer::{Token, TokenKind, tokenize, tokenize_checked};
 use gogosql_abstractions::{McpPower as P, McpPowers, SplitterOptions};
@@ -66,6 +67,14 @@ pub struct Requirement {
     /// way, but an unrecognised statement looks the same; [`Requirement::resolve_bare_calls`]
     /// tells them apart with the catalog. Until then each counts as a procedure call.
     pub bare_calls: Vec<String>,
+    /// Oracle: every name the statements mention outside a call's brackets. Oracle runs a
+    /// function without parameters written bare (`SELECT pkg.f FROM dual`), so each is checked
+    /// like a call for autonomous transactions (a name that is no routine matches nothing).
+    pub names: Vec<String>,
+    /// Something a read-only connection refuses although it needs no writing power: a session
+    /// setting outside the harmless list, a transaction statement that may lift the read-only
+    /// mode (`READ WRITE`), locks, `RESET`.
+    pub outside_read_only: bool,
 }
 
 /// Why a requirement is refused.
@@ -282,6 +291,7 @@ impl<'a> Statement<'a, '_> {
         let next = self.w(i + 1).to_string();
         let word = self.w(i).to_string();
         let has_into = self.has_word(i, "INTO");
+        let read_write = self.has_word(i, "WRITE");
         let r = &mut *self.req;
         match word.as_str() {
             "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM" | "SUMMARIZE" | "EXPLAIN" => {
@@ -302,6 +312,7 @@ impl<'a> Statement<'a, '_> {
             "CREATE" => return self.create(i),
             "ALTER" => return self.alter(i),
             "DROP" => self.drop(i),
+            "RENAME" if next == "USER" => r.need(&[P::Security]),
             "RENAME" | "COMMENT" => r.need(&[P::Alter]),
             "GRANT" | "REVOKE" | "DENY" => {
                 r.need(&[P::Security]);
@@ -311,13 +322,38 @@ impl<'a> Statement<'a, '_> {
                 self.block();
                 return None;
             }
-            "BEGIN" if e == McpEngine::SqlServer => {
-                if matches!(next.as_str(), "TRAN" | "TRANSACTION" | "DISTRIBUTED") {
-                    r.need(&[P::Transactions]);
+            "BEGIN" if e == McpEngine::SqlServer => match next.as_str() {
+                "TRAN" | "TRANSACTION" | "DISTRIBUTED" => r.need(&[P::Transactions]),
+                "DIALOG" | "CONVERSATION" => r.need(&[P::Insert]),
+                _ => {}
+            },
+            "END" if e == McpEngine::SqlServer && next == "CONVERSATION" => r.need(&[P::Delete]),
+            // START REPLICA, START SLAVE, START GROUP_REPLICATION.
+            "START" if next != "TRANSACTION" => {
+                r.need(&[P::ServerConfig]);
+                if e == McpEngine::MySql {
+                    r.need(&[P::MySetGlobal]);
                 }
             }
             "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END"
-            | "ABORT" | "LOCK" | "UNLOCK" | "RESET" => r.need(&[P::Transactions]),
+            | "ABORT" | "SAVE" => {
+                r.need(&[P::Transactions]);
+                // `BEGIN READ WRITE`, `START TRANSACTION READ WRITE` lift a read-only session.
+                if read_write {
+                    r.outside_read_only = true;
+                }
+            }
+            "LOCK" | "UNLOCK" => {
+                r.need(&[P::Transactions]);
+                r.outside_read_only = true;
+            }
+            // PostgreSQL resets session settings; MySQL's RESET MASTER / REPLICA / BINARY LOGS
+            // deletes logs and replication state, DuckDB's resets instance settings.
+            "RESET" if e == McpEngine::PostgreSql => {
+                r.need(&[P::Transactions]);
+                r.outside_read_only = true;
+            }
+            "RESET" => r.need(&[P::ServerConfig]),
             "DECLARE" => r.need(&[P::ReadData]),
             "SET" => self.set(i),
             "USE" | "DEALLOCATE" | "DISCARD" | "LISTEN" | "UNLISTEN" => r.need(&[P::ReadData]),
@@ -344,8 +380,10 @@ impl<'a> Statement<'a, '_> {
                 McpEngine::DuckDb => r.need(&[P::DuckExtensions]),
                 _ => r.need(&[P::ServerConfig]),
             },
-            "INSTALL" => r.need(&[P::DuckExtensions]),
-            "FORCE" if next == "INSTALL" => r.need(&[P::DuckExtensions]),
+            "INSTALL" if e == McpEngine::DuckDb => r.need(&[P::DuckExtensions]),
+            "FORCE" if next == "INSTALL" && e == McpEngine::DuckDb => r.need(&[P::DuckExtensions]),
+            // MySQL INSTALL PLUGIN … SONAME loads native code into the server.
+            "INSTALL" | "UNINSTALL" => r.need(&[P::ServerConfig]),
             "FORCE" | "CHECKPOINT" | "ANALYZE" | "ANALYSE" | "REINDEX" | "CLUSTER" | "OPTIMIZE"
             | "REPAIR" | "CHECKSUM" | "CHECK" | "REFRESH" => r.need(&[P::Maintenance]),
             "VACUUM" => {
@@ -394,12 +432,26 @@ impl<'a> Statement<'a, '_> {
             "EXPORT" => r.need(&[P::Files, P::DuckFileWrite]),
             "IMPORT" => r.need(&[P::Files, P::Create, P::Insert]),
             "BULK" => r.need(&[P::Insert, P::Files]),
+            "OPEN" | "CLOSE"
+                if e == McpEngine::SqlServer
+                    && matches!(next.as_str(), "MASTER" | "SYMMETRIC" | "ALL") =>
+            {
+                r.need(&[P::Security]);
+            }
             "PRINT" | "RAISERROR" | "THROW" | "IF" | "ELSE" | "WHILE" | "WAITFOR" | "RETURN"
-            | "BREAK" | "CONTINUE" | "GOTO" | "OPEN" | "FETCH" | "CLOSE"
+            | "BREAK" | "CONTINUE" | "GOTO" | "OPEN" | "FETCH" | "CLOSE" | "READTEXT"
+            | "REVERT"
                 if e == McpEngine::SqlServer =>
             {
                 r.need(&[P::ReadData]);
             }
+            "WRITETEXT" | "UPDATETEXT" | "MOVE" | "GET" if e == McpEngine::SqlServer => {
+                r.need(&[P::Update]);
+            }
+            "SEND" if e == McpEngine::SqlServer => r.need(&[P::Insert]),
+            "RECEIVE" if e == McpEngine::SqlServer => r.need(&[P::Delete]),
+            "SETUSER" if e == McpEngine::SqlServer => r.need(&[P::Security]),
+            "ENABLE" | "DISABLE" if e == McpEngine::SqlServer => r.need(&[P::Alter]),
             // T-SQL: a procedure name alone at the start of a batch runs it; the catalog says
             // later whether it is one (`resolve_bare_calls`).
             _ if e == McpEngine::SqlServer && i == 0 => {
@@ -426,8 +478,12 @@ impl<'a> Statement<'a, '_> {
             Scan::Ddl { query_at } => (true, query_at),
         };
         let duck = self.engine == McpEngine::DuckDb;
+        let oracle = self.engine == McpEngine::Oracle;
         // DuckDB: inside a FROM list, where a string literal is a file scan.
         let mut from_list = matches!(lead_word.as_str(), "FROM" | "DESCRIBE" | "SUMMARIZE");
+        // SQL Server: a SET after an UPDATE (or MERGE) assigns columns; anywhere else it starts
+        // a statement of its own.
+        let mut assigns = matches!(lead_word.as_str(), "UPDATE" | "MERGE");
         let mut i = lead + 1;
         while i < self.tokens.len() {
             if query_at == Some(i) {
@@ -435,6 +491,12 @@ impl<'a> Statement<'a, '_> {
             }
             let word = self.w(i);
             let prev = self.wb(i, 1);
+            if oracle && !ddl {
+                self.bare_name(i);
+            }
+            if matches!(word, "UPDATE" | "MERGE") {
+                assigns = true;
+            }
             if duck {
                 if matches!(word, "FROM" | "JOIN") {
                     from_list = true;
@@ -450,7 +512,11 @@ impl<'a> Statement<'a, '_> {
                         self.function(i);
                     }
                 }
-                "UPDATE" | "DELETE" if prev == "ON" => {}
+                // `ON DELETE CASCADE`, `ON UPDATE SET NULL` in a foreign key.
+                "UPDATE" | "DELETE"
+                    if prev == "ON"
+                        && matches!(self.w(i + 1), "CASCADE" | "SET" | "RESTRICT" | "NO") => {}
+                "CREATE" if prev == "SHOW" => {}
                 // Locking reads: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE,
                 // LOCK IN SHARE MODE, T-SQL lock hints.
                 "UPDATE" if prev == "FOR" => self.row_lock(),
@@ -471,8 +537,9 @@ impl<'a> Statement<'a, '_> {
                     self.dynamic();
                     return;
                 }
-                w if NESTED_LEADS.contains(&w)
-                    && !(ddl && matches!(w, "DROP" | "ALTER" | "CREATE")) =>
+                w if (NESTED_LEADS.contains(&w)
+                    && !(ddl && matches!(w, "DROP" | "ALTER" | "CREATE")))
+                    || (self.mssql() && !ddl && self.sql_server_lead(i, assigns)) =>
                 {
                     // `GRANT … WITH GRANT OPTION`, `ALTER TABLE … ALTER COLUMN` are the same
                     // statement; anything else starts a new one.
@@ -488,6 +555,52 @@ impl<'a> Statement<'a, '_> {
                 _ => {}
             }
             i += 1;
+        }
+    }
+
+    /// SQL Server: whether the word at `i` starts a statement of its own inside a batch (T-SQL
+    /// needs no separator). Statement keywords that never appear inside another statement, and
+    /// the non-reserved ones only with the word that makes them a statement.
+    fn sql_server_lead(&self, i: usize, assigns: bool) -> bool {
+        let next = self.w(i + 1);
+        match self.w(i) {
+            "SET" => !assigns,
+            "CHECKPOINT" | "WRITETEXT" | "UPDATETEXT" | "READTEXT" | "SETUSER" | "RECEIVE"
+            | "REVERT" | "SAVE" | "COMMIT" | "ROLLBACK" | "OPEN" | "CLOSE" | "DEALLOCATE"
+            | "PRINT" | "RAISERROR" | "THROW" | "WAITFOR" | "DECLARE" | "GOTO" => true,
+            "SEND" => next == "ON",
+            "MOVE" | "GET" => next == "CONVERSATION",
+            "ENABLE" | "DISABLE" => next == "TRIGGER",
+            "BEGIN" => matches!(
+                next,
+                "TRAN" | "TRANSACTION" | "DISTRIBUTED" | "DIALOG" | "CONVERSATION"
+            ),
+            "END" => next == "CONVERSATION",
+            _ => false,
+        }
+    }
+
+    /// Oracle: records the dotted name at `i` (when it starts one and is not a call, whose
+    /// brackets the function rule reads) as a possible call of a parameterless function.
+    fn bare_name(&mut self, i: usize) {
+        let Some(t) = self.tokens.get(i) else {
+            return;
+        };
+        if !matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+            || t.text
+                .starts_with(|c: char| c.is_ascii_digit() || c == ':' || c == '@')
+            || crate::callee::name_start(self.tokens, i) != i
+            || (t.kind == TokenKind::Word && ORACLE_KEYWORDS.binary_search(&self.w(i)).is_ok())
+        {
+            return;
+        }
+        let (parts, after) = crate::callee::name_at(self.tokens, i);
+        if parts.is_empty() || self.punct(after, "(") {
+            return;
+        }
+        let name = parts.join(".");
+        if !self.req.names.contains(&name) {
+            self.req.names.push(name);
         }
     }
 
@@ -517,15 +630,21 @@ impl<'a> Statement<'a, '_> {
         }
     }
 
-    /// DuckDB: a string literal at `i` that names a file to scan.
+    /// DuckDB: a string literal at `i` that names a file to scan, or a quoted name that looks
+    /// like a path: DuckDB's replacement scans read `FROM "data.csv"` as a file.
     fn file_literal(&self, i: usize) -> bool {
         let Some(t) = self.tokens.get(i) else {
             return false;
         };
-        t.kind == TokenKind::Literal
-            && !t.text.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-            && (matches!(self.wb(i, 1), "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE")
-                || i.checked_sub(1).is_some_and(|k| self.punct(k, ",")))
+        let file = match t.kind {
+            TokenKind::Literal => !t.text.starts_with(|c: char| c.is_ascii_digit() || c == '.'),
+            TokenKind::QuotedIdentifier => {
+                looks_like_a_file(&crate::lex::unquote_identifier(t.text))
+            }
+            _ => false,
+        };
+        file && (matches!(self.wb(i, 1), "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE")
+            || i.checked_sub(1).is_some_and(|k| self.punct(k, ",")))
     }
 
     fn function(&mut self, i: usize) {
@@ -545,17 +664,23 @@ impl<'a> Statement<'a, '_> {
         }
         let name = call.full();
         let bare = call.bare();
-        // A CTE header `x(a, b) AS (`.
-        if let Some(close) = self.matching(i + 1)
+        // A CTE header `x(a, b) AS (` in a WITH list. Elsewhere `f(…) AS (x int)` is a call of a
+        // function returning records with a column definition list (PostgreSQL), so it runs.
+        if self.in_with_list(call.start)
+            && let Some(close) = self.matching(i + 1)
             && self.w(close + 1) == "AS"
             && (self.punct(close + 2, "(") || matches!(self.w(close + 2), "MATERIALIZED" | "NOT"))
         {
             return;
         }
-        if let Some(powers) = special_function(self.engine, bare, &name) {
-            match powers {
-                Special::Dynamic => self.dynamic(),
-                Special::Needs(p) => self.req.need(p),
+        if let Some(effect) = crate::functions::special(self.engine, &call.parts) {
+            match effect {
+                Effect::Dynamic => self.dynamic(),
+                Effect::Needs(p) => self.req.need(p),
+            }
+            if effect.writes() || matches!(effect, Effect::Needs(p) if p.contains(&P::Transactions))
+            {
+                self.req.outside_read_only = true;
             }
             return;
         }
@@ -573,6 +698,62 @@ impl<'a> Statement<'a, '_> {
         if !self.req.functions.contains(&name) {
             self.req.functions.push(name);
         }
+    }
+
+    /// Whether the name starting at `start` heads a common table expression: it follows `WITH`
+    /// or `RECURSIVE`, or a comma right after the body of another CTE of the list.
+    fn in_with_list(&self, start: usize) -> bool {
+        let Some(prev) = start.checked_sub(1) else {
+            return false;
+        };
+        if matches!(self.w(prev), "WITH" | "RECURSIVE") {
+            return true;
+        }
+        if !self.punct(prev, ",") {
+            return false;
+        }
+        // `… AS [NOT] [MATERIALIZED] ( body ) ,`
+        let Some(close) = prev.checked_sub(1).filter(|&k| self.punct(k, ")")) else {
+            return false;
+        };
+        let Some(open) = self.matching_back(close) else {
+            return false;
+        };
+        let mut k = open;
+        while k > 0 && matches!(self.w(k - 1), "MATERIALIZED" | "NOT") {
+            k -= 1;
+        }
+        if k == 0 || self.w(k - 1) != "AS" {
+            return false;
+        }
+        // The CTE name, with its optional column list.
+        let mut name_end = k - 1;
+        if name_end > 0 && self.punct(name_end - 1, ")") {
+            match self.matching_back(name_end - 1) {
+                Some(o) => name_end = o,
+                None => return false,
+            }
+        }
+        let Some(name) = name_end.checked_sub(1) else {
+            return false;
+        };
+        self.in_with_list(crate::callee::name_start(self.tokens, name))
+    }
+
+    /// The `(` matching the `)` at `close`.
+    fn matching_back(&self, close: usize) -> Option<usize> {
+        let mut depth = 0usize;
+        for j in (0..=close).rev() {
+            if self.punct(j, ")") {
+                depth += 1;
+            } else if self.punct(j, "(") {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+        }
+        None
     }
 
     fn matching(&self, open: usize) -> Option<usize> {
@@ -782,80 +963,31 @@ impl<'a> Statement<'a, '_> {
         }
     }
 
-    /// The name of a setting at token `k`, uppercased, with MySQL's `@@SESSION.`/`@@LOCAL.`/`@@`
-    /// scope prefixes and identifier quotes removed, so `"default_transaction_read_only"` and
-    /// `@@SESSION.transaction_read_only` compare like the bare names.
-    fn setting_name(&self, k: usize) -> String {
-        let Some(t) = self.tokens.get(k) else {
-            return String::new();
-        };
-        let text = match t.kind {
-            TokenKind::Word => t.text,
-            TokenKind::QuotedIdentifier => crate::lex::identifier_body(t.text),
-            _ => return String::new(),
-        };
-        let upper = text.to_ascii_uppercase();
-        let bare = ["@@SESSION.", "@@LOCAL.", "@@"]
-            .iter()
-            .find_map(|p| upper.strip_prefix(p))
-            .unwrap_or(&upper);
-        bare.to_string()
-    }
-
+    /// Every assignment of a `SET`, through the rule shared with the read-only check.
     fn set(&mut self, i: usize) {
-        let first = self.setting_name(i + 1);
-        let second = self.setting_name(i + 2);
-        let names: Vec<String> = (i + 1..self.tokens.len())
-            .map(|k| self.setting_name(k))
-            .collect();
+        use crate::settings::SetEffect;
         let engine = self.engine;
         let r = &mut *self.req;
-        if matches!(first.as_str(), "GLOBAL" | "PERSIST" | "PERSIST_ONLY")
-            || first.starts_with("@@GLOBAL")
-            || first.starts_with("@@PERSIST")
-            || first.starts_with("GLOBAL.")
-            || first.starts_with("PERSIST")
-            || (first == "RESOURCE" && second == "GROUP")
-        {
-            r.need(&[P::ServerConfig]);
-            if engine == McpEngine::MySql {
-                r.need(&[P::MySetGlobal]);
+        for effect in crate::settings::set_effects(self.tokens, i, engine) {
+            match effect {
+                SetEffect::Harmless => r.need(&[P::ReadData]),
+                SetEffect::Session => {
+                    r.need(&[P::ReadData]);
+                    r.outside_read_only = true;
+                }
+                SetEffect::Transactions => {
+                    r.need(&[P::Transactions]);
+                    r.outside_read_only = true;
+                }
+                SetEffect::Security => r.need(&[P::Security]),
+                SetEffect::IdentityInsert => r.need(&[P::Insert]),
+                SetEffect::ServerConfig => {
+                    r.need(&[P::ServerConfig]);
+                    if engine == McpEngine::MySql {
+                        r.need(&[P::MySetGlobal]);
+                    }
+                }
             }
-            return;
-        }
-        // Privilege and account changes: `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
-        // `SET SESSION AUTHORIZATION`, MySQL's `SET PASSWORD` and `SET DEFAULT ROLE`.
-        let scoped = matches!(first.as_str(), "SESSION" | "LOCAL");
-        if matches!(first.as_str(), "ROLE" | "PASSWORD")
-            || (first == "DEFAULT" && second == "ROLE")
-            || (scoped && matches!(second.as_str(), "ROLE" | "AUTHORIZATION"))
-        {
-            r.need(&[P::Security]);
-            return;
-        }
-        let touches_tx = names.iter().any(|w| {
-            matches!(
-                w.as_str(),
-                "TRANSACTION"
-                    | "CHARACTERISTICS"
-                    | "READ_ONLY"
-                    | "TRANSACTION_READ_ONLY"
-                    | "DEFAULT_TRANSACTION_READ_ONLY"
-                    | "TX_READ_ONLY"
-                    | "AUTOCOMMIT"
-                    | "IMPLICIT_TRANSACTIONS"
-                    | "XACT_ABORT"
-                    | "QUERY_ONLY"
-            )
-        });
-        if touches_tx {
-            r.need(&[P::Transactions]);
-        } else if first == "IDENTITY_INSERT" {
-            r.need(&[P::Insert]);
-        } else if engine == McpEngine::DuckDb {
-            r.need(&[P::ServerConfig]);
-        } else {
-            r.need(&[P::ReadData]);
         }
     }
 
@@ -888,6 +1020,11 @@ impl<'a> Statement<'a, '_> {
 
     fn exec(&mut self, i: usize) {
         let j = i + 1;
+        // EXECUTE AS LOGIN / USER: impersonation.
+        if self.w(j) == "AS" {
+            self.req.need(&[P::Security]);
+            return;
+        }
         if self.punct(j, "(")
             || self
                 .tokens
@@ -986,6 +1123,90 @@ enum Scan {
 /// built-in.
 const SYSTEM_SCHEMAS: &[&str] = &["PG_CATALOG", "SYS", "MAIN", "SYSIBM"];
 
+/// DuckDB: whether a quoted name is a path a replacement scan reads as a file.
+fn looks_like_a_file(name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        ".csv", ".tsv", ".txt", ".parquet", ".json", ".jsonl", ".ndjson", ".gz", ".zst", ".xlsx",
+        ".arrow", ".avro", ".db", ".sqlite", ".duckdb", ".bz2", ".xz",
+    ];
+    let lower = name.to_ascii_lowercase();
+    lower.contains('/')
+        || lower.contains('\\')
+        || lower.contains("://")
+        || EXTENSIONS.iter().any(|e| lower.ends_with(e))
+}
+
+/// Oracle: reserved words and clause keywords, never a function name. Sorted for binary search.
+const ORACLE_KEYWORDS: &[&str] = &[
+    "ALL",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "CONNECT",
+    "CROSS",
+    "CURRENT",
+    "DESC",
+    "DISTINCT",
+    "DUAL",
+    "ELSE",
+    "END",
+    "ESCAPE",
+    "EXISTS",
+    "FETCH",
+    "FIRST",
+    "FOR",
+    "FROM",
+    "FULL",
+    "GROUP",
+    "HAVING",
+    "IN",
+    "INNER",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "JOIN",
+    "LEFT",
+    "LIKE",
+    "MINUS",
+    "NEXT",
+    "NOCYCLE",
+    "NOT",
+    "NULL",
+    "NULLS",
+    "OF",
+    "OFFSET",
+    "ON",
+    "ONLY",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OVER",
+    "PARTITION",
+    "PRIOR",
+    "RIGHT",
+    "ROW",
+    "ROWNUM",
+    "ROWS",
+    "SELECT",
+    "SET",
+    "START",
+    "SYSDATE",
+    "SYSTIMESTAMP",
+    "THEN",
+    "TIES",
+    "UNION",
+    "UPDATE",
+    "USING",
+    "VALUES",
+    "WHEN",
+    "WHERE",
+    "WITH",
+];
+
 /// DuckDB: words that end a FROM list (a string literal after them is not a file scan).
 const FROM_LIST_ENDS: &[&str] = &[
     "WHERE",
@@ -1006,61 +1227,6 @@ const FROM_LIST_ENDS: &[&str] = &[
     "SET",
     "VALUES",
 ];
-
-enum Special {
-    Dynamic,
-    Needs(&'static [P]),
-}
-
-fn special_function(engine: McpEngine, bare: &str, full: &str) -> Option<Special> {
-    use Special::*;
-    let s = match bare {
-        "PG_TERMINATE_BACKEND" | "PG_CANCEL_BACKEND" => {
-            Needs(&[P::Sessions, P::PgTerminateBackend])
-        }
-        "NEXTVAL" | "SETVAL" => Needs(&[P::Update]),
-        "DBLINK" | "DBLINK_EXEC" | "DBLINK_SEND_QUERY" | "QUERY_TO_XML" | "QUERY"
-        | "QUERY_TABLE" | "OPENQUERY" | "LOAD_EXTENSION" => Dynamic,
-        "PG_RELOAD_CONF"
-        | "SET_CONFIG"
-        | "PG_ROTATE_LOGFILE"
-        | "PG_SWITCH_WAL"
-        | "PG_PROMOTE"
-        | "PG_CREATE_RESTORE_POINT"
-        | "PG_CREATE_LOGICAL_REPLICATION_SLOT"
-        | "PG_CREATE_PHYSICAL_REPLICATION_SLOT"
-        | "PG_DROP_REPLICATION_SLOT" => Needs(&[P::ServerConfig]),
-        "PG_READ_FILE"
-        | "PG_READ_BINARY_FILE"
-        | "PG_LS_DIR"
-        | "PG_STAT_FILE"
-        | "LO_IMPORT"
-        | "LO_EXPORT"
-        | "LOAD_FILE"
-        | "READFILE"
-        | "WRITEFILE"
-        | "OPENROWSET"
-        | "OPENDATASOURCE" => Needs(&[P::Files]),
-        "READ_CSV" | "READ_CSV_AUTO" | "READ_PARQUET" | "PARQUET_SCAN" | "READ_JSON"
-        | "READ_JSON_AUTO" | "READ_NDJSON" | "READ_TEXT" | "READ_BLOB" | "GLOB" | "SNIFF_CSV"
-            if engine == McpEngine::DuckDb =>
-        {
-            Needs(&[P::Files])
-        }
-        "PG_ADVISORY_LOCK" | "PG_ADVISORY_XACT_LOCK" | "PG_TRY_ADVISORY_LOCK" | "GET_LOCK" => {
-            Needs(&[P::Transactions])
-        }
-        _ if full.starts_with("DBMS_SQL.")
-            || full.starts_with("SYS.DBMS_SQL.")
-            || full.starts_with("DBMS_SCHEDULER.")
-            || full.starts_with("UTL_FILE.") =>
-        {
-            Dynamic
-        }
-        _ => return None,
-    };
-    Some(s)
-}
 
 const DBCC_READS: &[&str] = &[
     "CHECKDB",

@@ -200,9 +200,9 @@ impl FindReplace {
 /// can be bounded by memory as well as by depth.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Memento {
-    new_rows: usize,
-    changes: HashMap<usize, BTreeMap<usize, Value>>,
-    deleted: HashSet<usize>,
+    pub(crate) new_rows: usize,
+    pub(crate) changes: HashMap<usize, BTreeMap<usize, Value>>,
+    pub(crate) deleted: HashSet<usize>,
     weight: usize,
 }
 
@@ -252,9 +252,9 @@ impl History {
 /// of the rows it was taken from, so a result replaced meanwhile is noticed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CellTarget {
-    row: usize,
-    column: usize,
-    generation: u64,
+    pub(crate) row: usize,
+    pub(crate) column: usize,
+    pub(crate) generation: u64,
 }
 
 /// "Choose key…": the table to edit and the columns that identify its rows.
@@ -347,9 +347,9 @@ pub struct GridTools {
     pub column_search: String,
     pub choose_key: Option<ChooseKey>,
     pub advanced_copy: Option<DelimitedOptions>,
-    file_dialog: Option<(PendingDialog, CellTarget, bool)>,
+    pub(crate) file_dialog: Option<(PendingDialog, CellTarget, bool)>,
     /// "Load from file" reading in the background: the bytes go to the target cell.
-    file_load: Option<(Pending<Vec<u8>>, CellTarget)>,
+    pub(crate) file_load: Option<(Pending<Vec<u8>>, CellTarget)>,
     /// "Save to file" writing in the background.
     file_save: Option<Pending<std::path::PathBuf>>,
     /// The WHERE preview of the column filter, formatted again only when the filter changes.
@@ -490,12 +490,61 @@ pub fn top_values(grid: &ResultGrid, column: usize) -> Vec<(Value, usize)> {
     all
 }
 
-/// Parses tab-separated text (what spreadsheets put on the clipboard) into rows of cells.
+/// Parses tab-separated text (what spreadsheets put on the clipboard) into rows of cells. A
+/// cell starting with `"` is quoted, as spreadsheets write a cell holding a tab, a line break or
+/// a quote: it runs to the closing quote, `""` standing for one `"`. Empty lines are skipped.
 pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
-    text.lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| l.split('\t').map(|c| c.to_string()).collect())
-        .collect()
+    let mut rows = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut chars = text.chars().peekable();
+    let mut at_cell_start = true;
+    let mut quoted = false;
+    let end_row = |row: &mut Vec<String>, cell: &mut String, rows: &mut Vec<Vec<String>>| {
+        row.push(std::mem::take(cell));
+        let done = std::mem::take(row);
+        if !(done.len() == 1 && done[0].is_empty()) {
+            rows.push(done);
+        }
+    };
+    while let Some(ch) = chars.next() {
+        if quoted {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cell.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cell.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '"' if at_cell_start => {
+                quoted = true;
+                at_cell_start = false;
+            }
+            '\t' => {
+                row.push(std::mem::take(&mut cell));
+                at_cell_start = true;
+            }
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\n' | '\r' => {
+                end_row(&mut row, &mut cell, &mut rows);
+                at_cell_start = true;
+            }
+            _ => {
+                cell.push(ch);
+                at_cell_start = false;
+            }
+        }
+    }
+    if !row.is_empty() || !cell.is_empty() {
+        end_row(&mut row, &mut cell, &mut rows);
+    }
+    rows
 }
 
 impl ResultGrid {
@@ -566,7 +615,7 @@ impl ResultGrid {
         self.applied_text = None;
     }
 
-    fn snapshot(&self) -> Memento {
+    pub(crate) fn snapshot(&self) -> Memento {
         Memento {
             new_rows: self.new_rows,
             changes: self.changes.clone(),
@@ -576,6 +625,9 @@ impl ResultGrid {
     }
 
     pub fn undo(&mut self) {
+        if !self.accepts_edits() {
+            return;
+        }
         if let Some(m) = self.tools.history.pop_undo() {
             let now = self.snapshot();
             self.tools.history.redo.push(now);
@@ -584,6 +636,9 @@ impl ResultGrid {
     }
 
     pub fn redo(&mut self) {
+        if !self.accepts_edits() {
+            return;
+        }
         if let Some(m) = self.tools.history.redo.pop() {
             let now = self.snapshot();
             self.tools.history.push_undo(now);
@@ -614,7 +669,9 @@ impl ResultGrid {
     /// Reverts the selected cells (or rows) to what was read.
     pub fn revert_selection(&mut self) {
         let Some(sel) = self.selection else { return };
-        self.checkpoint();
+        if !self.begin_edit() {
+            return;
+        }
         let visible = self.visible_columns();
         let (c0, c1) = sel.cols_range(visible.len());
         for row in self.selected_view_rows() {
@@ -754,10 +811,9 @@ impl ResultGrid {
     /// Copies the selected rows into new rows (keys left empty so the engine gives new ones).
     pub fn duplicate_selected(&mut self) {
         let rows = self.selected_view_rows();
-        if rows.is_empty() {
+        if rows.is_empty() || !self.begin_edit() {
             return;
         }
-        self.checkpoint();
         let writable = self.result.identity.writable_ordinals.clone();
         for row in rows {
             let values: Vec<Value> = (0..self.result.columns.len())
@@ -777,10 +833,9 @@ impl ResultGrid {
     /// writable columns.
     pub fn paste_rows(&mut self, text: &str) -> usize {
         let rows = parse_tsv(text);
-        if rows.is_empty() {
+        if rows.is_empty() || !self.begin_edit() {
             return 0;
         }
-        self.checkpoint();
         let writable: Vec<usize> = self
             .visible_columns()
             .iter()
@@ -809,10 +864,9 @@ impl ResultGrid {
                 self.result.identity.writable_ordinals.contains(c) && !self.deleted.contains(r)
             })
             .collect();
-        if cells.is_empty() {
+        if cells.is_empty() || !self.begin_edit() {
             return;
         }
-        self.checkpoint();
         for (r, c) in cells {
             self.set_value(r, c, value.clone());
         }
@@ -928,13 +982,9 @@ impl ResultGrid {
                         .button(format!("{}  {}", icons::PLUS, t("Filter_AddCondition")))
                         .clicked()
                     {
-                        self.tools.filter.conditions.push(Condition {
-                            column: 0,
-                            operator: Operator::Eq,
-                            value: String::new(),
-                            value2: String::new(),
-                            enabled: true,
-                        });
+                        // On the first column shown; it filters once a value is typed.
+                        let first = self.visible_columns().first().copied().unwrap_or(0);
+                        self.add_condition(first, Operator::Eq, String::new());
                     }
                     changed |= ui
                         .radio_value(&mut self.tools.filter.any, false, t("Filter_All"))
@@ -951,11 +1001,7 @@ impl ResultGrid {
                     let key = self.table_key();
                     ui.menu_button(t("Filter_Saved"), |ui| {
                         // Read only while the menu is open, not on every frame.
-                        let saved = prefs::snapshot()
-                            .filters
-                            .get(&key)
-                            .cloned()
-                            .unwrap_or_default();
+                        let saved = prefs::get().filters.get(&key).cloned().unwrap_or_default();
                         if saved.is_empty() {
                             ui.label(t("Filter_NoneSaved"));
                         }
@@ -1141,7 +1187,10 @@ impl ResultGrid {
                     self.tools.order = (0..n).collect();
                 }
                 let needle = self.tools.column_search.to_lowercase();
-                let mut swap: Option<(usize, usize)> = None;
+                let mut moves: Option<(usize, i32)> = None;
+                // Moves go through `move_column` (the header menu's rule): a column swaps with
+                // the next one shown, so a hidden one cannot be moved and is never jumped.
+                let visible = self.visible_columns();
                 egui::ScrollArea::vertical()
                     .id_salt((self.id, "colmgr"))
                     .show(ui, |ui| {
@@ -1169,19 +1218,24 @@ impl ResultGrid {
                                         .size(11.0)
                                         .color(p.muted),
                                 );
+                                let at = visible.iter().position(|x| *x == c);
                                 if ui
-                                    .add(IconButton::new(ph::ARROW_UP, t("Columns_MoveUp")))
+                                    .add(
+                                        IconButton::new(ph::ARROW_UP, t("Columns_MoveUp"))
+                                            .enabled(at.is_some_and(|a| a > 0)),
+                                    )
                                     .clicked()
-                                    && pos > 0
                                 {
-                                    swap = Some((pos, pos - 1));
+                                    moves = Some((c, -1));
                                 }
                                 if ui
-                                    .add(IconButton::new(ph::ARROW_DOWN, t("Columns_MoveDown")))
+                                    .add(
+                                        IconButton::new(ph::ARROW_DOWN, t("Columns_MoveDown"))
+                                            .enabled(at.is_some_and(|a| a + 1 < visible.len())),
+                                    )
                                     .clicked()
-                                    && pos + 1 < n
                                 {
-                                    swap = Some((pos, pos + 1));
+                                    moves = Some((c, 1));
                                 }
                                 let pinned = self.tools.pinned.contains(&c);
                                 if ui
@@ -1199,8 +1253,8 @@ impl ResultGrid {
                             });
                         }
                     });
-                if let Some((a, b)) = swap {
-                    self.tools.order.swap(a, b);
+                if let Some((c, d)) = moves {
+                    self.move_column(c, d);
                     self.table_generation += 1;
                 }
                 if ui.button(t("Columns_ShowAll")).clicked() {
@@ -1482,7 +1536,9 @@ impl ResultGrid {
             self.tools.message = Some(t("Grid_NothingToReplace").to_string());
             return;
         }
-        self.checkpoint();
+        if !self.begin_edit() {
+            return;
+        }
         let count = targets.len();
         for (r, c) in targets {
             if let Some(text) = self.replace_text(self.value(r, c)) {
@@ -1498,7 +1554,7 @@ impl ResultGrid {
 
     pub fn find_bar(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
-        let editable = self.is_editable() && !self.applying;
+        let editable = self.accepts_edits();
         widgets::toolbar(ui, |ui| {
             let r = widgets::name_field(
                 ui.add(
@@ -2165,7 +2221,10 @@ impl ResultGrid {
                 }
             }
         }
+        // A file read that lands while an Apply runs waits for it to end (its target is moved
+        // onto the row's new id by `mark_applied`): it is never folded into the applied rows.
         if let Some((reading, target)) = &self.tools.file_load
+            && !self.applying
             && let Some(outcome) = reading.poll()
         {
             let target = *target;
@@ -2180,8 +2239,9 @@ impl ResultGrid {
                 } else {
                     Value::Text(String::from_utf8_lossy(&bytes).into_owned())
                 };
-                self.checkpoint();
-                self.set_value(row, c, value);
+                if self.begin_edit() {
+                    self.set_value(row, c, value);
+                }
             }
         }
         if let Some(outcome) = crate::tasks::take_finished(&mut self.tools.file_save)
@@ -2239,7 +2299,9 @@ impl ResultGrid {
                 Err(_) => found.failed = true,
             }
         }
+        // Pasted rows wait for a running Apply to end, like a file read.
         if let Some((pending, purpose)) = &self.tools.clipboard_read
+            && !(self.applying && matches!(purpose, ClipboardUse::PasteRows))
             && let Some(outcome) = pending.poll()
         {
             let purpose = *purpose;
@@ -2924,14 +2986,24 @@ impl ResultGrid {
         // Charted as the user sees the rows: pending edits in, internal columns out. The rows
         // are projected again only when the view was rebuilt.
         let chart = self.tools.chart.take();
-        let project = || {
+        // Only the charted columns of each row are copied.
+        let project = |needed: &dyn Fn(usize) -> Vec<usize>| {
             let shown = self.result.shown_ordinals();
+            let columns = gogosql_abstractions::project_shown(&self.result.columns, &[]).0;
+            let ordinals: Vec<usize> = needed(columns.len())
+                .into_iter()
+                .map(|c| shown[c])
+                .collect();
             let rows: Vec<Vec<Value>> = self
                 .view
                 .iter()
-                .map(|r| shown.iter().map(|&c| self.value(*r, c).clone()).collect())
+                .map(|r| {
+                    ordinals
+                        .iter()
+                        .map(|&c| self.value(*r, c).clone())
+                        .collect()
+                })
                 .collect();
-            let columns = gogosql_abstractions::project_shown(&self.result.columns, &[]).0;
             (columns, rows)
         };
         let mut state = match chart {
@@ -3289,6 +3361,16 @@ mod tests {
         );
         assert_eq!(as_expression(&expression("now()")), Some("now()"));
         assert_eq!(sniff_extension(&[0x89, b'P', b'N', b'G']), "png");
+    }
+
+    #[test]
+    fn pasted_quoted_cells_keep_tabs_line_breaks_and_quotes() {
+        assert_eq!(
+            parse_tsv("\"a\nb\"\tc\r\n\"say \"\"hi\"\"\"\t\"x\ty\"\n\nlast"),
+            vec![vec!["a\nb", "c"], vec!["say \"hi\"", "x\ty"], vec!["last"],]
+        );
+        // A quote inside an unquoted cell is kept as it is.
+        assert_eq!(parse_tsv("5\" pipe\tz"), vec![vec!["5\" pipe", "z"]]);
     }
 
     #[test]

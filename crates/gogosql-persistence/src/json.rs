@@ -19,21 +19,21 @@ use serde_json::{Map, Value};
 /// the file again; when it is readable by then, what it holds is set aside before the new state
 /// is written, so neither is lost; when it is still unreadable the save is refused with
 /// `GGS-STORE-0002`.
-pub(crate) struct JsonFile {
+pub struct JsonFile {
     path: PathBuf,
     /// Serializes this value's loads and saves; holds why the last read failed, if it did.
     unread: Mutex<Option<String>>,
 }
 
 impl JsonFile {
-    pub(crate) fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf) -> Self {
         Self {
             path,
             unread: Mutex::new(None),
         }
     }
 
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
@@ -83,7 +83,7 @@ impl JsonFile {
     }
 
     /// [`Self::try_load_with`] for a plain JSON document.
-    pub(crate) fn try_load<T: DeserializeOwned>(&self) -> GgsResult<Option<T>> {
+    pub fn try_load<T: DeserializeOwned>(&self) -> GgsResult<Option<T>> {
         self.try_load_with(|bytes| serde_json::from_slice::<Option<T>>(bytes))
             .map(Option::flatten)
     }
@@ -121,7 +121,7 @@ impl JsonFile {
     }
 
     /// [`Self::write_with`] for bytes already built.
-    pub(crate) fn write(&self, bytes: &[u8]) -> GgsResult<()> {
+    pub fn write(&self, bytes: &[u8]) -> GgsResult<()> {
         self.write_with(|out| out.write_all(bytes))
     }
 

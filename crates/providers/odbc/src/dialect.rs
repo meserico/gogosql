@@ -39,13 +39,10 @@ impl OdbcDialect {
         let quote = quote
             .filter(|c| !c.is_whitespace() && *c != '\0')
             .unwrap_or('"');
-        // A backtick or bracket quote makes those names: the splitter must not read a `;` or
-        // `--` inside one as the end of a statement or a comment.
-        let splitter = SplitterOptions {
-            supports_backtick_identifiers: quote == '`',
-            supports_bracket_identifiers: quote == '[',
-            ..SplitterOptions::ansi()
-        };
+        // The lexical rules of the engine the driver names; for an unknown one, ANSI with the
+        // driver's quote (a backtick or bracket quote makes those names), read every way by the
+        // fail-closed checks.
+        let splitter = SplitterOptions::for_dbms(dbms_name, quote);
         OdbcDialect {
             splitter,
             ddl: OdbcDdlGenerator,

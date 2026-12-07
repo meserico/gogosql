@@ -2,6 +2,7 @@
 //! selections and code folding. The logic is pure and tested on strings ([`cursors`], [`edit`],
 //! [`folding`], [`history`]); [`widget`] draws it and turns input into edits.
 
+mod a11y;
 pub mod cursors;
 pub mod edit;
 pub mod folding;

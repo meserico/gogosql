@@ -114,9 +114,11 @@ impl AssistantTool {
                     if self.task == Some(Task::WriteSql)
                         && state.settings.ext.ai.auto_run_reads
                         && let Some(sql) = &self.sql
-                        && is_read(sql)
+                        && let Some(found) =
+                            state.active_session.and_then(|id| state.find_session(id))
+                        && is_read(&found, sql)
                     {
-                        let session = state.active_session.and_then(|id| state.find_session(id));
+                        let session = Some(found);
                         state.send(AppCommand::NewQuery(EditorRequest {
                             session,
                             sql: Some(sql.clone()),
@@ -208,9 +210,16 @@ impl AssistantTool {
     }
 }
 
-/// Only a single statement that only reads may run without the user pressing Run.
-fn is_read(sql: &str) -> bool {
-    use gogosql_sql::classifier::{classify, is_read_only_safe};
-    let statements: Vec<&str> = sql.split(';').filter(|s| !s.trim().is_empty()).collect();
-    statements.len() == 1 && is_read_only_safe(statements[0], classify(statements[0], None), None)
+/// Only a single statement that only reads may run without the user pressing Run: split and
+/// checked with the session's own dialect, by the rule read-only connections use.
+fn is_read(session: &gogosql_data::Session, sql: &str) -> bool {
+    let dialect = session.dialect();
+    let engine = gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str());
+    let statements = dialect.split(sql);
+    statements.len() == 1
+        && gogosql_sql::classifier::is_read_only_safe(
+            &statements[0].text,
+            engine,
+            dialect.splitter_options(),
+        )
 }

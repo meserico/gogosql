@@ -4,9 +4,7 @@
 //! is the standard behaviour written once in [`Dialect`].
 
 use crate::ddl::PostgreSqlDdlGenerator;
-use gogosql_abstractions::{
-    InferredColumnType, Interval, ProviderId, RoutineBodyRule, SplitterOptions,
-};
+use gogosql_abstractions::{InferredColumnType, Interval, ProviderId, SplitterOptions};
 use gogosql_sql::dialect::hex_upper;
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::{Arc, LazyLock};
@@ -26,18 +24,7 @@ static INSTANCE: LazyLock<Arc<PostgreSqlDialect>> =
 impl PostgreSqlDialect {
     fn new() -> Self {
         Self {
-            options: SplitterOptions {
-                // Dollar quoting is what makes PL/pgSQL bodies splittable at all: without it,
-                // every semicolon inside a function body would be mistaken for a terminator.
-                supports_dollar_quoting: true,
-                // A backslash is an ordinary character in a PostgreSQL literal unless it is
-                // written as E'...', which is the only place it escapes.
-                supports_escape_string_prefix: true,
-                supports_nested_block_comments: true,
-                // A $$ body needs nothing; a SQL-standard BEGIN ATOMIC … END body does.
-                routine_bodies: RoutineBodyRule::BeginEnd,
-                ..SplitterOptions::ansi()
-            },
+            options: SplitterOptions::postgresql(),
             ddl: PostgreSqlDdlGenerator::new(),
         }
     }

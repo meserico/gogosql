@@ -3,8 +3,9 @@
 //! Decides what a statement does from its words, never from what the driver returned, and
 //! whether it may run on a read-only connection.
 
-use crate::tokenizer::{Token, TokenKind, tokenize, tokenize_checked};
-use gogosql_abstractions::{SplitterOptions, StatementKind};
+use crate::mcp_guard::McpEngine;
+use crate::tokenizer::{Token, TokenKind, tokenize};
+use gogosql_abstractions::{McpPower, SplitterOptions, StatementKind};
 
 const QUERY_KEYWORDS: &[&str] = &[
     "SELECT", "WITH", "VALUES", "TABLE", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "PRAGMA",
@@ -27,64 +28,6 @@ const TRANSACTION_KEYWORDS: &[&str] = &[
     "RELEASE",
     "START",
     "END",
-];
-
-const WRITING_WORDS: &[&str] = &[
-    "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "COPY", "CREATE", "ALTER", "DROP",
-    "TRUNCATE", "GRANT", "REVOKE", "EXEC", "EXECUTE", "CALL", "INTO", "ATTACH", "DETACH", "VACUUM",
-    "REINDEX",
-];
-
-/// Functions that change data or the server when merely selected: `SELECT nextval('s')` advances
-/// a sequence, `SELECT dblink_exec(...)` runs a write elsewhere, `SELECT pg_terminate_backend(n)`
-/// kills a session. Called (followed by a bracket) anywhere, they make a statement unsafe on a
-/// read-only connection. Matched on the bare name, so a schema-qualified call is caught too.
-const WRITING_FUNCTIONS: &[&str] = &[
-    "NEXTVAL",
-    "SETVAL",
-    "DBLINK_EXEC",
-    "DBLINK",
-    "DBLINK_SEND_QUERY",
-    "PG_TERMINATE_BACKEND",
-    "PG_CANCEL_BACKEND",
-    "PG_RELOAD_CONF",
-    "PG_ROTATE_LOGFILE",
-    "PG_SWITCH_WAL",
-    "PG_CREATE_RESTORE_POINT",
-    "PG_PROMOTE",
-    "PG_ADVISORY_LOCK",
-    "PG_ADVISORY_XACT_LOCK",
-    "PG_TRY_ADVISORY_LOCK",
-    "PG_CREATE_LOGICAL_REPLICATION_SLOT",
-    "PG_CREATE_PHYSICAL_REPLICATION_SLOT",
-    "PG_DROP_REPLICATION_SLOT",
-    "PG_LOGICAL_SLOT_GET_CHANGES",
-    "PG_REPLICATION_ORIGIN_CREATE",
-    "PG_REPLICATION_ORIGIN_DROP",
-    "PG_FILE_WRITE",
-    "PG_FILE_UNLINK",
-    "PG_FILE_RENAME",
-    "LO_IMPORT",
-    "LO_EXPORT",
-    "LO_UNLINK",
-    "LO_CREATE",
-    "LO_FROM_BYTEA",
-    "LO_PUT",
-    "LOWRITE",
-    "SET_CONFIG",
-    "QUERY_TO_XML",
-    "TXID_CURRENT",
-    "PG_CURRENT_XACT_ID",
-    "GET_LOCK",
-    "RELEASE_LOCK",
-    "RELEASE_ALL_LOCKS",
-    "SYS_EXEC",
-    "SYS_EVAL",
-    "LOAD_EXTENSION",
-    "WRITEFILE",
-    "OPENQUERY",
-    "OPENROWSET",
-    "OPENDATASOURCE",
 ];
 
 fn contains_ci(set: &[&str], word: &str) -> bool {
@@ -116,121 +59,31 @@ pub fn classify(statement: &str, options: Option<&SplitterOptions>) -> Statement
     }
 }
 
-/// Whether a statement may run on a read-only connection.
+/// Whether a statement (or a batch) may run on a read-only connection on `engine`.
 ///
-/// Fail closed on the lexing: a statement with an unterminated string, comment or quote is
-/// refused, and where a session setting can change how the server reads quotes (see
-/// [`crate::lexer::readings`]) the text is split and checked under every reading.
-pub fn is_read_only_safe(
-    statement: &str,
-    kind: StatementKind,
-    options: Option<&SplitterOptions>,
-) -> bool {
-    let Some(options) = options else {
-        return tokenize_checked(statement, None).1 && reading_is_safe(statement, kind, None);
-    };
-    let readings = crate::lexer::readings(options);
-    if readings.len() == 1 {
-        return tokenize_checked(statement, Some(options)).1
-            && reading_is_safe(statement, kind, Some(options));
-    }
-    readings.iter().all(|reading| {
-        tokenize_checked(statement, Some(reading)).1
-            && crate::splitter::split(statement, reading)
-                .iter()
-                .all(|s| reading_is_safe(&s.text, s.kind, Some(reading)))
-    })
-}
-
-fn reading_is_safe(
-    statement: &str,
-    kind: StatementKind,
-    options: Option<&SplitterOptions>,
-) -> bool {
-    let keyword = leading_keyword(statement);
-    let tokens = significant_tokens(statement, options);
-
-    // Whatever the statement starts with. T-SQL needs no semicolons, so "SET NOCOUNT ON
-    // DELETE …", "USE prod DROP TABLE …" and "BEGIN DELETE … END" are each one statement whose
-    // first word says nothing about what it does.
-    if writes_anywhere(&tokens) || lifts_read_only(statement) {
-        return false;
-    }
-
-    match kind {
-        // A PRAGMA reads only when the shared rule knows it as a read (fail closed).
-        StatementKind::Query => {
-            keyword != "PRAGMA"
-                || tokens
-                    .iter()
-                    .position(|t| {
-                        t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("PRAGMA")
-                    })
-                    .is_some_and(|at| crate::pragma::is_read(&tokens, at))
-        }
-        // BEGIN READ WRITE and START TRANSACTION READ WRITE override a session's read-only
-        // default on PostgreSQL and MySQL.
-        StatementKind::TransactionControl => !tokens
-            .iter()
-            .any(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("WRITE")),
-        _ => {
-            if keyword == "USE" || keyword == "SHOW" {
-                return true;
-            }
-            // A SET is allowed unless it touches the transaction mode, which is exactly the
-            // switch that turns the engine's read-only enforcement off.
-            keyword == "SET" && !touches_transaction_mode(statement)
-        }
-    }
+/// One rule with the MCP guard: the text is classified by [`crate::mcp_guard::classify`], which
+/// reads every statement of it (a T-SQL batch needs no separator) under every lexical reading
+/// the server could make and refuses what it cannot read for certain. It may run only when
+/// nothing needs a writing power (transaction statements aside), nothing runs a procedure or
+/// SQL from a string, every `SET` is a harmless session setting and nothing could lift the
+/// session's read-only mode. Row locks are allowed: the engines that enforce read-only refuse
+/// them themselves.
+pub fn is_read_only_safe(statement: &str, engine: McpEngine, options: &SplitterOptions) -> bool {
+    let req = crate::mcp_guard::classify(statement, engine, options);
+    let mut powers = req.powers;
+    powers.set(McpPower::Transactions, false);
+    req.unrecognised.is_none()
+        && !req.procedure
+        && !req.dynamic
+        && req.bare_calls.is_empty()
+        && !req.outside_read_only
+        && !powers.can_write()
+        && !lifts_read_only(statement)
 }
 
 /// The first keyword, upper case.
 pub fn leading_keyword(statement: &str) -> String {
     read_leading_keyword(statement).to_uppercase()
-}
-
-fn significant_tokens<'a>(text: &'a str, options: Option<&SplitterOptions>) -> Vec<Token<'a>> {
-    tokenize(text, options)
-        .into_iter()
-        .filter(Token::is_significant)
-        .collect()
-}
-
-fn writes_anywhere(tokens: &[Token<'_>]) -> bool {
-    for (index, token) in tokens.iter().enumerate() {
-        // A call read by its unquoted name, as the MCP guard reads it: `"dblink_exec"(…)`
-        // and `` `release_lock`(…) `` are the same functions.
-        if crate::callee::call_at(tokens, index)
-            .is_some_and(|call| contains_ci(WRITING_FUNCTIONS, call.bare()))
-        {
-            return true;
-        }
-        if token.kind != TokenKind::Word || !contains_ci(WRITING_WORDS, token.text) {
-            continue;
-        }
-        let word = token.text.to_ascii_uppercase();
-        let before = match index.checked_sub(1).map(|i| &tokens[i]) {
-            Some(t) if t.kind == TokenKind::Word => t.text.to_ascii_uppercase(),
-            _ => String::new(),
-        };
-
-        // Reads that happen to contain a writing word: SHOW CREATE TABLE, and the locking reads
-        // SELECT … FOR UPDATE and FOR NO KEY UPDATE.
-        if (word == "CREATE" && before == "SHOW")
-            || (word == "UPDATE" && (before == "FOR" || before == "KEY"))
-        {
-            continue;
-        }
-
-        // A word followed by a bracket is a function — REPLACE(a, b, c) — except the ones that
-        // run what is inside: EXEC('DROP TABLE t') executes the string.
-        let is_call = tokens.get(index + 1).is_some_and(|t| t.text == "(")
-            && !matches!(word.as_str(), "EXEC" | "EXECUTE" | "CALL");
-        if !is_call {
-            return true;
-        }
-    }
-    false
 }
 
 /// Whether a statement would lift the read-only guard a read-only connection relies on, on any
@@ -252,13 +105,6 @@ pub fn lifts_read_only(sql: &str) -> bool {
     })
 }
 
-fn touches_transaction_mode(text: &str) -> bool {
-    let upper = text.to_ascii_uppercase();
-    ["TRANSACTION", "CHARACTERISTICS", "READ_ONLY", "READONLY"]
-        .iter()
-        .any(|w| upper.contains(w))
-}
-
 fn classify_by_top_level(
     text: &str,
     keyword: &str,
@@ -266,7 +112,10 @@ fn classify_by_top_level(
 ) -> StatementKind {
     let mut depth = 0usize;
     let is_with = keyword.eq_ignore_ascii_case("WITH");
-    let tokens = significant_tokens(text, options);
+    let tokens: Vec<Token> = tokenize(text, options)
+        .into_iter()
+        .filter(Token::is_significant)
+        .collect();
 
     for (index, token) in tokens.iter().enumerate() {
         if token.kind == TokenKind::Punctuation {
@@ -277,14 +126,27 @@ fn classify_by_top_level(
             }
             continue;
         }
-        if token.kind != TokenKind::Word || depth != 0 {
+        if token.kind != TokenKind::Word {
             continue;
         }
 
-        // REPLACE(name, 'a', 'b') in a CTE's main SELECT is a function, not a REPLACE INTO.
+        // A data-modifying CTE writes wherever it stands, at any depth: `WITH d AS (DELETE …
+        // RETURNING *) SELECT …`. REPLACE(name, 'a', 'b') is a function, and FOR UPDATE / FOR
+        // NO KEY UPDATE are locking clauses, not writes.
         let is_call = tokens.get(index + 1).is_some_and(|t| t.text == "(");
-        if is_with && !is_call && contains_ci(DATA_MODIFICATION_KEYWORDS, token.text) {
+        let before = index
+            .checked_sub(1)
+            .map_or("", |k| tokens[k].text)
+            .to_ascii_uppercase();
+        if is_with
+            && !is_call
+            && !matches!(before.as_str(), "FOR" | "KEY" | "ON")
+            && contains_ci(DATA_MODIFICATION_KEYWORDS, token.text)
+        {
             return StatementKind::DataModification;
+        }
+        if depth != 0 {
+            continue;
         }
 
         // SELECT ... INTO creates a table on PostgreSQL and SQL Server and writes a file or a
@@ -340,8 +202,12 @@ mod tests {
         classify(sql, None)
     }
 
+    fn safe_on(engine: McpEngine, options: &SplitterOptions, sql: &str) -> bool {
+        is_read_only_safe(sql, engine, options)
+    }
+
     fn safe(sql: &str) -> bool {
-        is_read_only_safe(sql, kind(sql), None)
+        safe_on(McpEngine::PostgreSql, &SplitterOptions::postgresql(), sql)
     }
 
     #[test]
@@ -367,6 +233,20 @@ mod tests {
         );
         assert_eq!(
             kind("WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x"),
+            DataModification
+        );
+        assert_eq!(
+            kind(
+                "WITH a AS (WITH b AS (UPDATE t SET x = 1 RETURNING *) SELECT * FROM b) SELECT * FROM a"
+            ),
+            DataModification
+        );
+        assert_eq!(
+            kind("WITH x AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x"),
+            DataModification
+        );
+        assert_eq!(
+            kind("WITH x AS (SELECT * FROM t FOR UPDATE) SELECT * FROM x"),
             Query
         );
     }
@@ -444,58 +324,71 @@ mod tests {
     #[test]
     fn read_only_follows_dialect_rules() {
         // A dollar-quoted body is a literal, so its words do not count.
-        let pg = SplitterOptions {
-            supports_dollar_quoting: true,
-            ..SplitterOptions::default()
-        };
         let sql = "SELECT $$ DROP TABLE t $$";
-        assert!(is_read_only_safe(sql, classify(sql, Some(&pg)), Some(&pg)));
-        assert!(!is_read_only_safe(sql, classify(sql, None), None));
+        assert!(safe(sql));
+        assert!(!safe_on(McpEngine::Other, &SplitterOptions::ansi(), sql));
     }
 
     #[test]
     fn read_only_lexes_mysql_and_oracle_as_their_servers() {
-        let mysql = SplitterOptions {
-            supports_backtick_identifiers: true,
-            supports_backslash_escapes: true,
-            supports_hash_line_comments: true,
-            dash_comment_needs_space: true,
-            supports_executable_comments: true,
-            double_quote_is_string: true,
-            backslash_depends_on_session: true,
-            double_quote_depends_on_session: true,
-            ..SplitterOptions::ansi()
-        };
-        let oracle = SplitterOptions {
-            supports_q_quotes: true,
-            supports_plsql_blocks: true,
-            ..SplitterOptions::ansi()
-        };
-        let all_safe = |sql: &str, options: &SplitterOptions| {
-            crate::splitter::split(sql, options)
-                .iter()
-                .all(|s| is_read_only_safe(&s.text, s.kind, Some(options)))
-                && is_read_only_safe(sql, classify(sql, Some(options)), Some(options))
-        };
+        let mysql = SplitterOptions::mysql(true);
+        let oracle = SplitterOptions::oracle();
+        let my = |sql: &str| safe_on(McpEngine::MySql, &mysql, sql);
+        let ora = |sql: &str| safe_on(McpEngine::Oracle, &oracle, sql);
         for sql in [
             "SELECT 5--1; DROP TABLE t",
             "SELECT 1 /*!; DROP DATABASE prod */",
             "SELECT 1 /*!50100 ; DROP DATABASE prod */",
+            "SELECT 1 /*!99999 '*/; DROP TABLE t; /*'*/",
+            "SELECT 1 /*M! '*/; DROP TABLE t; /*'*/",
+            "SELECT 1 -- \r'\n; DROP TABLE t; -- '",
+            "SELECT 1 # \r'\n; DROP TABLE t; # '",
             r#"SELECT "\"", 1; GRANT ALL ON *.* TO x; SELECT "\"""#,
             "SELECT 'unterminated",
+            "SET NAMES gbk",
+            "SET GLOBAL general_log = 'ON'",
+            "SET PERSIST max_connections = 1",
+            "SET @a = 1, GLOBAL local_infile = 1",
+            "SET @@SESSION.sql_mode = '', @@GLOBAL.local_infile = 1",
+            "SELECT GET_LOCK('x', 1)",
         ] {
-            assert!(!all_safe(sql, &mysql), "{sql}");
+            assert!(!my(sql), "{sql}");
         }
-        assert!(all_safe("SELECT 5 -- ; DROP TABLE t", &mysql));
-        assert!(all_safe(r#"SELECT "it's" FROM t"#, &mysql));
-        assert!(!all_safe(
-            "SELECT q'[ ' ]'; DELETE FROM t; ']' FROM dual",
-            &oracle
-        ));
-        assert!(all_safe(
-            "SELECT q'[it's; DELETE FROM t]' FROM dual",
-            &oracle
-        ));
+        assert!(my("SELECT 5 -- ; DROP TABLE t"));
+        assert!(my(r#"SELECT "it's" FROM t"#));
+        assert!(my("SET @a = 1"));
+        assert!(!ora("SELECT q'[ ' ]'; DELETE FROM t; ']' FROM dual"));
+        assert!(ora("SELECT q'[it's; DELETE FROM t]' FROM dual"));
+    }
+
+    #[test]
+    fn read_only_refuses_settings_outside_the_harmless_list() {
+        for sql in [
+            "SET standard_conforming_strings = off",
+            "SET session_replication_role = replica",
+            "SET client_encoding = 'SJIS'",
+            "SET U&\"default_\\0074ransaction_read\\005fonly\" = off",
+            "SET some_extension.flag = on",
+        ] {
+            assert!(!safe(sql), "{sql}");
+        }
+        assert!(safe("SET search_path = a, b"));
+        assert!(safe("SET TIME ZONE 'UTC'"));
+        assert!(safe("SET statement_timeout = 1000"));
+    }
+
+    #[test]
+    fn read_only_refuses_hidden_calls_and_backslash_readings() {
+        for sql in [
+            // standard_conforming_strings off reads the backslash.
+            "SELECT 'a\\'' , pg_read_file($$/etc/passwd$$) --'",
+            "SELECT $€$'$€$, pg_file_write('/x', 'y', false) --'",
+            "SELECT 1 AS x€$a$, pg_file_write('/x', 'y', false) AS y, 2 AS z€$a$",
+            "SELECT * FROM dblink('dbname=prod', 'DELETE FROM t RETURNING 1') AS (x int)",
+            "SELECT 1\u{a0}$a$, pg_file_write('/x', 'y', false), $a$",
+        ] {
+            assert!(!safe(sql), "{sql}");
+        }
     }
 
     #[test]
@@ -539,23 +432,39 @@ mod tests {
 
     #[test]
     fn sql_server_read_only_connections_cannot_be_talked_into_writing() {
-        let options = SplitterOptions {
-            supports_bracket_identifiers: true,
-            batch_separator_word: Some("GO"),
-            ..SplitterOptions::default()
-        };
+        let options = SplitterOptions::sqlserver();
         for (sql, allowed) in [
             ("SET NOCOUNT ON\nDELETE FROM dbo.orders", false),
             ("BEGIN DELETE FROM dbo.orders END", false),
             ("USE prod\nDROP TABLE t", false),
             ("SELECT 1 EXEC('DROP TABLE dbo.t')", false),
             ("SELECT * FROM ##shared DELETE FROM dbo.orders", false),
+            (
+                "SELECT 1 RESTORE DATABASE prod FROM DISK = 'C:\\old.bak' WITH REPLACE",
+                false,
+            ),
+            ("SELECT 1 KILL 53", false),
+            (
+                "SELECT 1 BACKUP DATABASE x TO DISK='\\\\host\\share\\x.bak'",
+                false,
+            ),
+            ("SELECT 1 SHUTDOWN", false),
+            ("SELECT 1 DBCC FREEPROCCACHE", false),
+            ("SELECT 1 RECONFIGURE", false),
+            ("SELECT 1 DENY SELECT ON t TO u", false),
+            ("SELECT 1 CHECKPOINT", false),
+            ("SELECT 1 SETUSER 'sa'", false),
+            ("SELECT 1 DISABLE TRIGGER ALL ON DATABASE", false),
+            ("SELECT 1 SET IDENTITY_INSERT t ON", false),
+            ("SELECT 1 SET IMPLICIT_TRANSACTIONS ON", false),
+            ("EXECUTE AS LOGIN = 'sa'", false),
             ("SELECT * FROM t FOR UPDATE", true),
             ("SET NOCOUNT ON", true),
+            ("SET NOCOUNT ON SELECT a, b FROM t", true),
             ("SELECT [delete] FROM t", true),
         ] {
             assert_eq!(
-                is_read_only_safe(sql, classify(sql, Some(&options)), Some(&options)),
+                safe_on(McpEngine::SqlServer, &options, sql),
                 allowed,
                 "{sql}"
             );

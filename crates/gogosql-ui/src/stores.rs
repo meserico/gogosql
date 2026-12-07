@@ -83,8 +83,14 @@ impl AppSecrets {
     pub fn read(&self, name: &str) -> GgsResult<Option<String>> {
         self.0.get(&format!("app:{name}"))
     }
+    /// Stores `value`; an empty value removes the secret.
     pub fn write(&self, name: &str, value: &str) -> GgsResult<()> {
-        self.0.set(&format!("app:{name}"), value)
+        let key = format!("app:{name}");
+        if value.is_empty() {
+            self.0.delete(&key)
+        } else {
+            self.0.set(&key, value)
+        }
     }
 }
 
@@ -445,7 +451,10 @@ impl Stores {
 
     pub fn add_history(&self, item: HistoryItem) {
         // A statement carrying a password is left out entirely when the preference says so.
-        if self.persistence.settings.current().ext.history_skip_secrets
+        if self
+            .persistence
+            .settings
+            .with_current(|s| s.ext.history_skip_secrets)
             && gogosql_persistence::carries_secret(&item.sql)
         {
             return;
@@ -506,12 +515,7 @@ impl Stores {
     }
 
     pub fn set_app_secret(&self, name: &str, value: &str) -> GgsResult<()> {
-        let key = format!("app:{name}");
-        if value.is_empty() {
-            self.persistence.secrets.delete(&key)
-        } else {
-            self.persistence.secrets.set(&key, value)
-        }
+        self.app_secrets().write(name, value)
     }
 
     /// The names of a connection's secret parameters (engine password and tunnel secrets).

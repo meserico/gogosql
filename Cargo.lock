@@ -3124,6 +3124,7 @@ dependencies = [
  "gogosql-providers",
  "gogosql-sql",
  "gogosql-transfer",
+ "harfrust",
  "image",
  "memmap2",
  "parking_lot",

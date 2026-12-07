@@ -9,6 +9,7 @@
 //! powers or the stored-procedure rule do not allow. The tools form a Command registry
 //! ([`TOOLS`]) dispatched by name.
 
+pub mod files;
 mod ops;
 
 use gogosql_abstractions::{
@@ -414,7 +415,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "admin_view",
-        description: "An administration view: variables, databaseSizes, tableSizes, locks, users, log, jobs, expensiveQueries, waits.",
+        description: "An administration view: variables, databaseSizes, tableSizes, locks, users, log, jobs, expensiveQueries, waits (locks, log and expensiveQueries also need the read-data power).",
         powers: &[P::ReadMetadata],
         args: &[CONN, ("view", "string", "One of the names above", true)],
     },
@@ -655,13 +656,22 @@ impl Ctx<'_> {
         }
         Ok(())
     }
-    /// Asks for approval of a file the tool writes on this machine (an export): the same window
-    /// as a write, whatever the connection's read-only flag (the database is only read).
-    pub fn approve_file(&self, session: &Session, what: &str) -> Result<(), String> {
-        if self.host.approve(&session.descriptor().display_name, what) {
+    /// Asks for approval of a file the tool reads or writes on this machine, after
+    /// [`files::FileRequest::check`]: the same window as a write, whatever the connection's
+    /// read-only flag (the database is only read).
+    pub fn approve_file(
+        &self,
+        session: &Session,
+        file: &files::FileRequest,
+        detail: &str,
+    ) -> Result<(), String> {
+        if self.host.approve(
+            &session.descriptor().display_name,
+            &file.approval_text(detail),
+        ) {
             Ok(())
         } else {
-            Err("The user did not approve writing the file.".into())
+            Err("The user did not approve the file access.".into())
         }
     }
     /// Classifies, checks, approves (when it writes) and runs SQL.
@@ -698,10 +708,19 @@ pub fn call_tool(name: &str, args: &Json, peer: &str, host: &dyn McpHost) -> Res
         args,
     };
     let detail = match name {
-        "run_query" | "explain" | "apply_ddl" | "export_query" | "classify_sql" => ctx.arg("sql"),
-        "describe_table" | "search_data" | "edit_rows" | "import_csv" => {
+        "run_query" | "explain" | "apply_ddl" | "classify_sql" => ctx.arg("sql"),
+        "describe_table" | "search_data" | "edit_rows" => {
             format!("{} {}", ctx.arg("connection"), ctx.arg("table"))
         }
+        // Every file tool logs the path it was given, read or write.
+        "import_csv" => format!(
+            "{} {} ← {}",
+            ctx.arg("connection"),
+            ctx.arg("table"),
+            ctx.arg("path")
+        ),
+        "export_query" => format!("{} → {}", ctx.arg("sql"), ctx.arg("path")),
+        "backup" | "restore" => format!("{} {}", ctx.arg("connection"), ctx.arg("path")),
         "schema_compare" | "data_compare" | "transfer_table" => {
             format!(
                 "{} → {} {}",

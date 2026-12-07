@@ -358,7 +358,7 @@ pub trait Dialect: Send + Sync {
         definition: &str,
     ) -> String {
         let body = definition.trim();
-        let mut statement = if let Some(parts) = view_statement::try_parse(body) {
+        let statement = if let Some(parts) = view_statement::try_parse(body) {
             let opening = match parts.modifiers.as_deref() {
                 Some(m) if !m.is_empty() => replace_ci(prefix, " VIEW", &format!(" {m} VIEW")),
                 _ => prefix.to_string(),
@@ -383,13 +383,11 @@ pub trait Dialect: Send + Sync {
                 self.qualified_name(schema, view_name)
             )
         };
-        statement = statement.trim_end().to_string();
         let terminator = self.statement_terminator();
-        if !terminator.is_empty() {
-            let chars: Vec<char> = terminator.chars().collect();
-            statement = statement.trim_end_matches(chars.as_slice()).to_string() + terminator;
+        if terminator.is_empty() {
+            return statement.trim_end().to_string();
         }
-        statement
+        crate::lexer::terminate(&statement, terminator, Some(self.splitter_options()))
     }
 
     fn write_view_replace(
@@ -419,11 +417,15 @@ pub trait Dialect: Send + Sync {
     }
 
     fn write_create_view(&self, schema: Option<&str>, view_name: &str, query: &str) -> String {
-        format!(
-            "CREATE VIEW {} AS\n{}{}",
+        let statement = format!(
+            "CREATE VIEW {} AS\n{}",
             self.qualified_name(schema, view_name),
-            query.trim_end().trim_end_matches(';'),
-            self.statement_terminator()
+            query
+        );
+        crate::lexer::terminate(
+            &statement,
+            self.statement_terminator(),
+            Some(self.splitter_options()),
         )
     }
 

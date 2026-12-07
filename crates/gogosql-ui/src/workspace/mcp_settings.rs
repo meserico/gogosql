@@ -227,10 +227,25 @@ fn status_ui(ui: &mut egui::Ui, state: &AppState, danger: egui::Color32) {
         {
             ui.ctx().copy_text(token);
         }
-        if ui.button(t("Mcp_NewToken")).clicked() {
-            let fresh = mcp::new_token();
-            let _ = state.stores.set_app_secret(mcp::TOKEN_SECRET, &fresh);
-            mcp::set_token(&fresh);
+        let regeneration = mcp::token_regeneration();
+        let writing = matches!(regeneration, Some(None));
+        if ui
+            .add_enabled(!writing, egui::Button::new(t("Mcp_NewToken")))
+            .clicked()
+        {
+            mcp::regenerate_token(state, ui.ctx());
+        }
+        match regeneration {
+            Some(Some(Ok(()))) => {
+                ui.label(t("Mcp_TokenReplaced"));
+            }
+            Some(Some(Err(e))) => {
+                ui.colored_label(danger, e);
+            }
+            Some(None) => {
+                ui.spinner();
+            }
+            None => {}
         }
     });
     let title = crate::i18n::tf_strings("Mcp_Activity", &[mcp::log_len().to_string()]);

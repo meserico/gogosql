@@ -453,7 +453,11 @@ impl SchemaCompare {
                 &path,
                 crate::results::file_io::MAX_LOAD_BYTES,
             )?;
-            let read = gogosql_sql::ddl_reader::read(&String::from_utf8_lossy(&bytes));
+            // Read with the target engine's lexical rules: the script is written for it.
+            let read = gogosql_sql::ddl_reader::read(
+                &String::from_utf8_lossy(&bytes),
+                target.dialect().splitter_options(),
+            );
             drop(bytes);
             if cancel.is_cancelled() {
                 return Err(gogosql_abstractions::GgsError::Cancelled);

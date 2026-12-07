@@ -47,7 +47,12 @@ fn harness(data: &std::path::Path) -> Harness<'static, Screen> {
                         gogosql_ui::stores::Stores::open(&paths, gogosql_providers::registry());
                     AppState::new(ui.ctx().clone(), paths, stores)
                 });
-                chart::show_projected(ui, app, chart, 1, || (columns(), rows()));
+                chart::show_projected(ui, app, chart, 1, |needed| {
+                    let columns = columns();
+                    let needed = needed(columns.len());
+                    let rows = rows().iter().map(|r| chart::pick(r, &needed)).collect();
+                    (columns, rows)
+                });
             }
         },
         (None, ChartState::guess(&columns(), &rows())),

@@ -24,7 +24,7 @@ use gogosql_abstractions::{ErrorDetail, ErrorSeverity, GgsError};
 
 pub use connections::{ConnectionStore, SecretParameterResolver};
 pub use history::{ExportHistoryStore, HistoryRecord, ImportHistoryStore, JsonHistoryStore};
-pub use json::write_atomic;
+pub use json::{JsonFile, write_atomic};
 pub use query_history::{QueryHistoryEntry, QueryHistoryStore, carries_secret, mask_secrets};
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use secrets::SecretToolStore;

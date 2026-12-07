@@ -250,7 +250,7 @@ pub fn parse(text: &str) -> Option<KeyboardShortcut> {
                         "/" => Some(Key::Slash),
                         "]" => Some(Key::CloseBracket),
                         "[" => Some(Key::OpenBracket),
-                        "break" | "pause" => Some(Key::F24),
+                        "break" | "pause" => Some(Key::Pause),
                         _ => None,
                     });
                 key?;
@@ -283,6 +283,15 @@ mod tests {
         assert!(s.modifiers.shift && s.modifiers.command);
         assert_eq!(s.logical_key, egui::Key::P);
         assert!(super::parse("Ctrl+Nope").is_none());
+    }
+
+    /// The Pause/Break key is the key egui-winit sends for it, not an unreachable F24.
+    #[test]
+    fn break_is_the_pause_key() {
+        let s = super::parse("Alt+Break").unwrap();
+        assert!(s.modifiers.alt);
+        assert_eq!(s.logical_key, egui::Key::Pause);
+        assert_eq!(super::parse("Pause").unwrap().logical_key, egui::Key::Pause);
     }
 
     /// A grid key rebinding is honoured by the grid alone: the editor's Find keeps its key.

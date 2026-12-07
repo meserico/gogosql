@@ -9,6 +9,11 @@ use gogosql_abstractions::SplitterOptions;
 use gogosql_sql::tokenizer::{TokenKind, tokenize};
 use std::collections::HashSet;
 
+/// Very large buffers are coloured only in their first part, and the editor's other whole-text
+/// scans (bracket pairs) stop at the same size: tokenizing megabytes on every change would make
+/// typing lag, and nobody reads a 5 MB dump through syntax colours.
+pub(crate) const HIGHLIGHT_LIMIT: usize = 512 * 1024;
+
 /// The keywords of a dialect, upper-cased, for lookups while colouring.
 #[derive(Debug, Clone, Default)]
 pub struct Keywords {
@@ -141,11 +146,8 @@ pub fn layout_job(
     current: Option<(usize, usize)>,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
-    // Very large buffers are coloured only in their first part: tokenizing megabytes on every
-    // frame would make typing lag, and nobody reads a 5 MB dump through syntax colours.
-    const LIMIT: usize = 512 * 1024;
-    let (coloured, rest) = if text.len() > LIMIT {
-        let mut cut = LIMIT;
+    let (coloured, rest) = if text.len() > HIGHLIGHT_LIMIT {
+        let mut cut = HIGHLIGHT_LIMIT;
         while !text.is_char_boundary(cut) {
             cut -= 1;
         }
@@ -159,7 +161,8 @@ pub fn layout_job(
         color: palette.foreground,
         ..Default::default()
     };
-    let mut spans: Vec<(usize, usize, Color32)> = Vec::new();
+    // (start, end, colour, italic): comments are italic by kind, never by colour.
+    let mut spans: Vec<(usize, usize, Color32, bool)> = Vec::new();
     for token in tokenize(coloured, options) {
         let color = match token.kind {
             TokenKind::Whitespace => palette.foreground,
@@ -186,26 +189,27 @@ pub fn layout_job(
                 }
             }
         };
-        spans.push((token.start, token.start + token.text.len(), color));
+        let italic = token.kind == TokenKind::Comment;
+        spans.push((token.start, token.start + token.text.len(), color, italic));
     }
     if !rest.is_empty() {
-        spans.push((coloured.len(), text.len(), palette.foreground));
+        spans.push((coloured.len(), text.len(), palette.foreground, false));
     }
     // Tokens must cover the text exactly; anything the tokenizer skipped is filled in plainly so
     // the galley always holds every character (the cursor would be wrong otherwise).
     let mut covered = 0;
-    let mut filled: Vec<(usize, usize, Color32)> = Vec::with_capacity(spans.len());
-    for (s, e, c) in spans {
+    let mut filled: Vec<(usize, usize, Color32, bool)> = Vec::with_capacity(spans.len());
+    for (s, e, c, italic) in spans {
         if s > covered {
-            filled.push((covered, s, palette.foreground));
+            filled.push((covered, s, palette.foreground, false));
         }
         if e > covered {
-            filled.push((s.max(covered), e, c));
+            filled.push((s.max(covered), e, c, italic));
             covered = e;
         }
     }
     if covered < text.len() {
-        filled.push((covered, text.len(), palette.foreground));
+        filled.push((covered, text.len(), palette.foreground, false));
     }
 
     // Find matches come in as char ranges; turned into byte ranges once.
@@ -224,7 +228,7 @@ pub fn layout_job(
             .collect()
     };
 
-    for (s, e, color) in filled {
+    for (s, e, color, italic) in filled {
         // Split each span at highlight boundaries so the background follows the match exactly.
         // Matches are sorted and disjoint: only those overlapping the span are looked at.
         let mut cuts = vec![s, e];
@@ -259,9 +263,7 @@ pub fn layout_job(
                     palette.warning.gamma_multiply(0.25)
                 };
             }
-            if color == palette.syntax_comment {
-                format.italics = true;
-            }
+            format.italics = italic;
             format.underline = Stroke::NONE;
             job.append(&text[a..b], 0.0, format);
         }
@@ -292,6 +294,27 @@ mod tests {
         );
         assert_eq!(job.text, text);
         assert!(job.sections.len() > 5);
+    }
+
+    /// Italics follow the token kind: a palette whose comment colour equals another token's
+    /// colour italicizes only the comments.
+    #[test]
+    fn only_comments_are_italic() {
+        let mut p = *crate::theme::Palette::for_dark(false);
+        p.syntax_comment = p.foreground;
+        let job = layout_job(
+            "x -- c",
+            &Keywords::default(),
+            None,
+            &p,
+            FontId::monospace(13.0),
+            &[],
+            None,
+        );
+        for section in &job.sections {
+            let piece = &job.text[section.byte_range.start.0..section.byte_range.end.0];
+            assert_eq!(section.format.italics, piece.starts_with("--"), "{piece:?}");
+        }
     }
 
     #[test]

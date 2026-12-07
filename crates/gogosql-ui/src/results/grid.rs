@@ -121,8 +121,11 @@ pub struct ResultGrid {
     pub(crate) rows_generation: u64,
     /// "N changes applied", shown until the next edit.
     pub applied_text: Option<String>,
-    /// The apply is running; the grid stays read-only meanwhile.
-    pub applying: bool,
+    /// The apply is running; the grid accepts no edit meanwhile (`accepts_edits`).
+    pub(crate) applying: bool,
+    /// The pending edits as the running Apply sent them (**Memento** (GoF)): only these are
+    /// folded into the rows when it succeeds.
+    pub(crate) apply_snapshot: Option<super::grid_tools::Memento>,
     /// Edits kept for rows of other pages (the data editor): counted in the pending total and
     /// written by the same Apply.
     pub other_pages_pending: usize,
@@ -179,6 +182,7 @@ impl ResultGrid {
             rows_generation: 0,
             applied_text: None,
             applying: false,
+            apply_snapshot: None,
             other_pages_pending: 0,
             reverted: false,
             show_export: true,
@@ -260,10 +264,31 @@ impl ResultGrid {
     /// column is writable and the row is not marked deleted (an edit there would be lost, the
     /// delete wins). The one rule for every way into the editor: keys, double-click and menus.
     pub(crate) fn can_edit_cell(&self, row: usize, c: usize) -> bool {
-        self.is_editable()
-            && !self.applying
+        self.accepts_edits()
             && self.result.identity.writable_ordinals.contains(&c)
             && !self.deleted.contains(&row)
+    }
+
+    /// Whether the grid may take an edit now: it is editable and no Apply is running. The one
+    /// owner of that rule; every edit goes through `begin_edit`, which asks it.
+    pub(crate) fn accepts_edits(&self) -> bool {
+        self.is_editable() && !self.applying
+    }
+
+    /// Starts one user edit (one undo step): `false`, with the reason in the footer, when the
+    /// grid takes no edit now. Every edit path calls it before changing anything.
+    pub(crate) fn begin_edit(&mut self) -> bool {
+        if !self.accepts_edits() {
+            let key = if self.applying {
+                "Grid_EditWhileApplying"
+            } else {
+                "Grid_EditReadOnly"
+            };
+            self.tools.message = Some(t(key).to_string());
+            return false;
+        }
+        self.checkpoint();
+        true
     }
 
     fn originals(&self) -> usize {
@@ -659,23 +684,95 @@ impl ResultGrid {
         updates + deletes + inserts
     }
 
-    /// The changes were written: they become the rows, and nothing is pending any more.
+    /// An Apply of `pending_changes()` starts: the grid accepts no edit until `end_apply`, and
+    /// remembers exactly which edits were sent.
+    pub fn begin_apply(&mut self) {
+        self.applying = true;
+        self.editing = None;
+        self.apply_snapshot = Some(self.snapshot());
+    }
+
+    /// The Apply started by `begin_apply` ended: `Some(count)` when it was written.
+    pub fn end_apply(&mut self, applied: Option<usize>) {
+        self.applying = false;
+        match applied {
+            Some(count) => self.mark_applied(count),
+            None => self.apply_snapshot = None,
+        }
+    }
+
+    /// The changes were written: the edits the Apply sent (its snapshot, or every pending edit
+    /// when none was taken) become the rows. An edit made after the snapshot stays pending, moved
+    /// onto the row's new id, and so do the targets of file reads still running.
     pub fn mark_applied(&mut self, count: usize) {
+        let sent = self
+            .apply_snapshot
+            .take()
+            .unwrap_or_else(|| self.snapshot());
+        let columns = self.result.columns.len();
+        let mut remap: HashMap<usize, usize> = HashMap::new();
         let mut rows: Vec<Vec<Value>> = Vec::with_capacity(self.total_rows());
-        for row in self.row_ids() {
-            if self.deleted.contains(&row) {
+        for (row, values) in self.result.rows.rows.iter().enumerate() {
+            if sent.deleted.contains(&row) {
                 continue;
             }
-            if is_new_row(row) && !self.changes.contains_key(&row) {
-                // An inserted row nobody filled in was never written.
+            let mut values = values.clone();
+            if let Some(cells) = sent.changes.get(&row) {
+                for (c, v) in cells {
+                    if let Some(slot) = values.get_mut(*c) {
+                        *slot = v.clone();
+                    }
+                }
+            }
+            remap.insert(row, rows.len());
+            rows.push(values);
+        }
+        for i in 0..sent.new_rows {
+            let row = Self::new_row_id(i);
+            if sent.deleted.contains(&row) {
                 continue;
             }
+            // An inserted row nobody filled in was never written.
+            let Some(cells) = sent.changes.get(&row).filter(|c| !c.is_empty()) else {
+                continue;
+            };
+            remap.insert(row, rows.len());
             rows.push(
-                (0..self.result.columns.len())
-                    .map(|c| self.value(row, c).clone())
+                (0..columns)
+                    .map(|c| cells.get(&c).cloned().unwrap_or(Value::Null))
                     .collect(),
             );
         }
+        // What changed after the snapshot, against what was written.
+        let mut later: Vec<(usize, usize, Value)> = Vec::new();
+        for (row, cells) in &self.changes {
+            let sent_cells = sent.changes.get(row);
+            for (c, v) in cells {
+                if sent_cells.and_then(|s| s.get(c)) != Some(v) {
+                    later.push((*row, *c, v.clone()));
+                }
+            }
+            if let Some(sent_cells) = sent_cells {
+                for c in sent_cells.keys().filter(|c| !cells.contains_key(c)) {
+                    // Set back after the snapshot: the value read is pending again.
+                    let original = if is_new_row(*row) {
+                        Value::Null
+                    } else {
+                        self.original_value(*row, *c)
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    later.push((*row, *c, original));
+                }
+            }
+        }
+        let later_deleted: Vec<usize> = self
+            .deleted
+            .iter()
+            .copied()
+            .filter(|r| !sent.deleted.contains(r))
+            .collect();
+        let new_rows_now = self.new_rows;
         let truncated = self.result.rows.is_truncated;
         let cursor = self.result.rows.cursor;
         self.result.rows = Arc::new(RowStore {
@@ -688,6 +785,47 @@ impl ResultGrid {
         self.revert();
         self.forget_history();
         self.selection = None;
+        // New rows not written (added after the snapshot, or filled in since) stay new rows,
+        // in the order they were added.
+        let touched: HashSet<usize> = later
+            .iter()
+            .map(|(r, _, _)| *r)
+            .chain(later_deleted.iter().copied())
+            .collect();
+        for i in 0..new_rows_now {
+            let row = Self::new_row_id(i);
+            if !remap.contains_key(&row)
+                && !sent.deleted.contains(&row)
+                && (i >= sent.new_rows || touched.contains(&row))
+            {
+                let id = self.push_new_row();
+                remap.insert(row, id);
+            }
+        }
+        for (row, c, value) in later {
+            if let Some(id) = remap.get(&row) {
+                self.set_value(*id, c, value);
+            }
+        }
+        for row in later_deleted {
+            if let Some(id) = remap.get(&row) {
+                self.deleted.insert(*id);
+            }
+        }
+        let generation = self.rows_generation;
+        // A row deleted by the Apply keeps a stale target, which is refused when it lands.
+        let retarget = |target: &mut super::grid_tools::CellTarget| {
+            if let Some(id) = remap.get(&target.row) {
+                target.row = *id;
+                target.generation = generation;
+            }
+        };
+        if let Some((_, target)) = &mut self.tools.file_load {
+            retarget(target);
+        }
+        if let Some((_, target, _)) = &mut self.tools.file_dialog {
+            retarget(target);
+        }
         self.applied_text = Some(tf("Grid_Applied", &[&count]));
     }
 
@@ -699,6 +837,14 @@ impl ResultGrid {
         (r0..=r1)
             .filter_map(|v| self.view.get(v).copied())
             .collect()
+    }
+
+    /// Sorts the view by a column (or clears the sort). The selection holds view positions,
+    /// which name other rows once re-sorted, so it goes: every way of sorting comes here.
+    pub(crate) fn set_sort(&mut self, sort: Option<(usize, bool)>) {
+        self.sort = sort;
+        self.view_dirty = true;
+        self.selection = None;
     }
 
     /// Recomputes which rows show, in which order.
@@ -917,7 +1063,7 @@ impl ResultGrid {
         }
         let p = Palette::of(ui.ctx());
         self.rebuild_view();
-        let editable = self.is_editable() && !self.applying;
+        let editable = self.accepts_edits();
         let pending = self.pending_count() + self.other_pages_pending;
 
         // ---- toolbar -----------------------------------------------------------------------
@@ -926,8 +1072,8 @@ impl ResultGrid {
                 if ui
                     .add(IconButton::new(icons::ROW_ADD, t("Grid_AddRow")).enabled(editable))
                     .clicked()
+                    && self.begin_edit()
                 {
-                    self.checkpoint();
                     self.add_row();
                 }
                 if ui
@@ -936,8 +1082,8 @@ impl ResultGrid {
                             .enabled(editable && self.selection.is_some()),
                     )
                     .clicked()
+                    && self.begin_edit()
                 {
-                    self.checkpoint();
                     self.toggle_delete_selected();
                 }
                 widgets::toolbar_separator(ui);
@@ -1158,8 +1304,8 @@ impl ResultGrid {
             }
             if ui.input_mut(|i| {
                 i.consume_shortcut(&gestures::effective_grid(&gestures::GRID_DELETE_ROWS))
-            }) {
-                self.checkpoint();
+            }) && self.begin_edit()
+            {
                 self.toggle_delete_selected();
             }
         }
@@ -1663,13 +1809,11 @@ impl ResultGrid {
             self.commit_edit(row, c, &text);
         }
         if let Some(c) = sort_clicked {
-            self.sort = match self.sort {
+            self.set_sort(match self.sort {
                 Some((sc, true)) if sc == c => Some((c, false)),
                 Some((sc, false)) if sc == c => None,
                 _ => Some((c, true)),
-            };
-            self.view_dirty = true;
-            self.selection = None;
+            });
         }
         if let Some((view_row, c, whole)) = clicked {
             let shift = ui.input(|i| i.modifiers.shift);
@@ -1734,21 +1878,17 @@ impl ResultGrid {
                 }
                 CellAction::Edit(..) => {}
                 CellAction::SetNull(row, c) => {
-                    self.checkpoint();
-                    self.set_value(row, c, Value::Null)
+                    if self.can_edit_cell(row, c) && self.begin_edit() {
+                        self.set_value(row, c, Value::Null)
+                    }
                 }
                 CellAction::DeleteRows => {
-                    self.checkpoint();
-                    self.toggle_delete_selected()
+                    if self.begin_edit() {
+                        self.toggle_delete_selected()
+                    }
                 }
-                CellAction::Sort(c, asc) => {
-                    self.sort = Some((c, asc));
-                    self.view_dirty = true;
-                }
-                CellAction::ClearSort => {
-                    self.sort = None;
-                    self.view_dirty = true;
-                }
+                CellAction::Sort(c, asc) => self.set_sort(Some((c, asc))),
+                CellAction::ClearSort => self.set_sort(None),
                 CellAction::AutoSize => {
                     self.widths = self.measure_widths();
                     self.table_generation += 1;
@@ -1773,8 +1913,10 @@ impl ResultGrid {
             Some(e) => (self.value(row, c) != &e).then_some(e),
             None => edited_value(self.value(row, c), text, self.result.columns[c].kind),
         };
-        if let Some(value) = value {
-            self.checkpoint();
+        if let Some(value) = value
+            && self.can_edit_cell(row, c)
+            && self.begin_edit()
+        {
             self.set_value(row, c, value);
         }
     }
@@ -2259,6 +2401,84 @@ mod tests {
         assert_eq!(g.result.rows.rows.len(), 1);
         assert_eq!(g.result.rows.rows[0][1], Value::Text("z".into()));
         assert_eq!(g.pending_count(), 0);
+    }
+
+    #[test]
+    fn an_edit_made_while_applying_stays_pending_after_the_apply() {
+        let mut g = grid(rows());
+        g.set_value(0, 1, Value::Text("sent".into()));
+        g.deleted.insert(1);
+        g.add_row();
+        g.set_value(NEW_ROW_BASE, 1, Value::Text("inserted".into()));
+        g.begin_apply();
+        // Edits that bypass the gate (a task landing) after the snapshot.
+        g.set_value(0, 0, Value::Int(7));
+        g.set_value(0, 1, Value::Text("later".into()));
+        g.add_row();
+        g.set_value(NEW_ROW_BASE + 1, 1, Value::Text("new later".into()));
+        g.end_apply(Some(3));
+        // Only what was sent became the rows: row 1 deleted, the insert appended.
+        assert_eq!(g.result.rows.rows.len(), 2);
+        assert_eq!(g.result.rows.rows[0][1], Value::Text("sent".into()));
+        assert_eq!(g.result.rows.rows[0][0], Value::Int(1));
+        assert_eq!(g.result.rows.rows[1][1], Value::Text("inserted".into()));
+        // The later edits are still pending, on the rows' new ids.
+        assert_eq!(g.value(0, 0), &Value::Int(7));
+        assert_eq!(g.value(0, 1), &Value::Text("later".into()));
+        assert_eq!(g.new_rows, 1);
+        assert_eq!(g.value(NEW_ROW_BASE, 1), &Value::Text("new later".into()));
+        assert_eq!(g.pending_count(), 2);
+    }
+
+    #[test]
+    fn a_failed_apply_keeps_every_edit() {
+        let mut g = grid(rows());
+        g.set_value(0, 1, Value::Text("sent".into()));
+        g.begin_apply();
+        g.end_apply(None);
+        assert_eq!(g.pending_count(), 1);
+        assert!(g.apply_snapshot.is_none());
+    }
+
+    #[test]
+    fn every_edit_path_is_refused_while_applying() {
+        let mut g = grid(rows());
+        g.set_value(0, 1, Value::Text("sent".into()));
+        g.begin_apply();
+        assert!(!g.can_edit_cell(0, 1));
+        assert!(!g.begin_edit());
+        assert!(g.tools.message.is_some());
+        assert_eq!(g.paste_rows("x\ty"), 0);
+        g.commit_edit(1, 1, "typed");
+        g.selection = Some(Selection {
+            anchor: (0, 0),
+            cursor: (1, 1),
+            rows: false,
+        });
+        g.set_selected(Value::Text("set".into()));
+        g.duplicate_selected();
+        g.revert_selection();
+        g.undo();
+        assert_eq!(g.pending_count(), 1);
+        assert_eq!(g.new_rows, 0);
+        g.end_apply(Some(1));
+        assert_eq!(g.pending_count(), 0);
+        assert_eq!(g.result.rows.rows[0][1], Value::Text("sent".into()));
+        // Once applied, edits are taken again.
+        assert_eq!(g.paste_rows("3\tc"), 1);
+    }
+
+    #[test]
+    fn sorting_from_any_path_clears_the_selection() {
+        let mut g = grid(rows());
+        g.selection = Some(Selection {
+            anchor: (0, 0),
+            cursor: (0, 0),
+            rows: true,
+        });
+        g.set_sort(Some((1, false)));
+        assert!(g.selection.is_none());
+        assert_eq!(g.sort, Some((1, false)));
     }
 
     #[test]

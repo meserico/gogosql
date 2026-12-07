@@ -30,7 +30,10 @@ be used entirely from the keyboard and with a screen reader.
     window draws nothing.
   - **Interface scale** from 0.75 to 2.0.
   - **Editor font file**: a `.ttf`/`.otf` font for the SQL editor (read in the background, at
-    most 64 MiB; the editor uses it as soon as it is read).
+    most 64 MiB, and checked with the renderer's own font parsers; the editor uses it as soon as
+    it is read). A file that is not a TrueType or OpenType font (a text file, a web font, a
+    truncated download) is not installed: the editor keeps its own font and the field shows
+    "The editor font … is not used: …" with code GGS-PREF-0001, at start-up too.
   - **Explorer layout**: Default, Unified, Grouped, Selector, Columns, Tabs (also in the View
     menu).
 - **Notes:** Preferences > General holds the interface **Language**.
@@ -65,6 +68,8 @@ Every main command can be rebound, starting from a preset.
 - **Where:** Preferences > Keyboard.
 - **How:**
   - **Preset**: GoGoSql (the defaults), "F5 to run", "Alt+X script", "Ctrl+Alt+L format".
+    "F5 to run" cancels with Alt+Break; a binding written as "Break" or "Pause" is the
+    Pause/Break key.
   - The editor's **Switch database** (Ctrl+9), **Switch schema** (Ctrl+0) and **Duplicate line**
     (Ctrl+Shift+D) are rebindable like the other commands.
   - The result grid's keys have their own entries, from "Grid: undo" to "Grid: delete rows"
@@ -118,8 +123,13 @@ Programs of your own, started from the editor with the connection and the text i
   would change are held back and listed under "The file also changes these security settings.
   They were not applied:": **MCP server (mode, powers, remote access, allowed connections)**,
   **Assistant provider and address (where the API key is sent)**, **External tools (programs
-  the app starts)** and **Lock PIN**. **Apply them too** takes them from the file; **Keep mine**
-  leaves the current values.
+  the app starts)**, **Lock PIN**, **Safety rules per environment and the warning about writes
+  without WHERE**, **History privacy and privacy mode** and **Idle lock and idle disconnection
+  timers**. **Apply them too** takes them from the file; **Keep mine**
+  leaves the current values. If a file job stops without an answer, "The file operation stopped
+  unexpectedly. Try again." is shown and the buttons are usable again. An API key that the system
+  keychain refuses on **Save** is reported as "The API key could not be saved in the system
+  keychain", with the keychain's message.
 
 ## Keyboard navigation
 

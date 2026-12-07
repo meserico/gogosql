@@ -17,6 +17,7 @@ use gogosql_abstractions::{
     ScriptKind,
 };
 use gogosql_data::Session;
+use gogosql_data::text_search;
 use parking_lot::Mutex;
 use std::sync::Arc;
 
@@ -132,66 +133,6 @@ impl SearchOverlay {
     }
 }
 
-/// The LIKE operand finding `text` anywhere in a value: its wildcards and the escape character
-/// escaped with `!` (never a backslash, a string escape on some engines), the literal spelled by
-/// the dialect, and the `ESCAPE` clause stated. Lower-cased when the search ignores case.
-fn contains_pattern(dialect: &dyn gogosql_sql::Dialect, text: &str, match_case: bool) -> String {
-    const ESCAPE: char = '!';
-    let wildcards = dialect.like_wildcards();
-    let mut raw = String::with_capacity(text.len() + 4);
-    raw.push('%');
-    for c in text.chars() {
-        if c == ESCAPE || wildcards.contains(c) {
-            raw.push(ESCAPE);
-        }
-        raw.push(c);
-    }
-    raw.push('%');
-    if !match_case {
-        raw = dialect.case_fold_text(&raw);
-    }
-    format!(
-        "{} ESCAPE {}",
-        dialect.escape_literal(&raw),
-        dialect.escape_literal("!")
-    )
-}
-
-/// The test finding `pattern` in one column: the column read as text by the dialect, its case
-/// folded the way the pattern was when the search ignores case.
-fn column_condition(
-    dialect: &dyn gogosql_sql::Dialect,
-    column: &str,
-    pattern: &str,
-    match_case: bool,
-) -> String {
-    let cast = dialect.cast_to_text(&dialect.quote_identifier(column));
-    if match_case {
-        format!("{cast} LIKE {pattern}")
-    } else {
-        format!("{} LIKE {pattern}", dialect.case_fold(&cast))
-    }
-}
-
-fn is_binary(type_name: &str) -> bool {
-    let t = type_name.to_ascii_lowercase();
-    [
-        "blob",
-        "binary",
-        "bytea",
-        "image",
-        "raw",
-        "geometry",
-        "geography",
-        "hierarchyid",
-        "xml",
-        "json",
-    ]
-    .iter()
-    .any(|b| t.contains(b))
-        || t == "bit"
-}
-
 #[allow(clippy::too_many_arguments)]
 fn search_data(
     session: &Session,
@@ -211,7 +152,7 @@ fn search_data(
         .filter(|n| filter.is_empty() || n.name.to_lowercase().contains(filter))
         .collect();
     let total = tables.len();
-    let pattern = contains_pattern(dialect.as_ref(), text, match_case);
+    let pattern = text_search::contains_pattern(dialect.as_ref(), text, match_case);
     for (index, node) in tables.into_iter().enumerate() {
         cancel.check()?;
         *progress.lock() = (index, total);
@@ -225,16 +166,14 @@ fn search_data(
                 continue;
             }
         };
-        let conditions: Vec<String> = definition
-            .columns
-            .iter()
-            .filter(|c| !is_binary(&c.type_name))
-            .map(|c| column_condition(dialect.as_ref(), &c.name, &pattern, match_case))
-            .collect();
-        if conditions.is_empty() {
+        let Some(filter_sql) = text_search::table_text_filter(
+            dialect.as_ref(),
+            &definition.columns,
+            &pattern,
+            match_case,
+        ) else {
             continue;
-        }
-        let filter_sql = conditions.join(" OR ");
+        };
         let table = node
             .qualified_name
             .clone()
@@ -612,7 +551,7 @@ impl Drop for SearchOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::{column_condition, contains_pattern};
+    use gogosql_data::text_search::{column_condition, contains_pattern};
 
     /// Every engine reads the column as text through its own dialect (ODBC included), and folds
     /// case with the dialect's fold.

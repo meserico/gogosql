@@ -15,7 +15,6 @@ use gogosql_sql::formatter::{CommaStyle, FormatOptions, KeywordCase};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// A user template or macro.
@@ -173,7 +172,9 @@ impl Prefs {
 }
 
 struct Store {
-    path: Option<PathBuf>,
+    /// The file, through the stores' shared rule: a file that could not be read is never
+    /// saved over, and a damaged one is set aside before the defaults are written.
+    file: Option<std::sync::Arc<gogosql_persistence::JsonFile>>,
     prefs: Prefs,
 }
 
@@ -182,7 +183,7 @@ static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 fn store() -> &'static Mutex<Store> {
     STORE.get_or_init(|| {
         Mutex::new(Store {
-            path: None,
+            file: None,
             prefs: Prefs::default(),
         })
     })
@@ -190,25 +191,19 @@ fn store() -> &'static Mutex<Store> {
 
 /// Points the store at the profile folder and loads it (once, from the shell's start).
 pub fn init(user_data_dir: &std::path::Path) {
-    let path = user_data_dir.join("workbench.json");
-    let prefs = match std::fs::read_to_string(&path) {
-        Ok(text) => serde_json::from_str::<Prefs>(&text).unwrap_or_else(|error| {
-            // Kept aside before the defaults are ever written over it: the user's templates,
-            // reports and filters can be recovered from the copy.
-            let aside = path.with_extension("json.bak");
-            if let Err(e) = std::fs::copy(&path, &aside) {
-                tracing::warn!("workbench preferences could not be set aside: {e}");
-            }
-            tracing::warn!(
-                "workbench preferences could not be read ({error}); a copy is in {}",
-                aside.display()
-            );
+    let file = gogosql_persistence::JsonFile::new(user_data_dir.join("workbench.json"));
+    // Missing: the defaults. Damaged: set aside, then the defaults. Unreadable (a permission,
+    // invalid bytes, an I/O error): the defaults for now, and no save overwrites the file
+    // until it can be read again.
+    let prefs = match file.try_load::<Prefs>() {
+        Ok(prefs) => prefs.unwrap_or_default(),
+        Err(error) => {
+            tracing::warn!("workbench preferences could not be read: {error}");
             Prefs::default()
-        }),
-        Err(_) => Prefs::default(),
+        }
     };
     let mut s = store().lock();
-    s.path = Some(path);
+    s.file = Some(std::sync::Arc::new(file));
     s.prefs = prefs;
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -224,7 +219,7 @@ pub fn revision() -> u64 {
 
 /// Makes sure the store was loaded from `state`'s profile.
 pub fn ensure(state: &AppState) {
-    if store().lock().path.is_none() {
+    if store().lock().file.is_none() {
         init(state.paths.user_data_dir());
     }
 }
@@ -240,20 +235,20 @@ pub fn get() -> MappedMutexGuard<'static, Prefs> {
 /// written (an older one it replaces is out of date anyway); the file is written atomically.
 pub fn save() {
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (path, text) = {
+    let (file, text) = {
         let s = store().lock();
-        let Some(path) = s.path.clone() else {
+        let Some(file) = s.file.clone() else {
             return;
         };
         match serde_json::to_vec_pretty(&s.prefs) {
-            Ok(text) => (path, text),
+            Ok(text) => (file, text),
             Err(error) => {
                 tracing::warn!("workbench preferences could not be written: {error}");
                 return;
             }
         }
     };
-    writer::queue(path, text);
+    writer::queue(file, text);
 }
 
 /// Waits until the newest preferences are on disk (at shutdown, and in tests).
@@ -263,12 +258,13 @@ pub fn flush() {
 
 /// The background writer of [`save`]: one slot holding the newest text, one thread writing it.
 mod writer {
+    use gogosql_persistence::JsonFile;
     use parking_lot::{Condvar, Mutex};
-    use std::path::PathBuf;
+    use std::sync::Arc;
 
     #[derive(Default)]
     struct Slot {
-        next: Option<(PathBuf, Vec<u8>)>,
+        next: Option<(Arc<JsonFile>, Vec<u8>)>,
         writing: bool,
         thread: bool,
     }
@@ -280,15 +276,16 @@ mod writer {
     });
     static IDLE: Condvar = Condvar::new();
 
-    fn write((path, text): (PathBuf, Vec<u8>)) {
-        if let Err(error) = gogosql_persistence::write_atomic(&path, &text) {
+    fn write((file, text): (Arc<JsonFile>, Vec<u8>)) {
+        // Atomic; refused (GGS-STORE-0002) while the file on disk could not be read.
+        if let Err(error) = file.write(&text) {
             tracing::warn!("workbench preferences could not be written: {error}");
         }
     }
 
-    pub(super) fn queue(path: PathBuf, text: Vec<u8>) {
+    pub(super) fn queue(file: Arc<JsonFile>, text: Vec<u8>) {
         let mut slot = SLOT.lock();
-        slot.next = Some((path, text));
+        slot.next = Some((file, text));
         if slot.thread {
             IDLE.notify_all();
             return;
@@ -390,10 +387,10 @@ impl Overlay for RunOptionsOverlay {
         let mut result = OverlayResult::Keep;
         ui.horizontal(|ui| {
             if ui.add(AccentButton::new(t("Common_Save"))).clicked() {
-                let chosen = prefs.clone();
+                let (stop_on_error, commit_every) = (prefs.stop_on_error, prefs.commit_every);
                 update(|p| {
-                    p.stop_on_error = chosen.stop_on_error;
-                    p.commit_every = chosen.commit_every;
+                    p.stop_on_error = stop_on_error;
+                    p.commit_every = commit_every;
                 });
                 result = OverlayResult::Close;
             }
@@ -414,12 +411,30 @@ pub struct FormatterOverlay {
     prefs: Prefs,
     sample: String,
     dialect: Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
-    /// The formatted sample and what it was made from (sample, case, indent, commas):
-    /// formatted again only when one of them changes.
+    /// Bumped whenever the sample is edited, so the cache key never copies or compares it.
+    sample_revision: u64,
+    /// The formatted sample and what it was made from (sample revision, case, indent,
+    /// commas): formatted again only when one of them changes.
     after: Option<(FormatterInput, String)>,
 }
 
-type FormatterInput = (String, String, usize, String);
+type FormatterInput = (u64, String, usize, String);
+
+/// The most of the sample the preview formats: formatting runs on the UI thread at each
+/// change, so a large pasted script is previewed in its first part only.
+const PREVIEW_LIMIT: usize = 16 * 1024;
+
+/// The part of `sample` the preview formats, and whether it was cut.
+fn preview_part(sample: &str) -> (&str, bool) {
+    if sample.len() <= PREVIEW_LIMIT {
+        return (sample, false);
+    }
+    let mut cut = PREVIEW_LIMIT;
+    while !sample.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    (&sample[..cut], true)
+}
 
 impl FormatterOverlay {
     pub fn new(state: &AppState) -> Self {
@@ -430,6 +445,7 @@ impl FormatterOverlay {
         Self {
             prefs: snapshot(),
             sample: SAMPLE.to_string(),
+            sample_revision: 0,
             dialect,
             after: None,
         }
@@ -484,23 +500,24 @@ impl Overlay for FormatterOverlay {
         let fresh = self
             .after
             .as_ref()
-            .is_some_and(|((sample, case, indent, commas), _)| {
-                *sample == self.sample
+            .is_some_and(|((revision, case, indent, commas), _)| {
+                *revision == self.sample_revision
                     && *case == self.prefs.keyword_case
                     && *indent == self.prefs.indent
                     && *commas == self.prefs.commas
             });
+        let (part, cut) = preview_part(&self.sample);
         if !fresh {
             let text = match &self.dialect {
                 Some(d) => gogosql_sql::formatter::format_with(
-                    &self.sample,
+                    part,
                     d.as_ref(),
                     &self.prefs.format_options(),
                 ),
-                None => self.sample.clone(),
+                None => part.to_string(),
             };
             let input = (
-                self.sample.clone(),
+                self.sample_revision,
                 self.prefs.keyword_case.clone(),
                 self.prefs.indent,
                 self.prefs.commas.clone(),
@@ -514,7 +531,7 @@ impl Overlay for FormatterOverlay {
                 .id_salt("fmt_before")
                 .max_height(300.0)
                 .show(&mut cols[0], |ui| {
-                    crate::widgets::name_field(
+                    if crate::widgets::name_field(
                         ui.add(
                             egui::TextEdit::multiline(&mut self.sample)
                                 .code_editor()
@@ -522,9 +539,16 @@ impl Overlay for FormatterOverlay {
                                 .desired_rows(14),
                         ),
                         t("A11y_SqlText"),
-                    );
+                    )
+                    .changed()
+                    {
+                        self.sample_revision += 1;
+                    }
                 });
             cols[1].label(RichText::new(t("Formatter_After")).color(p.muted));
+            if cut {
+                crate::widgets::hint(&mut cols[1], t("Formatter_PreviewCut"));
+            }
             let mut shown: &str = after;
             egui::ScrollArea::vertical()
                 .id_salt("fmt_after")
@@ -545,11 +569,14 @@ impl Overlay for FormatterOverlay {
         let mut result = OverlayResult::Keep;
         ui.horizontal(|ui| {
             if ui.add(AccentButton::new(t("Common_Save"))).clicked() {
-                let chosen = self.prefs.clone();
+                // Only the three fields this dialog edits.
+                let case = std::mem::take(&mut self.prefs.keyword_case);
+                let commas = std::mem::take(&mut self.prefs.commas);
+                let indent = self.prefs.indent;
                 update(|p| {
-                    p.keyword_case = chosen.keyword_case;
-                    p.indent = chosen.indent;
-                    p.commas = chosen.commas;
+                    p.keyword_case = case;
+                    p.indent = indent;
+                    p.commas = commas;
                 });
                 result = OverlayResult::Close;
             }
@@ -558,5 +585,48 @@ impl Overlay for FormatterOverlay {
             }
         });
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_preview_formats_a_bounded_part() {
+        assert_eq!(preview_part("select 1"), ("select 1", false));
+        let big = "é".repeat(PREVIEW_LIMIT);
+        let (part, cut) = preview_part(&big);
+        assert!(cut && part.len() <= PREVIEW_LIMIT && big.starts_with(part));
+    }
+
+    /// A file holding invalid UTF-8 is set aside before anything is written over it, so the
+    /// user's templates and reports can still be recovered.
+    #[test]
+    fn invalid_bytes_are_set_aside_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workbench.json");
+        std::fs::write(&path, b"{\"indent\": 4, \"keywordCase\": \"\xff\"}").unwrap();
+        init(dir.path());
+        save();
+        flush();
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".unreadable-"))
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            std::fs::read(aside[0].path()).unwrap(),
+            b"{\"indent\": 4, \"keywordCase\": \"\xff\"}"
+        );
+
+        // A file that cannot be read at all (here a folder in its place) is never replaced.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("workbench.json")).unwrap();
+        init(dir.path());
+        save();
+        flush();
+        assert!(dir.path().join("workbench.json").is_dir());
     }
 }

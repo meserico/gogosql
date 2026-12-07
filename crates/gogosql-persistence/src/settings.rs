@@ -65,6 +65,11 @@ impl SettingsStore {
         self.current.read().clone()
     }
 
+    /// Reads the current settings in place, without copying them (one flag on a hot path).
+    pub fn with_current<R>(&self, read: impl FnOnce(&UserSettings) -> R) -> R {
+        read(&self.current.read())
+    }
+
     /// Makes `settings` current and writes them. The new settings are current even when the
     /// write fails; subscribers hear only of a save that landed.
     pub fn save(&self, settings: UserSettings) -> GgsResult<()> {

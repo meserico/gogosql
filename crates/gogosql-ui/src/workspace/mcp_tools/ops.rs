@@ -2,6 +2,7 @@
 //! its arguments or the engine (a DuckDB export, a MySQL KILL), and every SQL it builds goes
 //! through the same classifier as `run_query`.
 
+use super::files::{FileAccess, FileRequest};
 use super::{Ctx, power_name, results_json, value_json};
 use gogosql_abstractions::{
     McpPower as P, MetadataNode, ResultColumn, ResultEditability, ResultIdentity, ResultSet,
@@ -68,7 +69,13 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
             mcp_exec::check(&s, &sql, c.grant())
                 .map_err(|r| mcp_exec::refusal_text(&r, power_name))?;
             let plan = s
-                .explain(&sql, &gogosql_abstractions::CancellationToken::new(), 0)
+                // Bounded like every MCP statement: a planner stuck on a lock must not hold the
+                // session the user's editor shares.
+                .explain(
+                    &sql,
+                    &gogosql_abstractions::CancellationToken::new(),
+                    mcp_exec::COMMAND_TIMEOUT_SECONDS,
+                )
                 .map_err(|e| e.to_string())?;
             Ok(json!({"text": plan.text, "native": plan.native, "estimated": plan.is_estimated}))
         }
@@ -307,28 +314,13 @@ fn search_data(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
     let def = definition(&s, &c.arg("table"))?;
     let d = s.dialect();
-    let needle = d.format_literal(&Value::Text(format!("%{}%", c.arg("text"))));
-    let text_columns: Vec<String> = def
-        .columns
-        .iter()
-        .filter(|col| {
-            let t = col.type_name.to_ascii_lowercase();
-            [
-                "char", "text", "string", "clob", "name", "uuid", "json", "xml",
-            ]
-            .iter()
-            .any(|k| t.contains(k))
-        })
-        .map(|col| format!("{} LIKE {needle}", d.quote_identifier(&col.name)))
-        .collect();
-    if text_columns.is_empty() {
-        return Err("The table has no text columns.".into());
-    }
-    let sql = format!(
-        "SELECT * FROM {} WHERE {}",
-        qualified(&s, &def),
-        text_columns.join(" OR ")
-    );
+    // The data search's own filter: each column cast to text by the dialect (a uuid or json
+    // column has no LIKE of its own), case folded, the wildcards in the text escaped.
+    let pattern = gogosql_data::text_search::contains_pattern(d.as_ref(), &c.arg("text"), false);
+    let filter =
+        gogosql_data::text_search::table_text_filter(d.as_ref(), &def.columns, &pattern, false)
+            .ok_or("The table has no columns that hold text.")?;
+    let sql = format!("SELECT * FROM {} WHERE {filter}", qualified(&s, &def));
     let results = c.run_sql(&s, &sql, c.max_rows())?;
     Ok(json!({"sql": sql, "results": results_json(results, 0, c.max_rows())}))
 }
@@ -742,17 +734,9 @@ fn export_query(c: &Ctx) -> Result<Json, String> {
     if !req.is_read() {
         return Err("Refused: export_query only exports reads.".into());
     }
-    let path = export_path(&c.arg("path"))?;
-    // A file write is a write: the user sees the path and whether it is replaced.
-    let what = if path.exists() {
-        format!(
-            "Export to {} (replaces the existing file)\n\n{sql}",
-            path.display()
-        )
-    } else {
-        format!("Export to {} (new file)\n\n{sql}", path.display())
-    };
-    c.approve_file(&s, &what)?;
+    let file = FileRequest::check(&c.arg("path"), FileAccess::Write, &["csv", "json", "txt"])?;
+    c.approve_file(&s, &file, &sql)?;
+    let path = file.path;
     let service = gogosql_transfer::TransferService::new(std::sync::Arc::new(
         gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
     ));
@@ -787,56 +771,14 @@ fn export_query(c: &Ctx) -> Result<Json, String> {
     Ok(json!({"path": path.display().to_string(), "rows": result.row_count}))
 }
 
-/// The path policy of `export_query`: absolute, no `..`, a file name with an extension the
-/// export writes (`.csv`, `.json`, `.txt`), never a hidden file nor a file inside a hidden
-/// folder of the home folder (`~/.ssh`, `~/.config`).
-fn export_path(raw: &str) -> Result<std::path::PathBuf, String> {
-    use std::path::Component;
-    let path = std::path::PathBuf::from(raw);
-    if !path.is_absolute() {
-        return Err("Refused: the export path must be absolute.".into());
-    }
-    if path.components().any(|c| c == Component::ParentDir) {
-        return Err("Refused: the export path may not contain '..'.".into());
-    }
-    let hidden = |p: &std::path::Path| {
-        p.components()
-            .any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().starts_with('.')))
-    };
-    let home = ["HOME", "USERPROFILE"]
-        .iter()
-        .find_map(std::env::var_os)
-        .map(std::path::PathBuf::from);
-    let in_home_hidden = home
-        .as_deref()
-        .and_then(|h| path.parent()?.strip_prefix(h).ok())
-        .is_some_and(hidden);
-    let file_hidden = path
-        .file_name()
-        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
-    if in_home_hidden || file_hidden {
-        return Err(
-            "Refused: the export may not write hidden files or into hidden folders of the home folder."
-                .into(),
-        );
-    }
-    let ext = path
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    if !matches!(ext.as_str(), "csv" | "json" | "txt") {
-        return Err("Refused: the export file must end in .csv, .json or .txt.".into());
-    }
-    Ok(path)
-}
-
 /// The app's import service (`gogosql_transfer::TransferService`): the CSV reader, column
 /// mapping by name, one transaction, batches, upsert keys and "replace all".
 fn import_csv(c: &Ctx) -> Result<Json, String> {
     use gogosql_abstractions::{ImportConflictPolicy, NullTaskContext};
     let s = c.session("connection")?;
     let def = definition(&s, &c.arg("table"))?;
-    let path = c.arg("path");
+    let file = FileRequest::check(&c.arg("path"), FileAccess::Read, &["csv", "tsv", "txt"])?;
+    let path = file.path.display().to_string();
     let service = gogosql_transfer::TransferService::new(std::sync::Arc::new(
         gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
     ));
@@ -859,10 +801,21 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
     }
     c.require(&needs)?;
     let cancel = gogosql_abstractions::CancellationToken::new();
+    let target = format!(
+        "Import into {}{}",
+        qualified(&s, &def),
+        if replace {
+            " (replacing every row)"
+        } else {
+            ""
+        }
+    );
     if !c.flag("apply") {
+        // A preview reads the file: the user approves that read like any other.
+        c.approve_file(&s, &file, &format!("Preview for: {target}"))?;
         let (schema, rows) = service
             .preview(
-                std::path::Path::new(&path),
+                &file.path,
                 request.format.as_ref(),
                 &request.options,
                 20,
@@ -889,18 +842,7 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
             "firstRows": rows.iter().map(|r| r.iter().map(value_json).collect::<Vec<_>>()).collect::<Vec<_>>(),
         }));
     }
-    c.approve_write(
-        &s,
-        &format!(
-            "Import {path} into {}{}",
-            qualified(&s, &def),
-            if replace {
-                " (replacing every row)"
-            } else {
-                ""
-            }
-        ),
-    )?;
+    c.approve_write(&s, &file.approval_text(&target))?;
     let done = service
         .import(&*s, &request, &NullTaskContext, &cancel)
         .map_err(|e| e.to_string())?;
@@ -1206,6 +1148,14 @@ fn admin_view(c: &Ctx) -> Result<Json, String> {
         "waits" => AdminView::Waits,
         other => return Err(format!("Unknown view {other}")),
     };
+    // These views carry other sessions' statement texts (with their literals) or the server
+    // log: data, not metadata.
+    if matches!(
+        view,
+        AdminView::ExpensiveQueries | AdminView::ServerLog | AdminView::Locks
+    ) {
+        c.require(&[P::ReadData])?;
+    }
     let sql = admin::for_provider(&s.provider().id())
         .view_query(view)
         .ok_or("This engine has no such view.")?;
@@ -1250,23 +1200,36 @@ fn kill(c: &Ctx) -> Result<Json, String> {
     Ok(json!({"killed": id}))
 }
 
+/// How long an MCP backup or restore may run before it is stopped: a dump of a large database
+/// takes far longer than one statement, but never holds the session (or a child) for good.
+const BACKUP_TIMEOUT_SECONDS: u64 = 3600;
+
 fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
     let s = c.session("connection")?;
-    if mcp_exec::engine_of(&s) == McpEngine::SqlServer {
+    let engine = mcp_exec::engine_of(&s);
+    if engine == McpEngine::SqlServer {
         c.require(&[P::MsBackupRestore])?;
     }
     if restore {
         c.require(&[P::Drop, P::Create, P::Insert])?;
     }
+    let a = admin::for_provider(&s.provider().id());
+    // SQL Server reads and writes the path on the server; every other engine on this machine.
+    let access = match (engine == McpEngine::SqlServer, restore) {
+        (true, true) => FileAccess::ServerRead,
+        (true, false) => FileAccess::ServerWrite,
+        (false, true) => FileAccess::Read,
+        (false, false) => FileAccess::Write,
+    };
+    let file = FileRequest::check(&c.arg("path"), access, &[a.backup_extension(false)])?;
     let options = BackupOptions {
         database: c.arg("database"),
-        path: c.arg("path").into(),
+        path: file.path.clone(),
         schema_only: c.flag("schemaOnly"),
         data_only: false,
         compressed: false,
         clean: false,
     };
-    let a = admin::for_provider(&s.provider().id());
     let plan = if restore {
         a.restore(&s.connected_descriptor(), &options)
     } else {
@@ -1280,35 +1243,84 @@ fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
     if !c.flag("apply") {
         return Ok(json!({"plan": shown, "applied": false}));
     }
-    c.approve_write(&s, &shown)?;
+    c.approve_write(&s, &file.approval_text(&shown))?;
+    let deadline = Deadline::start(std::time::Duration::from_secs(BACKUP_TIMEOUT_SECONDS));
+    let timed_out = |e: String| {
+        if deadline.token.is_cancelled() {
+            format!("Stopped after {BACKUP_TIMEOUT_SECONDS} seconds.")
+        } else {
+            e
+        }
+    };
     match plan {
         BackupPlan::Sql(sql) => {
-            s.with_connection(|conn| conn.execute(&sql, &[]))
-                .map_err(|e| e.to_string())?;
+            let options = gogosql_data::CommandOptions {
+                timeout_seconds: u32::try_from(BACKUP_TIMEOUT_SECONDS).unwrap_or(u32::MAX),
+                ..Default::default()
+            };
+            s.with_connection_cancellable(&deadline.token, |conn| {
+                conn.run(&sql, &[], &options, &deadline.token).map(|_| ())
+            })
+            .map_err(|e| timed_out(e.to_string()))?;
             Ok(json!({"plan": shown, "applied": true}))
         }
         BackupPlan::Command(cmd) => {
-            let mut p = std::process::Command::new(&cmd.program);
-            p.args(&cmd.args).envs(cmd.env.iter().cloned());
-            if let Some(f) = &cmd.stdin_file {
-                p.stdin(std::fs::File::open(f).map_err(|e| e.to_string())?);
-            }
-            let out = p.output().map_err(|e| format!("{}: {e}", cmd.program))?;
-            let tail = |b: &[u8]| {
-                let t = String::from_utf8_lossy(b);
-                t.chars()
-                    .rev()
-                    .take(4000)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect::<String>()
+            let log = std::sync::Arc::new(parking_lot::Mutex::new(
+                crate::admin::run_log::RunLog::default(),
+            ));
+            let code = crate::admin::backup::run_native(
+                &cmd,
+                &log,
+                &egui::Context::default(),
+                &deadline.token,
+            )
+            .map_err(|e| timed_out(e.to_string()))?;
+            let output = {
+                let log = log.lock();
+                let rows = log.rows();
+                (rows.saturating_sub(40)..rows)
+                    .filter_map(|i| log.row(i).map(|l| l.text))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
-            if !out.status.success() {
-                return Err(format!("{} failed: {}", cmd.program, tail(&out.stderr)));
+            if code != 0 {
+                return Err(format!("{} failed ({code}): {output}", cmd.program));
             }
-            Ok(json!({"plan": shown, "applied": true, "output": tail(&out.stderr)}))
+            Ok(json!({"plan": shown, "applied": true, "output": output}))
         }
+    }
+}
+
+/// A token cancelled once `limit` has passed, unless the work ends first (dropping the
+/// deadline stops its watcher).
+struct Deadline {
+    token: gogosql_abstractions::CancellationToken,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Deadline {
+    fn start(limit: std::time::Duration) -> Self {
+        use std::sync::atomic::Ordering;
+        let token = gogosql_abstractions::CancellationToken::new();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (t, d) = (token.clone(), done.clone());
+        std::thread::spawn(move || {
+            let end = std::time::Instant::now() + limit;
+            while !d.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= end {
+                    t.cancel();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        });
+        Self { token, done }
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

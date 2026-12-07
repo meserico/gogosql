@@ -90,9 +90,19 @@ pub fn find(sql: &str, options: Option<&SplitterOptions>) -> Vec<Parameter> {
     let mut out = Vec::new();
     let mut positional = 0usize;
     let mut previous_significant: Option<(TokenKind, &str)> = None;
+    // Square brackets open (an array subscript or slice where they are not identifier quotes):
+    // `arr[1:n]` and `arr[:n]` are slice bounds, not a `:n` parameter.
+    let mut subscript_depth = 0usize;
     let mut i = 0;
     while i < tokens.len() {
         let token = &tokens[i];
+        if token.kind == TokenKind::Punctuation {
+            match token.text {
+                "[" => subscript_depth += 1,
+                "]" => subscript_depth = subscript_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
         // `${name}` as separate tokens: `$`, `{`, word, `}` (the `$` may lex as a word).
         if token.text == "$"
             && let Some(open) = tokens.get(i + 1)
@@ -125,6 +135,7 @@ pub fn find(sql: &str, options: Option<&SplitterOptions>) -> Vec<Parameter> {
                 let text = token.text;
                 if let Some(name) = text.strip_prefix(':')
                     && !name.is_empty()
+                    && subscript_depth == 0
                 {
                     // PL/SQL trigger pseudo-records (`:new.id`, `:old.id`) are not parameters.
                     // The tokenizer may keep `:new.id` as one word or split off the `.`.
@@ -278,6 +289,17 @@ pub fn source_offset(splices: &[Splice], executed: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn array_slice_bounds_are_not_parameters() {
+        let pg = SplitterOptions::postgresql();
+        assert!(find("SELECT arr[1:n] FROM t", Some(&pg)).is_empty());
+        assert!(find("SELECT arr[:n] FROM t", Some(&pg)).is_empty());
+        assert_eq!(
+            find("SELECT arr[1:2] FROM t WHERE a = :n", Some(&pg)).len(),
+            1
+        );
+    }
 
     #[test]
     fn executed_offsets_map_back_to_the_source() {

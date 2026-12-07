@@ -156,11 +156,11 @@ impl ReconnectPolicy {
         }
     }
     pub fn of(descriptor: &ConnectionDescriptor) -> Self {
-        match descriptor
-            .parameters
-            .get(RECONNECT_POLICY)
-            .map(String::as_str)
-        {
+        Self::from_parameters(&descriptor.parameters)
+    }
+    /// The policy a parameter map holds (the connection form reads it without a descriptor).
+    pub fn from_parameters(parameters: &std::collections::BTreeMap<String, String>) -> Self {
+        match parameters.get(RECONNECT_POLICY).map(String::as_str) {
             Some("Never") => Self::Never,
             Some("ReconnectAndRetry") => Self::ReconnectAndRetry,
             _ => Self::Reconnect,
@@ -197,11 +197,11 @@ impl PasswordSource {
         }
     }
     pub fn of(descriptor: &ConnectionDescriptor) -> Self {
-        match descriptor
-            .parameters
-            .get(PASSWORD_SOURCE)
-            .map(String::as_str)
-        {
+        Self::from_parameters(&descriptor.parameters)
+    }
+    /// The source a parameter map holds (the connection form reads it without a descriptor).
+    pub fn from_parameters(parameters: &std::collections::BTreeMap<String, String>) -> Self {
+        match parameters.get(PASSWORD_SOURCE).map(String::as_str) {
             Some("Command") => Self::Command,
             Some("Ask") => Self::Ask,
             _ => Self::Saved,

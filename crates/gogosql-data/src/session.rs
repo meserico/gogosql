@@ -1034,8 +1034,8 @@ impl Session {
         if self.descriptor.is_read_only
             && !classifier::is_read_only_safe(
                 &statement.text,
-                statement.kind,
-                Some(dialect.splitter_options()),
+                gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str()),
+                dialect.splitter_options(),
             )
         {
             // Only what is known to read is let through: on a read-only connection a false refusal
@@ -2213,8 +2213,10 @@ impl Session {
         // what is known to read, as running it would.
         if options.analyze && self.descriptor.is_read_only {
             let splitter = dialect.splitter_options();
+            let engine =
+                gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str());
             for statement in dialect.split(sql) {
-                if !classifier::is_read_only_safe(&statement.text, statement.kind, Some(splitter)) {
+                if !classifier::is_read_only_safe(&statement.text, engine, splitter) {
                     return Err(GgsError::detailed(read_only_refusal(&statement)));
                 }
             }

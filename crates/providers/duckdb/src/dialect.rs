@@ -18,10 +18,7 @@ pub struct DuckDbDialect {
 
 static INSTANCE: LazyLock<Arc<DuckDbDialect>> = LazyLock::new(|| {
     Arc::new(DuckDbDialect {
-        splitter: SplitterOptions {
-            supports_dollar_quoting: true,
-            ..SplitterOptions::ansi()
-        },
+        splitter: SplitterOptions::duckdb(),
         ddl: DuckDbDdlGenerator,
     })
 });

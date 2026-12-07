@@ -69,6 +69,46 @@ struct LaidOut {
     map: DisplayMap,
 }
 
+/// Where every row of a galley starts, in display chars, so the per-frame painting (gutter,
+/// selected line breaks, screen-reader runs) jumps straight to the visible rows instead of
+/// walking all of them. Built once per galley.
+#[derive(Clone)]
+struct RowIndex {
+    galley: Arc<Galley>,
+    starts: Arc<[usize]>,
+}
+
+impl RowIndex {
+    fn of(galley: &Arc<Galley>) -> Self {
+        let mut at = 0usize;
+        let starts = galley
+            .rows
+            .iter()
+            .map(|row| {
+                let start = at;
+                at += row.char_count_including_newline().0;
+                start
+            })
+            .collect();
+        Self {
+            galley: Arc::clone(galley),
+            starts,
+        }
+    }
+}
+
+/// The rows of `galley` that cross `top..=bottom` (galley coordinates); rows are sorted by `y`.
+fn rows_between(galley: &Galley, top: f32, bottom: f32) -> std::ops::Range<usize> {
+    let first = galley
+        .rows
+        .partition_point(|r| r.pos.y + r.row.size.y < top);
+    let last = galley.rows.partition_point(|r| r.pos.y <= bottom);
+    first..last.max(first)
+}
+
+/// The largest buffer whose whole text the editor's accessibility node carries every frame.
+const A11Y_VALUE_LIMIT: usize = 64 * 1024;
+
 /// What the view did this frame.
 pub struct ViewOutput {
     pub response: Response,
@@ -123,6 +163,10 @@ pub struct CodeView {
     /// The lines of the text at a revision.
     lines: (u64, Arc<Lines>),
     laid_out: Option<LaidOut>,
+    /// The row starts of the galley last painted.
+    rows: Option<RowIndex>,
+    /// The revision last announced to screen readers with the whole text.
+    announced: std::cell::Cell<u64>,
 }
 
 impl CodeView {
@@ -146,6 +190,8 @@ impl CodeView {
             last_text_revision: 0,
             lines: (0, Arc::new(Lines::of(text))),
             laid_out: None,
+            rows: None,
+            announced: std::cell::Cell::new(u64::MAX),
         }
     }
 
@@ -155,6 +201,19 @@ impl CodeView {
     }
 
     /// The galley kept from the last frame (read by the tests that check it is reused).
+    /// The row starts of `galley`, built when the galley changed.
+    fn row_starts(&mut self, galley: &Arc<Galley>) -> Arc<[usize]> {
+        match &self.rows {
+            Some(index) if Arc::ptr_eq(&index.galley, galley) => Arc::clone(&index.starts),
+            _ => {
+                let index = RowIndex::of(galley);
+                let starts = Arc::clone(&index.starts);
+                self.rows = Some(index);
+                starts
+            }
+        }
+    }
+
     pub fn laid_out_galley(&self) -> Option<Arc<Galley>> {
         self.laid_out.as_ref().map(|l| Arc::clone(&l.galley))
     }
@@ -485,6 +544,10 @@ impl CodeView {
                             );
                         }
                     }
+                    let row_starts = self.row_starts(&galley);
+                    let shown = ui.clip_rect();
+                    let shown =
+                        rows_between(&galley, shown.top() - origin.y, shown.bottom() - origin.y);
                     for s in self.cursors.all() {
                         if !s.is_empty() {
                             let (a, b) = (map.to_display(s.start()), map.to_display(s.end()));
@@ -496,9 +559,10 @@ impl CodeView {
                             paint_selected_newlines(
                                 &painter,
                                 &galley,
+                                &row_starts,
+                                shown.clone(),
                                 origin,
-                                a,
-                                b,
+                                (a, b),
                                 char_width,
                                 selection_color,
                             );
@@ -620,7 +684,7 @@ impl CodeView {
     /// Exposes the text, the caret and the selection to screen readers, as egui's TextEdit.
     fn accesskit(
         &self,
-        ui: &Ui,
+        ui: &mut Ui,
         response: &Response,
         text: &str,
         galley: &Galley,
@@ -628,27 +692,56 @@ impl CodeView {
         origin: Pos2,
     ) {
         let enabled = ui.is_enabled();
-        response.widget_info(|| egui::WidgetInfo::text_edit(enabled, &self.last_text, text, ""));
+        // The previous and current text (two copies inside egui) only when the text changed
+        // or the editor is focused anew. Between changes the value is kept only for a buffer
+        // up to `A11Y_VALUE_LIMIT` (the tree is rebuilt every frame); a larger one is read
+        // from the text runs of the visible rows below.
+        let announce = self.announced.get() != self.revision || response.gained_focus();
+        if announce {
+            self.announced.set(self.revision);
+        }
+        response.widget_info(|| {
+            if announce {
+                egui::WidgetInfo::text_edit(enabled, &self.last_text, text, "")
+            } else {
+                egui::WidgetInfo {
+                    enabled,
+                    current_text_value: (text.len() <= A11Y_VALUE_LIMIT).then(|| text.to_owned()),
+                    ..egui::WidgetInfo::new(egui::Role::TextInput)
+                }
+            }
+        });
         // A screen reader announces the editor by this name (it had none).
         let name = crate::i18n::t("Editor_AccessibleName");
-        ui.ctx().accesskit_node_builder(self.id, |b| {
+        let builder = ui.ctx().accesskit_node_builder(self.id, |b| {
             b.set_role(egui::accesskit::Role::MultilineTextInput);
             b.set_label(name);
             b.add_action(egui::accesskit::Action::SetValue);
             b.add_action(egui::accesskit::Action::ReplaceSelectedText);
         });
+        if builder.is_none() {
+            return;
+        }
         let primary = self.cursors.primary();
         let range = egui::text::CCursorRange {
             primary: CCursor::new(map.to_display(primary.head)),
             secondary: CCursor::new(map.to_display(primary.anchor)),
             h_pos: None,
         };
-        egui::text_selection::accesskit_text::update_accesskit_for_text_widget(
-            ui.ctx(),
+        // The visible rows, plus the rows the selection's ends are on.
+        let clip = ui.clip_rect();
+        let mut rows: Vec<usize> =
+            rows_between(galley, clip.top() - origin.y, clip.bottom() - origin.y).collect();
+        rows.push(galley.layout_from_cursor(range.primary).row);
+        rows.push(galley.layout_from_cursor(range.secondary).row);
+        rows.sort_unstable();
+        super::a11y::update(
+            ui,
             self.id,
-            Some(range),
+            range,
             egui::emath::TSTransform::from_translation(origin.to_vec2()),
             galley,
+            &rows,
         );
     }
 
@@ -1115,7 +1208,7 @@ impl CodeView {
         ui: &mut Ui,
         gutter: Rect,
         numbers_width: f32,
-        galley: &Galley,
+        galley: &Arc<Galley>,
         map: &DisplayMap,
         lines: &Lines,
         text_top: f32,
@@ -1131,15 +1224,16 @@ impl CodeView {
         let clip = ui.clip_rect();
         let number_font = FontId::monospace(params.font.size * 0.9);
         let caret_line = lines.line_of(self.cursors.primary().head);
-        let mut row_start = 0usize;
-        let mut line_start = true;
         let mut toggled = None;
-        for placed in &galley.rows {
-            let count = placed.char_count_including_newline().0;
+        let row_starts = self.row_starts(galley);
+        // Only the visible rows: found by bisection, never by walking the whole galley.
+        for i in rows_between(galley, clip.top() - text_top, clip.bottom() - text_top) {
+            let placed = &galley.rows[i];
+            let row_start = row_starts[i];
             let top = text_top + placed.pos.y;
             let height = placed.row.size.y;
-            let visible = top + height >= clip.top() && top <= clip.bottom();
-            if line_start && visible {
+            let line_start = i == 0 || galley.rows[i - 1].ends_with_newline;
+            if line_start {
                 let line = lines.line_of(map.to_buffer(row_start));
                 let number = line + 1;
                 let row = Rect::from_min_size(
@@ -1197,8 +1291,6 @@ impl CodeView {
                     }
                 }
             }
-            line_start = placed.ends_with_newline;
-            row_start += count;
         }
         if let Some(line) = toggled {
             self.folding.toggle(line);
@@ -1253,20 +1345,30 @@ fn paint_arrow(painter: &egui::Painter, center: Pos2, folded: bool, color: Color
     painter.add(egui::Shape::convex_polygon(points, color, Stroke::NONE));
 }
 
-/// The line breaks inside a selection, painted as a char-wide sliver at the end of their row.
+/// The line breaks inside a selection, painted as a char-wide sliver at the end of their row;
+/// only the rows in `shown` (the visible ones) are looked at.
+#[allow(clippy::too_many_arguments)]
 fn paint_selected_newlines(
     painter: &egui::Painter,
     galley: &Galley,
+    row_starts: &[usize],
+    shown: std::ops::Range<usize>,
     origin: Pos2,
-    start: usize,
-    end: usize,
+    (start, end): (usize, usize),
     width: f32,
     color: Color32,
 ) {
-    let mut row_start = 0usize;
-    for placed in &galley.rows {
-        let glyphs = placed.row.glyphs.len();
-        let newline = row_start + glyphs;
+    // The first shown row that can hold a selected line break.
+    let from = shown.start
+        + row_starts[shown.clone()]
+            .partition_point(|&s| s < start)
+            .saturating_sub(1);
+    for i in from..shown.end {
+        let (placed, row_start) = (&galley.rows[i], row_starts[i]);
+        if row_start > end {
+            break;
+        }
+        let newline = row_start + placed.row.glyphs.len();
         if placed.ends_with_newline && newline >= start && newline < end {
             let x = placed.row.size.x;
             let min = origin + placed.pos.to_vec2() + Vec2::new(x, 0.0);
@@ -1276,10 +1378,6 @@ fn paint_selected_newlines(
                 color,
             );
         }
-        if row_start > end {
-            break;
-        }
-        row_start += placed.char_count_including_newline().0;
     }
 }
 

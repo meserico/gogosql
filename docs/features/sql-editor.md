@@ -95,7 +95,8 @@ Scripts can hold placeholders that are filled in before the statement reaches th
   - The values belong to the text the window was opened for: when the text changes while the
     window is open, Run finds the placeholders again and a new one gets its own row before
     anything runs; a placeholder without a value never reaches the engine.
-- **Notes:** placeholders inside strings, comments and quoted identifiers are left alone.
+- **Notes:** placeholders inside strings, comments and quoted identifiers are left alone, and so
+  are array slice bounds (`arr[1:n]`, `arr[:n]`).
 
 ## Result format hints in comments
 
@@ -223,7 +224,17 @@ Change the current database or schema of the editor's connection without leaving
 ![Find and replace in the editor](../screenshots/05-find.png)
 
 - Foldable regions: `BEGIN … END`, `CASE … END`, brackets over several lines, block comments.
-- The bracket matching the one at the caret is highlighted.
+  Keywords match in any case. Scripts larger than 512 KB (the syntax colouring limit) have no
+  fold regions, so typing in a large dump stays fast.
+- Screen readers get the editor's text as one run per visible row (and the selection's rows);
+  the whole text is sent again when it changes or the editor gains focus, and kept on the
+  editor's node every frame only up to 64 KiB. The line numbers and selected line breaks are
+  painted for the visible rows only.
+- The bracket matching the one at the caret is highlighted. Brackets are read with the
+  connection's SQL rules, so one inside a MySQL `#` comment, a backtick name or a PostgreSQL
+  `$$` body is not paired; scripts larger than 512 KB (the syntax colouring limit) are not
+  scanned for pairs.
+- The Go to Line bar (Ctrl+G) closes with Escape only while its own box has the focus.
 - The Find, Replace with and go-to-line fields carry accessible names ("Find", "Replace with",
   and the "Line (1–N):" label) for screen readers.
 - In the completion list, Up and Down wrap around the entries shown.
@@ -236,12 +247,15 @@ Format SQL lays a statement out one clause per line; its style is configurable.
 
 - **Where:** Query > Formatter options.
 - **How:** Keywords (UPPER CASE, lower case, As written), Indent, Commas (Inline, Trailing,
-  Leading), with a Before / After preview.
+  Leading), with a Before / After preview. The preview formats the first 16 KiB of the sample
+  ("The preview shows the first 16 KiB of the sample." when it is longer); Save writes only these
+  three options.
 - **Notes:** only whitespace and keyword case change; literals, comments and identifiers stay as
   typed. Each statement is laid out on its own, split with the engine's own rules; the lines
   between statements that only work alone (the `GO` batch separator, Oracle's `/` line, MySQL's
   `DELIMITER` directive, SQLCMD lines such as `:setvar` and `:r`) are written back exactly as
-  typed, each on its own line.
+  typed, each on its own line. Two string constants written on separate lines stay on separate
+  lines (PostgreSQL joins adjacent strings only across a line break).
 
 ## Drag from the object explorer
 
@@ -283,7 +297,9 @@ SQL Server scripts written for sqlcmd run in the editor.
   directive not supported, `0006` `GO n` above 10,000). A `GO n` batch is kept once and the
   runner executes it n times in a row: every execution shows its own result, the progress
   counts each execution, Stop on error ends the remaining passes at the first failure, and
-  Cancel stops between executions.
+  Cancel stops between executions. Lines inside a block comment or a string that spans lines are
+  text: a `GO`, `:r` or `:setvar` there is not a directive, and `$(NAME)` inside a comment is left
+  as written.
 - **Engines:** SQL Server.
 
 ## LISTEN / NOTIFY
@@ -321,4 +337,6 @@ Per-run measures to compare one version of a query with the previous one.
     reachable (`GGS-AI-0002`), answer unreadable (`GGS-AI-0003`), an error status from the
     service (`GGS-AI-0004`), an answer that is not JSON (`GGS-AI-0005`).
   - **Open in a new editor** opens the SQL of the answer; a single read-only statement runs by
-    itself when **Run generated reads automatically** is on.
+    itself when **Run generated reads automatically** is on and a connection is active: the text
+    is split with that connection's dialect and must pass the same check a read-only connection
+    applies.

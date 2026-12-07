@@ -420,10 +420,9 @@ impl DataEditorDocument {
             let count = *count;
             self.apply = None;
             if let Some(grid) = &mut self.grid {
-                grid.applying = false;
+                grid.end_apply(outcome.is_ok().then_some(count));
                 match outcome {
                     Ok(_) => {
-                        grid.mark_applied(count);
                         if std::mem::take(&mut self.applying_other_pages) {
                             self.restore = None;
                         }
@@ -684,7 +683,7 @@ impl Document for DataEditorDocument {
                 }
                 GridEvent::Apply(mut changes) => {
                     if self.apply.is_none() {
-                        grid.applying = true;
+                        grid.begin_apply();
                         // One Apply writes every page's edits, in one transaction.
                         if let Some(other) = &self.restore {
                             let (more, missing) = changes_from_pending(&grid.result, other);

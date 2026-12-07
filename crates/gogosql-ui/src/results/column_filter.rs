@@ -100,6 +100,14 @@ impl Operator {
     }
 }
 
+impl Condition {
+    /// Whether the condition filters: it is enabled and, when its operator takes a value, one
+    /// was typed. A condition just added (no value yet) changes nothing until it has one.
+    pub fn is_applied(&self) -> bool {
+        self.enabled && (!self.operator.takes_value() || !self.value.trim().is_empty())
+    }
+}
+
 /// One condition.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Condition {
@@ -429,7 +437,7 @@ impl CompiledFilter<'_> {
 
 impl ColumnFilter {
     pub fn is_active(&self) -> bool {
-        self.conditions.iter().any(|c| c.enabled)
+        self.conditions.iter().any(Condition::is_applied)
     }
 
     /// The filter prepared for testing rows (call once per pass over the rows).
@@ -439,7 +447,7 @@ impl ColumnFilter {
             conditions: self
                 .conditions
                 .iter()
-                .filter(|c| c.enabled)
+                .filter(|c| c.is_applied())
                 .map(|c| (c, c.prepare()))
                 .collect(),
         }
@@ -450,7 +458,7 @@ impl ColumnFilter {
         let joiner = if self.any { " OR " } else { " AND " };
         self.conditions
             .iter()
-            .filter(|c| c.enabled)
+            .filter(|c| c.is_applied())
             .filter_map(|c| {
                 let column = columns.get(c.column)?;
                 let name = match dialect {
@@ -517,6 +525,17 @@ mod tests {
             value2: "10".into(),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn a_condition_without_its_value_filters_nothing() {
+        let mut f = ColumnFilter::default();
+        f.conditions.push(cond(Operator::Eq, ""));
+        assert!(!f.is_active());
+        assert!(f.compile().matches(|_| &Value::Int(3)));
+        assert_eq!(f.where_sql(&[], None), "");
+        f.conditions.push(cond(Operator::IsNull, ""));
+        assert!(f.is_active());
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod provider;
 pub mod registry;
 pub mod scripting;
 pub mod session;
+pub mod text_search;
 pub mod writer;
 
 #[cfg(test)]

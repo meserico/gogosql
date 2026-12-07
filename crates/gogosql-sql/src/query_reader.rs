@@ -9,7 +9,7 @@ use crate::tokenizer::{TokenKind, tokenize};
 use gogosql_abstractions::{
     AggregateFunction, FilterOperator, JoinKind, QueryFilter, QueryHaving, QueryJoin,
     QueryJoinCondition, QueryProjection, QuerySort, QuerySource, QueryUnion, QueryValueKind,
-    SelectQuery, SetOperator, SplitterOptions,
+    SelectQuery, SetOperator,
 };
 
 /// What could be read, and the pieces of the statement that could not.
@@ -53,52 +53,6 @@ fn join_text(tokens: &[Tok]) -> String {
         out.push_str(&t.text);
     }
     out
-}
-
-/// The value of a string literal under the dialect's rules: doubled quotes, backslash escapes
-/// where the dialect (or PostgreSQL's `E'…'`) has them, MySQL's `"…"` strings. `None` for a
-/// literal that is not plain text.
-fn decode_literal(text: &str, options: &SplitterOptions) -> Option<String> {
-    let start = text.find(['\'', '"'])?;
-    let prefix = &text[..start];
-    let escape_prefix = options.supports_escape_string_prefix && prefix.eq_ignore_ascii_case("E");
-    if !(prefix.is_empty() || prefix.eq_ignore_ascii_case("N") || escape_prefix) {
-        return None;
-    }
-    let quote = text[start..].chars().next()?;
-    let body = &text[start..];
-    if body.len() < 2 || !body.ends_with(quote) {
-        return None;
-    }
-    let body = &body[1..body.len() - 1];
-    let backslashes = options.supports_backslash_escapes || escape_prefix;
-    let mut value = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == quote {
-            // A doubled quote stands for one.
-            chars.next();
-            value.push(quote);
-        } else if c == '\\' && backslashes {
-            match chars.next()? {
-                'n' => value.push('\n'),
-                'r' => value.push('\r'),
-                't' => value.push('\t'),
-                'b' => value.push('\u{8}'),
-                // MySQL keeps the backslash before a LIKE wildcard: `\%` is `\%` in the value.
-                e @ ('%' | '_') if options.supports_backslash_escapes => {
-                    value.push('\\');
-                    value.push(e);
-                }
-                // Numeric and Unicode escapes are not read back: the text says what it is.
-                '0'..='9' | 'x' | 'u' | 'U' | 'Z' | 'f' => return None,
-                other => value.push(other),
-            }
-        } else {
-            value.push(c);
-        }
-    }
-    Some(value)
 }
 
 /// Splits `tokens` at depth-0 occurrences of a predicate.
@@ -175,7 +129,7 @@ pub fn read(sql: &str, dialect: &dyn Dialect) -> Option<ReadQuery> {
             text: t.text.to_string(),
             kind: t.kind,
             value: (t.kind == TokenKind::Literal)
-                .then(|| decode_literal(t.text, options))
+                .then(|| crate::lex::decode_literal(t.text, options))
                 .flatten(),
         })
         .filter(|t| !t.punct(";"))
@@ -1144,9 +1098,9 @@ mod tests {
         assert_eq!(r.query.filters[0].value.as_deref(), Some("it\"s"));
 
         let pg = TestDialect {
-            options: SplitterOptions {
+            options: gogosql_abstractions::SplitterOptions {
                 supports_escape_string_prefix: true,
-                ..SplitterOptions::ansi()
+                ..gogosql_abstractions::SplitterOptions::ansi()
             },
             ..ansi()
         };

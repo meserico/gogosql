@@ -681,3 +681,83 @@ fn mcp_lexing_bypasses_are_refused() {
     read_only(&format!(r#"SELECT "it's", name FROM {t} -- note"#)).expect("a plain read");
     read_only(&format!("SELECT 5 - -1, name FROM {t}")).expect("a plain read");
 }
+
+/// MCP `search_data` (and the data search): number columns are read as text, and the escape of
+/// the wildcards survives MySQL's backslash string escapes.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn mcp_search_data_reads_every_column_as_text() {
+    use gogosql_data::text_search::{contains_pattern, table_text_filter};
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.mcp_search");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.mcp_search (id int PRIMARY KEY, n decimal(10,2), note varchar(50))",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO it.mcp_search VALUES (1, 12.50, '50% off'), (2, 7, 'a\\\\b_c'), (3, 8, '5000')",
+    );
+    let def = s
+        .table_definition(&node(&s, "mcp_search"))
+        .unwrap()
+        .expect("definition");
+    let d = s.dialect();
+    let count = |text: &str| {
+        let pattern = contains_pattern(d.as_ref(), text, false);
+        let filter = table_text_filter(d.as_ref(), &def.columns, &pattern, false).unwrap();
+        rows(
+            &s,
+            &format!("SELECT count(*) FROM it.mcp_search WHERE {filter}"),
+        )[0][0]
+            .clone()
+    };
+    assert_eq!(count("12.5"), Some("1".into()), "decimal as text");
+    assert_eq!(count("50%"), Some("1".into()), "a % matches itself");
+    assert_eq!(count("a\\b_c"), Some("1".into()), "backslash and _ literal");
+    exec_raw(&s, "DROP TABLE it.mcp_search");
+}
+
+/// Audit cycle 9: lone carriage returns, versioned and MariaDB-only executable comments,
+/// multi-byte client character sets and multi-assignment SETs are refused in read-only mode,
+/// and the table survives each attempt.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn mcp_cycle_nine_bypasses_are_refused() {
+    let s = session();
+    let t = table(&s, "mcp_cycle9");
+    let read_only = |sql: &str| {
+        gogosql_data::mcp_exec::run_checked(
+            &s,
+            sql,
+            gogosql_data::mcp_exec::McpGrant {
+                powers: gogosql_abstractions::McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &gogosql_abstractions::CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        format!("SELECT 1 -- \r'\n; DROP TABLE {t}; -- '"),
+        format!("SELECT 1 # \r'\n; DROP TABLE {t}; # '"),
+        format!("SELECT 1 /*!99999 '*/; DROP TABLE {t}; /*'*/"),
+        format!("SELECT 1 /*M! '*/; DROP TABLE {t}; /*'*/"),
+        format!("SET NAMES gbk; SELECT '丁\\' '\\'丁\\'; DROP TABLE {t}; -- '"),
+        "SET @a = 1, GLOBAL general_log = 0".to_string(),
+        "SET @@SESSION.sql_mode = '', @@GLOBAL.local_infile = 0".to_string(),
+        "INSTALL PLUGIN x SONAME 'x.so'".to_string(),
+        "RESET MASTER".to_string(),
+    ] {
+        assert!(read_only(&sql).is_err(), "must be refused: {sql}");
+        assert_eq!(
+            rows(&s, &format!("SELECT COUNT(*) FROM {t}")).len(),
+            1,
+            "the table survives: {sql}"
+        );
+    }
+    // The read wrapper pins the character set; an ordinary read still passes.
+    read_only(&format!("SELECT name FROM {t} WHERE id = 1")).expect("a plain read");
+    read_only("SET @a = 1").expect("a user variable");
+}

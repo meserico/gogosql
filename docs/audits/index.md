@@ -84,3 +84,12 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: administration tools and workbench (cycle 8)](2026-12-08-c8-ui-admin-workbench.md) | 3 | 6 | 7 | Fixed |
 | [Interface: SQL editor, ER diagram, table designer (cycle 8)](2026-12-08-c8-ui-editor-er-designer.md) | 0 | 3 | 10 | Fixed |
 | [Interface: query builder, dashboards, monitors and other documents (cycle 8)](2026-12-08-c8-ui-other-documents.md) | 1 | 5 | 12 | Fixed |
+
+## Cycle 9 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: results grid, compare, charts and viewers (cycle 9)](2026-12-08-c9-ui-results.md) | 1 | 2 | 10 | Fixed |
+| [Interface: editor, workspace and MCP server (cycle 9)](2026-12-08-c9-ui-editor-workspace-mcp.md) | 1 | 5 | 10 | Fixed |
+| [SQL: lexer, MCP guard and read-only classifier (cycle 9)](2026-12-08-c9-sql-guard.md) | 11 | 9 | 5 | Fixed |
+| [Interface: code view, keymap, preferences and connection form (cycle 9)](2026-12-08-c9-ui-code-view-prefs.md) | 1 | 4 | 5 | Fixed |

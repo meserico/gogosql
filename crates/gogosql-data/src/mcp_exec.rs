@@ -92,29 +92,44 @@ pub fn odbc_read_only_reports() -> Vec<(String, bool)> {
         .unwrap_or_default()
 }
 
+/// The statements that open and close a wrapper transaction, run in order.
+type Wrapper = (&'static [&'static str], &'static [&'static str]);
+
 /// The statements that open and close a transaction rolled back after a locking read: the
 /// locks are released and whatever a function did is undone, without the read-only mode that
 /// several engines refuse locks under.
-fn rollback_wrapper(engine: McpEngine) -> Option<(&'static str, &'static str)> {
+fn rollback_wrapper(engine: McpEngine) -> Option<Wrapper> {
     match engine {
-        McpEngine::PostgreSql | McpEngine::MySql => Some(("START TRANSACTION", "ROLLBACK")),
-        McpEngine::Oracle => Some(("SET TRANSACTION READ WRITE", "ROLLBACK")),
-        McpEngine::SqlServer => Some(("BEGIN TRANSACTION", "IF @@TRANCOUNT > 0 ROLLBACK")),
-        McpEngine::Sqlite | McpEngine::DuckDb => Some(("BEGIN TRANSACTION", "ROLLBACK")),
+        McpEngine::PostgreSql => Some((&["START TRANSACTION"], &["ROLLBACK"])),
+        // The client character set is pinned first: a multi-byte set such as gbk would make the
+        // server read backslashes the guard read otherwise.
+        McpEngine::MySql => Some((&["SET NAMES utf8mb4", "START TRANSACTION"], &["ROLLBACK"])),
+        McpEngine::Oracle => Some((&["SET TRANSACTION READ WRITE"], &["ROLLBACK"])),
+        McpEngine::SqlServer => Some((&["BEGIN TRANSACTION"], &["IF @@TRANCOUNT > 0 ROLLBACK"])),
+        McpEngine::Sqlite | McpEngine::DuckDb => Some((&["BEGIN TRANSACTION"], &["ROLLBACK"])),
         McpEngine::Odbc | McpEngine::Other => None,
     }
 }
 
-/// The statements that open and close a read-only transaction on an engine.
-fn read_only_wrapper(engine: McpEngine) -> Option<(&'static str, &'static str)> {
+/// The statements that open and close a read-only transaction on an engine: the server enforces
+/// the read-only mode whatever the classifier missed (defense in depth).
+fn read_only_wrapper(engine: McpEngine) -> Option<Wrapper> {
     match engine {
-        McpEngine::PostgreSql | McpEngine::MySql => {
-            Some(("START TRANSACTION READ ONLY", "ROLLBACK"))
-        }
-        McpEngine::Oracle => Some(("SET TRANSACTION READ ONLY", "ROLLBACK")),
+        McpEngine::PostgreSql => Some((&["START TRANSACTION READ ONLY"], &["ROLLBACK"])),
+        McpEngine::MySql => Some((
+            &["SET NAMES utf8mb4", "START TRANSACTION READ ONLY"],
+            &["ROLLBACK"],
+        )),
+        McpEngine::Oracle => Some((&["SET TRANSACTION READ ONLY"], &["ROLLBACK"])),
         // No read-only transactions: whatever a function did is rolled back.
-        McpEngine::SqlServer => Some(("BEGIN TRANSACTION", "IF @@TRANCOUNT > 0 ROLLBACK")),
-        McpEngine::Sqlite | McpEngine::DuckDb => Some(("BEGIN TRANSACTION", "ROLLBACK")),
+        McpEngine::SqlServer => Some((&["BEGIN TRANSACTION"], &["IF @@TRANCOUNT > 0 ROLLBACK"])),
+        // SQLite refuses every write while `query_only` is on; switched off again on close.
+        McpEngine::Sqlite => Some((
+            &["BEGIN TRANSACTION", "PRAGMA query_only = ON"],
+            &["PRAGMA query_only = OFF", "ROLLBACK"],
+        )),
+        // DuckDB has no per-transaction read-only mode: whatever ran is rolled back.
+        McpEngine::DuckDb => Some((&["BEGIN TRANSACTION"], &["ROLLBACK"])),
         McpEngine::Odbc | McpEngine::Other => None,
     }
 }
@@ -130,8 +145,8 @@ pub fn run(
 ) -> GgsResult<Vec<DriverResult>> {
     let engine = engine_of(session);
     let read = req.is_read();
-    if read && engine == McpEngine::Oracle && !req.functions.is_empty() {
-        session.with_reader(|conn| refuse_autonomous(conn, &req.functions))?;
+    if read && engine == McpEngine::Oracle {
+        session.with_reader(|conn| refuse_autonomous(conn, req))?;
     }
     let wrapper = if read {
         read_only_wrapper(engine)
@@ -162,8 +177,16 @@ pub fn run(
                 m.insert(name.clone(), honoured);
             }
         }
-        if let Some((open, _)) = wrapper {
-            conn.run(open, &[], &CommandOptions::default(), cancel)?;
+        if let Some((open, close)) = wrapper {
+            for step in open {
+                if let Err(error) = conn.run(step, &[], &CommandOptions::default(), cancel) {
+                    // Half open: closed (or the connection dropped) before reporting.
+                    if close_wrapper(conn, close).is_err() {
+                        session.discard_connection();
+                    }
+                    return Err(error);
+                }
+            }
         }
         let mut out = Vec::new();
         let mut outcome = Ok(());
@@ -213,13 +236,21 @@ const CLOSE_TIMEOUT_SECONDS: u32 = 10;
 /// Ends a wrapper's transaction. It runs with a token of its own, never the work's: after a
 /// cancel the ROLLBACK must still reach the server, or the read-only (or open) transaction
 /// would stay on the user's connection.
-fn close_wrapper(conn: &mut dyn DriverConnection, close: &str) -> GgsResult<()> {
+fn close_wrapper(conn: &mut dyn DriverConnection, close: &[&str]) -> GgsResult<()> {
     let options = CommandOptions {
         timeout_seconds: CLOSE_TIMEOUT_SECONDS,
         ..CommandOptions::default()
     };
-    conn.run(close, &[], &options, &CancellationToken::none())
-        .map(|_| ())
+    // Every step runs even after one fails; the first error is reported.
+    let mut outcome = Ok(());
+    for step in close {
+        if let Err(error) = conn.run(step, &[], &options, &CancellationToken::none())
+            && outcome.is_ok()
+        {
+            outcome = Err(error);
+        }
+    }
+    outcome
 }
 
 /// Opens a private connection of the session for a long read (an export) that must not write:
@@ -232,39 +263,53 @@ pub fn open_read_only(
 ) -> GgsResult<Box<dyn DriverConnection>> {
     let engine = engine_of(session);
     let mut conn = session.open_private_connection(cancel)?;
-    if engine == McpEngine::Oracle && !req.functions.is_empty() {
-        refuse_autonomous(conn.as_mut(), &req.functions)?;
+    if engine == McpEngine::Oracle {
+        refuse_autonomous(conn.as_mut(), req)?;
     }
     if let Some((open, _)) = read_only_wrapper(engine) {
-        conn.run(open, &[], &CommandOptions::default(), cancel)?;
+        for step in open {
+            conn.run(step, &[], &CommandOptions::default(), cancel)?;
+        }
     } else if engine == McpEngine::Odbc {
         let _ = conn.set_read_only(true);
     }
     Ok(conn)
 }
 
-/// Refuses an Oracle function (or the package it lives in) declared with
+/// Refuses an Oracle routine (or the package it lives in) declared with
 /// `PRAGMA AUTONOMOUS_TRANSACTION`: it commits on its own, outside the read-only transaction.
-fn refuse_autonomous(conn: &mut dyn DriverConnection, functions: &[String]) -> GgsResult<()> {
-    let names: Vec<String> = functions
+/// Every name the statements mention is checked, not only bracketed calls (Oracle calls a
+/// parameterless function written bare), and so is everything those names depend on, so a view
+/// selecting such a function is refused too.
+fn refuse_autonomous(conn: &mut dyn DriverConnection, req: &Requirement) -> GgsResult<()> {
+    let mut names: Vec<String> = req
+        .functions
         .iter()
+        .chain(&req.names)
         .flat_map(|f| f.split('.'))
         .filter(|p| !p.is_empty())
         .map(|p| format!("'{}'", p.trim_matches('"').replace('\'', "''")))
         .collect();
-    if names.is_empty() {
-        return Ok(());
-    }
-    let sql = format!(
-        "SELECT DISTINCT name FROM all_source WHERE name IN ({}) \
-         AND type IN ('FUNCTION', 'PACKAGE BODY', 'TYPE BODY') \
-         AND REGEXP_LIKE(text, 'PRAGMA\\s+AUTONOMOUS_TRANSACTION', 'i')",
-        names.join(", ")
-    );
-    let (_, rows) = conn.query(&sql, &[])?;
-    if let Some(row) = rows.first() {
-        let name = row.first().map(ToString::to_string).unwrap_or_default();
-        return Err(crate::errors::mcp_autonomous_transaction(&name));
+    names.sort();
+    names.dedup();
+    // Oracle takes at most 1000 items in an IN list.
+    for chunk in names.chunks(500) {
+        let list = chunk.join(", ");
+        let sql = format!(
+            "SELECT DISTINCT s.name FROM all_source s \
+             WHERE s.type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE BODY', 'TYPE BODY', 'TRIGGER') \
+             AND REGEXP_LIKE(s.text, 'PRAGMA\\s+AUTONOMOUS_TRANSACTION', 'i') \
+             AND (s.name IN ({list}) OR s.name IN ( \
+                 SELECT d.referenced_name FROM all_dependencies d \
+                 START WITH d.name IN ({list}) \
+                 CONNECT BY NOCYCLE PRIOR d.referenced_name = d.name \
+                 AND PRIOR d.referenced_owner = d.owner))"
+        );
+        let (_, rows) = conn.query(&sql, &[])?;
+        if let Some(row) = rows.first() {
+            let name = row.first().map(ToString::to_string).unwrap_or_default();
+            return Err(crate::errors::mcp_autonomous_transaction(&name));
+        }
     }
     Ok(())
 }
@@ -301,7 +346,7 @@ mod tests {
                 .is_err()
         );
         // ...but the close still reaches the server, with a bounded timeout.
-        close_wrapper(&mut conn, "ROLLBACK").unwrap();
+        close_wrapper(&mut conn, &["ROLLBACK"]).unwrap();
         assert_eq!(server.log(), vec!["ROLLBACK".to_string()]);
         let options = server.last_options.lock().clone().unwrap();
         assert_eq!(options.timeout_seconds, CLOSE_TIMEOUT_SECONDS);

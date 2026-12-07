@@ -235,8 +235,27 @@ fn expand_into(
     stack: &mut Vec<PathBuf>,
     batch: &mut String,
 ) -> Result<(), SqlcmdError> {
+    let options = gogosql_abstractions::SplitterOptions::sqlserver();
+    // The comment, string or quoted name still open at the end of the previous line (from its
+    // start), and whether it is a comment. A line that starts inside one is text, never a
+    // directive or a GO; inside a comment no variable is substituted.
+    let mut open: Option<(String, bool)> = None;
     for (index, raw) in script.lines().enumerate() {
         let line_no = index + 1;
+        if let Some((mut tail, comment)) = open.take() {
+            let line = if comment {
+                raw.to_string()
+            } else {
+                substitute(raw, &out.variables, line_no)?
+            };
+            batch.push_str(&line);
+            batch.push('\n');
+            tail.push_str(raw);
+            tail.push('\n');
+            open = crate::lexer::open_construct(&tail, &options)
+                .map(|(at, comment)| (tail[at..].to_string(), comment));
+            continue;
+        }
         let trimmed = raw.trim();
         if let Some(rest) = strip_directive(trimmed, ":setvar") {
             let rest = rest.trim();
@@ -307,8 +326,10 @@ fn expand_into(
             push_batch(out, batch, count);
             continue;
         }
-        batch.push_str(&substitute(raw, &out.variables, line_no)?);
+        batch.push_str(&substitute_code(raw, &out.variables, line_no, &options)?);
         batch.push('\n');
+        open = crate::lexer::open_construct(raw, &options)
+            .map(|(at, comment)| (format!("{}\n", &raw[at..]), comment));
     }
     Ok(())
 }
@@ -323,6 +344,33 @@ fn strip_directive<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
 }
 
 /// Replaces every `$(NAME)` with its value.
+/// [`substitute`] outside comments: `$(x)` in a comment is left as written.
+fn substitute_code(
+    line: &str,
+    variables: &HashMap<String, String>,
+    line_no: usize,
+    options: &gogosql_abstractions::SplitterOptions,
+) -> Result<String, SqlcmdError> {
+    if !line.contains("$(") {
+        return Ok(line.to_string());
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut code_from = 0;
+    for token in crate::tokenizer::tokenize(line, Some(options)) {
+        if token.kind == crate::TokenKind::Comment {
+            out.push_str(&substitute(
+                &line[code_from..token.start],
+                variables,
+                line_no,
+            )?);
+            out.push_str(token.text);
+            code_from = token.start + token.text.len();
+        }
+    }
+    out.push_str(&substitute(&line[code_from..], variables, line_no)?);
+    Ok(out)
+}
+
 pub fn substitute(
     line: &str,
     variables: &HashMap<String, String>,
@@ -373,6 +421,21 @@ mod tests {
 
     fn no_files(_: &Path) -> std::io::Result<String> {
         Err(std::io::Error::other("none"))
+    }
+
+    #[test]
+    fn directives_inside_comments_and_strings_are_text() {
+        let script = "SELECT 1\n/*\nGO\n:r missing.sql\n$(Undefined)\n*/\nSELECT 'a\nGO\nb'\nSELECT 2 -- $(Nope)\nGO\n";
+        let read =
+            |_: &Path| -> std::io::Result<String> { Err(std::io::ErrorKind::NotFound.into()) };
+        let mut out = SqlcmdScript::default();
+        let mut stack = Vec::new();
+        let mut batch = String::new();
+        expand_into(script, None, &read, &mut out, &mut stack, &mut batch).unwrap();
+        assert!(batch.is_empty(), "{batch}");
+        assert_eq!(out.batches.len(), 1, "{:?}", out.batches);
+        assert!(out.batches[0].text.contains(":r missing.sql"));
+        assert!(out.batches[0].text.contains("$(Nope)"));
     }
 
     #[test]

@@ -31,7 +31,6 @@ use grid::{GridEvent, ResultGrid};
 use plan::PlanView;
 use std::time::Duration;
 
-/// The text format a `/*csv*/`-style comment asked for, and the dialect its SQL is written in.
 /// The grid tabs that can be compared, with their captions (written as they are walked).
 fn grids(tabs: &[ResultTab]) -> impl Iterator<Item = (u64, String)> + '_ {
     tabs.iter()
@@ -39,6 +38,7 @@ fn grids(tabs: &[ResultTab]) -> impl Iterator<Item = (u64, String)> + '_ {
         .map(|t| (t.id, t.title()))
 }
 
+/// The text format a `/*csv*/`-style comment asked for, and the dialect its SQL is written in.
 pub type TextHint = (
     gogosql_sql::directives::FormatHint,
     Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
@@ -200,8 +200,12 @@ impl ResultsPane {
         }
     }
 
-    /// Drops every tab that is not pinned; a new run starts its numbering again.
-    pub fn clear_unpinned(&mut self) {
+    /// Drops every tab that is not pinned, closing the server-side cursors of the grids it
+    /// drops; a new run starts its numbering again.
+    pub fn clear_unpinned(&mut self, state: &AppState) {
+        for tab in self.tabs.iter().filter(|t| !t.pinned) {
+            tab.close_cursor(state);
+        }
         self.tabs.retain(|t| t.pinned);
         self.next_number = self
             .tabs
@@ -657,7 +661,7 @@ impl ResultsPane {
                 cards::text_result(ui, statement, text);
             }
             ResultContent::Statistics(view) => view.show(ui),
-            ResultContent::Compare(view) => view.show(ui),
+            ResultContent::Compare(view) => view.show(ui, state),
         }
         events
     }

@@ -5,8 +5,8 @@
 use crate::ddl::OracleDdlGenerator;
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use gogosql_abstractions::{
-    InferredColumnType, ProviderId, RoutineArgument, RoutineBodyRule, RoutineDefinition,
-    RowLimitPlacement, SplitterOptions,
+    InferredColumnType, ProviderId, RoutineArgument, RoutineDefinition, RowLimitPlacement,
+    SplitterOptions,
 };
 use gogosql_sql::dialect::{format_timestamp, hex_upper};
 use gogosql_sql::{DdlGenerator, Dialect};
@@ -40,14 +40,7 @@ impl OracleDialect {
             // A PL/SQL unit (an anonymous block, a procedure, a package, a trigger, a type) ends at
             // a line holding only a slash, the convention every Oracle script follows;
             // its own semicolons, the final END; included, are part of it.
-            options: SplitterOptions {
-                batch_separator_word: Some("/"),
-                routine_bodies: RoutineBodyRule::UntilBatchSeparator,
-                supports_plsql_blocks: true,
-                // q'[…]' / nq'{…}' alternative quoting: one literal, quotes and `;` inside.
-                supports_q_quotes: true,
-                ..SplitterOptions::ansi()
-            },
+            options: SplitterOptions::oracle(),
             ddl: OracleDdlGenerator,
         }
     }

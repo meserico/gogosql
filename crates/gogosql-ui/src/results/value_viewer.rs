@@ -726,12 +726,54 @@ struct GeometryDrawing {
     view: Option<super::map_tiles::MapView>,
     /// The extent label, on a plain plane.
     extent: Option<String>,
+    /// The lines and dots tessellated once, with the scale and colour they were made for: a
+    /// frame adds the shared mesh instead of copying every point.
+    mesh: Option<(f32, egui::Color32, std::sync::Arc<egui::Mesh>)>,
 }
 
 /// Vertices drawn as dots up to this many points; past it only the lines are drawn.
 const MAX_VERTEX_DOTS: usize = 2_000;
 
 impl GeometryDrawing {
+    /// The geometry's lines (and vertex dots) as one mesh, tessellated again only when the
+    /// scale or the colour changes.
+    fn mesh(
+        &mut self,
+        pixels_per_point: f32,
+        options: egui::epaint::TessellationOptions,
+        color: egui::Color32,
+    ) -> std::sync::Arc<egui::Mesh> {
+        if let Some((ppp, c, mesh)) = &self.mesh
+            && *ppp == pixels_per_point
+            && *c == color
+        {
+            return mesh.clone();
+        }
+        let mut tessellator =
+            egui::epaint::Tessellator::new(pixels_per_point, options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        for pts in &self.lines {
+            if pts.len() == 1 {
+                tessellator
+                    .tessellate_shape(egui::Shape::circle_filled(pts[0], 4.0, color), &mut mesh);
+                continue;
+            }
+            tessellator.tessellate_shape(
+                egui::Shape::line(pts.clone(), egui::Stroke::new(2.0, color)),
+                &mut mesh,
+            );
+            if self.dots {
+                for pt in pts {
+                    tessellator
+                        .tessellate_shape(egui::Shape::circle_filled(*pt, 2.0, color), &mut mesh);
+                }
+            }
+        }
+        let mesh = std::sync::Arc::new(mesh);
+        self.mesh = Some((pixels_per_point, color, mesh.clone()));
+        mesh
+    }
+
     fn new(parts: &[Vec<(f64, f64)>], rect: egui::Rect, tiles: bool) -> Self {
         use super::map_tiles::{self, MapView};
         let project = |to: &dyn Fn((f64, f64)) -> egui::Pos2| -> Vec<Vec<egui::Pos2>> {
@@ -770,6 +812,7 @@ impl GeometryDrawing {
                 dots,
                 view: Some(view),
                 extent: None,
+                mesh: None,
             };
         }
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
@@ -795,6 +838,7 @@ impl GeometryDrawing {
             dots,
             view: None,
             extent: Some(format!("x {x0:.5} … {x1:.5}   y {y0:.5} … {y1:.5}")),
+            mesh: None,
         }
     }
 }
@@ -822,27 +866,15 @@ fn geometry_ui(
     {
         *cache = Some(GeometryDrawing::new(parts, rect, tiles));
     }
-    let Some(drawing) = cache.as_ref() else {
+    let Some(drawing) = cache.as_mut() else {
         return;
     };
     if let Some(view) = &drawing.view {
         view.paint_tiles(ui, prefs.map_tile_url.trim());
     }
-    for pts in &drawing.lines {
-        if pts.len() == 1 {
-            painter.circle_filled(pts[0], 4.0, p.accent);
-            continue;
-        }
-        painter.add(egui::Shape::line(
-            pts.clone(),
-            egui::Stroke::new(2.0, p.accent),
-        ));
-        if drawing.dots {
-            for pt in pts {
-                painter.circle_filled(*pt, 2.0, p.accent);
-            }
-        }
-    }
+    let options = ui.ctx().tessellation_options(|o| *o);
+    let mesh = drawing.mesh(ui.ctx().pixels_per_point(), options, p.accent);
+    painter.add(egui::Shape::Mesh(mesh));
     if tiles {
         let attribution = if prefs.map_attribution.trim().is_empty() {
             map_tiles::DEFAULT_ATTRIBUTION

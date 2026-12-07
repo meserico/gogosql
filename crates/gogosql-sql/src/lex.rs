@@ -34,10 +34,19 @@ pub(crate) fn next_index(text: &str, index: usize) -> usize {
     index + char_at(text, index).map_or(1, char::len_utf8)
 }
 
-/// What a Unicode letter or digit, `_` or `$` accept as part of a name.
+/// The one rule for a character of a name: an ASCII letter or digit, `_`, `$`, or any character
+/// outside ASCII that is not whitespace. PostgreSQL's and MySQL's scanners take every byte past
+/// ASCII as a name character (`x€$a$` is one name, not `x€` and a dollar-quoted body), so the
+/// lexer must too, or a fail-closed check could read a name as the start of a string.
 #[inline]
 pub(crate) fn is_identifier_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
+    is_tag_char(c) || c == '$'
+}
+
+/// A character of a `$tag$` (a name character without `$`).
+#[inline]
+pub(crate) fn is_tag_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || (!c.is_ascii() && !c.is_whitespace())
 }
 
 /// Case-insensitive ASCII comparison of `text[index..index + word.len()]` with `word`.
@@ -50,6 +59,9 @@ pub(crate) fn matches_ci_at(text: &str, index: usize, word: &str) -> bool {
 
 /// The closing quote of an identifier opened by `text`'s first byte, if it is quoted.
 fn closing_quote(text: &str) -> Option<char> {
+    if strip_unicode_prefix(text).is_some() {
+        return Some('"');
+    }
     match text.as_bytes().first() {
         Some(b'"') => Some('"'),
         Some(b'`') => Some('`'),
@@ -66,8 +78,50 @@ pub(crate) fn identifier_body(text: &str) -> &str {
     let Some(close) = closing_quote(text) else {
         return text;
     };
-    let rest = &text[1..];
+    let rest = strip_unicode_prefix(text).unwrap_or(&text[1..]);
     rest.strip_suffix(close).unwrap_or(rest)
+}
+
+/// The body after `U&"` of a Unicode-escaped identifier (PostgreSQL, DuckDB).
+fn strip_unicode_prefix(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    (b.len() >= 3 && matches!(b[0], b'U' | b'u') && b[1] == b'&' && b[2] == b'"')
+        .then(|| &text[3..])
+}
+
+/// Decodes `\XXXX`, `\+XXXXXX` and `\\` (the default escape of `U&` text). An escape that does
+/// not decode is kept as written, which names nothing the readers know.
+fn decode_unicode_escapes(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut rest = body;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 1..];
+        if let Some(tail) = after.strip_prefix('\\') {
+            out.push('\\');
+            rest = tail;
+            continue;
+        }
+        let (digits, skip) = match after.strip_prefix('+') {
+            Some(six) => (six.get(..6), 7),
+            None => (after.get(..4), 4),
+        };
+        match digits
+            .and_then(|d| u32::from_str_radix(d, 16).ok())
+            .and_then(char::from_u32)
+        {
+            Some(c) => {
+                out.push(c);
+                rest = &after[skip..];
+            }
+            None => {
+                out.push('\\');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// The name a quoted identifier stands for: [`identifier_body`] with a doubled closing quote
@@ -77,6 +131,9 @@ pub(crate) fn identifier_body(text: &str) -> &str {
 pub fn unquote_identifier(text: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     let body = identifier_body(text);
+    if strip_unicode_prefix(text).is_some() {
+        return Cow::Owned(decode_unicode_escapes(&body.replace("\"\"", "\"")));
+    }
     let doubled = match closing_quote(text) {
         Some('"') => "\"\"",
         Some('`') => "``",
@@ -88,6 +145,55 @@ pub fn unquote_identifier(text: &str) -> std::borrow::Cow<'_, str> {
     } else {
         Cow::Borrowed(body)
     }
+}
+
+/// The value of a string literal under the dialect's rules: doubled quotes, backslash escapes
+/// where the dialect (or PostgreSQL's `E'…'`) has them, MySQL's `"…"` strings. `None` for a
+/// literal that is not plain text.
+pub(crate) fn decode_literal(
+    text: &str,
+    options: &gogosql_abstractions::SplitterOptions,
+) -> Option<String> {
+    let start = text.find(['\'', '"'])?;
+    let prefix = &text[..start];
+    let escape_prefix = options.supports_escape_string_prefix && prefix.eq_ignore_ascii_case("E");
+    if !(prefix.is_empty() || prefix.eq_ignore_ascii_case("N") || escape_prefix) {
+        return None;
+    }
+    let quote = text[start..].chars().next()?;
+    let body = &text[start..];
+    if body.len() < 2 || !body.ends_with(quote) {
+        return None;
+    }
+    let body = &body[1..body.len() - 1];
+    let backslashes = options.supports_backslash_escapes || escape_prefix;
+    let mut value = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            // A doubled quote stands for one.
+            chars.next();
+            value.push(quote);
+        } else if c == '\\' && backslashes {
+            match chars.next()? {
+                'n' => value.push('\n'),
+                'r' => value.push('\r'),
+                't' => value.push('\t'),
+                'b' => value.push('\u{8}'),
+                // MySQL keeps the backslash before a LIKE wildcard: `\%` is `\%` in the value.
+                e @ ('%' | '_') if options.supports_backslash_escapes => {
+                    value.push('\\');
+                    value.push(e);
+                }
+                // Numeric and Unicode escapes are not read back: the text says what it is.
+                '0'..='9' | 'x' | 'u' | 'U' | 'Z' | 'f' => return None,
+                other => value.push(other),
+            }
+        } else {
+            value.push(c);
+        }
+    }
+    Some(value)
 }
 
 #[cfg(test)]
@@ -102,6 +208,16 @@ mod unquote_tests {
         assert_eq!(u("plain"), "plain");
         assert_eq!(u("\""), "");
         assert_eq!(u(""), "");
+    }
+
+    #[test]
+    fn unicode_escaped_names_are_decoded() {
+        assert_eq!(
+            u("U&\"default_\\0074ransaction_read\\005fonly\""),
+            "default_transaction_read_only"
+        );
+        assert_eq!(u("u&\"a\\+000062\\\\\""), "ab\\");
+        assert_eq!(u("U&\"bad\\zz\""), "bad\\zz");
     }
 
     #[test]

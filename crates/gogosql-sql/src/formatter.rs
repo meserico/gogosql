@@ -178,6 +178,8 @@ fn format_statement(
     // meaning: a function and its bracket (MySQL rejects COUNT (*)), and the parts of a qualified
     // name ("s"."t").
     let mut had_space = false;
+    // Whether the whitespace before the token held a line break.
+    let mut had_newline = false;
     let mut previous: Option<Token<'_>> = None;
 
     let tokens = tokenize(sql, Some(splitter_options));
@@ -206,8 +208,18 @@ fn format_statement(
             // Whitespace is the only thing the formatter is free to replace, so it is dropped
             // here and put back where the layout calls for it.
             had_space = true;
+            had_newline |= token.text.contains('\n');
             continue;
         }
+
+        // PostgreSQL concatenates adjacent string constants only across a line break: two
+        // literals on different lines stay on different lines.
+        let literal_on_new_line = had_newline
+            && token.kind == TokenKind::Literal
+            && previous
+                .as_ref()
+                .is_some_and(|before| before.kind == TokenKind::Literal);
+        had_newline = false;
 
         let glued = !had_space
             && previous.as_ref().is_some_and(|before| {
@@ -308,6 +320,13 @@ fn format_statement(
                 depth = 0;
                 previous_was_break = false;
             }
+            (_, text) if literal_on_new_line => {
+                out.push('\n');
+                out.push_str(&" ".repeat(indent));
+                out.push_str(text);
+                at_line_start = false;
+                previous_was_break = false;
+            }
             (_, text) => {
                 append_space(out, &mut at_line_start);
                 out.push_str(text);
@@ -360,6 +379,13 @@ mod tests {
 
     fn fmt(sql: &str) -> String {
         format(sql, &TestDialect::ansi())
+    }
+
+    #[test]
+    fn adjacent_literals_on_separate_lines_stay_apart() {
+        let out = fmt("SELECT 'a'\n'b' FROM t");
+        assert!(out.contains("'a'\n"), "{out}");
+        assert!(!out.contains("'a' 'b'"), "{out}");
     }
 
     #[test]

@@ -1016,11 +1016,26 @@ impl Document for ReportsDocument {
                             .resizable(true)
                             .default_size(300.0)
                             .show(ui, |ui| {
-                                chart::show_projected(ui, state, chart_state, 0, || {
-                                    gogosql_abstractions::project_shown(
+                                chart::show_projected(ui, state, chart_state, 0, |needed| {
+                                    // Only the charted cells of each row are copied.
+                                    let shown = grid.result.shown_ordinals();
+                                    let columns = gogosql_abstractions::project_shown(
                                         &grid.result.columns,
-                                        &grid.result.rows.rows,
+                                        &[],
                                     )
+                                    .0;
+                                    let ordinals: Vec<usize> = needed(columns.len())
+                                        .into_iter()
+                                        .map(|c| shown[c])
+                                        .collect();
+                                    let rows = grid
+                                        .result
+                                        .rows
+                                        .rows
+                                        .iter()
+                                        .map(|r| chart::pick(r, &ordinals))
+                                        .collect();
+                                    (columns, rows)
                                 });
                             });
                     }

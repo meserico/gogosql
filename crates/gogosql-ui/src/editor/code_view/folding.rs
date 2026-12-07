@@ -35,7 +35,12 @@ pub struct FoldRegion {
 }
 
 /// Every foldable region of `text`, one per starting line (the largest), sorted by line.
+/// A buffer past [`HIGHLIGHT_LIMIT`](crate::editor::highlight::HIGHLIGHT_LIMIT) has no
+/// regions, as it has no colours: tokenizing megabytes on every keystroke would make typing lag.
 pub fn fold_regions(text: &str, options: Option<&SplitterOptions>) -> Vec<FoldRegion> {
+    if text.len() > crate::editor::highlight::HIGHLIGHT_LIMIT {
+        return Vec::new();
+    }
     // A region needs the char offset of the end of its first line.
     let line_ends: Vec<usize> = text
         .chars()
@@ -55,11 +60,14 @@ pub fn fold_regions(text: &str, options: Option<&SplitterOptions>) -> Vec<FoldRe
         chars += token.text.chars().count();
         line += token.text.matches('\n').count();
     }
-    let next_word = |from: usize| -> Option<String> {
+    let next_word = |from: usize| -> Option<&str> {
         tokens[from + 1..]
             .iter()
             .find(|t| t.is_significant())
-            .map(|t| t.text.to_ascii_uppercase())
+            .map(|t| t.text)
+    };
+    let is_any = |word: Option<&str>, list: &[&str]| {
+        word.is_some_and(|w| list.iter().any(|l| w.eq_ignore_ascii_case(l)))
     };
 
     let mut regions = Vec::new();
@@ -81,28 +89,30 @@ pub fn fold_regions(text: &str, options: Option<&SplitterOptions>) -> Vec<FoldRe
     for (i, token) in tokens.iter().enumerate() {
         let (at, line) = positions[i];
         match token.kind {
-            TokenKind::Word => match token.text.to_ascii_uppercase().as_str() {
-                "BEGIN" => {
+            TokenKind::Word => match token.text {
+                w if w.eq_ignore_ascii_case("BEGIN") => {
                     // `BEGIN;` and `BEGIN TRANSACTION` start a transaction, not a block.
                     let after = next_word(i);
-                    let transaction = matches!(
-                        after.as_deref(),
-                        None | Some(
-                            ";" | "TRANSACTION"
-                                | "TRAN"
-                                | "WORK"
-                                | "ISOLATION"
-                                | "DEFERRED"
-                                | "IMMEDIATE"
-                                | "EXCLUSIVE"
-                                | "DISTRIBUTED"
-                        )
-                    );
+                    let transaction = after.is_none()
+                        || is_any(
+                            after,
+                            &[
+                                ";",
+                                "TRANSACTION",
+                                "TRAN",
+                                "WORK",
+                                "ISOLATION",
+                                "DEFERRED",
+                                "IMMEDIATE",
+                                "EXCLUSIVE",
+                                "DISTRIBUTED",
+                            ],
+                        );
                     if !transaction {
                         blocks.push((at, line));
                     }
                 }
-                "CASE" => {
+                w if w.eq_ignore_ascii_case("CASE") => {
                     // `END CASE` closes a CASE statement: that CASE is not an opener.
                     let closing = tokens[..i]
                         .iter()
@@ -113,13 +123,9 @@ pub fn fold_regions(text: &str, options: Option<&SplitterOptions>) -> Vec<FoldRe
                         blocks.push((at, line));
                     }
                 }
-                "END" => {
+                w if w.eq_ignore_ascii_case("END") => {
                     // `END IF`, `END LOOP`… close blocks this does not track.
-                    let after = next_word(i);
-                    let other = matches!(
-                        after.as_deref(),
-                        Some("IF" | "LOOP" | "WHILE" | "REPEAT" | "FOR")
-                    );
+                    let other = is_any(next_word(i), &["IF", "LOOP", "WHILE", "REPEAT", "FOR"]);
                     if !other && let Some(open) = blocks.pop() {
                         push(FoldKind::Block, open, line, at);
                     }
@@ -421,6 +427,22 @@ mod tests {
             .iter()
             .map(|r| (r.start_line, r.end_line, r.kind))
             .collect()
+    }
+
+    /// Past the colouring limit nothing is tokenized, so typing in a huge dump stays fast.
+    #[test]
+    fn huge_buffers_have_no_regions() {
+        let block = "BEGIN\n  SELECT 1;\nEND;\n";
+        assert!(!fold_regions(block, None).is_empty());
+        let big = block.repeat(crate::editor::highlight::HIGHLIGHT_LIMIT / block.len() + 1);
+        assert!(fold_regions(&big, None).is_empty());
+    }
+
+    #[test]
+    fn keywords_match_in_any_case() {
+        let regions = fold_regions("begin\n select 1;\nend;\nbegin transaction;\n", None);
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].kind, FoldKind::Block);
     }
 
     #[test]

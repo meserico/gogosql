@@ -243,13 +243,19 @@ pub fn delete(
     if ranges.iter().all(|(a, b)| a == b) {
         return None;
     }
-    // Two carets reaching into the same text delete it once.
+    // Two carets reaching into the same text delete it once; the range that takes in the
+    // primary's stays the primary.
+    let primary_range = ranges[cursors.primary_index()];
     let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    let mut primary = 0;
     ranges.sort_unstable();
     for (a, b) in ranges {
         match merged.last_mut() {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => merged.push((a, b)),
+        }
+        if (a, b) == primary_range {
+            primary = merged.len() - 1;
         }
     }
     let edits: Vec<(usize, usize, String)> = merged
@@ -258,7 +264,6 @@ pub fn delete(
         .collect();
     let (text, ends) = apply(text, &edits);
     let list = ends.into_iter().map(Selection::caret).collect();
-    let primary = cursors.primary_index().min(merged.len() - 1);
     Some((text, Cursors::from_list(list, primary)))
 }
 
@@ -696,6 +701,25 @@ pub fn add_next_occurrence(chars: &[char], cursors: &Cursors) -> Cursors {
 
 #[cfg(test)]
 mod tests {
+    /// Merging two carets' deletions keeps the primary on the merged range, not on the caret
+    /// that now sits at its old index.
+    #[test]
+    fn merged_deletion_keeps_the_primary() {
+        use super::super::cursors::{Cursors, Selection};
+        let text = "ab cdefgh ij";
+        let list = vec![
+            Selection::caret(1),
+            Selection::caret(2),
+            Selection::caret(9),
+        ];
+        let cursors = Cursors::from_list(list, 1);
+        assert_eq!(cursors.primary().head, 2);
+        let (_, after) = super::delete(text, &cursors, false, super::Unit::Word).unwrap();
+        assert_eq!(after.all().len(), 2);
+        assert_eq!(after.primary_index(), 0);
+        assert_eq!(after.primary().head, 0);
+    }
+
     use super::*;
 
     fn carets(list: &[usize]) -> Cursors {

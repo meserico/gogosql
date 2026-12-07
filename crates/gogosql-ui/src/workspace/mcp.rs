@@ -122,26 +122,28 @@ enum Boot {
 
 static BOOT: Mutex<Boot> = Mutex::new(Boot::Idle);
 
+/// A keychain failure about the token, with its code and the keychain's own message.
+fn token_error(key: &str, e: &dyn std::fmt::Display) -> String {
+    crate::results::file_io::error_text(&gogosql_abstractions::GgsError::detailed(
+        gogosql_abstractions::ErrorDetail::new(key)
+            .code("GGS-MCP-0003")
+            .technical(e.to_string()),
+    ))
+}
+
 /// Reads the stored token, creating and storing one only when the keychain says there is none.
 /// A failed read is an error, never a reason to replace the token the clients hold.
 fn load_token(secrets: &crate::stores::AppSecrets) -> Result<String, String> {
-    let coded = |key: &str, e: &dyn std::fmt::Display| {
-        crate::results::file_io::error_text(&gogosql_abstractions::GgsError::detailed(
-            gogosql_abstractions::ErrorDetail::new(key)
-                .code("GGS-MCP-0003")
-                .technical(e.to_string()),
-        ))
-    };
     match secrets.read(TOKEN_SECRET) {
         Ok(Some(t)) if !t.is_empty() => Ok(t),
         Ok(_) => {
             let t = new_token();
             secrets
                 .write(TOKEN_SECRET, &t)
-                .map_err(|e| coded("Mcp_TokenStoreFailed", &e))?;
+                .map_err(|e| token_error("Mcp_TokenStoreFailed", &e))?;
             Ok(t)
         }
-        Err(e) => Err(coded("Mcp_TokenReadFailed", &e)),
+        Err(e) => Err(token_error("Mcp_TokenReadFailed", &e)),
     }
 }
 
@@ -309,10 +311,80 @@ pub fn visit_log(limit: usize, mut visit: impl FnMut(&LogEntry)) {
     }
 }
 
-/// Replaces the token of a running server (after "regenerate").
-pub fn set_token(token: &str) {
+/// "New token": a regeneration writing the keychain off the UI thread, then its outcome.
+enum Regeneration {
+    Idle,
+    Writing(Receiver<Result<String, String>>),
+    Done(Result<(), String>),
+}
+
+static REGENERATION: Mutex<Regeneration> = Mutex::new(Regeneration::Idle);
+
+/// Starts "New token": a fresh token is written to the keychain on a background thread. The
+/// running server switches to it only once the write succeeded ([`token_regeneration`]); on a
+/// failure it keeps the old one, which is still the stored one.
+pub fn regenerate_token(state: &AppState, ctx: &egui::Context) {
+    let mut regen = REGENERATION.lock();
+    if matches!(*regen, Regeneration::Writing(_)) {
+        return;
+    }
+    let (tx, rx) = channel();
+    let secrets = state.stores.app_secrets();
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-mcp-token".into())
+        .spawn(move || {
+            let fresh = new_token();
+            let stored = secrets
+                .write(TOKEN_SECRET, &fresh)
+                .map(|()| fresh)
+                .map_err(|e| token_error("Mcp_TokenReplaceFailed", &e));
+            let _ = tx.send(stored);
+            ctx.request_repaint();
+        });
+    *regen = match spawned {
+        Ok(_) => Regeneration::Writing(rx),
+        Err(e) => Regeneration::Done(Err(token_error("Mcp_TokenReplaceFailed", &e))),
+    };
+}
+
+/// Picks up a regeneration: `None` while nothing was asked, `Some(None)` while the keychain is
+/// written, then the outcome (kept until the next regeneration). A stored token replaces the
+/// running server's; a server still booting is sent back to read the keychain again, so it
+/// never starts with the token it read before the write.
+pub fn token_regeneration() -> Option<Option<Result<(), String>>> {
+    let mut regen = REGENERATION.lock();
+    if let Regeneration::Writing(rx) = &*regen {
+        let outcome = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return Some(None),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(token_error(
+                "Mcp_TokenReplaceFailed",
+                &"the keychain thread stopped",
+            )),
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(token)) => {
+                install_token(&token);
+                Ok(())
+            }
+        };
+        *regen = Regeneration::Done(outcome);
+    }
+    match &*regen {
+        Regeneration::Idle => None,
+        Regeneration::Writing(_) => Some(None),
+        Regeneration::Done(r) => Some(Some(r.clone())),
+    }
+}
+
+/// Puts a token that is already stored in force.
+fn install_token(token: &str) {
     if let Some(r) = SERVER.lock().as_ref() {
         *r.shared.token.lock() = token.to_string();
+        return;
+    }
+    let mut boot = BOOT.lock();
+    if matches!(*boot, Boot::Loading(_)) {
+        *boot = Boot::Idle;
     }
 }
 
@@ -610,57 +682,65 @@ impl super::mcp_tools::McpHost for Shared {
     }
 }
 
-/// The writes waiting for approval, as windows in front of everything.
+/// The writes waiting for approval: one window, in front of everything, showing the oldest
+/// request with "1 of N". Only one is ever on screen, so the user always approves the request
+/// whose text they read; the next appears when it is answered.
 fn approvals_ui(ctx: &egui::Context, shared: &Shared) {
-    let mut answers: Vec<(u64, bool)> = Vec::new();
+    let mut answer: Option<(u64, bool)> = None;
     {
         let approvals = shared.approvals.lock();
-        for a in approvals.iter() {
-            egui::Window::new(t("Mcp_ApprovalTitle"))
-                .id(egui::Id::unique(format!("mcp_approval_{}", a.id)))
-                .collapsible(false)
-                .resizable(true)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .show(ctx, |ui| {
+        let Some(a) = approvals.first() else {
+            return;
+        };
+        let total = approvals.len();
+        egui::Window::new(t("Mcp_ApprovalTitle"))
+            .id(egui::Id::unique("mcp_approval"))
+            .collapsible(false)
+            .resizable(true)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                if total > 1 {
                     ui.label(crate::i18n::tf_strings(
-                        "Mcp_ApprovalText",
-                        std::slice::from_ref(&a.connection),
+                        "Mcp_ApprovalCounter",
+                        &["1".to_string(), total.to_string()],
                     ));
-                    egui::ScrollArea::vertical()
-                        .max_height(240.0)
-                        .show(ui, |ui| {
-                            let mut sql = a.sql.clone();
-                            crate::widgets::name_field(
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut sql)
-                                        .code_editor()
-                                        .interactive(false)
-                                        .desired_width(480.0),
-                                ),
-                                t("A11y_SqlText"),
-                            );
-                        });
-                    ui.horizontal(|ui| {
-                        let approve = ui.button(RichText::new(t("Mcp_Approve")).strong());
-                        if approve.clicked() {
-                            answers.push((a.id, true));
-                        }
-                        if ui.button(t("Mcp_Reject")).clicked() {
-                            answers.push((a.id, false));
-                        }
+                }
+                ui.label(crate::i18n::tf_strings(
+                    "Mcp_ApprovalText",
+                    std::slice::from_ref(&a.connection),
+                ));
+                egui::ScrollArea::vertical()
+                    .id_salt(("mcp_approval_text", a.id))
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        let mut sql = a.sql.as_str();
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::multiline(&mut sql)
+                                    .code_editor()
+                                    .desired_width(480.0),
+                            ),
+                            t("A11y_SqlText"),
+                        );
                     });
+                ui.horizontal(|ui| {
+                    let approve = ui.button(RichText::new(t("Mcp_Approve")).strong());
+                    if approve.clicked() {
+                        answer = Some((a.id, true));
+                    }
+                    if ui.button(t("Mcp_Reject")).clicked() {
+                        answer = Some((a.id, false));
+                    }
                 });
-        }
+            });
     }
-    if answers.is_empty() {
+    let Some((id, yes)) = answer else {
         return;
-    }
+    };
     let mut approvals = shared.approvals.lock();
-    for (id, yes) in answers {
-        if let Some(pos) = approvals.iter().position(|a| a.id == id) {
-            let a = approvals.remove(pos);
-            let _ = a.reply.send(yes);
-        }
+    if let Some(pos) = approvals.iter().position(|a| a.id == id) {
+        let a = approvals.remove(pos);
+        let _ = a.reply.send(yes);
     }
 }
 

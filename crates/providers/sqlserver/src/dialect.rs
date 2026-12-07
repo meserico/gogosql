@@ -5,8 +5,8 @@
 use crate::ddl::SqlServerDdlGenerator;
 use chrono::{DateTime, FixedOffset, NaiveDateTime};
 use gogosql_abstractions::{
-    InferredColumnType, ProviderId, RoutineArgument, RoutineBodyRule, RoutineDefinition,
-    RowLimitPlacement, SplitterOptions,
+    InferredColumnType, ProviderId, RoutineArgument, RoutineDefinition, RowLimitPlacement,
+    SplitterOptions,
 };
 use gogosql_sql::dialect::{format_timestamp, hex_upper};
 use gogosql_sql::{DdlGenerator, Dialect};
@@ -29,15 +29,7 @@ impl SqlServerDialect {
         Self {
             // GO is not a SQL statement but a batch separator the client acts on, so the splitter
             // has to recognize it or every multi-batch script would be sent as one command.
-            options: SplitterOptions {
-                supports_bracket_identifiers: true,
-                supports_nested_block_comments: true,
-                batch_separator_word: Some("GO"),
-                // A procedure, function, trigger or view body runs to the end of its batch; T-SQL
-                // allows nothing else in that batch, and its statements may end in semicolons.
-                routine_bodies: RoutineBodyRule::UntilBatchSeparator,
-                ..SplitterOptions::ansi()
-            },
+            options: SplitterOptions::sqlserver(),
             ddl: SqlServerDdlGenerator,
         }
     }

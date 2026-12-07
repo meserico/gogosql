@@ -616,15 +616,17 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
     } else if view.dialog.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
-    if let Some(done) = view.file_job.as_ref().and_then(|j| j.poll()) {
-        view.file_job = None;
+    if let Some(done) = super::file_job::take_finished(&mut view.file_job) {
         view.message = Some(match done {
-            PackIo::Exported(Ok(())) => t("Tools_PackExported").to_string(),
-            PackIo::Read(Ok(pack)) => tf_strings(
-                "Tools_PackImported",
-                &[import_pack(&pack, tools).to_string()],
-            ),
-            PackIo::Exported(Err(e)) | PackIo::Read(Err(e)) => e,
+            Err(lost) => lost,
+            Ok(done) => match done {
+                PackIo::Exported(Ok(())) => t("Tools_PackExported").to_string(),
+                PackIo::Read(Ok(pack)) => tf_strings(
+                    "Tools_PackImported",
+                    &[import_pack(&pack, tools).to_string()],
+                ),
+                PackIo::Exported(Err(e)) | PackIo::Read(Err(e)) => e,
+            },
         });
     }
     if let Some(m) = &view.message {

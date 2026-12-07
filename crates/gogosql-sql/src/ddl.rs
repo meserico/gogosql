@@ -1630,12 +1630,18 @@ pub mod ansi {
             &mut limitations,
         ));
         for trigger in &original.triggers {
-            let trigger = trigger.trim().trim_end_matches(';');
-            statements.push(format!("{trigger};"));
+            statements.push(crate::lexer::terminate(
+                trigger,
+                ";",
+                Some(dialect.splitter_options()),
+            ));
         }
         for view in &original.dependents.views {
-            let view = view.create_sql.trim().trim_end_matches(';');
-            statements.push(format!("{view};"));
+            statements.push(crate::lexer::terminate(
+                &view.create_sql,
+                ";",
+                Some(dialect.splitter_options()),
+            ));
         }
         if sqlite_foreign_keys {
             statements.extend(super::sqlite_foreign_key_guard(&modified.name));
@@ -1689,8 +1695,11 @@ pub mod ansi {
                     .all(|c| column_kept(original, modified, &c.name));
             match stored {
                 Some(stored) if unchanged => {
-                    let sql = stored.create_sql.trim().trim_end_matches(';');
-                    statements.push(format!("{sql};"));
+                    statements.push(crate::lexer::terminate(
+                        &stored.create_sql,
+                        ";",
+                        Some(dialect.splitter_options()),
+                    ));
                 }
                 _ => {
                     if stored.is_some_and(|s| !s.described_exactly) {

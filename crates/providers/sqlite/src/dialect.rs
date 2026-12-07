@@ -4,7 +4,7 @@
 //! algorithm (row-limited select, literals, view statements) comes from [`Dialect`]'s defaults.
 
 use crate::ddl::SqliteDdlGenerator;
-use gogosql_abstractions::{InferredColumnType, ProviderId, RoutineBodyRule, SplitterOptions};
+use gogosql_abstractions::{InferredColumnType, ProviderId, SplitterOptions};
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::{Arc, LazyLock};
 
@@ -22,13 +22,7 @@ static INSTANCE: LazyLock<Arc<SqliteDialect>> = LazyLock::new(|| Arc::new(Sqlite
 impl SqliteDialect {
     fn new() -> Self {
         Self {
-            splitter: SplitterOptions {
-                supports_bracket_identifiers: true,
-                supports_backtick_identifiers: true,
-                // A trigger's body is BEGIN … END with semicolons inside.
-                routine_bodies: RoutineBodyRule::BeginEnd,
-                ..SplitterOptions::ansi()
-            },
+            splitter: SplitterOptions::sqlite(),
             ddl: SqliteDdlGenerator,
         }
     }

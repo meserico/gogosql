@@ -811,3 +811,97 @@ fn connect_listener_notify_sends_the_payload_verbatim() {
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+/// MCP `search_data` (and the data search): uuid, jsonb and number columns are read as text, so
+/// the filter runs, and a `%` in the text matches only itself.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn mcp_search_data_reads_every_column_as_text() {
+    use gogosql_data::text_search::{contains_pattern, table_text_filter};
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.mcp_search");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.mcp_search (id uuid PRIMARY KEY, doc jsonb, n integer, note text)",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO it.mcp_search VALUES \
+         ('6f1c6a52-0000-4000-8000-000000000001', '{\"k\": \"Needle\"}', 1, '50% off'), \
+         ('6f1c6a52-0000-4000-8000-000000000002', '{\"k\": \"x\"}', 2, '5000 items')",
+    );
+    let def = s
+        .table_definition(&node(&s, "mcp_search"))
+        .unwrap()
+        .expect("definition");
+    let d = s.dialect();
+    let count = |text: &str| {
+        let pattern = contains_pattern(d.as_ref(), text, false);
+        let filter = table_text_filter(d.as_ref(), &def.columns, &pattern, false).unwrap();
+        rows(
+            &s,
+            &format!("SELECT count(*) FROM it.mcp_search WHERE {filter}"),
+        )[0][0]
+            .clone()
+    };
+    assert_eq!(count("000000000002"), Some("1".into()), "uuid as text");
+    assert_eq!(count("50%"), Some("1".into()), "a % matches itself");
+    assert_eq!(
+        count("needle"),
+        Some("0".into()),
+        "jsonb is a binary-like type, left out"
+    );
+    exec_raw(&s, "DROP TABLE it.mcp_search");
+}
+
+/// Audit cycle 9: backslash readings under `standard_conforming_strings = off`, non-ASCII dollar
+/// tags and names, record-returning calls with a column list, Unicode-escaped setting names and
+/// lexing settings are refused in read-only mode.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn mcp_cycle_nine_bypasses_are_refused() {
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.mcp_cycle9");
+    exec_raw(&s, "CREATE TABLE it.mcp_cycle9 (id integer, name text)");
+    exec_raw(&s, "INSERT INTO it.mcp_cycle9 VALUES (1, 'one')");
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE FUNCTION it.mcp_rec() RETURNS SETOF record LANGUAGE sql AS \
+         $$ SELECT 1 $$",
+    );
+    let read_only = |sql: &str| {
+        gogosql_data::mcp_exec::run_checked(
+            &s,
+            sql,
+            gogosql_data::mcp_exec::McpGrant {
+                powers: gogosql_abstractions::McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &gogosql_abstractions::CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        "SET standard_conforming_strings = off",
+        "SET client_encoding = 'SJIS'",
+        "SET U&\"transaction\\005fread\\005fonly\" = off",
+        "SET U&\"default_\\0074ransaction_read\\005fonly\" = off",
+        "SELECT 'a\\'' , pg_read_file('/etc/hostname') --'",
+        "SELECT $€$'$€$, pg_read_file('/etc/hostname') --'",
+        "SELECT 1 AS x€$a$, pg_read_file('/etc/hostname') AS y, 2 AS z€$a$",
+        "SELECT * FROM it.mcp_rec() AS (x int)",
+        "SELECT 1 -- \r'\nDROP TABLE it.mcp_cycle9 -- '",
+    ] {
+        assert!(read_only(sql).is_err(), "must be refused: {sql}");
+        assert_eq!(
+            rows(&s, "SELECT COUNT(*) FROM it.mcp_cycle9").len(),
+            1,
+            "{sql}"
+        );
+    }
+    read_only("SELECT name FROM it.mcp_cycle9").expect("a plain read");
+    read_only("SELECT $tag$x$tag$ AS v").expect("an ASCII dollar tag");
+}

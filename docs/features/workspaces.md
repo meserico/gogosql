@@ -78,7 +78,8 @@ The start screen and the place where sessions are managed.
   it holds is set aside as `work-sessions.json.unreadable-<time>` before the new state is
   written. A damaged file is set aside the same way. Bookmarks, the query history, the export
   and import histories, the saved connections, the window placement, scheduled tasks, saved
-  exports and the preferences follow the same rule. The MCP server reads the work sessions,
+  exports, the preferences and `workbench.json` (templates, reports, saved filters, virtual keys,
+  run and formatter options) follow the same rule. The MCP server reads the work sessions,
   bookmarks and query history through the window's own stores, so it always sees what the
   window wrote.
 

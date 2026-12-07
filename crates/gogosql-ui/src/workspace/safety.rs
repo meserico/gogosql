@@ -21,32 +21,45 @@ pub fn rules(state: &AppState, descriptor: &ConnectionDescriptor) -> SafetyRules
     state.settings.ext.environments.effective(descriptor)
 }
 
-/// The upper-cased words of a statement outside any parentheses, in order. The dialect's own
-/// tokenizer (the one owner of SQL lexing) drops comments, literals and quoted names, so a
-/// `WHERE` inside any of them (`#` comments, dollar quotes, nested comments included) never counts.
-/// Also says whether every comment, string and quote was closed under that reading.
-fn top_level_words(sql: &str, options: &SplitterOptions) -> (Vec<String>, bool) {
-    let mut words = Vec::new();
-    let mut depth = 0usize;
+/// The upper-cased words of each parenthesised scope of a statement, innermost scopes first
+/// and the top level last (`nested == false`). The dialect's own tokenizer (the one owner of SQL
+/// lexing) drops comments, literals and quoted names, so a `WHERE` inside any of them (`#`
+/// comments, dollar quotes, nested comments included) never counts. Also says whether every
+/// comment, string and quote was closed under that reading.
+fn scopes(sql: &str, options: &SplitterOptions) -> (Vec<(Vec<String>, bool)>, bool) {
     let (tokens, complete) = tokenize_checked(sql, Some(options));
+    let mut open: Vec<Vec<String>> = vec![Vec::new()];
+    let mut done = Vec::new();
     for token in tokens {
         match token.kind {
-            TokenKind::Word if depth == 0 => words.push(token.text.to_ascii_uppercase()),
-            TokenKind::Punctuation => match token.text {
-                "(" => depth += 1,
-                ")" => depth = depth.saturating_sub(1),
-                _ => {}
-            },
+            TokenKind::Word => {
+                if let Some(scope) = open.last_mut() {
+                    scope.push(token.text.to_ascii_uppercase());
+                }
+            }
+            TokenKind::Punctuation if token.text == "(" => open.push(Vec::new()),
+            TokenKind::Punctuation if token.text == ")" && open.len() > 1 => {
+                if let Some(scope) = open.pop() {
+                    done.push((scope, true));
+                }
+            }
             _ => {}
         }
     }
-    (words, complete)
+    // Unclosed parentheses close at the end of the text, the top level last.
+    while let Some(scope) = open.pop() {
+        let nested = !open.is_empty();
+        done.push((scope, nested));
+    }
+    (done, complete)
 }
 
 /// Whether a statement is an UPDATE or DELETE that touches every row (no WHERE of its own).
 /// Behind a CTE list (`WITH x AS (...) DELETE ...`) the main verb is the first statement verb
-/// outside the CTE bodies, and only a WHERE outside parentheses counts: a WHERE inside a CTE
-/// or a sub-query does not bound the write, and `FOR UPDATE` on a read is not a write.
+/// outside the CTE bodies, and only a WHERE in the write's own scope counts: a WHERE inside a
+/// CTE or a sub-query does not bound the write, and `FOR UPDATE` on a read is not a write.
+/// A data-modifying CTE body (`WITH d AS (DELETE FROM t RETURNING *) SELECT …`) is a write of
+/// its own and is checked the same way.
 ///
 /// Fail-closed: the statement is flagged when any reading the server could make of it
 /// ([`gogosql_sql::lexer::readings`]: session-dependent backslashes and `"` quotes) is an
@@ -58,7 +71,16 @@ pub fn is_unbounded_write(sql: &str, options: &SplitterOptions) -> bool {
 }
 
 fn unbounded_in(sql: &str, options: &SplitterOptions) -> bool {
-    let (words, complete) = top_level_words(sql, options);
+    let (scopes, complete) = scopes(sql, options);
+    scopes
+        .iter()
+        .any(|(words, nested)| unbounded_scope(words, *nested, complete))
+}
+
+/// One scope's verdict: its statement verb (after a CTE list) is UPDATE or DELETE and no WHERE
+/// (or `WHERE CURRENT OF`) of the same scope bounds it. A nested scope counts only as a whole
+/// statement (`DELETE … FROM`, `UPDATE … SET`), never a bare word such as a privilege list.
+fn unbounded_scope(words: &[String], nested: bool, complete: bool) -> bool {
     let Some(first) = words.first() else {
         return false;
     };
@@ -75,14 +97,20 @@ fn unbounded_in(sql: &str, options: &SplitterOptions) -> bool {
     let Some(verb_at) = verb_at else {
         return false;
     };
-    if !matches!(words[verb_at].as_str(), "UPDATE" | "DELETE") {
+    let verb = words[verb_at].as_str();
+    if !matches!(verb, "UPDATE" | "DELETE") {
+        return false;
+    }
+    let rest = &words[verb_at + 1..];
+    if nested
+        && !rest
+            .iter()
+            .any(|w| w == if verb == "UPDATE" { "SET" } else { "FROM" })
+    {
         return false;
     }
     // A write whose text leaves something open is flagged: its WHERE may be read otherwise.
-    !complete
-        || !words[verb_at..]
-            .iter()
-            .any(|w| w == "WHERE" || w == "CURRENT")
+    !complete || !rest.iter().any(|w| w == "WHERE" || w == "CURRENT")
 }
 
 /// The one-based lines of the unbounded writes of a script, for the warning while typing.
@@ -356,6 +384,21 @@ mod tests {
             "WITH x AS (SELECT id FROM t) DELETE FROM t WHERE id IN (SELECT id FROM x)"
         ));
         assert!(u("UPDATE t SET a = (SELECT b FROM s WHERE s.id = 1)"));
+        // A data-modifying CTE is a write of its own, whatever the outer verb.
+        assert!(u(
+            "WITH d AS (DELETE FROM orders RETURNING *) SELECT count(*) FROM d"
+        ));
+        assert!(u(
+            "WITH u AS (UPDATE t SET a = 1 RETURNING id) SELECT * FROM u"
+        ));
+        assert!(!u(
+            "WITH d AS (DELETE FROM orders WHERE id = 1 RETURNING *) SELECT count(*) FROM d"
+        ));
+        assert!(u(
+            "WITH a AS (SELECT 1), d AS (DELETE FROM t RETURNING *) SELECT * FROM d WHERE x = 1"
+        ));
+        // A privilege list is not a statement.
+        assert!(!u("GRANT SELECT, UPDATE (a) ON t TO u"));
         // A bracketed name is a name where the dialect quotes with brackets.
         let brackets = SplitterOptions {
             supports_bracket_identifiers: true,

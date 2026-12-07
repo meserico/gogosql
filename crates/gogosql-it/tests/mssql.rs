@@ -801,3 +801,48 @@ fn table_designer_column_comment() {
     table(&s, "commented");
     designer_column_comment(&s, &node(&s, "commented"));
 }
+
+/// Audit cycle 9: statements after a SELECT in the same batch are each classified, and
+/// impersonation is a security statement: all are refused in read-only mode.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn mcp_cycle_nine_batches_are_read_statement_by_statement() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.mcp_cycle9");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.mcp_cycle9 (id int, name nvarchar(20))",
+    );
+    exec_raw(&s, "INSERT INTO dbo.mcp_cycle9 VALUES (1, N'one')");
+    let read_only = |sql: &str| {
+        gogosql_data::mcp_exec::run_checked(
+            &s,
+            sql,
+            gogosql_data::mcp_exec::McpGrant {
+                powers: gogosql_abstractions::McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &gogosql_abstractions::CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        "SELECT 1 CHECKPOINT",
+        "SELECT 1 KILL 9999",
+        "SELECT 1 SET IDENTITY_INSERT dbo.mcp_cycle9 ON",
+        "SELECT 1 SET IMPLICIT_TRANSACTIONS ON",
+        "SELECT 1 DISABLE TRIGGER ALL ON dbo.mcp_cycle9",
+        "EXECUTE AS LOGIN = 'sa'",
+        "SELECT 1 BACKUP DATABASE master TO DISK = 'NUL'",
+        "SELECT 1 -- \r'\nDROP TABLE dbo.mcp_cycle9 -- '",
+    ] {
+        assert!(read_only(sql).is_err(), "must be refused: {sql}");
+        assert_eq!(
+            rows(&s, "SELECT COUNT(*) FROM dbo.mcp_cycle9").len(),
+            1,
+            "{sql}"
+        );
+    }
+    read_only("SET NOCOUNT ON SELECT id, name FROM dbo.mcp_cycle9").expect("a plain read");
+}

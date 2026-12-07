@@ -5,9 +5,7 @@
 //! once the server is known.
 
 use crate::ddl::MySqlDdlGenerator;
-use gogosql_abstractions::{
-    InferredColumnType, ProviderId, RoutineBodyRule, RoutineDefinition, SplitterOptions,
-};
+use gogosql_abstractions::{InferredColumnType, ProviderId, RoutineDefinition, SplitterOptions};
 use gogosql_sql::dialect::starts_with_ci;
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::{Arc, LazyLock};
@@ -37,28 +35,7 @@ static MARIADB_NO_BACKSLASH: LazyLock<Arc<MySqlDialect>> =
 impl MySqlDialect {
     fn new(backslash_escapes: bool, mariadb: bool) -> Self {
         Self {
-            options: SplitterOptions {
-                // MySQL escapes with backslashes by default and treats # as a line comment, so a
-                // splitter tuned for ANSI rules would cut statements in the wrong places.
-                supports_backtick_identifiers: true,
-                supports_backslash_escapes: backslash_escapes,
-                supports_hash_line_comments: true,
-                // Routines are written either with the client's DELIMITER directive or, pasted on
-                // their own, as BEGIN … END with semicolons inside; both are understood.
-                routine_bodies: RoutineBodyRule::BeginEnd,
-                supports_delimiter_directive: true,
-                // Read exactly as the server does, or the MCP guard and the read-only check could
-                // miss code the server runs: `5--1` is a subtraction, `/*! … */` is code, and
-                // `"…"` is a string with backslash escapes (unless ANSI_QUOTES, which the session
-                // can switch on: fail-closed checks read the text both ways, and likewise for
-                // NO_BACKSLASH_ESCAPES).
-                dash_comment_needs_space: true,
-                supports_executable_comments: true,
-                double_quote_is_string: true,
-                backslash_depends_on_session: true,
-                double_quote_depends_on_session: true,
-                ..SplitterOptions::ansi()
-            },
+            options: SplitterOptions::mysql(backslash_escapes),
             ddl: MySqlDdlGenerator::new(),
             backslash_escapes,
             mariadb,

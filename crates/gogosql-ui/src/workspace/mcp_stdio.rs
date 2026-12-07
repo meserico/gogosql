@@ -64,8 +64,10 @@ impl StdioOptions {
         Ok(options)
     }
 
-    /// The settings in force: the preferences, narrowed by the command line.
-    pub fn effective(&self, prefs: &McpSettings) -> McpSettings {
+    /// The settings in force: the preferences, narrowed by the command line. The connections
+    /// named on the command line are resolved against `saved`, so a name on one side and an id
+    /// on the other still meet.
+    pub fn effective(&self, prefs: &McpSettings, saved: &[ConnectionDescriptor]) -> McpSettings {
         let mut s = prefs.clone();
         if !self.allow_writes && s.enabled() {
             let powers = s.powers();
@@ -82,21 +84,16 @@ impl StdioOptions {
             s.max_rows = n.clamp(1, prefs.max_rows.max(1));
         }
         if !self.connections.is_empty() {
-            s.allowed_connections = if prefs.allowed_connections.is_empty() {
-                self.connections.clone()
-            } else {
-                // Both lists must allow it: the command line cannot widen the preferences.
-                self.connections
-                    .iter()
-                    .filter(|c| {
-                        prefs
-                            .allowed_connections
-                            .iter()
-                            .any(|p| p.trim().eq_ignore_ascii_case(c.trim()))
-                    })
-                    .cloned()
-                    .collect()
+            let named = McpSettings {
+                allowed_connections: self.connections.clone(),
+                ..McpSettings::default()
             };
+            // Both lists must allow it: the command line cannot widen the preferences.
+            s.allowed_connections = saved
+                .iter()
+                .filter(|d| mcp_tools::allowed(&named, d) && mcp_tools::allowed(prefs, d))
+                .map(|d| d.id.to_string())
+                .collect();
             if s.allowed_connections.is_empty() {
                 // Nothing matches both: allow nothing rather than everything.
                 s.allowed_connections = vec![String::from("\u{0}none")];
@@ -244,13 +241,6 @@ pub fn run(args: Vec<String>) -> i32 {
     let _logging = gogosql_core::init_logging(&paths);
     let registry = gogosql_providers::registry();
     let stores = Stores::open(&paths, registry.clone());
-    let settings = options.effective(&stores.current_settings().ext.mcp);
-    if !settings.enabled() {
-        eprintln!(
-            "gogosql --mcp-stdio: the MCP server is disabled. Choose a mode in Preferences > MCP server."
-        );
-        return 1;
-    }
     let saved = match stores.load_connections() {
         Ok(s) => s,
         Err(e) => {
@@ -258,6 +248,13 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    let settings = options.effective(&stores.current_settings().ext.mcp, &saved);
+    if !settings.enabled() {
+        eprintln!(
+            "gogosql --mcp-stdio: the MCP server is disabled. Choose a mode in Preferences > MCP server."
+        );
+        return 1;
+    }
     let host = StdioHost {
         settings,
         library: stores.library(),
@@ -351,19 +348,38 @@ mod tests {
             .map(String::from),
         )
         .unwrap();
+        let descriptor = |name: &str| ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: name.into(),
+            provider_id: gogosql_abstractions::ProviderId::new("sqlite"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let saved = vec![descriptor("Prod"), descriptor("Dev")];
+        let prod_id = saved[0].id.to_string();
         let prefs = McpSettings::default();
-        let s = o.effective(&prefs);
+        let s = o.effective(&prefs, &saved);
         assert!(!s.enabled(), "a disabled server stays disabled");
         assert_eq!(s.max_rows, 10);
-        assert_eq!(s.allowed_connections, vec!["Prod".to_string()]);
+        assert_eq!(s.allowed_connections, vec![prod_id.clone()]);
+        // A name on the command line meets an id in the preferences.
+        let by_id = McpSettings {
+            allowed_connections: vec![prod_id.clone()],
+            ..McpSettings::default()
+        };
+        assert_eq!(
+            o.effective(&by_id, &saved).allowed_connections,
+            vec![prod_id]
+        );
         let mut prefs = McpSettings {
             allowed_connections: vec!["Dev".into()],
             ..McpSettings::default()
         };
         prefs.set_mode(McpMode::ReadWrite);
-        let s = o.effective(&prefs);
+        let s = o.effective(&prefs, &saved);
         assert_eq!(s.powers(), McpMode::ReadWrite.preset());
-        let no_writes = StdioOptions::default().effective(&prefs);
+        let no_writes = StdioOptions::default().effective(&prefs, &saved);
         assert!(
             !no_writes.powers().can_write(),
             "no --allow-writes, no write powers"
@@ -379,6 +395,6 @@ mod tests {
             max_rows: Some(100_000_000),
             ..StdioOptions::default()
         };
-        assert_eq!(huge.effective(&prefs).max_rows, prefs.max_rows);
+        assert_eq!(huge.effective(&prefs, &saved).max_rows, prefs.max_rows);
     }
 }

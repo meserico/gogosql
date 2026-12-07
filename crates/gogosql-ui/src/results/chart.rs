@@ -10,7 +10,7 @@
 use super::aggregates::number;
 use super::copy::display;
 use super::text_formats::xml_escape;
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::theme::Palette;
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
@@ -77,6 +77,9 @@ pub struct ChartState {
     data: Option<ChartData>,
     /// The last layout and what it was made from: laid out again only when one of them changes.
     scene: Option<(SceneKey, Scene)>,
+    /// The last layout turned into egui shapes (text laid out), with the origin and scale they
+    /// were made for: a frame only adds them, it never rebuilds them.
+    painted: Option<(Pos2, f32, Vec<egui::Shape>)>,
     /// The SVG or PNG export being written, as a background task (see [`super::file_io`]).
     write: Option<crate::tasks::Pending<std::path::PathBuf>>,
 }
@@ -89,12 +92,34 @@ struct PngCapture {
     rgba: Vec<u8>,
 }
 
-/// Rows projected for the chart, with the version of the data they came from.
+/// Rows projected for the chart, with the version of the data they came from. Only the
+/// charted columns are copied: each row holds the cells of `needed`, in that order.
 struct ChartData {
     version: u64,
+    needed: Vec<usize>,
     columns: Vec<ResultColumn>,
+    /// The columns at `needed`, for the legend.
+    charted: Vec<ResultColumn>,
     rows: Vec<Vec<Value>>,
 }
+
+/// What a layout reads of the chart's choices: column indexes into the rows it is given.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Axes {
+    pub kind: ChartKind,
+    pub x: Option<usize>,
+    pub ys: Vec<usize>,
+    pub stacked: bool,
+    pub zoom: (f64, f64),
+}
+
+/// The most points, bars or line vertices a cartesian chart draws per pixel of plot width:
+/// above that, rows are bucketed (each bucket keeps its lowest and highest value).
+const SAMPLES_PER_PIXEL: f32 = 2.0;
+/// The most points a scatter draws; more rows are sampled evenly.
+const MAX_SCATTER_POINTS: usize = 5_000;
+/// The most slices a pie draws; the smallest rows beyond are grouped into one slice.
+const MAX_PIE_SLICES: usize = 60;
 
 /// Everything a layout depends on besides the rows.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,6 +198,7 @@ impl ChartState {
             message: None,
             data: None,
             scene: None,
+            painted: None,
             write: None,
         }
     }
@@ -204,11 +230,57 @@ impl ChartState {
     /// The rows changed: the next frame lays the chart out again.
     pub fn invalidate(&mut self) {
         self.scene = None;
+        self.painted = None;
     }
 
-    /// The chart laid out for `size`, from the cache when nothing it depends on changed.
+    /// The choices a layout reads, as indexes into the result's columns.
+    pub fn axes(&self) -> Axes {
+        Axes {
+            kind: self.kind,
+            x: self.x,
+            ys: self.ys.clone(),
+            stacked: self.stacked,
+            zoom: self.zoom,
+        }
+    }
+
+    /// The columns a chart of `columns` reads: X first, then the series.
+    fn needed(&self, columns: usize) -> Vec<usize> {
+        self.x
+            .into_iter()
+            .chain(self.ys.iter().copied())
+            .filter(|c| *c < columns)
+            .collect()
+    }
+
+    /// The axes over rows projected to `needed` (X at 0 when there is one, then the series).
+    fn narrow_axes(&self, needed: &[usize]) -> Axes {
+        let at = |c: usize| needed.iter().position(|n| *n == c);
+        Axes {
+            kind: self.kind,
+            x: self.x.and_then(at),
+            ys: self.ys.iter().filter_map(|y| at(*y)).collect(),
+            stacked: self.stacked,
+            zoom: self.zoom,
+        }
+    }
+
+    /// The chart laid out for `size` over full rows (indexed by column ordinal), from the
+    /// cache when nothing it depends on changed.
     pub fn scene(
         &mut self,
+        columns: &[ResultColumn],
+        rows: &[Vec<Value>],
+        size: Vec2,
+        colors: [Color32; 3],
+    ) -> &Scene {
+        let axes = self.axes();
+        self.scene_for(&axes, columns, rows, size, colors)
+    }
+
+    fn scene_for(
+        &mut self,
+        axes: &Axes,
         columns: &[ResultColumn],
         rows: &[Vec<Value>],
         size: Vec2,
@@ -225,8 +297,9 @@ impl ChartState {
             rows: rows.len(),
         };
         if self.scene.as_ref().is_none_or(|(k, _)| *k != key) {
-            let scene = layout(self, columns, rows, size, colors[0], colors[1], colors[2]);
+            let scene = layout(axes, columns, rows, size, colors[0], colors[1], colors[2]);
             self.scene = Some((key, scene));
+            self.painted = None;
         }
         static EMPTY: Scene = Scene {
             size: Vec2::ZERO,
@@ -288,8 +361,12 @@ fn short_number(v: f64) -> String {
 }
 
 /// Lays a chart out in a `size` box.
+///
+/// Bounded whatever the rows: a cartesian chart keeps at most about two samples per pixel of
+/// the zoomed window (each bucket's lowest and highest row of the first series), a scatter
+/// [`MAX_SCATTER_POINTS`], a pie [`MAX_PIE_SLICES`]; the chart then says how many rows it shows.
 pub fn layout(
-    state: &ChartState,
+    state: &Axes,
     columns: &[ResultColumn],
     rows: &[Vec<Value>],
     size: Vec2,
@@ -355,9 +432,28 @@ pub fn layout(
         let radius = ((size.y - legend_h) / 2.0 - 16.0)
             .min(size.x * 0.3)
             .max(10.0);
+        // The largest slices are drawn; the rest are grouped into one "Other" slice.
+        let mut kept: Vec<usize> = (0..rows.len()).collect();
+        let mut other = 0.0;
+        if rows.len() > MAX_PIE_SLICES {
+            kept.select_nth_unstable_by(MAX_PIE_SLICES - 2, |a, b| {
+                value(&rows[*b], y).total_cmp(&value(&rows[*a], y))
+            });
+            other = kept[MAX_PIE_SLICES - 1..]
+                .iter()
+                .map(|i| value(&rows[*i], y).max(0.0))
+                .sum();
+            kept.truncate(MAX_PIE_SLICES - 1);
+            kept.sort_unstable();
+        }
+        let grouped = rows.len() - kept.len();
+        let other_label = t("Chart_Other");
+        let slices = kept
+            .iter()
+            .map(|i| (label_of(&rows[*i]), value(&rows[*i], y).max(0.0)))
+            .chain((grouped > 0).then(|| (other_label.to_string(), other)));
         let mut angle = -std::f64::consts::FRAC_PI_2;
-        for (i, r) in rows.iter().enumerate() {
-            let v = value(r, y).max(0.0);
+        for (i, (label, v)) in slices.enumerate() {
             if total <= 0.0 || v <= 0.0 {
                 continue;
             }
@@ -382,13 +478,16 @@ pub fn layout(
                 });
                 scene.shapes.push(Shape::Text {
                     pos: Pos2::new(size.x * 0.75 + 14.0, ly),
-                    text: format!("{}  {:.1}%", label_of(r), v / total * 100.0),
+                    text: format!("{label}  {:.1}%", v / total * 100.0),
                     color: foreground,
                     size: 11.5,
                     align: 1,
                 });
             }
             angle += sweep;
+        }
+        if grouped > 0 {
+            notice(&mut scene, tf("Chart_PieGrouped", &[&grouped]), muted);
         }
         return scene;
     }
@@ -493,10 +592,8 @@ pub fn layout(
     };
     // X labels, thinned to fit.
     let every = ((rows.len() as f32 * 70.0 / plot.width()).ceil() as usize).max(1);
-    for (i, r) in rows.iter().enumerate() {
-        if i % every != 0 {
-            continue;
-        }
+    for i in (0..rows.len()).step_by(every) {
+        let r = &rows[i];
         let mut text = match &numeric_x {
             Some(xs) => short_number(xs[i]),
             None => label_of(r),
@@ -520,11 +617,26 @@ pub fn layout(
         color: muted,
         width: 1.0,
     });
+    // The rows drawn: every row while they fit, else a bounded sample (see `layout`).
+    let picks = if scatter {
+        even_sample(rows.len(), MAX_SCATTER_POINTS)
+    } else {
+        let buckets = ((plot.width() * SAMPLES_PER_PIXEL / 2.0) as usize).max(8);
+        min_max_buckets(rows.len(), buckets, |i| value(&rows[i], state.ys[0]))
+    };
+    if picks.len() < rows.len() {
+        notice(
+            &mut scene,
+            tf("Chart_Sampled", &[&picks.len(), &rows.len()]),
+            muted,
+        );
+    }
     match state.kind {
         ChartKind::Bar => {
             let groups = if stacked { 1 } else { state.ys.len() };
             let bar_w = (slot * 0.8 / groups as f32).max(1.0);
-            for (i, r) in rows.iter().enumerate() {
+            for &i in &picks {
+                let r = &rows[i];
                 let mut base_pos = 0.0;
                 let mut base_neg = 0.0;
                 for (s, y) in state.ys.iter().enumerate() {
@@ -557,24 +669,25 @@ pub fn layout(
             }
         }
         ChartKind::Line | ChartKind::Area => {
-            let mut baseline: Vec<f64> = vec![0.0; rows.len()];
+            // Indexed by position in `picks`.
+            let mut baseline: Vec<f64> = vec![0.0; picks.len()];
             for (s, y) in state.ys.iter().enumerate() {
                 let color = SERIES[s % SERIES.len()];
-                let tops: Vec<f64> = rows
+                let tops: Vec<f64> = picks
                     .iter()
                     .enumerate()
-                    .map(|(i, r)| value(r, *y) + if stacked { baseline[i] } else { 0.0 })
+                    .map(|(k, &i)| value(&rows[i], *y) + if stacked { baseline[k] } else { 0.0 })
                     .collect();
                 let points: Vec<Pos2> = tops
                     .iter()
-                    .enumerate()
-                    .map(|(i, v)| Pos2::new(to_x(i), to_y(*v)))
+                    .zip(&picks)
+                    .map(|(v, &i)| Pos2::new(to_x(i), to_y(*v)))
                     .collect();
                 if state.kind == ChartKind::Area {
                     let mut poly = points.clone();
-                    for i in (0..rows.len()).rev() {
+                    for (k, &i) in picks.iter().enumerate().rev() {
                         let b = if stacked {
-                            baseline[i]
+                            baseline[k]
                         } else {
                             0.0f64.clamp(lo, hi)
                         };
@@ -598,9 +711,9 @@ pub fn layout(
         ChartKind::Scatter => {
             for (s, y) in state.ys.iter().enumerate() {
                 let color = SERIES[s % SERIES.len()];
-                for (i, r) in rows.iter().enumerate() {
+                for &i in &picks {
                     scene.shapes.push(Shape::Circle {
-                        center: Pos2::new(to_x(i), to_y(value(r, *y))),
+                        center: Pos2::new(to_x(i), to_y(value(&rows[i], *y))),
                         radius: 3.0,
                         color,
                     });
@@ -612,9 +725,64 @@ pub fn layout(
     scene
 }
 
+/// Says in the chart's bottom-right corner that not every row is drawn.
+fn notice(scene: &mut Scene, text: String, color: Color32) {
+    scene.shapes.push(Shape::Text {
+        pos: Pos2::new(scene.size.x - 12.0, scene.size.y - 10.0),
+        text,
+        color,
+        size: 11.0,
+        align: -1,
+    });
+}
+
+/// At most `max` indexes of `0..n`, evenly spread (every index when they fit).
+fn even_sample(n: usize, max: usize) -> Vec<usize> {
+    if n <= max {
+        return (0..n).collect();
+    }
+    (0..max).map(|k| k * n / max).collect()
+}
+
+/// The indexes of `0..n` to draw when at most `buckets` buckets fit: every index when they fit,
+/// else each bucket's lowest and highest `value`, in order, so peaks and dips stay visible.
+fn min_max_buckets(n: usize, buckets: usize, value: impl Fn(usize) -> f64) -> Vec<usize> {
+    if n <= buckets * 2 {
+        return (0..n).collect();
+    }
+    let mut out = Vec::with_capacity(buckets * 2);
+    for b in 0..buckets {
+        let (start, end) = (
+            b * n / buckets,
+            ((b + 1) * n / buckets).max(b * n / buckets + 1),
+        );
+        let (mut lo, mut hi) = (start, start);
+        for i in start..end.min(n) {
+            let v = value(i);
+            if v < value(lo) {
+                lo = i;
+            }
+            if v > value(hi) {
+                hi = i;
+            }
+        }
+        out.push(lo.min(hi));
+        if lo != hi {
+            out.push(lo.max(hi));
+        }
+    }
+    out
+}
+
 /// Paints a scene at `origin`.
 pub fn paint(painter: &egui::Painter, origin: Pos2, scene: &Scene) {
+    painter.extend(egui_shapes(painter, origin, scene));
+}
+
+/// A scene as egui shapes at `origin`, text laid out: built once per layout by the chart view.
+fn egui_shapes(painter: &egui::Painter, origin: Pos2, scene: &Scene) -> Vec<egui::Shape> {
     let at = |p: Pos2| origin + p.to_vec2();
+    let mut out = Vec::with_capacity(scene.shapes.len());
     for shape in &scene.shapes {
         match shape {
             Shape::Line {
@@ -622,20 +790,24 @@ pub fn paint(painter: &egui::Painter, origin: Pos2, scene: &Scene) {
                 color,
                 width,
             } => {
-                painter.add(egui::Shape::line(
+                out.push(egui::Shape::line(
                     points.iter().map(|p| at(*p)).collect(),
                     Stroke::new(*width, *color),
                 ));
             }
             Shape::Rect { rect, color } => {
-                painter.rect_filled(rect.translate(origin.to_vec2()), 1.0, *color);
+                out.push(egui::Shape::rect_filled(
+                    rect.translate(origin.to_vec2()),
+                    1.0,
+                    *color,
+                ));
             }
             Shape::Polygon { points, color } => {
                 // Areas are not convex: drawn as thin vertical strips would be heavy, so the
                 // polygon goes to egui's path tessellator, which fills non-convex shapes well
                 // enough for monotonic X.
                 let pts: Vec<Pos2> = points.iter().map(|p| at(*p)).collect();
-                painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                out.push(egui::Shape::Path(egui::epaint::PathShape {
                     points: pts,
                     closed: true,
                     fill: *color,
@@ -647,7 +819,7 @@ pub fn paint(painter: &egui::Painter, origin: Pos2, scene: &Scene) {
                 radius,
                 color,
             } => {
-                painter.circle_filled(at(*center), *radius, *color);
+                out.push(egui::Shape::circle_filled(at(*center), *radius, *color));
             }
             Shape::Text {
                 pos,
@@ -661,16 +833,14 @@ pub fn paint(painter: &egui::Painter, origin: Pos2, scene: &Scene) {
                     0 => egui::Align2::CENTER_CENTER,
                     _ => egui::Align2::LEFT_CENTER,
                 };
-                painter.text(
-                    at(*pos),
-                    anchor,
-                    text,
-                    egui::FontId::proportional(*size),
-                    *color,
-                );
+                let galley =
+                    painter.layout_no_wrap(text.clone(), egui::FontId::proportional(*size), *color);
+                let rect = anchor.anchor_size(at(*pos), galley.size());
+                out.push(egui::Shape::galley(rect.min, galley, *color));
             }
         }
     }
+    out
 }
 
 fn svg_color(c: Color32) -> String {
@@ -762,30 +932,53 @@ pub enum ChartEvent {
     SaveToScript(String),
 }
 
-/// Draws the chart over rows projected by `project`, called again only when `version` changes,
-/// so a large result is not copied on every frame.
+/// Draws the chart over rows projected by `project`, called again only when `version` or the
+/// charted columns change, so a large result is not copied on every frame. `project` gets the
+/// charted column indexes (`needed`, X first) and returns every column the user may pick plus
+/// the rows holding just the `needed` cells, in that order (see [`pick`]).
 pub fn show_projected(
     ui: &mut Ui,
     app: &AppState,
     state: &mut ChartState,
     version: u64,
-    project: impl FnOnce() -> (Vec<ResultColumn>, Vec<Vec<Value>>),
+    project: impl FnOnce(&dyn Fn(usize) -> Vec<usize>) -> (Vec<ResultColumn>, Vec<Vec<Value>>),
 ) -> Option<ChartEvent> {
     let data = match state.data.take() {
-        Some(data) if data.version == version => data,
+        Some(data)
+            if data.version == version && data.needed == state.needed(data.columns.len()) =>
+        {
+            data
+        }
         _ => {
-            let (columns, rows) = project();
+            let needed = std::cell::Cell::new(Vec::new());
+            let (columns, rows) = project(&|columns| {
+                let n = state.needed(columns);
+                needed.set(n.clone());
+                n
+            });
             state.invalidate();
+            let needed = needed.take();
+            let charted = needed.iter().map(|c| columns[*c].clone()).collect();
             ChartData {
                 version,
+                needed,
                 columns,
+                charted,
                 rows,
             }
         }
     };
-    let event = show(ui, app, state, &data.columns, &data.rows);
+    let event = show(ui, app, state, &data);
     state.data = Some(data);
     event
+}
+
+/// The cells of `row` at `needed`, in that order (NULL past its end): a projected chart row.
+pub fn pick(row: &[Value], needed: &[usize]) -> Vec<Value> {
+    needed
+        .iter()
+        .map(|c| row.get(*c).cloned().unwrap_or(Value::Null))
+        .collect()
 }
 
 /// Draws the chart view: its bar of choices and the chart.
@@ -793,9 +986,9 @@ fn show(
     ui: &mut Ui,
     app: &AppState,
     state: &mut ChartState,
-    columns: &[ResultColumn],
-    rows: &[Vec<Value>],
+    data: &ChartData,
 ) -> Option<ChartEvent> {
+    let (columns, rows) = (&data.columns[..], &data.rows[..]);
     let p = Palette::of(ui.ctx());
     let mut event = None;
     crate::widgets::toolbar(ui, |ui| {
@@ -887,13 +1080,22 @@ fn show(
     state.last_rect = Some(rect);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, p.surface);
-    let scene = state.scene(
-        columns,
-        rows,
-        rect.size(),
-        [p.foreground, p.muted, p.border],
-    );
-    paint(&painter, rect.min, scene);
+    // Laid out over the projected rows: the axes point into `needed`, and so do the columns.
+    let axes = state.narrow_axes(&data.needed);
+    let colors = [p.foreground, p.muted, p.border];
+    state.scene_for(&axes, &data.charted, rows, rect.size(), colors);
+    let ppp = ui.ctx().pixels_per_point();
+    if state
+        .painted
+        .as_ref()
+        .is_none_or(|(origin, scale, _)| *origin != rect.min || *scale != ppp)
+        && let Some((_, scene)) = &state.scene
+    {
+        state.painted = Some((rect.min, ppp, egui_shapes(&painter, rect.min, scene)));
+    }
+    if let Some((_, _, shapes)) = &state.painted {
+        painter.extend(shapes.iter().cloned());
+    }
 
     // Zoom with the wheel around the pointer, pan by dragging, reset with a double-click.
     if response.hovered() {
@@ -1006,7 +1208,7 @@ mod tests {
         ];
         let s = ChartState::guess(&cols(), &rows);
         let scene = layout(
-            &s,
+            &s.axes(),
             &cols(),
             &rows,
             Vec2::new(400.0, 300.0),
@@ -1035,7 +1237,7 @@ mod tests {
         let mut s = ChartState::guess(&cols(), &rows);
         s.kind = ChartKind::Scatter;
         let scene = layout(
-            &s,
+            &s.axes(),
             &cols(),
             &rows,
             Vec2::new(400.0, 300.0),
@@ -1048,6 +1250,110 @@ mod tests {
             .iter()
             .filter(|s| matches!(s, Shape::Line { points, .. } if points.len() == 2))
             .count()
+    }
+
+    fn many_rows(n: usize) -> Vec<Vec<Value>> {
+        (0..n)
+            .map(|i| vec![Value::Text(i.to_string()), Value::Int((i % 97) as i64)])
+            .collect()
+    }
+
+    fn count(scene: &Scene, f: impl Fn(&Shape) -> bool) -> usize {
+        scene.shapes.iter().filter(|s| f(s)).count()
+    }
+
+    #[test]
+    fn a_large_result_draws_a_bounded_chart_and_says_so() {
+        let rows = many_rows(200_000);
+        let size = Vec2::new(400.0, 300.0);
+        for kind in [
+            ChartKind::Bar,
+            ChartKind::Line,
+            ChartKind::Area,
+            ChartKind::Scatter,
+        ] {
+            let mut s = ChartState::guess(&cols(), &rows);
+            s.kind = kind;
+            let scene = layout(
+                &s.axes(),
+                &cols(),
+                &rows,
+                size,
+                Color32::BLACK,
+                Color32::GRAY,
+                Color32::LIGHT_GRAY,
+            );
+            let rects = count(&scene, |s| matches!(s, Shape::Rect { .. }));
+            let circles = count(&scene, |s| matches!(s, Shape::Circle { .. }));
+            let vertices: usize = scene
+                .shapes
+                .iter()
+                .map(|s| match s {
+                    Shape::Line { points, .. } | Shape::Polygon { points, .. } => points.len(),
+                    _ => 0,
+                })
+                .sum();
+            assert!(rects <= 2_000, "{kind:?}: {rects} bars");
+            assert!(circles <= MAX_SCATTER_POINTS, "{kind:?}: {circles} points");
+            assert!(vertices <= 5_000, "{kind:?}: {vertices} vertices");
+            assert!(
+                scene
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(s, Shape::Text { text, .. } if text.contains("200000"))),
+                "{kind:?} says it shows a sample"
+            );
+        }
+        // A small result is drawn whole, with no notice.
+        let rows = many_rows(10);
+        let s = ChartState::guess(&cols(), &rows);
+        let scene = layout(
+            &s.axes(),
+            &cols(),
+            &rows,
+            size,
+            Color32::BLACK,
+            Color32::GRAY,
+            Color32::LIGHT_GRAY,
+        );
+        assert_eq!(count(&scene, |s| matches!(s, Shape::Rect { .. })), 10 + 1);
+    }
+
+    #[test]
+    fn a_pie_of_many_rows_groups_the_smallest_slices() {
+        let rows: Vec<Vec<Value>> = (0..500)
+            .map(|i| vec![Value::Text(i.to_string()), Value::Int(i + 1)])
+            .collect();
+        let mut s = ChartState::guess(&cols(), &rows);
+        s.kind = ChartKind::Pie;
+        let scene = layout(
+            &s.axes(),
+            &cols(),
+            &rows,
+            Vec2::new(600.0, 2000.0),
+            Color32::BLACK,
+            Color32::GRAY,
+            Color32::LIGHT_GRAY,
+        );
+        assert_eq!(
+            count(&scene, |s| matches!(s, Shape::Polygon { .. })),
+            MAX_PIE_SLICES
+        );
+        // The largest row is kept.
+        assert!(
+            scene
+                .shapes
+                .iter()
+                .any(|s| matches!(s, Shape::Text { text, .. } if text.starts_with("499 ")))
+        );
+    }
+
+    #[test]
+    fn min_max_buckets_keep_peaks_in_order() {
+        let values = [0.0, 9.0, 1.0, 1.0, -5.0, 2.0, 3.0, 3.0];
+        let picks = min_max_buckets(values.len(), 2, |i| values[i]);
+        assert_eq!(picks, vec![0, 1, 4, 6]);
+        assert_eq!(min_max_buckets(3, 2, |i| i as f64), vec![0, 1, 2]);
     }
 
     #[test]

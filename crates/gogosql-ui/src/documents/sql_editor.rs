@@ -357,7 +357,7 @@ impl SqlEditorDocument {
             return;
         }
         self.begin_run();
-        self.results.clear_unpinned();
+        self.results.clear_unpinned(state);
         self.marked_line = None;
         let request = ExecutionRequest {
             statements,
@@ -578,10 +578,7 @@ impl SqlEditorDocument {
             let grid = self.results.grid_mut(tab);
             let applied = outcome.is_ok();
             if let Some(grid) = grid {
-                grid.applying = false;
-                if applied {
-                    grid.mark_applied(count);
-                }
+                grid.end_apply(applied.then_some(count));
             }
             match outcome {
                 Ok(result) => {
@@ -644,7 +641,7 @@ impl SqlEditorDocument {
                     return;
                 }
                 if let Some(grid) = self.results.grid_mut(tab) {
-                    grid.applying = true;
+                    grid.begin_apply();
                     let result = grid.result.clone();
                     let count = changes.len();
                     self.apply = Some(Apply {

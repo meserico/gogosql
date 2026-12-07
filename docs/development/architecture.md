@@ -12,7 +12,7 @@ Dependencies go downward: a crate uses only those listed above it.
 | Crate | Role |
 |---|---|
 | `gogosql-abstractions` | Plain data and small traits shared by every crate: values, results, metadata nodes, table definitions, errors (`GgsError`, codes `GGS-xxx-nnnn`), cancellation, task context, transfer types, history entries, settings |
-| `gogosql-sql` | SQL without a server: the `Dialect` trait, the lexer (the one owner of every engine's quoting and comment rules), tokenizer, splitter, classifier, formatter, completion scope, name resolution, DDL generation, the MCP statement guard |
+| `gogosql-sql` | SQL without a server: the `Dialect` trait, the lexer (the one owner of every engine's quoting and comment rules), tokenizer, splitter, classifier, formatter, completion scope, name resolution, DDL generation, the MCP statement guard (which also decides what a read-only connection may run), with the one table of special functions and the one `SET` rule it shares |
 | `gogosql-core` | Notifications, background tasks, error reporter, app paths, logging |
 | `gogosql-persistence` | JSON stores and the secret store (system keychain) |
 | `gogosql-localization` | The strings, in English, Italian, Spanish, French and German (`resources/*.json`, embedded at compile time) |
@@ -47,7 +47,7 @@ comment where it is used. Where they are used today:
 | Chain of Responsibility | translating driver errors into `GgsError` |
 | Decorator | connection setup (startup SQL, keep-alive), the command limits (timeout and Stop) around every driver call (`gogosql_data::cancel::guarded` and `CancelWatch`, shared by PostgreSQL, MySQL, SQLite and DuckDB; Oracle bounds its calls the same way with its call timeout), the import source that replays its type sample |
 | Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache, the SQL editor's laid-out text (kept per text revision), the SQL Server Entra ID sign-in that renews the access token before each login (`EntraSignIn`), the persistence `JsonFile` that never saves over a store file it could not read |
-| Memento | the dock layout, document snapshots, undo of grid edits, the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early) |
+| Memento | the dock layout, document snapshots, undo of grid edits, the edits a grid Apply sent (`ResultGrid::begin_apply`, folded by `mark_applied`), the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early) |
 | Facade | `AppState`, the persistence crate |
 | Singleton | localization, fonts, preferences |
 | Iterator | the statements of a large script read a window at a time (`admin::script_stream::StatementStream`) |

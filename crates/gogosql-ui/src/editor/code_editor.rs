@@ -125,8 +125,15 @@ struct CaretFacts {
     brackets: Option<(usize, usize)>,
 }
 
-/// (revision, char count, round brackets) of a buffer.
-type TextFacts = (Revision, usize, Arc<[(usize, char)]>);
+/// What is derived from a buffer once per revision (and splitter rules): its char count, its
+/// round brackets and its byte/char index.
+struct TextFacts {
+    key: Revision,
+    splitter: Option<SplitterOptions>,
+    chars: usize,
+    brackets: Arc<[(usize, char)]>,
+    index: text_ops::CharIndex,
+}
 
 /// (revision, needle, match case, matches).
 type FindCache = (Revision, String, bool, Matches);
@@ -204,6 +211,8 @@ pub struct CodeEditor {
     /// The buffer's char count and round brackets, for a revision: a caret move only searches
     /// them, it never tokenizes the buffer again.
     text_facts: Option<TextFacts>,
+    /// The lexing rules of the connection's dialect, from the last frame's environment.
+    splitter: Option<SplitterOptions>,
     popup: Option<Popup>,
     explicit_request: bool,
     /// What the document lays over the text.
@@ -270,6 +279,7 @@ impl CodeEditor {
             outside_edits: 0,
             caret_facts: None,
             text_facts: None,
+            splitter: None,
             popup: None,
             explicit_request: false,
             decorations: Decorations::default(),
@@ -388,21 +398,43 @@ impl CodeEditor {
         {
             return facts;
         }
-        if self.text_facts.as_ref().is_none_or(|(k, ..)| *k != key) {
-            let brackets = super::decorations::bracket_tokens(&self.text, None);
-            self.text_facts = Some((key, self.text.chars().count(), brackets.into()));
-        }
-        let caret_byte = self.caret_byte();
-        let Some((_, chars, brackets)) = &self.text_facts else {
+        self.text_facts();
+        let Some(text_facts) = &self.text_facts else {
             return CaretFacts::default();
         };
+        let caret_byte = text_facts.index.byte_of_char(&self.text, caret);
         let facts = CaretFacts {
-            chars: *chars,
+            chars: text_facts.chars,
             line_col: text_ops::line_col(&self.text, caret),
-            brackets: super::decorations::bracket_partner(brackets, caret_byte),
+            brackets: super::decorations::bracket_partner(&text_facts.brackets, caret_byte),
         };
         self.caret_facts = Some((key, caret, facts));
         facts
+    }
+
+    /// The facts of the current revision, computed when the text or the splitter rules changed.
+    /// Bracket pairs follow the dialect's lexing (`#` comments, backtick names, dollar quotes),
+    /// and a buffer past the highlighting limit is not scanned for them at all.
+    fn text_facts(&mut self) -> &TextFacts {
+        let key = self.revision();
+        let facts = match self.text_facts.take() {
+            Some(f) if f.key == key && f.splitter == self.splitter => f,
+            _ => {
+                let brackets = if self.text.len() > super::highlight::HIGHLIGHT_LIMIT {
+                    Vec::new()
+                } else {
+                    super::decorations::bracket_tokens(&self.text, self.splitter.as_ref())
+                };
+                TextFacts {
+                    key,
+                    splitter: self.splitter.clone(),
+                    chars: self.text.chars().count(),
+                    brackets: brackets.into(),
+                    index: text_ops::CharIndex::new(&self.text),
+                }
+            }
+        };
+        self.text_facts.insert(facts)
     }
 
     /// The text widget (carets, folds): read by the UI tests.
@@ -676,6 +708,9 @@ impl CodeEditor {
 
         // A change made from outside (a template, a replace, the formatter) is one undo step,
         // recorded before its selection replaces the carets.
+        if self.splitter.as_ref() != env.splitter {
+            self.splitter = env.splitter.cloned();
+        }
         let time = ui.input(|i| i.time);
         self.view
             .sync(&self.text, env.splitter, time, self.outside_edits);
@@ -808,6 +843,10 @@ impl CodeEditor {
     ) {
         use super::decorations::{Mark, paint};
         let brackets = self.caret_facts().brackets;
+        // Offsets convert through the revision's line index, never a scan from the start.
+        self.text_facts();
+        let no_index = text_ops::CharIndex::default();
+        let index = self.text_facts.as_ref().map_or(&no_index, |f| &f.index);
         let p = Palette::of(ui.ctx());
         let painter = ui.painter_at(out.response.rect);
         let galley = &out.galley;
@@ -816,10 +855,27 @@ impl CodeEditor {
         // Decorations come in buffer offsets (bytes, or chars for the tab stops); the galley
         // holds the shown text, folds replaced by their placeholder.
         let shown = |c: usize| map.to_display(c);
-        let to_char = |b: usize| shown(text_ops::char_of_byte(&self.text, b.min(self.text.len())));
+        let to_char = |b: usize| shown(index.char_of_byte(&self.text, b));
         let char_at =
             |pos| super::decorations::char_at(galley, origin, pos).map(|c| map.to_buffer(c));
-        for (s, e) in &self.decorations.parameters {
+        // Only what lies in the visible rows is painted: a long script's other marks cost
+        // nothing but a comparison.
+        let clip = painter.clip_rect();
+        let visible = (
+            char_at(clip.left_top())
+                .map_or(0, |c| index.byte_of_char(&self.text, c))
+                .saturating_sub(1),
+            char_at(clip.right_bottom()).map_or(self.text.len(), |c| {
+                index.byte_of_char(&self.text, c.saturating_add(1))
+            }),
+        );
+        let in_view = |s: usize, e: usize| e >= visible.0 && s <= visible.1;
+        for (s, e) in self
+            .decorations
+            .parameters
+            .iter()
+            .filter(|(s, e)| in_view(*s, *e))
+        {
             paint(
                 &painter,
                 galley,
@@ -839,7 +895,12 @@ impl CodeEditor {
                 Mark::Underline(p.accent.gamma_multiply(0.55)),
             );
         }
-        for d in &self.decorations.diagnostics {
+        for d in self
+            .decorations
+            .diagnostics
+            .iter()
+            .filter(|d| in_view(d.start, d.end))
+        {
             let color = if d.error { p.danger } else { p.warning };
             let (s, e) = (to_char(d.start), to_char(d.end.max(d.start + 1)));
             paint(&painter, galley, origin, s, e, Mark::Wavy(color));
@@ -874,7 +935,7 @@ impl CodeEditor {
         if let Some(pos) = response.hover_pos()
             && let Some(c) = char_at(pos)
         {
-            let byte = text_ops::byte_of_char(&self.text, c);
+            let byte = index.byte_of_char(&self.text, c);
             // A diagnostic under the pointer explains itself.
             if let Some(d) = self
                 .decorations
@@ -992,7 +1053,8 @@ impl CodeEditor {
             let counter = match self
                 .find
                 .current
-                .and_then(|c| matches.iter().position(|m| *m == c))
+                // The matches are in text order: a binary search, not a scan per repaint.
+                .and_then(|c| matches.binary_search(&c).ok())
             {
                 Some(i) => tf("Editor_FindCount", &[&(i + 1), &matches.len()]),
                 None if self.find.needle.is_empty() => String::new(),
@@ -1127,7 +1189,9 @@ impl CodeEditor {
             if ui
                 .add(IconButton::new(icons::CLOSE, t("Common_Close")))
                 .clicked()
-                || ui.input(|i| i.key_pressed(Key::Escape))
+                // Only an Escape meant for this bar closes it (as in the find bar): one meant
+                // for the completion list, the find bar or a dialog leaves it open.
+                || (r.lost_focus() && ui.input(|i| i.key_pressed(Key::Escape)))
             {
                 self.goto.open = false;
                 self.request_focus = true;

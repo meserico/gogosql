@@ -468,3 +468,52 @@ fn export_query_refuses_unsafe_paths_and_asks_before_writing() {
     .unwrap();
     assert!(target.exists());
 }
+
+#[test]
+fn every_file_tool_refuses_a_private_key_and_asks_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = host(dir.path(), McpMode::Administrator);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(std::path::PathBuf::from)
+        .expect("a home folder");
+    let key = home.join(".ssh").join("id_ed25519").display().to_string();
+    let key_csv = home
+        .join(".ssh")
+        .join("id_ed25519.csv")
+        .display()
+        .to_string();
+    let parent = dir.path().join("..").join("x.csv").display().to_string();
+    for path in [&key, &key_csv, &parent, &"relative.csv".to_string()] {
+        for (tool, args) in [
+            (
+                "import_csv",
+                json!({"connection": "a", "table": "t", "path": path}),
+            ),
+            (
+                "import_csv",
+                json!({"connection": "a", "table": "t", "path": path, "apply": true}),
+            ),
+            (
+                "export_query",
+                json!({"connection": "a", "sql": "SELECT 1", "path": path}),
+            ),
+            ("backup", json!({"connection": "a", "path": path})),
+            ("restore", json!({"connection": "a", "path": path})),
+        ] {
+            let e = call(&h, tool, args).unwrap_err();
+            assert!(e.starts_with("Refused"), "{tool} {path}: {e}");
+        }
+    }
+    // A preview reads the file: the user is asked first, and a "no" reads nothing.
+    let file = dir.path().join("rows.csv");
+    std::fs::write(&file, "id,name,amount\n1,a,1\n").unwrap();
+    h.refuse = true;
+    let e = call(
+        &h,
+        "import_csv",
+        json!({"connection": "a", "table": "t", "path": file}),
+    )
+    .unwrap_err();
+    assert!(e.contains("did not approve"), "{e}");
+}

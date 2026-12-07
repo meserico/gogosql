@@ -4,12 +4,14 @@
 
 use super::copy::{display, full_text};
 use crate::i18n::{t, tf};
+use crate::state::AppState;
+use crate::tasks::Pending;
 use crate::theme::Palette;
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, GgsError};
 use gogosql_abstractions::{ResultSet, Value};
-use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// How a row of the comparison came out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,7 +82,7 @@ pub fn equal(a: &Value, b: &Value, tolerance: f64) -> bool {
     if tolerance > 0.0
         && let (Some(x), Some(y)) = (number(a), number(b))
     {
-        return (x - y).abs() <= tolerance || (x.is_nan() && y.is_nan());
+        return x == y || (x - y).abs() <= tolerance || (x.is_nan() && y.is_nan());
     }
     if let (Some(x), Some(y)) = (exact_number(a), exact_number(b)) {
         return x == y;
@@ -152,7 +154,8 @@ fn key_part(v: &Value) -> KeyPart<'_> {
 /// Compares two results column by column (matched by name, see [`pair_columns`]). `keys` are
 /// pair indexes of left columns identifying a row; empty compares by position. `ignored` and
 /// the returned `changed` sets are pair indexes too. A column on one side only counts as changed
-/// on every matched row.
+/// on every matched row. Rows sharing a key pair in order: the n-th left row of a key with the
+/// n-th right row of it; the rows left over are one-sided.
 pub fn diff(
     left: &ResultSet,
     right: &ResultSet,
@@ -160,6 +163,25 @@ pub fn diff(
     ignored: &HashSet<usize>,
     tolerance: f64,
 ) -> Vec<DiffRow> {
+    diff_until(left, right, keys, ignored, tolerance, &|| false)
+        .map(|d| d.rows)
+        .unwrap_or_default()
+}
+
+/// Rows compared between two looks at `cancelled`.
+const CANCEL_CHECK_ROWS: usize = 4096;
+
+/// [`diff`], given up (`None`) as soon as `cancelled` says so; it is asked once per block of
+/// rows. The result also counts the right rows whose key another right row has.
+fn diff_until(
+    left: &ResultSet,
+    right: &ResultSet,
+    keys: &[usize],
+    ignored: &HashSet<usize>,
+    tolerance: f64,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Diffed> {
+    let stop = |i: usize| i.is_multiple_of(CANCEL_CHECK_ROWS) && cancelled();
     let pairs = pair_columns(left, right);
     let compare_rows = |l: usize, r: usize| -> HashSet<usize> {
         let lrow = &left.rows.rows[l];
@@ -208,6 +230,9 @@ pub fn diff(
         _ => {
             let n = left.rows.rows.len().max(right.rows.rows.len());
             for i in 0..n {
+                if stop(i) {
+                    return None;
+                }
                 let l = (i < left.rows.rows.len()).then_some(i);
                 let r = (i < right.rows.rows.len()).then_some(i);
                 out.push(match (l, r) {
@@ -216,7 +241,7 @@ pub fn diff(
                     (l, r) => only(l, r, RowDiff::OnlyRight),
                 });
             }
-            return out;
+            return Some(Diffed::new(out, 0));
         }
     };
     fn key_of<'a>(
@@ -234,39 +259,72 @@ pub fn diff(
             })
             .collect()
     }
-    let mut right_index: HashMap<Vec<KeyPart<'_>>, usize> = HashMap::new();
+    // Every right row of a key, in order: a key need not be unique.
+    let mut right_index: HashMap<Vec<KeyPart<'_>>, VecDeque<usize>> = HashMap::new();
     for (i, row) in right.rows.rows.iter().enumerate() {
+        if stop(i) {
+            return None;
+        }
         right_index
             .entry(key_of(row, &key_columns, true))
-            .or_insert(i);
+            .or_default()
+            .push_back(i);
     }
-    let mut matched = HashSet::new();
+    let duplicates = right_index.values().map(|rows| rows.len() - 1).sum();
+    let mut matched = vec![false; right.rows.rows.len()];
     for (l, row) in left.rows.rows.iter().enumerate() {
-        match right_index.get(&key_of(row, &key_columns, false)) {
-            Some(&r) => {
-                matched.insert(r);
+        if stop(l) {
+            return None;
+        }
+        match right_index
+            .get_mut(&key_of(row, &key_columns, false))
+            .and_then(|rows| rows.pop_front())
+        {
+            Some(r) => {
+                matched[r] = true;
                 out.push(matched_row(l, r));
             }
             None => out.push(only(Some(l), None, RowDiff::OnlyLeft)),
         }
     }
-    for r in 0..right.rows.rows.len() {
-        if !matched.contains(&r) {
+    for (r, done) in matched.iter().enumerate() {
+        if !done {
             out.push(only(None, Some(r), RowDiff::OnlyRight));
         }
     }
-    out
+    Some(Diffed::new(out, duplicates))
 }
 
-/// A finished diff, made on a background thread.
+/// A finished diff, made on a background task.
 struct Diffed {
     rows: Vec<DiffRow>,
     /// Rows of each kind (Same, Changed, OnlyLeft, OnlyRight).
     counts: [usize; 4],
+    /// Right rows whose key is not unique (paired in order with the left rows of that key).
+    duplicates: usize,
 }
 
-/// The compare tab. The diff runs on a background thread (the results are shared, not
-/// copied), so a large comparison never blocks the window.
+impl Diffed {
+    fn new(rows: Vec<DiffRow>, duplicates: usize) -> Self {
+        let mut counts = [0; 4];
+        for r in &rows {
+            counts[match r.kind {
+                RowDiff::Same => 0,
+                RowDiff::Changed => 1,
+                RowDiff::OnlyLeft => 2,
+                RowDiff::OnlyRight => 3,
+            }] += 1;
+        }
+        Self {
+            rows,
+            counts,
+            duplicates,
+        }
+    }
+}
+
+/// The compare tab. The diff runs as a background task (the results are shared, not copied),
+/// so a large comparison never blocks the window; a new diff cancels the one running.
 pub struct CompareView {
     left: (String, ResultSet),
     right: (String, ResultSet),
@@ -278,8 +336,10 @@ pub struct CompareView {
     rows: Vec<DiffRow>,
     dirty: bool,
     counts: [usize; 4],
+    /// Right rows sharing a key, from the last diff.
+    duplicates: usize,
     /// The diff being made, when one is running.
-    pending: Option<Receiver<Diffed>>,
+    pending: Option<Pending<Diffed>>,
     /// Indexes into `rows` of the rows shown, and the "only differences" they were taken for.
     shown: (Vec<usize>, bool),
 }
@@ -300,56 +360,44 @@ impl CompareView {
             rows: Vec::new(),
             dirty: true,
             counts: [0; 4],
+            duplicates: 0,
             pending: None,
             shown: (Vec::new(), true),
         }
     }
 
     /// Starts the diff again with the current keys, ignored columns and tolerance. A diff
-    /// already running is dropped: its result is never read.
-    fn refresh(&mut self, ctx: &egui::Context) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    /// already running is cancelled (dropping its `Pending` does it) and stops at its next block
+    /// of rows.
+    fn refresh(&mut self, state: &AppState) {
+        self.pending = None;
         let (left, right) = (self.left.1.clone(), self.right.1.clone());
         let (keys, ignored, tolerance) = (self.keys.clone(), self.ignored.clone(), self.tolerance);
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let rows = diff(&left, &right, &keys, &ignored, tolerance);
-            let mut counts = [0; 4];
-            for r in &rows {
-                counts[match r.kind {
-                    RowDiff::Same => 0,
-                    RowDiff::Changed => 1,
-                    RowDiff::OnlyLeft => 2,
-                    RowDiff::OnlyRight => 3,
-                }] += 1;
-            }
-            if tx.send(Diffed { rows, counts }).is_ok() {
-                ctx.request_repaint();
-            }
-        });
-        self.pending = Some(rx);
+        let descriptor = BackgroundTaskDescriptor::new("Compare_Comparing")
+            .category(BackgroundTaskCategory::General);
+        self.pending = Some(state.spawn(descriptor, move |_, token| {
+            diff_until(&left, &right, &keys, &ignored, tolerance, &|| {
+                token.is_cancelled()
+            })
+            .ok_or(GgsError::Cancelled)
+        }));
         self.dirty = false;
     }
 
-    /// Takes the diff once its thread is done.
+    /// Takes the diff once its task is done (a failure was reported by the task service).
     fn poll(&mut self) {
-        let Some(rx) = &self.pending else { return };
-        match rx.try_recv() {
-            Ok(done) => {
-                self.rows = done.rows;
-                self.counts = done.counts;
-                self.shown.0.clear();
-                self.pending = None;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.pending = None,
+        if let Some(Ok(done)) = crate::tasks::take_finished(&mut self.pending) {
+            self.rows = done.rows;
+            self.counts = done.counts;
+            self.duplicates = done.duplicates;
+            self.shown.0.clear();
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    pub fn show(&mut self, ui: &mut Ui, state: &AppState) {
         let p = Palette::of(ui.ctx());
         if self.dirty {
-            self.refresh(ui.ctx());
+            self.refresh(state);
         }
         self.poll();
         let counts = self.counts;
@@ -408,9 +456,20 @@ impl CompareView {
                 .size(12.0)
                 .color(p.muted),
             );
+            if self.duplicates > 0 {
+                ui.label(
+                    RichText::new(tf("Compare_DuplicateKeys", &[&self.duplicates]))
+                        .size(12.0)
+                        .color(p.warning),
+                );
+            }
         });
         if self.dirty {
-            self.refresh(ui.ctx());
+            self.refresh(state);
+        }
+        if self.pending.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
         }
         if self.shown.1 != self.only_differences
             || (self.shown.0.is_empty() && !self.rows.is_empty())
@@ -562,6 +621,41 @@ mod tests {
         );
         let d = diff(&a, &b, &[0], &HashSet::new(), 0.0);
         assert_eq!(d[1].kind, RowDiff::Changed);
+    }
+
+    #[test]
+    fn duplicate_keys_pair_in_order() {
+        let rows = || {
+            set(vec![
+                vec![Value::Int(1), Value::Float(1.0)],
+                vec![Value::Int(1), Value::Float(2.0)],
+                vec![Value::Int(1), Value::Float(3.0)],
+            ])
+        };
+        let d = diff(&rows(), &rows(), &[0], &HashSet::new(), 0.0);
+        assert!(d.iter().all(|r| r.kind == RowDiff::Same), "{d:?}");
+        assert_eq!(d.len(), 3);
+        // One right row fewer: the last left row of the key is left over.
+        let mut right = rows();
+        Arc::make_mut(&mut right.rows).rows.pop();
+        let done = diff_until(&rows(), &right, &[0], &HashSet::new(), 0.0, &|| false).unwrap();
+        let kinds: Vec<_> = done.rows.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, vec![RowDiff::Same, RowDiff::Same, RowDiff::OnlyLeft]);
+        assert_eq!(done.duplicates, 1);
+        assert_eq!(done.counts, [2, 0, 1, 0]);
+    }
+
+    #[test]
+    fn a_cancelled_diff_stops() {
+        let a = set(vec![vec![Value::Int(1), Value::Float(1.0)]]);
+        assert!(diff_until(&a, &a, &[0], &HashSet::new(), 0.0, &|| true).is_none());
+    }
+
+    #[test]
+    fn equal_infinities_are_equal_with_a_tolerance() {
+        let inf = Value::Float(f64::INFINITY);
+        assert!(equal(&inf, &inf, 0.5));
+        assert!(!equal(&inf, &Value::Float(f64::NEG_INFINITY), 0.5));
     }
 
     #[test]
