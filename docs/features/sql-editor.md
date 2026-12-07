@@ -1,0 +1,249 @@
+# SQL editor
+
+The SQL editor is where scripts are written and run against a connection. It runs a statement,
+a selection or a whole script, streams each statement's outcome into its own results tab, and
+helps while typing with completion, hover cards, templates, folding and multiple carets.
+
+![The SQL editor with a script and its results](../screenshots/02-sql-editor.png)
+
+## Running statements
+
+Run the statement under the caret, the selection, or the whole script. Each statement's outcome
+appears in the results area as soon as it finishes, so a long script fills in tab by tab.
+
+- **Where:** Query menu, editor header buttons.
+- **How:**
+
+  | Command | Shortcut | Runs |
+  |---|---|---|
+  | Execute | F5 | the selection, or the whole script when nothing is selected |
+  | Execute Selection | Ctrl+F5 | only the selected text |
+  | Execute Current Statement | Ctrl+Enter | the statement under the caret |
+  | Execute Whole Script | Ctrl+Shift+Enter | every statement in the editor |
+  | Cancel Execution | Shift+F5 | stops the run |
+
+- The statement that Ctrl+Enter would run is underlined in the editor as the caret moves.
+- **Notes:** a cancelled run keeps the results already received. Running a script that opens
+  straight on a production connection asks first ("Run on production?") with "Run anyway" or
+  "Open without running".
+
+## Row limit per editor
+
+Each editor can fetch more or fewer rows per result than the global preference.
+
+- **Where:** the rows list in the editor header, next to the snippets and search buttons.
+- **How:** **Rows: default (n)** follows Preferences > Results > **Maximum rows per result**;
+  **Rows: 100**, **Rows: 1000**, **Rows: 10000**, **Rows: 100000** or **Rows: 1000000** set this
+  editor's own limit, and the number box beside the list takes any value from 1 to 1,000,000.
+- **Notes:** the limit is saved with the editor in the work session and comes back with it.
+
+## Manual commit and rollback
+
+Each editor can switch off auto-commit, so changes stay in an open transaction until you decide.
+
+- **Where:** "Auto-commit" check box in the editor header, with Commit and Rollback buttons.
+- **How:** clear "Auto-commit"; run your statements; press Commit or Rollback.
+- **Notes:** grid changes cannot be saved while the transaction is pending: commit or roll back
+  first.
+
+## Run options: stop on error, commit every N
+
+Controls what a script does when a statement fails and how often it commits.
+
+- **Where:** Query > Run options.
+- **How:**
+  - "Stop at the first error" (on by default); off, the error is recorded and the script goes on.
+  - "Commit every N statements": in manual-commit mode only; 0 leaves the transaction to you.
+
+## Results tabs, titles and pinning
+
+Every statement result gets its own tab: a grid, rows affected, a schema change, messages or an
+error card that links back to the statement.
+
+- **Where:** results area under the editor; Query > Run in a new results tab.
+- **How:**
+  - A `-- title: Monthly totals` comment above a statement names its result tab.
+  - "Pin: keep this result on the next run" keeps a tab when the script runs again.
+  - "Run in a new results tab" keeps all current tabs and adds the new results beside them.
+  - An error card has "Go to the statement (line N)".
+
+## Parameters and variables
+
+Scripts can hold placeholders that are filled in before the statement reaches the engine.
+
+- **Where:** asked automatically when running; Query > Parameters and variables.
+- **How:**
+  - Recognised forms: `:name`, `?` (numbered in order), `&var` / `&&var`, `${var}`.
+  - Each value is written as Text, Number, "SQL as typed" or NULL.
+  - Values are remembered for the next run.
+- **Notes:** placeholders inside strings, comments and quoted identifiers are left alone.
+
+## Result format hints in comments
+
+A comment tells the editor to show a result as text instead of a grid.
+
+- **How:** put `/*csv*/`, `/*json*/`, `/*insert*/`, `/*html*/`, `/*xml*/` or `/*text*/` right
+  after SELECT or before the statement; the result opens as text in that format.
+- **Notes:** hints are read from comments only and never change what the engine runs. A
+  `-- chart:` comment draws a chart instead (see Charts and reports).
+
+## Completion
+
+Suggestions for keywords, schemas, tables, views and columns while typing.
+
+- **Where:** automatic while typing; Ctrl+Space on demand.
+- **How:**
+  - Columns of a table are offered after its alias (`o.` lists the columns of `orders o`).
+  - Saved queries with a `-- keyword: name` line expand when you type the name and Tab.
+  - Query > Expand * into columns replaces `SELECT *` under the caret with the column list.
+  - Query > Suggest JOINs proposes JOIN clauses from the foreign keys of the tables in use.
+
+## Hover cards and Ctrl+click
+
+Rest the pointer on a table or view name to see its columns, types, keys and foreign keys;
+Ctrl+click opens the object.
+
+- **Where:** editor, while connected.
+
+## Error diagnostics
+
+A statement that fails is underlined with a wavy line; the pointer over it shows the error.
+
+- **How:** when the engine says where the error is, only that word, quoted name or character
+  is underlined: PostgreSQL and Oracle report a position, SQLite the offset of a syntax error,
+  DuckDB the line and column of its `LINE n:` caret, SQL Server the line (and the name its
+  message quotes, such as `Invalid object name 'x'`), MySQL and MariaDB the `near '…' at line n`
+  of a syntax error. Otherwise the whole failing statement is marked.
+- **Notes:** the underline clears on the next run or the next edit.
+
+## Unknown tables and columns
+
+Names the connection's catalogue does not know are underlined in amber while you type; the
+pointer over one shows "Unknown table or view 'x' on this connection" or "Unknown column 'c' in
+'t'".
+
+- **Where:** editor, while connected; turned off with Preferences > Editor > **Underline
+  unknown tables and columns while typing**.
+- **How:** the check runs in the background once typing pauses for 0.7 s, against the same
+  catalogue cache completion uses. Tables after FROM, JOIN, UPDATE and INSERT INTO are checked;
+  columns are checked when written as `alias.column` or `table.column`, through the aliases of
+  the statement.
+- **Notes:** to avoid false alarms nothing is flagged that cannot be placed for certain: common
+  table expressions, tables and views the same script creates, temporary tables (`#t`), table
+  variables (`@t`), derived tables, table functions, names in other databases (three parts),
+  schemas the catalogue does not list, the engines' own dictionaries (`sys`,
+  `information_schema`, `pg_catalog`, `USER_`/`ALL_`/`DBA_` views, `sqlite_` tables, `DUAL`),
+  statements other than SELECT, WITH, INSERT, UPDATE and DELETE, and unqualified columns.
+  Tables are flagged only when the catalogue could be read in full (very large servers are
+  read partially).
+
+## Templates, macros and snippets
+
+Reusable text inserted by a trigger word, a shortcut or a menu.
+
+- **Where:** Snippets button in the editor header (built-in skeletons: SELECT, JOIN, GROUP BY,
+  INSERT, UPDATE, DELETE, CREATE TABLE, CREATE INDEX, CTE, CASE, BEGIN … COMMIT);
+  Query > Templates and macros for your own.
+- **How:**
+  - Each template has a Name, a Trigger, a body and an optional Shortcut (e.g. `Ctrl+Alt+1`).
+  - Type the trigger and press Tab to expand it.
+  - In the body, `${name:default}` are tab stops, `${cursor}` the final caret, and `$SELECTION$`
+    the text selected when a macro runs.
+  - A Preview shows the result.
+
+## Outline and saved queries
+
+A side panel with the outline of the script and your library of saved queries.
+
+- **Where:** Query > Outline and saved queries.
+- **How:**
+  - Outline: the script's statements and CTEs; it follows the caret, a click jumps there.
+  - Saved: `.sql` files kept in folders (`folder/name`); "Save the editor's text", "Insert at the
+    caret", Delete. A `-- keyword: name` line makes the query expand from its name + Tab.
+
+## Database and schema switcher
+
+Change the current database or schema of the editor's connection without leaving the keyboard.
+
+- **Where:** Query > Switch database (Ctrl+9), Switch schema (Ctrl+0); editor header menu.
+- **Notes:** an engine that cannot switch on an open session says so.
+
+## Editing aids
+
+| Feature | Where / shortcut |
+|---|---|
+| Find / Replace (match case, replace all) | Ctrl+F / Ctrl+H, Edit menu |
+| Go to Line | Ctrl+G |
+| Toggle Comment | Ctrl+/ |
+| Make Uppercase / Make Lowercase | Ctrl+Shift+U / Ctrl+Shift+L |
+| Format SQL | Ctrl+Shift+F |
+| Duplicate line | Ctrl+Shift+D |
+| Insert UUID | Query menu |
+| Add caret above / below | Ctrl+Alt+Up / Ctrl+Alt+Down |
+| Add next occurrence to selection | Ctrl+D |
+| Fold / Unfold | Ctrl+Alt+[ / Ctrl+Alt+] |
+| Fold all / Unfold all | Ctrl+Alt+M / Ctrl+Alt+J |
+| Toggle bookmark on a line | Ctrl+F2 |
+
+![Find and replace in the editor](../screenshots/05-find.png)
+
+- Foldable regions: `BEGIN … END`, `CASE … END`, brackets over several lines, block comments.
+- The bracket matching the one at the caret is highlighted.
+
+## Formatter options
+
+Format SQL lays a statement out one clause per line; its style is configurable.
+
+- **Where:** Query > Formatter options.
+- **How:** Keywords (UPPER CASE, lower case, As written), Indent, Commas (Inline, Trailing,
+  Leading), with a Before / After preview.
+- **Notes:** only whitespace and keyword case change; literals, comments and identifiers stay as
+  typed.
+
+## Drag from the object explorer
+
+Drag an object from the Object Explorer into the editor: its name is
+inserted where it is dropped.
+
+## Query history
+
+Every statement that ran is recorded and searchable.
+
+- **Where:** View > Query History.
+- **How:** search by statement, connection or error; open an entry in a new editor; "Remove from
+  history"; "Clear history" (asks first).
+
+## Query with its own connection
+
+An editor with a dedicated connection to the same server: its transactions and session settings
+do not affect other editors.
+
+- **Where:** Query > New query with its own connection.
+- **Notes:** the tab is titled "(own session)".
+
+## SQLCMD mode
+
+SQL Server scripts written for sqlcmd run in the editor.
+
+- **Where:** Query > SQLCMD mode (toggle).
+- **How:** `:setvar NAME value`, `$(NAME)`, `:r file`, `:on error exit|ignore` and `GO n` (run a
+  batch n times) are expanded on the client before the script runs.
+- **Engines:** SQL Server.
+
+## LISTEN / NOTIFY
+
+Listen to PostgreSQL notification channels and send notifications.
+
+- **Where:** View > LISTEN / NOTIFY.
+- **How:** choose a connection, Listen on a channel; each notification shows Time, Channel, PID
+  and Payload; filter by channel or payload; Notify sends one; Stop listening (UNLISTEN).
+- **Engines:** PostgreSQL.
+- **Notes:** listening uses a connection of its own, so the session stays free for queries.
+
+## Client statistics
+
+Per-run measures to compare one version of a query with the previous one.
+
+- **Where:** Query > Client statistics.
+- **How:** total time, server time, statements, result sets, rows read and affected, round trips,
+  bytes received (approx.) and errors for the last runs side by side, with the average.

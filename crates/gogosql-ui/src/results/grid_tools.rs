@@ -1,0 +1,2692 @@
+//! The grid's professional tools (phase 3 of the parity plan): record view, selection
+//! aggregates, per-column filters (saved per table), quick filters from a value and the top 30
+//! values, grouping with counts and duplicates, load more / load all, duplicate and paste rows,
+//! set a value on many cells (NULL, DEFAULT, NOW()), SQL expressions in cells (`\func`),
+//! undo/redo of pending edits, BLOB load/save, follow a foreign key to the filtered table in
+//! either direction, descriptive text beside foreign keys, hide/pin/reorder columns with a
+//! searchable column manager, heatmap and value colouring, column formats, find and replace,
+//! advanced copy, and a chosen key for results without one (also one table of a join).
+//!
+//! **Memento** (GoF): undo/redo keep snapshots of the pending edits — never of the rows, which
+//! stay exactly what the engine returned.
+
+use super::aggregates::{self, number};
+use super::chart::ChartState;
+use super::column_filter::{ColumnFilter, Condition, Operator};
+use super::copy::{display, full_text};
+use super::grid::{GridEvent, ResultGrid, Selection};
+use super::text_formats::{self, DelimitedOptions, QuoteMode};
+use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::Palette;
+use crate::widgets::{self, IconButton};
+use crate::workbench::prefs;
+use egui::{Color32, RichText, Ui};
+use egui_phosphor::regular as ph;
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ForeignKeyDefinition, GgsResult,
+    MetadataNode, MetadataNodeKind, ResultEditability, ResultIdentity, Value, ValueKind,
+};
+use gogosql_data::Session;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+/// A cell holding this prefix is an SQL expression written as is (`\now()` typed in a cell,
+/// DEFAULT, NOW()), not a value: see [`crate::documents::sql_editor::spawn_apply`].
+pub const EXPRESSION_MARK: &str = "\u{1}sql:";
+
+/// A cell value that is an SQL expression.
+pub fn expression(sql: &str) -> Value {
+    Value::Text(format!("{EXPRESSION_MARK}{sql}"))
+}
+
+/// The expression a cell holds, when it holds one.
+pub fn as_expression(value: &Value) -> Option<&str> {
+    match value {
+        Value::Text(s) => s.strip_prefix(EXPRESSION_MARK),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridMode {
+    #[default]
+    Grid,
+    Record,
+    Chart,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidePanel {
+    #[default]
+    None,
+    Aggregates,
+    Group,
+    Columns,
+}
+
+/// How a column's values are shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColumnFormat {
+    #[default]
+    Default,
+    UnixSeconds,
+    UnixMillis,
+    BoolIcons,
+    Thousands,
+    Hex,
+    Percent,
+}
+
+impl ColumnFormat {
+    pub const ALL: [ColumnFormat; 7] = [
+        Self::Default,
+        Self::UnixSeconds,
+        Self::UnixMillis,
+        Self::BoolIcons,
+        Self::Thousands,
+        Self::Hex,
+        Self::Percent,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Default => "GridFormat_Default",
+            Self::UnixSeconds => "GridFormat_UnixSeconds",
+            Self::UnixMillis => "GridFormat_UnixMillis",
+            Self::BoolIcons => "GridFormat_BoolIcons",
+            Self::Thousands => "GridFormat_Thousands",
+            Self::Hex => "GridFormat_Hex",
+            Self::Percent => "GridFormat_Percent",
+        }
+    }
+
+    /// The text a value shows in this format; `None` keeps the plain text.
+    pub fn apply(self, value: &Value) -> Option<String> {
+        let n = number(value);
+        match self {
+            Self::Default => None,
+            Self::UnixSeconds => n.and_then(|s| {
+                chrono::DateTime::from_timestamp(s as i64, 0)
+                    .map(|d| d.naive_utc().format("%Y-%m-%d %H:%M:%S").to_string())
+            }),
+            Self::UnixMillis => n.and_then(|ms| {
+                chrono::DateTime::from_timestamp_millis(ms as i64)
+                    .map(|d| d.naive_utc().format("%Y-%m-%d %H:%M:%S%.3f").to_string())
+            }),
+            Self::BoolIcons => match value {
+                Value::Bool(true) => Some(ph::CHECK_SQUARE.to_string()),
+                Value::Bool(false) => Some(ph::SQUARE.to_string()),
+                v => n
+                    .map(|x| {
+                        if x != 0.0 {
+                            ph::CHECK_SQUARE
+                        } else {
+                            ph::SQUARE
+                        }
+                        .to_string()
+                    })
+                    .or_else(|| Some(display(v))),
+            },
+            Self::Thousands => n.map(|x| {
+                let s = if x.fract() == 0.0 {
+                    format!("{x:.0}")
+                } else {
+                    format!("{x:.2}")
+                };
+                let (int, frac) = s
+                    .split_once('.')
+                    .map(|(a, b)| (a.to_string(), format!(".{b}")))
+                    .unwrap_or((s.clone(), String::new()));
+                let neg = int.starts_with('-');
+                let digits: Vec<char> = int.trim_start_matches('-').chars().collect();
+                let mut out = String::new();
+                for (i, d) in digits.iter().enumerate() {
+                    if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                        out.push(' ');
+                    }
+                    out.push(*d);
+                }
+                format!("{}{out}{frac}", if neg { "-" } else { "" })
+            }),
+            Self::Hex => match value {
+                Value::Int(i) => Some(format!("0x{i:X}")),
+                Value::UInt(u) => Some(format!("0x{u:X}")),
+                _ => None,
+            },
+            Self::Percent => n.map(|x| format!("{:.1}%", x * 100.0)),
+        }
+    }
+}
+
+/// Rows whose cell in a column equals a value get a colour.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorRule {
+    pub column: usize,
+    pub value: String,
+    pub color: Color32,
+}
+
+/// Find and replace in the results.
+#[derive(Debug, Clone, Default)]
+pub struct FindReplace {
+    pub open: bool,
+    pub replace: bool,
+    pub needle: String,
+    pub replacement: String,
+    pub match_case: bool,
+    pub whole_cell: bool,
+    pub focus: bool,
+    /// (original row, column) of the current match.
+    pub current: Option<(usize, usize)>,
+}
+
+/// A snapshot of the pending edits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Memento {
+    inserted: Vec<Vec<Value>>,
+    changes: HashMap<usize, BTreeMap<usize, Value>>,
+    deleted: HashSet<usize>,
+}
+
+/// "Choose key…": the table to edit and the columns that identify its rows.
+#[derive(Debug, Clone, Default)]
+pub struct ChooseKey {
+    pub tables: Vec<(Option<String>, String)>,
+    pub table: usize,
+    pub keys: HashSet<usize>,
+    pub remember: bool,
+}
+
+/// What a menu asked the grid to do (applied after the table is drawn).
+pub enum ToolAction {
+    QuickFilter(usize, Operator, String),
+    QuickFilterClipboard(usize),
+    FilterColumn(usize),
+    ClearFilter,
+    GroupBy(usize),
+    Hide(usize),
+    ShowAll,
+    Pin(usize),
+    Move(usize, i32),
+    Heatmap(usize),
+    ColorByValue(usize, String),
+    ClearColors,
+    Format(usize, ColumnFormat),
+    DuplicateRows,
+    PasteRows,
+    SetValue(Value),
+    MarkExpression(usize, usize),
+    LoadFile(usize, usize),
+    SaveFile(usize, usize),
+    OpenReferenced(usize, usize),
+    Referencing(usize),
+    CopyAdvanced,
+    CopyHtml,
+    CopyXml,
+    CopyIn,
+    ChooseKey,
+    DescriptionColumn(usize),
+}
+
+/// The tools' state, held by the grid.
+#[derive(Default)]
+pub struct GridTools {
+    pub mode: GridMode,
+    pub record_row: usize,
+    pub filter: ColumnFilter,
+    pub show_filter_bar: bool,
+    pub saved_filter_name: String,
+    pub side: SidePanel,
+    pub group_columns: Vec<usize>,
+    pub group_only_duplicates: bool,
+    pub hidden: HashSet<usize>,
+    /// Display order of the columns (ordinals); empty means the result's own order.
+    pub order: Vec<usize>,
+    pub pinned: Vec<usize>,
+    pub heatmap: HashSet<usize>,
+    heat_ranges: HashMap<usize, (f64, f64)>,
+    pub rules: Vec<ColorRule>,
+    pub formats: HashMap<usize, ColumnFormat>,
+    pub find: FindReplace,
+    undo: Vec<Memento>,
+    redo: Vec<Memento>,
+    pub chart: Option<ChartState>,
+    /// Foreign-key description text per column: key value → description.
+    pub descriptions: HashMap<usize, HashMap<String, String>>,
+    descriptions_read: Vec<(usize, Pending<HashMap<String, String>>)>,
+    descriptions_requested: bool,
+    pub column_search: String,
+    pub choose_key: Option<ChooseKey>,
+    pub advanced_copy: Option<DelimitedOptions>,
+    file_dialog: Option<(PendingDialog, usize, usize, bool)>,
+    referencing: Option<Pending<Vec<(MetadataNode, ForeignKeyDefinition)>>>,
+    referencing_found: Option<(Vec<(MetadataNode, ForeignKeyDefinition)>, usize)>,
+    /// Rows the next "load more" asks for.
+    pub load_limit: usize,
+    pub message: Option<String>,
+    /// A key remembered for the table was looked for.
+    pub key_checked: bool,
+}
+
+impl GridTools {
+    /// New rows arrived: what was read about the old ones goes; the user's view choices stay
+    /// when the columns are the same.
+    pub fn on_new_result(&mut self, same_columns: bool) {
+        self.undo.clear();
+        self.redo.clear();
+        self.heat_ranges.clear();
+        self.descriptions.clear();
+        self.descriptions_read.clear();
+        self.descriptions_requested = false;
+        self.key_checked = false;
+        if !same_columns {
+            *self = GridTools::default();
+        }
+    }
+}
+
+/// One group of the grouping panel.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub key: Vec<String>,
+    pub count: usize,
+}
+
+/// Groups the view's rows by the values of `columns`.
+pub fn group_rows(grid: &ResultGrid, columns: &[usize]) -> Vec<Group> {
+    let mut counts: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut order: Vec<Vec<String>> = Vec::new();
+    for &row in &grid.view {
+        let key: Vec<String> = columns
+            .iter()
+            .map(|c| match grid.value(row, *c) {
+                Value::Null => "NULL".to_string(),
+                v => display(v),
+            })
+            .collect();
+        let entry = counts.entry(key.clone()).or_insert(0);
+        if *entry == 0 {
+            order.push(key);
+        }
+        *entry += 1;
+    }
+    let mut groups: Vec<Group> = order
+        .into_iter()
+        .map(|key| {
+            let count = counts[&key];
+            Group { key, count }
+        })
+        .collect();
+    groups.sort_by_key(|g| std::cmp::Reverse(g.count));
+    groups
+}
+
+/// The 30 most frequent values of a column among the view's rows.
+pub fn top_values(grid: &ResultGrid, column: usize) -> Vec<(Value, usize)> {
+    let mut counts: HashMap<String, (Value, usize)> = HashMap::new();
+    for &row in &grid.view {
+        let v = grid.value(row, column);
+        counts.entry(display(v)).or_insert_with(|| (v.clone(), 0)).1 += 1;
+    }
+    let mut all: Vec<(Value, usize)> = counts.into_values().collect();
+    all.sort_by_key(|v| std::cmp::Reverse(v.1));
+    all.truncate(30);
+    all
+}
+
+/// Parses tab-separated text (what spreadsheets put on the clipboard) into rows of cells.
+pub fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| l.split('\t').map(|c| c.to_string()).collect())
+        .collect()
+}
+
+impl ResultGrid {
+    /// The columns shown, in display order: pinned first, then the chosen order, hidden left out.
+    pub fn visible_columns(&self) -> Vec<usize> {
+        let n = self.result.columns.len();
+        let mut order: Vec<usize> = if self.tools.order.len() == n {
+            self.tools.order.clone()
+        } else {
+            (0..n).collect()
+        };
+        // Internal columns (a ROWID the driver added to find rows) are never shown.
+        order.retain(|c| !self.tools.hidden.contains(c) && !self.result.columns[*c].hidden);
+        let (mut pinned, rest): (Vec<usize>, Vec<usize>) = order
+            .into_iter()
+            .partition(|c| self.tools.pinned.contains(c));
+        pinned.sort_by_key(|c| self.tools.pinned.iter().position(|p| p == c));
+        pinned.extend(rest);
+        if pinned.is_empty() && n > 0 {
+            // Every column hidden would leave nothing to click; the first stays.
+            return self.result.shown_ordinals().into_iter().take(1).collect();
+        }
+        pinned
+    }
+
+    // ---- undo / redo ---------------------------------------------------------------------------
+
+    /// Remembers the pending edits before a change.
+    pub fn checkpoint(&mut self) {
+        self.tools.undo.push(Memento {
+            inserted: self.inserted.clone(),
+            changes: self.changes.clone(),
+            deleted: self.deleted.clone(),
+        });
+        if self.tools.undo.len() > 200 {
+            self.tools.undo.remove(0);
+        }
+        self.tools.redo.clear();
+    }
+
+    fn restore(&mut self, m: Memento) {
+        self.inserted = m.inserted;
+        self.changes = m.changes;
+        self.deleted = m.deleted;
+        self.editing = None;
+        self.view_dirty = true;
+        self.applied_text = None;
+    }
+
+    fn snapshot(&self) -> Memento {
+        Memento {
+            inserted: self.inserted.clone(),
+            changes: self.changes.clone(),
+            deleted: self.deleted.clone(),
+        }
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(m) = self.tools.undo.pop() {
+            let now = self.snapshot();
+            self.tools.redo.push(now);
+            self.restore(m);
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(m) = self.tools.redo.pop() {
+            let now = self.snapshot();
+            self.tools.undo.push(now);
+            self.restore(m);
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.tools.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.tools.redo.is_empty()
+    }
+
+    /// Forgets the undo history (after apply or a new result).
+    pub fn forget_history(&mut self) {
+        self.tools.undo.clear();
+        self.tools.redo.clear();
+        self.tools.heat_ranges.clear();
+    }
+
+    /// Shows the rows as the chart a `-- chart:` comment asked for.
+    pub fn show_chart(&mut self, directive: gogosql_sql::directives::ChartDirective) {
+        let (columns, rows) =
+            gogosql_abstractions::project_shown(&self.result.columns, &self.result.rows.rows);
+        self.tools.chart = Some(ChartState::from_directive(&directive, &columns, &rows));
+        self.tools.mode = GridMode::Chart;
+    }
+
+    /// Reverts the selected cells (or rows) to what was read.
+    pub fn revert_selection(&mut self) {
+        let Some(sel) = self.selection else { return };
+        self.checkpoint();
+        let visible = self.visible_columns();
+        let (c0, c1) = sel.cols_range(visible.len());
+        for row in self.selected_view_rows() {
+            if sel.rows {
+                self.changes.remove(&row);
+                self.deleted.remove(&row);
+            } else if let Some(changes) = self.changes.get_mut(&row) {
+                for dc in c0..=c1 {
+                    if let Some(c) = visible.get(dc) {
+                        changes.remove(c);
+                    }
+                }
+            }
+        }
+        self.changes.retain(|_, c| !c.is_empty());
+        self.view_dirty = true;
+    }
+
+    fn selected_view_rows(&self) -> Vec<usize> {
+        let Some(sel) = self.selection else {
+            return Vec::new();
+        };
+        let (r0, r1) = sel.rows_range();
+        (r0..=r1)
+            .filter_map(|v| self.view.get(v).copied())
+            .collect()
+    }
+
+    /// The selected cells as (original row, column ordinal).
+    pub fn selected_cells(&self) -> Vec<(usize, usize)> {
+        let Some(sel) = self.selection else {
+            return Vec::new();
+        };
+        let visible = self.visible_columns();
+        let (c0, c1) = sel.cols_range(visible.len());
+        let rows = self.selected_view_rows();
+        let mut out = Vec::new();
+        for row in rows {
+            for &col in visible
+                .iter()
+                .take(c1.min(visible.len().saturating_sub(1)) + 1)
+                .skip(c0)
+            {
+                out.push((row, col));
+            }
+        }
+        out
+    }
+
+    // ---- rows ------------------------------------------------------------------------------------
+
+    /// Copies the selected rows into new rows (keys left empty so the engine gives new ones).
+    pub fn duplicate_selected(&mut self) {
+        let rows = self.selected_view_rows();
+        if rows.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let writable = self.result.identity.writable_ordinals.clone();
+        for row in rows {
+            let values: Vec<Value> = (0..self.result.columns.len())
+                .map(|c| self.value(row, c).clone())
+                .collect();
+            self.inserted
+                .push(vec![Value::Null; self.result.columns.len()]);
+            let new_row = self.total_rows() - 1;
+            for c in &writable {
+                if !values[*c].is_null() {
+                    self.set_value(new_row, *c, values[*c].clone());
+                }
+            }
+        }
+        self.view_dirty = true;
+    }
+
+    /// Adds the clipboard's tab-separated rows as new rows, cells in the order of the visible
+    /// writable columns.
+    pub fn paste_rows(&mut self, text: &str) -> usize {
+        let rows = parse_tsv(text);
+        if rows.is_empty() {
+            return 0;
+        }
+        self.checkpoint();
+        let writable: Vec<usize> = self
+            .visible_columns()
+            .into_iter()
+            .filter(|c| self.result.identity.writable_ordinals.contains(c))
+            .collect();
+        for cells in &rows {
+            self.inserted
+                .push(vec![Value::Null; self.result.columns.len()]);
+            let new_row = self.total_rows() - 1;
+            for (cell, c) in cells.iter().zip(&writable) {
+                let value = super::grid::parse_input(cell, self.result.columns[*c].kind);
+                if !value.is_null() {
+                    self.set_value(new_row, *c, value);
+                }
+            }
+        }
+        self.view_dirty = true;
+        rows.len()
+    }
+
+    /// Sets a value on every selected writable cell.
+    pub fn set_selected(&mut self, value: Value) {
+        let cells: Vec<(usize, usize)> = self
+            .selected_cells()
+            .into_iter()
+            .filter(|(r, c)| {
+                self.result.identity.writable_ordinals.contains(c) && !self.deleted.contains(r)
+            })
+            .collect();
+        if cells.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        for (r, c) in cells {
+            self.set_value(r, c, value.clone());
+        }
+    }
+
+    // ---- filters ---------------------------------------------------------------------------------
+
+    pub fn add_condition(&mut self, column: usize, operator: Operator, value: String) {
+        self.tools.filter.conditions.push(Condition {
+            column,
+            operator,
+            value,
+            value2: String::new(),
+            enabled: true,
+        });
+        self.tools.show_filter_bar = true;
+        self.view_dirty = true;
+        self.selection = None;
+    }
+
+    fn table_key(&self) -> String {
+        self.result
+            .identity
+            .qualified_name
+            .clone()
+            .or_else(|| self.result.identity.table_name.clone())
+            .unwrap_or_else(|| self.result.statement.text.chars().take(80).collect())
+            .to_lowercase()
+    }
+
+    /// The filter bar: conditions, AND/OR, SQL preview, saved filters.
+    pub fn filter_bar(&mut self, ui: &mut Ui, state: &AppState) {
+        let p = Palette::of(ui.ctx());
+        let columns = self.result.columns.clone();
+        let dialect = self
+            .session_id
+            .and_then(|id| state.find_session(id))
+            .map(|s| s.dialect());
+        let mut changed = false;
+        let mut remove = None;
+        egui::Frame::new()
+            .fill(p.card)
+            .inner_margin(egui::Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                for (i, cond) in self.tools.filter.conditions.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut cond.enabled, "").changed();
+                        let named = egui::ComboBox::from_id_salt((self.id, "fcol", i))
+                            .width(140.0)
+                            .selected_text(
+                                columns
+                                    .get(cond.column)
+                                    .map(|c| c.name.as_str())
+                                    .unwrap_or(""),
+                            )
+                            .show_ui(ui, |ui| {
+                                for (c, col) in
+                                    columns.iter().enumerate().filter(|(_, c)| !c.hidden)
+                                {
+                                    changed |= ui
+                                        .selectable_value(&mut cond.column, c, &col.name)
+                                        .changed();
+                                }
+                            });
+                        crate::widgets::name_combo(&named.response, &t("Detail_Column"));
+                        let named = egui::ComboBox::from_id_salt((self.id, "fop", i))
+                            .width(110.0)
+                            .selected_text(cond.operator.symbol())
+                            .show_ui(ui, |ui| {
+                                for op in Operator::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut cond.operator, op, op.symbol())
+                                        .changed();
+                                }
+                            });
+                        crate::widgets::name_combo(&named.response, &t("A11y_Operator"));
+                        if cond.operator.takes_value() {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut cond.value)
+                                        .desired_width(140.0),
+                                )
+                                .changed();
+                            if cond.operator == Operator::Between {
+                                ui.label("AND");
+                                changed |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut cond.value2)
+                                            .desired_width(100.0),
+                                    )
+                                    .changed();
+                            }
+                        }
+                        if ui
+                            .add(IconButton::new(icons::CLOSE, t("Filter_Remove")))
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("{}  {}", icons::PLUS, t("Filter_AddCondition")))
+                        .clicked()
+                    {
+                        self.tools.filter.conditions.push(Condition {
+                            column: 0,
+                            operator: Operator::Eq,
+                            value: String::new(),
+                            value2: String::new(),
+                            enabled: true,
+                        });
+                    }
+                    changed |= ui
+                        .radio_value(&mut self.tools.filter.any, false, t("Filter_All"))
+                        .changed();
+                    changed |= ui
+                        .radio_value(&mut self.tools.filter.any, true, t("Filter_Any"))
+                        .changed();
+                    if ui.button(t("Filter_Clear")).clicked() {
+                        self.tools.filter.conditions.clear();
+                        changed = true;
+                    }
+                    widgets::toolbar_separator(ui);
+                    // Saved filters for this table.
+                    let key = self.table_key();
+                    let saved = prefs::snapshot()
+                        .filters
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default();
+                    ui.menu_button(t("Filter_Saved"), |ui| {
+                        if saved.is_empty() {
+                            ui.label(t("Filter_NoneSaved"));
+                        }
+                        for f in &saved {
+                            if ui.button(&f.name).clicked() {
+                                self.tools.filter = ColumnFilter::from_saved(f, &columns);
+                                changed = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tools.saved_filter_name)
+                            .hint_text(t("Filter_Name"))
+                            .desired_width(110.0),
+                    );
+                    if ui.button(t("Filter_Save")).clicked()
+                        && !self.tools.saved_filter_name.trim().is_empty()
+                    {
+                        let saved = self
+                            .tools
+                            .filter
+                            .to_saved(self.tools.saved_filter_name.trim(), &columns);
+                        prefs::update(|p| {
+                            let list = p.filters.entry(key.clone()).or_default();
+                            list.retain(|f| f.name != saved.name);
+                            list.push(saved);
+                        });
+                    }
+                });
+                let sql = self.tools.filter.where_sql(&columns, dialect.as_deref());
+                if !sql.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
+                        ui.add(
+                            egui::Label::new(RichText::new(&sql).monospace().size(12.0))
+                                .selectable(true)
+                                .truncate(),
+                        );
+                        if ui
+                            .add(IconButton::new(icons::COPY, t("Menu_Edit_Copy")))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(sql.clone());
+                        }
+                    });
+                }
+            });
+        if let Some(i) = remove {
+            self.tools.filter.conditions.remove(i);
+            changed = true;
+        }
+        if changed {
+            self.view_dirty = true;
+            self.selection = None;
+        }
+    }
+
+    // ---- side panels ------------------------------------------------------------------------------
+
+    pub fn side_panel(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui.ctx());
+        match self.tools.side {
+            SidePanel::None => {}
+            SidePanel::Aggregates => {
+                let cells = self.selected_cells();
+                let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
+                let a = aggregates::compute(&values);
+                widgets::section_header(ui, t("Agg_Title"));
+                egui::Grid::new((self.id, "agg"))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let mut row = |k: &str, v: String| {
+                            ui.label(RichText::new(t(k)).color(p.muted));
+                            ui.add(egui::Label::new(v).selectable(true));
+                            ui.end_row();
+                        };
+                        row("Agg_Count", a.count.to_string());
+                        row("Agg_Distinct", a.distinct.to_string());
+                        row("Agg_Nulls", a.nulls.to_string());
+                        row("Agg_Sum", a.sum.map(aggregates::short).unwrap_or_default());
+                        row("Agg_Avg", a.avg.map(aggregates::short).unwrap_or_default());
+                        row(
+                            "Agg_Median",
+                            a.median.map(aggregates::short).unwrap_or_default(),
+                        );
+                        row("Agg_Min", a.min.unwrap_or_default());
+                        row("Agg_Max", a.max.unwrap_or_default());
+                    });
+            }
+            SidePanel::Group => {
+                widgets::section_header(ui, t("Group_Title"));
+                let columns = self.result.columns.clone();
+                ui.menu_button(t("Group_Columns"), |ui| {
+                    for (i, c) in columns.iter().enumerate().filter(|(_, c)| !c.hidden) {
+                        let mut on = self.tools.group_columns.contains(&i);
+                        if ui.checkbox(&mut on, &c.name).changed() {
+                            if on {
+                                self.tools.group_columns.push(i);
+                            } else {
+                                self.tools.group_columns.retain(|x| *x != i);
+                            }
+                        }
+                    }
+                });
+                ui.checkbox(
+                    &mut self.tools.group_only_duplicates,
+                    t("Group_OnlyDuplicates"),
+                );
+                if self.tools.group_columns.is_empty() {
+                    widgets::hint(ui, t("Group_Pick"));
+                    return;
+                }
+                let groups = group_rows(self, &self.tools.group_columns.clone());
+                let total: usize = groups.iter().map(|g| g.count).sum();
+                let shown: Vec<&Group> = groups
+                    .iter()
+                    .filter(|g| !self.tools.group_only_duplicates || g.count > 1)
+                    .collect();
+                ui.label(
+                    RichText::new(tf("Group_Summary", &[&shown.len(), &total]))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                let mut filter_to: Option<Vec<String>> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt((self.id, "groups"))
+                    .show(ui, |ui| {
+                        egui::Grid::new((self.id, "groupgrid"))
+                            .striped(true)
+                            .num_columns(3)
+                            .show(ui, |ui| {
+                                for g in shown.iter().take(1000) {
+                                    if ui
+                                        .link(g.key.join(" · "))
+                                        .on_hover_text(t("Group_FilterTip"))
+                                        .clicked()
+                                    {
+                                        filter_to = Some(g.key.clone());
+                                    }
+                                    ui.label(g.count.to_string());
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{:.1}%",
+                                            g.count as f64 * 100.0 / total.max(1) as f64
+                                        ))
+                                        .color(p.muted),
+                                    );
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                if let Some(key) = filter_to {
+                    for (c, v) in self.tools.group_columns.clone().into_iter().zip(key) {
+                        if v == "NULL" {
+                            self.add_condition(c, Operator::IsNull, String::new());
+                        } else {
+                            self.add_condition(c, Operator::Eq, v);
+                        }
+                    }
+                }
+            }
+            SidePanel::Columns => {
+                widgets::section_header(ui, t("Columns_Title"));
+                widgets::search_field(
+                    ui,
+                    &mut self.tools.column_search,
+                    &t("Columns_Search"),
+                    180.0,
+                );
+                let n = self.result.columns.len();
+                if self.tools.order.len() != n {
+                    self.tools.order = (0..n).collect();
+                }
+                let needle = self.tools.column_search.to_lowercase();
+                let mut swap: Option<(usize, usize)> = None;
+                egui::ScrollArea::vertical()
+                    .id_salt((self.id, "colmgr"))
+                    .show(ui, |ui| {
+                        for pos in 0..self.tools.order.len() {
+                            let c = self.tools.order[pos];
+                            let column = &self.result.columns[c];
+                            if column.hidden
+                                || (!needle.is_empty()
+                                    && !column.name.to_lowercase().contains(&needle))
+                            {
+                                continue;
+                            }
+                            ui.horizontal(|ui| {
+                                let mut shown = !self.tools.hidden.contains(&c);
+                                if ui.checkbox(&mut shown, &column.name).changed() {
+                                    if shown {
+                                        self.tools.hidden.remove(&c);
+                                    } else {
+                                        self.tools.hidden.insert(c);
+                                    }
+                                    self.table_generation += 1;
+                                }
+                                ui.label(
+                                    RichText::new(&column.engine_type_name)
+                                        .size(11.0)
+                                        .color(p.muted),
+                                );
+                                if ui.small_button(ph::ARROW_UP).clicked() && pos > 0 {
+                                    swap = Some((pos, pos - 1));
+                                }
+                                if ui.small_button(ph::ARROW_DOWN).clicked() && pos + 1 < n {
+                                    swap = Some((pos, pos + 1));
+                                }
+                                let pinned = self.tools.pinned.contains(&c);
+                                if ui
+                                    .selectable_label(pinned, ph::PUSH_PIN)
+                                    .on_hover_text(t("Columns_Pin"))
+                                    .clicked()
+                                {
+                                    if pinned {
+                                        self.tools.pinned.retain(|x| *x != c);
+                                    } else {
+                                        self.tools.pinned.push(c);
+                                    }
+                                    self.table_generation += 1;
+                                }
+                            });
+                        }
+                    });
+                if let Some((a, b)) = swap {
+                    self.tools.order.swap(a, b);
+                    self.table_generation += 1;
+                }
+                if ui.button(t("Columns_ShowAll")).clicked() {
+                    self.tools.hidden.clear();
+                    self.tools.order = (0..n).collect();
+                    self.tools.pinned.clear();
+                    self.table_generation += 1;
+                }
+            }
+        }
+    }
+
+    // ---- toolbar ----------------------------------------------------------------------------------
+
+    pub fn tools_toolbar(&mut self, ui: &mut Ui) {
+        let mode = &mut self.tools.mode;
+        if ui
+            .add(IconButton::new(ph::TABLE, t("Grid_ModeGrid")).selected(*mode == GridMode::Grid))
+            .clicked()
+        {
+            *mode = GridMode::Grid;
+        }
+        if ui
+            .add(
+                IconButton::new(ph::LIST_DASHES, t("Grid_ModeRecord"))
+                    .selected(*mode == GridMode::Record),
+            )
+            .clicked()
+        {
+            *mode = GridMode::Record;
+            if let Some(sel) = self.selection {
+                self.tools.record_row = sel.cursor.0;
+            }
+        }
+        if ui
+            .add(
+                IconButton::new(ph::CHART_BAR, t("Grid_ModeChart"))
+                    .selected(self.tools.mode == GridMode::Chart),
+            )
+            .clicked()
+        {
+            self.tools.mode = GridMode::Chart;
+            if self.tools.chart.is_none() {
+                let (columns, rows) = gogosql_abstractions::project_shown(
+                    &self.result.columns,
+                    &self.result.rows.rows,
+                );
+                self.tools.chart = Some(ChartState::guess(&columns, &rows));
+            }
+        }
+        widgets::toolbar_separator(ui);
+        if ui
+            .add(
+                IconButton::new(icons::FILTER, t("Filter_Bar"))
+                    .selected(self.tools.show_filter_bar),
+            )
+            .clicked()
+        {
+            self.tools.show_filter_bar = !self.tools.show_filter_bar;
+        }
+        for (panel, icon, key) in [
+            (SidePanel::Aggregates, ph::SIGMA, "Agg_Title"),
+            (SidePanel::Group, ph::STACK, "Group_Title"),
+            (SidePanel::Columns, ph::COLUMNS, "Columns_Title"),
+        ] {
+            if ui
+                .add(IconButton::new(icon, t(key)).selected(self.tools.side == panel))
+                .clicked()
+            {
+                self.tools.side = if self.tools.side == panel {
+                    SidePanel::None
+                } else {
+                    panel
+                };
+            }
+        }
+        if ui
+            .add(
+                IconButton::new(icons::SEARCH, t("Grid_FindReplace"))
+                    .selected(self.tools.find.open),
+            )
+            .clicked()
+        {
+            self.tools.find.open = !self.tools.find.open;
+            self.tools.find.focus = true;
+        }
+        ui.menu_button(RichText::new(ph::PALETTE).size(16.0), |ui| {
+            if ui.button(t("Grid_ClearColors")).clicked() {
+                self.tools.heatmap.clear();
+                self.tools.rules.clear();
+                ui.close();
+            }
+            ui.label(RichText::new(t("Grid_ColorsHint")).size(11.0));
+        })
+        .response
+        .on_hover_text(t("Grid_Colors"));
+        if self.is_editable() {
+            widgets::toolbar_separator(ui);
+            if ui
+                .add(IconButton::new(ph::ARROW_ARC_LEFT, t("Grid_Undo")).enabled(self.can_undo()))
+                .clicked()
+            {
+                self.undo();
+            }
+            if ui
+                .add(IconButton::new(ph::ARROW_ARC_RIGHT, t("Grid_Redo")).enabled(self.can_redo()))
+                .clicked()
+            {
+                self.redo();
+            }
+        } else if matches!(
+            self.result.identity.reason,
+            ResultEditability::NoKey | ResultEditability::MultipleTables
+        ) && self.editing_allowed
+        {
+            widgets::toolbar_separator(ui);
+            if ui
+                .button(format!("{}  {}", icons::KEY, t("Grid_ChooseKey")))
+                .clicked()
+            {
+                self.open_choose_key();
+            }
+        }
+    }
+
+    // ---- find / replace -----------------------------------------------------------------------------
+
+    fn matches_needle(&self, value: &Value) -> bool {
+        let f = &self.tools.find;
+        if f.needle.is_empty() {
+            return false;
+        }
+        let text = full_text(value).unwrap_or_default();
+        if f.whole_cell {
+            if f.match_case {
+                text == f.needle
+            } else {
+                text.eq_ignore_ascii_case(&f.needle)
+            }
+        } else if f.match_case {
+            text.contains(&f.needle)
+        } else {
+            text.to_lowercase().contains(&f.needle.to_lowercase())
+        }
+    }
+
+    /// Whether a cell is a find match (painted by the table).
+    pub fn is_find_match(&self, row: usize, c: usize) -> bool {
+        self.tools.find.open && self.matches_needle(self.value(row, c))
+    }
+
+    fn find_next(&mut self, forward: bool) {
+        let visible = self.visible_columns();
+        let cells: Vec<(usize, usize, usize)> = self
+            .view
+            .iter()
+            .enumerate()
+            .flat_map(|(vr, &row)| visible.iter().map(move |&c| (vr, row, c)))
+            .collect();
+        let matches: Vec<(usize, usize, usize)> = cells
+            .into_iter()
+            .filter(|(_, row, c)| self.matches_needle(self.value(*row, *c)))
+            .collect();
+        if matches.is_empty() {
+            self.tools.find.current = None;
+            return;
+        }
+        let at = self
+            .tools
+            .find
+            .current
+            .and_then(|cur| matches.iter().position(|(_, r, c)| (*r, *c) == cur));
+        let next = match (at, forward) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1) % matches.len(),
+            (Some(i), false) => (i + matches.len() - 1) % matches.len(),
+        };
+        let (vr, row, c) = matches[next];
+        self.tools.find.current = Some((row, c));
+        let dc = visible.iter().position(|x| *x == c).unwrap_or(0);
+        self.selection = Some(Selection {
+            anchor: (vr, dc),
+            cursor: (vr, dc),
+            rows: false,
+        });
+    }
+
+    fn replace_text(&self, value: &Value) -> Option<String> {
+        let f = &self.tools.find;
+        let text = full_text(value)?;
+        if f.whole_cell {
+            return Some(f.replacement.clone());
+        }
+        if f.match_case {
+            Some(text.replace(&f.needle, &f.replacement))
+        } else {
+            Some(gogosql_sql::dialect::replace_ci(
+                &text,
+                &f.needle,
+                &f.replacement,
+            ))
+        }
+    }
+
+    fn replace(&mut self, all: bool) {
+        let targets: Vec<(usize, usize)> = if all {
+            let visible = self.visible_columns();
+            self.view
+                .iter()
+                .flat_map(|&row| visible.iter().map(move |&c| (row, c)))
+                .filter(|(r, c)| self.matches_needle(self.value(*r, *c)))
+                .collect()
+        } else {
+            self.tools.find.current.into_iter().collect()
+        };
+        let targets: Vec<(usize, usize)> = targets
+            .into_iter()
+            .filter(|(r, c)| {
+                self.result.identity.writable_ordinals.contains(c) && !self.deleted.contains(r)
+            })
+            .collect();
+        if targets.is_empty() {
+            self.tools.message = Some(t("Grid_NothingToReplace"));
+            return;
+        }
+        self.checkpoint();
+        let count = targets.len();
+        for (r, c) in targets {
+            if let Some(text) = self.replace_text(self.value(r, c)) {
+                let value = super::grid::parse_input(&text, self.result.columns[c].kind);
+                self.set_value(r, c, value);
+            }
+        }
+        self.tools.message = Some(tf("Grid_Replaced", &[&count]));
+        if !all {
+            self.find_next(true);
+        }
+    }
+
+    pub fn find_bar(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui.ctx());
+        let editable = self.is_editable() && !self.applying;
+        widgets::toolbar(ui, |ui| {
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.tools.find.needle)
+                    .hint_text(t("Editor_FindPlaceholder"))
+                    .desired_width(180.0),
+            );
+            if std::mem::take(&mut self.tools.find.focus) {
+                r.request_focus();
+            }
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.find_next(true);
+                r.request_focus();
+            }
+            if ui
+                .add(IconButton::new(icons::ARROW_UP, t("Editor_FindPrevious")))
+                .clicked()
+            {
+                self.find_next(false);
+            }
+            if ui
+                .add(IconButton::new(icons::ARROW_DOWN, t("Editor_FindNext")))
+                .clicked()
+            {
+                self.find_next(true);
+            }
+            ui.checkbox(&mut self.tools.find.match_case, t("Editor_MatchCase"));
+            ui.checkbox(&mut self.tools.find.whole_cell, t("Grid_WholeCell"));
+            if editable {
+                ui.checkbox(&mut self.tools.find.replace, t("Menu_Edit_Replace"));
+                if self.tools.find.replace {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.tools.find.replacement)
+                            .hint_text(t("Editor_ReplacePlaceholder"))
+                            .desired_width(160.0),
+                    );
+                    if ui.button(t("Editor_Replace")).clicked() {
+                        self.replace(false);
+                    }
+                    if ui.button(t("Editor_ReplaceAll")).clicked() {
+                        self.replace(true);
+                    }
+                }
+            }
+            if let Some(m) = &self.tools.message {
+                ui.label(RichText::new(m).size(12.0).color(p.muted));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(IconButton::new(icons::CLOSE, t("Common_Close")))
+                    .clicked()
+                {
+                    self.tools.find.open = false;
+                }
+            });
+        });
+    }
+
+    // ---- cell look ------------------------------------------------------------------------------
+
+    /// The background a cell gets from the heatmap or a value rule.
+    pub fn cell_tint(&mut self, row: usize, c: usize, accent: Color32) -> Option<Color32> {
+        for rule in &self.tools.rules {
+            let v = self.value(row, rule.column);
+            if display(v) == rule.value {
+                return Some(rule.color.gamma_multiply(0.22));
+            }
+        }
+        if self.tools.heatmap.contains(&c) {
+            let range = match self.tools.heat_ranges.get(&c) {
+                Some(r) => *r,
+                None => {
+                    let nums: Vec<f64> = self
+                        .view
+                        .iter()
+                        .filter_map(|r| number(self.value(*r, c)))
+                        .collect();
+                    let lo = nums.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let hi = nums.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    self.tools.heat_ranges.insert(c, (lo, hi));
+                    (lo, hi)
+                }
+            };
+            if let Some(n) = number(self.value(row, c))
+                && range.1 > range.0
+            {
+                let f = ((n - range.0) / (range.1 - range.0)).clamp(0.0, 1.0) as f32;
+                return Some(crate::theme::lerp_color(
+                    crate::theme::LIGHT.data_bar_low,
+                    accent.gamma_multiply(0.55),
+                    f,
+                ));
+            }
+        }
+        None
+    }
+
+    /// The text a cell shows: its format, an expression, a foreign key's description.
+    pub fn cell_text(&self, row: usize, c: usize) -> Option<String> {
+        let value = self.value(row, c);
+        if let Some(e) = as_expression(value) {
+            return Some(format!("ƒ {e}"));
+        }
+        let base = self.tools.formats.get(&c).and_then(|f| f.apply(value));
+        if let Some(map) = self.tools.descriptions.get(&c)
+            && !value.is_null()
+            && let Some(desc) = map.get(&display(value))
+        {
+            return Some(format!(
+                "{} · {desc}",
+                base.unwrap_or_else(|| display(value))
+            ));
+        }
+        base
+    }
+
+    // ---- menus -----------------------------------------------------------------------------------
+
+    /// The extra entries of a column header's menu.
+    pub fn header_menu(&self, ui: &mut Ui, c: usize, actions: &mut Vec<ToolAction>) {
+        ui.separator();
+        if ui
+            .button(format!("{}  {}", icons::FILTER, t("Filter_OnColumn")))
+            .clicked()
+        {
+            actions.push(ToolAction::FilterColumn(c));
+            ui.close();
+        }
+        if ui
+            .button(format!("{}  {}", ph::STACK, t("Group_ByColumn")))
+            .clicked()
+        {
+            actions.push(ToolAction::GroupBy(c));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(format!("{}  {}", ph::EYE_SLASH, t("Columns_Hide")))
+            .clicked()
+        {
+            actions.push(ToolAction::Hide(c));
+            ui.close();
+        }
+        let pinned = self.tools.pinned.contains(&c);
+        if ui
+            .button(format!(
+                "{}  {}",
+                ph::PUSH_PIN,
+                if pinned {
+                    t("Columns_Unpin")
+                } else {
+                    t("Columns_Pin")
+                }
+            ))
+            .clicked()
+        {
+            actions.push(ToolAction::Pin(c));
+            ui.close();
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button(format!("{}  {}", ph::ARROW_LEFT, t("Columns_MoveLeft")))
+                .clicked()
+            {
+                actions.push(ToolAction::Move(c, -1));
+                ui.close();
+            }
+            if ui
+                .button(format!("{}  {}", ph::ARROW_RIGHT, t("Columns_MoveRight")))
+                .clicked()
+            {
+                actions.push(ToolAction::Move(c, 1));
+                ui.close();
+            }
+        });
+        if !self.tools.hidden.is_empty() && ui.button(t("Columns_ShowAll")).clicked() {
+            actions.push(ToolAction::ShowAll);
+            ui.close();
+        }
+        ui.separator();
+        let heat = self.tools.heatmap.contains(&c);
+        if ui
+            .button(format!(
+                "{}  {}",
+                ph::THERMOMETER,
+                if heat {
+                    t("Grid_HeatmapOff")
+                } else {
+                    t("Grid_Heatmap")
+                }
+            ))
+            .clicked()
+        {
+            actions.push(ToolAction::Heatmap(c));
+            ui.close();
+        }
+        ui.menu_button(
+            format!("{}  {}", ph::TEXT_AA, t("GridFormat_Title")),
+            |ui| {
+                let current = self.tools.formats.get(&c).copied().unwrap_or_default();
+                for f in ColumnFormat::ALL {
+                    if ui.selectable_label(current == f, t(f.key())).clicked() {
+                        actions.push(ToolAction::Format(c, f));
+                        ui.close();
+                    }
+                }
+            },
+        );
+        if self.references.iter().any(|r| r.ordinals == vec![c])
+            && ui.button(t("Grid_DescriptionColumn")).clicked()
+        {
+            actions.push(ToolAction::DescriptionColumn(c));
+            ui.close();
+        }
+    }
+
+    /// The extra entries of a cell's menu.
+    pub fn cell_menu(
+        &self,
+        ui: &mut Ui,
+        row: usize,
+        c: usize,
+        editable: bool,
+        actions: &mut Vec<ToolAction>,
+    ) {
+        let value = self.value(row, c).clone();
+        let text = full_text(&value).unwrap_or_default();
+        ui.separator();
+        ui.menu_button(format!("{}  {}", icons::FILTER, t("Filter_Quick")), |ui| {
+            if value.is_null() {
+                if ui.button("IS NULL").clicked() {
+                    actions.push(ToolAction::QuickFilter(c, Operator::IsNull, String::new()));
+                    ui.close();
+                }
+                if ui.button("IS NOT NULL").clicked() {
+                    actions.push(ToolAction::QuickFilter(
+                        c,
+                        Operator::IsNotNull,
+                        String::new(),
+                    ));
+                    ui.close();
+                }
+            } else {
+                let short: String = text.chars().take(30).collect();
+                for op in [
+                    Operator::Eq,
+                    Operator::Ne,
+                    Operator::Gt,
+                    Operator::Lt,
+                    Operator::Ge,
+                    Operator::Le,
+                ] {
+                    if ui.button(format!("{} {short}", op.symbol())).clicked() {
+                        actions.push(ToolAction::QuickFilter(c, op, text.clone()));
+                        ui.close();
+                    }
+                }
+                if ui
+                    .button(format!("{} {short}", Operator::Contains.symbol()))
+                    .clicked()
+                {
+                    actions.push(ToolAction::QuickFilter(c, Operator::Contains, text.clone()));
+                    ui.close();
+                }
+            }
+            if ui.button(t("Filter_FromClipboard")).clicked() {
+                actions.push(ToolAction::QuickFilterClipboard(c));
+                ui.close();
+            }
+            ui.menu_button(t("Filter_TopValues"), |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        for (v, count) in top_values(self, c) {
+                            let label = match &v {
+                                Value::Null => "NULL".to_string(),
+                                v => display(v).chars().take(40).collect(),
+                            };
+                            if ui.button(format!("{label}   ({count})")).clicked() {
+                                if v.is_null() {
+                                    actions.push(ToolAction::QuickFilter(
+                                        c,
+                                        Operator::IsNull,
+                                        String::new(),
+                                    ));
+                                } else {
+                                    actions.push(ToolAction::QuickFilter(
+                                        c,
+                                        Operator::Eq,
+                                        full_text(&v).unwrap_or_default(),
+                                    ));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+            });
+            if self.tools.filter.is_active() && ui.button(t("Filter_Clear")).clicked() {
+                actions.push(ToolAction::ClearFilter);
+                ui.close();
+            }
+        });
+        ui.menu_button(
+            format!("{}  {}", ph::PALETTE, t("Grid_ColorByValue")),
+            |ui| {
+                if ui.button(t("Grid_ColorThisValue")).clicked() {
+                    actions.push(ToolAction::ColorByValue(c, display(&value)));
+                    ui.close();
+                }
+                if ui.button(t("Grid_ClearColors")).clicked() {
+                    actions.push(ToolAction::ClearColors);
+                    ui.close();
+                }
+            },
+        );
+        ui.menu_button(format!("{}  {}", icons::COPY, t("Grid_CopyMore")), |ui| {
+            if ui.button(t("Grid_CopyAdvanced")).clicked() {
+                actions.push(ToolAction::CopyAdvanced);
+                ui.close();
+            }
+            if ui.button("HTML").clicked() {
+                actions.push(ToolAction::CopyHtml);
+                ui.close();
+            }
+            if ui.button("XML").clicked() {
+                actions.push(ToolAction::CopyXml);
+                ui.close();
+            }
+            if ui.button("IN (…)").clicked() {
+                actions.push(ToolAction::CopyIn);
+                ui.close();
+            }
+        });
+        if self.reference_of_pub(c)
+            && ui
+                .button(format!(
+                    "{}  {}",
+                    ph::ARROW_SQUARE_OUT,
+                    t("Grid_OpenReferenced")
+                ))
+                .clicked()
+        {
+            actions.push(ToolAction::OpenReferenced(row, c));
+            ui.close();
+        }
+        if self.result.identity.table_name.is_some()
+            && ui
+                .button(format!(
+                    "{}  {}",
+                    ph::ARROW_BEND_DOWN_LEFT,
+                    t("Grid_Referencing")
+                ))
+                .clicked()
+        {
+            actions.push(ToolAction::Referencing(row));
+            ui.close();
+        }
+        if ui
+            .button(format!("{}  {}", ph::FLOPPY_DISK, t("Grid_SaveToFile")))
+            .clicked()
+        {
+            actions.push(ToolAction::SaveFile(row, c));
+            ui.close();
+        }
+        if editable {
+            ui.separator();
+            let writable = self.result.identity.writable_ordinals.contains(&c);
+            if writable
+                && ui
+                    .button(format!("{}  {}", ph::FOLDER_OPEN, t("Grid_LoadFromFile")))
+                    .clicked()
+            {
+                actions.push(ToolAction::LoadFile(row, c));
+                ui.close();
+            }
+            ui.menu_button(format!("{}  {}", icons::EDIT, t("Grid_SetValue")), |ui| {
+                if ui.button("NULL").clicked() {
+                    actions.push(ToolAction::SetValue(Value::Null));
+                    ui.close();
+                }
+                if ui.button("DEFAULT").clicked() {
+                    actions.push(ToolAction::SetValue(expression("DEFAULT")));
+                    ui.close();
+                }
+                for f in ["CURRENT_TIMESTAMP", "CURRENT_DATE"] {
+                    if ui.button(f).clicked() {
+                        actions.push(ToolAction::SetValue(expression(f)));
+                        ui.close();
+                    }
+                }
+                if ui.button(t("Grid_EmptyText")).clicked() {
+                    actions.push(ToolAction::SetValue(Value::Text(String::new())));
+                    ui.close();
+                }
+            });
+            if writable
+                && ui
+                    .button(format!("{}  {}", ph::FUNCTION, t("Grid_MarkExpression")))
+                    .clicked()
+            {
+                actions.push(ToolAction::MarkExpression(row, c));
+                ui.close();
+            }
+            if ui
+                .button(format!("{}  {}", icons::DUPLICATE, t("Grid_DuplicateRows")))
+                .clicked()
+            {
+                actions.push(ToolAction::DuplicateRows);
+                ui.close();
+            }
+            if ui
+                .button(format!("{}  {}", icons::PASTE_ICON, t("Grid_PasteRows")))
+                .clicked()
+            {
+                actions.push(ToolAction::PasteRows);
+                ui.close();
+            }
+        }
+    }
+
+    fn reference_of_pub(&self, c: usize) -> bool {
+        self.references.iter().any(|r| r.ordinals.contains(&c))
+    }
+
+    fn session(&self, state: &AppState) -> Option<Arc<Session>> {
+        self.session_id
+            .and_then(|id| state.find_session(id))
+            .filter(|s| s.is_open())
+    }
+
+    /// Applies what a menu asked for.
+    pub fn apply_tool_action(&mut self, action: ToolAction, ui: &Ui, state: &mut AppState) {
+        match action {
+            ToolAction::QuickFilter(c, op, value) => self.add_condition(c, op, value),
+            ToolAction::QuickFilterClipboard(c) => {
+                if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                    let values: Vec<String> = text
+                        .lines()
+                        .map(|l| l.trim().to_string())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    if values.len() > 1 {
+                        self.add_condition(c, Operator::In, values.join(", "));
+                    } else if let Some(v) = values.into_iter().next() {
+                        self.add_condition(c, Operator::Eq, v);
+                    }
+                }
+            }
+            ToolAction::FilterColumn(c) => self.add_condition(c, Operator::Eq, String::new()),
+            ToolAction::ClearFilter => {
+                self.tools.filter.conditions.clear();
+                self.view_dirty = true;
+            }
+            ToolAction::GroupBy(c) => {
+                if !self.tools.group_columns.contains(&c) {
+                    self.tools.group_columns.push(c);
+                }
+                self.tools.side = SidePanel::Group;
+            }
+            ToolAction::Hide(c) => {
+                self.tools.hidden.insert(c);
+                self.table_generation += 1;
+                self.selection = None;
+            }
+            ToolAction::ShowAll => {
+                self.tools.hidden.clear();
+                self.table_generation += 1;
+            }
+            ToolAction::Pin(c) => {
+                if self.tools.pinned.contains(&c) {
+                    self.tools.pinned.retain(|x| *x != c);
+                } else {
+                    self.tools.pinned.push(c);
+                }
+                self.table_generation += 1;
+                self.selection = None;
+            }
+            ToolAction::Move(c, d) => {
+                let n = self.result.columns.len();
+                if self.tools.order.len() != n {
+                    self.tools.order = (0..n).collect();
+                }
+                if let Some(pos) = self.tools.order.iter().position(|x| *x == c) {
+                    let to = (pos as i32 + d).clamp(0, n as i32 - 1) as usize;
+                    self.tools.order.swap(pos, to);
+                }
+                self.table_generation += 1;
+                self.selection = None;
+            }
+            ToolAction::Heatmap(c) => {
+                if !self.tools.heatmap.remove(&c) {
+                    self.tools.heatmap.insert(c);
+                }
+                self.tools.heat_ranges.clear();
+            }
+            ToolAction::ColorByValue(c, value) => {
+                let color =
+                    super::chart::SERIES[self.tools.rules.len() % super::chart::SERIES.len()];
+                self.tools.rules.push(ColorRule {
+                    column: c,
+                    value,
+                    color,
+                });
+            }
+            ToolAction::ClearColors => {
+                self.tools.rules.clear();
+                self.tools.heatmap.clear();
+            }
+            ToolAction::Format(c, f) => {
+                self.tools.formats.insert(c, f);
+            }
+            ToolAction::DuplicateRows => self.duplicate_selected(),
+            ToolAction::PasteRows => {
+                if let Ok(text) = arboard::Clipboard::new().and_then(|mut cb| cb.get_text()) {
+                    let n = self.paste_rows(&text);
+                    self.tools.message = Some(tf("Grid_RowsPasted", &[&n]));
+                }
+            }
+            ToolAction::SetValue(v) => self.set_selected(v),
+            ToolAction::MarkExpression(row, c) => {
+                let current = self.value(row, c);
+                let text = as_expression(current)
+                    .map(str::to_string)
+                    .or_else(|| full_text(current))
+                    .unwrap_or_default();
+                self.editing = Some((row, c, format!("\\{text}"), true));
+            }
+            ToolAction::LoadFile(row, c) => {
+                self.tools.file_dialog = Some((
+                    file_dialogs::open_file(
+                        ui.ctx(),
+                        DialogPurpose::Other("grid-load".into()),
+                        t("Grid_LoadFromFile"),
+                        Vec::new(),
+                    ),
+                    row,
+                    c,
+                    true,
+                ));
+            }
+            ToolAction::SaveFile(row, c) => {
+                let ext = match self.value(row, c) {
+                    Value::Bytes(b) => sniff_extension(b),
+                    _ => "txt",
+                };
+                self.tools.file_dialog = Some((
+                    file_dialogs::save_file(
+                        ui.ctx(),
+                        DialogPurpose::Other("grid-save".into()),
+                        t("Grid_SaveToFile"),
+                        format!("{}.{ext}", self.result.columns[c].name),
+                        Vec::new(),
+                    ),
+                    row,
+                    c,
+                    false,
+                ));
+            }
+            ToolAction::OpenReferenced(row, c) => self.open_referenced(state, row, c),
+            ToolAction::Referencing(row) => self.find_referencing(state, row),
+            ToolAction::CopyAdvanced => {
+                self.tools.advanced_copy = Some(DelimitedOptions::default())
+            }
+            ToolAction::CopyHtml | ToolAction::CopyXml => {
+                let (cols, rows) = self.selection_table();
+                let cols: Vec<&gogosql_abstractions::ResultColumn> = cols.iter().collect();
+                let refs: Vec<Vec<&Value>> = rows.iter().map(|r| r.iter().collect()).collect();
+                let text = if matches!(action, ToolAction::CopyHtml) {
+                    text_formats::html(&cols, &refs)
+                } else {
+                    text_formats::xml(&cols, &refs)
+                };
+                ui.ctx().copy_text(text);
+            }
+            ToolAction::CopyIn => {
+                let cells = self.selected_cells();
+                let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
+                let dialect = self.session(state).map(|s| s.dialect());
+                ui.ctx()
+                    .copy_text(text_formats::in_list(&values, dialect.as_deref()));
+            }
+            ToolAction::ChooseKey => self.open_choose_key(),
+            ToolAction::DescriptionColumn(c) => self.request_description(state, c, true),
+        }
+    }
+
+    /// The selection's columns and rows (for the text copies).
+    pub fn selection_table(&self) -> (Vec<gogosql_abstractions::ResultColumn>, Vec<Vec<Value>>) {
+        let Some(sel) = self.selection else {
+            return (Vec::new(), Vec::new());
+        };
+        let visible = self.visible_columns();
+        let (c0, c1) = sel.cols_range(visible.len());
+        let cols: Vec<usize> = (c0..=c1.min(visible.len().saturating_sub(1)))
+            .map(|d| visible[d])
+            .collect();
+        let columns = cols
+            .iter()
+            .map(|c| self.result.columns[*c].clone())
+            .collect();
+        let rows = self
+            .selected_view_rows()
+            .into_iter()
+            .map(|r| cols.iter().map(|c| self.value(r, *c).clone()).collect())
+            .collect();
+        (columns, rows)
+    }
+
+    // ---- background work --------------------------------------------------------------------------
+
+    /// Polls what the tools wait for: file dialogs, descriptions, referencing tables.
+    pub fn poll_tools(&mut self, state: &mut AppState) {
+        if let Some((dialog, row, c, load)) = &self.tools.file_dialog
+            && let Some(answer) = dialog.poll()
+        {
+            let (row, c, load) = (*row, *c, *load);
+            self.tools.file_dialog = None;
+            if let Some(path) = answer {
+                if load {
+                    match std::fs::read(&path) {
+                        Ok(bytes) => {
+                            let value = if self.result.columns[c].kind == ValueKind::Bytes {
+                                Value::Bytes(bytes)
+                            } else {
+                                Value::Text(String::from_utf8_lossy(&bytes).into_owned())
+                            };
+                            self.checkpoint();
+                            self.set_value(row, c, value);
+                        }
+                        Err(e) => self.tools.message = Some(e.to_string()),
+                    }
+                } else {
+                    let bytes = match self.value(row, c) {
+                        Value::Bytes(b) => b.clone(),
+                        v => full_text(v).unwrap_or_default().into_bytes(),
+                    };
+                    self.tools.message = Some(match std::fs::write(&path, bytes) {
+                        Ok(()) => tf("Chart_Saved", &[&path.display()]),
+                        Err(e) => e.to_string(),
+                    });
+                }
+            }
+        }
+        if !self.tools.descriptions_requested && !self.references.is_empty() {
+            self.tools.descriptions_requested = true;
+            let singles: Vec<usize> = self
+                .references
+                .iter()
+                .filter(|r| r.ordinals.len() == 1)
+                .map(|r| r.ordinals[0])
+                .collect();
+            for c in singles {
+                self.request_description(state, c, false);
+            }
+        }
+        let mut done = Vec::new();
+        for (i, (c, pending)) in self.tools.descriptions_read.iter().enumerate() {
+            if let Some(outcome) = pending.poll() {
+                if let Ok(map) = outcome
+                    && !map.is_empty()
+                {
+                    self.tools.descriptions.insert(*c, map);
+                }
+                done.push(i);
+            }
+        }
+        for i in done.into_iter().rev() {
+            self.tools.descriptions_read.remove(i);
+        }
+        if let Some(Ok(found)) = crate::tasks::take_finished(&mut self.tools.referencing) {
+            let row = self
+                .tools
+                .referencing_found
+                .take()
+                .map(|(_, r)| r)
+                .unwrap_or(0);
+            self.tools.referencing_found = Some((found, row));
+        }
+    }
+
+    pub fn is_busy(&self) -> bool {
+        !self.tools.descriptions_read.is_empty()
+            || self.tools.referencing.is_some()
+            || self.tools.file_dialog.is_some()
+    }
+
+    /// Reads, for a single-column foreign key, the text of the referenced row (the first text
+    /// column of the referenced table, or the one the user chose).
+    fn request_description(&mut self, state: &AppState, c: usize, ask: bool) {
+        let Some(reference) = self
+            .references
+            .iter()
+            .find(|r| r.ordinals == vec![c])
+            .cloned()
+        else {
+            return;
+        };
+        let Some(session) = self.session(state) else {
+            return;
+        };
+        let mut values: Vec<Value> = Vec::new();
+        let mut seen = HashSet::new();
+        for row in 0..self.result.rows.rows.len().min(5000) {
+            let v = self.value(row, c);
+            if !v.is_null() && seen.insert(display(v)) {
+                values.push(v.clone());
+            }
+            if values.len() >= 1000 {
+                break;
+            }
+        }
+        if values.is_empty() {
+            return;
+        }
+        let key = reference.key.clone();
+        let chosen = prefs::snapshot()
+            .description_columns
+            .get(&key.referenced_table.to_lowercase())
+            .cloned();
+        if ask {
+            // Cycle through the referenced table's text columns on each request.
+            self.tools.message = Some(t("Grid_DescriptionCycling"));
+        }
+        let cycle = ask;
+        let descriptor = BackgroundTaskDescriptor::new("Grid_ReadingDescriptions")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        let pending = state.spawn(descriptor, move |ctx, cancel| {
+            describe(&session, &key, values, chosen, cycle, ctx, cancel)
+        });
+        self.tools.descriptions_read.push((c, pending));
+    }
+
+    fn open_referenced(&mut self, state: &mut AppState, row: usize, c: usize) {
+        let Some(reference) = self
+            .references
+            .iter()
+            .find(|r| r.ordinals.contains(&c))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(session) = self.session(state) else {
+            return;
+        };
+        let dialect = session.dialect();
+        let filter: Vec<String> = reference
+            .key
+            .referenced_columns
+            .iter()
+            .zip(&reference.ordinals)
+            .map(|(col, o)| {
+                let v = self.value(row, *o);
+                if v.is_null() {
+                    format!("{} IS NULL", dialect.quote_identifier(col))
+                } else {
+                    format!(
+                        "{} = {}",
+                        dialect.quote_identifier(col),
+                        dialect.format_literal(v)
+                    )
+                }
+            })
+            .collect();
+        let mut node = MetadataNode::new(
+            format!(
+                "fk/{}/{}",
+                reference
+                    .key
+                    .referenced_schema
+                    .as_deref()
+                    .unwrap_or_default(),
+                reference.key.referenced_table
+            ),
+            reference.key.referenced_table.clone(),
+            MetadataNodeKind::Table,
+        );
+        node.schema_name = reference
+            .key
+            .referenced_schema
+            .clone()
+            .filter(|s| !s.is_empty());
+        node.qualified_name = Some(dialect.qualified_name(node.schema_name.as_deref(), &node.name));
+        state.send(crate::workbench::cmd(
+            crate::workbench::StudioCommand::OpenTableFiltered {
+                session: session.id(),
+                node: Box::new(node),
+                filter: filter.join(" AND "),
+            },
+        ));
+    }
+
+    fn find_referencing(&mut self, state: &mut AppState, row: usize) {
+        let Some(session) = self.session(state) else {
+            return;
+        };
+        let Some(table) = self.result.identity.table_name.clone() else {
+            return;
+        };
+        let schema = self.result.identity.schema_name.clone();
+        self.tools.referencing_found = Some((Vec::new(), row));
+        let descriptor = BackgroundTaskDescriptor::new("Grid_FindingReferences")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        self.tools.referencing = Some(state.spawn(descriptor, move |_, cancel| {
+            referencing_tables(&session, schema.as_deref(), &table, cancel)
+        }));
+    }
+
+    /// The window listing the tables that reference this row.
+    pub fn referencing_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        let Some((found, row)) = &self.tools.referencing_found else {
+            return;
+        };
+        let (found, row) = (found.clone(), *row);
+        let mut open = true;
+        let mut chosen = None;
+        egui::Window::new(t("Grid_Referencing"))
+            .id(self.id.with("referencing"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                if self.tools.referencing.is_some() {
+                    widgets::indeterminate_bar(ui, 120.0, 4.0);
+                } else if found.is_empty() {
+                    ui.label(t("Grid_NoReferencing"));
+                }
+                for (i, (node, key)) in found.iter().enumerate() {
+                    let label = format!(
+                        "{}  ({})",
+                        node.qualified_name.clone().unwrap_or(node.name.clone()),
+                        key.columns.join(", ")
+                    );
+                    if ui.link(label).clicked() {
+                        chosen = Some(i);
+                    }
+                }
+            });
+        if let Some(i) = chosen
+            && let Some((node, key)) = found.get(i)
+            && let Some(session) = self.session(state)
+        {
+            let dialect = session.dialect();
+            let conditions: Vec<String> = key
+                .columns
+                .iter()
+                .zip(&key.referenced_columns)
+                .filter_map(|(col, referenced)| {
+                    let ordinal = (0..self.result.columns.len()).find(|&o| {
+                        self.result
+                            .identity
+                            .base_column_name(o)
+                            .is_some_and(|n| n.eq_ignore_ascii_case(referenced))
+                            || self.result.columns[o].name.eq_ignore_ascii_case(referenced)
+                    })?;
+                    Some(format!(
+                        "{} = {}",
+                        dialect.quote_identifier(col),
+                        dialect.format_literal(self.value(row, ordinal))
+                    ))
+                })
+                .collect();
+            state.send(crate::workbench::cmd(
+                crate::workbench::StudioCommand::OpenTableFiltered {
+                    session: session.id(),
+                    node: Box::new(node.clone()),
+                    filter: conditions.join(" AND "),
+                },
+            ));
+        }
+        if !open || chosen.is_some() {
+            self.tools.referencing_found = None;
+            if let Some(p) = self.tools.referencing.take() {
+                p.cancel();
+            }
+        }
+    }
+
+    // ---- choose key ------------------------------------------------------------------------------
+
+    fn open_choose_key(&mut self) {
+        let mut tables: Vec<(Option<String>, String)> = Vec::new();
+        for o in self.result.identity.origins.iter().flatten() {
+            let t = (o.schema.clone(), o.table.clone());
+            if !tables.contains(&t) {
+                tables.push(t);
+            }
+        }
+        if tables.is_empty()
+            && let Some(name) = self.result.identity.table_name.clone()
+        {
+            tables.push((self.result.identity.schema_name.clone(), name));
+        }
+        if tables.is_empty() {
+            self.tools.message = Some(t("Grid_NoSourceTable"));
+            return;
+        }
+        let keys: HashSet<usize> = self
+            .result
+            .identity
+            .origins
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| {
+                o.as_ref()
+                    .is_some_and(|o| o.is_key && (o.schema.clone(), o.table.clone()) == tables[0])
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.tools.choose_key = Some(ChooseKey {
+            tables,
+            table: 0,
+            keys,
+            remember: true,
+        });
+    }
+
+    /// Which result columns belong to a table (by the engine's origins).
+    fn columns_of_table(&self, table: &(Option<String>, String)) -> Vec<usize> {
+        let identity = &self.result.identity;
+        if identity.origins.iter().any(|o| o.is_some()) {
+            identity
+                .origins
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| {
+                    o.as_ref()
+                        .is_some_and(|o| (o.schema.clone(), o.table.clone()) == *table)
+                })
+                .map(|(i, _)| i)
+                .collect()
+        } else {
+            (0..self.result.columns.len())
+                .filter(|o| identity.base_column_name(*o).is_some())
+                .collect()
+        }
+    }
+
+    /// Applies a chosen key: the result becomes editable on that table only.
+    pub fn apply_virtual_key(
+        &mut self,
+        table: &(Option<String>, String),
+        keys: &[usize],
+        dialect: Option<&dyn gogosql_sql::Dialect>,
+    ) {
+        let identity = &self.result.identity;
+        let members = self.columns_of_table(table);
+        let base: Vec<Option<String>> = (0..self.result.columns.len())
+            .map(|o| {
+                if !members.contains(&o) {
+                    return None;
+                }
+                identity
+                    .origins
+                    .get(o)
+                    .and_then(|x| x.as_ref().map(|x| x.column.clone()))
+                    .or_else(|| identity.base_column_name(o).map(str::to_string))
+            })
+            .collect();
+        let writable: Vec<usize> = members
+            .iter()
+            .copied()
+            .filter(|o| !keys.contains(o))
+            .filter(|o| {
+                identity
+                    .origins
+                    .get(*o)
+                    .and_then(|x| x.as_ref())
+                    .is_none_or(|x| x.writable)
+            })
+            .collect();
+        let qualified = match dialect {
+            Some(d) => d.qualified_name(table.0.as_deref(), &table.1),
+            None => table.1.clone(),
+        };
+        self.result.identity = ResultIdentity {
+            reason: ResultEditability::Editable,
+            qualified_name: Some(qualified),
+            schema_name: table.0.clone(),
+            table_name: Some(table.1.clone()),
+            key_ordinals: keys.to_vec(),
+            writable_ordinals: writable,
+            base_column_names: base,
+            origins: identity.origins.clone(),
+        };
+        self.references.clear();
+        self.references_requested = false;
+        self.table_generation += 1;
+    }
+
+    /// The "Choose key…" window.
+    pub fn choose_key_window(&mut self, ctx: &egui::Context, state: &AppState) {
+        let Some(mut choice) = self.tools.choose_key.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let p = Palette::of(ctx);
+        egui::Window::new(t("Grid_ChooseKey"))
+            .id(self.id.with("choosekey"))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(t("Grid_ChooseKeyHint"))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                if choice.tables.len() > 1 {
+                    let named = egui::ComboBox::from_id_salt(self.id.with("ck_table"))
+                        .selected_text(choice.tables[choice.table].1.clone())
+                        .show_ui(ui, |ui| {
+                            for (i, (s, n)) in choice.tables.iter().enumerate() {
+                                let label = match s {
+                                    Some(s) => format!("{s}.{n}"),
+                                    None => n.clone(),
+                                };
+                                if ui.selectable_label(choice.table == i, label).clicked() {
+                                    choice.table = i;
+                                    choice.keys.clear();
+                                }
+                            }
+                        });
+                    crate::widgets::name_combo(&named.response, &t("Designer_TableName"));
+                }
+                let members = self.columns_of_table(&choice.tables[choice.table]);
+                for o in members {
+                    let mut on = choice.keys.contains(&o);
+                    if ui.checkbox(&mut on, &self.result.columns[o].name).changed() {
+                        if on {
+                            choice.keys.insert(o);
+                        } else {
+                            choice.keys.remove(&o);
+                        }
+                    }
+                }
+                ui.checkbox(&mut choice.remember, t("Grid_RememberKey"));
+                ui.label(
+                    RichText::new(t("Grid_ChooseKeyWarning"))
+                        .size(11.5)
+                        .color(p.warning),
+                );
+                ui.add_enabled_ui(!choice.keys.is_empty(), |ui| {
+                    if ui.button(t("Common_Ok")).clicked() {
+                        apply = true;
+                    }
+                });
+            });
+        if apply {
+            let table = choice.tables[choice.table].clone();
+            let mut keys: Vec<usize> = choice.keys.iter().copied().collect();
+            keys.sort();
+            let dialect = self.session(state).map(|s| s.dialect());
+            if choice.remember {
+                let names: Vec<String> = keys
+                    .iter()
+                    .map(|k| self.result.columns[*k].name.clone())
+                    .collect();
+                let key =
+                    format!("{}.{}", table.0.clone().unwrap_or_default(), table.1).to_lowercase();
+                prefs::update(|p| {
+                    p.virtual_keys.insert(key, names);
+                });
+            }
+            self.apply_virtual_key(&table, &keys, dialect.as_deref());
+        } else if open {
+            self.tools.choose_key = Some(choice);
+        }
+    }
+
+    /// A key remembered for this table is applied when the engine gave none.
+    pub fn apply_remembered_key(&mut self, dialect: Option<&dyn gogosql_sql::Dialect>) {
+        if self.result.identity.reason != ResultEditability::NoKey {
+            return;
+        }
+        let Some(name) = self.result.identity.table_name.clone() else {
+            return;
+        };
+        let schema = self.result.identity.schema_name.clone();
+        let key = format!("{}.{}", schema.clone().unwrap_or_default(), name).to_lowercase();
+        let Some(columns) = prefs::snapshot().virtual_keys.get(&key).cloned() else {
+            return;
+        };
+        let keys: Vec<usize> = columns
+            .iter()
+            .filter_map(|n| {
+                self.result
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(n))
+            })
+            .collect();
+        if keys.len() == columns.len() && !keys.is_empty() {
+            self.apply_virtual_key(&(schema, name), &keys, dialect);
+        }
+    }
+
+    // ---- advanced copy ----------------------------------------------------------------------------
+
+    pub fn advanced_copy_window(&mut self, ctx: &egui::Context) {
+        let Some(mut o) = self.tools.advanced_copy.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut copy = false;
+        egui::Window::new(t("Grid_CopyAdvanced"))
+            .id(self.id.with("advcopy"))
+            .open(&mut open)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                egui::Grid::new(self.id.with("advgrid"))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label(t("Copy_Separator"));
+                        ui.horizontal(|ui| {
+                            for (label, sep) in [("Tab", "\t"), (",", ","), (";", ";"), ("|", "|")]
+                            {
+                                if ui.selectable_label(o.separator == sep, label).clicked() {
+                                    o.separator = sep.into();
+                                }
+                            }
+                            let mut custom =
+                                if ["\t", ",", ";", "|"].contains(&o.separator.as_str()) {
+                                    String::new()
+                                } else {
+                                    o.separator.clone()
+                                };
+                            if ui
+                                .add(egui::TextEdit::singleline(&mut custom).desired_width(40.0))
+                                .changed()
+                                && !custom.is_empty()
+                            {
+                                o.separator = custom;
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("Copy_Quote"));
+                        ui.horizontal(|ui| {
+                            for q in ['"', '\''] {
+                                if ui.selectable_label(o.quote == q, q.to_string()).clicked() {
+                                    o.quote = q;
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("Copy_QuoteWhen"));
+                        ui.horizontal(|ui| {
+                            for (m, k) in [
+                                (QuoteMode::Needed, "Copy_QuoteNeeded"),
+                                (QuoteMode::Always, "Copy_QuoteAlways"),
+                                (QuoteMode::Strings, "Copy_QuoteStrings"),
+                                (QuoteMode::Never, "Copy_QuoteNever"),
+                            ] {
+                                ui.radio_value(&mut o.quote_mode, m, t(k));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("Copy_NullText"));
+                        ui.text_edit_singleline(&mut o.null_text);
+                        ui.end_row();
+                    });
+                ui.checkbox(&mut o.header, t("Copy_Header"));
+                ui.checkbox(&mut o.row_numbers, t("Copy_RowNumbers"));
+                if ui.button(t("Menu_Edit_Copy")).clicked() {
+                    copy = true;
+                }
+            });
+        if copy {
+            let (cols, rows) = self.selection_table();
+            let cols: Vec<&gogosql_abstractions::ResultColumn> = cols.iter().collect();
+            let refs: Vec<Vec<&Value>> = rows.iter().map(|r| r.iter().collect()).collect();
+            ctx.copy_text(text_formats::delimited(&cols, &refs, &o));
+        } else if open {
+            self.tools.advanced_copy = Some(o);
+        }
+    }
+
+    /// The footer's extras: selection aggregates and load more / load all.
+    pub fn footer_extras(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
+        let p = Palette::of(ui.ctx());
+        let cells = self.selected_cells();
+        if cells.len() > 1 {
+            let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
+            let a = aggregates::compute(&values);
+            let mut parts = vec![tf("Agg_CountShort", &[&a.count])];
+            if let Some(sum) = a.sum {
+                parts.push(tf("Agg_SumShort", &[&aggregates::short(sum)]));
+                parts.push(tf(
+                    "Agg_AvgShort",
+                    &[&aggregates::short(a.avg.unwrap_or_default())],
+                ));
+            }
+            if let (Some(min), Some(max)) = (&a.min, &a.max) {
+                parts.push(format!("{min} … {max}"));
+            }
+            ui.label(
+                RichText::new(parts.join("  ·  "))
+                    .size(12.0)
+                    .color(p.accent),
+            )
+            .on_hover_text(t("Agg_Title"));
+        }
+        if self.result.rows.is_truncated && self.show_export {
+            let read = self.result.rows.rows.len();
+            let tip = if self.result.rows.cursor.is_some() {
+                tf("Grid_LoadMoreCursorTip", &[&read])
+            } else {
+                tf("Grid_LoadMoreTip", &[&(read * 2)])
+            };
+            if ui
+                .small_button(t("Grid_LoadMore"))
+                .on_hover_text(tip)
+                .clicked()
+            {
+                events.push(GridEvent::LoadMore(read * 2));
+            }
+            if ui.small_button(t("Grid_LoadAll")).clicked() {
+                events.push(GridEvent::LoadMore(0));
+            }
+        }
+        if self.tools.filter.is_active() {
+            ui.label(
+                RichText::new(format!("{} {}", icons::FILTER, t("Filter_Active")))
+                    .size(12.0)
+                    .color(p.warning),
+            );
+        }
+    }
+
+    /// Whether a row passes the column filter (and the grouping's "only duplicates" has no say:
+    /// it only narrows the panel).
+    pub fn passes_filter(&self, row: usize) -> bool {
+        self.tools.filter.matches(|c| self.value(row, c).clone())
+    }
+
+    /// The window of the chart and the record view live in the grid's area.
+    pub fn show_chart_view(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
+        // Charted as the user sees the rows: pending edits in, internal columns out.
+        let shown = self.result.shown_ordinals();
+        let rows: Vec<Vec<Value>> = self
+            .view
+            .iter()
+            .map(|r| shown.iter().map(|&c| self.value(*r, c).clone()).collect())
+            .collect();
+        let columns = gogosql_abstractions::project_shown(&self.result.columns, &[]).0;
+        let state = self
+            .tools
+            .chart
+            .get_or_insert_with(|| ChartState::guess(&columns, &rows));
+        if let Some(super::chart::ChartEvent::SaveToScript(directive)) =
+            super::chart::show(ui, state, &columns, &rows)
+        {
+            events.push(GridEvent::SaveChart(directive));
+        }
+    }
+}
+
+/// A cell's text under the user's results preferences (date format, thousands separator).
+pub fn display_with(value: &Value, ext: &gogosql_abstractions::ExtendedSettings) -> String {
+    if !ext.date_format.is_empty() {
+        let formatted = match value {
+            Value::DateTime(d) => Some(d.format(&ext.date_format).to_string()),
+            Value::DateTimeTz(d) => Some(d.format(&ext.date_format).to_string()),
+            _ => None,
+        };
+        if let Some(f) = formatted {
+            return f;
+        }
+    }
+    if ext.thousands_separator
+        && matches!(
+            value,
+            Value::Int(_) | Value::UInt(_) | Value::Decimal(_) | Value::Float(_)
+        )
+    {
+        let text = display(value);
+        let (int, frac) = match text.split_once('.') {
+            Some((a, b)) => (a.to_string(), format!(".{b}")),
+            None => (text.clone(), String::new()),
+        };
+        let neg = int.starts_with('-');
+        let digits: Vec<char> = int.trim_start_matches('-').chars().collect();
+        if digits.iter().all(|c| c.is_ascii_digit()) {
+            let mut out = String::new();
+            for (i, d) in digits.iter().enumerate() {
+                if i > 0 && (digits.len() - i).is_multiple_of(3) {
+                    out.push(',');
+                }
+                out.push(*d);
+            }
+            return format!("{}{out}{frac}", if neg { "-" } else { "" });
+        }
+    }
+    display(value)
+}
+
+/// The colour of a value by its type.
+pub fn type_color(value: &Value, p: &Palette) -> Color32 {
+    match value {
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_) => p.accent,
+        Value::Bool(_) => p.syntax_keyword,
+        Value::Date(_)
+        | Value::DateTime(_)
+        | Value::DateTimeTz(_)
+        | Value::Time(_)
+        | Value::Interval(_) => p.success,
+        Value::Bytes(_) | Value::Uuid(_) => p.muted,
+        _ => p.foreground,
+    }
+}
+
+/// The file extension a blob's first bytes suggest.
+pub fn sniff_extension(bytes: &[u8]) -> &'static str {
+    match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [0xFF, 0xD8, 0xFF, ..] => "jpg",
+        [b'G', b'I', b'F', ..] => "gif",
+        [b'%', b'P', b'D', b'F', ..] => "pdf",
+        [b'P', b'K', 3, 4, ..] => "zip",
+        [b'B', b'M', ..] => "bmp",
+        _ => "bin",
+    }
+}
+
+/// Reads the description of each key value: `SELECT key, text FROM referenced WHERE key IN (…)`.
+fn describe(
+    session: &Session,
+    key: &ForeignKeyDefinition,
+    values: Vec<Value>,
+    chosen: Option<String>,
+    cycle: bool,
+    ctx: &dyn gogosql_abstractions::TaskContext,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<HashMap<String, String>> {
+    let dialect = session.dialect();
+    let mut node = MetadataNode::new(
+        format!(
+            "fkdesc/{}/{}",
+            key.referenced_schema.as_deref().unwrap_or_default(),
+            key.referenced_table
+        ),
+        key.referenced_table.clone(),
+        MetadataNodeKind::Table,
+    );
+    node.schema_name = key.referenced_schema.clone().filter(|s| !s.is_empty());
+    let Some(definition) = session.table_definition(&node)? else {
+        return Ok(HashMap::new());
+    };
+    let key_column = key.referenced_columns.first().cloned().unwrap_or_default();
+    let text_like = |c: &gogosql_abstractions::ColumnDefinition| {
+        let t = c.type_name.to_lowercase();
+        (t.contains("char") || t.contains("text") || t.contains("string") || t.contains("name"))
+            && !c.name.eq_ignore_ascii_case(&key_column)
+    };
+    let candidates: Vec<String> = definition
+        .columns
+        .iter()
+        .filter(|c| text_like(c))
+        .map(|c| c.name.clone())
+        .collect();
+    let column = match (&chosen, cycle) {
+        (Some(current), true) => {
+            let i = candidates
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(current))
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            candidates.get(i % candidates.len().max(1)).cloned()
+        }
+        (Some(current), false) => Some(current.clone()),
+        (None, _) => candidates.first().cloned(),
+    };
+    let Some(column) = column else {
+        return Ok(HashMap::new());
+    };
+    if cycle {
+        let table = key.referenced_table.to_lowercase();
+        let column = column.clone();
+        prefs::update(|p| {
+            p.description_columns.insert(table, column);
+        });
+    }
+    let table = dialect.qualified_name(node.schema_name.as_deref(), &node.name);
+    let list: Vec<String> = values.iter().map(|v| dialect.format_literal(v)).collect();
+    let sql = format!(
+        "SELECT {k}, {d} FROM {table} WHERE {k} IN ({})",
+        list.join(", "),
+        k = dialect.quote_identifier(&key_column),
+        d = dialect.quote_identifier(&column)
+    );
+    let request = gogosql_abstractions::ExecutionRequest {
+        statements: dialect.split(&sql),
+        options: gogosql_abstractions::ExecutionOptions {
+            max_rows: 5000,
+            ..Default::default()
+        },
+    };
+    let mut map = HashMap::new();
+    session.execute(&request, ctx, cancel, &mut |r| {
+        if let gogosql_abstractions::StatementResult::ResultSet(set) = r {
+            for row in set.rows.rows.iter() {
+                if let (Some(k), Some(d)) = (row.first(), row.get(1))
+                    && !d.is_null()
+                {
+                    map.insert(display(k), display(d));
+                }
+            }
+        }
+    })?;
+    Ok(map)
+}
+
+/// The tables (of the same schema) with a foreign key to `table`.
+fn referencing_tables(
+    session: &Session,
+    schema: Option<&str>,
+    table: &str,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<Vec<(MetadataNode, ForeignKeyDefinition)>> {
+    let tables = all_tables(session, schema, cancel)?;
+    let mut out = Vec::new();
+    for node in tables.into_iter().take(400) {
+        cancel.check()?;
+        let Ok(Some(definition)) = session.table_definition(&node) else {
+            continue;
+        };
+        for fk in definition.foreign_keys {
+            let same_schema = fk
+                .referenced_schema
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .is_none_or(|s| schema.is_none_or(|x| x.eq_ignore_ascii_case(s)));
+            if fk.referenced_table.eq_ignore_ascii_case(table) && same_schema {
+                out.push((node.clone(), fk));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every table node below the session's roots (for a schema when one is given), walking the
+/// catalogue a few levels deep.
+pub fn all_tables(
+    session: &Session,
+    schema: Option<&str>,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<Vec<MetadataNode>> {
+    let mut out = Vec::new();
+    let mut frontier = session.roots()?;
+    for _ in 0..5 {
+        let mut next = Vec::new();
+        for node in frontier {
+            cancel.check()?;
+            match node.kind {
+                MetadataNodeKind::Table => {
+                    if schema.is_none_or(|s| {
+                        node.schema_name
+                            .as_deref()
+                            .is_none_or(|n| n.eq_ignore_ascii_case(s))
+                    }) {
+                        out.push(node);
+                    }
+                }
+                MetadataNodeKind::Schema
+                    if schema.is_some_and(|s| !node.name.eq_ignore_ascii_case(s)) => {}
+                MetadataNodeKind::Folder
+                | MetadataNodeKind::Database
+                | MetadataNodeKind::Schema
+                    if node.has_children =>
+                {
+                    // Only folders that can hold tables are opened.
+                    let key = node
+                        .display_name_key
+                        .clone()
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    if (node.kind != MetadataNodeKind::Folder
+                        || key.contains("table")
+                        || key.is_empty())
+                        && let Ok(children) = session.children(&node)
+                    {
+                        next.extend(children);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_columns() {
+        assert_eq!(
+            ColumnFormat::UnixSeconds.apply(&Value::Int(0)).as_deref(),
+            Some("1970-01-01 00:00:00")
+        );
+        assert_eq!(
+            ColumnFormat::Thousands
+                .apply(&Value::Int(1234567))
+                .as_deref(),
+            Some("1 234 567")
+        );
+        assert_eq!(
+            ColumnFormat::Hex.apply(&Value::Int(255)).as_deref(),
+            Some("0xFF")
+        );
+    }
+
+    #[test]
+    fn parses_pasted_rows_and_expressions() {
+        assert_eq!(
+            parse_tsv("a\tb\nc\td\n"),
+            vec![vec!["a", "b"], vec!["c", "d"]]
+        );
+        assert_eq!(as_expression(&expression("now()")), Some("now()"));
+        assert_eq!(sniff_extension(&[0x89, b'P', b'N', b'G']), "png");
+    }
+}

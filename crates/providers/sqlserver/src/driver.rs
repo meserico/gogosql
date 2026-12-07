@@ -1,0 +1,1085 @@
+//! Adapter: SQL Server through `tiberius`, an async TDS client, behind the synchronous
+//! [`DriverConnection`] contract.
+//!
+//! Each connection owns a current-thread tokio runtime and drives tiberius with `block_on`, so the
+//! layers above stay synchronous and every TDS token is decoded on the calling thread (which is
+//! what lets [`crate::tap`] read the messages and row counts tiberius does not return).
+//!
+//! Cancelling: tiberius 0.12 cannot send a TDS attention. A side connection running `KILL <spid>`
+//! needs ALTER ANY CONNECTION, which ordinary logins do not have, so it would cancel only for
+//! administrators. The connection instead keeps a clone of its socket and shuts it down: the
+//! running command ends at once for any login, the server rolls back what it was doing, and the
+//! next command reconnects transparently. What lived only in that server session (temporary
+//! tables, SET options, an open transaction) is gone, as it would be after a KILL. When a transaction
+//! was open, the next command does not pretend otherwise: it fails once with an error saying the
+//! transaction was rolled back, so a later COMMIT cannot succeed by doing nothing.
+
+use crate::tap::{ContextChange, Outcome, TapEvent, TapLog, TdsTap, interpret};
+use crate::values;
+use futures_util::TryStreamExt;
+use gogosql_abstractions::{
+    CancellationToken, ErrorDetail, GgsError, GgsResult, ServerInfo, Value,
+};
+use gogosql_data::{
+    CancelHandle, ColumnOrigin, CommandOptions, DriverColumn, DriverConnection, DriverResult,
+    Parameter,
+};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tiberius::{Client, Column, Config, Query, QueryItem, SqlBrowser};
+use tokio::net::TcpStream;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+type TdsClient = Client<Compat<TcpStream>>;
+
+/// How long a login may take before it is given up, as SqlClient's default Connect Timeout.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How many statement descriptions are remembered per connection.
+const DESCRIBE_CACHE_LIMIT: usize = 256;
+
+/// One live SQL Server connection.
+pub struct SqlServerConnection {
+    runtime: tokio::runtime::Runtime,
+    config: Config,
+    client: Option<TdsClient>,
+    /// A second handle on the client's socket, shut down to cancel.
+    socket: Arc<Mutex<Option<std::net::TcpStream>>>,
+    /// Set when the socket was shut down on purpose.
+    cancelled: Arc<AtomicBool>,
+    tap: TapLog,
+    dispatch: tracing::Dispatch,
+    /// `sp_describe_first_result_set` answers per statement text.
+    describe_cache: HashMap<String, Option<Vec<Option<ColumnOrigin>>>>,
+    /// SHOWPLAN, FMTONLY, NOEXEC or PARSEONLY is on: statements are described, not run, and a
+    /// description of their result would itself come back as a plan.
+    statements_not_executed: bool,
+    /// A transaction is open on the server, as its ENVCHANGE tokens (or the caller) said.
+    transaction_open: bool,
+    /// The wire was dropped while a transaction was open: the server rolled it back.
+    transaction_lost: bool,
+}
+
+impl SqlServerConnection {
+    /// Opens a connection, giving up when `cancel` fires.
+    pub fn open(config: Config, cancel: &CancellationToken) -> GgsResult<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| GgsError::other(format!("Could not start the SQL Server driver: {e}")))?;
+        let tap = TapLog::default();
+        let mut connection = Self {
+            runtime,
+            config,
+            client: None,
+            socket: Arc::new(Mutex::new(None)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            dispatch: TdsTap::dispatch(tap.clone()),
+            tap,
+            describe_cache: HashMap::new(),
+            statements_not_executed: false,
+            transaction_open: false,
+            transaction_lost: false,
+        };
+        connection.connect(cancel)?;
+        Ok(connection)
+    }
+
+    fn connect(&mut self, cancel: &CancellationToken) -> GgsResult<()> {
+        self.client = None;
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.statements_not_executed = false;
+        let config = self.config.clone();
+        let opened = self.runtime.block_on(async {
+            tokio::select! {
+                result = tokio::time::timeout(CONNECT_TIMEOUT, connect_tds(config)) => Some(result),
+                _ = wait_for(cancel) => None,
+            }
+        });
+        match opened {
+            None => Err(GgsError::Cancelled),
+            Some(Err(_)) => Err(GgsError::Database {
+                message: format!(
+                    "A connection to {} could not be made within {} seconds.",
+                    self.config.get_addr(),
+                    CONNECT_TIMEOUT.as_secs()
+                ),
+                sql_state: None,
+                engine_code: Some("-2".into()),
+                position: None,
+            }),
+            Some(Ok(result)) => {
+                let (client, socket) = result.map_err(translate)?;
+                self.client = Some(client);
+                *self.socket.lock() = Some(socket);
+                Ok(())
+            }
+        }
+    }
+
+    /// Reconnects when the last command was cancelled or timed out, which left the wire unusable.
+    fn ensure_connected(&mut self, cancel: &CancellationToken) -> GgsResult<()> {
+        if self.client.is_none() {
+            tracing::info!("Reconnecting to SQL Server after a cancelled or interrupted command");
+            self.connect(cancel)?;
+        }
+        Ok(())
+    }
+
+    /// Forgets the client after a failure that leaves the wire in an unknown state.
+    fn drop_client(&mut self) {
+        if self.transaction_open {
+            self.transaction_open = false;
+            self.transaction_lost = true;
+        }
+        self.client = None;
+        if let Some(socket) = self.socket.lock().take() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    /// Runs `sql` and collects every result set, with the tap installed.
+    fn execute(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
+        let (results, messages, failure) = self.execute_partial(sql, params, options, cancel)?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok((results, messages)),
+        }
+    }
+
+    /// Runs `sql` and returns what was read before any error together with the error, so a batch
+    /// whose second statement fails still shows the first statement's result. The outer `Err` is
+    /// for failures before anything could be read (no connection, cancelled up front, timeout).
+    fn execute_partial(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
+        cancel.check()?;
+        if std::mem::take(&mut self.transaction_lost) {
+            return Err(transaction_lost_error());
+        }
+        if options.in_transaction {
+            self.transaction_open = true;
+        }
+        self.ensure_connected(cancel)?;
+        let (text, binds) = rewrite_parameters(sql, params);
+
+        // Cancelling shuts the socket down from whichever thread cancels.
+        let socket = self.socket.clone();
+        let cancelled = self.cancelled.clone();
+        let registration = cancel.on_cancel(move || {
+            cancelled.store(true, Ordering::SeqCst);
+            if let Some(s) = socket.lock().as_ref() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        });
+
+        self.tap.clear();
+        let max_rows = options.max_rows;
+        let timeout = (options.timeout_seconds > 0)
+            .then(|| Duration::from_secs(u64::from(options.timeout_seconds)));
+        let tap = self.tap.clone();
+        let runtime = &self.runtime;
+        let client = self
+            .client
+            .as_mut()
+            .ok_or_else(|| GgsError::other("The connection is closed."))?;
+        // tiberius 0.12 panics (`todo!`) on some column types it cannot decode, `sql_variant`
+        // above all (`SELECT * FROM sys.configurations`). The panic is caught here and becomes an
+        // error, and the wire, left mid-stream, is dropped and reopened on the next command.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tracing::dispatcher::with_default(&self.dispatch, || {
+                runtime.block_on(async {
+                    let work = collect(client, &text, binds, max_rows, &tap);
+                    match timeout {
+                        Some(limit) => tokio::time::timeout(limit, work).await.ok(),
+                        None => Some(work.await),
+                    }
+                })
+            })
+        }));
+        cancel.unregister(registration);
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(panic) => {
+                let _ = self.tap.take();
+                self.drop_client();
+                let detail = panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
+                    .unwrap_or_default();
+                return Err(GgsError::other(format!(
+                    "The SQL Server driver cannot read this result ({detail}). A sql_variant \
+                     column must be converted, e.g. CAST(column AS nvarchar(4000))."
+                )));
+            }
+        };
+        // Context changes are read first, so a transaction begun by this very batch is known to
+        // be lost when the batch is cut off below.
+        let events = self.tap.take();
+        for event in &events {
+            match event {
+                TapEvent::Context(ContextChange::Database) => self.describe_cache.clear(),
+                TapEvent::Context(ContextChange::TransactionBegun) => self.transaction_open = true,
+                TapEvent::Context(ContextChange::TransactionEnded) => self.transaction_open = false,
+                _ => {}
+            }
+        }
+
+        let (sets, failure) = match outcome {
+            None => {
+                self.drop_client();
+                return Err(GgsError::Database {
+                    message: "Execution Timeout Expired. The timeout period elapsed prior to completion of the operation."
+                        .into(),
+                    sql_state: None,
+                    engine_code: Some("-2".into()),
+                    position: None,
+                });
+            }
+            Some((sets, Some(error))) => {
+                let failure = if self.cancelled.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                    self.drop_client();
+                    GgsError::Cancelled
+                } else {
+                    if matches!(
+                        error,
+                        tiberius::error::Error::Io { .. } | tiberius::error::Error::Protocol(_)
+                    ) {
+                        self.drop_client();
+                    }
+                    translate_in(error, sql)
+                };
+                (sets, Some(failure))
+            }
+            Some((sets, None)) => (sets, None),
+        };
+
+        let (outcomes, messages) = interpret(&events);
+        Ok((assemble(sets, &outcomes), messages, failure))
+    }
+
+    /// `run` with the partial results kept: the statement's own results, described where the
+    /// engine can say where their columns come from, and the failure that ended the batch.
+    fn run_partial(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
+        let mode_change = plan_mode_change(sql);
+        let (mut results, messages, failure) =
+            self.execute_partial(sql, params, options, cancel)?;
+        if let Some(on) = mode_change
+            && failure.is_none()
+        {
+            self.statements_not_executed = on;
+        }
+        if is_context_change(sql) {
+            // A changed table may have a different key now.
+            self.describe_cache.clear();
+        }
+
+        // Only a statement the user wrote, that returned rows, is described, and only its first
+        // result: that is the one sp_describe_first_result_set speaks for.
+        let first_rows = results
+            .iter()
+            .position(|r| matches!(r, DriverResult::Rows { .. }));
+        if let Some(index) = first_rows
+            && failure.is_none()
+            && params.is_empty()
+            && !self.statements_not_executed
+            && !options.in_transaction
+            && !self.transaction_open
+            && wants_description(sql)
+            && !cancel.is_cancelled()
+            && let Some(origins) = self.describe(sql)
+            && let DriverResult::Rows {
+                columns,
+                describes_source,
+                ..
+            } = &mut results[index]
+            && origins.len() == columns.len()
+        {
+            for (column, origin) in columns.iter_mut().zip(origins) {
+                column.origin = origin;
+            }
+            *describes_source = true;
+        }
+        Ok((results, messages, failure))
+    }
+
+    /// Asks the engine where the first result's columns come from. Errors mean "it cannot say"
+    /// (a temporary table, a dynamic statement), never a failure of the user's statement.
+    fn describe(&mut self, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+        if let Some(cached) = self.describe_cache.get(sql) {
+            return cached.clone();
+        }
+        let described = self.describe_uncached(sql);
+        if self.describe_cache.len() >= DESCRIBE_CACHE_LIMIT {
+            self.describe_cache.clear();
+        }
+        self.describe_cache
+            .insert(sql.to_string(), described.clone());
+        described
+    }
+
+    fn describe_uncached(&mut self, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+        let params: Vec<Parameter> = vec![("@describe_sql".into(), Value::Text(sql.to_string()))];
+        let (results, _) = self
+            .execute(
+                "EXEC sp_describe_first_result_set @tsql = @describe_sql, @params = NULL, @browse_information_mode = 1",
+                &params,
+                &CommandOptions::default(),
+                &CancellationToken::none(),
+            )
+            .ok()?;
+        let DriverResult::Rows { columns, rows, .. } = results
+            .into_iter()
+            .find(|r| matches!(r, DriverResult::Rows { .. }))?
+        else {
+            return None;
+        };
+        Some(origins_from_description(&columns, &rows))
+    }
+}
+
+/// Reads `sp_describe_first_result_set` rows into one origin per visible column, in order.
+pub fn origins_from_description(
+    columns: &[DriverColumn],
+    rows: &[Vec<Value>],
+) -> Vec<Option<ColumnOrigin>> {
+    let index = |name: &str| {
+        columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    let text = |row: &Vec<Value>, i: Option<usize>| {
+        i.and_then(|i| row.get(i))
+            .and_then(|v| v.to_invariant_string())
+            .filter(|s| !s.is_empty())
+    };
+    let flag = |row: &Vec<Value>, i: Option<usize>| match i.and_then(|i| row.get(i)) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Int(n)) => *n != 0,
+        _ => false,
+    };
+    let (hidden, ordinal) = (index("is_hidden"), index("column_ordinal"));
+    let (database, schema, table, column) = (
+        index("source_database"),
+        index("source_schema"),
+        index("source_table"),
+        index("source_column"),
+    );
+    let (identity, unique, updateable, computed) = (
+        index("is_identity_column"),
+        index("is_part_of_unique_key"),
+        index("is_updateable"),
+        index("is_computed_column"),
+    );
+
+    let mut visible: Vec<(i64, Option<ColumnOrigin>)> = rows
+        .iter()
+        // Browse mode adds the key columns the query left out as hidden ones; they are not part
+        // of the result the user sees.
+        .filter(|row| !flag(row, hidden))
+        .map(|row| {
+            let position = match ordinal.and_then(|i| row.get(i)) {
+                Some(Value::Int(n)) => *n,
+                _ => i64::MAX,
+            };
+            let origin = match (text(row, table), text(row, column)) {
+                (Some(table), Some(column)) => Some(ColumnOrigin {
+                    catalog: text(row, database),
+                    schema: text(row, schema),
+                    table,
+                    column,
+                    is_key: flag(row, unique),
+                    is_auto_increment: flag(row, identity),
+                    is_expression: flag(row, computed),
+                    is_read_only: !flag(row, updateable),
+                }),
+                _ => None,
+            };
+            (position, origin)
+        })
+        .collect();
+    visible.sort_by_key(|(position, _)| *position);
+    visible.into_iter().map(|(_, origin)| origin).collect()
+}
+
+/// One result set as collected from the wire.
+pub struct CollectedSet {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Value>>,
+    pub truncated: bool,
+}
+
+/// Opens the TCP connection (through the SQL Browser for a named instance), logs in, and follows
+/// one Azure SQL redirection.
+async fn connect_tds(mut config: Config) -> tiberius::Result<(TdsClient, std::net::TcpStream)> {
+    for _ in 0..2 {
+        let tcp = TcpStream::connect_named(&config).await?;
+        tcp.set_nodelay(true)?;
+        // A second handle on the same socket, kept to shut it down from another thread.
+        let std_socket = tcp.into_std()?;
+        let handle = std_socket.try_clone()?;
+        let tcp = TcpStream::from_std(std_socket)?;
+        match Client::connect(config.clone(), tcp.compat_write()).await {
+            Ok(client) => return Ok((client, handle)),
+            Err(tiberius::error::Error::Routing { host, port }) => {
+                config.host(&host);
+                config.port(port);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(tiberius::error::Error::Protocol(
+        "The server redirected the connection more than once.".into(),
+    ))
+}
+
+async fn wait_for(cancel: &CancellationToken) {
+    while !cancel.is_cancelled() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn collect(
+    client: &mut TdsClient,
+    sql: &str,
+    binds: Vec<values::Bound>,
+    max_rows: usize,
+    tap: &TapLog,
+) -> (Vec<CollectedSet>, Option<tiberius::error::Error>) {
+    // Without parameters the text goes as a plain batch: wrapped in sp_executesql, a temporary
+    // table created by the statement would vanish when it returned.
+    let started = if binds.is_empty() {
+        client.simple_query(sql).await
+    } else {
+        let mut query = Query::new(sql);
+        for bound in binds {
+            query.bind(bound);
+        }
+        query.query(client).await
+    };
+    let mut stream = match started {
+        Ok(stream) => stream,
+        Err(error) => return (Vec::new(), Some(error)),
+    };
+    let mut sets: Vec<CollectedSet> = Vec::new();
+    loop {
+        // An error ends the batch, but what was read before it is kept; tiberius drains the rest
+        // of the wire before the next command.
+        let item = match stream.try_next().await {
+            Ok(Some(item)) => item,
+            Ok(None) => break,
+            Err(error) => return (sets, Some(error)),
+        };
+        match item {
+            QueryItem::Metadata(meta) => {
+                tap.push(TapEvent::ResultStart(sets.len()));
+                sets.push(CollectedSet {
+                    columns: meta.columns().to_vec(),
+                    rows: Vec::new(),
+                    truncated: false,
+                });
+            }
+            QueryItem::Row(row) => {
+                let Some(set) = sets.last_mut() else { continue };
+                // The rest of the result is still read, because the wire has to be drained before
+                // the next command, but it is not converted or kept. Nothing is cancelled, so a
+                // transaction the user has open (`CommandOptions::in_transaction`) is never at risk.
+                if max_rows > 0 && set.rows.len() >= max_rows {
+                    set.truncated = true;
+                    continue;
+                }
+                set.rows.push(
+                    row.cells()
+                        .map(|(column, data)| values::to_value(column.column_type(), data))
+                        .collect(),
+                );
+            }
+        }
+    }
+    (sets, None)
+}
+
+/// Puts the collected result sets and the counted statements in the order the batch produced
+/// them.
+fn assemble(sets: Vec<CollectedSet>, outcomes: &[Outcome]) -> Vec<DriverResult> {
+    let mut sets: Vec<Option<CollectedSet>> = sets.into_iter().map(Some).collect();
+    let mut results = Vec::new();
+    let to_rows = |set: CollectedSet| DriverResult::Rows {
+        columns: set
+            .columns
+            .iter()
+            .map(|c| {
+                DriverColumn::new(
+                    c.name(),
+                    values::type_name(c.column_type()),
+                    values::value_kind(c.column_type()),
+                )
+            })
+            .collect(),
+        rows: set.rows,
+        truncated: set.truncated,
+        describes_source: false,
+    };
+    for outcome in outcomes {
+        match outcome {
+            Outcome::Rows(i) => {
+                if let Some(set) = sets.get_mut(*i).and_then(Option::take) {
+                    results.push(to_rows(set));
+                }
+            }
+            Outcome::Affected(n) => results.push(DriverResult::Affected(
+                i64::try_from(*n).unwrap_or(i64::MAX),
+            )),
+        }
+    }
+    // Anything the tap did not see (tracing compiled out) still reaches the caller.
+    results.extend(sets.into_iter().flatten().map(to_rows));
+    results
+}
+
+/// Turns the binding names the dialect writes (`@p0`) into tiberius' positional `@P1..@Pn`,
+/// skipping strings, quoted identifiers and comments.
+pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<values::Bound>) {
+    if params.is_empty() {
+        return (sql.to_string(), Vec::new());
+    }
+    let names: Vec<String> = params
+        .iter()
+        .map(|(name, _)| name.trim_start_matches('@').to_ascii_lowercase())
+        .collect();
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut i = 0;
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '@' || c == '#' || c == '$';
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        // Copies a delimited run verbatim, honouring a doubled closing delimiter.
+        let copy_delimited = |close: char, out: &mut String, i: &mut usize| {
+            out.push(chars[*i]);
+            *i += 1;
+            while *i < chars.len() {
+                out.push(chars[*i]);
+                if chars[*i] == close {
+                    if chars.get(*i + 1) == Some(&close) {
+                        out.push(close);
+                        *i += 2;
+                        continue;
+                    }
+                    *i += 1;
+                    return;
+                }
+                *i += 1;
+            }
+        };
+        match c {
+            '\'' => copy_delimited('\'', &mut out, &mut i),
+            '"' => copy_delimited('"', &mut out, &mut i),
+            '[' => copy_delimited(']', &mut out, &mut i),
+            '-' if next == Some('-') => {
+                while i < chars.len() && chars[i] != '\n' {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            '/' if next == Some('*') => {
+                let mut depth = 0;
+                while i < chars.len() {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        depth += 1;
+                        out.push_str("/*");
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        depth -= 1;
+                        out.push_str("*/");
+                        i += 2;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            '@' if next != Some('@') && (i == 0 || !is_word(chars[i - 1])) => {
+                let start = i + 1;
+                let mut end = start;
+                while end < chars.len() && is_word(chars[end]) && chars[end] != '@' {
+                    end += 1;
+                }
+                let word: String = chars[start..end]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                match names.iter().position(|n| *n == word) {
+                    Some(position) => out.push_str(&format!("@P{}", position + 1)),
+                    None => out.extend(&chars[i..end]),
+                }
+                i = end;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    (
+        out,
+        params
+            .iter()
+            .map(|(_, value)| values::to_parameter(value))
+            .collect(),
+    )
+}
+
+/// Whether a statement turns on a mode in which statements are described instead of run.
+pub fn plan_mode_change(sql: &str) -> Option<bool> {
+    let upper = sql.to_ascii_uppercase();
+    let words: Vec<&str> = upper
+        .split(|c: char| c.is_whitespace() || c == ';' || c == ',')
+        .filter(|w| !w.is_empty())
+        .collect();
+    let mut found = None;
+    for window in words.windows(2) {
+        if window[0] == "SET" {
+            continue;
+        }
+        if matches!(
+            window[0],
+            "SHOWPLAN_XML" | "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" | "FMTONLY" | "NOEXEC" | "PARSEONLY"
+        ) {
+            match window[1] {
+                "ON" => found = Some(true),
+                "OFF" => found = Some(false),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether the description of a statement's first result is worth asking for.
+fn wants_description(sql: &str) -> bool {
+    let first = sql
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(first.as_str(), "SELECT" | "WITH")
+}
+
+/// [`translate`] for an error raised by `sql`: SQL Server reports the line of the batch, which
+/// becomes an offset (at the name the message quotes when it quotes one) so the editor can
+/// underline the exact place.
+pub fn translate_in(error: tiberius::error::Error, sql: &str) -> GgsError {
+    let line = match &error {
+        tiberius::error::Error::Server(token) => Some(token.line() as usize),
+        _ => None,
+    };
+    match translate(error) {
+        GgsError::Database {
+            message,
+            sql_state,
+            engine_code,
+            position: None,
+        } => {
+            let position = line.and_then(|line| {
+                gogosql_data::diagnostics::offset_from_line(
+                    sql,
+                    line,
+                    gogosql_data::diagnostics::quoted_in_message(&message),
+                )
+            });
+            GgsError::Database {
+                message,
+                sql_state,
+                engine_code,
+                position,
+            }
+        }
+        other => other,
+    }
+}
+
+/// The engine's error, with its number kept for the translator's remediation hints.
+pub fn translate(error: tiberius::error::Error) -> GgsError {
+    match error {
+        tiberius::error::Error::Server(token) => GgsError::Database {
+            message: token.message().to_string(),
+            // SqlException.State is the error's state number, not a SQLSTATE; SQL Server reports
+            // no SQLSTATE through this driver, so none is set.
+            sql_state: None,
+            engine_code: Some(token.code().to_string()),
+            position: None,
+        },
+        tiberius::error::Error::Io { message, .. } => GgsError::connection_lost(message),
+        other => GgsError::Database {
+            message: other.to_string(),
+            sql_state: None,
+            engine_code: None,
+            position: None,
+        },
+    }
+}
+
+impl DriverConnection for SqlServerConnection {
+    fn run(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
+        let (results, messages, failure) = self.run_partial(sql, params, options, cancel)?;
+        match failure {
+            Some(error) => Err(error),
+            None => Ok((results, messages)),
+        }
+    }
+
+    /// Hands over the results read before a failing statement, then the failure. The results of
+    /// one batch are handed over once the batch has been read: the order of row sets and row
+    /// counts is only known from the tap at the end.
+    fn run_streaming(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(DriverResult),
+        on_message: &mut dyn FnMut(String),
+    ) -> GgsResult<()> {
+        let (results, messages, failure) = self.run_partial(sql, params, options, cancel)?;
+        results.into_iter().for_each(&mut *on_result);
+        messages.into_iter().for_each(&mut *on_message);
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn server_info(&mut self) -> GgsResult<ServerInfo> {
+        let (_, rows) = self.query(
+            "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), DB_NAME()",
+            &[],
+        )?;
+        let row = rows.into_iter().next().unwrap_or_default();
+        let text = |i: usize| {
+            row.get(i)
+                .and_then(|v| v.to_invariant_string())
+                .unwrap_or_default()
+        };
+        Ok(ServerInfo::new("Microsoft SQL Server", text(0), text(1)))
+    }
+
+    fn begin(&mut self) -> GgsResult<()> {
+        self.transaction_lost = false;
+        self.execute(
+            "BEGIN TRANSACTION",
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .map(|_| ())
+    }
+
+    /// A transaction lost to a dropped connection fails here instead of committing nothing.
+    fn commit(&mut self) -> GgsResult<()> {
+        self.execute(
+            "IF @@TRANCOUNT > 0 COMMIT TRANSACTION",
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .map(|_| ())
+    }
+
+    fn rollback(&mut self) -> GgsResult<()> {
+        // The server already rolled a lost transaction back; that is what was asked for.
+        self.transaction_lost = false;
+        self.execute(
+            "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION",
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .map(|_| ())
+    }
+
+    /// SQL Server names a savepoint with SAVE TRANSACTION.
+    fn savepoint(&mut self, name: &str) -> GgsResult<()> {
+        self.execute(
+            &format!("SAVE TRANSACTION {}", quote_savepoint(name)),
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .map(|_| ())
+    }
+
+    /// Rolling back to a savepoint leaves the transaction open, as the contract needs.
+    fn rollback_to_savepoint(&mut self, name: &str) -> GgsResult<()> {
+        self.execute(
+            &format!("ROLLBACK TRANSACTION {}", quote_savepoint(name)),
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .map(|_| ())
+    }
+
+    /// SQL Server has no statement that releases a savepoint; it lapses with the transaction.
+    fn release_savepoint(&mut self, _name: &str) -> GgsResult<()> {
+        Ok(())
+    }
+
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let socket = self.socket.clone();
+        let cancelled = self.cancelled.clone();
+        Some(Box::new(move || {
+            cancelled.store(true, Ordering::SeqCst);
+            if let Some(s) = socket.lock().as_ref() {
+                let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }))
+    }
+
+    /// A connection lost to a cancel is reopened on the next command, so it counts as alive,
+    /// unless a transaction was lost with it: that breakage is not hidden.
+    fn is_alive(&mut self) -> bool {
+        if self.transaction_lost {
+            return false;
+        }
+        if self.client.is_none() {
+            return self.connect(&CancellationToken::none()).is_ok();
+        }
+        self.execute(
+            "SELECT 1",
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .is_ok()
+    }
+}
+
+impl Drop for SqlServerConnection {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            let _ = self.runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(2), client.close()).await
+            });
+        }
+    }
+}
+
+/// Whether a statement may change what a cached description says: DDL changes a table's key,
+/// USE changes which tables the same text names. EXEC is not one: a procedure call is far more
+/// often a read, and a USE inside it is still seen through its ENVCHANGE token.
+fn is_context_change(sql: &str) -> bool {
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(
+        first.as_str(),
+        "CREATE" | "ALTER" | "DROP" | "SP_RENAME" | "USE"
+    )
+}
+
+/// A savepoint name as a bracketed identifier.
+fn quote_savepoint(name: &str) -> String {
+    format!("[{}]", name.replace(']', "]]"))
+}
+
+/// What the first command after a dropped connection reports when a transaction was open.
+fn transaction_lost_error() -> GgsError {
+    GgsError::Database {
+        message: "The connection was reset after a cancelled or timed-out command, and the server rolled back the \
+                  open transaction. Nothing from that transaction was committed."
+            .into(),
+        sql_state: None,
+        engine_code: Some("-2".into()),
+        position: None,
+    }
+}
+
+/// A detail for a failure that happens before the engine is reached.
+pub fn configuration_error(message: impl Into<String>) -> GgsError {
+    let message = message.into();
+    GgsError::detailed(
+        ErrorDetail::new("Error_DatabaseFailure")
+            .arg(&message)
+            .code("GGS-MSSQL-0001")
+            .technical(message),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::ValueKind;
+
+    #[test]
+    fn named_parameters_become_positional_outside_strings_and_comments() {
+        let params: Vec<Parameter> = vec![
+            ("@p0".into(), Value::Int(1)),
+            ("@p1".into(), Value::Text("x".into())),
+        ];
+        let (sql, binds) = rewrite_parameters(
+            "SELECT '@p0', [@p1], @p1 -- @p0\nFROM t WHERE a = @p0 AND b = @@ROWCOUNT /* @p1 */ AND c = @p10",
+            &params,
+        );
+        assert_eq!(
+            sql,
+            "SELECT '@p0', [@p1], @P2 -- @p0\nFROM t WHERE a = @P1 AND b = @@ROWCOUNT /* @p1 */ AND c = @p10"
+        );
+        assert_eq!(binds.len(), 2);
+    }
+
+    #[test]
+    fn savepoint_names_are_quoted() {
+        assert_eq!(quote_savepoint("sp1"), "[sp1]");
+        assert_eq!(quote_savepoint("a]b; DROP"), "[a]]b; DROP]");
+    }
+
+    #[test]
+    fn use_clears_descriptions_and_exec_does_not() {
+        assert!(is_context_change("USE other"));
+        assert!(is_context_change("alter table t add c int"));
+        assert!(!is_context_change("EXEC dbo.p"));
+        assert!(!is_context_change("SELECT 1"));
+    }
+
+    #[test]
+    fn plan_modes_are_tracked_from_the_statement() {
+        assert_eq!(plan_mode_change("SET SHOWPLAN_XML ON"), Some(true));
+        assert_eq!(plan_mode_change("set showplan_xml off;"), Some(false));
+        assert_eq!(plan_mode_change("SET NOCOUNT ON"), None);
+        assert_eq!(plan_mode_change("SELECT 1"), None);
+    }
+
+    #[test]
+    fn only_queries_are_described() {
+        assert!(wants_description("  select * from t"));
+        assert!(wants_description(
+            "WITH c AS (SELECT 1 AS n) SELECT n FROM c"
+        ));
+        assert!(!wants_description("EXEC dbo.p"));
+        assert!(!wants_description(
+            "INSERT INTO t OUTPUT inserted.* VALUES (1)"
+        ));
+    }
+
+    #[test]
+    fn a_description_maps_visible_columns_to_their_origin() {
+        let names = [
+            "is_hidden",
+            "column_ordinal",
+            "name",
+            "source_database",
+            "source_schema",
+            "source_table",
+            "source_column",
+            "is_identity_column",
+            "is_part_of_unique_key",
+            "is_updateable",
+            "is_computed_column",
+        ];
+        let columns: Vec<DriverColumn> = names
+            .iter()
+            .map(|n| DriverColumn::new(*n, "x", ValueKind::Text))
+            .collect();
+        let t = |s: &str| Value::Text(s.into());
+        let rows = vec![
+            vec![
+                Value::Bool(false),
+                Value::Int(2),
+                t("label"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+                Value::Bool(false),
+            ],
+            vec![
+                Value::Bool(false),
+                Value::Int(1),
+                t("id"),
+                t("shop"),
+                t("dbo"),
+                t("orders"),
+                t("id"),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+                Value::Bool(false),
+            ],
+            vec![
+                Value::Bool(true),
+                Value::Int(3),
+                t("k"),
+                t("shop"),
+                t("dbo"),
+                t("orders"),
+                t("k"),
+                Value::Bool(false),
+                Value::Bool(true),
+                Value::Bool(true),
+                Value::Bool(false),
+            ],
+        ];
+        let origins = origins_from_description(&columns, &rows);
+        assert_eq!(origins.len(), 2);
+        let id = origins[0].as_ref().unwrap();
+        assert_eq!(
+            (id.table.as_str(), id.column.as_str(), id.schema.as_deref()),
+            ("orders", "id", Some("dbo"))
+        );
+        assert!(id.is_key && id.is_auto_increment && id.is_read_only);
+        assert!(origins[1].is_none());
+    }
+
+    #[test]
+    fn results_keep_the_order_of_the_batch() {
+        let set = |n: usize| CollectedSet {
+            columns: Vec::new(),
+            rows: vec![vec![Value::Int(n as i64)]],
+            truncated: false,
+        };
+        let results = assemble(
+            vec![set(0), set(1)],
+            &[Outcome::Affected(3), Outcome::Rows(0), Outcome::Rows(1)],
+        );
+        assert!(matches!(results[0], DriverResult::Affected(3)));
+        assert!(
+            matches!(&results[1], DriverResult::Rows { rows, .. } if rows[0][0] == Value::Int(0))
+        );
+        assert!(
+            matches!(&results[2], DriverResult::Rows { rows, .. } if rows[0][0] == Value::Int(1))
+        );
+    }
+}

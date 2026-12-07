@@ -1,0 +1,691 @@
+//! Adapter over `odbc-api`: one ODBC connection as a [`DriverConnection`].
+//!
+//! Where a result column comes from is asked of the driver (`SQL_DESC_BASE_TABLE_NAME` and its
+//! siblings, through [`crate::ffi`]) and the key of each base table of `SQLPrimaryKeys`. A
+//! driver that names no base table, or whose keys cannot be read, leaves `describes_source`
+//! false: the grid reports the result as of unknown source rather than guess.
+
+use crate::ffi::{ColumnSourceAttributes, column_sources};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, ServerInfo, Value, ValueKind};
+use gogosql_data::ColumnOrigin;
+use gogosql_data::{
+    CancelHandle, CommandOptions, DriverColumn, DriverConnection, DriverResult, Parameter,
+};
+use odbc_api::handles::{AsStatementRef, DataType, Statement, slice_to_cow_utf8};
+use odbc_api::parameter::InputParameter;
+use odbc_api::{Bit, Connection, ConnectionOptions, Cursor, CursorRow, IntoParameter};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+/// The process-wide ODBC environment. ODBC recommends exactly one per process.
+pub(crate) fn environment() -> GgsResult<&'static odbc_api::Environment> {
+    odbc_api::environment().map_err(map_error)
+}
+
+/// The statement handle of the command in flight, as an address so it can cross threads; `None`
+/// between commands. The lock is held while `SQLCancel` runs and while the handle is cleared, so
+/// a cancel never reaches a freed handle.
+type RunningStatement = Arc<Mutex<Option<usize>>>;
+
+/// One live ODBC connection.
+pub struct OdbcConnection {
+    /// The query kept open for "Load more". Declared before `connection`, which its statement
+    /// borrows, so it is dropped (and the statement freed) first.
+    cursor: Option<OdbcCursor>,
+    /// Boxed so its address is stable while the open cursor's statement refers to it.
+    connection: Box<Connection<'static>>,
+    running: RunningStatement,
+}
+
+/// A statement's cursor left open and read a batch at a time: **Iterator** (GoF) for "Load
+/// more". Many drivers allow only one active statement per connection, so every other command
+/// closes it first.
+struct OdbcCursor {
+    cursor: odbc_api::CursorImpl<odbc_api::handles::StatementImpl<'static>>,
+    types: Vec<DataType>,
+}
+
+// SAFETY: ODBC handles may be used from any thread as long as calls are not concurrent; the
+// cursor is only ever used through `&mut OdbcConnection`, one thread at a time.
+unsafe impl Send for OdbcCursor {}
+
+impl OdbcCursor {
+    /// Up to `limit` rows (all for zero) and whether the result is exhausted.
+    fn read(
+        &mut self,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<Vec<Value>>, bool)> {
+        let mut out = Vec::with_capacity(limit.min(4096));
+        let mut text = Vec::new();
+        while limit == 0 || out.len() < limit {
+            cancel.check()?;
+            let Some(mut row) = self.cursor.next_row().map_err(map_error)? else {
+                return Ok((out, true));
+            };
+            let mut values = Vec::with_capacity(self.types.len());
+            for (index, data_type) in self.types.iter().enumerate() {
+                values.push(read_value(
+                    &mut row,
+                    index as u16 + 1,
+                    data_type,
+                    &mut text,
+                )?);
+            }
+            out.push(values);
+        }
+        Ok((out, false))
+    }
+}
+
+/// Clears the running statement when the command ends, however it ends.
+struct RunningGuard(RunningStatement);
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        *self.0.lock() = None;
+    }
+}
+
+impl OdbcConnection {
+    /// Connects with a complete ODBC connection string.
+    pub fn open(connection_string: &str) -> GgsResult<Self> {
+        let connection = environment()?
+            .connect_with_connection_string(connection_string, ConnectionOptions::default())
+            .map_err(map_error)?;
+        Ok(Self {
+            cursor: None,
+            connection: Box::new(connection),
+            running: Arc::default(),
+        })
+    }
+
+    /// The raw connection handle, for attributes odbc-api does not wrap (`SQL_ATTR_ACCESS_MODE`).
+    ///
+    /// odbc-api exposes the handle of an open connection only through `Connection::into_handle`
+    /// (which gives the connection up) followed by `handles::Connection::as_sys`. This borrows
+    /// it through exactly those two public calls, on a bitwise duplicate of the connection that
+    /// is never dropped: `into_handle` consumes the duplicate without disconnecting, and the
+    /// returned handle wrapper is kept in `ManuallyDrop` so it never frees the handle either. No
+    /// assumption about either type's memory layout is made.
+    fn hdbc(&self) -> odbc_api::sys::HDbc {
+        use std::mem::ManuallyDrop;
+        // SAFETY: the duplicate aliases `self.connection` but is consumed by `into_handle`
+        // (which runs no destructor) and its result is never dropped, so the handle is neither
+        // disconnected nor freed; it stays owned by `self.connection` and lives as long as `self`.
+        // Neither call can panic between the read and the `ManuallyDrop` wrap.
+        let duplicate = unsafe { std::ptr::read(&*self.connection) };
+        let handle = ManuallyDrop::new(duplicate.into_handle());
+        handle.as_sys()
+    }
+
+    /// The native connection, for the catalogue reader, which needs ODBC's catalogue functions.
+    pub fn native(&self) -> &Connection<'static> {
+        &self.connection
+    }
+
+    /// Reads from the open cursor, its statement published for `cancel_handle` meanwhile; the
+    /// cursor is closed once exhausted or failed.
+    fn read_cursor(
+        &mut self,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<(Vec<Vec<Value>>, bool)>> {
+        let Some(cursor) = self.cursor.as_mut() else {
+            return Ok(None);
+        };
+        *self.running.lock() = Some(cursor.cursor.as_stmt_ref().as_sys().0 as usize);
+        let guard = RunningGuard(self.running.clone());
+        let outcome = cursor.read(limit, cancel);
+        drop(guard);
+        match outcome {
+            Ok((rows, exhausted)) => {
+                if exhausted {
+                    self.cursor = None;
+                }
+                Ok(Some((rows, exhausted)))
+            }
+            Err(error) => {
+                self.cursor = None;
+                Err(if cancel.is_cancelled() {
+                    GgsError::Cancelled
+                } else {
+                    error
+                })
+            }
+        }
+    }
+
+    /// Runs one command, handing over each result set as soon as it is read: a later result
+    /// set that fails must not take the earlier ones with it.
+    fn run_statement(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(DriverResult),
+    ) -> GgsResult<()> {
+        self.cursor = None;
+        // ODBC binds by position: the parameters arrive in the order their markers appear.
+        let bound: Vec<Box<dyn InputParameter>> = params
+            .iter()
+            .map(|(_, value)| to_parameter(value))
+            .collect();
+        let mut statement = self.connection.preallocate().map_err(map_error)?;
+        // Published for `cancel_handle`; the guard (dropped before `statement`) withdraws it.
+        *self.running.lock() = Some(statement.as_stmt_ref().as_sys().0 as usize);
+        let _guard = RunningGuard(self.running.clone());
+        if options.timeout_seconds > 0 {
+            statement
+                .set_query_timeout_sec(options.timeout_seconds as usize)
+                .map_err(map_error)?;
+        }
+        if let Some(mut cursor) = statement
+            .execute(sql, bound.as_slice())
+            .map_err(map_error)?
+        {
+            // A procedure or a driver that accepts batches can answer with several result sets.
+            loop {
+                on_result(read_result_set(
+                    &self.connection,
+                    &mut cursor,
+                    options,
+                    cancel,
+                )?);
+                match cursor.more_results().map_err(map_error)? {
+                    Some(next) => cursor = next,
+                    None => break,
+                }
+            }
+            return Ok(());
+        }
+        // No result set: what the statement changed, or -1 where the driver does not say.
+        let affected = statement.row_count().map_err(map_error)?;
+        on_result(DriverResult::Affected(
+            affected.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
+        ));
+        Ok(())
+    }
+}
+
+/// Reads one result set, stopping one row past the cap so truncation is known rather than
+/// guessed.
+fn read_result_set(
+    connection: &Connection<'_>,
+    cursor: &mut impl Cursor,
+    options: &CommandOptions,
+    cancel: &CancellationToken,
+) -> GgsResult<DriverResult> {
+    let (mut columns, types) = describe_result(cursor)?;
+    let sources = column_sources(cursor, types.len() as u16);
+
+    let mut rows = Vec::new();
+    let mut truncated = false;
+    let mut text = Vec::new();
+    while let Some(mut row) = cursor.next_row().map_err(map_error)? {
+        // Besides `SQLCancel` (see `cancel_handle`), the token is honoured between rows.
+        cancel.check()?;
+        if options.max_rows > 0 && rows.len() >= options.max_rows {
+            truncated = true;
+            break;
+        }
+        let mut values = Vec::with_capacity(types.len());
+        for (index, data_type) in types.iter().enumerate() {
+            values.push(read_value(
+                &mut row,
+                index as u16 + 1,
+                data_type,
+                &mut text,
+            )?);
+        }
+        rows.push(values);
+    }
+    // The keys are asked once the rows are read: a driver with one active statement per
+    // connection may refuse a catalogue call while rows are pending.
+    let describes_source = attach_origins(connection, &mut columns, &sources);
+    Ok(DriverResult::Rows {
+        columns,
+        rows,
+        truncated,
+        describes_source,
+    })
+}
+
+/// A base table (catalogue, schema, name) and its primary key's columns.
+type TableKey = ((String, String, String), Vec<String>);
+
+/// Gives each column the origin the driver reported, its key flag from `SQLPrimaryKeys` of its
+/// base table; whether the result is described at all (some column has a base table and every
+/// base table's key could be read).
+fn attach_origins(
+    connection: &Connection<'_>,
+    columns: &mut [DriverColumn],
+    sources: &[ColumnSourceAttributes],
+) -> bool {
+    let mut keys: Vec<TableKey> = Vec::new();
+    for source in sources.iter().filter(|s| !s.base_table.is_empty()) {
+        let table = (
+            source.catalog.clone(),
+            source.schema.clone(),
+            source.base_table.clone(),
+        );
+        if keys.iter().any(|(t, _)| *t == table) {
+            continue;
+        }
+        match primary_key_columns(connection, &table.0, &table.1, &table.2) {
+            Ok(key) => keys.push((table, key)),
+            Err(_) => return false,
+        }
+    }
+    if keys.is_empty() {
+        return false;
+    }
+    for (column, source) in columns.iter_mut().zip(sources) {
+        column.origin = origin_of(source, &keys);
+    }
+    true
+}
+
+/// The origin of one column: none for an expression (no base table or column named).
+fn origin_of(source: &ColumnSourceAttributes, keys: &[TableKey]) -> Option<ColumnOrigin> {
+    if source.base_table.is_empty() || source.base_column.is_empty() {
+        return None;
+    }
+    let is_key = keys
+        .iter()
+        .find(|((c, s, t), _)| {
+            *c == source.catalog && *s == source.schema && *t == source.base_table
+        })
+        .is_some_and(|(_, key)| key.contains(&source.base_column));
+    Some(ColumnOrigin {
+        catalog: (!source.catalog.is_empty()).then(|| source.catalog.clone()),
+        schema: (!source.schema.is_empty()).then(|| source.schema.clone()),
+        table: source.base_table.clone(),
+        column: source.base_column.clone(),
+        is_key,
+        is_auto_increment: source.auto_increment,
+        is_expression: false,
+        is_read_only: false,
+    })
+}
+
+/// The primary key's columns of one table, in key order (empty for none).
+pub(crate) fn primary_key_columns(
+    connection: &Connection<'_>,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> GgsResult<Vec<String>> {
+    let mut key = Vec::new();
+    for row in connection
+        .primary_keys(
+            (!catalog.is_empty()).then_some(catalog),
+            (!schema.is_empty()).then_some(schema),
+            table,
+        )
+        .map_err(map_error)?
+    {
+        let row = row.map_err(map_error)?;
+        let name = row.column.as_str().ok().flatten().unwrap_or_default();
+        if !name.is_empty() {
+            key.push((row.key_seq, name.to_string()));
+        }
+    }
+    key.sort_by_key(|(seq, _)| *seq);
+    Ok(key.into_iter().map(|(_, name)| name).collect())
+}
+
+/// The columns of the current result set, and their ODBC types.
+fn describe_result(cursor: &mut impl Cursor) -> GgsResult<(Vec<DriverColumn>, Vec<DataType>)> {
+    let count = u16::try_from(cursor.num_result_cols().map_err(map_error)?).unwrap_or(0);
+    let mut columns = Vec::with_capacity(usize::from(count));
+    let mut types = Vec::with_capacity(usize::from(count));
+    for index in 1..=count {
+        let name = cursor.col_name(index).map_err(map_error)?;
+        let data_type = cursor.col_data_type(index).map_err(map_error)?;
+        columns.push(DriverColumn::new(
+            name,
+            type_name(&data_type),
+            kind_of(&data_type),
+        ));
+        types.push(data_type);
+    }
+    Ok((columns, types))
+}
+
+/// Reads one field. Everything but binary data is fetched as text and parsed by kind: the driver
+/// converts any type to text, so no value is lost when a driver reports a type oddly.
+fn read_value(
+    row: &mut CursorRow<'_>,
+    column: u16,
+    data_type: &DataType,
+    text: &mut Vec<crate::ffi::text::Unit>,
+) -> GgsResult<Value> {
+    if matches!(kind_of(data_type), ValueKind::Bytes) {
+        let mut bytes = Vec::new();
+        let present = row.get_binary(column, &mut bytes).map_err(map_error)?;
+        return Ok(if present {
+            Value::Bytes(bytes)
+        } else {
+            Value::Null
+        });
+    }
+    text.clear();
+    if !crate::ffi::text::fetch(row, column, text).map_err(map_error)? {
+        return Ok(Value::Null);
+    }
+    Ok(parse_value(&crate::ffi::text::decode(text), data_type))
+}
+
+/// Turns a field's text into the value its type promises, keeping the text where it does not
+/// parse: a driver's odd rendering is shown as it is, never dropped.
+pub(crate) fn parse_value(text: &str, data_type: &DataType) -> Value {
+    let kind = kind_of(data_type);
+    let parsed = match kind {
+        ValueKind::Bool => parse_bool(text),
+        ValueKind::Int => text.trim().parse::<i64>().ok().map(Value::Int),
+        ValueKind::Float => text.trim().parse::<f64>().ok().map(Value::Float),
+        ValueKind::Decimal => Some(Value::Decimal(text.trim().to_string())),
+        ValueKind::Date => NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d")
+            .ok()
+            .map(Value::Date),
+        ValueKind::Time => NaiveTime::parse_from_str(text.trim(), "%H:%M:%S%.f")
+            .ok()
+            .map(Value::Time),
+        ValueKind::DateTime => NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S%.f")
+            .ok()
+            .map(Value::DateTime),
+        ValueKind::Uuid => uuid::Uuid::parse_str(text.trim()).ok().map(Value::Uuid),
+        _ => None,
+    };
+    parsed.unwrap_or_else(|| Value::Text(text.to_string()))
+}
+
+/// A flag as drivers spell it: 1/0, true/false, Y/N, T/F, yes/no, in any case.
+pub(crate) fn parse_bool(text: &str) -> Option<Value> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "t" | "y" | "yes" => Some(Value::Bool(true)),
+        "0" | "false" | "f" | "n" | "no" => Some(Value::Bool(false)),
+        _ => None,
+    }
+}
+
+/// The kind of value a column holds, from its ODBC SQL type.
+pub(crate) fn kind_of(data_type: &DataType) -> ValueKind {
+    match data_type {
+        DataType::Bit => ValueKind::Bool,
+        DataType::TinyInt | DataType::SmallInt | DataType::Integer | DataType::BigInt => {
+            ValueKind::Int
+        }
+        DataType::Real | DataType::Float { .. } | DataType::Double => ValueKind::Float,
+        DataType::Numeric { .. } | DataType::Decimal { .. } => ValueKind::Decimal,
+        DataType::Date => ValueKind::Date,
+        DataType::Time { .. } => ValueKind::Time,
+        DataType::Timestamp { .. } => ValueKind::DateTime,
+        DataType::Binary { .. } | DataType::Varbinary { .. } | DataType::LongVarbinary { .. } => {
+            ValueKind::Bytes
+        }
+        // SQL_GUID (-11) has no variant of its own.
+        DataType::Other { data_type, .. } if data_type.0 == -11 => ValueKind::Uuid,
+        _ => ValueKind::Text,
+    }
+}
+
+/// The standard name of an ODBC SQL type; ODBC does not report the engine's own name for a
+/// result column through `odbc-api`.
+pub(crate) fn type_name(data_type: &DataType) -> String {
+    match data_type {
+        DataType::Unknown => "UNKNOWN".into(),
+        DataType::Char { length } => sized("CHAR", length.map(|l| l.get())),
+        DataType::WChar { length } => sized("NCHAR", length.map(|l| l.get())),
+        DataType::Varchar { length } => sized("VARCHAR", length.map(|l| l.get())),
+        DataType::WVarchar { length } => sized("NVARCHAR", length.map(|l| l.get())),
+        DataType::LongVarchar { .. } => "LONGVARCHAR".into(),
+        DataType::WLongVarchar { .. } => "WLONGVARCHAR".into(),
+        DataType::Numeric { precision, scale } => format!("NUMERIC({precision},{scale})"),
+        DataType::Decimal { precision, scale } => format!("DECIMAL({precision},{scale})"),
+        DataType::Integer => "INTEGER".into(),
+        DataType::SmallInt => "SMALLINT".into(),
+        DataType::TinyInt => "TINYINT".into(),
+        DataType::BigInt => "BIGINT".into(),
+        DataType::Float { .. } => "FLOAT".into(),
+        DataType::Real => "REAL".into(),
+        DataType::Double => "DOUBLE".into(),
+        DataType::Bit => "BIT".into(),
+        DataType::Date => "DATE".into(),
+        DataType::Time { .. } => "TIME".into(),
+        DataType::Timestamp { .. } => "TIMESTAMP".into(),
+        DataType::Binary { length } => sized("BINARY", length.map(|l| l.get())),
+        DataType::Varbinary { length } => sized("VARBINARY", length.map(|l| l.get())),
+        DataType::LongVarbinary { .. } => "LONGVARBINARY".into(),
+        DataType::Other { data_type, .. } if data_type.0 == -11 => "GUID".into(),
+        DataType::Other { .. } => "OTHER".into(),
+    }
+}
+
+fn sized(name: &str, length: Option<usize>) -> String {
+    match length {
+        Some(length) => format!("{name}({length})"),
+        None => name.to_string(),
+    }
+}
+
+/// A value as an ODBC input parameter. Types ODBC has no portable binding for (dates, uuids,
+/// intervals) go as their invariant text, which every driver converts on the way in.
+pub(crate) fn to_parameter(value: &Value) -> Box<dyn InputParameter> {
+    match value {
+        Value::Null => Box::new(Option::<String>::None.into_parameter()),
+        Value::Bool(b) => Box::new(Bit::from_bool(*b)),
+        Value::Int(i) => Box::new(*i),
+        Value::UInt(u) => match i64::try_from(*u) {
+            Ok(i) => Box::new(i),
+            Err(_) => Box::new(u.to_string().into_parameter()),
+        },
+        Value::Float(f) => Box::new(*f),
+        Value::Bytes(bytes) => Box::new(bytes.clone().into_parameter()),
+        // An interval goes as its invariant text, like dates: a bare number of microseconds
+        // would be read by the driver as a plain integer.
+        other => Box::new(
+            other
+                .to_invariant_string()
+                .unwrap_or_default()
+                .into_parameter(),
+        ),
+    }
+}
+
+/// An ODBC failure as the application's database error, keeping the SQLSTATE and the driver's
+/// native code for the translator chain.
+pub(crate) fn map_error(error: odbc_api::Error) -> GgsError {
+    match &error {
+        odbc_api::Error::Diagnostics { record, .. } => GgsError::Database {
+            message: slice_to_cow_utf8(&record.message).into_owned(),
+            sql_state: Some(record.state.as_str().to_string()),
+            engine_code: Some(record.native_error.to_string()),
+            position: None,
+        },
+        _ => GgsError::database(error.to_string()),
+    }
+}
+
+impl DriverConnection for OdbcConnection {
+    fn run(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
+        cancel.check()?;
+        let mut results = Vec::new();
+        self.run_statement(sql, params, options, cancel, &mut |r| results.push(r))?;
+        Ok((results, Vec::new()))
+    }
+
+    fn run_streaming(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(DriverResult),
+        _on_message: &mut dyn FnMut(String),
+    ) -> GgsResult<()> {
+        cancel.check()?;
+        self.run_statement(sql, params, options, cancel, on_result)
+    }
+
+    /// Nothing is known of the engine behind the driver, and SAVEPOINT is not universal (Access,
+    /// many file drivers): a grid write inside the user's transaction is refused rather than
+    /// risking the user's work on a statement that may not exist.
+    fn supports_savepoints(&self) -> bool {
+        false
+    }
+
+    fn open_row_cursor(
+        &mut self,
+        sql: &str,
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<DriverResult>> {
+        self.cursor = None;
+        cancel.check()?;
+        // SAFETY: the connection is boxed (stable address) and outlives the cursor, which is
+        // dropped first (field order, and every replacement of `self.cursor`).
+        let connection: &'static Connection<'static> =
+            unsafe { &*(&*self.connection as *const Connection<'static>) };
+        let timeout = (options.timeout_seconds > 0).then_some(options.timeout_seconds as usize);
+        let Ok(Some(mut cursor)) = connection.execute(sql, (), timeout) else {
+            return Ok(None);
+        };
+        let (mut columns, types) = describe_result(&mut cursor)?;
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let sources = column_sources(&mut cursor, types.len() as u16);
+        // The cursor stays open: a driver with one active statement refuses the key lookup,
+        // and the result is then reported as of unknown source.
+        let describes_source = attach_origins(connection, &mut columns, &sources);
+        self.cursor = Some(OdbcCursor { cursor, types });
+        let Some((rows, exhausted)) = self.read_cursor(options.max_rows, cancel)? else {
+            return Ok(None);
+        };
+        Ok(Some(DriverResult::Rows {
+            columns,
+            rows,
+            truncated: !exhausted,
+            describes_source,
+        }))
+    }
+
+    fn fetch_row_cursor(
+        &mut self,
+        rows: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<Vec<Value>>>> {
+        Ok(self.read_cursor(rows, cancel)?.map(|(rows, _)| rows))
+    }
+
+    fn close_row_cursor(&mut self) {
+        self.cursor = None;
+    }
+
+    /// The product is the DBMS the driver reports, else "ODBC": the DBMS name
+    /// is what odbc-api exposes and reads better than the driver file. The version is not exposed by
+    /// odbc-api (`SQL_DBMS_VER`), so it is left empty.
+    fn server_info(&mut self) -> GgsResult<ServerInfo> {
+        self.cursor = None;
+        let product = self
+            .connection
+            .database_management_system_name()
+            .ok()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "ODBC".to_string());
+        let database = self.connection.current_catalog().unwrap_or_default();
+        Ok(ServerInfo::new(product, "", database))
+    }
+
+    fn begin(&mut self) -> GgsResult<()> {
+        self.cursor = None;
+        self.connection.set_autocommit(false).map_err(map_error)
+    }
+
+    fn commit(&mut self) -> GgsResult<()> {
+        self.cursor = None;
+        self.connection.commit().map_err(map_error)?;
+        self.connection.set_autocommit(true).map_err(map_error)
+    }
+
+    fn rollback(&mut self) -> GgsResult<()> {
+        self.cursor = None;
+        self.connection.rollback().map_err(map_error)?;
+        self.connection.set_autocommit(true).map_err(map_error)
+    }
+
+    /// `SQLCancel` on the statement in flight, which ODBC allows from another thread.
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let running = self.running.clone();
+        Some(Box::new(move || {
+            let guard = running.lock();
+            if let Some(handle) = *guard {
+                // SAFETY: the handle stays allocated while it is published, and it is withdrawn
+                // under this lock before the statement is freed.
+                unsafe {
+                    let _ = odbc_api::sys::SQLCancel(odbc_api::sys::HStmt(
+                        handle as *mut std::ffi::c_void,
+                    ));
+                }
+            }
+        }))
+    }
+
+    fn is_alive(&mut self) -> bool {
+        !self.connection.is_dead().unwrap_or(true)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        self.cursor = None;
+        Some(self)
+    }
+
+    /// `SQL_ATTR_ACCESS_MODE` = `SQL_MODE_READ_ONLY` (1) or `SQL_MODE_READ_WRITE` (0), then read
+    /// back: a driver that refuses it, or substitutes another mode ("option value changed"),
+    /// did not honour it. Even one that reports it may only use it as a hint (the ODBC
+    /// specification allows that), which is why the MCP classifier stays the first barrier.
+    fn set_read_only(&mut self, read_only: bool) -> GgsResult<Option<bool>> {
+        self.cursor = None;
+        use odbc_api::sys::{
+            ConnectionAttribute, IS_UINTEGER, Pointer, SQLGetConnectAttr, SQLSetConnectAttr,
+            SqlReturn,
+        };
+        let hdbc = self.hdbc();
+        let wanted = u32::from(read_only);
+        // SAFETY: an integer attribute passed by value on a live connection handle.
+        let set = unsafe {
+            SQLSetConnectAttr(
+                hdbc,
+                ConnectionAttribute::ACCESS_MODE,
+                wanted as usize as Pointer,
+                IS_UINTEGER,
+            )
+        };
+        if set != SqlReturn::SUCCESS && set != SqlReturn::SUCCESS_WITH_INFO {
+            return Ok(Some(false));
+        }
+        let mut current: u32 = u32::MAX;
+        // SAFETY: a u32 out-value for an integer attribute.
+        let got = unsafe {
+            SQLGetConnectAttr(
+                hdbc,
+                ConnectionAttribute::ACCESS_MODE,
+                (&raw mut current).cast(),
+                IS_UINTEGER,
+                std::ptr::null_mut(),
+            )
+        };
+        let read_back = got == SqlReturn::SUCCESS || got == SqlReturn::SUCCESS_WITH_INFO;
+        Ok(Some(read_back && current == wanted))
+    }
+}

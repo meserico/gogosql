@@ -1,0 +1,412 @@
+//! Every executed statement, searchable and re-openable (new in 0.2).
+//!
+//! Unlike the export/import histories, nothing is merged: each run is its own entry. The list is
+//! kept in memory once read, so a search never touches the disk, and written as one JSON file
+//! (`query-history.json`) beside the other stores, capped at [`QueryHistoryStore::CAPACITY`].
+
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use gogosql_abstractions::{GgsError, GgsResult};
+use parking_lot::Mutex;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::connections::strip_bom;
+use crate::json::{set_aside, to_pretty_bytes, write_atomic};
+
+/// One executed statement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+pub struct QueryHistoryEntry {
+    pub id: uuid::Uuid,
+    pub executed_at: DateTime<Utc>,
+    pub connection_id: uuid::Uuid,
+    pub connection_name: String,
+    pub sql: String,
+    pub duration_ms: u64,
+    /// Rows returned or affected; `None` when the engine did not say.
+    pub row_count: Option<u64>,
+    pub succeeded: bool,
+    /// The engine's message when the statement failed.
+    pub error: Option<String>,
+}
+
+impl Default for QueryHistoryEntry {
+    fn default() -> Self {
+        Self {
+            id: uuid::Uuid::new_v4(),
+            executed_at: Utc::now(),
+            connection_id: uuid::Uuid::nil(),
+            connection_name: String::new(),
+            sql: String::new(),
+            duration_ms: 0,
+            row_count: None,
+            succeeded: true,
+            error: None,
+        }
+    }
+}
+
+pub struct QueryHistoryStore {
+    path: PathBuf,
+    capacity: usize,
+    /// Newest first; `None` until first read.
+    cache: Mutex<Option<Vec<QueryHistoryEntry>>>,
+    /// When the file was last written, and whether the cache holds runs not yet on disk.
+    flush_state: Mutex<FlushState>,
+}
+
+#[derive(Default)]
+struct FlushState {
+    last_write: Option<Instant>,
+    dirty: bool,
+}
+
+/// Runs recorded closer together than this are written together: rewriting the whole file for
+/// every statement of a long script was the cost of the history. What is pending is written by
+/// the next add after the interval, by [`QueryHistoryStore::flush`], and when the store is dropped.
+const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Hides the passwords a statement carries (`PASSWORD 'x'`, `IDENTIFIED BY x`, `PWD = 'x'`,
+/// `password = "x"`) before it is stored: the history file is plain text.
+pub fn mask_secrets(sql: &str) -> String {
+    static SECRET: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)(\b(?:PASSWORD|PASSWD|PWD|SECRET|IDENTIFIED\s+(?:BY|WITH\s+\w+\s+(?:BY|AS)))\s*(?:=\s*|\s+)?)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,)'"]+)"#,
+        )
+        .expect("the secret pattern is valid")
+    });
+    SECRET
+        .replace_all(sql, |c: &regex::Captures<'_>| {
+            let value = &c[2];
+            // Only Oracle's IDENTIFIED BY takes a bare password; a bare word after PASSWORD is a
+            // column name or a keyword (PASSWORD NULL, SELECT password FROM ...).
+            let bare = !value.starts_with(['\'', '"']);
+            if bare
+                && (!c[1].to_ascii_uppercase().starts_with("IDENTIFIED")
+                    || is_password_keyword(value))
+            {
+                return c[0].to_string();
+            }
+            format!("{}'***'", &c[1])
+        })
+        .into_owned()
+}
+
+/// Whether a statement carries a password: such statements are left out
+/// of the history entirely when the preference asks for it, not just masked.
+pub fn carries_secret(sql: &str) -> bool {
+    static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?is)\b(CREATE|ALTER)\s+(USER|LOGIN|ROLE)\b.*\b(PASSWORD|IDENTIFIED)\b|\bSET\s+PASSWORD\b|\bIDENTIFIED\s+BY\b|\bsp_password\b|\bsp_addlogin\b")
+            .expect("the credential pattern is valid")
+    });
+    CREDENTIAL.is_match(sql) || mask_secrets(sql) != sql
+}
+
+fn is_password_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "NULL"
+            | "EXPIRE"
+            | "HISTORY"
+            | "REUSE"
+            | "REQUIRE"
+            | "LOCK"
+            | "UNLOCK"
+            | "VALID"
+            | "FROM"
+            | "WITH"
+            | "IDENTIFIED"
+    )
+}
+
+impl QueryHistoryStore {
+    pub const CAPACITY: usize = 5000;
+    pub const FILE_NAME: &'static str = "query-history.json";
+
+    pub fn new(paths: &gogosql_core::AppPaths) -> Self {
+        Self::with_capacity(paths, Self::CAPACITY)
+    }
+
+    pub fn with_capacity(paths: &gogosql_core::AppPaths, capacity: usize) -> Self {
+        Self {
+            path: paths.user_data_dir().join(Self::FILE_NAME),
+            capacity: capacity.max(1),
+            cache: Mutex::new(None),
+            flush_state: Mutex::new(FlushState::default()),
+        }
+    }
+
+    /// Every entry, newest first.
+    pub fn load(&self) -> GgsResult<Vec<QueryHistoryEntry>> {
+        self.with_entries(|entries| Ok(entries.clone()))
+    }
+
+    /// Records a run at the top; the oldest entries fall off past the capacity. Passwords in
+    /// the statement are masked first. The file is written at most every [`FLUSH_INTERVAL`].
+    pub fn add(&self, mut entry: QueryHistoryEntry) -> GgsResult<()> {
+        entry.sql = mask_secrets(&entry.sql);
+        if let Some(error) = entry.error.take() {
+            entry.error = Some(mask_secrets(&error));
+        }
+        self.change(false, |entries| {
+            entries.insert(0, entry);
+            entries.truncate(self.capacity);
+            true
+        })
+    }
+
+    pub fn delete(&self, id: uuid::Uuid) -> GgsResult<()> {
+        self.change(true, |entries| {
+            let before = entries.len();
+            entries.retain(|entry| entry.id != id);
+            entries.len() != before
+        })
+    }
+
+    pub fn clear(&self) -> GgsResult<()> {
+        self.change(true, |entries| {
+            entries.clear();
+            true
+        })
+    }
+
+    /// Writes any runs recorded since the last write.
+    pub fn flush(&self) -> GgsResult<()> {
+        let cache = self.cache.lock();
+        let mut state = self.flush_state.lock();
+        if !state.dirty {
+            return Ok(());
+        }
+        if let Some(entries) = cache.as_ref() {
+            self.write_file(entries)?;
+        }
+        state.dirty = false;
+        state.last_write = Some(Instant::now());
+        Ok(())
+    }
+
+    /// Applies `edit` to a copy; the cache takes the copy only once it is on disk (or, for a
+    /// deferred write, once it is due to be written), so a failed write never leaves the cache
+    /// claiming what the file does not hold.
+    fn change(
+        &self,
+        immediate: bool,
+        edit: impl FnOnce(&mut Vec<QueryHistoryEntry>) -> bool,
+    ) -> GgsResult<()> {
+        self.with_entries(|entries| {
+            let mut edited = entries.clone();
+            if !edit(&mut edited) {
+                return Ok(());
+            }
+            let mut state = self.flush_state.lock();
+            let due = immediate
+                || state
+                    .last_write
+                    .is_none_or(|t| t.elapsed() >= FLUSH_INTERVAL);
+            if due {
+                self.write_file(&edited)?;
+                state.last_write = Some(Instant::now());
+                state.dirty = false;
+            } else {
+                state.dirty = true;
+            }
+            *entries = edited;
+            Ok(())
+        })
+    }
+
+    /// Entries whose statement, connection name or error contains `text`, ignoring case; every
+    /// entry for an empty search. Newest first.
+    pub fn search(&self, text: &str) -> GgsResult<Vec<QueryHistoryEntry>> {
+        let needle = text.trim().to_lowercase();
+        self.with_entries(|entries| {
+            Ok(entries
+                .iter()
+                .filter(|entry| {
+                    needle.is_empty()
+                        || entry.sql.to_lowercase().contains(&needle)
+                        || entry.connection_name.to_lowercase().contains(&needle)
+                        || entry
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.to_lowercase().contains(&needle))
+                })
+                .cloned()
+                .collect())
+        })
+    }
+
+    fn with_entries<R>(
+        &self,
+        f: impl FnOnce(&mut Vec<QueryHistoryEntry>) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        let mut cache = self.cache.lock();
+        if cache.is_none() {
+            *cache = Some(self.read_file()?);
+        }
+        match cache.as_mut() {
+            Some(entries) => f(entries),
+            None => Err(GgsError::other("The query history could not be loaded.")),
+        }
+    }
+
+    fn read_file(&self) -> GgsResult<Vec<QueryHistoryEntry>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        match serde_json::from_slice::<Option<Vec<QueryHistoryEntry>>>(strip_bom(&bytes)) {
+            Ok(entries) => Ok(entries.unwrap_or_default()),
+            Err(error) => {
+                tracing::error!(target: "gogosql_persistence", "The query history in {} could not be read: {error}", self.path.display());
+                set_aside(&self.path);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn write_file(&self, entries: &[QueryHistoryEntry]) -> GgsResult<()> {
+        let value = serde_json::to_value(entries).map_err(|e| GgsError::other(e.to_string()))?;
+        write_atomic(&self.path, &to_pretty_bytes(&value))?;
+        Ok(())
+    }
+}
+
+impl Drop for QueryHistoryStore {
+    fn drop(&mut self) {
+        if let Err(error) = self.flush() {
+            tracing::error!(target: "gogosql_persistence", "The query history could not be saved: {error}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_core::AppPaths;
+
+    fn entry(sql: &str) -> QueryHistoryEntry {
+        QueryHistoryEntry {
+            connection_name: "shop".into(),
+            sql: sql.into(),
+            duration_ms: 12,
+            row_count: Some(3),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn runs_come_back_newest_first_and_survive_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_user_data_dir(dir.path());
+        let store = QueryHistoryStore::new(&paths);
+        store.add(entry("SELECT 1")).unwrap();
+        store.add(entry("SELECT 1")).unwrap();
+        store.add(entry("SELECT 2")).unwrap();
+        store.flush().unwrap();
+        let reread = QueryHistoryStore::new(&paths).load().unwrap();
+        let sql: Vec<_> = reread.iter().map(|e| e.sql.as_str()).collect();
+        assert_eq!(
+            sql,
+            ["SELECT 2", "SELECT 1", "SELECT 1"],
+            "every run is kept, none merged"
+        );
+        assert_eq!(reread[0].row_count, Some(3));
+    }
+
+    #[test]
+    fn the_history_is_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueryHistoryStore::with_capacity(&AppPaths::with_user_data_dir(dir.path()), 3);
+        for index in 0..5 {
+            store.add(entry(&format!("SELECT {index}"))).unwrap();
+        }
+        let sql: Vec<_> = store.load().unwrap().into_iter().map(|e| e.sql).collect();
+        assert_eq!(sql, ["SELECT 4", "SELECT 3", "SELECT 2"]);
+    }
+
+    #[test]
+    fn search_delete_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = QueryHistoryStore::new(&AppPaths::with_user_data_dir(dir.path()));
+        let failed = QueryHistoryEntry {
+            succeeded: false,
+            error: Some("relation \"nope\" does not exist".into()),
+            ..entry("select * from nope")
+        };
+        store.add(entry("SELECT * FROM orders")).unwrap();
+        store.add(failed.clone()).unwrap();
+        assert_eq!(store.search("ORDERS").unwrap().len(), 1);
+        assert_eq!(store.search("does not exist").unwrap()[0].id, failed.id);
+        assert_eq!(store.search("shop").unwrap().len(), 2);
+        assert_eq!(store.search("  ").unwrap().len(), 2);
+        store.delete(failed.id).unwrap();
+        assert_eq!(store.load().unwrap().len(), 1);
+        store.clear().unwrap();
+        assert!(store.load().unwrap().is_empty());
+    }
+
+    #[test]
+    fn passwords_are_masked() {
+        assert_eq!(
+            mask_secrets("ALTER USER bob WITH PASSWORD 'hunter2'"),
+            "ALTER USER bob WITH PASSWORD '***'"
+        );
+        assert_eq!(
+            mask_secrets("CREATE USER u IDENTIFIED BY s3cret;"),
+            "CREATE USER u IDENTIFIED BY '***';"
+        );
+        assert_eq!(
+            mask_secrets("ALTER LOGIN x WITH PASSWORD = 'a''b'"),
+            "ALTER LOGIN x WITH PASSWORD = '***'"
+        );
+        assert_eq!(
+            mask_secrets("CREATE USER 'u'@'%' IDENTIFIED WITH mysql_native_password BY 'pw'"),
+            "CREATE USER 'u'@'%' IDENTIFIED WITH mysql_native_password BY '***'"
+        );
+        assert_eq!(
+            mask_secrets("ALTER ROLE r PASSWORD NULL"),
+            "ALTER ROLE r PASSWORD NULL"
+        );
+        assert_eq!(mask_secrets("SELECT 1"), "SELECT 1");
+        assert_eq!(
+            mask_secrets("SELECT pwd AS p, password FROM t"),
+            "SELECT pwd AS p, password FROM t"
+        );
+    }
+
+    #[test]
+    fn writes_are_batched_and_flushed_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_user_data_dir(dir.path());
+        {
+            let store = QueryHistoryStore::new(&paths);
+            store.add(entry("SELECT 1")).unwrap();
+            store.add(entry("SELECT 2")).unwrap();
+            assert_eq!(
+                QueryHistoryStore::new(&paths).load().unwrap().len(),
+                1,
+                "the second run waits for the batch"
+            );
+        }
+        assert_eq!(QueryHistoryStore::new(&paths).load().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_failed_write_leaves_the_cache_as_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_user_data_dir(dir.path());
+        let store = QueryHistoryStore::new(&paths);
+        store.add(entry("SELECT 1")).unwrap();
+        // A directory where the file goes makes every write fail.
+        std::fs::remove_file(dir.path().join(QueryHistoryStore::FILE_NAME)).unwrap();
+        std::fs::create_dir(dir.path().join(QueryHistoryStore::FILE_NAME)).unwrap();
+        assert!(store.clear().is_err());
+        assert_eq!(store.load().unwrap().len(), 1);
+    }
+}

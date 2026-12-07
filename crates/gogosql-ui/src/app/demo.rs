@@ -1,0 +1,361 @@
+//! A scripted run for documentation screenshots, off unless `GOGOSQL_DEMO` is set:
+//!
+//! * `GOGOSQL_DEMO` — the scenario: `main`, `editor`, `preferences`, `connection`, `export`,
+//!   `import`, `history`, `designer`, `view`, `builder`, `er`, `server`, `generate`, `newview`,
+//!   `activity`, `find`, `properties` (a table clicked in the explorer), `menu` (its context
+//!   menu), `data` (its rows in the data editor), `sessions` (the work sessions page with three
+//!   sample sessions);
+//! * `GOGOSQL_DEMO_DB` — a SQLite file to open (never saved as a connection);
+//! * `GOGOSQL_DEMO_OUT` — where the PNG of the window goes; the app closes once it is written;
+//! * `GOGOSQL_DEMO_THEME` — `dark` or `light` (default: the system's);
+//! * `GOGOSQL_DEMO_LANG` — the culture (default `en`).
+//!
+//! Use it together with `GOGOSQL_DATA_DIR`, so settings and stores live in a throwaway folder.
+
+use super::GoGoSqlApp;
+use crate::commands::{AppCommand, ErScope};
+use crate::documents::query_builder::{QueryBuilderDocument, QueryDesign};
+use gogosql_abstractions::{CancellationToken, ConnectionDescriptor, MetadataNode, ProviderId};
+use gogosql_data::Session;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+
+pub(super) struct Demo {
+    scenario: String,
+    database: Option<String>,
+    output: PathBuf,
+    started: Option<f64>,
+    session: Option<Arc<Session>>,
+    shot: Option<Receiver<Arc<egui::ColorImage>>>,
+    done: bool,
+    /// Input the scenario plays, one batch per frame (a press and its release land in
+    /// different frames, as a real click does).
+    events: std::collections::VecDeque<Vec<egui::Event>>,
+    /// The scripted steps already played (find bar, typing, clicks).
+    played: u8,
+    /// When the last step was played, in seconds from the start.
+    last_step: f64,
+}
+
+/// The explorer row the scenarios click.
+const DEMO_TABLE: &str = "customers";
+
+/// The query the editor scenarios show.
+const DEMO_SQL: &str = "-- Orders per customer\nSELECT c.name, c.city, COUNT(o.id) AS orders\n\
+                        FROM customers c\nLEFT JOIN orders o ON o.customer_id = c.id\n\
+                        GROUP BY c.name, c.city\nORDER BY orders DESC;";
+
+impl Demo {
+    /// Whether this run photographs the sessions page (the others start inside a session).
+    pub(super) fn shows_sessions(&self) -> bool {
+        self.scenario == "sessions"
+    }
+
+    pub(super) fn from_env() -> Option<Self> {
+        let scenario = std::env::var("GOGOSQL_DEMO").ok()?;
+        // The documentation is in English whatever the machine's language; set before the work
+        // sessions load, so the first session is named in that language too.
+        gogosql_localization::set_culture(
+            &std::env::var("GOGOSQL_DEMO_LANG").unwrap_or_else(|_| "en".into()),
+        );
+        let output = std::env::var("GOGOSQL_DEMO_OUT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(format!("{scenario}.png")));
+        Some(Self {
+            scenario,
+            database: std::env::var("GOGOSQL_DEMO_DB").ok(),
+            output,
+            started: None,
+            session: None,
+            shot: None,
+            done: false,
+            events: Default::default(),
+            played: 0,
+            last_step: 0.0,
+        })
+    }
+
+    fn node(session: &Session, name: &str) -> Option<MetadataNode> {
+        crate::documents::canvas::collect_tables(session, None)
+            .ok()?
+            .into_iter()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+    }
+
+    fn start(&mut self, app: &mut GoGoSqlApp, ctx: &egui::Context) {
+        match std::env::var("GOGOSQL_DEMO_THEME").as_deref() {
+            Ok("dark") => ctx.set_theme(egui::ThemePreference::Dark),
+            Ok("light") => ctx.set_theme(egui::ThemePreference::Light),
+            _ => {}
+        }
+        if let Some(path) = &self.database {
+            let mut descriptor = ConnectionDescriptor {
+                id: uuid::Uuid::new_v4(),
+                display_name: "Demo shop".into(),
+                provider_id: ProviderId::new("sqlite"),
+                parameters: Default::default(),
+                environment: Default::default(),
+                is_read_only: false,
+            };
+            descriptor
+                .parameters
+                .insert("DataSource".into(), path.clone());
+            match app
+                .state
+                .connections
+                .connect(&descriptor, &CancellationToken::new())
+            {
+                Ok(session) => {
+                    app.dispatch(AppCommand::Connected {
+                        session: session.clone(),
+                        open_editor: false,
+                    });
+                    self.session = Some(session);
+                }
+                Err(error) => tracing::warn!("Demo connection failed: {error}"),
+            }
+        }
+        if self.scenario == "sessions" {
+            super::work::demo_sessions(app);
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let command = match self.scenario.as_str() {
+            "main" => None,
+            "editor" => Some(
+                crate::commands::EditorRequest {
+                    session: Some(session.clone()),
+                    sql: Some(DEMO_SQL.into()),
+                    run: true,
+                    ..Default::default()
+                }
+                .into_command(),
+            ),
+            "find" | "properties" | "menu" => Some(
+                crate::commands::EditorRequest {
+                    session: Some(session.clone()),
+                    sql: Some(DEMO_SQL.into()),
+                    run: self.scenario != "find",
+                    ..Default::default()
+                }
+                .into_command(),
+            ),
+            "data" => Self::node(&session, DEMO_TABLE).map(|node| AppCommand::OpenDataEditor {
+                session: session.clone(),
+                node,
+            }),
+            "preferences" => Some(AppCommand::ShowPreferences),
+            "connection" => Some(AppCommand::NewConnection),
+            "export" => Some(AppCommand::ExportWizard {
+                session: Some(session.clone()),
+                sources: Vec::new(),
+            }),
+            "import" => Some(AppCommand::ImportWizard {
+                session: Some(session.clone()),
+                target: None,
+            }),
+            "history" => Some(AppCommand::ExportHistory),
+            "designer" => {
+                Self::node(&session, "orders").map(|node| AppCommand::OpenTableDesigner {
+                    session: session.clone(),
+                    node,
+                })
+            }
+            "view" => {
+                Self::node(&session, "v_customer_totals").map(|node| AppCommand::OpenViewEditor {
+                    session: session.clone(),
+                    node,
+                })
+            }
+            "er" => Some(AppCommand::OpenErDiagram {
+                session: session.clone(),
+                scope: ErScope::Schema(None),
+            }),
+            "newtable" => Some(AppCommand::NewTable {
+                session: session.clone(),
+                schema: None,
+            }),
+            "server" => Some(AppCommand::ServerProperties(session.clone())),
+            "generate" => Some(AppCommand::GenerateScripts {
+                session: session.clone(),
+                scope: None,
+            }),
+            "newview" => Some(AppCommand::NewView {
+                session: session.clone(),
+                schema: None,
+            }),
+            "activity" => Some(AppCommand::ActivityMonitor(session.clone())),
+            "builder" => {
+                let mut design = QueryDesign::new();
+                for name in ["customers", "orders", "order_lines"] {
+                    if let Some(node) = Self::node(&session, name) {
+                        let definition = session.table_definition(&node).ok().flatten();
+                        design.add_table(node, definition.as_ref());
+                    }
+                }
+                design.add_join(("t2", "customer_id"), ("t1", "id"));
+                design.add_join(("t3", "order_id"), ("t2", "id"));
+                design.toggle_column("t1", "name");
+                design.toggle_column("t1", "city");
+                design.toggle_column("t3", "quantity");
+                if let Some(output) = design.outputs.last_mut() {
+                    output.aggregate = gogosql_abstractions::AggregateFunction::Sum;
+                    output.output_alias = "items".into();
+                }
+                design.set_sort(0, crate::documents::query_builder::SortDirection::Ascending);
+                if let Some(output) = design.outputs.get_mut(1) {
+                    output.has_filter = true;
+                    output.value = "Milano".into();
+                }
+                let id = app.ids.next_id();
+                let document =
+                    QueryBuilderDocument::with_design(&app.state, id, session.clone(), design);
+                app.open(Box::new(document));
+                None
+            }
+            _ => None,
+        };
+        if let Some(command) = command {
+            app.dispatch(command);
+        }
+    }
+
+    /// Hands the scripted input to egui (from the app's raw input hook).
+    pub(super) fn inject(&mut self, raw: &mut egui::RawInput) {
+        if let Some(batch) = self.events.pop_front() {
+            raw.events.extend(batch);
+        }
+    }
+
+    /// Asks the explorer to act on the row named `name` (1 unfold, 2 select, 0 only locate
+    /// it); the row's rect once it has.
+    fn explorer_row(&self, ctx: &egui::Context, name: &str, act: u8) -> Option<egui::Rect> {
+        let target = egui::Id::unique("ggs_demo_target");
+        let rect_id = target.with("rect");
+        match ctx.data(|d| d.get_temp::<(String, u8)>(target)) {
+            Some((n, 0)) if n == name => ctx.data(|d| d.get_temp::<egui::Rect>(rect_id)),
+            Some((n, _)) if n == name => None,
+            _ => {
+                ctx.data_mut(|d| {
+                    d.insert_temp(target, (name.to_string(), act));
+                    d.remove::<egui::Rect>(rect_id);
+                });
+                None
+            }
+        }
+    }
+
+    /// A right click on the explorer row named `name`, in one frame.
+    fn right_click_row(&mut self, ctx: &egui::Context, name: &str) -> bool {
+        let Some(rect) = self.explorer_row(ctx, name, 0) else {
+            return false;
+        };
+        let pos = egui::pos2(rect.left() + 60.0, rect.center().y);
+        let mut batch = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            batch.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        self.events.push_back(batch);
+        true
+    }
+
+    /// How many scripted steps the scenario plays before the screenshot.
+    fn steps(&self) -> u8 {
+        match self.scenario.as_str() {
+            "find" | "properties" | "data" => 2,
+            "menu" => 3,
+            _ => 0,
+        }
+    }
+
+    /// The scripted steps of the interactive scenarios, each once, at its time.
+    fn play(&mut self, app: &mut GoGoSqlApp, ctx: &egui::Context, elapsed: f64) {
+        let due = |step: u8, at: f64| self.played == step && elapsed > at;
+        let done = match self.scenario.as_str() {
+            "find" if due(0, 1.0) => {
+                app.dispatch(AppCommand::Editor(crate::commands::EditorAction::Find));
+                true
+            }
+            "find" if due(1, 1.6) => {
+                self.events
+                    .push_back(vec![egui::Event::Text("orders".into())]);
+                true
+            }
+            // Unfold the tables, select one, then right-click it.
+            "properties" | "data" | "menu" if due(0, 1.0) => {
+                self.explorer_row(ctx, "Tables", 1).is_some()
+            }
+            "properties" | "data" | "menu" if due(1, 1.6) => {
+                self.explorer_row(ctx, DEMO_TABLE, 2).is_some()
+            }
+            "menu" if due(2, 2.2) => self.right_click_row(ctx, DEMO_TABLE),
+            _ => false,
+        };
+        if done {
+            self.played += 1;
+            self.last_step = elapsed;
+        }
+        ctx.request_repaint();
+    }
+
+    /// Called every frame; returns once the screenshot is written and the window asked to close.
+    pub(super) fn step(&mut self, app: &mut GoGoSqlApp, ctx: &egui::Context) {
+        if self.done {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        let Some(started) = self.started else {
+            self.started = Some(now);
+            self.start(app, ctx);
+            ctx.request_repaint();
+            return;
+        };
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        self.play(app, ctx, now - started);
+        // Long enough for the background reads, the slide-in of dialogs and the toasts.
+        // ...and, for a scripted scenario, until its steps are played and drawn.
+        let scripted = self.played >= self.steps()
+            && self.events.is_empty()
+            && (self.steps() == 0 || now - started - self.last_step > 1.0);
+        if self.shot.is_none()
+            && scripted
+            && now - started > 3.5
+            && app.state.tasks.active().is_empty()
+        {
+            let (tx, rx) = channel();
+            let repaint = ctx.clone();
+            ctx.request_screenshot(move |image| {
+                let _ = tx.send(image);
+                repaint.request_repaint();
+            });
+            self.shot = Some(rx);
+        }
+        if let Some(rx) = &self.shot
+            && let Ok(image) = rx.try_recv()
+        {
+            let bytes: Vec<u8> = image.pixels().iter().flat_map(|c| c.to_array()).collect();
+            let [w, h] = image.resolution();
+            if let Err(error) = image::save_buffer(
+                &self.output,
+                &bytes,
+                w as u32,
+                h as u32,
+                image::ExtendedColorType::Rgba8,
+            ) {
+                eprintln!("demo screenshot failed: {error}");
+            }
+            self.done = true;
+            app.state.connections.disconnect_all();
+            app.quitting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}

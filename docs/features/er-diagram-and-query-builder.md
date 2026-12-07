@@ -1,0 +1,107 @@
+# ER diagram and query builder
+
+The ER diagram draws tables and their foreign keys from the catalogue, so you can read a schema
+at a glance, document it, and sketch new relationships. The query builder writes a SELECT for you
+from tables you drop on a canvas, and can read an existing SELECT back for visual editing.
+
+![ER diagram](../screenshots/15-er-diagram.png)
+
+## Opening an ER diagram
+
+- **Where:** Database > ER Diagram; context menu on a schema or database > ER Diagram; context
+  menu on a table > ER Diagram; on a multi-selection of tables > ER Diagram.
+- **How:** each table is a box with its columns and keys; each foreign key is a line between two
+  boxes. Boxes are laid out automatically and can be dragged; the canvas pans and zooms (Zoom in,
+  Zoom out, Fit). Read again reloads the tables.
+- **Notes:** at most 150 tables are drawn; the diagram says how many were left out. A dark-theme
+  view is in [22-er-diagram-dark](../screenshots/22-er-diagram-dark.png).
+
+## Keyboard and screen readers
+
+- **How:** Tab reaches the tables of the diagram; the arrow keys move from one table to the next
+  (wrapping around), and the table reached is selected and brought into view. Screen readers
+  announce each table with its name, column count and columns (type, primary key, the table a
+  column references, nullable), and each relationship as "Relationship name: table (columns)
+  references table (columns)".
+
+## Neighbours
+
+- **Where:** View menu of the diagram > Neighbours (FK hops), when the diagram was opened from
+  selected tables.
+- **How:** adds the tables reachable through foreign keys, from 0 to 5 hops away.
+
+## View options
+
+- **Where:** View menu of the diagram.
+- **How:** notation Simple lines, Crow's foot or IDEF1X; Key columns only to hide the other
+  columns. Auto layout, in the toolbar, puts the boxes back in place.
+
+## Layout, notes and colours
+
+- **Where:** Layout menu of the diagram; right-click on a table.
+- **How:** Save layout… and Open layout… store the box positions, notes and colours in a file.
+  Add note places a free-text note on the canvas (Delete note removes it). Header colour gives a
+  table its own colour; Default colour resets it.
+
+## Edit mode
+
+Sketch relationships and new tables from the diagram; nothing changes until you apply it.
+
+- **Where:** the Edit button in the diagram toolbar.
+- **How:**
+  - Drag from one table to another to add a foreign key; each change joins a pending list.
+  - Add column (with a table selected) opens a row above the canvas: Name, Type (the engine's
+    types, or any typed), Nullable and Default; Add puts the column in the table's box, marked
+    as pending, and its ALTER TABLE in the pending list. A name the table already has is refused.
+  - Apply pending (N), or Ctrl+S, shows the script and runs it after confirmation; once it ran,
+    the list empties and the diagram is read again with the boxes where they were. Discard
+    pending changes drops the list and the added columns. Closing the diagram with pending
+    changes asks first.
+  - New table and Design table open the table designer.
+- **Notes:** the usual safety rules apply: read-only connections cannot run the script, and
+  production connections ask for an explicit acknowledgement.
+
+## Export, copy and print
+
+- **Where:** Export as menu of the diagram; Print….
+- **How:**
+  - Save as PNG…, Save as SVG…, Export PDF….
+  - Text formats, saved to a file or copied (Copy as …): Mermaid, PlantUML, Graphviz DOT and
+    draw.io (the draw.io file keeps the boxes where you placed them).
+  - Print… chooses printer, paper, orientation, copies, and either Fit to one page or a scale
+    with tiling over several pages.
+- **Notes:** when no print spooler is found the diagram is opened as a PDF to print from the
+  viewer.
+
+## References graph
+
+- **Where:** Properties panel > References tab of a table.
+- **How:** shows the foreign keys that leave the table and those that point at it from other
+  tables of the same schema.
+
+## Query builder
+
+![Query builder](../screenshots/14-query-builder.png)
+
+- **Where:** File > New visual query; context menu on a table or view > Build a query…; New view…
+  > With the query builder.
+- **How:**
+  - Add tables and views from the list (with a filter) to the Diagram; drag a column onto another
+    table to join them.
+  - Joins: Inner, Left, Right, Full, Cross, Exists (semi-join) and Not exists (anti-join).
+  - Columns grid: show, alias, aggregate (Count, Count distinct, Sum, Average, Minimum, Maximum),
+    condition and value, Or conditions, sort and sort order.
+  - Having conditions, Distinct rows only, Limit rows.
+  - Combined queries: add UNION / INTERSECT / EXCEPT queries.
+  - The Generated SQL updates as you edit; Run, Open in editor or Save as view.
+- **Notes:** warnings point out cross joins, filters or sorts on ungrouped columns, and combined
+  queries with a different number of columns. A dark-theme view is in
+  [23-query-builder-dark](../screenshots/23-query-builder-dark.png).
+
+## Load SQL into the builder
+
+- **Where:** Load SQL in the query builder.
+- **How:** paste a SELECT: tables, joins, EXISTS, filters, grouping, HAVING, sorting and UNION are
+  read back into the builder.
+- **Notes:** parts that cannot be represented are listed and left out; text that is not a SELECT
+  is refused.

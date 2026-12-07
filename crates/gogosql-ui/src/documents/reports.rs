@@ -1,0 +1,914 @@
+//! Reports: health
+//! reports per engine — sizes, unused indexes, blocking, waits, top queries, SQL Server's
+//! Query Store — and the user's own reports (a query shown as a grid, a chart or one value),
+//! plus the saved dashboards.
+
+use super::{Document, DocumentId, DocumentStatus};
+use crate::i18n::t;
+use crate::i18n::tf;
+use crate::icons;
+use crate::results::chart::{self, ChartState};
+use crate::results::grid::{GridEvent, ResultGrid};
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::Palette;
+use crate::widgets::{self, IconButton};
+use crate::workbench::param_prompt::{ParamPrompt, PromptAction};
+use crate::workbench::{self, Engine, StudioCommand, prefs, query};
+use egui::{Id, RichText, Ui};
+use gogosql_abstractions::{ResultSet, StatementResult};
+use gogosql_data::Session;
+use gogosql_sql::directives::ChartDirective;
+use gogosql_sql::params;
+use std::sync::Arc;
+
+/// The rows a report reads before "Load more".
+const REPORT_ROWS: usize = 10_000;
+
+/// A report: a title, a folder, SQL and how to show it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Report {
+    pub name: String,
+    pub folder: String,
+    pub sql: String,
+    pub view: String,
+    pub chart: String,
+    pub user: bool,
+}
+
+fn builtin(name: &str, folder: &str, sql: &str, view: &str, chart: &str) -> Report {
+    Report {
+        name: name.into(),
+        folder: folder.into(),
+        sql: sql.into(),
+        view: view.into(),
+        chart: chart.into(),
+        user: false,
+    }
+}
+
+/// The health reports of an engine.
+pub fn health_reports(engine: Engine) -> Vec<Report> {
+    match engine {
+        Engine::PostgreSql => vec![
+            builtin(
+                "Database sizes",
+                "Storage",
+                "SELECT datname AS database, pg_database_size(datname) AS bytes, pg_size_pretty(pg_database_size(datname)) AS size FROM pg_database WHERE NOT datistemplate ORDER BY 2 DESC",
+                "chart",
+                "bar x=database y=bytes",
+            ),
+            builtin(
+                "Largest tables",
+                "Storage",
+                "SELECT schemaname || '.' || relname AS table_name, pg_total_relation_size(relid) AS total_bytes, pg_size_pretty(pg_total_relation_size(relid)) AS total, pg_size_pretty(pg_relation_size(relid)) AS data, n_live_tup AS live_rows, n_dead_tup AS dead_rows FROM pg_stat_user_tables ORDER BY 2 DESC LIMIT 50",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Unused indexes",
+                "Indexes",
+                "SELECT s.schemaname, s.relname AS table_name, s.indexrelname AS index_name, s.idx_scan, pg_size_pretty(pg_relation_size(s.indexrelid)) AS size FROM pg_stat_user_indexes s JOIN pg_index i ON i.indexrelid = s.indexrelid WHERE s.idx_scan = 0 AND NOT i.indisunique ORDER BY pg_relation_size(s.indexrelid) DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Cache hit ratio",
+                "Performance",
+                "SELECT datname AS database, round(100.0 * blks_hit / nullif(blks_hit + blks_read, 0), 2) AS hit_percent FROM pg_stat_database WHERE datname IS NOT NULL ORDER BY 1",
+                "chart",
+                "bar x=database y=hit_percent",
+            ),
+            builtin(
+                "Long-running queries",
+                "Activity",
+                "SELECT pid, usename, state, now() - query_start AS running_for, wait_event_type, wait_event, left(query, 200) AS query FROM pg_stat_activity WHERE state <> 'idle' AND pid <> pg_backend_pid() ORDER BY query_start",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Blocking locks",
+                "Activity",
+                "SELECT blocked.pid AS blocked_pid, blocked.usename AS blocked_user, blocking.pid AS blocking_pid, blocking.usename AS blocking_user, left(blocked.query, 120) AS blocked_query, left(blocking.query, 120) AS blocking_query FROM pg_stat_activity blocked JOIN pg_stat_activity blocking ON blocking.pid = ANY(pg_blocking_pids(blocked.pid))",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Tables needing vacuum",
+                "Maintenance",
+                "SELECT schemaname || '.' || relname AS table_name, n_dead_tup, n_live_tup, round(100.0 * n_dead_tup / nullif(n_live_tup + n_dead_tup, 0), 1) AS dead_percent, last_autovacuum, last_autoanalyze FROM pg_stat_user_tables WHERE n_dead_tup > 0 ORDER BY n_dead_tup DESC LIMIT 50",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Top statements (pg_stat_statements)",
+                "Performance",
+                "SELECT left(query, 200) AS query, calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 2) AS mean_ms, rows FROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 50",
+                "grid",
+                "",
+            ),
+        ],
+        Engine::SqlServer => vec![
+            builtin(
+                "Database sizes",
+                "Storage",
+                "SELECT DB_NAME(database_id) AS [database], SUM(CAST(size AS bigint)) * 8 / 1024 AS size_mb FROM sys.master_files GROUP BY database_id ORDER BY 2 DESC",
+                "chart",
+                "bar x=database y=size_mb",
+            ),
+            builtin(
+                "Largest tables",
+                "Storage",
+                "SELECT TOP 50 s.name + '.' + t.name AS table_name, SUM(p.rows) AS row_count, SUM(a.total_pages) * 8 / 1024 AS total_mb FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id JOIN sys.indexes i ON i.object_id = t.object_id JOIN sys.partitions p ON p.object_id = i.object_id AND p.index_id = i.index_id JOIN sys.allocation_units a ON a.container_id = p.partition_id GROUP BY s.name, t.name ORDER BY total_mb DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Top queries by CPU",
+                "Performance",
+                "SELECT TOP 50 qs.total_worker_time / 1000 AS total_cpu_ms, qs.execution_count, qs.total_elapsed_time / 1000 AS total_elapsed_ms, SUBSTRING(st.text, 1, 300) AS query_text FROM sys.dm_exec_query_stats qs CROSS APPLY sys.dm_exec_sql_text(qs.sql_handle) st ORDER BY qs.total_worker_time DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Missing indexes",
+                "Indexes",
+                "SELECT TOP 50 d.statement AS table_name, d.equality_columns, d.inequality_columns, d.included_columns, s.user_seeks, s.avg_user_impact FROM sys.dm_db_missing_index_details d JOIN sys.dm_db_missing_index_groups g ON g.index_handle = d.index_handle JOIN sys.dm_db_missing_index_group_stats s ON s.group_handle = g.index_group_handle ORDER BY s.user_seeks * s.avg_user_impact DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Unused indexes",
+                "Indexes",
+                "SELECT OBJECT_SCHEMA_NAME(i.object_id) + '.' + OBJECT_NAME(i.object_id) AS table_name, i.name AS index_name, us.user_seeks, us.user_scans, us.user_lookups, us.user_updates FROM sys.indexes i LEFT JOIN sys.dm_db_index_usage_stats us ON us.object_id = i.object_id AND us.index_id = i.index_id AND us.database_id = DB_ID() WHERE OBJECTPROPERTY(i.object_id, 'IsUserTable') = 1 AND i.type_desc = 'NONCLUSTERED' AND i.is_unique = 0 AND ISNULL(us.user_seeks + us.user_scans + us.user_lookups, 0) = 0 ORDER BY us.user_updates DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Waits",
+                "Performance",
+                "SELECT TOP 20 wait_type, wait_time_ms, waiting_tasks_count FROM sys.dm_os_wait_stats WHERE wait_type NOT LIKE 'SLEEP%' AND wait_type NOT LIKE 'BROKER%' AND wait_type NOT LIKE 'XE%' ORDER BY wait_time_ms DESC",
+                "chart",
+                "bar x=wait_type y=wait_time_ms",
+            ),
+            builtin(
+                "Blocking",
+                "Activity",
+                "SELECT r.session_id, r.blocking_session_id, r.wait_type, r.wait_time, r.status, SUBSTRING(t.text, 1, 300) AS query_text FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE r.blocking_session_id <> 0",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Index fragmentation",
+                "Maintenance",
+                "SELECT TOP 50 OBJECT_SCHEMA_NAME(ps.object_id) + '.' + OBJECT_NAME(ps.object_id) AS table_name, i.name AS index_name, ps.avg_fragmentation_in_percent, ps.page_count FROM sys.dm_db_index_physical_stats(DB_ID(), NULL, NULL, NULL, 'LIMITED') ps JOIN sys.indexes i ON i.object_id = ps.object_id AND i.index_id = ps.index_id WHERE ps.page_count > 100 ORDER BY ps.avg_fragmentation_in_percent DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Query Store: top duration",
+                "Query Store",
+                "SELECT TOP 50 q.query_id, SUBSTRING(qt.query_sql_text, 1, 300) AS query_text, SUM(rs.count_executions) AS executions, CAST(SUM(rs.avg_duration * rs.count_executions) / 1000.0 AS decimal(18,1)) AS total_duration_ms, CAST(MAX(rs.max_duration) / 1000.0 AS decimal(18,1)) AS max_duration_ms, COUNT(DISTINCT p.plan_id) AS plans FROM sys.query_store_query q JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id JOIN sys.query_store_plan p ON p.query_id = q.query_id JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id GROUP BY q.query_id, qt.query_sql_text ORDER BY total_duration_ms DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Query Store: regressed queries",
+                "Query Store",
+                "WITH s AS (SELECT p.query_id, p.plan_id, AVG(rs.avg_duration) AS avg_duration, MAX(rs.last_execution_time) AS last_run FROM sys.query_store_plan p JOIN sys.query_store_runtime_stats rs ON rs.plan_id = p.plan_id GROUP BY p.query_id, p.plan_id) SELECT TOP 50 a.query_id, SUBSTRING(qt.query_sql_text, 1, 300) AS query_text, CAST(MIN(a.avg_duration) / 1000.0 AS decimal(18,2)) AS best_plan_ms, CAST(MAX(a.avg_duration) / 1000.0 AS decimal(18,2)) AS worst_plan_ms, COUNT(*) AS plans FROM s a JOIN sys.query_store_query q ON q.query_id = a.query_id JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id GROUP BY a.query_id, qt.query_sql_text HAVING COUNT(*) > 1 ORDER BY MAX(a.avg_duration) / NULLIF(MIN(a.avg_duration), 0) DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Query Store: forced plans",
+                "Query Store",
+                "SELECT p.query_id, p.plan_id, p.is_forced_plan, p.force_failure_count, p.last_force_failure_reason_desc, SUBSTRING(qt.query_sql_text, 1, 300) AS query_text FROM sys.query_store_plan p JOIN sys.query_store_query q ON q.query_id = p.query_id JOIN sys.query_store_query_text qt ON qt.query_text_id = q.query_text_id WHERE p.is_forced_plan = 1",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Query Store: status",
+                "Query Store",
+                "SELECT actual_state_desc, desired_state_desc, current_storage_size_mb, max_storage_size_mb, query_capture_mode_desc, readonly_reason FROM sys.database_query_store_options",
+                "grid",
+                "",
+            ),
+        ],
+        Engine::MySql => vec![
+            builtin(
+                "Database sizes",
+                "Storage",
+                "SELECT table_schema AS `database`, SUM(data_length + index_length) AS bytes FROM information_schema.tables GROUP BY table_schema ORDER BY bytes DESC",
+                "chart",
+                "bar x=database y=bytes",
+            ),
+            builtin(
+                "Largest tables",
+                "Storage",
+                "SELECT CONCAT(table_schema, '.', table_name) AS table_name, table_rows, data_length, index_length, data_free FROM information_schema.tables WHERE table_type = 'BASE TABLE' ORDER BY data_length + index_length DESC LIMIT 50",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Unused indexes",
+                "Indexes",
+                "SELECT object_schema, object_name, index_name FROM sys.schema_unused_indexes",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Process list",
+                "Activity",
+                "SELECT id, user, host, db, command, time, state, LEFT(info, 200) AS query FROM information_schema.processlist WHERE command <> 'Sleep' ORDER BY time DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Top statements",
+                "Performance",
+                "SELECT LEFT(digest_text, 200) AS query, count_star AS calls, ROUND(sum_timer_wait / 1e9, 1) AS total_ms, ROUND(avg_timer_wait / 1e9, 2) AS mean_ms FROM performance_schema.events_statements_summary_by_digest ORDER BY sum_timer_wait DESC LIMIT 50",
+                "grid",
+                "",
+            ),
+        ],
+        Engine::Oracle => vec![
+            builtin(
+                "Tablespace usage",
+                "Storage",
+                "SELECT tablespace_name, ROUND(used_space * 8192 / 1048576) AS used_mb, ROUND(tablespace_size * 8192 / 1048576) AS size_mb, ROUND(used_percent, 1) AS used_percent FROM dba_tablespace_usage_metrics ORDER BY used_percent DESC",
+                "chart",
+                "bar x=TABLESPACE_NAME y=USED_PERCENT",
+            ),
+            builtin(
+                "Largest segments",
+                "Storage",
+                "SELECT owner, segment_name, segment_type, ROUND(bytes / 1048576) AS mb FROM dba_segments ORDER BY bytes DESC FETCH FIRST 50 ROWS ONLY",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Top SQL by elapsed time",
+                "Performance",
+                "SELECT sql_id, executions, ROUND(elapsed_time / 1000) AS elapsed_ms, SUBSTR(sql_text, 1, 200) AS sql_text FROM v$sql ORDER BY elapsed_time DESC FETCH FIRST 50 ROWS ONLY",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Blocking sessions",
+                "Activity",
+                "SELECT sid, serial#, username, blocking_session, event, seconds_in_wait FROM v$session WHERE blocking_session IS NOT NULL",
+                "grid",
+                "",
+            ),
+        ],
+        Engine::Sqlite => vec![
+            builtin(
+                "Objects",
+                "Storage",
+                "SELECT type, name, tbl_name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Database file",
+                "Storage",
+                "SELECT page_count, page_size, page_count * page_size AS bytes, freelist_count FROM pragma_page_count(), pragma_page_size(), pragma_freelist_count()",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Integrity check",
+                "Maintenance",
+                "PRAGMA integrity_check",
+                "grid",
+                "",
+            ),
+        ],
+        Engine::DuckDb => vec![
+            builtin(
+                "Tables",
+                "Storage",
+                "SELECT schema_name, table_name, estimated_size, column_count FROM duckdb_tables() ORDER BY estimated_size DESC",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Database size",
+                "Storage",
+                "PRAGMA database_size",
+                "grid",
+                "",
+            ),
+            builtin(
+                "Settings",
+                "Configuration",
+                "SELECT name, value, description FROM duckdb_settings()",
+                "grid",
+                "",
+            ),
+        ],
+        Engine::Other => Vec::new(),
+    }
+}
+
+enum Shown {
+    Grid(Box<ResultGrid>),
+    Value(String),
+    Text(String),
+}
+
+pub struct ReportsDocument {
+    id: DocumentId,
+    session: Option<Arc<Session>>,
+    selected: Option<Report>,
+    pending: Option<Pending<Vec<StatementResult>>>,
+    shown: Option<Shown>,
+    chart: Option<ChartState>,
+    error: Option<String>,
+    editing: Option<Report>,
+    filter: String,
+    /// The values window of a report with parameters, before it runs.
+    prompt: Option<(Report, ParamPrompt)>,
+    /// The SQL last run (parameters replaced): what Export and Load more read.
+    ran_sql: Option<String>,
+}
+
+impl ReportsDocument {
+    pub fn new(id: DocumentId, session: Option<Arc<Session>>) -> Self {
+        Self {
+            id,
+            session,
+            selected: None,
+            pending: None,
+            shown: None,
+            chart: None,
+            error: None,
+            editing: None,
+            filter: String::new(),
+            prompt: None,
+            ran_sql: None,
+        }
+    }
+
+    fn reports(&self) -> Vec<Report> {
+        let mut out = self
+            .session
+            .as_ref()
+            .map(|s| health_reports(workbench::engine_of(s)))
+            .unwrap_or_default();
+        for r in prefs::snapshot().reports {
+            out.push(Report {
+                name: r.name,
+                folder: if r.folder.is_empty() {
+                    t("Reports_Mine")
+                } else {
+                    r.folder
+                },
+                sql: r.sql,
+                view: r.view,
+                chart: r.chart,
+                user: true,
+            });
+        }
+        out
+    }
+
+    /// Runs a report; one with parameters asks for their values first (filled with the ones
+    /// given last time).
+    fn run(&mut self, report: Report, state: &AppState) {
+        let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
+            self.error = Some(t("Execution_NoConnection"));
+            return;
+        };
+        let dialect = session.dialect();
+        let names =
+            params::distinct_names(&params::find(&report.sql, Some(dialect.splitter_options())));
+        if !names.is_empty() {
+            let remembered = prefs::snapshot()
+                .report_params
+                .get(&report.name)
+                .cloned()
+                .unwrap_or_default();
+            self.prompt = Some((report.clone(), ParamPrompt::new(names, &remembered)));
+            self.selected = Some(report);
+            return;
+        }
+        let sql = report.sql.clone();
+        self.start(report, sql, REPORT_ROWS, state);
+    }
+
+    fn start(&mut self, report: Report, sql: String, rows: usize, state: &AppState) {
+        let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
+            self.error = Some(t("Execution_NoConnection"));
+            return;
+        };
+        if let Some(p) = self.pending.take() {
+            p.cancel();
+        }
+        self.error = None;
+        self.shown = None;
+        self.chart = None;
+        self.pending = Some(query::run(state, session, &sql, rows, "Reports_Running"));
+        self.ran_sql = Some(sql);
+        self.selected = Some(report);
+    }
+
+    /// The parameter values window; Run replaces the parameters and runs the report.
+    fn prompt_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        let Some((report, mut prompt)) = self.prompt.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut action = PromptAction::None;
+        egui::Window::new(tf("Reports_Parameters", &[&report.name]))
+            .id(Id::unique(("report_params", self.id)))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| action = prompt.show(ui, self.id));
+        match action {
+            PromptAction::Run => {
+                let dialect = self.session.as_ref().map(|s| s.dialect());
+                match prompt.render(dialect.as_deref()) {
+                    Err(name) => {
+                        state.notify_simple(
+                            gogosql_abstractions::NotificationSeverity::Warning,
+                            "Params_NotANumber",
+                            None,
+                            std::slice::from_ref(&name),
+                        );
+                        self.prompt = Some((report, prompt));
+                    }
+                    Ok(values) => {
+                        let options = dialect.as_ref().map(|d| d.splitter_options().clone());
+                        let found = params::find(&report.sql, options.as_ref());
+                        let sql = params::substitute(&report.sql, &found, &values);
+                        let remembered = prompt.remembered();
+                        let name = report.name.clone();
+                        prefs::update(|p| {
+                            p.report_params.insert(name, remembered);
+                        });
+                        self.start(report, sql, REPORT_ROWS, state);
+                    }
+                }
+            }
+            PromptAction::Cancel => {}
+            PromptAction::None if open => self.prompt = Some((report, prompt)),
+            PromptAction::None => {}
+        }
+    }
+
+    /// Opens the export wizard on the report's result (the SQL last run, parameters replaced).
+    fn export(&self, state: &mut AppState) {
+        let (Some(sql), Some(report)) = (&self.ran_sql, &self.selected) else {
+            return;
+        };
+        state.send(crate::commands::AppCommand::ExportWizard {
+            session: self.session.clone(),
+            sources: vec![gogosql_abstractions::ExportSource::Query {
+                sql: sql.clone(),
+                display_name: report.name.clone(),
+            }],
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(pending) = &self.pending else { return };
+        let Some(outcome) = pending.poll() else {
+            return;
+        };
+        self.pending = None;
+        let report = self.selected.clone();
+        match outcome
+            .map_err(|e| query::failure_text(&e))
+            .and_then(query::first_result_set)
+        {
+            Ok(Some(set)) => self.show_set(set, report.as_ref()),
+            Ok(None) => self.shown = Some(Shown::Text(t("Reports_NoRows"))),
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn show_set(&mut self, set: ResultSet, report: Option<&Report>) {
+        let view = report.map(|r| r.view.as_str()).unwrap_or("grid");
+        if view == "value" {
+            let value = set
+                .rows
+                .rows
+                .first()
+                .and_then(|r| r.first())
+                .map(crate::results::copy::display)
+                .unwrap_or_default();
+            self.shown = Some(Shown::Value(value));
+            return;
+        }
+        if view == "chart" {
+            let directive = report.and_then(|r| ChartDirective::parse(&r.chart));
+            self.chart = Some(match directive {
+                Some(d) => ChartState::from_directive(&d, &set.columns, &set.rows.rows),
+                None => ChartState::guess(&set.columns, &set.rows.rows),
+            });
+        }
+        let mut grid = ResultGrid::new(Id::unique(("report_grid", self.id)), set);
+        grid.editing_allowed = false;
+        grid.session_id = self.session.as_ref().map(|s| s.id());
+        self.shown = Some(Shown::Grid(Box::new(grid)));
+    }
+
+    fn editor_window(&mut self, ctx: &egui::Context) {
+        let Some(mut report) = self.editing.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut delete = false;
+        egui::Window::new(t("Reports_Edit"))
+            .id(Id::unique(("report_edit", self.id)))
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::Grid::new(("report_edit_grid", self.id))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label(t("Reports_Name"));
+                        ui.text_edit_singleline(&mut report.name);
+                        ui.end_row();
+                        ui.label(t("Reports_Folder"));
+                        ui.text_edit_singleline(&mut report.folder);
+                        ui.end_row();
+                        ui.label(t("Reports_View"));
+                        ui.horizontal(|ui| {
+                            for (v, k) in [
+                                ("grid", "Reports_ViewGrid"),
+                                ("chart", "Reports_ViewChart"),
+                                ("value", "Reports_ViewValue"),
+                            ] {
+                                if ui.selectable_label(report.view == v, t(k)).clicked() {
+                                    report.view = v.into();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        if report.view == "chart" {
+                            ui.label(t("Reports_Chart"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut report.chart)
+                                    .hint_text("bar x=month y=total"),
+                            );
+                            ui.end_row();
+                        }
+                    });
+                ui.label("SQL");
+                ui.add(
+                    egui::TextEdit::multiline(&mut report.sql)
+                        .code_editor()
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(widgets::AccentButton::new(t("Common_Save")))
+                        .clicked()
+                        && !report.name.trim().is_empty()
+                    {
+                        save = true;
+                    }
+                    if report.user && ui.button(t("Saved_Delete")).clicked() {
+                        delete = true;
+                    }
+                });
+            });
+        if save || delete {
+            let original = self
+                .selected
+                .as_ref()
+                .filter(|r| r.user)
+                .map(|r| r.name.clone());
+            prefs::update(|p| {
+                if let Some(name) = &original {
+                    p.reports.retain(|r| &r.name != name);
+                }
+                p.reports.retain(|r| r.name != report.name);
+                if save {
+                    p.reports.push(prefs::UserReport {
+                        name: report.name.trim().to_string(),
+                        folder: report.folder.clone(),
+                        sql: report.sql.clone(),
+                        view: report.view.clone(),
+                        chart: report.chart.clone(),
+                    });
+                }
+            });
+            if save {
+                report.user = true;
+                self.selected = Some(report);
+            } else {
+                self.selected = None;
+            }
+        } else if open {
+            self.editing = Some(report);
+        }
+    }
+}
+
+impl Document for ReportsDocument {
+    fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    fn title(&self) -> String {
+        t("Reports_Title")
+    }
+
+    fn icon(&self) -> &'static str {
+        egui_phosphor::regular::CHART_PIE_SLICE
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        self.session.clone()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        crate::workbench::prefs::ensure(state);
+        self.poll();
+        if self.pending.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        if self.session.as_ref().is_some_and(|s| !s.is_open()) {
+            self.session = None;
+        }
+        self.editor_window(ui.ctx());
+        self.prompt_window(ui.ctx(), state);
+        widgets::toolbar(ui, |ui| {
+            let label = match &self.session {
+                Some(s) => format!(
+                    "{}  {}",
+                    icons::DATABASE,
+                    crate::workspace::connection_name(s.descriptor())
+                ),
+                None => format!("{}  {}", icons::DISCONNECT, t("Editor_NoConnection")),
+            };
+            let mut chosen = None;
+            let named = egui::ComboBox::from_id_salt(("reports_session", self.id))
+                .selected_text(label)
+                .width(200.0)
+                .show_ui(ui, |ui| {
+                    for s in state.sessions() {
+                        if ui
+                            .selectable_label(
+                                false,
+                                crate::workspace::connection_name(s.descriptor()),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(s);
+                        }
+                    }
+                });
+            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+            if let Some(s) = chosen {
+                self.session = Some(s);
+                self.shown = None;
+            }
+            widgets::toolbar_separator(ui);
+            if ui
+                .add(IconButton::new(icons::PLUS, t("Reports_New")))
+                .clicked()
+            {
+                self.editing = Some(Report {
+                    name: String::new(),
+                    folder: String::new(),
+                    sql: String::new(),
+                    view: "grid".into(),
+                    chart: String::new(),
+                    user: true,
+                });
+            }
+            if let Some(report) = self.selected.clone() {
+                if ui
+                    .add(IconButton::new(icons::REFRESH, t("Metadata_Refresh")))
+                    .clicked()
+                {
+                    self.run(report.clone(), state);
+                }
+                if ui
+                    .add(IconButton::new(icons::EDIT, t("Reports_Edit")))
+                    .clicked()
+                {
+                    self.editing = Some(report.clone());
+                }
+                if ui
+                    .add_enabled(
+                        self.ran_sql.is_some() && self.pending.is_none(),
+                        IconButton::new(icons::EXPORT, t("Reports_Export")),
+                    )
+                    .clicked()
+                {
+                    self.export(state);
+                }
+                if ui
+                    .add(IconButton::new(
+                        icons::SQL_FILE,
+                        t("DataEditor_OpenInEditor"),
+                    ))
+                    .clicked()
+                {
+                    state.send(crate::commands::AppCommand::NewQuery(
+                        crate::commands::EditorRequest {
+                            session: self.session.clone(),
+                            sql: Some(report.sql.clone()),
+                            title: Some(report.name.clone()),
+                            run: false,
+                            path: None,
+                        },
+                    ));
+                }
+            }
+            widgets::toolbar_separator(ui);
+            if ui
+                .button(format!(
+                    "{}  {}",
+                    egui_phosphor::regular::SQUARES_FOUR,
+                    t("Dashboard_New")
+                ))
+                .clicked()
+            {
+                state.send(workbench::cmd(StudioCommand::NewDashboard));
+            }
+            ui.menu_button(t("Dashboard_Open"), |ui| {
+                let dir = super::dashboard::dashboards_dir(state.paths.user_data_dir());
+                let files: Vec<_> = std::fs::read_dir(&dir)
+                    .map(|d| {
+                        d.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if files.is_empty() {
+                    ui.label(t("Dashboard_None"));
+                }
+                for path in files {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    if ui.button(name).clicked() {
+                        state.send(workbench::cmd(StudioCommand::OpenDashboard(path.clone())));
+                        ui.close();
+                    }
+                }
+            });
+            if self.pending.is_some() {
+                widgets::indeterminate_bar(ui, 60.0, 4.0);
+            }
+        });
+        let reports = self.reports();
+        let mut run = None;
+        egui::Panel::left(Id::unique(("reports_list", self.id)))
+            .resizable(true)
+            .default_size(260.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface_alt)
+                    .inner_margin(egui::Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                widgets::search_field(ui, &mut self.filter, &t("Columns_Search"), 220.0);
+                let needle = self.filter.to_lowercase();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if reports.is_empty() {
+                        widgets::hint(ui, t("Reports_None"));
+                    }
+                    let mut folders: Vec<String> = Vec::new();
+                    for r in &reports {
+                        if !folders.contains(&r.folder) {
+                            folders.push(r.folder.clone());
+                        }
+                    }
+                    for folder in folders {
+                        egui::CollapsingHeader::new(
+                            RichText::new(&folder).family(crate::theme::semibold_family()),
+                        )
+                        .id_salt(("report_folder", self.id, folder.clone()))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for r in reports.iter().filter(|r| {
+                                r.folder == folder && r.name.to_lowercase().contains(&needle)
+                            }) {
+                                let selected = self
+                                    .selected
+                                    .as_ref()
+                                    .is_some_and(|s| s.name == r.name && s.folder == r.folder);
+                                let icon = match r.view.as_str() {
+                                    "chart" => egui_phosphor::regular::CHART_BAR,
+                                    "value" => egui_phosphor::regular::NUMBER_SQUARE_ONE,
+                                    _ => icons::TABLE,
+                                };
+                                if ui
+                                    .selectable_label(selected, format!("{icon}  {}", r.name))
+                                    .clicked()
+                                {
+                                    run = Some(r.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(r) = run {
+            self.run(r, state);
+        }
+        let mut export = false;
+        let mut load_more = None;
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if let Some(e) = &self.error {
+                ui.colored_label(p.danger, format!("{}  {e}", icons::ERROR));
+            }
+            match &mut self.shown {
+                None if self.pending.is_some() => widgets::placeholder(ui, t("Metadata_Loading")),
+                None => widgets::placeholder(ui, t("Reports_Pick")),
+                Some(Shown::Text(text)) => widgets::placeholder(ui, text.clone()),
+                Some(Shown::Value(v)) => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(40.0);
+                        ui.label(RichText::new(v.as_str()).size(48.0).color(p.accent));
+                    });
+                }
+                Some(Shown::Grid(grid)) => {
+                    if let Some(chart_state) = &mut self.chart {
+                        let (columns, rows) = gogosql_abstractions::project_shown(
+                            &grid.result.columns,
+                            &grid.result.rows.rows,
+                        );
+                        egui::Panel::top(Id::unique(("report_chart", self.id)))
+                            .resizable(true)
+                            .default_size(300.0)
+                            .show(ui, |ui| {
+                                chart::show(ui, chart_state, &columns, &rows);
+                            });
+                    }
+                    for event in grid.show(ui, state) {
+                        match event {
+                            GridEvent::Export => export = true,
+                            GridEvent::LoadMore(limit) => load_more = Some(limit),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+        if export {
+            self.export(state);
+        }
+        if let (Some(limit), Some(report), Some(sql)) =
+            (load_more, self.selected.clone(), self.ran_sql.clone())
+        {
+            let rows = if limit == 0 { usize::MAX / 2 } else { limit };
+            self.start(report, sql, rows, state);
+        }
+    }
+
+    fn on_close(&mut self, _state: &mut AppState) {
+        self.prompt = None;
+        if let Some(p) = &self.pending {
+            p.cancel();
+        }
+    }
+
+    fn status(&self) -> DocumentStatus {
+        DocumentStatus::default()
+    }
+
+    fn on_session_closed(&mut self, session_id: uuid::Uuid) {
+        if self.session.as_ref().is_some_and(|s| s.id() == session_id) {
+            self.session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_engine_family_has_health_reports() {
+        for e in [
+            Engine::PostgreSql,
+            Engine::SqlServer,
+            Engine::MySql,
+            Engine::Oracle,
+            Engine::Sqlite,
+            Engine::DuckDb,
+        ] {
+            assert!(!health_reports(e).is_empty());
+        }
+        assert!(
+            health_reports(Engine::SqlServer)
+                .iter()
+                .any(|r| r.folder == "Query Store")
+        );
+    }
+}

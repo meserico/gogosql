@@ -1,0 +1,80 @@
+# Architecture
+
+GoGoSql is a Rust workspace (edition 2024): a desktop app built on eframe/egui with egui_dock,
+over a set of crates that know nothing about the interface. This page describes how the pieces
+fit and the rules the code keeps. The interface crate has its own map in
+[crates/gogosql-ui/ARCHITECTURE.md](../../crates/gogosql-ui/ARCHITECTURE.md).
+
+## Crates
+
+Dependencies go downward: a crate uses only those listed above it.
+
+| Crate | Role |
+|---|---|
+| `gogosql-abstractions` | Plain data and small traits shared by every crate: values, results, metadata nodes, table definitions, errors (`GgsError`, codes `GGS-xxx-nnnn`), cancellation, task context, transfer types, history entries, settings |
+| `gogosql-sql` | SQL without a server: the `Dialect` trait, tokenizer, splitter, classifier, formatter, completion scope, name resolution, DDL generation, the MCP statement guard |
+| `gogosql-core` | Event bus, notifications, background tasks, error reporter, app paths, logging |
+| `gogosql-persistence` | JSON stores and the secret store (system keychain) |
+| `gogosql-localization` | The strings, in English, Italian, Spanish, French and German (`resources/*.json`, embedded at compile time) |
+| `gogosql-tunnel` | SSH local forwards and SOCKS5 proxies in front of a connection |
+| `gogosql-data` | `DriverConnection`, `DatabaseProvider`, catalogue reader, object scripter, plan reader, sessions, connection manager, grid writer, debugger, the guarded MCP executor |
+| `providers/*` | One engine each (SQLite, PostgreSQL, SQL Server, MySQL/MariaDB, Oracle, DuckDB, ODBC); each exports `provider() -> Arc<dyn DatabaseProvider>` |
+| `gogosql-providers` | The registry of every engine |
+| `gogosql-transfer` | File formats and the import/export and copy services |
+| `gogosql-plugins` | The WebAssembly plugin host ([plugin API](plugin-api.md)) |
+| `gogosql-ui` | The interface |
+| `gogosql-app` | The `gogosql` executable: the window, or the MCP server with `--mcp-stdio` |
+| `gogosql-it` | Integration tests against real servers (`scripts/integration-tests.py`) |
+| `vendor/*` | Patched copies of `egui_dock` and `tiberius` |
+
+## Design patterns
+
+The code uses the Gang-of-Four patterns, as shown in the Rust catalogue at
+<https://refactoring.guru/design-patterns/rust>, where they fit, and names each one in a doc
+comment where it is used. Where they are used today:
+
+| Pattern | Where |
+|---|---|
+| Abstract Factory | one `DatabaseProvider` per engine (`gogosql-data`) |
+| Template Method | object editors, wizards, the history store |
+| Adapter | engine drivers, the secret store, the interface's stores |
+| Strategy | export formats, query parameters, ER layouts |
+| Builder | the query builder, charts |
+| Observer / Mediator | the event bus (`gogosql-core`), sessions, settings |
+| Command | every user action is an `AppCommand`; SQL applied from admin tools |
+| State | open documents, sessions |
+| Chain of Responsibility | translating driver errors into `GgsError` |
+| Decorator | connection setup (startup SQL, keep-alive) |
+| Proxy | the guarded MCP executor, plugin panels, SSH tunnels |
+| Memento | the dock layout, document snapshots, undo of grid edits |
+| Facade | `AppState`, the persistence crate |
+| Singleton | localization, fonts, preferences |
+
+## Rules the code keeps
+
+- **Colours come only from `crates/gogosql-ui/src/theme.rs`**, export and print palettes
+  included: no literal hex or RGB values anywhere else.
+- **Speed and memory first.** Stream instead of buffering; no needless clones or allocations in
+  per-frame code.
+- **Animations go through `crates/gogosql-ui/src/motion.rs`**: it owns the durations (`Speed`
+  tokens, 100 to 180 ms), the ease-out curve and the "Reduce motion" switch (stored as egui's
+  `animation_time`, so egui's own widgets honour it). It sits on egui's animation manager, which
+  repaints only while a value moves; window chrome, grids and editors carry no animation.
+- **Nothing blocks the interface.** Queries, catalogue reads, connections and scripts run as
+  background tasks, polled once per frame.
+- **Every visible string is localized**, with each new key added to all five resource files.
+- **Every widget has an accessible name**; a test walks the interface to check it.
+- **Documents and comments describe behaviour** and never name other SQL tools; a test fails if
+  one does.
+- **Errors carry a stable code** (`GGS-xxx-nnnn`) and a localization key.
+- No `todo!()`, `unimplemented!()` or panics on user input. No `unsafe` unless a driver needs it.
+- Comments explain *why*. Doc comments are in English.
+
+## Building and testing
+
+See the [README](../../README.md) for the commands. In short: `cargo test --workspace` runs the
+unit tests and the headless interface tests; `scripts/integration-tests.py` runs the engine tests
+against servers in containers (ODBC through the PostgreSQL ODBC driver, run inside a runner
+container so the host needs no driver); `gogosql-cmd.py check` runs formatting, clippy and tests as before
+a release. DuckDB is linked against the official prebuilt library, never compiled. On machines
+with little memory keep `CARGO_BUILD_JOBS=4`.

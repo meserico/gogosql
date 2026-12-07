@@ -1,0 +1,1771 @@
+//! The SQL editor's workbench features (parity plan phase 2): script parameters with a values
+//! window, run options (stop on error, commit every N), result titles / chart comments /
+//! `/*csv*/` hints, run in a new tab, the current statement underlined, error diagnostics,
+//! templates and saved-query keywords, hover cards and Ctrl+click, `*` expansion and JOIN
+//! suggestions from foreign keys, the database/schema selector, SQLCMD mode, a dedicated
+//! connection, the outline and saved-queries side panel, client statistics and EXPLAIN with
+//! options.
+
+use super::SqlEditorDocument;
+use crate::commands::{AppCommand, ExecuteScope};
+use crate::editor::decorations::Diagnostic;
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::results::statistics::RunStatistics;
+use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
+use crate::theme::Palette;
+use crate::widgets::{self, IconButton};
+use crate::workbench::{self, EditorOp, Engine, prefs, shared, templates};
+use egui::{RichText, Ui};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, GgsResult, MetadataNode, MetadataNodeKind,
+    NotificationSeverity, PlanOptions, StatementInfo, StatementResult, TableDefinition,
+};
+use gogosql_data::Session;
+use gogosql_sql::params::{self, ParameterKind, ParameterValue};
+use gogosql_sql::{Dialect, directives, sqlcmd};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SideTab {
+    #[default]
+    Outline,
+    Saved,
+}
+
+/// The values window shown before a run with parameters.
+pub(super) struct ParamsPrompt {
+    scope: ExecuteScope,
+    values: Vec<(String, String, ParameterKind)>,
+    focus: bool,
+}
+
+/// The database / schema selector (Ctrl+9 / Ctrl+0).
+pub(super) struct Picker {
+    schema: bool,
+    pending: Option<Pending<Vec<String>>>,
+    items: Vec<String>,
+    filter: String,
+    error: Option<String>,
+}
+
+/// A "Load more" reading from a server-side cursor: (tab, limit asked, session, rows).
+type CursorFetch = (
+    u64,
+    usize,
+    Arc<Session>,
+    Pending<Option<gogosql_data::CursorBatch>>,
+);
+
+#[derive(Default)]
+pub(super) struct Studio {
+    pub sqlcmd: bool,
+    pub side: bool,
+    side_tab: SideTab,
+    params: Option<ParamsPrompt>,
+    /// Values the user confirmed; the next run of the scope uses them.
+    pub(super) approved: Option<HashMap<String, String>>,
+    /// The run keeps the tabs already there (run in a new tab).
+    pub keep_results: bool,
+    stats: Option<RunStatistics>,
+    history: Vec<RunStatistics>,
+    hover_word: String,
+    hover_cache: HashMap<String, Option<String>>,
+    hover_pending: Option<(String, Pending<Option<String>>)>,
+    ctrl_click: Option<Pending<Option<MetadataNode>>>,
+    expand: Option<Pending<Option<(usize, usize, String)>>>,
+    joins: Option<Pending<Vec<String>>>,
+    join_items: Option<Vec<String>>,
+    picker: Option<Picker>,
+    use_pending: Option<Pending<Vec<StatementResult>>>,
+    load_more: Option<(u64, Pending<Vec<StatementResult>>)>,
+    /// A "Load more" reading from a server-side cursor: (tab, limit asked, session, rows).
+    cursor_more: Option<CursorFetch>,
+    dedicated: Option<Pending<Arc<Session>>>,
+    pub owns_session: bool,
+    saved: Option<Vec<PathBuf>>,
+    save_name: String,
+    pub diagnostics: Vec<Diagnostic>,
+    pub explain_options: Option<PlanOptions>,
+    /// Unknown tables and columns found in the text (warnings).
+    pub(super) unknown: Vec<Diagnostic>,
+    /// When the text (or the session) last changed without the names being checked since.
+    pub(super) unknown_due: Option<std::time::Instant>,
+    unknown_pending: Option<Pending<Vec<gogosql_data::completion::UnknownName>>>,
+}
+
+impl Studio {
+    /// A fresh state whose names are checked once the editor is first drawn.
+    pub(super) fn checking_names() -> Self {
+        Self {
+            unknown_due: Some(std::time::Instant::now()),
+            ..Default::default()
+        }
+    }
+}
+
+/// How long typing must pause before the names are checked against the catalogue.
+pub const UNKNOWN_NAMES_IDLE: std::time::Duration = std::time::Duration::from_millis(700);
+
+/// The warnings for the names the catalogue does not know.
+pub fn unknown_diagnostics(found: &[gogosql_data::completion::UnknownName]) -> Vec<Diagnostic> {
+    use gogosql_data::completion::UnknownKind;
+    found
+        .iter()
+        .map(|u| Diagnostic {
+            start: u.start,
+            end: u.end,
+            message: match u.kind {
+                UnknownKind::Table => tf("Editor_UnknownTable", &[&u.name]),
+                UnknownKind::Column => tf(
+                    "Editor_UnknownColumn",
+                    &[&u.name, &u.table.clone().unwrap_or_default()],
+                ),
+            },
+            error: false,
+        })
+        .collect()
+}
+
+/// The tables a statement reads and their aliases, as (schema, name, alias).
+fn sources(text: &str, caret: usize) -> Vec<(Option<String>, String, String)> {
+    gogosql_sql::completion::read_sources(text, caret)
+        .into_iter()
+        .map(|s| (s.schema_name, s.name, s.alias))
+        .collect()
+}
+
+/// The catalogue node of a table named in SQL (exact name, schema when given).
+fn find_table(
+    session: &Session,
+    schema: Option<&str>,
+    name: &str,
+) -> GgsResult<Option<MetadataNode>> {
+    let found = session.find_objects(name, 20)?.unwrap_or_default();
+    Ok(found
+        .into_iter()
+        .map(|(n, _)| n)
+        .filter(|n| {
+            matches!(
+                n.kind,
+                MetadataNodeKind::Table
+                    | MetadataNodeKind::View
+                    | MetadataNodeKind::MaterializedView
+            )
+        })
+        .filter(|n| n.name.eq_ignore_ascii_case(name))
+        .find(|n| {
+            schema.is_none_or(|s| {
+                n.schema_name
+                    .as_deref()
+                    .is_some_and(|x| x.eq_ignore_ascii_case(s))
+            })
+        }))
+}
+
+fn definition(
+    session: &Session,
+    schema: Option<&str>,
+    name: &str,
+) -> GgsResult<Option<(MetadataNode, TableDefinition)>> {
+    let Some(node) = find_table(session, schema, name)? else {
+        return Ok(None);
+    };
+    Ok(session.table_definition(&node)?.map(|d| (node, d)))
+}
+
+/// The card shown when the pointer rests on an identifier.
+fn hover_card(session: &Session, word: &str) -> GgsResult<Option<String>> {
+    let (schema, name) = match word.rsplit_once('.') {
+        Some((s, n)) => (
+            Some(s.trim_matches('"').to_string()),
+            n.trim_matches('"').to_string(),
+        ),
+        None => (None, word.trim_matches('"').to_string()),
+    };
+    if let Some((node, def)) = definition(session, schema.as_deref(), &name)? {
+        let mut out = format!(
+            "{} {}\n",
+            match node.kind {
+                MetadataNodeKind::View | MetadataNodeKind::MaterializedView => "VIEW",
+                _ => "TABLE",
+            },
+            node.qualified_name.clone().unwrap_or(node.name.clone())
+        );
+        for c in def.columns.iter().take(14) {
+            out.push_str(&format!(
+                "  {}{}  {}{}\n",
+                if c.is_primary_key { "🔑 " } else { "" },
+                c.name,
+                c.type_name,
+                if c.is_nullable { "" } else { " NOT NULL" }
+            ));
+        }
+        if def.columns.len() > 14 {
+            out.push_str(&format!("  … +{}\n", def.columns.len() - 14));
+        }
+        for fk in def.foreign_keys.iter().take(4) {
+            out.push_str(&format!(
+                "  → {} ({})\n",
+                fk.referenced_table,
+                fk.columns.join(", ")
+            ));
+        }
+        return Ok(Some(out.trim_end().to_string()));
+    }
+    let found = session.find_objects(&name, 10)?.unwrap_or_default();
+    Ok(found
+        .into_iter()
+        .find(|(n, _)| n.name.eq_ignore_ascii_case(&name))
+        .map(|(n, path)| {
+            format!(
+                "{:?} {}\n{}",
+                n.kind,
+                n.qualified_name.clone().unwrap_or(n.name.clone()),
+                path.join(" › ")
+            )
+        }))
+}
+
+/// The `*` of the statement around the caret replaced by its columns: (start, end, columns).
+fn expand_star(
+    session: &Session,
+    text: &str,
+    caret: usize,
+    statement: &StatementInfo,
+) -> GgsResult<Option<(usize, usize, String)>> {
+    let dialect = session.dialect();
+    let tokens =
+        gogosql_sql::tokenizer::tokenize(&statement.text, Some(dialect.splitter_options()));
+    let mut previous = "";
+    let mut star = None;
+    for token in tokens.iter().filter(|t| t.is_significant()) {
+        if token.text == "*"
+            && (previous.eq_ignore_ascii_case("SELECT")
+                || previous == ","
+                || previous.eq_ignore_ascii_case("DISTINCT"))
+        {
+            star = Some(statement.start_offset + token.start);
+            break;
+        }
+        if token.text.eq_ignore_ascii_case("FROM") {
+            break;
+        }
+        previous = token.text;
+    }
+    let Some(at) = star else { return Ok(None) };
+    let tables = sources(text, caret);
+    let qualify = tables.len() > 1;
+    let mut columns = Vec::new();
+    for (schema, name, alias) in &tables {
+        if let Some((_, def)) = definition(session, schema.as_deref(), name)? {
+            for c in &def.columns {
+                let col = dialect.quote_identifier(&c.name);
+                columns.push(if qualify {
+                    let a = if alias.is_empty() {
+                        name.clone()
+                    } else {
+                        alias.clone()
+                    };
+                    format!("{a}.{col}")
+                } else {
+                    col
+                });
+            }
+        }
+    }
+    if columns.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some((at, at + 1, columns.join(",\n       "))))
+}
+
+/// JOIN clauses the foreign keys of the statement's tables suggest.
+fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<String>> {
+    let dialect = session.dialect();
+    let tables = sources(text, caret);
+    let present: Vec<String> = tables.iter().map(|(_, n, _)| n.to_lowercase()).collect();
+    let mut out = Vec::new();
+    for (schema, name, alias) in &tables {
+        let Some((_, def)) = definition(session, schema.as_deref(), name)? else {
+            continue;
+        };
+        let from = if alias.is_empty() {
+            name.clone()
+        } else {
+            alias.clone()
+        };
+        for fk in &def.foreign_keys {
+            let target = fk.referenced_table.clone();
+            let short: String = target
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .take(3)
+                .collect::<String>()
+                .to_lowercase();
+            let short = if present.contains(&short) || short.is_empty() {
+                format!("{short}1")
+            } else {
+                short
+            };
+            let on: Vec<String> = fk
+                .columns
+                .iter()
+                .zip(&fk.referenced_columns)
+                .map(|(c, r)| {
+                    format!(
+                        "{short}.{} = {from}.{}",
+                        dialect.quote_identifier(r),
+                        dialect.quote_identifier(c)
+                    )
+                })
+                .collect();
+            let table = dialect.qualified_name(
+                fk.referenced_schema.as_deref().filter(|s| !s.is_empty()),
+                &target,
+            );
+            let line = format!("JOIN {table} {short} ON {}", on.join(" AND "));
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The databases or schemas the selector offers.
+fn list_targets(session: &Session, schema: bool) -> GgsResult<Vec<String>> {
+    let wanted = if schema {
+        MetadataNodeKind::Schema
+    } else {
+        MetadataNodeKind::Database
+    };
+    let mut out = Vec::new();
+    let mut frontier = session.roots()?;
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for node in frontier {
+            if node.kind == wanted {
+                if !out.contains(&node.name) {
+                    out.push(node.name.clone());
+                }
+            } else if node.has_children
+                && matches!(
+                    node.kind,
+                    MetadataNodeKind::Folder | MetadataNodeKind::Database
+                )
+            {
+                let key = node
+                    .display_name_key
+                    .clone()
+                    .unwrap_or_default()
+                    .to_lowercase();
+                if node.kind == MetadataNodeKind::Database
+                    || key.contains("schema")
+                    || key.contains("database")
+                {
+                    next.extend(session.children(&node).unwrap_or_default());
+                }
+            }
+        }
+        if next.is_empty() || !out.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    Ok(out)
+}
+
+/// The statement that switches the session's database or schema, by engine.
+pub fn use_statement(
+    engine: Engine,
+    dialect: &dyn Dialect,
+    name: &str,
+    schema: bool,
+) -> Option<String> {
+    let q = dialect.quote_identifier(name);
+    match (engine, schema) {
+        (Engine::SqlServer, false) | (Engine::MySql, _) | (Engine::DuckDb, _) => {
+            Some(format!("USE {q}"))
+        }
+        (Engine::PostgreSql, true) => Some(format!("SET search_path TO {q}")),
+        (Engine::Oracle, true) => Some(format!("ALTER SESSION SET CURRENT_SCHEMA = {q}")),
+        _ => None,
+    }
+}
+
+fn spawn<T: Send + 'static>(
+    state: &AppState,
+    session: &Arc<Session>,
+    key: &'static str,
+    work: impl FnOnce(&Session) -> GgsResult<T> + Send + 'static,
+) -> Pending<T> {
+    let worker = session.clone();
+    let descriptor = BackgroundTaskDescriptor::new(key)
+        .category(BackgroundTaskCategory::Metadata)
+        .owner(session.id().to_string());
+    state.spawn(descriptor, move |_, _| work(&worker))
+}
+
+/// Every `.sql` file under `dir` (four folders deep at most), sorted.
+pub fn list_sql_files(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    fn walk(dir: &std::path::Path, out: &mut Vec<PathBuf>, depth: usize) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() && depth < 4 {
+                walk(&p, out, depth + 1);
+            } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sql")) {
+                out.push(p);
+            }
+        }
+    }
+    walk(dir, &mut out, 0);
+    out
+}
+
+impl SqlEditorDocument {
+    /// A SQL editor with its own connection to `session`'s server.
+    pub fn dedicated(id: super::DocumentId, session: Arc<Session>, state: &mut AppState) -> Self {
+        let name = crate::workspace::connection_name(session.descriptor());
+        let mut doc = Self::new(
+            id,
+            super::TitleSource::Custom(tf("Editor_DedicatedTitle", &[&name])),
+            String::new(),
+            None,
+        );
+        let connections = state.connections.clone();
+        let descriptor = session.descriptor().clone();
+        let task = BackgroundTaskDescriptor::new("Editor_DedicatedConnecting")
+            .category(BackgroundTaskCategory::Connection)
+            .args(&[&name]);
+        doc.studio.dedicated = Some(state.spawn(task, move |_, cancel| {
+            connections.connect(&descriptor, cancel)
+        }));
+        doc
+    }
+
+    /// Runs an editor operation from a menu or a shortcut.
+    pub fn workbench_op(&mut self, op: EditorOp, state: &mut AppState) {
+        match op {
+            EditorOp::InsertUuid => self.editor.insert(&uuid::Uuid::new_v4().to_string()),
+            EditorOp::DuplicateLine => self.editor.duplicate_line(),
+            EditorOp::InsertText(text) => self.editor.insert(&text),
+            EditorOp::RunInNewTab => {
+                self.studio.keep_results = true;
+                self.execute(ExecuteScope::Default, false, state);
+            }
+            EditorOp::ExplainWith(options) => {
+                self.studio.explain_options = Some(options);
+                self.explain(state);
+            }
+            EditorOp::ToggleSqlcmd => {
+                self.studio.sqlcmd = !self.studio.sqlcmd;
+                state.notify_simple(
+                    NotificationSeverity::Information,
+                    if self.studio.sqlcmd {
+                        "Editor_SqlcmdOn"
+                    } else {
+                        "Editor_SqlcmdOff"
+                    },
+                    None,
+                    &[],
+                );
+            }
+            EditorOp::PickDatabase | EditorOp::PickSchema => {
+                let schema = op == EditorOp::PickSchema;
+                let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
+                    state.notify_simple(
+                        NotificationSeverity::Warning,
+                        "Execution_NoConnection",
+                        None,
+                        &[],
+                    );
+                    return;
+                };
+                let pending = spawn(state, &session, "Editor_ReadingTargets", move |s| {
+                    list_targets(s, schema)
+                });
+                self.studio.picker = Some(Picker {
+                    schema,
+                    pending: Some(pending),
+                    items: Vec::new(),
+                    filter: String::new(),
+                    error: None,
+                });
+            }
+            EditorOp::ManageVariables => {
+                // The window with every parameter of the script, values remembered.
+                let names = self.parameter_names(ExecuteScope::Script, state);
+                if names.is_empty() {
+                    state.notify_simple(
+                        NotificationSeverity::Information,
+                        "Params_None",
+                        None,
+                        &[],
+                    );
+                } else {
+                    self.open_params(ExecuteScope::Script, names, false);
+                }
+            }
+            EditorOp::ToggleSidePanel => self.studio.side = !self.studio.side,
+            EditorOp::ShowStatistics => {
+                if self.studio.history.is_empty() {
+                    state.notify_simple(
+                        NotificationSeverity::Information,
+                        "Stats_NoRuns",
+                        None,
+                        &[],
+                    );
+                } else {
+                    self.results.push_statistics(self.studio.history.clone());
+                }
+            }
+            EditorOp::ExpandStar | EditorOp::SuggestJoins => {
+                let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
+                    state.notify_simple(
+                        NotificationSeverity::Warning,
+                        "Execution_NoConnection",
+                        None,
+                        &[],
+                    );
+                    return;
+                };
+                let text = self.editor.text().to_string();
+                let caret = self.editor.caret_byte();
+                let all = session.dialect().split(&text);
+                let Some(statement) = crate::editor::text_ops::statement_at(&all, caret).cloned()
+                else {
+                    return;
+                };
+                if op == EditorOp::ExpandStar {
+                    self.studio.expand =
+                        Some(spawn(state, &session, "Editor_ExpandingStar", move |s| {
+                            expand_star(s, &text, caret, &statement)
+                        }));
+                } else {
+                    self.studio.joins =
+                        Some(spawn(state, &session, "Editor_SuggestingJoins", move |s| {
+                            suggest_joins(s, &text, caret)
+                        }));
+                }
+            }
+        }
+    }
+
+    // ---- running ----------------------------------------------------------------------------
+
+    fn parameter_names(&self, scope: ExecuteScope, state: &AppState) -> Vec<String> {
+        let Some(dialect) = self.dialect(state) else {
+            return Vec::new();
+        };
+        let statements = self.statements_for(scope, dialect.as_ref());
+        let mut names = Vec::new();
+        for s in &statements {
+            for n in
+                params::distinct_names(&params::find(&s.text, Some(dialect.splitter_options())))
+            {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        names
+    }
+
+    fn open_params(&mut self, scope: ExecuteScope, names: Vec<String>, _run: bool) {
+        let remembered = prefs::snapshot().variables;
+        let values = names
+            .into_iter()
+            .map(|n| {
+                let r = remembered.get(&n).cloned().unwrap_or_default();
+                let kind = match r.kind.as_str() {
+                    "number" => ParameterKind::Number,
+                    "raw" => ParameterKind::Raw,
+                    "null" => ParameterKind::Null,
+                    _ => ParameterKind::Text,
+                };
+                (n, r.text, kind)
+            })
+            .collect();
+        self.studio.params = Some(ParamsPrompt {
+            scope,
+            values,
+            focus: true,
+        });
+    }
+
+    /// The statements to run: SQLCMD expanded, parameters replaced. `None` when the run waits
+    /// for the values window or cannot start.
+    pub(super) fn prepare_run(
+        &mut self,
+        scope: ExecuteScope,
+        statements: Vec<StatementInfo>,
+        dialect: &dyn Dialect,
+        state: &mut AppState,
+    ) -> Option<(Vec<StatementInfo>, bool)> {
+        let snapshot = prefs::snapshot();
+        let mut stop_on_error = snapshot.stop_on_error;
+        let mut statements = statements;
+        if self.studio.sqlcmd {
+            let source = statements
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\nGO\n");
+            let base = self
+                .path
+                .as_ref()
+                .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+            match sqlcmd::expand(&source, base.as_deref(), &|p| std::fs::read_to_string(p)) {
+                Ok(script) => {
+                    stop_on_error = script.stop_on_error;
+                    statements = dialect.split(&script.text);
+                }
+                Err(e) => {
+                    state.add_message(t("Editor_Sqlcmd"), e.to_string(), true);
+                    state.notify_simple(
+                        NotificationSeverity::Error,
+                        "Editor_SqlcmdFailed",
+                        None,
+                        &[],
+                    );
+                    return None;
+                }
+            }
+        }
+        let options = dialect.splitter_options().clone();
+        let found: Vec<Vec<params::Parameter>> = statements
+            .iter()
+            .map(|s| params::find(&s.text, Some(&options)))
+            .collect();
+        if found.iter().any(|f| !f.is_empty()) {
+            let Some(values) = self.studio.approved.take() else {
+                let mut names = Vec::new();
+                for f in &found {
+                    for n in params::distinct_names(f) {
+                        if !names.contains(&n) {
+                            names.push(n);
+                        }
+                    }
+                }
+                self.open_params(scope, names, true);
+                return None;
+            };
+            for (s, f) in statements.iter_mut().zip(&found) {
+                if !f.is_empty() {
+                    s.text = params::substitute(&s.text, f, &values);
+                    s.length = s.text.len();
+                }
+            }
+        }
+        Some((statements, stop_on_error))
+    }
+
+    /// The values window; Run writes the values and starts the run again.
+    pub(super) fn params_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        let Some(mut prompt) = self.studio.params.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut run = false;
+        let mut cancelled = false;
+        let p = Palette::of(ctx);
+        egui::Window::new(t("Params_Title"))
+            .id(egui::Id::unique(("params", self.id)))
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(t("Params_Hint")).size(12.0).color(p.muted));
+                egui::Grid::new(("params_grid", self.id))
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        for (i, (name, text, kind)) in prompt.values.iter_mut().enumerate() {
+                            ui.label(RichText::new(name.as_str()).monospace());
+                            let r = ui.add_enabled(
+                                *kind != ParameterKind::Null,
+                                egui::TextEdit::singleline(text).desired_width(200.0),
+                            );
+                            if i == 0 && std::mem::take(&mut prompt.focus) {
+                                r.request_focus();
+                            }
+                            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                run = true;
+                            }
+                            let named = egui::ComboBox::from_id_salt(("pkind", self.id, i))
+                                .width(80.0)
+                                .selected_text(kind_label(kind))
+                                .show_ui(ui, |ui| {
+                                    for k in [
+                                        ParameterKind::Text,
+                                        ParameterKind::Number,
+                                        ParameterKind::Raw,
+                                        ParameterKind::Null,
+                                    ] {
+                                        let label = kind_label(&k);
+                                        ui.selectable_value(kind, k, label);
+                                    }
+                                });
+                            crate::widgets::name_combo(&named.response, &t("A11y_ParamKind"));
+                            ui.end_row();
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(widgets::AccentButton::new(t("Params_Run")).icon(icons::PLAY))
+                        .clicked()
+                    {
+                        run = true;
+                    }
+                    if ui.button(t("Common_Cancel")).clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if run {
+            let dialect = self.dialect(state);
+            let mut values = HashMap::new();
+            let mut bad = None;
+            for (name, text, kind) in &prompt.values {
+                let value = ParameterValue {
+                    text: text.clone(),
+                    kind: kind.clone(),
+                };
+                let escape = |s: &str| match &dialect {
+                    Some(d) => d.escape_literal(s),
+                    None => format!("'{}'", s.replace('\'', "''")),
+                };
+                match value.render(&escape) {
+                    Ok(sql) => {
+                        values.insert(name.clone(), sql);
+                    }
+                    Err(_) => bad = Some(name.clone()),
+                }
+            }
+            if let Some(name) = bad {
+                state.notify_simple(
+                    NotificationSeverity::Warning,
+                    "Params_NotANumber",
+                    None,
+                    std::slice::from_ref(&name),
+                );
+                self.studio.params = Some(prompt);
+                return;
+            }
+            prefs::update(|p| {
+                for (name, text, kind) in &prompt.values {
+                    p.variables.insert(
+                        name.clone(),
+                        prefs::RememberedValue {
+                            text: text.clone(),
+                            kind: match kind {
+                                ParameterKind::Number => "number",
+                                ParameterKind::Raw => "raw",
+                                ParameterKind::Null => "null",
+                                ParameterKind::Text => "text",
+                            }
+                            .into(),
+                        },
+                    );
+                }
+            });
+            self.studio.approved = Some(values);
+            self.execute(prompt.scope, true, state);
+            self.studio.approved = None;
+        } else if open && !cancelled {
+            self.studio.params = Some(prompt);
+        }
+    }
+
+    /// A statement outcome arrives: statistics, diagnostics, titles, charts and format hints.
+    pub(super) fn push_result(
+        &mut self,
+        source: uuid::Uuid,
+        result: StatementResult,
+        state: &AppState,
+    ) {
+        if let Some(stats) = &mut self.studio.stats {
+            stats.add(&result);
+        }
+        let statement = result.statement().clone();
+        let buffer = self.editor.text().to_string();
+        let in_buffer = buffer.get(statement.start_offset..).is_some_and(|rest| {
+            rest.trim_start().starts_with(
+                statement
+                    .text
+                    .trim_start()
+                    .get(..statement.text.trim_start().len().min(20))
+                    .unwrap_or(""),
+            )
+        });
+        if let StatementResult::Error { error, .. } = &result
+            && in_buffer
+        {
+            // The engine's position when it gave one, the whole statement otherwise.
+            let (start, end) = crate::editor::decorations::error_span(
+                &buffer,
+                (
+                    statement.start_offset,
+                    statement.start_offset + statement.length,
+                ),
+                error.statement_offset,
+            );
+            self.studio.diagnostics.push(Diagnostic {
+                start,
+                end,
+                message: crate::results::cards::error_text(error),
+                error: true,
+            });
+        }
+        let (title, chart) = if in_buffer {
+            (
+                directives::title(&buffer, &statement),
+                directives::chart(&buffer, &statement),
+            )
+        } else {
+            (None, None)
+        };
+        let dialect = self.dialect(state);
+        let options = dialect.as_ref().map(|d| d.splitter_options().clone());
+        let text = match (
+            &result,
+            directives::format_hint(&statement.text, options.as_ref()),
+        ) {
+            (StatementResult::ResultSet(set), Some(hint)) => {
+                Some(crate::results::text_formats::by_hint(
+                    hint,
+                    &set.columns,
+                    &set.rows.rows,
+                    set.identity.table_name.as_deref().unwrap_or("result"),
+                    dialect.as_deref(),
+                ))
+            }
+            _ => None,
+        };
+        self.results
+            .push_decorated(Some(source), result, title, text, chart);
+    }
+
+    /// A run starts: statistics, diagnostics and the kept tabs.
+    pub(super) fn begin_run(&mut self) {
+        self.studio.stats = Some(RunStatistics::new());
+        self.studio.diagnostics.clear();
+        if std::mem::take(&mut self.studio.keep_results) {
+            for tab in &mut self.results.tabs {
+                tab.pinned = true;
+            }
+        }
+    }
+
+    pub(super) fn end_run(&mut self, elapsed: std::time::Duration) {
+        if let Some(mut stats) = self.studio.stats.take() {
+            stats.elapsed = elapsed;
+            self.studio.history.push(stats);
+            if self.studio.history.len() > 10 {
+                self.studio.history.remove(0);
+            }
+        }
+    }
+
+    /// "Load more" / "Load all": the next rows from the result's server-side cursor when the
+    /// session still holds it open; otherwise (an engine without cursors, or a cursor closed by
+    /// another run, a write or the end of a transaction) the statement runs again with a larger
+    /// limit, and the user is told so.
+    pub(super) fn load_more(
+        &mut self,
+        tab: u64,
+        limit: usize,
+        session: Arc<Session>,
+        state: &mut AppState,
+    ) {
+        let title = self.title_text();
+        let Some(grid) = self.results.grid_mut(tab) else {
+            return;
+        };
+        if let Some(cursor) = grid.result.rows.cursor {
+            if session.has_cursor(cursor) {
+                let read = grid.result.rows.rows.len();
+                let wanted = if limit == 0 {
+                    0
+                } else {
+                    limit.saturating_sub(read).max(1)
+                };
+                let descriptor =
+                    gogosql_abstractions::BackgroundTaskDescriptor::new("Grid_LoadingMore")
+                        .category(gogosql_abstractions::BackgroundTaskCategory::Query)
+                        .owner(session.id().to_string())
+                        .args(&[&session.descriptor().display_name]);
+                let (fallback, fallback_session) = (limit, session.clone());
+                self.studio.cursor_more = Some((
+                    tab,
+                    fallback,
+                    fallback_session,
+                    state.spawn(descriptor, move |_, cancel| {
+                        session.fetch_cursor(cursor, wanted, cancel)
+                    }),
+                ));
+                return;
+            }
+            state.add_message(title, t("Grid_CursorClosedRerun"), false);
+        } else {
+            // Every engine reads a plain query through a cursor; this one was not (several
+            // statements, a call, a write, or a cursor the engine refused to open).
+            state.add_message(title, t("Grid_NoCursorRerun"), false);
+        }
+        let Some(grid) = self.results.grid_mut(tab) else {
+            return;
+        };
+        let sql = grid.result.statement.text.clone();
+        let rows = if limit == 0 { usize::MAX / 2 } else { limit };
+        self.studio.load_more = Some((
+            tab,
+            workbench::query::run(state, session, &sql, rows, "Grid_LoadingMore"),
+        ));
+    }
+
+    /// Writes `-- chart: …` on the line above the statement at `offset`.
+    pub(super) fn save_chart(&mut self, offset: usize, directive: &str) {
+        let text = self.editor.text().to_string();
+        let offset = offset.min(text.len());
+        let line_start = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        // A chart comment already right above is replaced.
+        let prev_start = text[..line_start.saturating_sub(1)]
+            .rfind('\n')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let previous = &text[prev_start..line_start.saturating_sub(1).max(prev_start)];
+        if line_start > 0
+            && previous
+                .trim_start()
+                .to_lowercase()
+                .starts_with("-- chart:")
+        {
+            self.editor.select_bytes(prev_start, line_start - 1);
+            self.editor.insert(directive);
+        } else {
+            self.editor.select_bytes(line_start, line_start);
+            self.editor.insert(&format!("{directive}\n"));
+        }
+    }
+
+    // ---- per frame --------------------------------------------------------------------------
+
+    /// Polls the background work of the workbench features.
+    /// Checks the names of the text against the catalogue once typing pauses (Preferences >
+    /// Editor can turn it off); the check runs in the background on the editor's session.
+    fn check_unknown_names(&mut self, state: &AppState) {
+        if let Some(outcome) = take_finished(&mut self.studio.unknown_pending) {
+            // A result for text that changed since is dropped: a new check is due anyway.
+            if self.studio.unknown_due.is_none() {
+                self.studio.unknown = unknown_diagnostics(&outcome.unwrap_or_default());
+            }
+        }
+        let Some(due) = self.studio.unknown_due else {
+            return;
+        };
+        let session = self.session.clone().filter(|s| s.is_open());
+        let text = self.editor.text();
+        if !state.settings.ext.flag_unknown_names || session.is_none() || text.len() > 200_000 {
+            self.studio.unknown_due = None;
+            self.studio.unknown.clear();
+            return;
+        }
+        let idle = due.elapsed();
+        if idle < UNKNOWN_NAMES_IDLE || self.studio.unknown_pending.is_some() {
+            state
+                .ctx
+                .request_repaint_after(UNKNOWN_NAMES_IDLE.saturating_sub(idle));
+            return;
+        }
+        self.studio.unknown_due = None;
+        let text = text.to_string();
+        if let Some(session) = session {
+            self.studio.unknown_pending =
+                Some(spawn(state, &session, "Editor_CheckingNames", move |s| {
+                    gogosql_data::completion::unknown_names(s, &text)
+                }));
+        }
+    }
+
+    pub(super) fn poll_studio(&mut self, state: &mut AppState) {
+        self.check_unknown_names(state);
+        if let Some(outcome) = take_finished(&mut self.studio.dedicated) {
+            match outcome {
+                Ok(session) => {
+                    self.studio.owns_session = true;
+                    self.set_session(Some(session));
+                }
+                Err(e) if !e.is_cancelled() => {
+                    state.report(&e, "Editor_DedicatedFailed");
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some((word, pending)) = &self.studio.hover_pending
+            && let Some(outcome) = pending.poll()
+        {
+            let word = word.clone();
+            self.studio.hover_cache.insert(word, outcome.ok().flatten());
+            self.studio.hover_pending = None;
+        }
+        if let Some(outcome) = take_finished(&mut self.studio.ctrl_click) {
+            match (outcome, self.session.clone()) {
+                (Ok(Some(node)), Some(session)) => {
+                    let command = match node.kind {
+                        MetadataNodeKind::Table
+                        | MetadataNodeKind::View
+                        | MetadataNodeKind::MaterializedView => {
+                            AppCommand::OpenDataEditor { session, node }
+                        }
+                        MetadataNodeKind::Procedure | MetadataNodeKind::Function => {
+                            AppCommand::OpenRoutineEditor { session, node }
+                        }
+                        _ => AppCommand::ShowProperties { session, node },
+                    };
+                    state.send(command);
+                }
+                (Ok(None), _) => state.notify_simple(
+                    NotificationSeverity::Information,
+                    "Editor_ObjectNotFound",
+                    None,
+                    &[],
+                ),
+                _ => {}
+            }
+        }
+        if let Some(outcome) = take_finished(&mut self.studio.expand) {
+            match outcome {
+                Ok(Some((a, b, columns))) => {
+                    self.editor.select_bytes(a, b);
+                    self.editor.insert(&columns);
+                }
+                Ok(None) => state.notify_simple(
+                    NotificationSeverity::Information,
+                    "Editor_NoStarToExpand",
+                    None,
+                    &[],
+                ),
+                Err(e) => {
+                    state.report(&e, "Editor_ExpandingStar");
+                }
+            }
+        }
+        if let Some(outcome) = take_finished(&mut self.studio.joins) {
+            match outcome {
+                Ok(items) if !items.is_empty() => self.studio.join_items = Some(items),
+                Ok(_) => state.notify_simple(
+                    NotificationSeverity::Information,
+                    "Editor_NoJoins",
+                    None,
+                    &[],
+                ),
+                Err(e) => {
+                    state.report(&e, "Editor_SuggestingJoins");
+                }
+            }
+        }
+        if let Some(picker) = &mut self.studio.picker
+            && let Some(outcome) = take_finished(&mut picker.pending)
+        {
+            match outcome {
+                Ok(items) => picker.items = items,
+                Err(e) => picker.error = Some(e.to_string()),
+            }
+        }
+        if let Some(outcome) = take_finished(&mut self.studio.use_pending) {
+            match outcome
+                .map_err(|e| e.to_string())
+                .and_then(workbench::query::first_result_set)
+            {
+                Ok(_) => {
+                    self.keywords_for = None;
+                    if let Some(s) = &self.session {
+                        state.send(AppCommand::InvalidateExplorer { session_id: s.id() });
+                    }
+                }
+                Err(e) => state.add_message(self.title_text(), e, true),
+            }
+        }
+        if let Some((tab, limit, session, pending)) = &self.studio.cursor_more
+            && let Some(outcome) = pending.poll()
+        {
+            let (tab, limit, session) = (*tab, *limit, session.clone());
+            self.studio.cursor_more = None;
+            match outcome {
+                Ok(Some(batch)) => {
+                    if let Some(grid) = self.results.grid_mut(tab) {
+                        grid.append_rows(batch.rows, batch.more);
+                    }
+                }
+                // Closed since (another run, a write, a transaction ended): run it again.
+                Ok(None) => self.load_more(tab, limit, session, state),
+                Err(e) if e.is_cancelled() => {}
+                Err(e) => state.add_message(self.title_text(), e.to_string(), true),
+            }
+        }
+        if let Some((tab, pending)) = &self.studio.load_more
+            && let Some(outcome) = pending.poll()
+        {
+            let tab = *tab;
+            self.studio.load_more = None;
+            match outcome
+                .map_err(|e| e.to_string())
+                .and_then(workbench::query::first_result_set)
+            {
+                Ok(Some(set)) => {
+                    if let Some(grid) = self.results.grid_mut(tab) {
+                        grid.set_result(set);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => state.add_message(self.title_text(), e, true),
+            }
+        }
+        if self.studio.hover_pending.is_some()
+            || self.studio.unknown_pending.is_some()
+            || self.studio.dedicated.is_some()
+            || self.studio.load_more.is_some()
+            || self.studio.cursor_more.is_some()
+            || self.studio.expand.is_some()
+            || self.studio.joins.is_some()
+        {
+            state
+                .ctx
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+    }
+
+    fn title_text(&self) -> String {
+        use super::Document;
+        self.title()
+    }
+
+    /// Lays the decorations out for this frame (current statement, parameters, triggers…).
+    pub(super) fn decorate(&mut self, state: &AppState) {
+        prefs::ensure(state);
+        self.editor.settings = crate::editor::EditorSettings::from_ext(&state.settings.ext);
+        let dialect = self.dialect(state);
+        let mut decorations = std::mem::take(&mut self.editor.decorations);
+        let text = self.editor.text();
+        let caret = self.editor.caret_byte();
+        decorations.current_statement = None;
+        decorations.parameters.clear();
+        if let Some(d) = &dialect {
+            let all = d.split(text);
+            if all.len() > 1
+                && let Some(s) = crate::editor::text_ops::statement_at(&all, caret)
+            {
+                decorations.current_statement = Some((s.start_offset, s.start_offset + s.length));
+            }
+            if text.len() < 200_000 {
+                decorations.parameters = params::find(text, Some(d.splitter_options()))
+                    .into_iter()
+                    .map(|p| (p.start, p.end))
+                    .collect();
+            }
+        }
+        decorations.diagnostics = self.studio.diagnostics.clone();
+        decorations
+            .diagnostics
+            .extend(self.studio.unknown.iter().cloned());
+        let snapshot = prefs::snapshot();
+        decorations.triggers = snapshot
+            .templates
+            .iter()
+            .filter(|t| !t.trigger.trim().is_empty())
+            .map(|t| (t.trigger.trim().to_string(), t.body.clone()))
+            .collect();
+        {
+            let dir = state.paths.user_data_dir().to_path_buf();
+            if !shared::get().saved_keywords_loaded {
+                shared::reload_keywords(&dir);
+            }
+            // The bodies were read with the keywords: no file is read while the editor draws.
+            let shared = shared::get();
+            for k in &shared.saved_keywords {
+                if decorations
+                    .triggers
+                    .iter()
+                    .any(|(t, _)| t.eq_ignore_ascii_case(&k.keyword))
+                {
+                    continue;
+                }
+                decorations
+                    .triggers
+                    .push((k.keyword.clone(), k.body.clone()));
+            }
+        }
+        decorations.macros = snapshot
+            .templates
+            .iter()
+            .filter_map(|t| Some((templates::parse_shortcut(&t.shortcut)?, t.body.clone())))
+            .collect();
+        decorations.hover = self
+            .studio
+            .hover_cache
+            .get(&self.studio.hover_word)
+            .cloned()
+            .flatten()
+            .map(|card| (self.studio.hover_word.clone(), card));
+        self.editor.decorations = decorations;
+    }
+
+    /// Reads what the editor reported: the hovered identifier and a Ctrl+click.
+    pub(super) fn after_editor(&mut self, output: &crate::editor::EditorOutput, state: &AppState) {
+        if output.changed {
+            self.studio.diagnostics.clear();
+            self.studio.unknown.clear();
+            self.studio.unknown_due = Some(std::time::Instant::now());
+        }
+        let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
+            return;
+        };
+        if let Some((_, _, word)) = &output.hovered {
+            let word = word.clone();
+            if word != self.studio.hover_word {
+                self.studio.hover_word = word.clone();
+            }
+            if !self.studio.hover_cache.contains_key(&word)
+                && self
+                    .studio
+                    .hover_pending
+                    .as_ref()
+                    .is_none_or(|(w, _)| *w != word)
+                && word.len() > 1
+            {
+                let w = word.clone();
+                let pending = spawn(state, &session, "Editor_ReadingObject", move |s| {
+                    hover_card(s, &w)
+                });
+                self.studio.hover_pending = Some((word, pending));
+            }
+        }
+        if let Some(word) = &output.ctrl_clicked {
+            let word = word.clone();
+            self.studio.ctrl_click =
+                Some(spawn(state, &session, "Editor_ReadingObject", move |s| {
+                    let (schema, name) = match word.rsplit_once('.') {
+                        Some((a, b)) => (
+                            Some(a.trim_matches('"').to_string()),
+                            b.trim_matches('"').to_string(),
+                        ),
+                        None => (None, word.trim_matches('"').to_string()),
+                    };
+                    if let Some(node) = find_table(s, schema.as_deref(), &name)? {
+                        return Ok(Some(node));
+                    }
+                    Ok(s.find_objects(&name, 10)?
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .find(|n| n.name.eq_ignore_ascii_case(&name)))
+                }));
+        }
+    }
+
+    /// The selector, the JOIN suggestions and the values windows.
+    pub(super) fn studio_windows(&mut self, ctx: &egui::Context, state: &mut AppState) {
+        self.params_window(ctx, state);
+        if let Some(items) = self.studio.join_items.clone() {
+            let mut open = true;
+            let mut chosen = None;
+            egui::Window::new(t("Editor_SuggestJoins"))
+                .id(egui::Id::unique(("joins", self.id)))
+                .open(&mut open)
+                .collapsible(false)
+                .default_width(460.0)
+                .show(ctx, |ui| {
+                    for (i, item) in items.iter().enumerate() {
+                        if ui
+                            .add(egui::Button::new(RichText::new(item).monospace()).wrap())
+                            .clicked()
+                        {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+            if let Some(i) = chosen {
+                self.editor.insert(&format!("\n{}", items[i]));
+            }
+            if !open || chosen.is_some() {
+                self.studio.join_items = None;
+            }
+        }
+        let Some(mut picker) = self.studio.picker.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut chosen: Option<String> = None;
+        egui::Window::new(if picker.schema {
+            t("Editor_PickSchema")
+        } else {
+            t("Editor_PickDatabase")
+        })
+        .id(egui::Id::unique(("picker", self.id)))
+        .open(&mut open)
+        .collapsible(false)
+        .default_width(320.0)
+        .show(ctx, |ui| {
+            let r = ui
+                .add(egui::TextEdit::singleline(&mut picker.filter).hint_text(t("Columns_Search")));
+            if picker.items.is_empty() && picker.pending.is_none() {
+                r.request_focus();
+            }
+            if picker.pending.is_some() {
+                widgets::indeterminate_bar(ui, 120.0, 4.0);
+            }
+            if let Some(e) = &picker.error {
+                ui.colored_label(Palette::of(ui.ctx()).danger, e);
+            }
+            let needle = picker.filter.to_lowercase();
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    for item in picker
+                        .items
+                        .iter()
+                        .filter(|i| i.to_lowercase().contains(&needle))
+                    {
+                        if ui.selectable_label(false, item).clicked() {
+                            chosen = Some(item.clone());
+                        }
+                    }
+                });
+            if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                chosen = picker
+                    .items
+                    .iter()
+                    .find(|i| i.to_lowercase().contains(&needle))
+                    .cloned();
+            }
+        });
+        if let Some(name) = chosen {
+            if let Some(session) = self.session.clone().filter(|s| s.is_open()) {
+                let dialect = session.dialect();
+                match use_statement(
+                    workbench::engine_of(&session),
+                    dialect.as_ref(),
+                    &name,
+                    picker.schema,
+                ) {
+                    Some(sql) => {
+                        self.studio.use_pending = Some(workbench::query::run(
+                            state,
+                            session,
+                            &sql,
+                            1,
+                            "Editor_Switching",
+                        ));
+                    }
+                    None => state.notify_simple(
+                        NotificationSeverity::Information,
+                        "Editor_SwitchUnsupported",
+                        None,
+                        &[],
+                    ),
+                }
+            }
+        } else if open {
+            self.studio.picker = Some(picker);
+        }
+    }
+
+    /// The side panel: the outline of the script and the saved queries.
+    pub(super) fn side_panel(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        ui.horizontal(|ui| {
+            ui.selectable_value(
+                &mut self.studio.side_tab,
+                SideTab::Outline,
+                t("Outline_Title"),
+            );
+            ui.selectable_value(&mut self.studio.side_tab, SideTab::Saved, t("Saved_Title"));
+        });
+        ui.separator();
+        match self.studio.side_tab {
+            SideTab::Outline => {
+                let Some(dialect) = self.dialect(state) else {
+                    return;
+                };
+                let statements = dialect.split(self.editor.text());
+                let items = directives::outline(&statements, Some(dialect.splitter_options()));
+                let caret = self.editor.caret_byte();
+                let mut go = None;
+                egui::ScrollArea::vertical()
+                    .id_salt(("outline", self.id))
+                    .show(ui, |ui| {
+                        if items.is_empty() {
+                            widgets::hint(ui, t("Outline_Empty"));
+                        }
+                        for item in &items {
+                            let here = caret >= item.start && caret <= item.end;
+                            if ui
+                                .selectable_label(here, format!("{}  {}", item.line, item.label))
+                                .clicked()
+                            {
+                                go = Some((item.start, item.start));
+                            }
+                            for child in &item.children {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    if ui
+                                        .link(
+                                            RichText::new(format!("WITH {}", child.label))
+                                                .size(12.0)
+                                                .color(p.muted),
+                                        )
+                                        .clicked()
+                                    {
+                                        go = Some((child.start, child.start));
+                                    }
+                                });
+                            }
+                        }
+                    });
+                if let Some((a, b)) = go {
+                    self.editor.select_bytes(a, b);
+                    self.editor.focus();
+                }
+            }
+            SideTab::Saved => {
+                let dir = shared::saved_queries_dir(state.paths.user_data_dir());
+                if self.studio.saved.is_none() {
+                    self.studio.saved = Some(list_sql_files(&dir));
+                }
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.studio.save_name)
+                            .hint_text(t("Saved_NameHint"))
+                            .desired_width(150.0),
+                    );
+                    if ui
+                        .add(IconButton::new(icons::SAVE, t("Saved_Save")))
+                        .clicked()
+                        && !self.studio.save_name.trim().is_empty()
+                    {
+                        let name = self.studio.save_name.trim().replace('\\', "/");
+                        let mut path = dir.clone();
+                        for part in name.split('/').filter(|p| !p.is_empty() && *p != "..") {
+                            path.push(part);
+                        }
+                        if path.extension().is_none() {
+                            path.set_extension("sql");
+                        }
+                        let written = path
+                            .parent()
+                            .map(std::fs::create_dir_all)
+                            .unwrap_or(Ok(()))
+                            .and_then(|_| std::fs::write(&path, self.editor.text()));
+                        match written {
+                            Ok(()) => {
+                                self.studio.save_name.clear();
+                                self.studio.saved = None;
+                                shared::reload_keywords(state.paths.user_data_dir());
+                            }
+                            Err(e) => {
+                                state.add_message(path.display().to_string(), e.to_string(), true)
+                            }
+                        }
+                    }
+                    if ui
+                        .add(IconButton::new(icons::REFRESH, t("Metadata_Refresh")))
+                        .clicked()
+                    {
+                        self.studio.saved = None;
+                        shared::reload_keywords(state.paths.user_data_dir());
+                    }
+                });
+                ui.label(
+                    RichText::new(t("Saved_KeywordHint"))
+                        .size(11.0)
+                        .color(p.muted),
+                );
+                let files = self.studio.saved.clone().unwrap_or_default();
+                egui::ScrollArea::vertical()
+                    .id_salt(("saved", self.id))
+                    .show(ui, |ui| {
+                        if files.is_empty() {
+                            widgets::hint(ui, t("Saved_Empty"));
+                        }
+                        for path in files {
+                            let rel = path
+                                .strip_prefix(&dir)
+                                .unwrap_or(&path)
+                                .display()
+                                .to_string();
+                            let r =
+                                ui.selectable_label(false, format!("{}  {rel}", icons::SQL_FILE));
+                            if r.double_clicked() || r.clicked() {
+                                state.send(workbench::cmd(
+                                    workbench::StudioCommand::OpenSavedQuery(path.clone()),
+                                ));
+                            }
+                            r.context_menu(|ui| {
+                                if ui.button(t("Saved_Insert")).clicked() {
+                                    if let Ok(text) = std::fs::read_to_string(&path) {
+                                        self.editor.insert(&text);
+                                    }
+                                    ui.close();
+                                }
+                                if ui.button(t("Saved_Delete")).clicked() {
+                                    let _ = std::fs::remove_file(&path);
+                                    self.studio.saved = None;
+                                    shared::reload_keywords(state.paths.user_data_dir());
+                                    ui.close();
+                                }
+                            });
+                        }
+                    });
+            }
+        }
+    }
+
+    /// The toolbar's workbench part.
+    pub(super) fn studio_toolbar(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        let connected = self.session.as_ref().is_some_and(|s| s.is_open());
+        ui.menu_button(
+            RichText::new(egui_phosphor::regular::DOTS_THREE_OUTLINE).size(16.0),
+            |ui| {
+                if ui
+                    .add_enabled(
+                        connected,
+                        egui::Button::new(format!("{}  {}", icons::PLAY, t("Editor_RunInNewTab"))),
+                    )
+                    .clicked()
+                {
+                    self.workbench_op(EditorOp::RunInNewTab, state);
+                    ui.close();
+                }
+                let can_analyze = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.is_open() && s.can_analyze());
+                if ui
+                    .add_enabled(
+                        can_analyze,
+                        egui::Button::new(format!(
+                            "{}  {}",
+                            icons::EXPLAIN,
+                            t("Plan_ExplainAnalyze")
+                        )),
+                    )
+                    .on_disabled_hover_text(t("Plan_AnalyzeUnsupported"))
+                    .clicked()
+                {
+                    let s = prefs::snapshot();
+                    self.workbench_op(
+                        EditorOp::ExplainWith(PlanOptions {
+                            analyze: true,
+                            buffers: s.explain_buffers,
+                            verbose: s.explain_verbose,
+                            settings: s.explain_settings,
+                            wal: s.explain_wal,
+                            timing: true,
+                        }),
+                        state,
+                    );
+                    ui.close();
+                }
+                ui.menu_button(t("Plan_ExplainOptions"), |ui| {
+                    prefs::update(|s| {
+                        ui.checkbox(&mut s.explain_buffers, "BUFFERS");
+                        ui.checkbox(&mut s.explain_verbose, "VERBOSE");
+                        ui.checkbox(&mut s.explain_settings, "SETTINGS");
+                        ui.checkbox(&mut s.explain_wal, "WAL");
+                    });
+                });
+                ui.separator();
+                if ui
+                    .add_enabled(connected, egui::Button::new(t("Editor_ExpandStar")))
+                    .clicked()
+                {
+                    self.workbench_op(EditorOp::ExpandStar, state);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(connected, egui::Button::new(t("Editor_SuggestJoins")))
+                    .clicked()
+                {
+                    self.workbench_op(EditorOp::SuggestJoins, state);
+                    ui.close();
+                }
+                if ui.button(t("Params_Title")).clicked() {
+                    self.workbench_op(EditorOp::ManageVariables, state);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        connected,
+                        egui::Button::new(format!("{}   Ctrl+9", t("Editor_PickDatabase"))),
+                    )
+                    .clicked()
+                {
+                    self.workbench_op(EditorOp::PickDatabase, state);
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        connected,
+                        egui::Button::new(format!("{}   Ctrl+0", t("Editor_PickSchema"))),
+                    )
+                    .clicked()
+                {
+                    self.workbench_op(EditorOp::PickSchema, state);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(t("Editor_InsertUuid")).clicked() {
+                    self.workbench_op(EditorOp::InsertUuid, state);
+                    ui.close();
+                }
+                if ui
+                    .button(format!("{}   Ctrl+Shift+D", t("Editor_DuplicateLine")))
+                    .clicked()
+                {
+                    self.workbench_op(EditorOp::DuplicateLine, state);
+                    ui.close();
+                }
+                let mut sqlcmd = self.studio.sqlcmd;
+                if ui.checkbox(&mut sqlcmd, t("Editor_Sqlcmd")).changed() {
+                    self.studio.sqlcmd = sqlcmd;
+                }
+                if ui.button(t("Stats_Title")).clicked() {
+                    self.workbench_op(EditorOp::ShowStatistics, state);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(t("RunOptions_Title")).clicked() {
+                    state.send(workbench::cmd(workbench::StudioCommand::ShowRunOptions));
+                    ui.close();
+                }
+                if ui.button(t("Formatter_Title")).clicked() {
+                    state.send(workbench::cmd(
+                        workbench::StudioCommand::ShowFormatterOptions,
+                    ));
+                    ui.close();
+                }
+                if ui.button(t("Templates_Title")).clicked() {
+                    state.send(workbench::cmd(workbench::StudioCommand::ManageTemplates));
+                    ui.close();
+                }
+                if ui.button(t("Editor_NewDedicated")).clicked() {
+                    state.send(workbench::cmd(workbench::StudioCommand::NewDedicatedQuery));
+                    ui.close();
+                }
+            },
+        )
+        .response
+        .on_hover_text(t("Editor_More"));
+        if ui
+            .add(
+                IconButton::new(
+                    egui_phosphor::regular::SIDEBAR_SIMPLE,
+                    t("Editor_SidePanel"),
+                )
+                .selected(self.studio.side),
+            )
+            .clicked()
+        {
+            self.studio.side = !self.studio.side;
+        }
+        if self.studio.sqlcmd {
+            widgets::soft_badge(ui, "SQLCMD", p.accent);
+        }
+        if self.studio.owns_session {
+            widgets::soft_badge(ui, &t("Editor_Dedicated"), p.accent)
+                .on_hover_text(t("Editor_DedicatedTip"));
+        } else if self.studio.dedicated.is_some() {
+            widgets::indeterminate_bar(ui, 40.0, 4.0);
+        }
+    }
+
+    /// Keys of the workbench: Ctrl+9 / Ctrl+0.
+    pub(super) fn studio_keys(&mut self, ui: &Ui, state: &mut AppState) {
+        let (db, schema) = ui.input_mut(|i| {
+            (
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Num9,
+                )),
+                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::Num0,
+                )),
+            )
+        });
+        if db {
+            self.workbench_op(EditorOp::PickDatabase, state);
+        }
+        if schema {
+            self.workbench_op(EditorOp::PickSchema, state);
+        }
+    }
+}
+
+fn kind_label(kind: &ParameterKind) -> String {
+    match kind {
+        ParameterKind::Text => t("Params_Text"),
+        ParameterKind::Number => t("Params_Number"),
+        ParameterKind::Raw => t("Params_Raw"),
+        ParameterKind::Null => "NULL".into(),
+    }
+}
+
+/// Grid changes holding SQL expressions (`\now()`, DEFAULT): the statements are written with
+/// literals, the expression's literal is swapped for the expression, and they run in one
+/// transaction.
+pub fn apply_with_expressions(
+    session: &Session,
+    result: &gogosql_abstractions::ResultSet,
+    changes: &[gogosql_abstractions::RowChange],
+    options: gogosql_data::writer::WriteOptions,
+) -> GgsResult<gogosql_abstractions::RowChangeResult> {
+    use crate::results::grid_tools::as_expression;
+    use gogosql_abstractions::RowChangeKind;
+    let dialect = session.dialect();
+    let mut statements =
+        gogosql_data::writer::try_preview_with(dialect.as_ref(), result, changes, options)?;
+    for change in changes {
+        for value in change.changed_values.values() {
+            if let Some(expr) = as_expression(value) {
+                let literal = dialect.format_literal(value);
+                for s in &mut statements {
+                    *s = s.replace(&literal, expr);
+                }
+            }
+        }
+    }
+    let terminator = dialect.statement_terminator().to_string();
+    session.run_in_transaction(|conn| {
+        let mut affected = 0u64;
+        let mut ran = Vec::new();
+        for (index, (s, change)) in statements.into_iter().zip(changes).enumerate() {
+            let sql = s
+                .trim_end()
+                .trim_end_matches(terminator.as_str())
+                .to_string();
+            let rows = conn.execute(&sql, &[])?;
+            if options.detect_concurrent_changes
+                && change.kind != RowChangeKind::Insert
+                && rows == 0
+            {
+                return Err(gogosql_data::writer::concurrent_change(index + 1, &sql));
+            }
+            affected += rows.max(0) as u64;
+            ran.push(sql);
+        }
+        Ok(gogosql_abstractions::RowChangeResult {
+            affected_rows: affected,
+            statements: ran,
+        })
+    })
+}

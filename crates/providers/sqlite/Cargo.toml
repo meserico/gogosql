@@ -1,0 +1,18 @@
+[package]
+name = "gogosql-provider-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+rusqlite = { version = "0.43", features = ["bundled", "column_metadata", "column_decltype"] }
+
+[dev-dependencies]
+tempfile.workspace = true

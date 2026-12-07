@@ -1,0 +1,39 @@
+# tiberius 0.12.3, patched for GoGoSql
+
+This is tiberius 0.12.3 from crates.io (MIT/Apache-2.0, see the licence files), used through
+`[patch.crates-io]` in the workspace `Cargo.toml`. Upstream 0.12.3 builds its rustls client with
+`with_no_client_auth()` and offers no way to check the server certificate other than the
+system roots, one CA file, or no check at all. The patch adds two `Config` methods and nothing
+else; every other file is unchanged.
+
+## What changed
+
+`src/client/config.rs`
+- `Config` gains a `tls_extras: TlsExtras` field (default: empty).
+- `Config::client_certificate(chain: Vec<Vec<u8>>, private_key: Vec<u8>)`: certificate chain
+  (DER, leaf first) and private key (DER: PKCS#8, PKCS#1 or SEC1) sent when the server asks
+  for a client certificate (rustls `with_client_auth_cert`).
+- `Config::server_certificate_check(ServerCertificateCheck)`: a callback given the server's
+  end-entity certificate (DER) that accepts or refuses it, replacing chain validation (the
+  handshake signatures are still verified by rustls against that certificate). GoGoSql uses it
+  to pin the SHA-256 fingerprint. When set, a host name that is not a valid DNS name falls back to
+  a placeholder as with `trust_cert()`, and the system roots are not loaded.
+- `pub type ServerCertificateCheck = Arc<dyn Fn(&[u8]) -> Result<(), String> + Send + Sync>`.
+
+`src/lib.rs`: re-exports `ServerCertificateCheck`.
+
+`src/client/tls_stream/rustls_tls_stream.rs`: `finish_client_auth` replaces the three
+`with_no_client_auth()` calls; `CheckedCertVerifier` is installed when a check is set.
+
+`Cargo.toml`: the `[[test]]` targets and `readme` key were removed with the files they point
+to (tests, examples, CI files, docker files), and `deprecated` warnings are allowed so the
+untouched upstream code builds quietly as a path dependency.
+
+The native-tls / OpenSSL backend is not patched (GoGoSql builds tiberius with `rustls` only).
+
+## Upgrading
+
+Copy the new release from `~/.cargo/registry/src/*/tiberius-<version>`, re-apply the changes
+above (search for `GoGoSql patch`), and bump the `=0.12.3` pin in
+`crates/providers/sqlserver/Cargo.toml`. If upstream gains client certificates and custom
+verifiers, drop the patch and this folder.

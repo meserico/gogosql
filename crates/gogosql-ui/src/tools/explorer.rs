@@ -1,0 +1,1762 @@
+//! The Object Explorer: one lazily
+//! loaded catalogue tree per open session, a filter box that finds objects, and the context menus
+//! that start everything an object can do — queries, scripts, the data editor, properties, and the
+//! phase-2 designers.
+
+use crate::commands::{AppCommand, EditorRequest, ErScope};
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::Palette;
+use crate::widgets::{self, IconButton};
+use egui::{CornerRadius, RichText, Sense, Ui, Vec2};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, MetadataNode, MetadataNodeKind, ScriptKind,
+};
+use gogosql_data::Session;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+#[path = "explorer_layouts.rs"]
+mod layouts;
+
+pub(crate) use layouts::lists_connections;
+
+/// The key the roots load under.
+const ROOT: &str = "";
+
+#[derive(Default)]
+struct Tree {
+    roots: Option<Vec<MetadataNode>>,
+    children: HashMap<String, Vec<MetadataNode>>,
+    expanded: HashSet<String>,
+    loading: HashMap<String, Pending<Vec<MetadataNode>>>,
+    errors: HashMap<String, String>,
+    selected: Option<String>,
+    /// The node to bring into view on the next frame (a server search result).
+    scroll_to: Option<String>,
+    /// Bumped whenever a level is read or dropped, so the filter's match set knows it is stale.
+    version: u64,
+    /// The nodes the filter keeps (matching, or holding a match), for a filter and a version.
+    visible: Option<(String, u64, HashSet<String>)>,
+    /// Ctrl/Cmd-clicked nodes, for the bulk actions.
+    multi: Vec<MetadataNode>,
+    /// Row counts and sizes per schema key, then per table name.
+    counts: HashMap<String, HashMap<String, String>>,
+    counts_loading: HashMap<String, Pending<HashMap<String, String>>>,
+}
+
+impl Tree {
+    /// Drops what was read; expanded nodes and the selection stay, so a refresh comes back to
+    /// where the user was.
+    fn reset(&mut self) {
+        self.roots = None;
+        self.children.clear();
+        self.version += 1;
+        self.errors.clear();
+        self.counts.clear();
+        for (_, pending) in self.loading.drain() {
+            pending.cancel();
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ExplorerTool {
+    trees: HashMap<uuid::Uuid, Tree>,
+    filter: String,
+    /// A server search running, for a session.
+    finding: Option<(uuid::Uuid, Pending<Option<Vec<FoundNode>>>)>,
+    /// The last server search's answer: its session, and the objects (`None`: not supported).
+    found: Option<(uuid::Uuid, Option<Vec<FoundNode>>)>,
+    /// Favourites, hidden patterns and display switches, saved per connection.
+    prefs: Option<ExplorerPrefs>,
+    favorites_only: bool,
+    hidden_text: String,
+    /// Connections (descriptor ids) shown expanded by the unified and grouped layouts.
+    expanded_connections: HashSet<uuid::Uuid>,
+    /// A connection being opened from a layout, selected once it is open.
+    pending_select: Option<uuid::Uuid>,
+    /// The layouts' own view state.
+    layout_view: layouts::LayoutView,
+}
+
+/// What the explorer remembers between runs: favourite objects
+/// and "hide" patterns per connection, whether system objects show, whether row counts show.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct ExplorerPrefs {
+    #[serde(default)]
+    favorites: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    hidden: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    hide_system: bool,
+    #[serde(default)]
+    show_counts: bool,
+    /// Connection folders the user created in the unified layout (also kept while empty).
+    #[serde(default)]
+    folders: Vec<String>,
+}
+
+impl ExplorerPrefs {
+    fn path(state: &AppState) -> std::path::PathBuf {
+        state.paths.user_data_dir().join("explorer.json")
+    }
+
+    fn load(state: &AppState) -> Self {
+        std::fs::read(Self::path(state))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, state: &AppState) {
+        if let Ok(json) = serde_json::to_vec_pretty(self)
+            && let Err(e) = std::fs::write(Self::path(state), json)
+        {
+            tracing::warn!(target: "gogosql_ui", "Could not save explorer preferences: {e}");
+        }
+    }
+}
+
+/// The display switches a node walk needs.
+struct ViewOptions {
+    hide_system: bool,
+    show_counts: bool,
+    favorites: HashSet<String>,
+    favorites_only: bool,
+    hidden: Vec<String>,
+}
+
+impl ViewOptions {
+    /// Whether a node is kept by the system/hidden/favourite switches.
+    fn keeps(&self, node: &MetadataNode) -> bool {
+        if self.hide_system && is_system(node) {
+            return false;
+        }
+        let lower = node.name.to_lowercase();
+        if node.kind != MetadataNodeKind::Folder
+            && self
+                .hidden
+                .iter()
+                .any(|p| wildcard(&p.to_lowercase(), &lower))
+        {
+            return false;
+        }
+        if self.favorites_only && !self.favorites.is_empty() {
+            let id = &node.id;
+            return self.favorites.iter().any(|f| {
+                f == id || f.starts_with(&format!("{id}/")) || id.starts_with(&format!("{f}/"))
+            });
+        }
+        true
+    }
+}
+
+/// Schemas and databases the engine keeps for itself.
+fn is_system(node: &MetadataNode) -> bool {
+    if !matches!(
+        node.kind,
+        MetadataNodeKind::Schema | MetadataNodeKind::Database
+    ) {
+        return false;
+    }
+    let n = node.name.to_lowercase();
+    matches!(
+        n.as_str(),
+        "information_schema"
+            | "pg_catalog"
+            | "pg_toast"
+            | "mysql"
+            | "performance_schema"
+            | "sys"
+            | "master"
+            | "model"
+            | "msdb"
+            | "tempdb"
+            | "guest"
+            | "db_owner"
+            | "db_accessadmin"
+            | "db_securityadmin"
+            | "db_ddladmin"
+            | "db_backupoperator"
+            | "db_datareader"
+            | "db_datawriter"
+            | "db_denydatareader"
+            | "db_denydatawriter"
+            | "system"
+            | "temp"
+            | "outln"
+            | "xdb"
+            | "ctxsys"
+            | "mdsys"
+            | "olapsys"
+            | "wmsys"
+            | "ordsys"
+            | "dbsnmp"
+            | "appqossys"
+            | "gsmadmin_internal"
+            | "lbacsys"
+            | "dvsys"
+            | "audsys"
+            | "ojvmsys"
+            | "orddata"
+    ) || n.starts_with("pg_temp")
+        || n.starts_with("pg_toast_temp")
+        || n.starts_with("apex_")
+}
+
+/// `*` and `?` wildcards; a pattern without them matches as a substring.
+fn wildcard(pattern: &str, text: &str) -> bool {
+    if !pattern.contains(['*', '?']) {
+        return text.contains(pattern);
+    }
+    fn go(p: &[char], t: &[char]) -> bool {
+        match (p.first(), t.first()) {
+            (None, None) => true,
+            (Some('*'), _) => go(&p[1..], t) || (!t.is_empty() && go(p, &t[1..])),
+            (Some('?'), Some(_)) => go(&p[1..], &t[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &t[1..]),
+            _ => false,
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    go(&p, &t)
+}
+
+/// A node found on the server, with the ids of the nodes above it.
+type FoundNode = (MetadataNode, Vec<String>);
+
+/// How many objects a server search lists.
+const FIND_LIMIT: usize = 200;
+
+/// The glyph of a node kind.
+pub fn kind_icon(kind: MetadataNodeKind) -> &'static str {
+    match kind {
+        MetadataNodeKind::Folder => icons::FOLDER,
+        MetadataNodeKind::Database => icons::DATABASE,
+        MetadataNodeKind::Schema => icons::SCHEMA,
+        MetadataNodeKind::Table => icons::TABLE,
+        MetadataNodeKind::View | MetadataNodeKind::MaterializedView => icons::VIEW,
+        MetadataNodeKind::Column => icons::COLUMN,
+        MetadataNodeKind::Index => icons::INDEX,
+        MetadataNodeKind::Constraint => icons::KEY,
+        MetadataNodeKind::Trigger => icons::TRIGGER,
+        MetadataNodeKind::Procedure => icons::PROCEDURE,
+        MetadataNodeKind::Function => icons::FUNCTION,
+        MetadataNodeKind::Sequence => icons::SEQUENCE,
+        MetadataNodeKind::User => icons::USER,
+        MetadataNodeKind::Role => icons::ROLE,
+        MetadataNodeKind::Job => icons::JOB,
+    }
+}
+
+/// The caption of a node: folders and other fixed nodes carry a localization key.
+pub fn node_caption(node: &MetadataNode) -> String {
+    match &node.display_name_key {
+        Some(key) if !key.is_empty() => t(key),
+        _ => node.name.clone(),
+    }
+}
+
+/// What a context-menu entry asks for.
+enum NodeAction {
+    Command(AppCommand),
+    Refresh(String),
+    CopyName(String),
+    ToggleFavorite(String),
+    ClearMulti,
+    AddToCart(Arc<Session>, MetadataNode),
+    /// Explorer tables dragged over a schema of this connection (see
+    /// [`crate::admin::transfer::table_drop_target`]).
+    DropTables {
+        response: egui::Response,
+        schema: String,
+    },
+}
+
+impl ExplorerTool {
+    /// Drops cached catalogue and reloads what is shown (refresh, or a schema change).
+    pub fn invalidate(&mut self, state: &AppState, session_id: uuid::Uuid) {
+        if let Some(session) = state.find_session(session_id) {
+            session.invalidate(None);
+        }
+        if let Some(tree) = self.trees.get_mut(&session_id) {
+            tree.reset();
+        }
+    }
+
+    pub fn forget(&mut self, session_id: uuid::Uuid) {
+        if let Some(mut tree) = self.trees.remove(&session_id) {
+            tree.reset();
+        }
+    }
+
+    fn load(
+        tree: &mut Tree,
+        state: &AppState,
+        session: &Arc<Session>,
+        node: Option<&MetadataNode>,
+    ) {
+        let key = node
+            .map(|n| n.id.clone())
+            .unwrap_or_else(|| ROOT.to_string());
+        if tree.loading.contains_key(&key) {
+            return;
+        }
+        let worker = session.clone();
+        let target = node.cloned();
+        let name = node
+            .map(node_caption)
+            .unwrap_or_else(|| crate::workspace::connection_name(session.descriptor()));
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_LoadingChildren")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string())
+            .args(&[&name]);
+        let pending = state.spawn(descriptor, move |_, _| match &target {
+            Some(node) => worker.children(node),
+            None => worker.roots(),
+        });
+        tree.errors.remove(&key);
+        tree.loading.insert(key, pending);
+    }
+
+    fn poll(tree: &mut Tree) {
+        let finished: Vec<String> = tree
+            .loading
+            .iter()
+            .filter(|(_, p)| p.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in finished {
+            let Some(pending) = tree.loading.remove(&key) else {
+                continue;
+            };
+            match pending.poll() {
+                Some(Ok(nodes)) => {
+                    if key == ROOT {
+                        tree.roots = Some(nodes);
+                    } else {
+                        tree.children.insert(key, nodes);
+                    }
+                    tree.version += 1;
+                }
+                Some(Err(error)) => {
+                    if !error.is_cancelled() {
+                        tree.errors
+                            .insert(key.clone(), t("Error_MetadataLoadFailed"));
+                    }
+                    if key == ROOT {
+                        tree.roots.get_or_insert_with(Vec::new);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let sessions = state.sessions();
+        // Trees of sessions that went away are dropped.
+        self.trees
+            .retain(|id, _| sessions.iter().any(|s| s.id() == *id));
+        if state
+            .explorer_session
+            .is_none_or(|id| !sessions.iter().any(|s| s.id() == id))
+        {
+            state.explorer_session = sessions.first().map(|s| s.id());
+        }
+        if self.prefs.is_none() {
+            self.prefs = Some(ExplorerPrefs::load(state));
+        }
+        // A connection opened from a layout becomes the explorer's once it is open.
+        if let Some(wanted) = self.pending_select
+            && let Some(s) = sessions.iter().find(|s| s.descriptor().id == wanted)
+        {
+            state.explorer_session = Some(s.id());
+            self.expanded_connections.insert(wanted);
+            self.pending_select = None;
+        }
+        self.poll_find(state);
+        layouts::strategy(state.settings.ext.explorer_layout).show(self, ui, state, &sessions);
+    }
+
+    /// The default layout: a connection picker above the selected connection's tree (the
+    /// connections themselves live in their own panel).
+    fn default_layout(&mut self, ui: &mut Ui, state: &mut AppState, sessions: &[Arc<Session>]) {
+        let mut refresh = false;
+        widgets::toolbar(ui, |ui| {
+            let current = state
+                .explorer_session
+                .and_then(|id| sessions.iter().find(|s| s.id() == id))
+                .cloned();
+            let label = current
+                .as_ref()
+                .map(|s| crate::workspace::connection_name(s.descriptor()))
+                .unwrap_or_else(|| t("Connection_None"));
+            let combo = egui::ComboBox::from_id_salt("explorer_session")
+                .selected_text(format!("{}  {label}", icons::DATABASE))
+                .width((ui.available_width() - 70.0).max(80.0))
+                .show_ui(ui, |ui| {
+                    for s in sessions {
+                        let selected = Some(s.id()) == state.explorer_session;
+                        if ui
+                            .selectable_label(
+                                selected,
+                                crate::workspace::connection_name(s.descriptor()),
+                            )
+                            .clicked()
+                        {
+                            state.explorer_session = Some(s.id());
+                        }
+                    }
+                });
+            crate::widgets::name_combo(&combo.response, &t("Explorer_ConnectionPicker"));
+            if ui
+                .add(
+                    IconButton::new(icons::REFRESH, t("Menu_Database_Refresh"))
+                        .enabled(current.is_some()),
+                )
+                .clicked()
+            {
+                refresh = true;
+            }
+            if ui
+                .add(IconButton::new(
+                    icons::DATABASE_ADD,
+                    t("Menu_Database_NewConnection"),
+                ))
+                .clicked()
+            {
+                state.send(AppCommand::NewConnection);
+            }
+            let conn_key = current.as_ref().map(|s| s.descriptor().id.to_string());
+            self.view_menu(ui, state, conn_key);
+            if ui
+                .add(
+                    IconButton::new(icons::MONITOR, t("Admin_MultiQuery"))
+                        .enabled(!sessions.is_empty()),
+                )
+                .clicked()
+            {
+                state.send(AppCommand::ShowOverlay(Box::new(
+                    crate::admin::multi_query::MultiQuery::new(current.clone()),
+                )));
+            }
+        });
+        let Some(session) = state
+            .explorer_session
+            .and_then(|id| sessions.iter().find(|s| s.id() == id))
+            .cloned()
+        else {
+            Self::no_connection(ui, state);
+            return;
+        };
+        if refresh {
+            self.invalidate(state, session.id());
+        }
+        self.filter_bar(ui, state, Some(&session));
+        self.found_panel(ui, state, &session);
+        egui::ScrollArea::both()
+            .id_salt("explorer_tree")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.tree_ui(ui, state, &session, 0);
+            });
+    }
+
+    /// The display switches menu (counts, system objects, favourites, hidden patterns).
+    fn view_menu(&mut self, ui: &mut Ui, state: &mut AppState, conn_key: Option<String>) {
+        if self.prefs.is_none() {
+            self.prefs = Some(ExplorerPrefs::load(state));
+        }
+        let mut save = false;
+        ui.menu_button(icons::FILTER, |ui| {
+            let Some(prefs) = self.prefs.as_mut() else {
+                return;
+            };
+            save |= ui
+                .checkbox(&mut prefs.show_counts, t("Explorer_ShowCounts"))
+                .changed();
+            save |= ui
+                .checkbox(&mut prefs.hide_system, t("Explorer_HideSystem"))
+                .changed();
+            ui.checkbox(&mut self.favorites_only, t("Explorer_FavoritesOnly"));
+            if let Some(key) = &conn_key {
+                ui.separator();
+                ui.label(RichText::new(t("Explorer_HiddenPatterns")).size(12.0));
+                if self.hidden_text.is_empty() {
+                    self.hidden_text = prefs
+                        .hidden
+                        .get(key)
+                        .map(|v| v.join(", "))
+                        .unwrap_or_default();
+                }
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.hidden_text)
+                        .hint_text("tmp_*, *_old")
+                        .desired_width(220.0),
+                );
+                if r.changed() {
+                    let list: Vec<String> = self
+                        .hidden_text
+                        .split(',')
+                        .map(|p| p.trim().to_string())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    prefs.hidden.insert(key.clone(), list);
+                    save = true;
+                }
+            }
+        })
+        .response
+        .on_hover_text(t("Explorer_ViewOptions"));
+        if save && let Some(prefs) = &self.prefs {
+            prefs.save(state);
+        }
+    }
+
+    /// Empty-state shown when no connection is open.
+    fn no_connection(ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        ui.add_space(24.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(icons::DISCONNECT).size(28.0).color(p.muted));
+            ui.label(RichText::new(t("Connection_None")).color(p.muted));
+            ui.add_space(8.0);
+            if ui
+                .add(
+                    widgets::AccentButton::new(t("Menu_Database_NewConnection"))
+                        .icon(icons::DATABASE_ADD),
+                )
+                .clicked()
+            {
+                state.send(AppCommand::NewConnection);
+            }
+        });
+    }
+
+    /// The filter box; with a session it can also search the server.
+    fn filter_bar(&mut self, ui: &mut Ui, state: &mut AppState, session: Option<&Arc<Session>>) {
+        let Some(session) = session else {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    let width = ui.available_width();
+                    widgets::search_field(ui, &mut self.filter, &t("Explorer_Filter"), width);
+                });
+            return;
+        };
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let width =
+                        ui.available_width() - if self.filter.is_empty() { 0.0 } else { 60.0 };
+                    let field =
+                        widgets::search_field(ui, &mut self.filter, &t("Explorer_Filter"), width);
+                    let entered =
+                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if !self.filter.is_empty() {
+                        let find = ui
+                            .add(
+                                IconButton::new(icons::SEARCH, t("Explorer_FindOnServer"))
+                                    .enabled(self.finding.is_none()),
+                            )
+                            .clicked();
+                        if (find || entered) && self.finding.is_none() {
+                            let worker = session.clone();
+                            let text = self.filter.trim().to_string();
+                            let descriptor = BackgroundTaskDescriptor::new("Explorer_Finding")
+                                .category(BackgroundTaskCategory::Metadata)
+                                .owner(session.id().to_string());
+                            self.finding = Some((
+                                session.id(),
+                                state.spawn(descriptor, move |_, _| {
+                                    worker.find_objects(&text, FIND_LIMIT)
+                                }),
+                            ));
+                        }
+                        if ui
+                            .add(IconButton::new(icons::CLOSE, t("Results_ClearFilter")))
+                            .clicked()
+                        {
+                            self.filter.clear();
+                            self.found = None;
+                        }
+                    }
+                });
+            });
+    }
+
+    /// Takes in a finished server search.
+    fn poll_find(&mut self, state: &mut AppState) {
+        if let Some((id, pending)) = &self.finding
+            && let Some(result) = pending.poll()
+        {
+            let id = *id;
+            self.finding = None;
+            match result {
+                Ok(found) => self.found = Some((id, found)),
+                Err(error) if !error.is_cancelled() => {
+                    state.report(&error, "Error_MetadataLoadFailed");
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// The server search's answer for `session` (and its spinner while it runs).
+    fn found_panel(&mut self, ui: &mut Ui, state: &mut AppState, session: &Arc<Session>) {
+        let p = Palette::of(ui.ctx());
+        let tree = self.trees.entry(session.id()).or_default();
+        let mut open_found: Option<MetadataNode> = None;
+        if self
+            .finding
+            .as_ref()
+            .is_some_and(|(id, _)| *id == session.id())
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.spinner();
+                ui.label(RichText::new(t("Explorer_Finding")).color(p.muted));
+            });
+        }
+        let mut close_found = false;
+        if let Some((id, found)) = &self.found
+            && *id == session.id()
+        {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let caption = match found {
+                            None => t("Explorer_FindUnsupported"),
+                            Some(nodes) if nodes.is_empty() => t("Explorer_NoMatches"),
+                            Some(nodes) => tf("Explorer_FoundOnServer", &[&nodes.len()]),
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(caption).size(12.0).color(p.muted))
+                                .wrap(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(IconButton::new(icons::CLOSE, t("Common_Close")))
+                                .clicked()
+                            {
+                                close_found = true;
+                            }
+                        });
+                    });
+                    if let Some(nodes) = found.as_ref().filter(|n| !n.is_empty()) {
+                        egui::ScrollArea::vertical()
+                            .id_salt("explorer_found")
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                for (node, path) in nodes {
+                                    let caption = match &node.schema_name {
+                                        Some(schema) if !schema.is_empty() => format!(
+                                            "{}  {schema}.{}",
+                                            kind_icon(node.kind),
+                                            node.name
+                                        ),
+                                        _ => format!("{}  {}", kind_icon(node.kind), node.name),
+                                    };
+                                    let selected =
+                                        tree.selected.as_deref() == Some(node.id.as_str());
+                                    let response = ui.selectable_label(selected, caption);
+                                    if response.clicked() {
+                                        // Revealed: every level above it opens (and is read if it was not).
+                                        tree.expanded.extend(path.iter().cloned());
+                                        tree.selected = Some(node.id.clone());
+                                        tree.scroll_to = Some(node.id.clone());
+                                    }
+                                    if response.double_clicked() {
+                                        open_found = Some(node.clone());
+                                    }
+                                }
+                            });
+                    }
+                });
+            ui.separator();
+        }
+        if close_found {
+            self.found = None;
+        }
+        if let Some(node) = open_found
+            && let Some(command) = open_command(session, &node)
+        {
+            state.send(command);
+        }
+    }
+
+    /// Draws `session`'s catalogue tree, its roots indented by `depth`, and starts whatever
+    /// it asks for (levels to read, counts, menu actions). No scroll area: the layout owns it.
+    /// Answers how many nodes were drawn.
+    fn tree_ui(
+        &mut self,
+        ui: &mut Ui,
+        state: &mut AppState,
+        session: &Arc<Session>,
+        depth: usize,
+    ) -> usize {
+        let p = Palette::of(ui.ctx());
+        let tree = self.trees.entry(session.id()).or_default();
+        Self::poll(tree);
+        if tree.roots.is_none() && !tree.loading.contains_key(ROOT) {
+            Self::load(tree, state, session, None);
+        }
+        if !tree.loading.is_empty() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+
+        let filter = self.filter.trim().to_lowercase();
+        // What the filter keeps, worked out once per change instead of per node per frame.
+        if !filter.is_empty()
+            && tree
+                .visible
+                .as_ref()
+                .is_none_or(|(f, v, _)| *f != filter || *v != tree.version)
+        {
+            let set = visible_set(tree, &filter);
+            tree.visible = Some((filter.clone(), tree.version, set));
+        }
+        // Taken out of the tree for the walk (which borrows the tree) and put back after.
+        let visible_cache = tree.visible.take();
+        let no_filter = HashSet::new();
+        let visible = if filter.is_empty() {
+            &no_filter
+        } else {
+            visible_cache
+                .as_ref()
+                .map(|(_, _, s)| s)
+                .unwrap_or(&no_filter)
+        };
+        let conn_key = session.descriptor().id.to_string();
+        let view = {
+            let prefs = self.prefs.get_or_insert_with(Default::default);
+            ViewOptions {
+                hide_system: prefs.hide_system,
+                show_counts: prefs.show_counts,
+                favorites: prefs
+                    .favorites
+                    .get(&conn_key)
+                    .map(|v| v.iter().cloned().collect())
+                    .unwrap_or_default(),
+                favorites_only: self.favorites_only,
+                hidden: prefs.hidden.get(&conn_key).cloned().unwrap_or_default(),
+            }
+        };
+        let finished: Vec<String> = tree
+            .counts_loading
+            .iter()
+            .filter(|(_, p)| p.is_finished())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in finished {
+            if let Some(p) = tree.counts_loading.remove(&key) {
+                let counts = match p.poll() {
+                    Some(Ok(c)) => c,
+                    _ => HashMap::new(),
+                };
+                tree.counts.insert(key, counts);
+            }
+        }
+        let mut actions: Vec<NodeAction> = Vec::new();
+        let mut to_load: Vec<MetadataNode> = Vec::new();
+        let mut to_count: Vec<Option<String>> = Vec::new();
+        let mut shown_total = 0;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            match tree.roots.is_some() {
+                false => {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.spinner();
+                        ui.label(RichText::new(t("Metadata_Loading")).color(p.muted));
+                    });
+                }
+                true => {
+                    if let Some(error) = tree.errors.get(ROOT) {
+                        ui.label(
+                            RichText::new(format!("{}  {error}", icons::ERROR)).color(p.danger),
+                        );
+                    }
+                    // Borrowed out of the tree for the walk (no per-frame copy) and put back after.
+                    let roots = tree.roots.take().unwrap_or_default();
+                    let mut shown = 0;
+                    for node in &roots {
+                        shown += node_ui(
+                            ui,
+                            tree,
+                            session,
+                            node,
+                            depth,
+                            &filter,
+                            visible,
+                            false,
+                            &mut actions,
+                            &mut to_load,
+                            &view,
+                            &mut to_count,
+                        );
+                    }
+                    tree.roots = Some(roots);
+                    shown_total = shown;
+                    if shown == 0 && !filter.is_empty() {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(t("Explorer_NoMatches")).color(p.muted));
+                    }
+                }
+            }
+        });
+        tree.visible = visible_cache;
+        for node in to_load {
+            Self::load(tree, state, session, Some(&node));
+        }
+        for schema in to_count {
+            let key = schema.clone().unwrap_or_default();
+            if tree.counts.contains_key(&key) || tree.counts_loading.contains_key(&key) {
+                continue;
+            }
+            let admin = session.provider().admin();
+            let Some(sql) = admin.table_counts_query(session.dialect().as_ref(), schema.as_deref())
+            else {
+                tree.counts.insert(key, HashMap::new());
+                continue;
+            };
+            let worker = session.clone();
+            let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+                .category(BackgroundTaskCategory::Metadata)
+                .owner(session.id().to_string());
+            tree.counts_loading.insert(
+                key,
+                state.spawn(descriptor, move |_, _| {
+                    let (_, rows) = worker.with_connection(|c| c.query(&sql, &[]))?;
+                    Ok(rows
+                        .into_iter()
+                        .filter_map(|r| {
+                            let mut it = r.into_iter().map(|v| v.to_invariant_string());
+                            let name = it.next()??;
+                            let count = it.next().flatten().unwrap_or_default();
+                            let size = it.next().flatten().unwrap_or_default();
+                            let text = match (count.is_empty(), size.is_empty()) {
+                                (false, false) => format!("{count} · {size}"),
+                                (false, true) => count,
+                                (true, false) => size,
+                                (true, true) => return None,
+                            };
+                            Some((name.to_lowercase(), text))
+                        })
+                        .collect())
+                }),
+            );
+        }
+        self.apply_actions(ui, state, session, actions);
+        shown_total
+    }
+
+    /// Carries out what the tree's rows and menus asked for (Command pattern: each
+    /// [`NodeAction`] is queued during the walk and executed here).
+    fn apply_actions(
+        &mut self,
+        ui: &Ui,
+        state: &mut AppState,
+        session: &Arc<Session>,
+        actions: Vec<NodeAction>,
+    ) {
+        let conn_key = session.descriptor().id.to_string();
+        let tree = self.trees.entry(session.id()).or_default();
+        for action in actions {
+            match action {
+                NodeAction::Command(command) => state.send(command),
+                NodeAction::CopyName(name) => ui.ctx().copy_text(name),
+                NodeAction::ClearMulti => tree.multi.clear(),
+                NodeAction::DropTables { response, schema } => {
+                    crate::admin::transfer::table_drop_target(
+                        ui,
+                        &response,
+                        state,
+                        crate::admin::transfer::DropTarget {
+                            descriptor: session.descriptor(),
+                            session: Some(session),
+                            schema: Some(schema),
+                        },
+                    );
+                }
+                NodeAction::AddToCart(session, node) => {
+                    crate::tools::cart::add(state, &session, &node);
+                    state.send(AppCommand::ShowTool(crate::docking::ToolKind::Cart));
+                }
+                NodeAction::ToggleFavorite(id) => {
+                    if let Some(prefs) = self.prefs.as_mut() {
+                        let list = prefs.favorites.entry(conn_key.clone()).or_default();
+                        if let Some(i) = list.iter().position(|x| *x == id) {
+                            list.remove(i);
+                        } else {
+                            list.push(id);
+                        }
+                        prefs.save(state);
+                    }
+                }
+                NodeAction::Refresh(id) => {
+                    if id == ROOT {
+                        session.invalidate(None);
+                        tree.reset();
+                    } else {
+                        let node = find_node(tree, &id);
+                        session.invalidate(node.as_ref());
+                        // Every cached level below goes too: the ids are hierarchical.
+                        tree.children
+                            .retain(|k, _| k != &id && !k.starts_with(&format!("{id}/")));
+                        tree.version += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn find_node(tree: &Tree, id: &str) -> Option<MetadataNode> {
+    tree.roots
+        .iter()
+        .flatten()
+        .chain(tree.children.values().flatten())
+        .find(|n| n.id == id)
+        .cloned()
+}
+
+/// The ids of the nodes the filter keeps: those matching, and those holding a match among what
+/// was loaded below them. A node whose children were never read stays visible: what it holds is
+/// unknown, and hiding it would hide the match too. One walk of the loaded tree: each node is
+/// looked at once, where asking node by node walked every subtree again at each level.
+fn visible_set(tree: &Tree, filter: &str) -> HashSet<String> {
+    fn walk(tree: &Tree, node: &MetadataNode, filter: &str, out: &mut HashSet<String>) -> bool {
+        let below = match tree.children.get(&node.id) {
+            // Every child is walked (no short-circuit), so each gets its own answer.
+            Some(children) if node.has_children => {
+                let mut any = false;
+                for c in children {
+                    any |= walk(tree, c, filter, out);
+                }
+                any
+            }
+            Some(_) => false,
+            None => {
+                node.has_children
+                    && matches!(
+                        node.kind,
+                        MetadataNodeKind::Folder
+                            | MetadataNodeKind::Schema
+                            | MetadataNodeKind::Database
+                    )
+            }
+        };
+        let keep = below || node_caption(node).to_lowercase().contains(filter);
+        if keep {
+            out.insert(node.id.clone());
+        }
+        keep
+    }
+    let mut out = HashSet::new();
+    for root in tree.roots.iter().flatten() {
+        walk(tree, root, filter, &mut out);
+    }
+    out
+}
+
+/// What double-clicking an object does: tables open in the data editor, views are selected
+/// from, routines open in their editor.
+/// The package a node is or belongs to (an Oracle package, its specification or its body).
+fn package_name(node: &MetadataNode) -> Option<&str> {
+    node.annotation
+        .as_deref()
+        .filter(|a| a.starts_with("PACKAGE"))?;
+    Some(
+        node.attributes
+            .get("package")
+            .map_or(node.name.as_str(), String::as_str),
+    )
+}
+
+/// Opens the package editor on the package of `node`, when the engine has one.
+fn package_editor_command(session: &Arc<Session>, node: &MetadataNode) -> Option<AppCommand> {
+    let name = package_name(node)?;
+    let admin = session.provider().admin();
+    admin.package_source_query(node.schema_name.as_deref(), name)?;
+    Some(AppCommand::ShowOverlay(Box::new(
+        crate::admin::package_editor::PackageEditor::open(
+            session.clone(),
+            node.schema_name.clone(),
+            name.to_string(),
+        ),
+    )))
+}
+
+fn open_command(session: &Arc<Session>, node: &MetadataNode) -> Option<AppCommand> {
+    match node.kind {
+        MetadataNodeKind::Table => Some(AppCommand::OpenDataEditor {
+            session: session.clone(),
+            node: node.clone(),
+        }),
+        MetadataNodeKind::View | MetadataNodeKind::MaterializedView => Some(AppCommand::Script {
+            session: session.clone(),
+            node: node.clone(),
+            kind: ScriptKind::SelectRows,
+        }),
+        MetadataNodeKind::Procedure if package_name(node).is_some() => {
+            package_editor_command(session, node)
+        }
+        MetadataNodeKind::Procedure | MetadataNodeKind::Function => {
+            Some(AppCommand::OpenRoutineEditor {
+                session: session.clone(),
+                node: node.clone(),
+            })
+        }
+        MetadataNodeKind::Trigger | MetadataNodeKind::Sequence => {
+            crate::admin::explorer_menu::edit_command(session, node)
+        }
+        MetadataNodeKind::Job => gogosql_data::session::job_of(node).map(|(flavour, job)| {
+            AppCommand::ShowOverlay(Box::new(crate::admin::jobs::JobEditor::edit(
+                session.clone(),
+                flavour,
+                job,
+            )))
+        }),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn node_ui(
+    ui: &mut Ui,
+    tree: &mut Tree,
+    session: &Arc<Session>,
+    node: &MetadataNode,
+    depth: usize,
+    filter: &str,
+    visible: &HashSet<String>,
+    parent_matched: bool,
+    actions: &mut Vec<NodeAction>,
+    to_load: &mut Vec<MetadataNode>,
+    view: &ViewOptions,
+    to_count: &mut Vec<Option<String>>,
+) -> usize {
+    if !view.keeps(node) {
+        return 0;
+    }
+    let self_matches =
+        parent_matched || filter.is_empty() || node_caption(node).to_lowercase().contains(filter);
+    if !self_matches && !visible.contains(&node.id) {
+        return 0;
+    }
+    let p = Palette::of(ui.ctx());
+    // While filtering, folders whose contents are already read open by themselves so the
+    // matches below them show; a level never read is not fetched just because of the filter
+    // (that would read the whole catalogue on the first keystroke).
+    let expanded = tree.expanded.contains(&node.id)
+        || (!filter.is_empty()
+            && !self_matches
+            && node.has_children
+            && tree.children.contains_key(&node.id));
+    let selected = tree.selected.as_deref() == Some(node.id.as_str())
+        || tree.multi.iter().any(|m| m.id == node.id);
+    let height = 24.0;
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(ui.available_width().max(200.0), height),
+        Sense::click_and_drag(),
+    );
+    crate::widgets::tree_item(&response, &node_caption(node));
+    if ui.is_rect_visible(rect) {
+        let fill = crate::widgets::row_fill(ui, &response, selected);
+        ui.painter().rect_filled(
+            rect.shrink2(Vec2::new(4.0, 1.0)),
+            CornerRadius::same(6),
+            fill,
+        );
+        let mut x = rect.left() + 8.0 + depth as f32 * 16.0;
+        let y = rect.center().y;
+        if node.has_children {
+            let caret = if expanded {
+                icons::CARET_DOWN
+            } else {
+                icons::CARET_RIGHT
+            };
+            ui.painter().text(
+                egui::pos2(x + 6.0, y),
+                egui::Align2::CENTER_CENTER,
+                caret,
+                egui::FontId::proportional(11.0),
+                p.muted,
+            );
+        }
+        x += 16.0;
+        let icon_color = match node.kind {
+            MetadataNodeKind::Table => p.accent,
+            MetadataNodeKind::View | MetadataNodeKind::MaterializedView => p.success,
+            MetadataNodeKind::Procedure | MetadataNodeKind::Function => p.warning,
+            MetadataNodeKind::Folder => p.muted,
+            _ => p.foreground.gamma_multiply(0.75),
+        };
+        ui.painter().text(
+            egui::pos2(x + 7.0, y),
+            egui::Align2::CENTER_CENTER,
+            kind_icon(node.kind),
+            egui::FontId::proportional(14.0),
+            icon_color,
+        );
+        x += 20.0;
+        let caption = node_caption(node);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(caption, egui::FontId::proportional(13.0), p.foreground);
+        let w = galley.size().x;
+        ui.painter().galley(
+            egui::pos2(x, y - galley.size().y / 2.0),
+            galley,
+            p.foreground,
+        );
+        if let Some(annotation) = &node.annotation {
+            ui.painter().text(
+                egui::pos2(x + w + 8.0, y),
+                egui::Align2::LEFT_CENTER,
+                annotation,
+                egui::FontId::proportional(11.5),
+                p.muted,
+            );
+        }
+        let mut right = rect.right() - 14.0;
+        if view.favorites.contains(&node.id) {
+            ui.painter().text(
+                egui::pos2(right, y),
+                egui::Align2::CENTER_CENTER,
+                icons::PIN,
+                egui::FontId::proportional(11.0),
+                p.accent,
+            );
+            right -= 16.0;
+        }
+        if view.show_counts && node.kind == MetadataNodeKind::Table {
+            let key = node.schema_name.clone().unwrap_or_default();
+            match tree.counts.get(&key) {
+                Some(map) => {
+                    if let Some(text) = map.get(&node.name.to_lowercase()) {
+                        ui.painter().text(
+                            egui::pos2(right, y),
+                            egui::Align2::RIGHT_CENTER,
+                            text,
+                            egui::FontId::proportional(11.0),
+                            p.muted,
+                        );
+                    }
+                }
+                None => to_count.push(node.schema_name.clone()),
+            }
+        }
+        if tree.loading.contains_key(&node.id) {
+            ui.painter().text(
+                egui::pos2(rect.right() - 14.0, y),
+                egui::Align2::CENTER_CENTER,
+                icons::TASKS,
+                egui::FontId::proportional(12.0),
+                p.muted,
+            );
+        }
+    }
+    // Scripted screenshots act on a row by name: unfold it or select it, and publish where it is.
+    #[cfg(feature = "demo")]
+    {
+        let target = egui::Id::unique("ggs_demo_target");
+        let wanted = ui.data(|d| d.get_temp::<(String, u8)>(target));
+        if let Some((name, act)) = wanted
+            && name.eq_ignore_ascii_case(&node_caption(node))
+        {
+            match act {
+                1 => {
+                    tree.expanded.insert(node.id.clone());
+                }
+                2 => {
+                    tree.selected = Some(node.id.clone());
+                    actions.push(NodeAction::Command(AppCommand::ShowProperties {
+                        session: session.clone(),
+                        node: node.clone(),
+                    }));
+                }
+                _ => {}
+            }
+            ui.data_mut(|d| {
+                d.insert_temp(target, (name, 0u8));
+                d.insert_temp(target.with("rect"), rect);
+            });
+        }
+    }
+    // Dragged onto a SQL editor, the node is dropped there as its name.
+    if node.kind != MetadataNodeKind::Folder {
+        response.dnd_set_drag_payload(node.clone());
+    }
+    // Tables dragged onto another connection start a transfer: the drag remembers its session
+    // and, for a table of the multiple selection, every selected table.
+    if response.drag_started() {
+        let tables: Vec<MetadataNode> = if node.kind != MetadataNodeKind::Table {
+            Vec::new()
+        } else if tree.multi.iter().any(|m| m.id == node.id) {
+            tree.multi
+                .iter()
+                .filter(|m| m.kind == MetadataNodeKind::Table)
+                .cloned()
+                .collect()
+        } else {
+            vec![node.clone()]
+        };
+        crate::admin::transfer::start_table_drag(ui.ctx(), session, tables);
+    }
+    if matches!(
+        node.kind,
+        MetadataNodeKind::Schema | MetadataNodeKind::Database
+    ) && let Some(dragged) = crate::admin::transfer::dragged_tables(ui.ctx())
+        && dragged.session.id() != session.id()
+    {
+        actions.push(NodeAction::DropTables {
+            response: response.clone(),
+            schema: node.name.clone(),
+        });
+    }
+    // A file dragged from the desktop onto a table or schema opens the import wizard for it.
+    if matches!(
+        node.kind,
+        MetadataNodeKind::Table | MetadataNodeKind::Schema
+    ) {
+        let over = ui
+            .input(|i| i.pointer.hover_pos().or(i.pointer.latest_pos()))
+            .is_some_and(|pos| rect.contains(pos));
+        if over && ui.input(|i| !i.raw.hovered_files.is_empty()) {
+            ui.painter().rect_stroke(
+                rect.shrink2(Vec2::new(4.0, 1.0)),
+                CornerRadius::same(6),
+                egui::Stroke::new(1.5, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if over
+            && let Some(path) =
+                ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+        {
+            actions.push(NodeAction::Command(AppCommand::ShowOverlay(Box::new(
+                crate::overlays::import_wizard::DroppedFileImport::new(
+                    session.clone(),
+                    node.clone(),
+                    path,
+                ),
+            ))));
+        }
+    }
+    // The caret, or an activation without the pointer (Enter/Space on the focused row, a
+    // screen reader's click), folds the node.
+    let caret_hit = response.clicked()
+        && response
+            .interact_pointer_pos()
+            .is_none_or(|pos| pos.x < rect.left() + 24.0 + depth as f32 * 16.0);
+    let toggle_multi = response.clicked() && ui.input(|i| i.modifiers.command);
+    if toggle_multi && node.kind != MetadataNodeKind::Folder {
+        // The node selected before the first Ctrl-click joins the selection too.
+        if tree.multi.is_empty()
+            && let Some(current) = tree.selected.as_deref()
+            && current != node.id
+            && let Some(first) = find_node(tree, current)
+            && first.kind != MetadataNodeKind::Folder
+        {
+            tree.multi.push(first);
+        }
+        if let Some(i) = tree.multi.iter().position(|m| m.id == node.id) {
+            tree.multi.remove(i);
+        } else {
+            tree.multi.push(node.clone());
+        }
+    } else if response.clicked() {
+        tree.multi.clear();
+    }
+    if response.clicked() {
+        tree.selected = Some(node.id.clone());
+        if node.kind != MetadataNodeKind::Folder {
+            actions.push(NodeAction::Command(AppCommand::ShowProperties {
+                session: session.clone(),
+                node: node.clone(),
+            }));
+        }
+    }
+    if (caret_hit || (response.double_clicked() && node.has_children && !node.is_relation()))
+        && node.has_children
+    {
+        if tree.expanded.contains(&node.id) {
+            tree.expanded.remove(&node.id);
+        } else {
+            tree.expanded.insert(node.id.clone());
+        }
+    } else if response.double_clicked()
+        && let Some(command) = open_command(session, node)
+    {
+        actions.push(NodeAction::Command(command));
+    }
+    if tree.scroll_to.as_deref() == Some(node.id.as_str()) {
+        response.scroll_to_me(Some(egui::Align::Center));
+        tree.scroll_to = None;
+    }
+    response.context_menu(|ui| {
+        tree.selected = Some(node.id.clone());
+        if tree.multi.len() > 1 && tree.multi.iter().any(|m| m.id == node.id) {
+            let mut out = Vec::new();
+            crate::admin::explorer_menu::bulk_menu(ui, session, &tree.multi, &mut out);
+            if !out.is_empty() {
+                actions.extend(out.into_iter().map(NodeAction::Command));
+                actions.push(NodeAction::ClearMulti);
+            }
+        } else {
+            context_menu(
+                ui,
+                session,
+                node,
+                actions,
+                view.favorites.contains(&node.id),
+            );
+        }
+    });
+
+    let mut shown = 1;
+    if expanded && node.has_children {
+        match tree.children.remove(&node.id) {
+            Some(children) => {
+                if let Some(error) = tree.errors.get(&node.id) {
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0 + depth as f32 * 16.0);
+                        ui.label(RichText::new(error).size(12.0).color(p.danger));
+                    });
+                }
+                for child in &children {
+                    shown += node_ui(
+                        ui,
+                        tree,
+                        session,
+                        child,
+                        depth + 1,
+                        filter,
+                        visible,
+                        self_matches && !filter.is_empty(),
+                        actions,
+                        to_load,
+                        view,
+                        to_count,
+                    );
+                }
+                tree.children.insert(node.id.clone(), children);
+            }
+            None => {
+                if !tree.loading.contains_key(&node.id) {
+                    if tree.errors.contains_key(&node.id) {
+                        ui.horizontal(|ui| {
+                            ui.add_space(32.0 + depth as f32 * 16.0);
+                            ui.label(
+                                RichText::new(tree.errors[&node.id].clone())
+                                    .size(12.0)
+                                    .color(p.danger),
+                            );
+                            if ui.small_button(t("Common_Retry")).clicked() {
+                                tree.errors.remove(&node.id);
+                            }
+                        });
+                    } else {
+                        to_load.push(node.clone());
+                    }
+                } else {
+                    ui.horizontal(|ui| {
+                        ui.add_space(32.0 + depth as f32 * 16.0);
+                        ui.label(
+                            RichText::new(tf("Metadata_LoadingChildren", &[&node_caption(node)]))
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                    });
+                }
+            }
+        }
+    }
+    shown
+}
+
+fn context_menu(
+    ui: &mut Ui,
+    session: &Arc<Session>,
+    node: &MetadataNode,
+    actions: &mut Vec<NodeAction>,
+    favorite: bool,
+) {
+    let s = session.clone();
+    let mut item = |ui: &mut Ui, icon: &str, key: &str, action: NodeAction| {
+        if ui.button(format!("{icon}  {}", t(key))).clicked() {
+            actions.push(action);
+            ui.close();
+        }
+    };
+    let cmd = NodeAction::Command;
+    let schema = match node.kind {
+        MetadataNodeKind::Schema => Some(node.name.clone()),
+        _ => node.schema_name.clone(),
+    };
+
+    item(
+        ui,
+        icons::NEW_QUERY,
+        "Menu_File_NewQuery",
+        cmd(AppCommand::NewQuery(EditorRequest {
+            session: Some(s.clone()),
+            ..Default::default()
+        })),
+    );
+    match node.kind {
+        MetadataNodeKind::Table | MetadataNodeKind::View | MetadataNodeKind::MaterializedView => {
+            item(
+                ui,
+                icons::PLAY,
+                "Metadata_SelectTop",
+                cmd(AppCommand::Script {
+                    session: s.clone(),
+                    node: node.clone(),
+                    kind: ScriptKind::SelectRows,
+                }),
+            );
+            if node.kind == MetadataNodeKind::Table {
+                item(
+                    ui,
+                    icons::DATA_EDITOR,
+                    "Explorer_OpenData",
+                    cmd(AppCommand::OpenDataEditor {
+                        session: s.clone(),
+                        node: node.clone(),
+                    }),
+                );
+            }
+            item(
+                ui,
+                icons::BUILDER,
+                "Explorer_BuildQuery",
+                cmd(AppCommand::OpenQueryBuilder {
+                    session: s.clone(),
+                    node: Some(node.clone()),
+                }),
+            );
+            ui.separator();
+            script_items(ui, session, node, actions);
+            admin_items(ui, session, node, actions);
+            ui.separator();
+            if node.kind == MetadataNodeKind::Table {
+                if ui
+                    .button(format!("{}  {}", icons::DESIGN, t("Explorer_DesignTable")))
+                    .clicked()
+                {
+                    actions.push(cmd(AppCommand::OpenTableDesigner {
+                        session: s.clone(),
+                        node: node.clone(),
+                    }));
+                    ui.close();
+                }
+                if ui
+                    .button(format!("{}  {}", icons::IMPORT, t("Menu_Tools_Import")))
+                    .clicked()
+                {
+                    actions.push(cmd(AppCommand::ImportWizard {
+                        session: Some(s.clone()),
+                        target: Some(node.clone()),
+                    }));
+                    ui.close();
+                }
+                if ui
+                    .button(format!(
+                        "{}  {}",
+                        icons::DIAGRAM,
+                        t("Menu_Database_ErDiagram")
+                    ))
+                    .clicked()
+                {
+                    actions.push(cmd(AppCommand::OpenErDiagram {
+                        session: s.clone(),
+                        scope: ErScope::Tables(vec![node.clone()]),
+                    }));
+                    ui.close();
+                }
+            } else if ui
+                .button(format!("{}  {}", icons::EDIT, t("Explorer_EditView")))
+                .clicked()
+            {
+                actions.push(cmd(AppCommand::OpenViewEditor {
+                    session: s.clone(),
+                    node: node.clone(),
+                }));
+                ui.close();
+            }
+            if ui
+                .button(format!("{}  {}", icons::EXPORT, t("Menu_Tools_Export")))
+                .clicked()
+            {
+                let source = gogosql_abstractions::ExportSource::Table {
+                    qualified_name: node
+                        .qualified_name
+                        .clone()
+                        .unwrap_or_else(|| node.name.clone()),
+                    display_name: node.name.clone(),
+                };
+                actions.push(cmd(AppCommand::ExportWizard {
+                    session: Some(s.clone()),
+                    sources: vec![source],
+                }));
+                ui.close();
+            }
+        }
+        MetadataNodeKind::Procedure if package_name(node).is_some() => {
+            if ui
+                .button(format!("{}  {}", icons::EDIT, t("Explorer_OpenPackage")))
+                .clicked()
+            {
+                if let Some(command) = package_editor_command(&s, node) {
+                    actions.push(cmd(command));
+                }
+                ui.close();
+            }
+            ui.separator();
+            script_items(ui, session, node, actions);
+            admin_items(ui, session, node, actions);
+        }
+        MetadataNodeKind::Procedure | MetadataNodeKind::Function => {
+            if ui
+                .button(format!("{}  {}", icons::EDIT, t("Explorer_OpenRoutine")))
+                .clicked()
+            {
+                actions.push(cmd(AppCommand::OpenRoutineEditor {
+                    session: s.clone(),
+                    node: node.clone(),
+                }));
+                ui.close();
+            }
+            let debuggable = crate::documents::routine_debugger::availability(&s);
+            let debug = ui
+                .add_enabled(
+                    debuggable.is_ok(),
+                    egui::Button::new(format!(
+                        "{}  {}",
+                        egui_phosphor::regular::BUG,
+                        t("Debugger_Debug")
+                    )),
+                )
+                .on_disabled_hover_text(debuggable.err().map(t).unwrap_or_default());
+            if debug.clicked() {
+                actions.push(cmd(AppCommand::Studio(
+                    crate::workbench::StudioCommand::DebugRoutine {
+                        session: s.id(),
+                        node: Box::new(node.clone()),
+                    },
+                )));
+                ui.close();
+            }
+            ui.separator();
+            script_items(ui, session, node, actions);
+            admin_items(ui, session, node, actions);
+        }
+        MetadataNodeKind::Folder if node.id == gogosql_data::jobs::JOBS_FOLDER_ID => {
+            ui.separator();
+            let mut out = Vec::new();
+            crate::admin::jobs::folder_menu(ui, session, node, &mut out);
+            actions.extend(out.into_iter().map(NodeAction::Command));
+        }
+        MetadataNodeKind::Job => {
+            ui.separator();
+            let mut out = Vec::new();
+            crate::admin::jobs::job_menu(ui, session, node, &mut out);
+            actions.extend(out.into_iter().map(NodeAction::Command));
+        }
+        MetadataNodeKind::Schema | MetadataNodeKind::Database | MetadataNodeKind::Folder => {
+            ui.separator();
+            if ui
+                .button(format!("{}  {}", icons::TABLE, t("Explorer_NewTable")))
+                .clicked()
+            {
+                actions.push(cmd(AppCommand::NewTable {
+                    session: s.clone(),
+                    schema: schema.clone(),
+                }));
+                ui.close();
+            }
+            if ui
+                .button(format!("{}  {}", icons::VIEW, t("Explorer_NewView")))
+                .clicked()
+            {
+                actions.push(cmd(AppCommand::NewView {
+                    session: s.clone(),
+                    schema: schema.clone(),
+                }));
+                ui.close();
+            }
+            if ui
+                .button(format!("{}  {}", icons::FUNCTION, t("Explorer_NewRoutine")))
+                .clicked()
+            {
+                actions.push(cmd(AppCommand::NewRoutine {
+                    session: s.clone(),
+                    schema: schema.clone(),
+                }));
+                ui.close();
+            }
+            if node.kind != MetadataNodeKind::Folder {
+                ui.separator();
+                if ui
+                    .button(format!(
+                        "{}  {}",
+                        icons::DIAGRAM,
+                        t("Menu_Database_ErDiagram")
+                    ))
+                    .clicked()
+                {
+                    actions.push(cmd(AppCommand::OpenErDiagram {
+                        session: s.clone(),
+                        scope: ErScope::Schema(schema.clone()),
+                    }));
+                    ui.close();
+                }
+                if ui
+                    .button(format!(
+                        "{}  {}",
+                        icons::SCRIPT,
+                        t("Menu_Database_GenerateScripts")
+                    ))
+                    .clicked()
+                {
+                    actions.push(cmd(AppCommand::GenerateScripts {
+                        session: s.clone(),
+                        scope: Some(node.clone()),
+                    }));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            let mut out = Vec::new();
+            crate::admin::explorer_menu::container_menu(ui, session, node, &mut out);
+            actions.extend(out.into_iter().map(NodeAction::Command));
+        }
+        _ => {
+            ui.separator();
+            script_items(ui, session, node, actions);
+            admin_items(ui, session, node, actions);
+        }
+    }
+    ui.separator();
+    if node.kind != MetadataNodeKind::Folder
+        && ui
+            .button(format!("{}  {}", icons::PROPERTIES, t("Panel_Properties")))
+            .clicked()
+    {
+        actions.push(cmd(AppCommand::ShowProperties {
+            session: s.clone(),
+            node: node.clone(),
+        }));
+        ui.close();
+    }
+    if node.kind != MetadataNodeKind::Folder
+        && ui
+            .button(format!("{}  {}", icons::COPY, t("Metadata_CopyName")))
+            .clicked()
+    {
+        actions.push(NodeAction::CopyName(
+            node.qualified_name
+                .clone()
+                .unwrap_or_else(|| node.name.clone()),
+        ));
+        ui.close();
+    }
+    if node.kind != MetadataNodeKind::Folder {
+        let key = if favorite {
+            "Explorer_RemoveFavorite"
+        } else {
+            "Explorer_AddFavorite"
+        };
+        if ui.button(format!("{}  {}", icons::PIN, t(key))).clicked() {
+            actions.push(NodeAction::ToggleFavorite(node.id.clone()));
+            ui.close();
+        }
+        if ui
+            .button(format!("{}  {}", icons::BOOKMARK, t("Bookmarks_AddObject")))
+            .clicked()
+        {
+            actions.push(NodeAction::Command(crate::workspace::wb(
+                crate::workspace::WorkbenchCommand::BookmarkObject {
+                    session: session.clone(),
+                    node: node.clone(),
+                },
+            )));
+            ui.close();
+        }
+        if !matches!(
+            node.kind,
+            MetadataNodeKind::Database | MetadataNodeKind::Schema | MetadataNodeKind::Job
+        ) && ui
+            .button(format!(
+                "{}  {}",
+                egui_phosphor::regular::SHOPPING_CART,
+                t("Cart_Add")
+            ))
+            .clicked()
+        {
+            actions.push(NodeAction::AddToCart(session.clone(), node.clone()));
+            ui.close();
+        }
+    }
+    if node.has_children
+        && ui
+            .button(format!("{}  {}", icons::REFRESH, t("Metadata_Refresh")))
+            .clicked()
+    {
+        actions.push(NodeAction::Refresh(node.id.clone()));
+        ui.close();
+    }
+}
+
+fn script_items(
+    ui: &mut Ui,
+    session: &Arc<Session>,
+    node: &MetadataNode,
+    actions: &mut Vec<NodeAction>,
+) {
+    // SELECT is the "Select first rows" entry above, which runs; CREATE and DROP open for reading.
+    for (kind, key) in [
+        (ScriptKind::Create, "Explorer_ScriptCreate"),
+        (ScriptKind::Drop, "Explorer_ScriptDrop"),
+    ] {
+        let enabled = session.can_script(node, kind);
+        let response = ui.add_enabled(
+            enabled,
+            egui::Button::new(format!("{}  {}", icons::SCRIPT, t(key))),
+        );
+        if response.clicked() {
+            actions.push(NodeAction::Command(AppCommand::Script {
+                session: session.clone(),
+                node: node.clone(),
+                kind,
+            }));
+            ui.close();
+        }
+    }
+}
+
+/// The administration entries (phase 6): script as, rename/truncate/drop, maintenance,
+/// statistics, dependencies, transfer, compare, permissions.
+fn admin_items(
+    ui: &mut Ui,
+    session: &Arc<Session>,
+    node: &MetadataNode,
+    actions: &mut Vec<NodeAction>,
+) {
+    let mut out = Vec::new();
+    crate::admin::explorer_menu::object_menu(ui, session, node, &mut out);
+    actions.extend(out.into_iter().map(NodeAction::Command));
+}

@@ -1,0 +1,260 @@
+//! Abstract Factory: an engine is a family of collaborating objects (dialect, driver connection,
+//! catalogue reader, scripter, plan reader) produced by one [`DatabaseProvider`].
+
+use crate::driver::DriverConnection;
+use gogosql_abstractions::{
+    CancellationToken, ConnectionDescriptor, ConnectionParameter, ExceptionTranslator,
+    ExecutionPlan, GgsResult, MetadataNode, MetadataNodeKind, ObjectDetail, ProviderCapabilities,
+    ProviderId, RoutineDefinition, ScriptKind, ServerInfo, TableDefinition, Value,
+};
+use gogosql_sql::Dialect;
+use std::sync::Arc;
+
+pub trait DatabaseProvider: Send + Sync {
+    fn id(&self) -> ProviderId;
+    /// Localization key of the engine's name, e.g. `Provider_Sqlite`.
+    fn display_name_key(&self) -> &'static str;
+    fn capabilities(&self) -> ProviderCapabilities;
+    fn dialect(&self) -> Arc<dyn Dialect>;
+    /// The fields of the connection form, in display order.
+    fn connection_parameters(&self) -> Vec<ConnectionParameter>;
+    /// A connection string without secrets, for diagnostics.
+    fn describe_connection(&self, descriptor: &ConnectionDescriptor) -> String;
+    /// Opens a new driver connection. The descriptor's `Password` parameter, when the engine has
+    /// one, has already been filled from the secret store.
+    fn connect(
+        &self,
+        descriptor: &ConnectionDescriptor,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Box<dyn DriverConnection>>;
+    /// The dialect to use once the server is known (MariaDB vs MySQL, version quirks).
+    fn dialect_for_server(&self, _server: &ServerInfo) -> Arc<dyn Dialect> {
+        self.dialect()
+    }
+    /// The dialect to use for this connection, where the session's own settings matter as well
+    /// as the server (MySQL `sql_mode` with `NO_BACKSLASH_ESCAPES` changes how strings are read).
+    /// Sessions should call this after `server_info`; the default asks `dialect_for_server`.
+    /// (Additive: added by the MySQL provider.)
+    fn dialect_for_connection(
+        &self,
+        server: &ServerInfo,
+        _connection: &mut dyn DriverConnection,
+    ) -> Arc<dyn Dialect> {
+        self.dialect_for_server(server)
+    }
+    fn catalog(&self) -> Arc<dyn CatalogReader>;
+    fn scripter(&self) -> Arc<dyn ObjectScripter>;
+    fn plan_reader(&self) -> Option<Arc<dyn PlanReader>> {
+        None
+    }
+    /// Turns read-only on at the engine level after connecting, where the engine supports it.
+    /// The classifier guard runs regardless.
+    fn apply_read_only(&self, _connection: &mut dyn DriverConnection) -> GgsResult<()> {
+        Ok(())
+    }
+    /// Activity monitor / session manager: a query listing the server's
+    /// sessions; its first column must be the id `kill_session_sql` takes. `None` where the
+    /// engine has no such view (SQLite, DuckDB).
+    fn activity_query(&self) -> Option<&'static str> {
+        None
+    }
+    /// The statement ending another server session, where the engine allows it.
+    fn kill_session_sql(&self, _session_id: &str) -> Option<String> {
+        None
+    }
+    /// The engine's own links of the error-translation chain (Chain of Responsibility), asked
+    /// before the generic `DbExceptionTranslator`; typically one
+    /// `DbExceptionTranslator::engine("GGS-PG-0001", rules)`.
+    /// The engine's administration strategy (rename, maintenance, backup, users, admin views).
+    /// The built-in strategy follows the provider id; a provider may return its own.
+    fn admin(&self) -> Arc<dyn crate::admin::ObjectAdmin> {
+        Arc::new(crate::admin::for_provider(&self.id()))
+    }
+
+    /// The engine's routine debugger, or the localization key of why it has none. The built-in
+    /// choice follows the provider id (only PostgreSQL, through pldebugger). (Additive.)
+    fn debugger(&self) -> Result<Arc<dyn crate::debugger::RoutineDebugger>, &'static str> {
+        crate::debugger::for_engine(crate::admin::Engine::of(&self.id()))
+    }
+
+    fn exception_translators(&self) -> Vec<Arc<dyn ExceptionTranslator>> {
+        Vec::new()
+    }
+}
+
+/// Strategy reading one engine's catalogue. Caching and invalidation live in the session, so an
+/// implementation simply queries.
+pub trait CatalogReader: Send + Sync {
+    fn roots(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        descriptor: &ConnectionDescriptor,
+    ) -> GgsResult<Vec<MetadataNode>>;
+    fn children(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Vec<MetadataNode>>;
+    fn detail(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _node: &MetadataNode,
+    ) -> GgsResult<Option<ObjectDetail>> {
+        Ok(None)
+    }
+    fn routine_definition(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _node: &MetadataNode,
+    ) -> GgsResult<Option<RoutineDefinition>> {
+        Ok(None)
+    }
+    fn table_definition(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _node: &MetadataNode,
+    ) -> GgsResult<Option<TableDefinition>> {
+        Ok(None)
+    }
+    /// Finds tables, views and routines whose name contains `text` (case ignored) anywhere on the
+    /// server, at most `limit` of them, so the explorer can reveal objects it never loaded.
+    /// `None` where the engine cannot be asked (the default). (Additive.)
+    fn find_objects(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _text: &str,
+        _limit: usize,
+    ) -> GgsResult<Option<Vec<FoundObject>>> {
+        Ok(None)
+    }
+}
+
+/// An object [`CatalogReader::find_objects`] found: where it is and what it is, for the session
+/// to find again in the tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundObject {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: MetadataNodeKind,
+}
+
+/// The `LIKE` pattern finding `text` anywhere in a name, lowercased, with `!` escaping the
+/// wildcards the user typed (`!` rather than `\`, which MySQL reads inside string literals).
+/// `[` is a wildcard only where `brackets` says so (SQL Server); elsewhere escaping it is an
+/// error (Oracle).
+pub fn contains_pattern(text: &str, brackets: bool) -> String {
+    let mut out = String::from("%");
+    for c in text.trim().to_lowercase().chars() {
+        if matches!(c, '%' | '_' | '!') || (brackets && c == '[') {
+            out.push('!');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// Runs a find query whose rows are `(schema, name, kind code)`, the code one of `T` (table),
+/// `V` (view), `M` (materialized view), `P` (procedure) or `F` (function). `{p0}`, `{p1}`, …
+/// in `template` become the engine's parameter references, each bound to the pattern, and
+/// `{limit}` the row cap.
+pub fn run_find_query(
+    conn: &mut dyn DriverConnection,
+    dialect: &dyn Dialect,
+    template: &str,
+    text: &str,
+    limit: usize,
+) -> GgsResult<Vec<FoundObject>> {
+    let pattern = contains_pattern(text, template.contains("sys.objects"));
+    let mut sql = template.replace("{limit}", &limit.to_string());
+    let mut params = Vec::new();
+    let mut index = 0;
+    while sql.contains(&format!("{{p{index}}}")) {
+        let name = format!("p{index}");
+        sql = sql.replace(&format!("{{{name}}}"), &dialect.parameter_reference(&name));
+        params.push((
+            dialect.parameter_binding_name(&name),
+            Value::Text(pattern.clone()),
+        ));
+        index += 1;
+    }
+    let (_, rows) = conn.query(&sql, &params)?;
+    let text_at = crate::information_schema::text;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let name = text_at(row, 1)?;
+            let kind = match text_at(row, 2)?.trim() {
+                "V" => MetadataNodeKind::View,
+                "M" => MetadataNodeKind::MaterializedView,
+                "P" => MetadataNodeKind::Procedure,
+                "F" => MetadataNodeKind::Function,
+                _ => MetadataNodeKind::Table,
+            };
+            Some(FoundObject {
+                schema: text_at(row, 0).filter(|s| !s.is_empty()),
+                name,
+                kind,
+            })
+        })
+        .take(limit)
+        .collect())
+}
+
+/// Writes CREATE / SELECT / DROP scripts for catalogue objects.
+pub trait ObjectScripter: Send + Sync {
+    fn can_script(&self, node: &MetadataNode, kind: ScriptKind) -> bool;
+    fn script(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        node: &MetadataNode,
+        kind: ScriptKind,
+    ) -> GgsResult<Option<String>>;
+}
+
+/// Asks the engine for its plan; never reads the SQL itself.
+pub trait PlanReader: Send + Sync {
+    fn explain(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        sql: &str,
+    ) -> GgsResult<ExecutionPlan>;
+
+    /// The plan with options (EXPLAIN ANALYZE, BUFFERS…); an engine that does not understand
+    /// them answers with the plain plan.
+    fn explain_with(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        sql: &str,
+        _options: gogosql_abstractions::PlanOptions,
+    ) -> GgsResult<ExecutionPlan> {
+        self.explain(conn, dialect, sql)
+    }
+
+    /// Whether `explain_with` can run the statement and report the real plan.
+    fn supports_analyze(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::contains_pattern;
+
+    #[test]
+    fn typed_wildcards_are_escaped() {
+        assert_eq!(contains_pattern(" Order_Lines ", false), "%order!_lines%");
+        assert_eq!(contains_pattern("50%!", false), "%50!%!!%");
+        assert_eq!(contains_pattern("[x]", false), "%[x]%");
+        assert_eq!(contains_pattern("[x]", true), "%![x]%");
+    }
+}

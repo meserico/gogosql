@@ -1,0 +1,26 @@
+[package]
+name = "gogosql-provider-sqlserver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+tiberius = { version = "=0.12.3", default-features = false, features = ["tds73", "rustls", "chrono", "winauth", "sql-browser-tokio"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+quick-xml = "0.38"
+serde_json.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
+ring = "0.17"
+rustls-pemfile = "1"
+p12-keystore = "0.2"
+ureq = { version = "3", features = ["json"] }

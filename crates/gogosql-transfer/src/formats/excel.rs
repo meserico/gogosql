@@ -1,0 +1,481 @@
+//! Excel workbooks: read with calamine, written with rust_xlsxwriter.
+
+use crate::format::*;
+use crate::formats::ods::read_all;
+use crate::text::{format_interval_text, unique_sheet_name};
+use calamine::{Data, Reader};
+use chrono::{NaiveDate, NaiveTime};
+use gogosql_abstractions::{
+    CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
+    GgsResult, Interval, Value, ValueKind, base64_lite,
+};
+use rust_xlsxwriter::{Format, Workbook};
+use std::collections::HashSet;
+use std::io::{Seek, SeekFrom, Write};
+
+pub const SHEET_NAME_SETTING: &str = "SheetName";
+pub const HAS_HEADER_SETTING: &str = "HasHeader";
+
+/// The longest sheet name Excel opens a workbook with.
+const MAX_SHEET_NAME_LENGTH: usize = 31;
+/// The longest text a cell holds.
+const MAX_CELL_TEXT: usize = 32_767;
+/// The number format dates and times are shown with, as MiniExcel wrote them.
+const DATE_TIME_FORMAT: &str = "yyyy-mm-dd hh:mm:ss";
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ExcelDataFormat;
+
+impl DataFormat for ExcelDataFormat {
+    fn id(&self) -> FormatId {
+        FormatId("xlsx".into())
+    }
+    fn display_name_key(&self) -> &'static str {
+        "Format_Xlsx"
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &[".xlsx"]
+    }
+    fn can_read(&self) -> bool {
+        true
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    /// A workbook holds several tables as a worksheet each.
+    fn can_write_several_tables(&self) -> bool {
+        true
+    }
+    fn create_options(&self) -> FormatOptions {
+        options(vec![
+            FormatSetting::text(SHEET_NAME_SETTING, "Format_SheetName", "Data"),
+            FormatSetting::flag(HAS_HEADER_SETTING, "Format_HasHeader", true),
+        ])
+    }
+    fn open_source(
+        &self,
+        input: Input,
+        options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn DataSource>> {
+        Ok(Box::new(ExcelSource {
+            input: Some(input),
+            has_header: option_flag(options, HAS_HEADER_SETTING, true),
+            sheet_name: options.text(SHEET_NAME_SETTING, ""),
+            rows: None,
+            schema: None,
+        }))
+    }
+    fn create_sink(
+        &self,
+        output: Output,
+        options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn DataSink>> {
+        Ok(Box::new(ExcelSink::new(output, options)))
+    }
+    fn create_multi_table_sink(
+        &self,
+        output: Output,
+        options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn MultiTableDataSink>> {
+        Ok(Box::new(ExcelSink::new(output, options)))
+    }
+}
+
+// ---- reading -------------------------------------------------------------------------------------
+
+struct ExcelSource {
+    input: Option<Input>,
+    has_header: bool,
+    sheet_name: String,
+    rows: Option<std::vec::IntoIter<DataRow>>,
+    schema: Option<DataSchema>,
+}
+
+fn excel_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
+    invalid_operation(format!("The workbook could not be read: {error}"))
+}
+
+/// The column letters of a zero-based column: A, B, ..., Z, AA, ...
+fn column_letters(mut index: u32) -> String {
+    let mut letters = Vec::new();
+    loop {
+        letters.push(b'A' + (index % 26) as u8);
+        if index < 26 {
+            break;
+        }
+        index = index / 26 - 1;
+    }
+    letters.reverse();
+    String::from_utf8(letters).unwrap_or_default()
+}
+
+fn cell_value(data: &Data) -> Value {
+    match data {
+        Data::Empty => Value::Null,
+        Data::Int(i) => Value::Int(*i),
+        Data::Float(f) => Value::Float(*f),
+        Data::String(s) => Value::Text(s.clone()),
+        Data::Bool(b) => Value::Bool(*b),
+        Data::DateTime(dt) => {
+            if dt.is_duration() {
+                dt.as_duration()
+                    .and_then(|d| d.num_microseconds())
+                    .map(|us| Value::Interval(Interval::from_micros(us)))
+                    .unwrap_or_else(|| Value::Float(dt.as_f64()))
+            } else {
+                dt.as_datetime()
+                    .map(Value::DateTime)
+                    .unwrap_or_else(|| Value::Float(dt.as_f64()))
+            }
+        }
+        Data::DateTimeIso(s) | Data::DurationIso(s) => Value::Text(s.clone()),
+        Data::Error(e) => Value::Text(e.to_string()),
+    }
+}
+
+impl ExcelSource {
+    fn load(&mut self) -> GgsResult<()> {
+        if self.rows.is_some() {
+            return Ok(());
+        }
+        let input = self
+            .input
+            .take()
+            .ok_or_else(|| invalid_operation("The file was already read."))?;
+        let bytes = read_all(input)?;
+        let mut workbook = calamine::Xlsx::new(std::io::Cursor::new(bytes)).map_err(excel_error)?;
+        let names = workbook.sheet_names();
+
+        // The sheet name setting defaults to the name this application writes, which a workbook
+        // made anywhere else does not have. A name the workbook does not contain means the first
+        // sheet, rather than a failure the user can only fix by guessing a name.
+        let chosen = names
+            .iter()
+            .find(|n| {
+                !self.sheet_name.is_empty() && n.to_lowercase() == self.sheet_name.to_lowercase()
+            })
+            .or_else(|| names.first())
+            .cloned();
+
+        let Some(chosen) = chosen else {
+            self.schema = Some(DataSchema::default());
+            self.rows = Some(Vec::new().into_iter());
+            return Ok(());
+        };
+        let range = workbook.worksheet_range(&chosen).map_err(excel_error)?;
+        let first_column = range.start().map(|(_, c)| c).unwrap_or(0);
+        let (_, width) = range.get_size();
+        let mut rows = range.rows();
+
+        let names: Vec<String> = if self.has_header {
+            match rows.next() {
+                Some(header) => {
+                    let mut taken = HashSet::new();
+                    (0..width)
+                        .map(|i| {
+                            let base = match header.get(i) {
+                                Some(Data::Empty) | None => column_letters(first_column + i as u32),
+                                Some(d) => crate::text::format_value(&cell_value(d)),
+                            };
+                            // Two headers spelled alike would key one column over the other.
+                            let mut name = base.clone();
+                            let mut suffix = 2;
+                            while !taken.insert(name.to_lowercase()) {
+                                name = format!("{base}_{suffix}");
+                                suffix += 1;
+                            }
+                            name
+                        })
+                        .collect()
+                }
+                None => Vec::new(),
+            }
+        } else {
+            (0..width)
+                .map(|i| column_letters(first_column + i as u32))
+                .collect()
+        };
+
+        let data: Vec<DataRow> = rows
+            .map(|r| {
+                (0..names.len())
+                    .map(|i| r.get(i).map(cell_value).unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        self.schema = Some(DataSchema {
+            columns: names
+                .into_iter()
+                .map(|name| DataColumn {
+                    name,
+                    kind: ValueKind::Text,
+                    is_nullable: true,
+                })
+                .collect(),
+        });
+        self.rows = Some(data.into_iter());
+        Ok(())
+    }
+}
+
+impl DataSource for ExcelSource {
+    fn read_schema(&mut self, _cancel: &CancellationToken) -> GgsResult<DataSchema> {
+        self.load()?;
+        Ok(self.schema.clone().unwrap_or_default())
+    }
+
+    fn read_batch(
+        &mut self,
+        batch_size: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<DataRow>>> {
+        self.load()?;
+        next_slice(
+            self.rows.as_mut().expect("loaded"),
+            batch_size.max(1),
+            cancel,
+        )
+    }
+}
+
+// ---- writing -------------------------------------------------------------------------------------
+
+/// Writes rows into a workbook: one worksheet for a plain export, one per table when several
+/// tables go into the same file.
+///
+/// A workbook is a zip archive whose parts reference each other, so it can only be written once
+/// the row count is known. The row cap on an export is what keeps that bounded.
+struct ExcelSink {
+    output: Option<Output>,
+    workbook: Workbook,
+    default_sheet: String,
+    has_header: bool,
+    taken: HashSet<String>,
+    columns: usize,
+    /// The next row of the current sheet, zero-based.
+    next_row: u32,
+    started: bool,
+    date_format: Format,
+}
+
+impl ExcelSink {
+    fn new(output: Output, options: &FormatOptions) -> Self {
+        Self {
+            output: Some(output),
+            workbook: Workbook::new(),
+            default_sheet: options.text(SHEET_NAME_SETTING, "Data"),
+            has_header: option_flag(options, HAS_HEADER_SETTING, true),
+            taken: HashSet::new(),
+            columns: 0,
+            next_row: 0,
+            started: false,
+            date_format: Format::new().set_num_format(DATE_TIME_FORMAT),
+        }
+    }
+
+    fn begin(&mut self, table_name: &str, schema: &DataSchema) -> GgsResult<()> {
+        let name = unique_sheet_name(table_name, &mut self.taken, MAX_SHEET_NAME_LENGTH);
+        if schema.columns.len() > MAX_COLUMNS {
+            return Err(invalid_operation(format!(
+                "A worksheet holds at most {MAX_COLUMNS} columns; this table has {}.",
+                schema.columns.len()
+            )));
+        }
+        // Constant memory: each row is written to a temporary file as soon as the next one
+        // starts, so a large export never holds its cells in memory. Rows arrive in order, which
+        // is all the mode asks.
+        let sheet = self.workbook.add_worksheet_with_constant_memory();
+        sheet.set_name(name).map_err(io_error)?;
+        self.columns = schema.columns.len();
+        self.next_row = 0;
+        self.started = true;
+        if self.has_header {
+            for (i, column) in schema.columns.iter().enumerate() {
+                sheet
+                    .write_string(0, i as u16, clip(&column.name))
+                    .map_err(io_error)?;
+            }
+            self.next_row = 1;
+        }
+        Ok(())
+    }
+
+    fn add_rows(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
+        if !self.started {
+            return Err(invalid_operation(
+                "Rows were written before the table they belong to was started.",
+            ));
+        }
+        let count = self.workbook.worksheets().len();
+        let date_format = self.date_format.clone();
+        let sheet = self
+            .workbook
+            .worksheet_from_index(count - 1)
+            .map_err(io_error)?;
+        for row in rows {
+            check(cancel)?;
+            let r = self.next_row;
+            if r >= MAX_ROWS {
+                return Err(invalid_operation(format!(
+                    "A worksheet holds at most {MAX_ROWS} rows; the export has more."
+                )));
+            }
+            for c in 0..self.columns {
+                let col = c as u16;
+                let result = match row.get(c).unwrap_or(&Value::Null) {
+                    Value::Null => Ok(&mut *sheet),
+                    Value::Bool(b) => sheet.write_boolean(r, col, *b),
+                    Value::Int(i) if i.unsigned_abs() <= MAX_EXACT => {
+                        sheet.write_number(r, col, *i as f64)
+                    }
+                    Value::Int(i) => sheet.write_string(r, col, i.to_string()),
+                    Value::UInt(u) if *u <= MAX_EXACT => sheet.write_number(r, col, *u as f64),
+                    Value::UInt(u) => sheet.write_string(r, col, u.to_string()),
+                    Value::Float(f) if f.is_finite() => sheet.write_number(r, col, *f),
+                    Value::Float(f) => sheet.write_string(r, col, crate::text::format_double(*f)),
+                    Value::Decimal(d) => match d.trim().parse::<f64>() {
+                        Ok(f) if decimal_fits_double(d) => sheet.write_number(r, col, f),
+                        _ => sheet.write_string(r, col, clip(d)),
+                    },
+                    Value::Text(s) => sheet.write_string(r, col, clip(s)),
+                    // Bytes have no cell type; they are kept as the base64 every export writes.
+                    Value::Bytes(b) => sheet.write_string(r, col, clip(&base64_lite::encode(b))),
+                    Value::Date(d) => sheet.write_datetime_with_format(
+                        r,
+                        col,
+                        d.and_time(NaiveTime::MIN),
+                        &date_format,
+                    ),
+                    Value::Time(t) => sheet.write_datetime_with_format(
+                        r,
+                        col,
+                        NaiveDate::from_ymd_opt(1899, 12, 31)
+                            .unwrap_or_default()
+                            .and_time(*t),
+                        &Format::new().set_num_format("hh:mm:ss"),
+                    ),
+                    Value::DateTime(dt) => {
+                        sheet.write_datetime_with_format(r, col, *dt, &date_format)
+                    }
+                    // A workbook has no zones; the instant is written in UTC.
+                    Value::DateTimeTz(dt) => {
+                        sheet.write_datetime_with_format(r, col, dt.naive_utc(), &date_format)
+                    }
+                    Value::Uuid(u) => sheet.write_string(r, col, u.to_string()),
+                    Value::Interval(iv) => sheet.write_string(r, col, format_interval_text(iv)),
+                };
+                result.map_err(io_error)?;
+            }
+            self.next_row += 1;
+        }
+        Ok(())
+    }
+
+    fn finish(&mut self) -> GgsResult<()> {
+        if self.workbook.worksheets().is_empty() {
+            // A workbook needs a sheet to open at all.
+            self.workbook
+                .add_worksheet()
+                .set_name(self.default_sheet.clone())
+                .map_err(io_error)?;
+        }
+        // The zip is assembled in a temporary file (the writer needs to seek), then copied out,
+        // rather than built whole in memory.
+        let mut file = tempfile::tempfile().map_err(io_error)?;
+        self.workbook.save_to_writer(&mut file).map_err(io_error)?;
+        let mut output = self
+            .output
+            .take()
+            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+        file.seek(SeekFrom::Start(0)).map_err(io_error)?;
+        std::io::copy(&mut file, &mut output).map_err(io_error)?;
+        output.flush().map_err(io_error)
+    }
+}
+
+/// The largest integer a double holds exactly (2^53).
+const MAX_EXACT: u64 = 1 << 53;
+/// A worksheet's limits.
+const MAX_ROWS: u32 = 1_048_576;
+const MAX_COLUMNS: usize = 16_384;
+
+/// Whether a decimal's spelling survives a round trip through a double: at most 15 significant
+/// digits, as Excel itself keeps.
+fn decimal_fits_double(text: &str) -> bool {
+    let t = text.trim().trim_start_matches(['-', '+']);
+    if t.contains(['e', 'E']) {
+        return false;
+    }
+    let digits: String = t.chars().filter(|c| *c != '.').collect();
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    digits.trim_start_matches('0').trim_end_matches('0').len() <= 15
+}
+
+/// A cell holds at most 32,767 characters; longer text is cut rather than failing the workbook.
+fn clip(text: &str) -> String {
+    if text.chars().count() > MAX_CELL_TEXT {
+        text.chars().take(MAX_CELL_TEXT).collect()
+    } else {
+        text.to_string()
+    }
+}
+
+impl DataSink for ExcelSink {
+    fn start(&mut self, schema: &DataSchema, _cancel: &CancellationToken) -> GgsResult<()> {
+        let name = self.default_sheet.clone();
+        self.begin(&name, schema)
+    }
+    fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
+        self.add_rows(rows, cancel)
+    }
+    fn complete(&mut self, _cancel: &CancellationToken) -> GgsResult<()> {
+        self.finish()
+    }
+}
+
+impl MultiTableDataSink for ExcelSink {
+    fn begin_table(
+        &mut self,
+        table_name: &str,
+        schema: &DataSchema,
+        _cancel: &CancellationToken,
+    ) -> GgsResult<()> {
+        self.begin(table_name, schema)
+    }
+    fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
+        self.add_rows(rows, cancel)
+    }
+    fn end_table(&mut self, _cancel: &CancellationToken) -> GgsResult<()> {
+        Ok(())
+    }
+    fn complete(&mut self, _cancel: &CancellationToken) -> GgsResult<()> {
+        self.finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{column_letters, decimal_fits_double};
+
+    #[test]
+    fn columns_are_lettered_like_excel() {
+        assert_eq!(column_letters(0), "A");
+        assert_eq!(column_letters(25), "Z");
+        assert_eq!(column_letters(26), "AA");
+        assert_eq!(column_letters(701), "ZZ");
+        assert_eq!(column_letters(702), "AAA");
+    }
+
+    #[test]
+    fn only_exact_decimals_become_numbers() {
+        assert!(decimal_fits_double("123.45"));
+        assert!(decimal_fits_double("-0.000123"));
+        assert!(!decimal_fits_double("1234567890.1234567"));
+        assert!(!decimal_fits_double("12345678901234567"));
+    }
+}

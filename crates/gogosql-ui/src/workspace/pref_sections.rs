@@ -1,0 +1,667 @@
+//! The Preferences dialog's further sections: appearance, editor, results, execution, safety per
+//! environment, keyboard (editable shortcuts and presets), privacy and security (history, privacy
+//! mode, PIN lock, idle disconnection), work sessions and the optional assistant; plus export and
+//! import of the whole settings file. Each section is drawn on its own; the dialog
+//! (`overlays::preferences`) hosts them in its two-pane layout.
+
+use crate::file_dialogs::DialogPurpose;
+use crate::gestures;
+use crate::i18n::t;
+use crate::overlays::panes::{Filter, card};
+use crate::state::AppState;
+use egui::{RichText, Ui};
+use gogosql_abstractions::{
+    AiProvider, ConfirmStatements, ConnectionEnvironment, ExplorerLayout, ExtendedSettings,
+    ThemeChoice, UserSettings,
+};
+
+/// View state that is not a setting.
+#[derive(Default)]
+pub struct PrefView {
+    pin: String,
+    api_key: Option<String>,
+    capturing: Option<&'static str>,
+    message: Option<String>,
+    dialog: Option<crate::file_dialogs::PendingDialog>,
+    extensions: super::extensions::ExtensionsView,
+    plugins: super::plugins::PluginsView,
+}
+
+/// The sections of the dialog, in sidebar order.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum Section {
+    #[default]
+    General,
+    Appearance,
+    Editor,
+    Results,
+    Execution,
+    Safety,
+    Keyboard,
+    Privacy,
+    Sessions,
+    Assistant,
+    Mcp,
+    Extensions,
+    Plugins,
+}
+
+impl Section {
+    pub const ALL: [Section; 13] = [
+        Self::General,
+        Self::Appearance,
+        Self::Editor,
+        Self::Results,
+        Self::Execution,
+        Self::Safety,
+        Self::Keyboard,
+        Self::Privacy,
+        Self::Sessions,
+        Self::Assistant,
+        Self::Mcp,
+        Self::Extensions,
+        Self::Plugins,
+    ];
+
+    pub fn icon(self) -> &'static str {
+        use crate::icons as i;
+        match self {
+            Self::General => i::SETTINGS,
+            Self::Appearance => i::PALETTE,
+            Self::Editor => i::EDITOR,
+            Self::Results => i::TABLE,
+            Self::Execution => i::PLAY,
+            Self::Safety => i::SHIELD,
+            Self::Keyboard => i::KEYBOARD,
+            Self::Privacy => i::PRIVACY,
+            Self::Sessions => i::SESSIONS,
+            Self::Assistant => i::ASSISTANT,
+            Self::Mcp => i::MCP,
+            Self::Extensions => i::EXTENSIONS,
+            Self::Plugins => i::PLUGINS,
+        }
+    }
+
+    pub fn title_key(self) -> &'static str {
+        match self {
+            Self::General => "Settings_General",
+            Self::Appearance => "Settings_Appearance",
+            Self::Editor => "Settings_Editor",
+            Self::Results => "Settings_Results",
+            Self::Execution => "Settings_Execution",
+            Self::Safety => "Settings_Environments",
+            Self::Keyboard => "Settings_Keyboard",
+            Self::Privacy => "Settings_Privacy",
+            Self::Sessions => "WorkSession_Title",
+            Self::Assistant => "Assistant_Title",
+            Self::Mcp => "Mcp_Title",
+            Self::Extensions => "Tools_Title",
+            Self::Plugins => "Plugins_Title",
+        }
+    }
+
+    /// The labels the search looks through (besides the title).
+    pub fn label_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::General => &[
+                "Menu_Language",
+                "Settings_RememberPasswords",
+                "Info_Settings_RememberPasswords",
+            ],
+            Self::Appearance => &[
+                "Settings_Theme",
+                "Settings_HighContrast",
+                "Settings_ReduceMotion",
+                "Settings_UiScale",
+                "Settings_EditorFontFile",
+                "Settings_ExplorerLayout",
+            ],
+            Self::Editor => &[
+                "Settings_EditorFontSize",
+                "Settings_ShowLineNumbers",
+                "Settings_TabWidth",
+                "Settings_InsertSpaces",
+                "Settings_WordWrap",
+                "Settings_AutoComplete",
+            ],
+            Self::Results => &[
+                "Settings_RowLimit",
+                "Settings_DateFormat",
+                "Settings_NullText",
+                "Settings_ThousandsSeparator",
+                "Settings_ZebraRows",
+                "Settings_ColorByType",
+            ],
+            Self::Execution => &["Settings_StatementTimeout", "Settings_WarnUnbounded"],
+            Self::Safety => &[
+                "Settings_ConfirmGrid",
+                "Settings_AutoCommit",
+                "Settings_BlockData",
+                "Settings_BlockStructure",
+                "Settings_BlockScripts",
+                "Settings_BlockImport",
+                "Settings_DetectConcurrent",
+                "Settings_IdleTransaction",
+            ],
+            Self::Keyboard => &["Settings_KeymapPreset"],
+            Self::Privacy => &[
+                "Settings_HistorySkipSecrets",
+                "Settings_PrivacyMode",
+                "Settings_Lock",
+                "Settings_LockAfter",
+                "Settings_DisconnectAfter",
+            ],
+            Self::Sessions => &["Settings_ReconnectAnswer"],
+            Self::Assistant => &[
+                "Settings_AiEnabled",
+                "Settings_AiUrl",
+                "Settings_AiModel",
+                "Settings_AiKey",
+                "Settings_AiSendSchema",
+                "Settings_AiAutoRun",
+            ],
+            Self::Mcp | Self::Extensions | Self::Plugins => &[],
+        }
+    }
+
+    /// Whether the section's title or one of its labels contains `query` (lower-cased).
+    pub fn matches(self, query: &str) -> bool {
+        std::iter::once(self.title_key())
+            .chain(self.label_keys().iter().copied())
+            .any(|k| t(k).to_lowercase().contains(query))
+    }
+}
+
+/// Draws one section's settings. `f` marks the rows matching the search.
+pub fn section_ui(
+    ui: &mut Ui,
+    section: Section,
+    state: &mut AppState,
+    edited: &mut UserSettings,
+    view: &mut PrefView,
+    f: &mut Filter,
+) {
+    match section {
+        Section::General => general(ui, state, edited, f),
+        Section::Editor => editor(ui, edited, f),
+        Section::Results => results(ui, edited, f),
+        _ => {}
+    }
+    let ext: &mut ExtendedSettings = &mut edited.ext;
+    match section {
+        Section::Appearance => card(ui, None, |ui| {
+            f.row(ui, &t("Settings_Theme"), |ui| {
+                for c in ThemeChoice::ALL {
+                    if ui.selectable_label(ext.theme == c, t(c.key())).clicked() {
+                        ext.theme = c;
+                    }
+                }
+            });
+            f.check(ui, &mut ext.high_contrast, &t("Settings_HighContrast"));
+            f.check(ui, &mut ext.reduce_motion, &t("Settings_ReduceMotion"));
+            f.row(ui, &t("Settings_ExplorerLayout"), |ui| {
+                let named = egui::ComboBox::from_id_salt("pref_explorer_layout")
+                    .selected_text(t(ext.explorer_layout.key()))
+                    .show_ui(ui, |ui| {
+                        for l in ExplorerLayout::ALL {
+                            ui.selectable_value(&mut ext.explorer_layout, l, t(l.key()));
+                        }
+                    });
+                crate::widgets::name_combo(&named.response, &t("Settings_ExplorerLayout"));
+            });
+            f.row(ui, &t("Settings_UiScale"), |ui| {
+                ui.add(egui::Slider::new(&mut ext.ui_scale, 0.75..=2.0).step_by(0.05));
+            });
+            f.row(ui, &t("Settings_EditorFontFile"), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ext.editor_font_file)
+                        .hint_text("MyFont.ttf")
+                        .desired_width(260.0),
+                );
+            });
+        }),
+        Section::Editor => card(ui, None, |ui| {
+            f.row(ui, &t("Settings_TabWidth"), |ui| {
+                ui.add(egui::DragValue::new(&mut ext.tab_width).range(1..=16));
+            });
+            f.check(ui, &mut ext.insert_spaces, &t("Settings_InsertSpaces"));
+            f.check(ui, &mut ext.word_wrap, &t("Settings_WordWrap"));
+            f.check(ui, &mut ext.auto_complete, &t("Settings_AutoComplete"));
+            f.check(
+                ui,
+                &mut ext.flag_unknown_names,
+                &t("Settings_FlagUnknownNames"),
+            );
+        }),
+        Section::Results => card(ui, None, |ui| {
+            f.row(ui, &t("Settings_DateFormat"), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ext.date_format)
+                        .hint_text("%Y-%m-%d %H:%M:%S")
+                        .desired_width(200.0),
+                );
+            });
+            f.row(ui, &t("Settings_NullText"), |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ext.null_text)
+                        .hint_text("NULL")
+                        .desired_width(120.0),
+                );
+            });
+            f.check(
+                ui,
+                &mut ext.thousands_separator,
+                &t("Settings_ThousandsSeparator"),
+            );
+            f.check(ui, &mut ext.zebra_rows, &t("Settings_ZebraRows"));
+            f.check(ui, &mut ext.color_by_type, &t("Settings_ColorByType"));
+        }),
+        Section::Execution => card(ui, None, |ui| {
+            f.row(ui, &t("Settings_StatementTimeout"), |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut ext.statement_timeout_seconds)
+                        .range(0..=86_400)
+                        .suffix(" s"),
+                );
+            });
+            f.check(
+                ui,
+                &mut ext.warn_unbounded_writes,
+                &t("Settings_WarnUnbounded"),
+            );
+        }),
+        Section::Safety => {
+            crate::widgets::hint(ui, t("Settings_EnvironmentsHint"));
+            ui.add_space(6.0);
+            for env in ConnectionEnvironment::ALL {
+                let color = crate::theme::Palette::of(ui.ctx()).environment(env);
+                let title = format!("{}  {}", crate::icons::ENVIRONMENT, t(env.key()));
+                card(ui, None, |ui| {
+                    ui.label(
+                        RichText::new(title)
+                            .family(crate::theme::semibold_family())
+                            .color(color),
+                    );
+                    let r = ext.environments.of_mut(env);
+                    ui.horizontal_wrapped(|ui| {
+                        for c in ConfirmStatements::ALL {
+                            if ui.selectable_label(r.confirm == c, t(c.key())).clicked() {
+                                r.confirm = c;
+                            }
+                        }
+                    });
+                    egui::Grid::new(("pref_env_grid", env.key()))
+                        .num_columns(2)
+                        .spacing([24.0, 6.0])
+                        .show(ui, |ui| {
+                            f.check(ui, &mut r.confirm_grid_edits, &t("Settings_ConfirmGrid"));
+                            f.check(ui, &mut r.auto_commit, &t("Settings_AutoCommit"));
+                            ui.end_row();
+                            f.check(ui, &mut r.block_data_edit, &t("Settings_BlockData"));
+                            f.check(ui, &mut r.block_structure, &t("Settings_BlockStructure"));
+                            ui.end_row();
+                            f.check(ui, &mut r.block_scripts, &t("Settings_BlockScripts"));
+                            f.check(ui, &mut r.block_import, &t("Settings_BlockImport"));
+                            ui.end_row();
+                            f.check(
+                                ui,
+                                &mut r.detect_concurrent_changes,
+                                &t("Settings_DetectConcurrent"),
+                            )
+                            .on_hover_text(t("Settings_DetectConcurrentTip"));
+                            ui.end_row();
+                        });
+                    f.row(ui, &t("Settings_IdleTransaction"), |ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut r.idle_transaction_seconds)
+                                .range(0..=86_400)
+                                .suffix(" s"),
+                        );
+                    });
+                });
+            }
+        }
+        Section::Keyboard => keyboard(ui, ext, view, f),
+        Section::Privacy => privacy(ui, ext, view, f),
+        Section::Sessions => card(ui, None, |ui| {
+            f.row(ui, &t("Settings_ReconnectAnswer"), |ui| {
+                for (value, key) in [
+                    ("", "Settings_ReconnectAsk"),
+                    ("all", "WorkSession_ReconnectAll"),
+                    ("none", "WorkSession_ReconnectNone"),
+                ] {
+                    if ui
+                        .selectable_label(ext.reconnect_answer == value, t(key))
+                        .clicked()
+                    {
+                        ext.reconnect_answer = value.to_string();
+                    }
+                }
+            });
+        }),
+        Section::Assistant => assistant(ui, state, ext, view, f),
+        Section::Mcp => card(ui, None, |ui| {
+            super::mcp::preferences_ui(ui, state, &mut ext.mcp);
+        }),
+        Section::Extensions => {
+            super::extensions::preferences_ui(ui, &mut ext.external_tools, &mut view.extensions);
+        }
+        Section::Plugins => {
+            super::plugins::preferences_ui(ui, state, &mut view.plugins);
+        }
+        Section::General => {}
+    }
+}
+
+fn general(ui: &mut Ui, state: &AppState, edited: &mut UserSettings, f: &mut Filter) {
+    card(ui, None, |ui| {
+        let current = gogosql_localization::current_culture();
+        let cultures = gogosql_localization::supported_cultures();
+        let current_name = cultures
+            .iter()
+            .find(|(c, _)| *c == current)
+            .map(|(_, key)| t(key))
+            .unwrap_or(current.clone());
+        let mut chosen = None;
+        f.row(ui, &t("Menu_Language"), |ui| {
+            let named = egui::ComboBox::from_id_salt("pref_language")
+                .selected_text(current_name)
+                .width(220.0)
+                .show_ui(ui, |ui| {
+                    for (code, key) in &cultures {
+                        if ui.selectable_label(*code == current, t(key)).clicked() {
+                            chosen = Some(code.to_string());
+                        }
+                    }
+                });
+            crate::widgets::name_combo(&named.response, &t("Menu_Language"));
+        });
+        if let Some(code) = chosen {
+            // Applied at once, so the dialog itself shows the choice.
+            gogosql_localization::set_culture(&code);
+            edited.culture = Some(code);
+        }
+    });
+    card(ui, None, |ui| {
+        f.check(
+            ui,
+            &mut edited.remember_passwords,
+            &t("Settings_RememberPasswords"),
+        );
+        crate::widgets::hint(ui, t("Info_Settings_RememberPasswords"));
+        crate::widgets::hint(ui, t(&state.stores.secret_location_key()));
+    });
+}
+
+fn editor(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
+    card(ui, None, |ui| {
+        f.row(ui, &t("Settings_EditorFontSize"), |ui| {
+            ui.add(egui::Slider::new(&mut edited.editor_font_size, 8.0..=32.0).step_by(1.0));
+        });
+        f.check(
+            ui,
+            &mut edited.show_line_numbers,
+            &t("Settings_ShowLineNumbers"),
+        );
+    });
+}
+
+fn results(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
+    card(ui, None, |ui| {
+        f.row(ui, &t("Settings_RowLimit"), |ui| {
+            ui.add(
+                egui::DragValue::new(&mut edited.result_row_limit)
+                    .range(1..=1_000_000)
+                    .speed(50.0),
+            );
+        });
+        crate::widgets::hint(ui, t("Info_Settings_RowLimit"));
+    });
+}
+
+fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut Filter) {
+    card(ui, None, |ui| {
+        f.row(ui, &t("Settings_KeymapPreset"), |ui| {
+            for (name, map) in super::keymap::presets() {
+                if ui.button(name).clicked() {
+                    ext.shortcuts = map;
+                }
+            }
+        });
+    });
+    // Capturing: the next key pressed becomes the binding; Escape cancels, Backspace unbinds.
+    if let Some(id) = view.capturing {
+        let pressed = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => Some((*key, *modifiers)),
+                _ => None,
+            })
+        });
+        if let Some((key, modifiers)) = pressed {
+            match key {
+                egui::Key::Escape => {}
+                egui::Key::Backspace if modifiers.is_none() => {
+                    ext.shortcuts.insert(id.to_string(), String::new());
+                }
+                _ => {
+                    let s = super::keymap::from_event(modifiers, key);
+                    ext.shortcuts.insert(id.to_string(), gestures::text(&s));
+                }
+            }
+            view.capturing = None;
+        }
+    }
+    card(ui, None, |ui| {
+        egui::Grid::new("pref_keys_grid")
+            .striped(true)
+            .num_columns(3)
+            .min_col_width(160.0)
+            .show(ui, |ui| {
+                for (id, label, default) in super::keymap::bindable() {
+                    let label = t(label);
+                    f.frame(ui, &label, |ui| ui.label(&label));
+                    let current = match ext.shortcuts.get(id) {
+                        Some(s) if s.is_empty() => t("Settings_Unbound"),
+                        Some(s) => s.clone(),
+                        None => gestures::text(&default),
+                    };
+                    let text = if view.capturing == Some(id) {
+                        t("Settings_PressKeys")
+                    } else {
+                        current
+                    };
+                    if ui.button(text).clicked() {
+                        view.capturing = Some(id);
+                    }
+                    if ext.shortcuts.contains_key(id)
+                        && ui.small_button(t("Settings_ResetKey")).clicked()
+                    {
+                        ext.shortcuts.remove(id);
+                    }
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut Filter) {
+    card(ui, None, |ui| {
+        f.check(
+            ui,
+            &mut ext.history_skip_secrets,
+            &t("Settings_HistorySkipSecrets"),
+        );
+        f.check(ui, &mut ext.privacy_mode, &t("Settings_PrivacyMode"));
+    });
+    card(ui, Some(&t("Settings_Lock")), |ui| {
+        f.frame(ui, &t("Settings_Lock"), |ui| {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut view.pin)
+                        .password(true)
+                        .hint_text(t("Lock_Pin"))
+                        .desired_width(120.0),
+                );
+                if ui
+                    .add_enabled(view.pin.len() >= 4, egui::Button::new(t("Settings_SetPin")))
+                    .clicked()
+                {
+                    ext.lock_pin_hash = gogosql_persistence::salted_hash(&view.pin);
+                    view.pin.clear();
+                    view.message = Some(t("Settings_PinSet"));
+                }
+                if !ext.lock_pin_hash.is_empty() && ui.button(t("Settings_ClearPin")).clicked() {
+                    ext.lock_pin_hash.clear();
+                }
+            });
+        });
+        f.row(ui, &t("Settings_LockAfter"), |ui| {
+            ui.add(
+                egui::DragValue::new(&mut ext.lock_after_minutes)
+                    .range(0..=1440)
+                    .suffix(" min"),
+            );
+        });
+        f.row(ui, &t("Settings_DisconnectAfter"), |ui| {
+            ui.add(
+                egui::DragValue::new(&mut ext.disconnect_after_minutes)
+                    .range(0..=1440)
+                    .suffix(" min"),
+            );
+        });
+    });
+}
+
+fn assistant(
+    ui: &mut Ui,
+    state: &mut AppState,
+    ext: &mut ExtendedSettings,
+    view: &mut PrefView,
+    f: &mut Filter,
+) {
+    let ai = &mut ext.ai;
+    card(ui, None, |ui| {
+        f.check(ui, &mut ai.enabled, &t("Settings_AiEnabled"));
+        crate::widgets::hint(ui, t("Settings_AiHint"));
+    });
+    card(ui, None, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for p in AiProvider::ALL {
+                if ui.selectable_label(ai.provider == p, p.label()).clicked() {
+                    ai.provider = p;
+                    ai.base_url = p.default_url().to_string();
+                    ai.model.clear();
+                }
+            }
+        });
+        f.row(ui, &t("Settings_AiUrl"), |ui| {
+            ui.add(egui::TextEdit::singleline(&mut ai.base_url).desired_width(260.0));
+        });
+        f.row(ui, &t("Settings_AiModel"), |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut ai.model)
+                    .hint_text(super::ai::default_model(ai.provider))
+                    .desired_width(200.0),
+            );
+        });
+        let key = view.api_key.get_or_insert_with(|| {
+            state
+                .stores
+                .app_secret(super::ai::KEY_SECRET)
+                .unwrap_or_default()
+        });
+        f.row(ui, &t("Settings_AiKey"), |ui| {
+            if ui
+                .add(
+                    egui::TextEdit::singleline(key)
+                        .password(true)
+                        .desired_width(260.0),
+                )
+                .lost_focus()
+            {
+                let _ = state.stores.set_app_secret(super::ai::KEY_SECRET, key);
+            }
+        });
+    });
+    card(ui, None, |ui| {
+        f.check(ui, &mut ai.send_schema, &t("Settings_AiSendSchema"));
+        f.check(ui, &mut ai.auto_run_reads, &t("Settings_AiAutoRun"));
+    });
+}
+
+/// The Export and Import buttons of the footer, and the pick-up of their file dialogs.
+pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView) {
+    {
+        let idle = view.dialog.is_none();
+        let json_filter = || vec![("JSON".to_string(), vec!["json".to_string()])];
+        if ui
+            .add_enabled(idle, egui::Button::new(t("Settings_Export")))
+            .clicked()
+        {
+            view.dialog = Some(crate::file_dialogs::save_file(
+                ui.ctx(),
+                DialogPurpose::Other("settings_export".into()),
+                t("Settings_Export"),
+                "gogosql-settings.json".into(),
+                json_filter(),
+            ));
+        }
+        if ui
+            .add_enabled(idle, egui::Button::new(t("Settings_Import")))
+            .clicked()
+        {
+            view.dialog = Some(crate::file_dialogs::open_file(
+                ui.ctx(),
+                DialogPurpose::Other("settings_import".into()),
+                t("Settings_Import"),
+                json_filter(),
+            ));
+        }
+    }
+    // The dialogs run on their own thread; the answer is picked up here.
+    let answer = view
+        .dialog
+        .as_ref()
+        .and_then(|d| d.poll().map(|a| (d.purpose.clone(), a)));
+    if let Some((purpose, answer)) = answer {
+        view.dialog = None;
+        match (purpose, answer) {
+            (DialogPurpose::Other(tag), Some(path)) if tag == "settings_export" => {
+                let json = serde_json::to_string_pretty(edited).unwrap_or_default();
+                view.message = Some(match std::fs::write(&path, json) {
+                    Ok(()) => t("Settings_Exported"),
+                    Err(e) => e.to_string(),
+                });
+            }
+            (DialogPurpose::Other(tag), Some(path)) if tag == "settings_import" => {
+                match std::fs::read_to_string(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| {
+                        serde_json::from_str::<UserSettings>(&s).map_err(|e| e.to_string())
+                    }) {
+                    Ok(mut s) => {
+                        // The PIN is not taken from a file.
+                        s.ext.lock_pin_hash = edited.ext.lock_pin_hash.clone();
+                        *edited = s;
+                        view.message = Some(t("Settings_Imported"));
+                    }
+                    Err(e) => view.message = Some(e),
+                }
+            }
+            _ => {}
+        }
+    } else if view.dialog.is_some() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(200));
+    }
+    if let Some(m) = &view.message {
+        crate::widgets::hint(ui, m.clone());
+    }
+}

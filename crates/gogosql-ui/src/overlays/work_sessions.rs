@@ -1,0 +1,107 @@
+//! Work sessions: the question asked when a restored session's connections are not open (the
+//! sessions themselves are managed on the work sessions page, `shell::sessions_page`).
+
+use super::{Overlay, OverlayResult};
+use crate::i18n::{t, tf};
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use crate::workspace::{WorkbenchCommand as W, wb};
+use egui::{RichText, Ui};
+use gogosql_abstractions::ConnectionDescriptor;
+
+/// "Reconnect the connections of this work session?" — all, a choice, or none.
+pub struct ReconnectPrompt {
+    session_name: String,
+    connections: Vec<(ConnectionDescriptor, bool)>,
+    remember: bool,
+}
+
+impl ReconnectPrompt {
+    pub fn new(session_name: String, connections: Vec<ConnectionDescriptor>) -> Self {
+        Self {
+            session_name,
+            connections: connections.into_iter().map(|c| (c, true)).collect(),
+            remember: false,
+        }
+    }
+}
+
+impl Overlay for ReconnectPrompt {
+    fn width(&self) -> f32 {
+        480.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        ui.label(
+            RichText::new(t("WorkSession_ReconnectTitle"))
+                .size(18.0)
+                .family(theme::semibold_family()),
+        );
+        ui.add_space(6.0);
+        ui.label(tf("WorkSession_ReconnectMessage", &[&self.session_name]));
+        ui.add_space(8.0);
+        for (descriptor, chosen) in &mut self.connections {
+            ui.horizontal(|ui| {
+                ui.checkbox(chosen, "");
+                ui.label(
+                    RichText::new(crate::workspace::connection_name(descriptor))
+                        .family(theme::semibold_family()),
+                );
+                widgets::soft_badge(
+                    ui,
+                    &t(descriptor.environment.key()),
+                    p.environment(descriptor.environment),
+                );
+            });
+        }
+        ui.add_space(8.0);
+        ui.checkbox(&mut self.remember, t("WorkSession_RememberAnswer"));
+        widgets::hint(ui, t("WorkSession_RememberHint"));
+        ui.add_space(12.0);
+        let all: Vec<ConnectionDescriptor> =
+            self.connections.iter().map(|(d, _)| d.clone()).collect();
+        let chosen: Vec<ConnectionDescriptor> = self
+            .connections
+            .iter()
+            .filter(|(_, c)| *c)
+            .map(|(d, _)| d.clone())
+            .collect();
+        let remember = self.remember;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), super::FOOTER_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .add(AccentButton::new(t("WorkSession_ReconnectAll")))
+                    .clicked()
+                {
+                    state.send(wb(W::Reconnect {
+                        connections: all,
+                        remember: remember.then_some("all"),
+                    }));
+                    result = OverlayResult::Close;
+                }
+                if widgets::button(ui, None, &t("WorkSession_ReconnectChosen")).clicked() {
+                    state.send(wb(W::Reconnect {
+                        connections: chosen,
+                        remember: None,
+                    }));
+                    result = OverlayResult::Close;
+                }
+                if widgets::button(ui, None, &t("WorkSession_ReconnectNone")).clicked() {
+                    if remember {
+                        state.send(wb(W::Reconnect {
+                            connections: Vec::new(),
+                            remember: Some("none"),
+                        }));
+                    }
+                    result = OverlayResult::Close;
+                }
+            },
+        );
+        result
+    }
+}

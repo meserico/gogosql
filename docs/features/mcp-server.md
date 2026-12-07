@@ -1,0 +1,200 @@
+# MCP server for AI agents
+
+GoGoSql can lend its tools to an AI agent through the Model Context Protocol: the agent lists
+connections, browses objects, runs queries, compares schemas and more, always within the powers
+you grant. The server is **off by default**, and every power that writes is off until you turn
+it on.
+
+## Turning it on
+
+Open **Preferences ▸ MCP server** and pick a mode other than **Disabled**. The mode decides what
+an agent may do (see [Modes and powers](#modes-and-powers)); then connect the agent in one of two
+ways:
+
+| | stdio | HTTP |
+|---|---|---|
+| GoGoSql window needed | no | yes |
+| Connections | the saved ones, opened on demand | the ones open in the app |
+| Writes | the mode plus `--allow-writes` | the mode plus your approval for each statement |
+| Authentication | none needed: the agent starts the process | an access token |
+
+stdio suits coding agents that work on their own; HTTP suits working side by side with an agent
+while you watch the app.
+
+### stdio: the agent starts GoGoSql
+
+```
+gogosql --mcp-stdio [--connection NAME]... [--allow-writes] [--max-rows N]
+```
+
+The agent starts GoGoSql as a child process and talks to it over standard input and output. No
+window and no port open. The tools use the **saved connections** (passwords come from the system
+keychain); each opens on first use and closes when the agent ends the process.
+
+- **`--connection NAME`** (repeatable) narrows the connections the preferences allow. It never
+  widens them: a connection must be allowed by both.
+- **`--allow-writes`** keeps the powers that write. Without it they are dropped from the mode:
+  nobody is there to approve a statement, so starting with the flag is the approval.
+- **`--max-rows N`** replaces the row cap of the preferences.
+- With the mode set to **Disabled** the process exits with an error.
+- `GOGOSQL_DATA_DIR` picks another profile folder, as for the app. Logs go to standard error
+  and the log file; standard output carries only protocol messages.
+
+Claude Code:
+
+```
+claude mcp add gogosql -- /path/to/gogosql --mcp-stdio --connection "Sales (dev)"
+```
+
+or, shared with a project, in `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "gogosql": {
+      "command": "/path/to/gogosql",
+      "args": ["--mcp-stdio", "--connection", "Sales (dev)"]
+    }
+  }
+}
+```
+
+Claude Desktop, in `claude_desktop_config.json` (Settings ▸ Developer ▸ Edit config):
+
+```json
+{
+  "mcpServers": {
+    "gogosql": {
+      "command": "C:\\Program Files\\GoGoSql\\gogosql.exe",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+
+Any other agent that starts a stdio MCP server works the same way. On Windows the release build
+is a windowed program, and it still uses the pipes of the agent that starts it.
+
+### HTTP: the agent talks to the running app
+
+With a mode chosen, the app listens on `http://127.0.0.1:7431/mcp` (the port can be changed).
+Every request must carry the access token as `Authorization: Bearer <token>`: **Copy access
+token** in the preferences copies it; it is kept in the system keychain. Requests from web pages
+of other sites are refused. **Accept connections from other computers** listens on every network
+interface; leave it off unless you need it.
+
+```
+claude mcp add --transport http gogosql http://127.0.0.1:7431/mcp \
+  --header "Authorization: Bearer <token>"
+```
+
+Here the tools use the connections **open in the app**, and every statement that writes waits
+for you to click **Run it** in an approval window; it is refused after five minutes.
+
+## Modes and powers
+
+| Mode | What the agent may do |
+|---|---|
+| **Disabled** | nothing: neither transport starts |
+| **Read-only** | read data and read metadata and DDL |
+| **Read-write** | the above, plus INSERT, UPDATE, DELETE, MERGE/UPSERT, TRUNCATE, CREATE, ALTER, DROP, executing functions, transaction control, row locking |
+| **Administrator** | every power, the engine-specific ones included |
+| **Custom** | each power on or off; it starts from the mode in force when you pick it |
+
+The general powers are: read data, read metadata and DDL, INSERT, UPDATE, DELETE, MERGE/UPSERT,
+TRUNCATE, CREATE, ALTER, DROP, GRANT/REVOKE with users and roles, execute functions, transaction
+control, import and export files, backup and restore, session management (kill), maintenance
+(VACUUM, ANALYZE, REINDEX, DBCC CHECK…), server configuration, and row locking.
+
+The destructive commands of each engine are separate powers, off except in Administrator:
+
+| Engine | Powers |
+|---|---|
+| PostgreSQL | DROP DATABASE, ALTER SYSTEM, ending or cancelling backends, COPY … PROGRAM |
+| SQL Server | DROP DATABASE, SHUTDOWN, DBCC commands that change things, xp_cmdshell, sp_configure / RECONFIGURE, BACKUP / RESTORE |
+| MySQL, MariaDB | DROP DATABASE / SCHEMA, SET GLOBAL / PERSIST, LOAD DATA, FLUSH, KILL |
+| Oracle | DROP USER … CASCADE, PURGE, FLASHBACK, ALTER SYSTEM, SHUTDOWN / STARTUP |
+| SQLite | ATTACH / DETACH, VACUUM INTO, PRAGMA statements that write |
+| DuckDB | ATTACH / DETACH, COPY … TO, INSTALL / LOAD of extensions, EXPORT DATABASE |
+| ODBC | statements GoGoSql cannot recognise |
+
+### Stored procedures, anonymous blocks and dynamic SQL
+
+They can do anything, and GoGoSql cannot see inside them, so they follow one rule in **every**
+mode, Administrator included: while **Allow executing write procedures** is off (the default),
+they are refused. Turning it on grants nothing by itself: a procedure call also needs *execute
+functions*, INSERT, UPDATE and DELETE, and an anonymous block or dynamic SQL needs every general
+power. So Read-only still refuses them all, and Read-write runs procedure calls only.
+
+| Engine | Refused while the option is off |
+|---|---|
+| SQL Server | `EXEC`, `EXECUTE`, `sp_executesql`, `EXEC('…')`, a procedure named alone at the start of a batch. A bare name is looked up in the catalogue: a procedure is treated as `EXEC`; anything else, or a name that cannot be resolved, is refused even with the option on. Read-only system procedures (`sp_help`, `sp_who`, `sp_columns`…) pass as metadata reads. |
+| PostgreSQL | `CALL`, `DO`, `PREPARE` / `EXECUTE`, `dblink*` |
+| MySQL, MariaDB | `CALL`, `PREPARE` |
+| Oracle | `CALL`, `EXEC`, anonymous `BEGIN … END` / `DECLARE` blocks, `EXECUTE IMMEDIATE`, `DBMS_SQL`, functions declared `PRAGMA AUTONOMOUS_TRANSACTION` |
+| DuckDB | `CALL` |
+| SQLite | `load_extension` |
+| ODBC | `CALL`, `EXEC`, `{call …}` |
+
+## What keeps an agent in bounds
+
+- **Every statement is read in full.** GoGoSql splits the text with the dialect of the
+  connection and reads every word of every statement, so batches without semicolons, CTEs that
+  modify data, `EXPLAIN ANALYZE`, `SELECT … INTO`, `INTO OUTFILE`, file-reading functions,
+  sequences, comments and string literals are all classified correctly. A statement it does not
+  recognise is refused, and a refusal names the missing power.
+- **Reads cannot write behind its back.** A statement that only reads runs in a transaction that
+  is rolled back, read-only where the engine allows it:
+
+  | Engine | How a read runs | What is still possible |
+  |---|---|---|
+  | PostgreSQL | read-only transaction, rolled back | extensions that open their own connection are blocked by name only (`dblink*`) |
+  | MySQL, MariaDB | read-only transaction, rolled back | non-transactional and temporary tables can still be written |
+  | Oracle | read-only transaction, rolled back | functions with autonomous transactions are refused beforehand |
+  | SQL Server | transaction, rolled back | extended procedures and OPENQUERY are not covered |
+  | SQLite, DuckDB | transaction, rolled back | functions cannot write |
+  | ODBC | the connection is switched to read-only for the read | some drivers take it as a hint; the settings page shows what each driver answered |
+
+- **Locking reads** (`SELECT … FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE MODE`, `UPDLOCK` and
+  similar hints) need only the row-locking power, never UPDATE. They run in a transaction that is
+  rolled back, which releases the locks.
+- **Removing is dropping.** `ALTER TABLE … DROP COLUMN / CONSTRAINT / INDEX / PARTITION` needs
+  both ALTER and DROP, so a Custom mode with ALTER but not DROP can add and change columns but not
+  remove them. `ALTER COLUMN … DROP DEFAULT / NOT NULL` needs ALTER only.
+- **Allowed connections.** *Connections MCP clients may use* takes names or ids, separated by
+  commas; empty means all.
+- **Read-only connections stay read-only**, whatever the mode.
+- **Approval.** Over HTTP, anything that writes waits for **Run it**, also on production
+  connections and whatever the mode.
+- **Pending transactions.** A read is refused, with the reason, when the connection has a
+  transaction open in the app, instead of running outside the safety transaction.
+- **Rows per query** caps every result.
+- **Every call is logged**: in the activity list of the preferences, and in the log file for
+  stdio.
+
+## Tools
+
+An agent sees only the tools whose powers are granted, and each call is checked again.
+
+| Tool | Needs | What it does |
+|---|---|---|
+| `list_connections`, `connect`, `disconnect` | metadata | the connections (stdio opens and closes saved ones) |
+| `browse` | metadata | the object tree, one level at a time |
+| `list_objects`, `describe_table`, `object_ddl`, `search_objects` | metadata | objects, definitions, CREATE scripts, search by name |
+| `search_data` | read data | rows where a text column contains a text |
+| `run_query` | read data, plus the powers of each statement | runs SQL, paged with `offset` and `limit` |
+| `explain` | read data | the execution plan, without running the statement |
+| `classify_sql` | metadata | the powers a SQL text needs, and whether it would run |
+| `apply_ddl` | the powers of each statement | the table designer: preview, then apply |
+| `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply |
+| `export_query` | read data, files | export to CSV or JSON |
+| `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview, then apply |
+| `schema_compare` | metadata | compares two schemas and returns the synchronisation script, without running it |
+| `data_compare` | read data | compares two tables by key, with numeric tolerance and ignored columns; counts, sample keys and the synchronisation script, without running it |
+| `transfer_table` | read data, INSERT (and TRUNCATE, CREATE, DROP, UPDATE, MERGE by option) | copies a table between connections, also between engines; preview, then apply |
+| `admin_view` | metadata | server variables, sizes, locks, users and roles, log, jobs, expensive queries, waits |
+| `list_sessions`, `kill_session` | metadata, session management | the activity monitor |
+| `backup`, `restore` | backup and restore (restore also DROP, CREATE, INSERT) | preview, then apply |
+| `grant` | security | GRANT and REVOKE; preview, then apply |
+| `query_history`, `saved_queries`, `work_sessions` | read data, metadata | the app's history, saved queries and snippets, workspaces |
+| `er_diagram` | metadata | an ER diagram of a schema, as SVG |

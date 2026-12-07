@@ -1,0 +1,399 @@
+//! In-memory fakes shared by this crate's tests: a dialect, a scripted driver connection and a
+//! provider producing it.
+
+use crate::driver::{
+    CancelHandle, ColumnOrigin, CommandOptions, DriverColumn, DriverConnection, DriverResult,
+    Parameter,
+};
+use crate::provider::{CatalogReader, DatabaseProvider, ObjectScripter};
+use crate::scripting::ScripterTemplate;
+use gogosql_abstractions::{
+    CancellationToken, ColumnDefinition, ConnectionDescriptor, ConnectionParameter, GgsError,
+    GgsResult, MetadataNode, MetadataNodeKind, ProviderCapabilities, ProviderId, ServerInfo,
+    SplitterOptions, TableDefinition, Value, ValueKind,
+};
+use gogosql_sql::{AnsiDdlGenerator, DdlGenerator, Dialect};
+use parking_lot::Mutex;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+
+pub struct TestDialect;
+
+impl Dialect for TestDialect {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::new("fake")
+    }
+    fn splitter_options(&self) -> &SplitterOptions {
+        static OPTIONS: OnceLock<SplitterOptions> = OnceLock::new();
+        OPTIONS.get_or_init(SplitterOptions::ansi)
+    }
+    fn keywords(&self) -> &[&'static str] {
+        &["SELECT", "FROM", "WHERE", "UPDATE"]
+    }
+    fn ddl(&self) -> &dyn DdlGenerator {
+        static DDL: OnceLock<AnsiDdlGenerator> = OnceLock::new();
+        DDL.get_or_init(AnsiDdlGenerator::default)
+    }
+}
+
+pub fn descriptor(read_only: bool) -> ConnectionDescriptor {
+    ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: "fake".into(),
+        provider_id: ProviderId::new("fake"),
+        parameters: BTreeMap::new(),
+        environment: Default::default(),
+        is_read_only: read_only,
+    }
+}
+
+pub type Handler =
+    dyn Fn(&str, &[Parameter]) -> GgsResult<(Vec<DriverResult>, Vec<String>)> + Send + Sync;
+
+/// What every fake connection of one provider shares, so a test can look inside.
+pub struct FakeServer {
+    /// Every command, in order: statement text, or `BEGIN` / `COMMIT` / `ROLLBACK` for the
+    /// driver's own transaction calls.
+    pub log: Mutex<Vec<String>>,
+    pub params: Mutex<Vec<Vec<Parameter>>>,
+    pub alive: AtomicBool,
+    pub cancelled: AtomicUsize,
+    pub connects: AtomicUsize,
+    pub last_options: Mutex<Option<CommandOptions>>,
+    pub handler: Mutex<Arc<Handler>>,
+    /// Streaming yields one result set and a message, then fails.
+    pub partial_then_fail: AtomicBool,
+    pub savepoints: AtomicBool,
+}
+
+impl FakeServer {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            log: Mutex::new(Vec::new()),
+            params: Mutex::new(Vec::new()),
+            alive: AtomicBool::new(true),
+            cancelled: AtomicUsize::new(0),
+            connects: AtomicUsize::new(0),
+            last_options: Mutex::new(None),
+            handler: Mutex::new(Arc::new(default_handler)),
+            partial_then_fail: AtomicBool::new(false),
+            savepoints: AtomicBool::new(true),
+        })
+    }
+    pub fn respond(
+        &self,
+        handler: impl Fn(&str, &[Parameter]) -> GgsResult<(Vec<DriverResult>, Vec<String>)>
+        + Send
+        + Sync
+        + 'static,
+    ) {
+        *self.handler.lock() = Arc::new(handler);
+    }
+    pub fn log(&self) -> Vec<String> {
+        self.log.lock().clone()
+    }
+}
+
+/// SELECT returns one keyed row from `people`; `FAIL` fails; anything else affects one row.
+pub fn default_handler(sql: &str, _: &[Parameter]) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
+    let upper = sql.to_ascii_uppercase();
+    if upper.contains("FAIL") {
+        return Err(GgsError::Database {
+            message: "boom".into(),
+            sql_state: Some("42000".into()),
+            engine_code: None,
+            position: Some(2),
+        });
+    }
+    if upper.starts_with("SELECT") {
+        return Ok((
+            vec![people_rows(
+                vec![vec![Value::Int(1), Value::Text("Ada".into())]],
+                false,
+            )],
+            vec![],
+        ));
+    }
+    Ok((vec![DriverResult::Affected(1)], vec![]))
+}
+
+pub fn people_rows(rows: Vec<Vec<Value>>, truncated: bool) -> DriverResult {
+    let mut id = DriverColumn::new("id", "INTEGER", ValueKind::Int);
+    id.origin = Some(ColumnOrigin {
+        table: "people".into(),
+        column: "id".into(),
+        is_key: true,
+        ..Default::default()
+    });
+    let mut name = DriverColumn::new("name", "TEXT", ValueKind::Text);
+    name.origin = Some(ColumnOrigin {
+        table: "people".into(),
+        column: "name".into(),
+        ..Default::default()
+    });
+    DriverResult::Rows {
+        columns: vec![id, name],
+        rows,
+        truncated,
+        describes_source: true,
+    }
+}
+
+pub struct FakeConnection {
+    pub server: Arc<FakeServer>,
+}
+
+impl DriverConnection for FakeConnection {
+    fn run(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
+        cancel.check()?;
+        if !self.server.alive.load(Ordering::SeqCst) {
+            return Err(GgsError::database("connection lost"));
+        }
+        self.server.log.lock().push(sql.to_string());
+        self.server.params.lock().push(params.to_vec());
+        *self.server.last_options.lock() = Some(options.clone());
+        let handler = self.server.handler.lock().clone();
+        handler(sql, params)
+    }
+    fn server_info(&mut self) -> GgsResult<ServerInfo> {
+        Ok(ServerInfo::new("Fake", "1.2.3", "db"))
+    }
+    fn begin(&mut self) -> GgsResult<()> {
+        self.server.log.lock().push("BEGIN".into());
+        Ok(())
+    }
+    fn commit(&mut self) -> GgsResult<()> {
+        self.server.log.lock().push("COMMIT".into());
+        Ok(())
+    }
+    fn rollback(&mut self) -> GgsResult<()> {
+        self.server.log.lock().push("ROLLBACK".into());
+        Ok(())
+    }
+    fn cancel_handle(&self) -> Option<CancelHandle> {
+        let server = self.server.clone();
+        Some(Box::new(move || {
+            server.cancelled.fetch_add(1, Ordering::SeqCst);
+        }))
+    }
+    fn is_alive(&mut self) -> bool {
+        self.server.alive.load(Ordering::SeqCst)
+    }
+    fn run_streaming(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(DriverResult),
+        on_message: &mut dyn FnMut(String),
+    ) -> GgsResult<()> {
+        if self.server.partial_then_fail.load(Ordering::SeqCst) {
+            self.server.log.lock().push(sql.to_string());
+            on_result(people_rows(
+                vec![vec![Value::Int(1), Value::Text("Ada".into())]],
+                false,
+            ));
+            on_message("partial".into());
+            return Err(GgsError::database("division by zero"));
+        }
+        let (results, messages) = self.run(sql, params, options, cancel)?;
+        results.into_iter().for_each(&mut *on_result);
+        messages.into_iter().for_each(&mut *on_message);
+        Ok(())
+    }
+    fn supports_savepoints(&self) -> bool {
+        self.server.savepoints.load(Ordering::SeqCst)
+    }
+}
+
+/// Catalogue: one schema `main` with tables `people` and `pets`; counts its loads.
+pub struct FakeCatalog {
+    pub loads: AtomicUsize,
+}
+
+impl CatalogReader for FakeCatalog {
+    /// Finds `pets` (and one object in a schema the tree does not have) for any text in it.
+    fn find_objects(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        text: &str,
+        _limit: usize,
+    ) -> GgsResult<Option<Vec<crate::provider::FoundObject>>> {
+        Ok(Some(
+            ["pets", "hidden"]
+                .iter()
+                .filter(|n| n.contains(&text.to_lowercase()))
+                .map(|n| crate::provider::FoundObject {
+                    schema: Some(if *n == "pets" { "main" } else { "sys" }.into()),
+                    name: n.to_string(),
+                    kind: MetadataNodeKind::Table,
+                })
+                .collect(),
+        ))
+    }
+    fn roots(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _descriptor: &ConnectionDescriptor,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        let mut n = MetadataNode::new("schema:main", "main", MetadataNodeKind::Schema);
+        n.schema_name = Some("main".into());
+        n.has_children = true;
+        Ok(vec![n])
+    }
+    fn children(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        self.loads.fetch_add(1, Ordering::SeqCst);
+        Ok(match node.kind {
+            MetadataNodeKind::Schema => vec![MetadataNode::folder(
+                format!("{}/tables", node.id),
+                "Metadata_Tables",
+                Some(node.id.clone()),
+            )]
+            .into_iter()
+            .map(|mut f| {
+                f.schema_name = node.schema_name.clone();
+                f
+            })
+            .collect(),
+            MetadataNodeKind::Folder => ["people", "pets"]
+                .iter()
+                .map(|t| {
+                    let mut n =
+                        MetadataNode::new(format!("{}/{t}", node.id), *t, MetadataNodeKind::Table);
+                    n.schema_name = Some("main".into());
+                    n.parent_id = Some(node.id.clone());
+                    n.has_children = true;
+                    n
+                })
+                .collect(),
+            _ => vec![],
+        })
+    }
+    fn table_definition(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Option<TableDefinition>> {
+        let cols: &[&str] = match node.name.as_str() {
+            "people" => &["id", "name", "city"],
+            "pets" => &["id", "owner_id", "nickname"],
+            _ => return Ok(None),
+        };
+        Ok(Some(TableDefinition {
+            name: node.name.clone(),
+            schema_name: node.schema_name.clone(),
+            columns: cols
+                .iter()
+                .map(|c| ColumnDefinition::new(*c, "TEXT"))
+                .collect(),
+            ..Default::default()
+        }))
+    }
+}
+
+pub struct FakeScripter;
+
+impl ScripterTemplate for FakeScripter {
+    fn creatable_kinds(&self) -> &[MetadataNodeKind] {
+        &[MetadataNodeKind::Table]
+    }
+    fn selectable_kinds(&self) -> &[MetadataNodeKind] {
+        &[MetadataNodeKind::Table, MetadataNodeKind::View]
+    }
+    fn droppable_kinds(&self) -> &[MetadataNodeKind] {
+        &[MetadataNodeKind::Table, MetadataNodeKind::View]
+    }
+    fn script_create(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _node: &MetadataNode,
+        qualified_name: &str,
+    ) -> GgsResult<Option<String>> {
+        Ok(Some(format!("CREATE TABLE {qualified_name} (id INTEGER)")))
+    }
+}
+
+pub struct FakeProvider {
+    pub server: Arc<FakeServer>,
+    pub catalog: Arc<FakeCatalog>,
+    pub capabilities: ProviderCapabilities,
+    pub fail_connect: AtomicBool,
+}
+
+impl FakeProvider {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            server: FakeServer::new(),
+            catalog: Arc::new(FakeCatalog {
+                loads: AtomicUsize::new(0),
+            }),
+            capabilities: ProviderCapabilities::TRANSACTIONS | ProviderCapabilities::CANCEL_QUERY,
+            fail_connect: AtomicBool::new(false),
+        })
+    }
+}
+
+impl DatabaseProvider for FakeProvider {
+    fn id(&self) -> ProviderId {
+        ProviderId::new("fake")
+    }
+    fn display_name_key(&self) -> &'static str {
+        "Provider_Fake"
+    }
+    fn capabilities(&self) -> ProviderCapabilities {
+        self.capabilities
+    }
+    fn dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(TestDialect)
+    }
+    fn connection_parameters(&self) -> Vec<ConnectionParameter> {
+        Vec::new()
+    }
+    fn describe_connection(&self, _descriptor: &ConnectionDescriptor) -> String {
+        "fake".into()
+    }
+    fn connect(
+        &self,
+        _descriptor: &ConnectionDescriptor,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Box<dyn DriverConnection>> {
+        cancel.check()?;
+        if self.fail_connect.load(Ordering::SeqCst) {
+            return Err(GgsError::database("cannot connect"));
+        }
+        self.server.connects.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeConnection {
+            server: self.server.clone(),
+        }))
+    }
+    fn catalog(&self) -> Arc<dyn CatalogReader> {
+        self.catalog.clone()
+    }
+    fn scripter(&self) -> Arc<dyn ObjectScripter> {
+        Arc::new(FakeScripter)
+    }
+    fn activity_query(&self) -> Option<&'static str> {
+        Some("SELECT pid, state FROM activity")
+    }
+    fn kill_session_sql(&self, session_id: &str) -> Option<String> {
+        Some(format!("KILL {session_id}"))
+    }
+}

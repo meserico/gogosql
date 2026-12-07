@@ -1,0 +1,36 @@
+//! Object, data and server administration (parity plan, phases 6–9): the dialogs started from
+//! the explorer's context menus. Each engine difference is asked of the provider's
+//! [`gogosql_data::admin::ObjectAdmin`] strategy; these modules only present and run.
+
+pub mod apply_sql;
+pub mod backup;
+pub mod data_compare;
+pub mod docs;
+pub mod er_export;
+pub mod explorer_menu;
+pub mod fake_data;
+pub mod jobs;
+pub mod loader;
+pub mod multi_query;
+pub mod package_editor;
+pub mod prerequisites;
+pub mod scheduler;
+pub mod schema_compare;
+pub mod sequence;
+pub mod terminal;
+pub mod transfer;
+pub mod users;
+
+/// Opens a file or folder with the platform's default application.
+pub fn open_path(path: &std::path::Path) {
+    let program = if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    if let Err(error) = std::process::Command::new(program).arg(path).spawn() {
+        tracing::warn!(target: "gogosql_ui", "Could not open {}: {error}", path.display());
+    }
+}

@@ -1,0 +1,2348 @@
+//! DDL from a table design.
+//!
+//! Template Method: [`DdlGenerator::generate_create`] and [`DdlGenerator::generate_alter`] are the
+//! template methods, written once over a set of overridable hooks (`column_clause`,
+//! `append_alter_column`, `drop_index_statement`, ...). An engine implements the trait for its own
+//! struct and overrides only the hooks where it differs from the standard. Every default body
+//! lives in the [`ansi`] module as a free function, so an override can still call the shared step with `ansi::column_clause(self, dialect, column)`.
+//!
+//! Engines diverge most in how they change an existing column, so that step is the one each
+//! engine is most likely to override; creating a table is close enough to identical everywhere to
+//! be written once.
+
+use crate::Dialect;
+use gogosql_abstractions::{
+    ColumnDefinition, ColumnIdentity, DdlLimitation, DdlScript, ForeignKeyAction,
+    ForeignKeyDefinition, IndexDefinition, InferredColumnType, TableConstraintDefinition,
+    TableConstraintKind, TableDefinition,
+};
+
+/// Which half of an ALTER a key or index hook is asked for.
+///
+/// Emitting every foreign key and index change after the column changes would fail on engines
+/// that refuse to drop a column an index or a key still uses, so the template asks for the drops before any column is touched and for the creates after every column exists
+/// under its final name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AlterPhase {
+    /// Drop the keys or indexes that go away or change; runs before the column changes.
+    BeforeColumns,
+    /// Create the keys or indexes that are new or changed; runs after the column changes.
+    AfterColumns,
+}
+
+/// DDL generation for one engine. See the module documentation for the pattern.
+pub trait DdlGenerator: Send + Sync {
+    // ---- designer facts ------------------------------------------------------------------------
+
+    /// Types offered by the designer's type box.
+    fn column_types(&self) -> &[&'static str];
+
+    /// Whether this engine can number a column by itself. The standard says GENERATED AS
+    /// IDENTITY, which PostgreSQL and Oracle both take.
+    fn supports_auto_increment(&self) -> bool {
+        true
+    }
+
+    /// MySQL and SQLite number only a single-column primary key.
+    fn auto_increment_needs_primary_key(&self) -> bool {
+        false
+    }
+
+    /// The type a numbered column must have (SQLite: INTEGER); `None` when any will do.
+    fn auto_increment_type_name(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn suggest_type_name(&self, dialect: &dyn Dialect, kind: InferredColumnType) -> String {
+        dialect.column_type_name(kind)
+    }
+
+    // ---- template methods ----------------------------------------------------------------------
+
+    fn generate_create(&self, dialect: &dyn Dialect, table: &TableDefinition) -> DdlScript {
+        ansi::generate_create(self, dialect, table)
+    }
+
+    fn generate_alter(
+        &self,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) -> DdlScript {
+        ansi::generate_alter(self, dialect, original, modified)
+    }
+
+    // ---- hooks ---------------------------------------------------------------------------------
+
+    /// The quoted, qualified name of a table.
+    fn qualified_name(&self, dialect: &dyn Dialect, table: &TableDefinition) -> String {
+        ansi::qualified_name(self, dialect, table)
+    }
+
+    /// The declaration of one column inside a CREATE TABLE (and ADD COLUMN) statement.
+    fn column_clause(&self, dialect: &dyn Dialect, column: &ColumnDefinition) -> String {
+        ansi::column_clause(self, dialect, column)
+    }
+
+    /// The primary key clause of a CREATE TABLE statement; `key` is in key order.
+    fn primary_key_clause(&self, dialect: &dyn Dialect, key: &[&ColumnDefinition]) -> String {
+        ansi::primary_key_clause(self, dialect, key)
+    }
+
+    /// One foreign key as a table constraint.
+    fn foreign_key_clause(
+        &self,
+        dialect: &dyn Dialect,
+        foreign_key: &ForeignKeyDefinition,
+    ) -> String {
+        ansi::foreign_key_clause(self, dialect, foreign_key)
+    }
+
+    /// Whether this engine takes an ON UPDATE clause on a foreign key (Oracle does not).
+    fn supports_on_update(&self) -> bool {
+        true
+    }
+
+    /// The statement adding one foreign key to a table that exists.
+    fn add_foreign_key_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        foreign_key: &ForeignKeyDefinition,
+    ) -> String {
+        ansi::add_foreign_key_statement(self, dialect, table, foreign_key)
+    }
+
+    /// The statement dropping one foreign key.
+    fn drop_foreign_key_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        foreign_key: &ForeignKeyDefinition,
+    ) -> String {
+        ansi::drop_foreign_key_statement(self, dialect, table, foreign_key)
+    }
+
+    /// Turns the difference between two sets of foreign keys into statements, one phase at a
+    /// time. Limitations are reported in [`AlterPhase::BeforeColumns`] only, so they are never
+    /// reported twice.
+    fn append_foreign_key_changes(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        phase: AlterPhase,
+    ) {
+        ansi::append_foreign_key_changes(
+            self,
+            dialect,
+            statements,
+            limitations,
+            original,
+            modified,
+            phase,
+        )
+    }
+
+    /// The statement creating one index.
+    fn create_index_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        index: &IndexDefinition,
+    ) -> String {
+        ansi::create_index_statement(self, dialect, table, index)
+    }
+
+    /// The statement dropping one index.
+    fn drop_index_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        index: &IndexDefinition,
+    ) -> String {
+        ansi::drop_index_statement(self, dialect, table, index)
+    }
+
+    /// Turns the difference between two sets of indexes into statements, one phase at a time.
+    /// Limitations are reported in [`AlterPhase::BeforeColumns`] only.
+    fn append_index_changes(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        phase: AlterPhase,
+    ) {
+        ansi::append_index_changes(
+            self,
+            dialect,
+            statements,
+            limitations,
+            original,
+            modified,
+            phase,
+        )
+    }
+
+    /// Whether CHECK and UNIQUE constraints can be added to and dropped from a table that
+    /// exists (SQLite and DuckDB only take them in CREATE TABLE).
+    fn supports_constraint_changes(&self) -> bool {
+        true
+    }
+
+    /// Why the CHECK constraints a table already has are not listed, as a localization key,
+    /// for an engine whose catalogue cannot report them; `None` where they are read. The
+    /// designer shows it on the Constraints tab, so an empty list is not taken for "none".
+    fn unread_constraints_reason(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// The script rebuilding a table to change what ALTER TABLE cannot (CHECK and UNIQUE
+    /// constraints on SQLite and DuckDB); `None` when the engine does not rebuild.
+    fn rebuild_table(
+        &self,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) -> Option<DdlScript> {
+        let _ = (dialect, original, modified);
+        None
+    }
+
+    /// One CHECK or UNIQUE constraint as a table constraint.
+    fn constraint_clause(
+        &self,
+        dialect: &dyn Dialect,
+        constraint: &TableConstraintDefinition,
+    ) -> String {
+        ansi::constraint_clause(self, dialect, constraint)
+    }
+
+    /// The statement adding one CHECK or UNIQUE constraint to a table that exists.
+    fn add_constraint_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        constraint: &TableConstraintDefinition,
+    ) -> String {
+        format!(
+            "ALTER TABLE {} ADD {};",
+            self.qualified_name(dialect, table),
+            self.constraint_clause(dialect, constraint)
+        )
+    }
+
+    /// The statement dropping one CHECK or UNIQUE constraint.
+    fn drop_constraint_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        constraint: &TableConstraintDefinition,
+    ) -> String {
+        format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            self.qualified_name(dialect, table),
+            dialect.quote_identifier(&constraint.name)
+        )
+    }
+
+    /// Turns the difference between two sets of CHECK and UNIQUE constraints into statements,
+    /// one phase at a time, like the foreign keys.
+    fn append_constraint_changes(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        phase: AlterPhase,
+    ) {
+        ansi::append_constraint_changes(
+            self,
+            dialect,
+            statements,
+            limitations,
+            original,
+            modified,
+            phase,
+        )
+    }
+
+    /// Says what this engine will not do with a column it is asked to number.
+    fn append_auto_increment_limitations(
+        &self,
+        dialect: &dyn Dialect,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        ansi::append_auto_increment_limitations(self, dialect, limitations, table)
+    }
+
+    /// What makes the engine number the column, as part of the column's clause (starts with a
+    /// space, or is empty).
+    fn identity_clause(&self, dialect: &dyn Dialect, identity: &ColumnIdentity) -> String {
+        ansi::identity_clause(self, dialect, identity)
+    }
+
+    /// Whether the primary key is written inside a column's own clause rather than as a
+    /// constraint of its own (SQLite numbers a column only that way).
+    fn writes_key_inside_column(&self, dialect: &dyn Dialect, table: &TableDefinition) -> bool {
+        let _ = (dialect, table);
+        false
+    }
+
+    /// The statement renaming a table.
+    fn rename_table_statement(
+        &self,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) -> String {
+        ansi::rename_table_statement(self, dialect, original, modified)
+    }
+
+    fn append_add_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        ansi::append_add_column(self, dialect, statements, limitations, table, column)
+    }
+
+    fn append_drop_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        ansi::append_drop_column(self, dialect, statements, limitations, table, column)
+    }
+
+    /// Renames a column, keeping what it holds.
+    fn append_rename_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        ansi::append_rename_column(self, dialect, statements, limitations, table, before, after)
+    }
+
+    /// Changes a column that is computed before or after the change. By default this is refused:
+    /// changed like an ordinary column, engines refuse it or turn it into one. An engine that
+    /// can restate a generated column with its expression overrides this.
+    fn append_computed_column_change(
+        &self,
+        _dialect: &dyn Dialect,
+        _statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        _table: &TableDefinition,
+        _before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        limitations.push(DdlLimitation::new(
+            "Ddl_GeneratedColumnChangeUnsupported",
+            &[&after.name],
+        ));
+    }
+
+    /// Changes an existing column's type, nullability or default.
+    fn append_alter_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        ansi::append_alter_column(self, dialect, statements, limitations, table, before, after)
+    }
+
+    fn append_primary_key_change(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) {
+        ansi::append_primary_key_change(self, dialect, statements, limitations, original, modified)
+    }
+
+    /// The statements setting the column comments, when the engine has them.
+    fn append_comments(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        ansi::append_comments(self, dialect, statements, limitations, table)
+    }
+}
+
+pub const DEFAULT_COLUMN_TYPES: &[&str] = &[
+    "VARCHAR(255)",
+    "VARCHAR(4000)",
+    "CHAR(1)",
+    "TEXT",
+    "SMALLINT",
+    "INTEGER",
+    "BIGINT",
+    "DECIMAL(18, 2)",
+    "DECIMAL(38, 10)",
+    "REAL",
+    "DOUBLE PRECISION",
+    "BOOLEAN",
+    "DATE",
+    "TIME",
+    "TIMESTAMP",
+    "BLOB",
+];
+
+/// The standard generator, used as is by engines that need nothing else.
+pub struct AnsiDdlGenerator {
+    pub column_types: Vec<&'static str>,
+}
+
+impl AnsiDdlGenerator {
+    pub fn new(column_types: &[&'static str]) -> Self {
+        Self {
+            column_types: column_types.to_vec(),
+        }
+    }
+}
+
+impl Default for AnsiDdlGenerator {
+    fn default() -> Self {
+        Self {
+            column_types: DEFAULT_COLUMN_TYPES.to_vec(),
+        }
+    }
+}
+
+impl DdlGenerator for AnsiDdlGenerator {
+    fn column_types(&self) -> &[&'static str] {
+        &self.column_types
+    }
+}
+
+// ---- shared helpers ------------------------------------------------------------------------------------
+
+/// Spells one referential action the way the standard writes it.
+pub fn action_text(action: ForeignKeyAction) -> &'static str {
+    action.sql()
+}
+
+/// Whether two foreign keys would produce the same clause.
+pub fn foreign_keys_match(left: &ForeignKeyDefinition, right: &ForeignKeyDefinition) -> bool {
+    left.name.eq_ignore_ascii_case(&right.name)
+        && left
+            .referenced_table
+            .eq_ignore_ascii_case(&right.referenced_table)
+        && opt_eq_ci(
+            left.referenced_schema.as_deref(),
+            right.referenced_schema.as_deref(),
+        )
+        && left.on_delete == right.on_delete
+        && left.on_update == right.on_update
+        && seq_eq_ci(&left.columns, &right.columns)
+        && seq_eq_ci(&left.referenced_columns, &right.referenced_columns)
+}
+
+/// Whether the foreign keys of the design differ from the table's (by the name each was loaded
+/// under).
+pub fn foreign_keys_differ(original: &TableDefinition, modified: &TableDefinition) -> bool {
+    modified.foreign_keys.len() != original.foreign_keys.len()
+        || modified.foreign_keys.iter().any(|key| {
+            let loaded = key.original_name.as_deref().unwrap_or(&key.name);
+            !original
+                .foreign_keys
+                .iter()
+                .any(|o| o.name.eq_ignore_ascii_case(loaded) && foreign_keys_match(o, key))
+        })
+}
+
+/// Whether two indexes would produce the same statement.
+/// Whether two CHECK / UNIQUE constraints are the same (names and columns case-insensitively,
+/// conditions ignoring surrounding blanks).
+pub fn constraints_match(
+    left: &TableConstraintDefinition,
+    right: &TableConstraintDefinition,
+) -> bool {
+    left.kind == right.kind
+        && left.name.eq_ignore_ascii_case(&right.name)
+        && match left.kind {
+            TableConstraintKind::Check => left.expression.trim() == right.expression.trim(),
+            TableConstraintKind::Unique => seq_eq_ci(&left.columns, &right.columns),
+        }
+}
+
+/// Whether the CHECK and UNIQUE constraints of the design differ from the table's.
+pub fn constraints_differ(original: &TableDefinition, modified: &TableDefinition) -> bool {
+    let mut matched = 0;
+    for constraint in &modified.constraints {
+        let existing = constraint
+            .original_name
+            .as_deref()
+            .filter(|n| !n.is_empty())
+            .and_then(|n| {
+                original
+                    .constraints
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(n))
+            });
+        match existing {
+            Some(e) if constraints_match(e, constraint) => matched += 1,
+            _ => return true,
+        }
+    }
+    matched != original.constraints.len()
+}
+
+/// Whether `sql` names `name` as a whole identifier (case ignored, any quoting).
+fn mentions_identifier(sql: &str, name: &str) -> bool {
+    let sql = sql.to_lowercase();
+    let name = name.to_lowercase();
+    if name.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    sql.match_indices(&name).any(|(at, _)| {
+        let before = sql[..at].chars().next_back();
+        let after = sql[at + name.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// The views, out of `views` (name and CREATE statement, in creation order), that read `table`
+/// directly or through one another, in creation order. A name that merely appears in a view's
+/// text counts: recreating a view that did not need it costs nothing.
+pub fn dependent_views(
+    table: &str,
+    views: &[(String, String)],
+) -> Vec<gogosql_abstractions::DependentView> {
+    let mut names = vec![table.to_string()];
+    let mut taken = vec![false; views.len()];
+    loop {
+        let mut grew = false;
+        for (i, (name, sql)) in views.iter().enumerate() {
+            if !taken[i] && names.iter().any(|n| mentions_identifier(sql, n)) {
+                taken[i] = true;
+                names.push(name.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+    views
+        .iter()
+        .zip(taken)
+        .filter(|(_, t)| *t)
+        .map(|((name, sql), _)| gogosql_abstractions::DependentView {
+            name: name.clone(),
+            create_sql: sql.clone(),
+        })
+        .collect()
+}
+
+/// Whether a constraint says enough to be written; what it lacks is reported.
+pub fn describes_constraint(
+    constraint: &TableConstraintDefinition,
+    table: &TableDefinition,
+    limitations: &mut Vec<DdlLimitation>,
+) -> bool {
+    match constraint.kind {
+        TableConstraintKind::Check if constraint.expression.trim().is_empty() => {
+            limitations.push(DdlLimitation::new(
+                "Ddl_CheckNeedsExpression",
+                &[&constraint.name],
+            ));
+            false
+        }
+        TableConstraintKind::Unique if constraint.columns.is_empty() => {
+            limitations.push(DdlLimitation::new(
+                "Ddl_UniqueNeedsColumns",
+                &[&constraint.name],
+            ));
+            false
+        }
+        TableConstraintKind::Unique => {
+            match constraint.columns.iter().find(|c| !has_column(table, c)) {
+                Some(missing) => {
+                    limitations.push(DdlLimitation::new(
+                        "Ddl_ConstraintUnknownColumn",
+                        &[&constraint.name, missing],
+                    ));
+                    false
+                }
+                None => true,
+            }
+        }
+        TableConstraintKind::Check => true,
+    }
+}
+
+pub fn indexes_match(left: &IndexDefinition, right: &IndexDefinition) -> bool {
+    left.name.eq_ignore_ascii_case(&right.name)
+        && left.is_unique == right.is_unique
+        && left.columns.len() == right.columns.len()
+        && left.columns.iter().zip(&right.columns).all(|(a, b)| {
+            a.name.eq_ignore_ascii_case(&b.name) && a.is_descending == b.is_descending
+        })
+}
+
+/// Whether two columns are the same in every way the generator cares about.
+pub fn columns_match(left: &ColumnDefinition, right: &ColumnDefinition) -> bool {
+    left.type_name.eq_ignore_ascii_case(&right.type_name)
+        && left.is_nullable == right.is_nullable
+        && left.default_expression == right.default_expression
+        && left.computed_expression == right.computed_expression
+        && left.is_computed_stored == right.is_computed_stored
+}
+
+/// Whether a column gained, lost or changed its identity (auto-increment). Changing one in place
+/// is engine-specific and not generated: it is reported as a limitation instead.
+pub fn identities_differ(left: &ColumnDefinition, right: &ColumnDefinition) -> bool {
+    left.identity != right.identity
+}
+
+/// An identity's start and step, when they differ from the engine's defaults.
+pub fn identity_options(identity: &ColumnIdentity) -> String {
+    let seed = identity.seed.unwrap_or(1);
+    let increment = identity.increment.unwrap_or(1);
+    if seed == 1 && increment == 1 {
+        String::new()
+    } else {
+        format!(" (START WITH {seed} INCREMENT BY {increment})")
+    }
+}
+
+/// Whether a foreign key says enough to be written, reporting what it is missing when it does not.
+pub fn describes_foreign_key(
+    foreign_key: &ForeignKeyDefinition,
+    table: &TableDefinition,
+    limitations: &mut Vec<DdlLimitation>,
+) -> bool {
+    if foreign_key.name.trim().is_empty()
+        || foreign_key.columns.is_empty()
+        || foreign_key.referenced_table.trim().is_empty()
+        || foreign_key.referenced_columns.is_empty()
+        || foreign_key.columns.len() != foreign_key.referenced_columns.len()
+    {
+        limitations.push(DdlLimitation::new(
+            "Ddl_ForeignKeyIncomplete",
+            &[&foreign_key.name],
+        ));
+        return false;
+    }
+    if let Some(column) = foreign_key.columns.iter().find(|c| !has_column(table, c)) {
+        limitations.push(DdlLimitation::new(
+            "Ddl_ForeignKeyUnknownColumn",
+            &[&foreign_key.name, column],
+        ));
+        return false;
+    }
+    true
+}
+
+/// Whether an index says enough to be created: an index over no columns, or over a column the
+/// table does not have, is a statement the engine would refuse.
+pub fn describes_index(
+    index: &IndexDefinition,
+    table: &TableDefinition,
+    limitations: &mut Vec<DdlLimitation>,
+) -> bool {
+    if index.name.trim().is_empty() || index.columns.is_empty() {
+        limitations.push(DdlLimitation::new("Ddl_IndexNeedsColumns", &[&index.name]));
+        return false;
+    }
+    if let Some(column) = index.columns.iter().find(|c| !has_column(table, &c.name)) {
+        limitations.push(DdlLimitation::new(
+            "Ddl_IndexUnknownColumn",
+            &[&index.name, &column.name],
+        ));
+        return false;
+    }
+    true
+}
+
+fn has_column(table: &TableDefinition, name: &str) -> bool {
+    table
+        .columns
+        .iter()
+        .any(|c| c.name.eq_ignore_ascii_case(name))
+}
+
+fn opt_eq_ci(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+fn seq_eq_ci(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.eq_ignore_ascii_case(y))
+}
+
+fn is_blank(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim().is_empty())
+}
+
+/// The default ("base") body of every hook, callable from an override.
+pub mod ansi {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    pub fn generate_create<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+    ) -> DdlScript {
+        if table.columns.is_empty() {
+            return DdlScript {
+                statements: vec![],
+                limitations: vec![DdlLimitation::new("Ddl_TableNeedsAColumn", &[])],
+            };
+        }
+
+        let mut statements = Vec::new();
+        let mut limitations = Vec::new();
+
+        let mut lines: Vec<String> = table
+            .columns
+            .iter()
+            .map(|c| g.column_clause(dialect, c))
+            .collect();
+        let key = table.primary_key_columns();
+        if !key.is_empty() && !g.writes_key_inside_column(dialect, table) {
+            lines.push(g.primary_key_clause(dialect, &key));
+        }
+
+        // The keys are declared with the table. Added afterwards they would be a second statement
+        // that fails on its own if the table it points at is not there yet.
+        for foreign_key in &table.foreign_keys {
+            if describes_foreign_key(foreign_key, table, &mut limitations) {
+                lines.push(g.foreign_key_clause(dialect, foreign_key));
+            }
+        }
+
+        for constraint in &table.constraints {
+            if describes_constraint(constraint, table, &mut limitations) {
+                lines.push(g.constraint_clause(dialect, constraint));
+            }
+        }
+
+        statements.push(format!(
+            "CREATE TABLE {} (\n    {}\n);",
+            g.qualified_name(dialect, table),
+            lines.join(",\n    ")
+        ));
+        g.append_auto_increment_limitations(dialect, &mut limitations, table);
+        g.append_comments(dialect, &mut statements, &mut limitations, table);
+
+        for index in &table.indexes {
+            if describes_index(index, table, &mut limitations) {
+                statements.push(g.create_index_statement(dialect, table, index));
+            }
+        }
+
+        DdlScript {
+            statements,
+            limitations,
+        }
+    }
+
+    pub fn generate_alter<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) -> DdlScript {
+        if !g.supports_constraint_changes()
+            && constraints_differ(original, modified)
+            && let Some(script) = g.rebuild_table(dialect, original, modified)
+        {
+            return script;
+        }
+        let mut statements = Vec::new();
+        let mut limitations = Vec::new();
+
+        if original.name != modified.name {
+            statements.push(g.rename_table_statement(dialect, original, modified));
+        }
+
+        // Keys and indexes that go away or change are dropped before any column is: most engines
+        // refuse to drop a column an index or a foreign key still uses.
+        g.append_foreign_key_changes(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+            AlterPhase::BeforeColumns,
+        );
+        g.append_index_changes(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+            AlterPhase::BeforeColumns,
+        );
+        g.append_constraint_changes(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+            AlterPhase::BeforeColumns,
+        );
+
+        let by_original_name: HashMap<String, &ColumnDefinition> = original
+            .columns
+            .iter()
+            .map(|c| (c.name.to_lowercase(), c))
+            .collect();
+
+        // Each designed column is matched to the column it was loaded from. A column that carries
+        // no original name is matched by its own name, unless another column already claims that
+        // one: renaming "a" to "b" and adding a new "a" must not turn the new column into the old.
+        let claimed: HashSet<String> = modified
+            .columns
+            .iter()
+            .filter_map(|c| c.original_name.as_ref().map(|n| n.to_lowercase()))
+            .collect();
+        let sources: Vec<Option<&str>> = modified
+            .columns
+            .iter()
+            .map(|c| match &c.original_name {
+                Some(n) => Some(n.as_str()),
+                None if claimed.contains(&c.name.to_lowercase()) => None,
+                None => Some(c.name.as_str()),
+            })
+            .collect();
+        let kept: HashSet<String> = sources.iter().flatten().map(|s| s.to_lowercase()).collect();
+
+        for column in original
+            .columns
+            .iter()
+            .filter(|c| !kept.contains(&c.name.to_lowercase()))
+        {
+            g.append_drop_column(dialect, &mut statements, &mut limitations, modified, column);
+        }
+
+        for (column, source) in modified.columns.iter().zip(&sources) {
+            let before = source.and_then(|s| by_original_name.get(&s.to_lowercase()).copied());
+            let Some(before) = before else {
+                g.append_add_column(dialect, &mut statements, &mut limitations, modified, column);
+                continue;
+            };
+
+            // The rename comes first, so that every statement after it names the column as it
+            // will then be called.
+            if before.name != column.name {
+                g.append_rename_column(
+                    dialect,
+                    &mut statements,
+                    &mut limitations,
+                    modified,
+                    before,
+                    column,
+                );
+            }
+
+            if !columns_match(before, column) {
+                // A computed column is redefined with its expression or not at all; changed like
+                // an ordinary column, engines refuse or turn it into one.
+                if before.computed_expression.is_some() || column.computed_expression.is_some() {
+                    g.append_computed_column_change(
+                        dialect,
+                        &mut statements,
+                        &mut limitations,
+                        modified,
+                        before,
+                        column,
+                    );
+                } else {
+                    g.append_alter_column(
+                        dialect,
+                        &mut statements,
+                        &mut limitations,
+                        modified,
+                        before,
+                        column,
+                    );
+                }
+            } else if (!is_blank(column.comment.as_deref()) || !is_blank(before.comment.as_deref()))
+                && before.comment.as_deref().map(str::trim)
+                    != column.comment.as_deref().map(str::trim)
+            {
+                {
+                    // A changed comment: the engine's own comment statements where it has them;
+                    // an engine that writes comments inside the column clause gets the column
+                    // restated instead. Either way the change is never dropped silently.
+                    let mut only = modified.clone();
+                    only.columns = vec![column.clone()];
+                    let (statements_before, limitations_before) =
+                        (statements.len(), limitations.len());
+                    if is_blank(column.comment.as_deref()) {
+                        limitations.push(DdlLimitation::new(
+                            "Ddl_CommentRemovalUnsupported",
+                            &[&column.name],
+                        ));
+                    } else {
+                        g.append_comments(dialect, &mut statements, &mut limitations, &only);
+                        if statements.len() == statements_before
+                            && limitations.len() == limitations_before
+                        {
+                            g.append_alter_column(
+                                dialect,
+                                &mut statements,
+                                &mut limitations,
+                                modified,
+                                before,
+                                column,
+                            );
+                        }
+                    }
+                }
+            }
+
+            if identities_differ(before, column) {
+                limitations.push(DdlLimitation::new(
+                    "Ddl_IdentityChangeUnsupported",
+                    &[&column.name],
+                ));
+            }
+        }
+
+        g.append_primary_key_change(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+        );
+        g.append_foreign_key_changes(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+            AlterPhase::AfterColumns,
+        );
+        g.append_index_changes(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+            AlterPhase::AfterColumns,
+        );
+        g.append_constraint_changes(
+            dialect,
+            &mut statements,
+            &mut limitations,
+            original,
+            modified,
+            AlterPhase::AfterColumns,
+        );
+
+        DdlScript {
+            statements,
+            limitations,
+        }
+    }
+
+    pub fn qualified_name<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+    ) -> String {
+        dialect.qualified_name(table.schema_name.as_deref(), &table.name)
+    }
+
+    pub fn column_clause<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        column: &ColumnDefinition,
+    ) -> String {
+        // The standard spelling, which PostgreSQL, Oracle and DuckDB share. A computed column
+        // takes neither a default nor a value; STORED is written only when the engine stores it.
+        if let Some(expression) = column
+            .computed_expression
+            .as_deref()
+            .filter(|e| !e.is_empty())
+        {
+            return format!(
+                "{} {} GENERATED ALWAYS AS ({expression}){}",
+                dialect.quote_identifier(&column.name),
+                column.type_name,
+                if column.is_computed_stored {
+                    " STORED"
+                } else {
+                    ""
+                }
+            );
+        }
+
+        let mut clause = format!(
+            "{} {}",
+            dialect.quote_identifier(&column.name),
+            column.type_name
+        );
+        if let Some(identity) = &column.identity {
+            clause.push_str(&g.identity_clause(dialect, identity));
+        } else if !is_blank(column.default_expression.as_deref()) {
+            clause.push_str(&format!(
+                " DEFAULT {}",
+                column.default_expression.as_deref().unwrap_or_default()
+            ));
+        }
+
+        // A key column cannot hold a null, so the constraint is stated rather than left to the
+        // engine to infer, which not all of them do.
+        if !column.is_nullable || column.is_primary_key {
+            clause.push_str(" NOT NULL");
+        }
+        clause
+    }
+
+    pub fn primary_key_clause<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        dialect: &dyn Dialect,
+        key: &[&ColumnDefinition],
+    ) -> String {
+        let names: Vec<String> = key
+            .iter()
+            .map(|c| dialect.quote_identifier(&c.name))
+            .collect();
+        format!("PRIMARY KEY ({})", names.join(", "))
+    }
+
+    pub fn foreign_key_clause<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        foreign_key: &ForeignKeyDefinition,
+    ) -> String {
+        let quote_all = |names: &[String]| {
+            names
+                .iter()
+                .map(|n| dialect.quote_identifier(n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let target = dialect.qualified_name(
+            foreign_key.referenced_schema.as_deref(),
+            &foreign_key.referenced_table,
+        );
+        let mut clause = format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {target} ({})",
+            dialect.quote_identifier(&foreign_key.name),
+            quote_all(&foreign_key.columns),
+            quote_all(&foreign_key.referenced_columns)
+        );
+
+        // NO ACTION is what an engine does when nothing is said, so it is left unsaid: written
+        // out, it differs from RESTRICT on some engines and reads as a decision nobody made.
+        if foreign_key.on_delete != ForeignKeyAction::NoAction {
+            clause.push_str(&format!(
+                " ON DELETE {}",
+                action_text(foreign_key.on_delete)
+            ));
+        }
+        if foreign_key.on_update != ForeignKeyAction::NoAction && g.supports_on_update() {
+            clause.push_str(&format!(
+                " ON UPDATE {}",
+                action_text(foreign_key.on_update)
+            ));
+        }
+        clause
+    }
+
+    pub fn add_foreign_key_statement<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        foreign_key: &ForeignKeyDefinition,
+    ) -> String {
+        format!(
+            "ALTER TABLE {} ADD {};",
+            g.qualified_name(dialect, table),
+            g.foreign_key_clause(dialect, foreign_key)
+        )
+    }
+
+    pub fn drop_foreign_key_statement<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        foreign_key: &ForeignKeyDefinition,
+    ) -> String {
+        format!(
+            "ALTER TABLE {} DROP CONSTRAINT {};",
+            g.qualified_name(dialect, table),
+            dialect.quote_identifier(&foreign_key.name)
+        )
+    }
+
+    /// A key that changed is dropped and added again: no engine alters one in place, and the pair
+    /// is what every one of them takes. The drops come first, so a key can be replaced by another
+    /// over the same columns without the two colliding.
+    pub fn append_foreign_key_changes<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        phase: AlterPhase,
+    ) {
+        let before: HashMap<String, &ForeignKeyDefinition> = original
+            .foreign_keys
+            .iter()
+            .map(|k| (k.name.to_lowercase(), k))
+            .collect();
+        let mut kept = HashSet::new();
+        let mut replaced = Vec::new();
+        let mut added = Vec::new();
+        // Limitations are found in both phases but reported in the first only.
+        let mut found = Vec::new();
+
+        for foreign_key in &modified.foreign_keys {
+            let existing = foreign_key
+                .original_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .and_then(|n| before.get(&n.to_lowercase()).copied());
+            if let Some(existing) = existing {
+                kept.insert(existing.name.to_lowercase());
+                if foreign_keys_match(existing, foreign_key) {
+                    continue;
+                }
+            }
+            if !describes_foreign_key(foreign_key, modified, &mut found) {
+                continue;
+            }
+            if let Some(existing) = existing {
+                replaced.push(existing);
+            }
+            added.push(foreign_key);
+        }
+
+        match phase {
+            AlterPhase::BeforeColumns => {
+                limitations.extend(found);
+                for existing in replaced {
+                    statements.push(g.drop_foreign_key_statement(dialect, modified, existing));
+                }
+                for dropped in original
+                    .foreign_keys
+                    .iter()
+                    .filter(|k| !kept.contains(&k.name.to_lowercase()))
+                {
+                    statements.push(g.drop_foreign_key_statement(dialect, modified, dropped));
+                }
+            }
+            AlterPhase::AfterColumns => {
+                for foreign_key in added {
+                    statements.push(g.add_foreign_key_statement(dialect, modified, foreign_key));
+                }
+            }
+        }
+    }
+
+    pub fn constraint_clause<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        dialect: &dyn Dialect,
+        constraint: &TableConstraintDefinition,
+    ) -> String {
+        let name = if constraint.name.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "CONSTRAINT {} ",
+                dialect.quote_identifier(constraint.name.trim())
+            )
+        };
+        match constraint.kind {
+            TableConstraintKind::Check => {
+                format!("{name}CHECK ({})", constraint.expression.trim())
+            }
+            TableConstraintKind::Unique => format!(
+                "{name}UNIQUE ({})",
+                constraint
+                    .columns
+                    .iter()
+                    .map(|c| dialect.quote_identifier(c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// A constraint that changed is dropped and added again, like a foreign key.
+    pub fn append_constraint_changes<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        phase: AlterPhase,
+    ) {
+        let before: HashMap<String, &TableConstraintDefinition> = original
+            .constraints
+            .iter()
+            .map(|c| (c.name.to_lowercase(), c))
+            .collect();
+        let mut kept = HashSet::new();
+        let mut replaced = Vec::new();
+        let mut added = Vec::new();
+        let mut found = Vec::new();
+        for constraint in &modified.constraints {
+            let existing = constraint
+                .original_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .and_then(|n| before.get(&n.to_lowercase()).copied());
+            if let Some(existing) = existing {
+                kept.insert(existing.name.to_lowercase());
+                if constraints_match(existing, constraint) {
+                    continue;
+                }
+            }
+            if !describes_constraint(constraint, modified, &mut found) {
+                continue;
+            }
+            if let Some(existing) = existing {
+                replaced.push(existing);
+            }
+            added.push(constraint);
+        }
+        let dropped: Vec<&TableConstraintDefinition> = original
+            .constraints
+            .iter()
+            .filter(|c| !kept.contains(&c.name.to_lowercase()))
+            .collect();
+        if !g.supports_constraint_changes() {
+            if phase == AlterPhase::BeforeColumns
+                && (!added.is_empty() || !replaced.is_empty() || !dropped.is_empty())
+            {
+                limitations.push(DdlLimitation::new("Ddl_ConstraintChangeUnsupported", &[]));
+            }
+            return;
+        }
+        match phase {
+            AlterPhase::BeforeColumns => {
+                limitations.extend(found);
+                for existing in replaced.into_iter().chain(dropped) {
+                    statements.push(g.drop_constraint_statement(dialect, modified, existing));
+                }
+            }
+            AlterPhase::AfterColumns => {
+                for constraint in added {
+                    statements.push(g.add_constraint_statement(dialect, modified, constraint));
+                }
+            }
+        }
+    }
+
+    pub fn create_index_statement<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        index: &IndexDefinition,
+    ) -> String {
+        let columns: Vec<String> = index
+            .columns
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}{}",
+                    dialect.quote_identifier(&c.name),
+                    if c.is_descending { " DESC" } else { "" }
+                )
+            })
+            .collect();
+        format!(
+            "CREATE {}INDEX {} ON {} ({});",
+            if index.is_unique { "UNIQUE " } else { "" },
+            dialect.quote_identifier(&index.name),
+            g.qualified_name(dialect, table),
+            columns.join(", ")
+        )
+    }
+
+    /// An index is an object of the schema in the standard, so it is dropped by its own qualified
+    /// name rather than through its table.
+    pub fn drop_index_statement<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        index: &IndexDefinition,
+    ) -> String {
+        format!(
+            "DROP INDEX {};",
+            dialect.qualified_name(table.schema_name.as_deref(), &index.name)
+        )
+    }
+
+    /// An index that changed is dropped and created again: no engine can add a column to one in
+    /// place, and every one of them takes the pair. A renamed index goes the same way, which is
+    /// cheaper to reason about than the five different rename spellings.
+    pub fn append_index_changes<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        phase: AlterPhase,
+    ) {
+        let before: HashMap<String, &IndexDefinition> = original
+            .indexes
+            .iter()
+            .map(|i| (i.name.to_lowercase(), i))
+            .collect();
+        let mut kept = HashSet::new();
+        let mut replaced = Vec::new();
+        let mut created = Vec::new();
+        let mut found = Vec::new();
+
+        for index in &modified.indexes {
+            let existing = index
+                .original_name
+                .as_deref()
+                .filter(|n| !n.is_empty())
+                .and_then(|n| before.get(&n.to_lowercase()).copied());
+            if let Some(existing) = existing {
+                kept.insert(existing.name.to_lowercase());
+                if indexes_match(existing, index) {
+                    continue;
+                }
+            }
+            if !describes_index(index, modified, &mut found) {
+                continue;
+            }
+            if let Some(existing) = existing {
+                replaced.push(existing);
+            }
+            created.push(index);
+        }
+
+        match phase {
+            AlterPhase::BeforeColumns => {
+                limitations.extend(found);
+                for existing in replaced {
+                    statements.push(g.drop_index_statement(dialect, modified, existing));
+                }
+                for dropped in original
+                    .indexes
+                    .iter()
+                    .filter(|i| !kept.contains(&i.name.to_lowercase()))
+                {
+                    statements.push(g.drop_index_statement(dialect, modified, dropped));
+                }
+            }
+            AlterPhase::AfterColumns => {
+                for index in created {
+                    statements.push(g.create_index_statement(dialect, modified, index));
+                }
+            }
+        }
+    }
+
+    /// MySQL and SQLite number only the primary key, and SQLite only an INTEGER one.
+    pub fn append_auto_increment_limitations<G: DdlGenerator + ?Sized>(
+        g: &G,
+        _dialect: &dyn Dialect,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        for column in table.columns.iter().filter(|c| c.identity.is_some()) {
+            if !g.supports_auto_increment() {
+                limitations.push(DdlLimitation::new(
+                    "Ddl_AutoIncrementUnsupported",
+                    &[&column.name],
+                ));
+                continue;
+            }
+            if g.auto_increment_needs_primary_key()
+                && (!column.is_primary_key || table.primary_key_columns().len() != 1)
+            {
+                limitations.push(DdlLimitation::new(
+                    "Ddl_AutoIncrementNeedsKey",
+                    &[&column.name],
+                ));
+            }
+        }
+    }
+
+    pub fn identity_clause<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        _dialect: &dyn Dialect,
+        identity: &ColumnIdentity,
+    ) -> String {
+        format!(
+            " GENERATED {} AS IDENTITY{}",
+            if identity.always {
+                "ALWAYS"
+            } else {
+                "BY DEFAULT"
+            },
+            identity_options(identity)
+        )
+    }
+
+    /// The standard table rebuild: create the new table under a temporary name, copy the rows
+    /// of the columns kept, drop the old table, rename the new one, then create the indexes and
+    /// triggers again, all in one transaction. The views that read the table are dropped first
+    /// and created again last. With `sqlite_foreign_keys`, foreign keys are switched off around
+    /// it (they must be, outside the transaction) when they were on, then put back, and checked
+    /// before commit.
+    pub fn rebuild_table<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+        sqlite_foreign_keys: bool,
+    ) -> DdlScript {
+        let temporary = TableDefinition {
+            name: format!("{}__ggs_rebuild", modified.name),
+            indexes: Vec::new(),
+            ..modified.clone()
+        };
+        let created = g.generate_create(dialect, &temporary);
+        if created.statements.is_empty() {
+            return created;
+        }
+        let mut limitations = created.limitations;
+        // Each column is copied from the one it was loaded from (renames included); a new
+        // column gets its default.
+        let claimed: HashSet<String> = modified
+            .columns
+            .iter()
+            .filter_map(|c| c.original_name.as_ref().map(|n| n.to_lowercase()))
+            .collect();
+        let mut targets = Vec::new();
+        let mut sources = Vec::new();
+        for column in &modified.columns {
+            let source = match &column.original_name {
+                Some(n) => Some(n.as_str()),
+                None if claimed.contains(&column.name.to_lowercase()) => None,
+                None => Some(column.name.as_str()),
+            };
+            if let Some(before) = source.and_then(|s| {
+                original
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(s))
+            }) && column.computed_expression.is_none()
+            {
+                targets.push(dialect.quote_identifier(&column.name));
+                sources.push(dialect.quote_identifier(&before.name));
+            }
+        }
+        // Foreign keys are switched off only when they were on, and put back as they were.
+        let switch_foreign_keys =
+            sqlite_foreign_keys && original.dependents.foreign_keys_enforced != Some(false);
+        let mut statements = Vec::new();
+        if switch_foreign_keys {
+            statements.push("PRAGMA foreign_keys = OFF;".to_string());
+        }
+        statements.push("BEGIN TRANSACTION;".to_string());
+        // The views reading the table go first (the last created first) and come back once the
+        // new table has its name.
+        for view in original.dependents.views.iter().rev() {
+            statements.push(format!(
+                "DROP VIEW IF EXISTS {};",
+                dialect.quote_identifier(&view.name)
+            ));
+        }
+        statements.extend(created.statements);
+        if !targets.is_empty() {
+            statements.push(format!(
+                "INSERT INTO {} ({})\nSELECT {}\nFROM {};",
+                g.qualified_name(dialect, &temporary),
+                targets.join(", "),
+                sources.join(", "),
+                g.qualified_name(dialect, original)
+            ));
+        }
+        statements.push(format!(
+            "DROP TABLE {};",
+            g.qualified_name(dialect, original)
+        ));
+        statements.push(g.rename_table_statement(dialect, &temporary, modified));
+        for index in &modified.indexes {
+            if describes_index(index, modified, &mut limitations) {
+                statements.push(g.create_index_statement(dialect, modified, index));
+            }
+        }
+        for trigger in &original.triggers {
+            let trigger = trigger.trim().trim_end_matches(';');
+            statements.push(format!("{trigger};"));
+        }
+        for view in &original.dependents.views {
+            let view = view.create_sql.trim().trim_end_matches(';');
+            statements.push(format!("{view};"));
+        }
+        if sqlite_foreign_keys {
+            statements.push(format!(
+                "PRAGMA foreign_key_check({});",
+                dialect.quote_identifier(&modified.name)
+            ));
+        }
+        statements.push("COMMIT;".to_string());
+        if switch_foreign_keys {
+            statements.push("PRAGMA foreign_keys = ON;".to_string());
+        }
+        DdlScript {
+            statements,
+            limitations,
+        }
+    }
+
+    pub fn rename_table_statement<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) -> String {
+        format!(
+            "ALTER TABLE {} RENAME TO {};",
+            g.qualified_name(dialect, original),
+            dialect.quote_identifier(&modified.name)
+        )
+    }
+
+    pub fn append_add_column<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        // Adding a NOT NULL column to a table that already has rows fails unless a default says
+        // what those rows should hold, so the designer is told rather than the engine.
+        if !column.is_nullable && is_blank(column.default_expression.as_deref()) {
+            limitations.push(DdlLimitation::new(
+                "Ddl_NotNullColumnNeedsDefault",
+                &[&column.name],
+            ));
+        }
+        statements.push(format!(
+            "ALTER TABLE {} ADD COLUMN {};",
+            g.qualified_name(dialect, table),
+            g.column_clause(dialect, column)
+        ));
+    }
+
+    pub fn append_drop_column<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        statements.push(format!(
+            "ALTER TABLE {} DROP COLUMN {};",
+            g.qualified_name(dialect, table),
+            dialect.quote_identifier(&column.name)
+        ));
+    }
+
+    /// The standard form, which PostgreSQL, Oracle, DuckDB, SQLite 3.25+, MySQL 8+ and MariaDB
+    /// 10.5+ all accept.
+    pub fn append_rename_column<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        statements.push(format!(
+            "ALTER TABLE {} RENAME COLUMN {} TO {};",
+            g.qualified_name(dialect, table),
+            dialect.quote_identifier(&before.name),
+            dialect.quote_identifier(&after.name)
+        ));
+    }
+
+    pub fn append_alter_column<G: DdlGenerator + ?Sized>(
+        g: &G,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        let table_name = g.qualified_name(dialect, table);
+        let name = dialect.quote_identifier(&after.name);
+
+        if !before.type_name.eq_ignore_ascii_case(&after.type_name) {
+            statements.push(format!(
+                "ALTER TABLE {table_name} ALTER COLUMN {name} TYPE {};",
+                after.type_name
+            ));
+        }
+        if before.is_nullable != after.is_nullable {
+            statements.push(if after.is_nullable {
+                format!("ALTER TABLE {table_name} ALTER COLUMN {name} DROP NOT NULL;")
+            } else {
+                format!("ALTER TABLE {table_name} ALTER COLUMN {name} SET NOT NULL;")
+            });
+        }
+        if before.default_expression != after.default_expression {
+            statements.push(match after.default_expression.as_deref() {
+                Some(d) if !d.trim().is_empty() => {
+                    format!("ALTER TABLE {table_name} ALTER COLUMN {name} SET DEFAULT {d};")
+                }
+                _ => format!("ALTER TABLE {table_name} ALTER COLUMN {name} DROP DEFAULT;"),
+            });
+        }
+    }
+
+    pub fn append_primary_key_change<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        _dialect: &dyn Dialect,
+        _statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) {
+        let before: Vec<&str> = original
+            .primary_key_columns()
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        // A renamed key column is still the same key; it is compared under the name it had.
+        let after: Vec<&str> = modified
+            .primary_key_columns()
+            .iter()
+            .map(|c| c.original_name.as_deref().unwrap_or(&c.name))
+            .collect();
+        if before.len() == after.len()
+            && before
+                .iter()
+                .zip(&after)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            return;
+        }
+        // Dropping a primary key needs its constraint name, which the designer does not know
+        // because the catalogue readers do not report it yet. Saying so is better than emitting
+        // a statement with a guessed name in it.
+        limitations.push(DdlLimitation::new("Ddl_PrimaryKeyChangeUnsupported", &[]));
+    }
+
+    pub fn append_comments<G: DdlGenerator + ?Sized>(
+        _g: &G,
+        _dialect: &dyn Dialect,
+        _statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        // Comments are written very differently per engine, so the base reports them as
+        // unhandled rather than guessing a syntax that would be rejected.
+        for column in table
+            .columns
+            .iter()
+            .filter(|c| !is_blank(c.comment.as_deref()))
+        {
+            limitations.push(DdlLimitation::new(
+                "Ddl_CommentUnsupported",
+                &[&column.name],
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDialect;
+    use gogosql_abstractions::IndexColumn;
+
+    fn dialect() -> TestDialect {
+        TestDialect::ansi()
+    }
+
+    fn generator() -> AnsiDdlGenerator {
+        AnsiDdlGenerator::default()
+    }
+
+    fn column(name: &str, type_name: &str) -> ColumnDefinition {
+        ColumnDefinition {
+            original_name: Some(name.to_string()),
+            ..ColumnDefinition::new(name, type_name)
+        }
+    }
+
+    fn key(name: &str, ordinal: u32) -> ColumnDefinition {
+        ColumnDefinition {
+            is_primary_key: true,
+            key_ordinal: Some(ordinal),
+            is_nullable: false,
+            ..column(name, "INTEGER")
+        }
+    }
+
+    fn table(columns: Vec<ColumnDefinition>) -> TableDefinition {
+        TableDefinition {
+            name: "t".into(),
+            schema_name: None,
+            columns,
+            ..TableDefinition::default()
+        }
+    }
+
+    fn index(name: &str, unique: bool, columns: &[(&str, bool)]) -> IndexDefinition {
+        IndexDefinition {
+            name: name.into(),
+            original_name: Some(name.into()),
+            is_unique: unique,
+            columns: columns
+                .iter()
+                .map(|(n, d)| IndexColumn {
+                    name: (*n).into(),
+                    is_descending: *d,
+                })
+                .collect(),
+        }
+    }
+
+    fn foreign_key(name: &str, column: &str, on_delete: ForeignKeyAction) -> ForeignKeyDefinition {
+        ForeignKeyDefinition {
+            name: name.into(),
+            original_name: Some(name.into()),
+            columns: vec![column.into()],
+            referenced_schema: None,
+            referenced_table: "other".into(),
+            referenced_columns: vec!["id".into()],
+            on_delete,
+            on_update: ForeignKeyAction::NoAction,
+        }
+    }
+
+    fn indexed() -> TableDefinition {
+        TableDefinition {
+            indexes: vec![index("ix_t_a", true, &[("a", false), ("d", true)])],
+            ..table(vec![key("id", 1), column("a", "TEXT"), column("d", "DATE")])
+        }
+    }
+
+    fn referencing() -> TableDefinition {
+        TableDefinition {
+            foreign_keys: vec![foreign_key("fk_t_a", "a", ForeignKeyAction::Cascade)],
+            ..table(vec![key("id", 1), column("a", "INTEGER")])
+        }
+    }
+
+    fn keys(script: &DdlScript) -> Vec<&str> {
+        script
+            .limitations
+            .iter()
+            .map(|l| l.message_key.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_table_needs_a_column() {
+        let script = generator().generate_create(&dialect(), &table(vec![]));
+        assert!(!script.has_statements());
+        assert_eq!(keys(&script), ["Ddl_TableNeedsAColumn"]);
+    }
+
+    #[test]
+    fn a_table_is_created_with_its_key() {
+        let mut name = column("name", "VARCHAR(255)");
+        name.is_nullable = false;
+        name.default_expression = Some("'x'".into());
+        let mut t = table(vec![key("id", 1), name]);
+        t.schema_name = Some("s".into());
+        let script = generator().generate_create(&dialect(), &t);
+        assert_eq!(
+            script.to_script(),
+            "CREATE TABLE \"s\".\"t\" (\n    \"id\" INTEGER NOT NULL,\n    \"name\" VARCHAR(255) DEFAULT 'x' NOT NULL,\n    PRIMARY KEY (\"id\")\n);"
+        );
+        assert!(!script.has_limitations());
+    }
+
+    #[test]
+    fn a_key_is_declared_in_its_own_order_not_the_columns() {
+        let t = table(vec![key("a", 2), key("b", 1)]);
+        let statement = &generator().generate_create(&dialect(), &t).statements[0];
+        assert!(statement.contains("PRIMARY KEY (\"b\", \"a\")"));
+    }
+
+    #[test]
+    fn an_identity_is_scripted_with_its_start_and_step() {
+        let mut id = key("id", 1);
+        id.identity = Some(ColumnIdentity {
+            always: false,
+            seed: Some(100),
+            increment: Some(5),
+        });
+        let mut other = column("n", "INTEGER");
+        other.identity = Some(ColumnIdentity {
+            always: true,
+            seed: None,
+            increment: None,
+        });
+        let script = generator()
+            .generate_create(&dialect(), &table(vec![id, other]))
+            .to_script();
+        assert!(script.contains("\"id\" INTEGER GENERATED BY DEFAULT AS IDENTITY (START WITH 100 INCREMENT BY 5) NOT NULL"));
+        assert!(script.contains("\"n\" INTEGER GENERATED ALWAYS AS IDENTITY,"));
+    }
+
+    #[test]
+    fn a_computed_column_takes_neither_default_nor_null_clause() {
+        let mut total = column("total", "INTEGER");
+        total.computed_expression = Some("a + b".into());
+        total.is_computed_stored = true;
+        total.default_expression = Some("1".into());
+        let script = generator()
+            .generate_create(&dialect(), &table(vec![total]))
+            .to_script();
+        assert!(script.contains("\"total\" INTEGER GENERATED ALWAYS AS (a + b) STORED\n"));
+    }
+
+    #[test]
+    fn comment_and_identity_changes_are_never_silent() {
+        let before = column("a", "INTEGER");
+        let mut after = before.clone();
+        after.comment = Some("new".into());
+        let script = generator().generate_alter(
+            &dialect(),
+            &table(vec![before.clone()]),
+            &table(vec![after]),
+        );
+        assert_eq!(keys(&script), ["Ddl_CommentUnsupported"]);
+
+        let mut after = before.clone();
+        after.identity = Some(ColumnIdentity::default());
+        let script =
+            generator().generate_alter(&dialect(), &table(vec![before]), &table(vec![after]));
+        assert!(keys(&script).contains(&"Ddl_IdentityChangeUnsupported"));
+    }
+
+    #[test]
+    fn comments_are_reported_rather_than_guessed() {
+        let mut c = column("a", "TEXT");
+        c.comment = Some("hello".into());
+        let script = generator().generate_create(&dialect(), &table(vec![c]));
+        assert_eq!(keys(&script), ["Ddl_CommentUnsupported"]);
+    }
+
+    #[test]
+    fn an_index_is_created_with_the_table() {
+        let script = generator()
+            .generate_create(&dialect(), &indexed())
+            .to_script();
+        assert!(script.contains("CREATE UNIQUE INDEX \"ix_t_a\" ON \"t\" (\"a\", \"d\" DESC);"));
+    }
+
+    #[test]
+    fn an_index_over_a_column_the_table_does_not_have_is_reported() {
+        let mut t = indexed();
+        t.indexes[0].columns = vec![IndexColumn {
+            name: "nowhere".into(),
+            is_descending: false,
+        }];
+        let script = generator().generate_create(&dialect(), &t);
+        assert!(!script.to_script().contains("nowhere"));
+        assert_eq!(keys(&script), ["Ddl_IndexUnknownColumn"]);
+        t.indexes[0].columns.clear();
+        assert_eq!(
+            keys(&generator().generate_create(&dialect(), &t)),
+            ["Ddl_IndexNeedsColumns"]
+        );
+    }
+
+    #[test]
+    fn a_changed_index_is_dropped_and_created_again() {
+        let original = indexed();
+        let mut modified = original.clone();
+        modified.indexes[0].is_unique = false;
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(statements.len(), 2);
+        assert_eq!(statements[0], "DROP INDEX \"ix_t_a\";");
+        assert!(statements[1].starts_with("CREATE INDEX \"ix_t_a\""));
+    }
+
+    #[test]
+    fn an_index_the_design_no_longer_has_is_dropped() {
+        let original = indexed();
+        let modified = TableDefinition {
+            indexes: vec![],
+            ..original.clone()
+        };
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(statements, ["DROP INDEX \"ix_t_a\";"]);
+    }
+
+    #[test]
+    fn an_unchanged_table_needs_no_statement() {
+        let original = indexed();
+        let script = generator().generate_alter(&dialect(), &original, &original);
+        assert!(!script.has_statements() && !script.has_limitations());
+    }
+
+    #[test]
+    fn a_foreign_key_is_declared_with_the_table() {
+        let script = generator()
+            .generate_create(&dialect(), &referencing())
+            .to_script();
+        assert!(script.contains(
+            "CONSTRAINT \"fk_t_a\" FOREIGN KEY (\"a\") REFERENCES \"other\" (\"id\") ON DELETE CASCADE"
+        ));
+    }
+
+    #[test]
+    fn a_foreign_key_that_says_too_little_is_reported() {
+        let mut t = referencing();
+        t.foreign_keys[0].referenced_columns.clear();
+        let script = generator().generate_create(&dialect(), &t);
+        assert!(!script.to_script().contains("FOREIGN KEY"));
+        assert_eq!(keys(&script), ["Ddl_ForeignKeyIncomplete"]);
+        let mut t = referencing();
+        t.foreign_keys[0].columns = vec!["nowhere".into()];
+        assert_eq!(
+            keys(&generator().generate_create(&dialect(), &t)),
+            ["Ddl_ForeignKeyUnknownColumn"]
+        );
+    }
+
+    #[test]
+    fn foreign_keys_are_dropped_and_changed() {
+        let original = referencing();
+        let without = TableDefinition {
+            foreign_keys: vec![],
+            ..original.clone()
+        };
+        assert_eq!(
+            generator()
+                .generate_alter(&dialect(), &original, &without)
+                .statements,
+            ["ALTER TABLE \"t\" DROP CONSTRAINT \"fk_t_a\";"]
+        );
+
+        let mut modified = original.clone();
+        modified.foreign_keys[0].on_delete = ForeignKeyAction::SetNull;
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].starts_with("ALTER TABLE \"t\" DROP CONSTRAINT"));
+        assert!(statements[1].starts_with("ALTER TABLE \"t\" ADD CONSTRAINT"));
+        assert!(statements[1].contains("ON DELETE SET NULL"));
+    }
+
+    #[test]
+    fn dependent_indexes_and_keys_are_dropped_before_the_column_they_use() {
+        let mut original = indexed();
+        original.foreign_keys = vec![foreign_key("fk_t_d", "d", ForeignKeyAction::NoAction)];
+        original.columns[2].type_name = "INTEGER".into();
+        let mut modified = original.clone();
+        modified.columns.retain(|c| c.name != "d");
+        modified.indexes.clear();
+        modified.foreign_keys.clear();
+
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(
+            statements,
+            [
+                "ALTER TABLE \"t\" DROP CONSTRAINT \"fk_t_d\";",
+                "DROP INDEX \"ix_t_a\";",
+                "ALTER TABLE \"t\" DROP COLUMN \"d\";",
+            ]
+        );
+    }
+
+    #[test]
+    fn new_indexes_and_keys_are_created_after_the_columns_they_use() {
+        let original = table(vec![key("id", 1)]);
+        let mut modified = original.clone();
+        modified.columns.push(ColumnDefinition::new("a", "INTEGER"));
+        modified.indexes.push(IndexDefinition {
+            original_name: None,
+            ..index("ix_a", false, &[("a", false)])
+        });
+        modified.foreign_keys.push(ForeignKeyDefinition {
+            original_name: None,
+            ..foreign_key("fk_a", "a", ForeignKeyAction::NoAction)
+        });
+
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(statements.len(), 3);
+        assert!(statements[0].starts_with("ALTER TABLE \"t\" ADD COLUMN \"a\""));
+        assert!(statements[1].starts_with("ALTER TABLE \"t\" ADD CONSTRAINT \"fk_a\""));
+        assert!(statements[2].starts_with("CREATE INDEX \"ix_a\""));
+    }
+
+    #[test]
+    fn an_index_over_a_renamed_column_is_recreated_under_the_new_name_after_the_rename() {
+        let original = indexed();
+        let mut modified = original.clone();
+        modified.columns[1].name = "b".into();
+        modified.indexes[0].columns[0].name = "b".into();
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(
+            statements,
+            [
+                "DROP INDEX \"ix_t_a\";",
+                "ALTER TABLE \"t\" RENAME COLUMN \"a\" TO \"b\";",
+                "CREATE UNIQUE INDEX \"ix_t_a\" ON \"t\" (\"b\", \"d\" DESC);",
+            ]
+        );
+    }
+
+    #[test]
+    fn columns_are_renamed_altered_added_and_dropped() {
+        let original = table(vec![
+            key("id", 1),
+            column("a", "TEXT"),
+            column("gone", "TEXT"),
+        ]);
+        let mut renamed = column("a", "VARCHAR(10)");
+        renamed.name = "b".into();
+        renamed.is_nullable = false;
+        renamed.default_expression = Some("'x'".into());
+        let mut added = ColumnDefinition::new("c", "INTEGER");
+        added.is_nullable = false;
+        let modified = table(vec![key("id", 1), renamed, added]);
+
+        let script = generator().generate_alter(&dialect(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            [
+                "ALTER TABLE \"t\" DROP COLUMN \"gone\";",
+                "ALTER TABLE \"t\" RENAME COLUMN \"a\" TO \"b\";",
+                "ALTER TABLE \"t\" ALTER COLUMN \"b\" TYPE VARCHAR(10);",
+                "ALTER TABLE \"t\" ALTER COLUMN \"b\" SET NOT NULL;",
+                "ALTER TABLE \"t\" ALTER COLUMN \"b\" SET DEFAULT 'x';",
+                "ALTER TABLE \"t\" ADD COLUMN \"c\" INTEGER NOT NULL;",
+            ]
+        );
+        assert_eq!(keys(&script), ["Ddl_NotNullColumnNeedsDefault"]);
+    }
+
+    #[test]
+    fn a_new_column_reusing_a_renamed_columns_name_is_added_not_matched() {
+        let original = table(vec![column("a", "TEXT")]);
+        let mut renamed = column("a", "TEXT");
+        renamed.name = "b".into();
+        let fresh = ColumnDefinition::new("a", "TEXT");
+        let modified = table(vec![renamed, fresh]);
+        let statements = generator()
+            .generate_alter(&dialect(), &original, &modified)
+            .statements;
+        assert_eq!(
+            statements,
+            [
+                "ALTER TABLE \"t\" RENAME COLUMN \"a\" TO \"b\";",
+                "ALTER TABLE \"t\" ADD COLUMN \"a\" TEXT;"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_rename_comes_first() {
+        let original = table(vec![column("a", "TEXT")]);
+        let modified = TableDefinition {
+            name: "u".into(),
+            ..original.clone()
+        };
+        assert_eq!(
+            generator()
+                .generate_alter(&dialect(), &original, &modified)
+                .statements,
+            ["ALTER TABLE \"t\" RENAME TO \"u\";"]
+        );
+    }
+
+    #[test]
+    fn a_changed_computed_column_is_reported_rather_than_altered() {
+        let mut computed = column("c", "INTEGER");
+        computed.computed_expression = Some("a + 1".into());
+        let original = table(vec![computed.clone()]);
+        computed.computed_expression = Some("a + 2".into());
+        let script = generator().generate_alter(&dialect(), &original, &table(vec![computed]));
+        assert!(!script.has_statements());
+        assert_eq!(keys(&script), ["Ddl_GeneratedColumnChangeUnsupported"]);
+    }
+
+    #[test]
+    fn a_primary_key_change_is_reported() {
+        let original = table(vec![key("id", 1), column("a", "INTEGER")]);
+        let modified = table(vec![column("id", "INTEGER"), key("a", 1)]);
+        let script = generator().generate_alter(&dialect(), &original, &modified);
+        assert!(keys(&script).contains(&"Ddl_PrimaryKeyChangeUnsupported"));
+
+        // A renamed key column is still the same key.
+        let mut renamed = key("id", 1);
+        renamed.name = "ident".into();
+        let script = generator().generate_alter(
+            &dialect(),
+            &original,
+            &table(vec![renamed, column("a", "INTEGER")]),
+        );
+        assert!(!keys(&script).contains(&"Ddl_PrimaryKeyChangeUnsupported"));
+    }
+
+    /// An engine in the shape the provider crates write one: it overrides a few hooks and calls
+    /// the base for the rest of what it does.
+    struct NumberedOnlyByKey;
+
+    impl DdlGenerator for NumberedOnlyByKey {
+        fn column_types(&self) -> &[&'static str] {
+            &["INTEGER"]
+        }
+        fn auto_increment_needs_primary_key(&self) -> bool {
+            true
+        }
+        fn supports_on_update(&self) -> bool {
+            false
+        }
+        fn identity_clause(&self, _dialect: &dyn Dialect, _identity: &ColumnIdentity) -> String {
+            " AUTO_INCREMENT".into()
+        }
+        fn column_clause(&self, dialect: &dyn Dialect, column: &ColumnDefinition) -> String {
+            let mut clause = ansi::column_clause(self, dialect, column);
+            if let Some(comment) = &column.comment {
+                clause.push_str(&format!(" COMMENT {}", dialect.escape_literal(comment)));
+            }
+            clause
+        }
+        fn append_comments(
+            &self,
+            _dialect: &dyn Dialect,
+            _statements: &mut Vec<String>,
+            _limitations: &mut Vec<DdlLimitation>,
+            _table: &TableDefinition,
+        ) {
+        }
+        fn drop_index_statement(
+            &self,
+            dialect: &dyn Dialect,
+            table: &TableDefinition,
+            index: &IndexDefinition,
+        ) -> String {
+            format!(
+                "DROP INDEX {} ON {};",
+                dialect.quote_identifier(&index.name),
+                self.qualified_name(dialect, table)
+            )
+        }
+    }
+
+    #[test]
+    fn the_template_calls_an_engines_hooks() {
+        let mut id = key("id", 1);
+        id.identity = Some(ColumnIdentity::default());
+        id.comment = Some("it's the key".into());
+        let mut numbered = column("n", "INTEGER");
+        numbered.identity = Some(ColumnIdentity::default());
+        let mut t = table(vec![id, numbered]);
+        t.foreign_keys = vec![ForeignKeyDefinition {
+            on_update: ForeignKeyAction::Cascade,
+            ..foreign_key("fk", "n", ForeignKeyAction::Cascade)
+        }];
+
+        let engine = NumberedOnlyByKey;
+        let script = engine.generate_create(&dialect(), &t);
+        let text = script.to_script();
+        assert!(
+            text.contains("\"id\" INTEGER AUTO_INCREMENT NOT NULL COMMENT 'it''s the key'"),
+            "{text}"
+        );
+        assert!(text.contains("ON DELETE CASCADE") && !text.contains("ON UPDATE"));
+        assert_eq!(keys(&script), ["Ddl_AutoIncrementNeedsKey"]);
+
+        let original = indexed();
+        let modified = TableDefinition {
+            indexes: vec![],
+            ..original.clone()
+        };
+        assert_eq!(
+            engine
+                .generate_alter(&dialect(), &original, &modified)
+                .statements,
+            ["DROP INDEX \"ix_t_a\" ON \"t\";"]
+        );
+
+        // The same hooks are reachable through the trait object a dialect hands out.
+        let as_object: &dyn DdlGenerator = &engine;
+        assert_eq!(as_object.column_types(), ["INTEGER"]);
+    }
+
+    #[test]
+    fn an_engine_that_numbers_nothing_says_so() {
+        struct NoNumbering;
+        impl DdlGenerator for NoNumbering {
+            fn column_types(&self) -> &[&'static str] {
+                &[]
+            }
+            fn supports_auto_increment(&self) -> bool {
+                false
+            }
+        }
+        let mut id = key("id", 1);
+        id.identity = Some(ColumnIdentity::default());
+        let script = NoNumbering.generate_create(&dialect(), &table(vec![id]));
+        assert_eq!(keys(&script), ["Ddl_AutoIncrementUnsupported"]);
+    }
+
+    #[test]
+    fn the_suggested_type_comes_from_the_dialect() {
+        assert_eq!(
+            generator().suggest_type_name(&dialect(), InferredColumnType::WholeNumber),
+            "BIGINT"
+        );
+        assert_eq!(generator().column_types(), DEFAULT_COLUMN_TYPES);
+    }
+
+    #[test]
+    fn check_and_unique_constraints_are_created_and_altered() {
+        use gogosql_abstractions::TableConstraintDefinition as C;
+        let mut original = table(vec![column("a", "INT"), column("b", "INT")]);
+        original.constraints = vec![
+            C::check("ck_a", "CHECK ((a > 0))"),
+            C::unique("uq_b", vec!["b".into()]),
+        ];
+        let create = generator().generate_create(&dialect(), &original);
+        assert!(create.statements[0].contains("CHECK (a > 0)"), "{create:?}");
+        assert!(create.statements[0].contains("UNIQUE ("), "{create:?}");
+
+        let mut modified = original.clone();
+        modified.constraints[0].expression = "a >= 0".into();
+        modified.constraints.remove(1);
+        modified.constraints.push(TableConstraintDefinition {
+            name: "uq_ab".into(),
+            kind: TableConstraintKind::Unique,
+            columns: vec!["a".into(), "b".into()],
+            ..Default::default()
+        });
+        let alter = generator().generate_alter(&dialect(), &original, &modified);
+        assert!(alter.limitations.is_empty(), "{alter:?}");
+        assert_eq!(alter.statements.len(), 4, "{alter:?}");
+        assert!(alter.statements[0].contains("DROP CONSTRAINT"));
+        assert!(alter.statements[1].contains("DROP CONSTRAINT"));
+        assert!(
+            alter.statements[2].contains("ADD CONSTRAINT")
+                && alter.statements[2].contains("CHECK (a >= 0)")
+        );
+        assert!(alter.statements[3].contains("UNIQUE ("));
+        // Unchanged constraints produce nothing.
+        let same = generator().generate_alter(&dialect(), &original, &original);
+        assert!(same.statements.is_empty());
+    }
+
+    #[test]
+    fn an_engine_without_constraint_changes_reports_them() {
+        struct Frozen;
+        impl DdlGenerator for Frozen {
+            fn column_types(&self) -> &[&'static str] {
+                &[]
+            }
+            fn supports_constraint_changes(&self) -> bool {
+                false
+            }
+        }
+        let original = table(vec![column("a", "INT")]);
+        let mut modified = original.clone();
+        modified.constraints.push(TableConstraintDefinition {
+            kind: TableConstraintKind::Check,
+            expression: "a > 1".into(),
+            ..Default::default()
+        });
+        let alter = Frozen.generate_alter(&dialect(), &original, &modified);
+        assert!(alter.statements.is_empty());
+        assert_eq!(keys(&alter), ["Ddl_ConstraintChangeUnsupported"]);
+    }
+
+    #[test]
+    fn constraint_differences_are_found_by_original_name() {
+        let mut original = table(vec![column("a", "INT")]);
+        original
+            .constraints
+            .push(TableConstraintDefinition::check("ck_a", "a > 0"));
+        let same = original.clone();
+        assert!(!constraints_differ(&original, &same));
+        let mut changed = original.clone();
+        changed.constraints[0].expression = "a > 1".into();
+        assert!(constraints_differ(&original, &changed));
+        let mut dropped = original.clone();
+        dropped.constraints.clear();
+        assert!(constraints_differ(&original, &dropped));
+        let mut added = original.clone();
+        added
+            .constraints
+            .push(TableConstraintDefinition::check("ck_b", "a < 9"));
+        added.constraints[1].original_name = None;
+        assert!(constraints_differ(&original, &added));
+    }
+
+    #[test]
+    fn dependent_views_follow_views_of_views_in_creation_order() {
+        let views = vec![
+            (
+                "v1".to_string(),
+                "CREATE VIEW v1 AS SELECT a FROM \"T\"".to_string(),
+            ),
+            (
+                "other".to_string(),
+                "CREATE VIEW other AS SELECT * FROM t_log".to_string(),
+            ),
+            (
+                "v2".to_string(),
+                "CREATE VIEW v2 AS SELECT * FROM v1".to_string(),
+            ),
+            (
+                "v3".to_string(),
+                "CREATE VIEW v3 AS SELECT * FROM [v2] JOIN x".to_string(),
+            ),
+        ];
+        let found: Vec<String> = dependent_views("t", &views)
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        assert_eq!(found, ["v1", "v2", "v3"]);
+        assert!(dependent_views("nothing", &views).is_empty());
+    }
+}

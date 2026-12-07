@@ -1,0 +1,397 @@
+//! Stores added with the parity plan: work sessions (tabs, connections and layout, unsaved text
+//! included), bookmarks, the local history of `.sql` files, connection import/export (optionally
+//! encrypted) and the salted hash of the lock PIN.
+
+use std::path::{Path, PathBuf};
+
+use gogosql_abstractions::{ConnectionDescriptor, GgsError, GgsResult};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::json::{set_aside, write_atomic};
+
+fn load_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(target: "gogosql_persistence", "{} is unreadable and was set aside: {error}", path.display());
+                set_aside(path);
+                T::default()
+            }
+        },
+        Err(_) => T::default(),
+    }
+}
+
+fn save_json<T: Serialize>(path: &Path, value: &T) -> GgsResult<()> {
+    let bytes = serde_json::to_vec_pretty(value).map_err(|e| GgsError::other(e.to_string()))?;
+    write_atomic(path, &bytes).map_err(GgsError::from)
+}
+
+// ---- work sessions -----------------------------------------------------------------------------
+
+/// One named work session: its connections, its documents (each an opaque snapshot the UI wrote)
+/// and its dock layout.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkSessionRecord {
+    pub id: uuid::Uuid,
+    pub name: String,
+    /// Saved-connection ids that were open.
+    pub connection_ids: Vec<uuid::Uuid>,
+    pub documents: Vec<serde_json::Value>,
+    /// Index into `documents` of the tab in front.
+    pub active_document: Option<usize>,
+    pub layout: Option<String>,
+    /// The explorer layout the session was left in (an `ExplorerLayout` as JSON); `None` keeps
+    /// the current one.
+    pub explorer_layout: Option<serde_json::Value>,
+    pub updated: Option<chrono::DateTime<chrono::Utc>>,
+    /// Index of the session's colour in the interface's palette; `None` for sessions saved
+    /// before colours existed (the interface gives them one by position).
+    pub color: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WorkSessions {
+    pub active: Option<uuid::Uuid>,
+    pub sessions: Vec<WorkSessionRecord>,
+}
+
+pub struct WorkSessionStore {
+    path: PathBuf,
+    gate: Mutex<()>,
+}
+
+impl WorkSessionStore {
+    pub const FILE_NAME: &'static str = "work-sessions.json";
+
+    pub fn new(paths: &gogosql_core::AppPaths) -> Self {
+        Self {
+            path: paths.user_data_dir().join(Self::FILE_NAME),
+            gate: Mutex::new(()),
+        }
+    }
+
+    pub fn load(&self) -> WorkSessions {
+        let _g = self.gate.lock();
+        load_json(&self.path)
+    }
+
+    pub fn save(&self, sessions: &WorkSessions) -> GgsResult<()> {
+        let _g = self.gate.lock();
+        save_json(&self.path, sessions)
+    }
+}
+
+// ---- bookmarks ------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub enum BookmarkKind {
+    /// A catalogue object; `target` is the node serialized as JSON.
+    #[default]
+    Object,
+    /// A line of a script file; `target` is the path and `line` the one-based line.
+    ScriptLine,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Bookmark {
+    pub id: uuid::Uuid,
+    pub kind: BookmarkKind,
+    pub label: String,
+    pub connection_id: Option<uuid::Uuid>,
+    pub connection_name: String,
+    pub target: String,
+    pub line: usize,
+    pub created: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub struct BookmarkStore {
+    path: PathBuf,
+    cache: Mutex<Option<Vec<Bookmark>>>,
+}
+
+impl BookmarkStore {
+    pub const FILE_NAME: &'static str = "bookmarks.json";
+
+    pub fn new(paths: &gogosql_core::AppPaths) -> Self {
+        Self {
+            path: paths.user_data_dir().join(Self::FILE_NAME),
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub fn load(&self) -> Vec<Bookmark> {
+        let mut cache = self.cache.lock();
+        cache.get_or_insert_with(|| load_json(&self.path)).clone()
+    }
+
+    pub fn save_all(&self, bookmarks: Vec<Bookmark>) -> GgsResult<()> {
+        save_json(&self.path, &bookmarks)?;
+        *self.cache.lock() = Some(bookmarks);
+        Ok(())
+    }
+
+    pub fn add(&self, bookmark: Bookmark) -> GgsResult<()> {
+        let mut all = self.load();
+        all.retain(|b| {
+            !(b.kind == bookmark.kind && b.target == bookmark.target && b.line == bookmark.line)
+        });
+        all.insert(0, bookmark);
+        self.save_all(all)
+    }
+
+    pub fn remove(&self, id: uuid::Uuid) -> GgsResult<()> {
+        let mut all = self.load();
+        all.retain(|b| b.id != id);
+        self.save_all(all)
+    }
+}
+
+// ---- local history ----------------------------------------------------------------------------------
+
+/// One kept revision of a file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Revision {
+    pub when: chrono::DateTime<chrono::Local>,
+    pub file: PathBuf,
+}
+
+/// Revisions of `.sql` files, kept in the data folder: written when a
+/// file is saved and periodically while it is edited, the newest [`Self::KEEP`] per file.
+pub struct LocalHistoryStore {
+    root: PathBuf,
+}
+
+impl LocalHistoryStore {
+    pub const KEEP: usize = 50;
+
+    pub fn new(paths: &gogosql_core::AppPaths) -> Self {
+        Self {
+            root: paths.user_data_dir().join("local-history"),
+        }
+    }
+
+    fn folder(&self, file: &Path) -> PathBuf {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(file.to_string_lossy().as_bytes());
+        let name: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
+        self.root.join(name)
+    }
+
+    /// Every revision of `file`, newest first.
+    pub fn revisions(&self, file: &Path) -> Vec<Revision> {
+        let Ok(entries) = std::fs::read_dir(self.folder(file)) else {
+            return Vec::new();
+        };
+        let mut out: Vec<Revision> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "sql"))
+            .filter_map(|p| {
+                let stem = p.file_stem()?.to_string_lossy().into_owned();
+                let naive =
+                    chrono::NaiveDateTime::parse_from_str(&stem, "%Y%m%d-%H%M%S%.3f").ok()?;
+                let when = naive.and_utc().with_timezone(&chrono::Local);
+                Some(Revision { when, file: p })
+            })
+            .collect();
+        out.sort_by_key(|r| std::cmp::Reverse(r.when));
+        out
+    }
+
+    /// Keeps `text` as a revision of `file`, unless it equals the newest one.
+    pub fn add(&self, file: &Path, text: &str) -> GgsResult<()> {
+        let revisions = self.revisions(file);
+        if let Some(latest) = revisions.first()
+            && std::fs::read_to_string(&latest.file).is_ok_and(|t| t == text)
+        {
+            return Ok(());
+        }
+        let folder = self.folder(file);
+        std::fs::create_dir_all(&folder)?;
+        // The original path, so the folder can be told apart by hand.
+        let _ = std::fs::write(folder.join("path.txt"), file.to_string_lossy().as_bytes());
+        let name = format!("{}.sql", chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f"));
+        write_atomic(&folder.join(name), text.as_bytes())?;
+        for old in revisions.iter().skip(Self::KEEP - 1) {
+            let _ = std::fs::remove_file(&old.file);
+        }
+        Ok(())
+    }
+}
+
+// ---- encryption ------------------------------------------------------------------------------------
+
+const PBKDF2_ROUNDS: u32 = 310_000;
+
+fn derive_key(passphrase: &str, salt: &[u8]) -> [u8; 32] {
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(passphrase.as_bytes(), salt, PBKDF2_ROUNDS, &mut key);
+    key
+}
+
+fn random<const N: usize>() -> GgsResult<[u8; N]> {
+    let mut bytes = [0u8; N];
+    getrandom::getrandom(&mut bytes).map_err(|e| GgsError::other(format!("No randomness: {e}")))?;
+    Ok(bytes)
+}
+
+/// `GGSENC1` + salt(16) + nonce(12) + AES-256-GCM ciphertext.
+pub fn encrypt_bytes(plain: &[u8], passphrase: &str) -> GgsResult<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let salt = random::<16>()?;
+    let nonce = random::<12>()?;
+    let key = derive_key(passphrase, &salt);
+    let cipher =
+        aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| GgsError::other(e.to_string()))?;
+    let sealed = cipher
+        .encrypt(aes_gcm::Nonce::from_slice(&nonce), plain)
+        .map_err(|_| GgsError::other("Encryption failed."))?;
+    let mut out = b"GGSENC1".to_vec();
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&sealed);
+    Ok(out)
+}
+
+pub fn decrypt_bytes(data: &[u8], passphrase: &str) -> GgsResult<Vec<u8>> {
+    use aes_gcm::aead::{Aead, KeyInit};
+    let body = data
+        .strip_prefix(b"GGSENC1")
+        .filter(|b| b.len() > 28)
+        .ok_or_else(|| GgsError::other("The file is not an encrypted GoGoSql export."))?;
+    let (salt, rest) = body.split_at(16);
+    let (nonce, sealed) = rest.split_at(12);
+    let key = derive_key(passphrase, salt);
+    let cipher =
+        aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| GgsError::other(e.to_string()))?;
+    cipher
+        .decrypt(aes_gcm::Nonce::from_slice(nonce), sealed)
+        .map_err(|_| GgsError::other("Wrong passphrase, or the file is damaged."))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionExport {
+    format: String,
+    connections: Vec<ConnectionDescriptor>,
+}
+
+/// The export file of some connections. Secrets (`secret_names` of each) are left out unless
+/// `include_secrets`; with a passphrase the whole file is encrypted.
+pub fn export_connections(
+    connections: &[ConnectionDescriptor],
+    secret_names: &dyn Fn(&ConnectionDescriptor) -> Vec<String>,
+    include_secrets: bool,
+    passphrase: Option<&str>,
+) -> GgsResult<Vec<u8>> {
+    let connections = connections
+        .iter()
+        .map(|d| {
+            let mut d = d.clone();
+            if !include_secrets {
+                for name in secret_names(&d) {
+                    d.parameters.remove(&name);
+                }
+            }
+            d
+        })
+        .collect();
+    let json = serde_json::to_vec_pretty(&ConnectionExport {
+        format: "gogosql-connections/1".into(),
+        connections,
+    })
+    .map_err(|e| GgsError::other(e.to_string()))?;
+    match passphrase.filter(|p| !p.is_empty()) {
+        Some(p) => encrypt_bytes(&json, p),
+        None => Ok(json),
+    }
+}
+
+/// Reads an export file; every connection gets a new id so an import never replaces one.
+pub fn import_connections(
+    data: &[u8],
+    passphrase: Option<&str>,
+) -> GgsResult<Vec<ConnectionDescriptor>> {
+    let plain = if data.starts_with(b"GGSENC1") {
+        let p = passphrase
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| GgsError::other("The file is encrypted: a passphrase is needed."))?;
+        decrypt_bytes(data, p)?
+    } else {
+        data.to_vec()
+    };
+    let export: ConnectionExport = serde_json::from_slice(&plain)
+        .map_err(|e| GgsError::other(format!("Not a connection export: {e}")))?;
+    Ok(export
+        .connections
+        .into_iter()
+        .map(|mut d| {
+            d.id = uuid::Uuid::new_v4();
+            d
+        })
+        .collect())
+}
+
+// ---- PIN ----------------------------------------------------------------------------------------------
+
+/// `salt$hex(sha256(salt + secret))`, iterated so a stolen settings file is slow to brute-force.
+pub fn salted_hash(secret: &str) -> String {
+    let salt: String = random::<8>()
+        .unwrap_or([7; 8])
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{salt}${}", hash_with(&salt, secret))
+}
+
+fn hash_with(salt: &str, secret: &str) -> String {
+    let mut out = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(secret.as_bytes(), salt.as_bytes(), 100_000, &mut out);
+    out.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn verify_salted_hash(stored: &str, secret: &str) -> bool {
+    match stored.split_once('$') {
+        Some((salt, hash)) => hash_with(salt, secret) == hash,
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encryption_round_trips_and_refuses_a_wrong_passphrase() {
+        let sealed = encrypt_bytes(b"hello", "pw").unwrap();
+        assert_eq!(decrypt_bytes(&sealed, "pw").unwrap(), b"hello");
+        assert!(decrypt_bytes(&sealed, "nope").is_err());
+    }
+
+    #[test]
+    fn pins_verify() {
+        let h = salted_hash("1234");
+        assert!(verify_salted_hash(&h, "1234"));
+        assert!(!verify_salted_hash(&h, "4321"));
+    }
+
+    #[test]
+    fn a_session_saved_before_colours_reads_without_one() {
+        let old: WorkSessions = serde_json::from_str(
+            r#"{"active":null,"sessions":[{"id":"00000000-0000-0000-0000-000000000001","name":"A"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(old.sessions[0].color, None);
+        let mut record = old.sessions[0].clone();
+        record.color = Some(3);
+        let json = serde_json::to_string(&record).unwrap();
+        let back: WorkSessionRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.color, Some(3));
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "gogosql-sql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+chrono.workspace = true
+regex.workspace = true
+uuid.workspace = true

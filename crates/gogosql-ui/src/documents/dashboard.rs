@@ -1,0 +1,1161 @@
+//! Dashboards and periodic monitors: tiles each running a query on a connection and showing a chart, a small table
+//! or one value; refreshed by hand or every N seconds, single values keeping a history drawn as
+//! a sparkline (a monitor). Saved as JSON in the profile's `dashboards` folder.
+
+use super::{Document, DocumentId, DocumentStatus};
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::results::aggregates::number;
+use crate::results::chart::{self, ChartState};
+use crate::results::copy::display;
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::Palette;
+use crate::widgets::{self, IconButton};
+use crate::workbench::query;
+use egui::{Id, RichText, Ui, Vec2};
+use gogosql_abstractions::{ResultSet, StatementResult};
+use gogosql_data::Session;
+use gogosql_sql::directives::ChartDirective;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A tile as saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TileSpec {
+    pub title: String,
+    pub sql: String,
+    /// `chart`, `table`, `value`.
+    pub view: String,
+    /// A chart directive body (`line x=at y=sessions`).
+    pub chart: String,
+    /// Two columns wide.
+    pub wide: bool,
+    /// The saved connection to run on (its descriptor id); `None`: the dashboard's.
+    pub connection: Option<uuid::Uuid>,
+}
+
+/// A dashboard as saved.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DashboardSpec {
+    pub name: String,
+    /// Seconds between refreshes; zero refreshes by hand only.
+    pub refresh_seconds: u64,
+    pub tiles: Vec<TileSpec>,
+    /// Drop-down variables the tiles' SQL refers to as `${name}` or `:name`.
+    pub variables: Vec<VariableSpec>,
+}
+
+/// A dashboard variable: a drop-down list whose choice is written into every tile that names it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VariableSpec {
+    pub name: String,
+    /// How the choice is written: `text` (a quoted literal), `number`, `raw` (as is).
+    pub kind: String,
+    /// Fixed choices; used when `query` is empty.
+    pub values: Vec<String>,
+    /// A query whose first column gives the choices (run on the dashboard's connection).
+    pub query: String,
+    /// The current choice (saved with the dashboard).
+    pub selected: String,
+}
+
+/// A variable's choices as loaded.
+#[derive(Default)]
+struct VariableState {
+    pending: Option<Pending<Vec<StatementResult>>>,
+    options: Vec<String>,
+    error: Option<String>,
+}
+
+/// The SQL of a tile with its variables written in. A parameter that is not a variable is left
+/// as written; `Err(name)` names a variable used without a value chosen.
+///
+/// **Strategy** (GoF): each variable's `kind` picks how its value is rendered (literal, number,
+/// raw SQL), through the same [`ParameterValue`](gogosql_sql::params::ParameterValue) the editor
+/// uses.
+pub fn expand_variables(
+    sql: &str,
+    variables: &[VariableSpec],
+    dialect: Option<&dyn gogosql_sql::Dialect>,
+) -> Result<String, String> {
+    use gogosql_sql::params;
+    let found = params::find(sql, dialect.map(|d| d.splitter_options()));
+    if found.is_empty() {
+        return Ok(sql.to_string());
+    }
+    let escape = |s: &str| match dialect {
+        Some(d) => d.escape_literal(s),
+        None => format!("'{}'", s.replace('\'', "''")),
+    };
+    let mut values = std::collections::HashMap::new();
+    for name in params::distinct_names(&found) {
+        let Some(v) = variables
+            .iter()
+            .find(|v| v.name.eq_ignore_ascii_case(&name))
+        else {
+            continue;
+        };
+        if v.selected.is_empty() && v.kind != "raw" {
+            return Err(v.name.clone());
+        }
+        let value = params::ParameterValue {
+            text: v.selected.clone(),
+            kind: crate::workbench::param_prompt::kind_of(&v.kind),
+        };
+        let rendered = value.render(&escape).map_err(|_| v.name.clone())?;
+        values.insert(name, rendered);
+    }
+    Ok(params::substitute(sql, &found, &values))
+}
+
+/// Whether a tile's SQL names the variable.
+fn uses_variable(sql: &str, name: &str) -> bool {
+    gogosql_sql::params::find(sql, None)
+        .iter()
+        .any(|p| p.name.eq_ignore_ascii_case(name))
+}
+
+pub fn dashboards_dir(user_data_dir: &Path) -> PathBuf {
+    user_data_dir.join("dashboards")
+}
+
+/// How many points a value tile keeps.
+const HISTORY: usize = 120;
+
+#[derive(Default)]
+struct TileState {
+    pending: Option<Pending<Vec<StatementResult>>>,
+    result: Option<ResultSet>,
+    error: Option<String>,
+    chart: Option<ChartState>,
+    history: Vec<f64>,
+    refreshed: Option<chrono::DateTime<chrono::Local>>,
+}
+
+pub struct DashboardDocument {
+    id: DocumentId,
+    spec: DashboardSpec,
+    path: Option<PathBuf>,
+    saved: DashboardSpec,
+    tiles: Vec<TileState>,
+    session: Option<Arc<Session>>,
+    last_refresh: Option<Instant>,
+    editing: Option<(Option<usize>, TileSpec)>,
+    paused: bool,
+    variables: Vec<VariableState>,
+    /// The variable being edited: (index, spec, the fixed values one per line).
+    editing_variable: Option<(Option<usize>, VariableSpec, String)>,
+}
+
+impl DashboardDocument {
+    pub fn new(id: DocumentId, spec: Option<DashboardSpec>) -> Self {
+        let spec = spec.unwrap_or_else(|| DashboardSpec {
+            name: t("Dashboard_Untitled"),
+            refresh_seconds: 0,
+            tiles: Vec::new(),
+            variables: Vec::new(),
+        });
+        let tiles = spec.tiles.iter().map(|_| TileState::default()).collect();
+        let variables = spec
+            .variables
+            .iter()
+            .map(|v| VariableState {
+                options: v.values.clone(),
+                ..Default::default()
+            })
+            .collect();
+        Self {
+            id,
+            saved: spec.clone(),
+            spec,
+            path: None,
+            tiles,
+            session: None,
+            last_refresh: None,
+            editing: None,
+            paused: false,
+            variables,
+            editing_variable: None,
+        }
+    }
+
+    pub fn open(id: DocumentId, path: PathBuf) -> Result<Self, String> {
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        let spec: DashboardSpec = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut doc = Self::new(id, Some(spec));
+        doc.path = Some(path);
+        Ok(doc)
+    }
+
+    fn save(&mut self, state: &AppState) -> Result<(), String> {
+        let path = match &self.path {
+            Some(p) => p.clone(),
+            None => {
+                let dir = dashboards_dir(state.paths.user_data_dir());
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let name: String = self
+                    .spec
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                dir.join(format!("{name}.json"))
+            }
+        };
+        let text = serde_json::to_string_pretty(&self.spec).map_err(|e| e.to_string())?;
+        std::fs::write(&path, text).map_err(|e| e.to_string())?;
+        self.path = Some(path);
+        self.saved = self.spec.clone();
+        Ok(())
+    }
+
+    fn session_for(&self, tile: &TileSpec, state: &AppState) -> Option<Arc<Session>> {
+        if let Some(conn) = tile.connection
+            && let Some(s) = state
+                .sessions()
+                .into_iter()
+                .find(|s| s.descriptor().id == conn)
+        {
+            return Some(s);
+        }
+        self.session
+            .clone()
+            .filter(|s| s.is_open())
+            .or_else(|| crate::workbench::active_session(state))
+    }
+
+    fn refresh(&mut self, i: usize, state: &AppState) {
+        let Some(spec) = self.spec.tiles.get(i).cloned() else {
+            return;
+        };
+        let Some(tile) = self.tiles.get_mut(i) else {
+            return;
+        };
+        if tile.pending.is_some() || spec.sql.trim().is_empty() {
+            return;
+        }
+        let Some(session) = self.session_for(&spec, state) else {
+            self.tiles[i].error = Some(t("Execution_NoConnection"));
+            return;
+        };
+        let dialect = session.dialect();
+        let sql = match expand_variables(&spec.sql, &self.spec.variables, Some(dialect.as_ref())) {
+            Ok(sql) => sql,
+            Err(name) => {
+                self.tiles[i].error = Some(tf("Dashboard_ChooseValue", &[&name]));
+                return;
+            }
+        };
+        let rows = if spec.view == "value" { 1 } else { 5000 };
+        self.tiles[i].pending = Some(query::run(
+            state,
+            session,
+            &sql,
+            rows,
+            "Dashboard_Refreshing",
+        ));
+    }
+
+    /// Loads the choices of the variables that come from a query.
+    fn load_variables(&mut self, state: &AppState) {
+        for i in 0..self.spec.variables.len() {
+            self.load_variable(i, state);
+        }
+    }
+
+    fn load_variable(&mut self, i: usize, state: &AppState) {
+        let Some(spec) = self.spec.variables.get(i) else {
+            return;
+        };
+        let Some(var) = self.variables.get_mut(i) else {
+            return;
+        };
+        if spec.query.trim().is_empty() {
+            var.options = spec.values.clone();
+            var.error = None;
+            return;
+        }
+        let Some(session) = self
+            .session
+            .clone()
+            .filter(|s| s.is_open())
+            .or_else(|| crate::workbench::active_session(state))
+        else {
+            var.error = Some(t("Execution_NoConnection"));
+            return;
+        };
+        if let Some(p) = var.pending.take() {
+            p.cancel();
+        }
+        var.pending = Some(query::run(
+            state,
+            session,
+            &spec.query,
+            1000,
+            "Dashboard_LoadingChoices",
+        ));
+    }
+
+    /// Takes the loaded choices; a variable whose choice is gone (or never made) takes the first.
+    /// Returns the variables whose value changed.
+    fn poll_variables(&mut self) -> Vec<usize> {
+        let mut changed = Vec::new();
+        for (i, var) in self.variables.iter_mut().enumerate() {
+            let Some(outcome) = var.pending.as_ref().and_then(|p| p.poll()) else {
+                continue;
+            };
+            var.pending = None;
+            match outcome
+                .map_err(|e| query::failure_text(&e))
+                .and_then(query::first_result_set)
+            {
+                Ok(Some(set)) => {
+                    var.options = set
+                        .rows
+                        .rows
+                        .iter()
+                        .filter_map(|r| r.first())
+                        .filter(|v| !v.is_null())
+                        .map(display)
+                        .collect();
+                    var.error = None;
+                }
+                Ok(None) => var.options.clear(),
+                Err(e) => var.error = Some(e),
+            }
+            let spec = &mut self.spec.variables[i];
+            if !var.options.contains(&spec.selected)
+                && let Some(first) = var.options.first()
+            {
+                spec.selected = first.clone();
+                changed.push(i);
+            }
+        }
+        changed
+    }
+
+    /// A variable's value changed: the tiles that name it run again.
+    fn variable_changed(&mut self, i: usize, state: &AppState) {
+        let Some(name) = self.spec.variables.get(i).map(|v| v.name.clone()) else {
+            return;
+        };
+        for k in 0..self.spec.tiles.len() {
+            if uses_variable(&self.spec.tiles[k].sql, &name) {
+                if let Some(p) = self.tiles[k].pending.take() {
+                    p.cancel();
+                }
+                self.refresh(k, state);
+            }
+        }
+    }
+
+    /// The variables bar: one drop-down per variable, with Edit / Remove, and Add variable.
+    fn variables_bar(&mut self, ui: &mut Ui, state: &AppState) {
+        let p = Palette::of(ui.ctx());
+        let mut changed = None;
+        let mut edit = None;
+        let mut remove = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(8.0);
+            for (i, spec) in self.spec.variables.iter_mut().enumerate() {
+                let var = &self.variables[i];
+                ui.label(RichText::new(&spec.name).color(p.muted));
+                let before = spec.selected.clone();
+                let shown = if spec.selected.is_empty() {
+                    t("Dashboard_NoValue")
+                } else {
+                    spec.selected.clone()
+                };
+                let named = egui::ComboBox::from_id_salt(("dash_var", self.id, i))
+                    .selected_text(shown)
+                    .width(140.0)
+                    .show_ui(ui, |ui| {
+                        for option in &var.options {
+                            ui.selectable_value(&mut spec.selected, option.clone(), option);
+                        }
+                    });
+                widgets::name_combo(&named.response, &spec.name);
+                if let Some(e) = &var.error {
+                    named.response.on_hover_text(e.clone());
+                    ui.colored_label(p.danger, icons::ERROR);
+                }
+                if spec.selected != before {
+                    changed = Some(i);
+                }
+                if ui
+                    .add(IconButton::new(
+                        icons::EDIT,
+                        tf("Dashboard_EditVariable", &[&spec.name]),
+                    ))
+                    .clicked()
+                {
+                    edit = Some(i);
+                }
+                if ui
+                    .add(IconButton::new(
+                        icons::CLOSE,
+                        tf("Dashboard_RemoveVariable", &[&spec.name]),
+                    ))
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+                ui.add_space(8.0);
+            }
+            if ui
+                .button(format!("{}  {}", icons::PLUS, t("Dashboard_AddVariable")))
+                .clicked()
+            {
+                self.editing_variable = Some((
+                    None,
+                    VariableSpec {
+                        name: format!("var{}", self.spec.variables.len() + 1),
+                        kind: "text".into(),
+                        ..Default::default()
+                    },
+                    String::new(),
+                ));
+            }
+        });
+        if let Some(i) = changed {
+            self.variable_changed(i, state);
+        }
+        if let Some(i) = edit {
+            let spec = self.spec.variables[i].clone();
+            let values = spec.values.join("\n");
+            self.editing_variable = Some((Some(i), spec, values));
+        }
+        if let Some(i) = remove {
+            self.spec.variables.remove(i);
+            self.variables.remove(i);
+        }
+    }
+
+    /// The variable editor: name, kind, and its choices (fixed, one per line, or a query).
+    fn variable_window(&mut self, ctx: &egui::Context, state: &AppState) {
+        let Some((index, mut spec, mut values)) = self.editing_variable.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut done = false;
+        let mut from_query = !spec.query.trim().is_empty();
+        egui::Window::new(t("Dashboard_Variable"))
+            .id(Id::unique(("var_edit", self.id)))
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                egui::Grid::new(("var_edit_grid", self.id))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let label = ui.label(t("Dashboard_VariableName"));
+                        ui.text_edit_singleline(&mut spec.name)
+                            .labelled_by(label.id);
+                        ui.end_row();
+                        ui.label(t("Dashboard_VariableKind"));
+                        let kinds = ["text", "number", "raw"];
+                        widgets::combo(
+                            ui,
+                            ("var_kind", self.id),
+                            &t("Dashboard_VariableKind"),
+                            &mut spec.kind,
+                            &kinds.map(String::from),
+                            120.0,
+                            |k| match k.as_str() {
+                                "number" => t("Params_Number"),
+                                "raw" => t("Params_Raw"),
+                                _ => t("Params_Text"),
+                            },
+                        );
+                        ui.end_row();
+                        ui.label(t("Dashboard_Choices"));
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut from_query, false, t("Dashboard_ChoicesFixed"));
+                            ui.radio_value(&mut from_query, true, t("Dashboard_ChoicesQuery"));
+                        });
+                        ui.end_row();
+                    });
+                ui.label(
+                    RichText::new(t("Dashboard_VariableHint"))
+                        .size(12.0)
+                        .color(Palette::of(ui.ctx()).muted),
+                );
+                if from_query {
+                    let label = ui.label(t("Dashboard_ChoicesQuery"));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut spec.query)
+                            .code_editor()
+                            .desired_rows(4)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                } else {
+                    let label = ui.label(t("Dashboard_ChoicesFixed"));
+                    ui.add(
+                        egui::TextEdit::multiline(&mut values)
+                            .desired_rows(5)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .labelled_by(label.id);
+                }
+                if ui.add(widgets::AccentButton::new(t("Common_Ok"))).clicked()
+                    && !spec.name.trim().is_empty()
+                {
+                    done = true;
+                }
+            });
+        if !from_query {
+            spec.query.clear();
+        }
+        if done {
+            spec.name = spec.name.trim().to_string();
+            spec.values = values
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(String::from)
+                .collect();
+            if spec.query.is_empty() && !spec.values.contains(&spec.selected) {
+                spec.selected = spec.values.first().cloned().unwrap_or_default();
+            }
+            let i = match index {
+                Some(i) if i < self.spec.variables.len() => {
+                    self.spec.variables[i] = spec;
+                    i
+                }
+                _ => {
+                    self.spec.variables.push(spec);
+                    self.variables.push(VariableState::default());
+                    self.spec.variables.len() - 1
+                }
+            };
+            self.load_variable(i, state);
+            self.variable_changed(i, state);
+        } else if open {
+            self.editing_variable = Some((index, spec, values));
+        }
+    }
+
+    fn refresh_all(&mut self, state: &AppState) {
+        for i in 0..self.tiles.len() {
+            self.refresh(i, state);
+        }
+        self.last_refresh = Some(Instant::now());
+    }
+
+    fn poll(&mut self) {
+        for (i, tile) in self.tiles.iter_mut().enumerate() {
+            let Some(pending) = &tile.pending else {
+                continue;
+            };
+            let Some(outcome) = pending.poll() else {
+                continue;
+            };
+            tile.pending = None;
+            tile.refreshed = Some(chrono::Local::now());
+            match outcome
+                .map_err(|e| query::failure_text(&e))
+                .and_then(query::first_result_set)
+            {
+                Ok(Some(set)) => {
+                    let spec = &self.spec.tiles[i];
+                    if spec.view == "value"
+                        && let Some(n) = set
+                            .rows
+                            .rows
+                            .first()
+                            .and_then(|r| r.first())
+                            .and_then(number)
+                    {
+                        tile.history.push(n);
+                        if tile.history.len() > HISTORY {
+                            tile.history.remove(0);
+                        }
+                    }
+                    if spec.view == "chart" {
+                        let same = tile.chart.is_some()
+                            && tile
+                                .result
+                                .as_ref()
+                                .is_some_and(|r| r.columns.len() == set.columns.len());
+                        if !same {
+                            tile.chart = Some(match ChartDirective::parse(&spec.chart) {
+                                Some(d) => {
+                                    ChartState::from_directive(&d, &set.columns, &set.rows.rows)
+                                }
+                                None => ChartState::guess(&set.columns, &set.rows.rows),
+                            });
+                        }
+                    }
+                    tile.error = None;
+                    tile.result = Some(set);
+                }
+                Ok(None) => tile.error = Some(t("Reports_NoRows")),
+                Err(e) => tile.error = Some(e),
+            }
+        }
+    }
+
+    fn tile_ui(
+        &mut self,
+        ui: &mut Ui,
+        i: usize,
+        size: Vec2,
+        state: &AppState,
+    ) -> Option<TileAction> {
+        let p = Palette::of(ui.ctx());
+        let spec = self.spec.tiles[i].clone();
+        let mut action = None;
+        egui::Frame::new()
+            .fill(p.card)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                ui.set_min_size(size - Vec2::splat(16.0));
+                ui.set_max_size(size - Vec2::splat(16.0));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&spec.title).family(crate::theme::semibold_family()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(IconButton::new(icons::CLOSE, t("Dashboard_RemoveTile")))
+                            .clicked()
+                        {
+                            action = Some(TileAction::Remove);
+                        }
+                        if ui
+                            .add(IconButton::new(icons::EDIT, t("Dashboard_EditTile")))
+                            .clicked()
+                        {
+                            action = Some(TileAction::Edit);
+                        }
+                        if ui
+                            .add(IconButton::new(icons::REFRESH, t("Metadata_Refresh")))
+                            .clicked()
+                        {
+                            action = Some(TileAction::Refresh);
+                        }
+                        let tile = &self.tiles[i];
+                        if tile.pending.is_some() {
+                            widgets::indeterminate_bar(ui, 30.0, 3.0);
+                        } else if let Some(at) = tile.refreshed {
+                            ui.label(
+                                RichText::new(at.format("%H:%M:%S").to_string())
+                                    .size(10.5)
+                                    .color(p.muted),
+                            );
+                        }
+                    });
+                });
+                let tile = &mut self.tiles[i];
+                if let Some(e) = &tile.error {
+                    ui.add(egui::Label::new(RichText::new(e).color(p.danger).size(12.0)).wrap());
+                    return;
+                }
+                let Some(set) = &tile.result else {
+                    widgets::hint(ui, t("Metadata_Loading"));
+                    return;
+                };
+                match spec.view.as_str() {
+                    "value" => {
+                        let value = set
+                            .rows
+                            .rows
+                            .first()
+                            .and_then(|r| r.first())
+                            .map(display)
+                            .unwrap_or_default();
+                        ui.vertical_centered(|ui| {
+                            ui.label(RichText::new(value).size(36.0).color(p.accent));
+                        });
+                        if tile.history.len() > 1 {
+                            let (rect, _) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), ui.available_height().max(30.0)),
+                                egui::Sense::hover(),
+                            );
+                            let lo = tile.history.iter().cloned().fold(f64::INFINITY, f64::min);
+                            let hi = tile
+                                .history
+                                .iter()
+                                .cloned()
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            let span = (hi - lo).max(f64::EPSILON);
+                            let n = tile.history.len();
+                            let points: Vec<egui::Pos2> = tile
+                                .history
+                                .iter()
+                                .enumerate()
+                                .map(|(k, v)| {
+                                    egui::pos2(
+                                        rect.left() + rect.width() * k as f32 / (n - 1) as f32,
+                                        rect.bottom()
+                                            - ((v - lo) / span) as f32 * (rect.height() - 4.0)
+                                            - 2.0,
+                                    )
+                                })
+                                .collect();
+                            ui.painter()
+                                .add(egui::Shape::line(points, egui::Stroke::new(1.5, p.accent)));
+                            ui.painter().text(
+                                rect.left_top(),
+                                egui::Align2::LEFT_TOP,
+                                format!("max {}", crate::results::aggregates::short(hi)),
+                                egui::FontId::proportional(10.0),
+                                p.muted,
+                            );
+                            ui.painter().text(
+                                rect.left_bottom(),
+                                egui::Align2::LEFT_BOTTOM,
+                                format!("min {}", crate::results::aggregates::short(lo)),
+                                egui::FontId::proportional(10.0),
+                                p.muted,
+                            );
+                        }
+                    }
+                    "chart" => {
+                        let state_chart = tile
+                            .chart
+                            .get_or_insert_with(|| ChartState::guess(&set.columns, &set.rows.rows));
+                        let size = ui.available_size();
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        let scene = chart::layout(
+                            state_chart,
+                            &set.columns,
+                            &set.rows.rows,
+                            size,
+                            p.foreground,
+                            p.muted,
+                            p.border,
+                        );
+                        chart::paint(&ui.painter_at(rect), rect.min, &scene);
+                    }
+                    _ => {
+                        egui::ScrollArea::both()
+                            .id_salt(("tile", self.id, i))
+                            .show(ui, |ui| {
+                                egui::Grid::new(("tile_grid", self.id, i))
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        for c in &set.columns {
+                                            ui.strong(&c.name);
+                                        }
+                                        ui.end_row();
+                                        for row in set.rows.rows.iter().take(200) {
+                                            for v in row {
+                                                ui.label(RichText::new(display(v)).size(12.0));
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
+                            });
+                    }
+                }
+            });
+        let _ = state;
+        action
+    }
+
+    fn edit_window(&mut self, ctx: &egui::Context, state: &AppState) {
+        let Some((index, mut spec)) = self.editing.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut done = false;
+        egui::Window::new(t("Dashboard_EditTile"))
+            .id(Id::unique(("tile_edit", self.id)))
+            .open(&mut open)
+            .default_width(520.0)
+            .show(ctx, |ui| {
+                egui::Grid::new(("tile_edit_grid", self.id))
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        ui.label(t("Reports_Name"));
+                        ui.text_edit_singleline(&mut spec.title);
+                        ui.end_row();
+                        ui.label(t("Reports_View"));
+                        ui.horizontal(|ui| {
+                            for (v, k) in [
+                                ("chart", "Reports_ViewChart"),
+                                ("table", "Reports_ViewGrid"),
+                                ("value", "Reports_ViewValue"),
+                            ] {
+                                if ui.selectable_label(spec.view == v, t(k)).clicked() {
+                                    spec.view = v.into();
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        if spec.view == "chart" {
+                            ui.label(t("Reports_Chart"));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut spec.chart)
+                                    .hint_text("line x=at y=value"),
+                            );
+                            ui.end_row();
+                        }
+                        ui.label(t("Dashboard_Connection"));
+                        let current = spec
+                            .connection
+                            .and_then(|id| state.saved_connections.iter().find(|d| d.id == id))
+                            .map(|d| d.display_name.clone())
+                            .unwrap_or_else(|| t("Dashboard_DashboardConnection"));
+                        let named = egui::ComboBox::from_id_salt(("tile_conn", self.id))
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut spec.connection,
+                                    None,
+                                    t("Dashboard_DashboardConnection"),
+                                );
+                                for d in &state.saved_connections {
+                                    ui.selectable_value(
+                                        &mut spec.connection,
+                                        Some(d.id),
+                                        &d.display_name,
+                                    );
+                                }
+                            });
+                        crate::widgets::name_combo(&named.response, &t("Dashboard_Connection"));
+                        ui.end_row();
+                        ui.label("");
+                        ui.checkbox(&mut spec.wide, t("Dashboard_Wide"));
+                        ui.end_row();
+                    });
+                ui.label("SQL");
+                ui.add(
+                    egui::TextEdit::multiline(&mut spec.sql)
+                        .code_editor()
+                        .desired_rows(6)
+                        .desired_width(f32::INFINITY),
+                );
+                if ui.add(widgets::AccentButton::new(t("Common_Ok"))).clicked() {
+                    done = true;
+                }
+            });
+        if done {
+            match index {
+                Some(i) if i < self.spec.tiles.len() => {
+                    self.spec.tiles[i] = spec;
+                    self.tiles[i] = TileState::default();
+                    self.refresh(i, state);
+                }
+                _ => {
+                    self.spec.tiles.push(spec);
+                    self.tiles.push(TileState::default());
+                    self.refresh(self.tiles.len() - 1, state);
+                }
+            }
+        } else if open {
+            self.editing = Some((index, spec));
+        }
+    }
+}
+
+enum TileAction {
+    Refresh,
+    Edit,
+    Remove,
+}
+
+impl Document for DashboardDocument {
+    fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    fn title(&self) -> String {
+        self.spec.name.clone()
+    }
+
+    fn icon(&self) -> &'static str {
+        egui_phosphor::regular::SQUARES_FOUR
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.spec != self.saved
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        self.session.clone()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        if self.session.is_none() {
+            self.session = crate::workbench::active_session(state);
+        }
+        if self.last_refresh.is_none() {
+            self.load_variables(state);
+            self.refresh_all(state);
+        }
+        for i in self.poll_variables() {
+            self.variable_changed(i, state);
+        }
+        self.poll();
+        if self.spec.refresh_seconds > 0 && !self.paused {
+            let every = Duration::from_secs(self.spec.refresh_seconds.max(1));
+            if self.last_refresh.is_some_and(|at| at.elapsed() >= every) {
+                self.refresh_all(state);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+        if self.tiles.iter().any(|t| t.pending.is_some())
+            || self.variables.iter().any(|v| v.pending.is_some())
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        self.edit_window(ui.ctx(), state);
+        self.variable_window(ui.ctx(), state);
+        widgets::toolbar(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.spec.name)
+                    .hint_text(t("Dashboard_Name"))
+                    .desired_width(180.0),
+            );
+            let label = match &self.session {
+                Some(s) => format!(
+                    "{}  {}",
+                    icons::DATABASE,
+                    crate::workspace::connection_name(s.descriptor())
+                ),
+                None => format!("{}  {}", icons::DISCONNECT, t("Editor_NoConnection")),
+            };
+            let mut chosen = None;
+            let named = egui::ComboBox::from_id_salt(("dash_session", self.id))
+                .selected_text(label)
+                .width(180.0)
+                .show_ui(ui, |ui| {
+                    for s in state.sessions() {
+                        if ui
+                            .selectable_label(
+                                false,
+                                crate::workspace::connection_name(s.descriptor()),
+                            )
+                            .clicked()
+                        {
+                            chosen = Some(s);
+                        }
+                    }
+                });
+            crate::widgets::name_combo(&named.response, &t("Explorer_ConnectionPicker"));
+            if let Some(s) = chosen {
+                self.session = Some(s);
+                self.load_variables(state);
+                self.refresh_all(state);
+            }
+            widgets::toolbar_separator(ui);
+            if ui
+                .add(IconButton::new(icons::PLUS, t("Dashboard_AddTile")))
+                .clicked()
+            {
+                self.editing = Some((
+                    None,
+                    TileSpec {
+                        title: tf("Dashboard_TileN", &[&(self.spec.tiles.len() + 1)]),
+                        view: "chart".into(),
+                        ..Default::default()
+                    },
+                ));
+            }
+            if ui
+                .add(IconButton::new(icons::REFRESH, t("Metadata_Refresh")))
+                .clicked()
+            {
+                self.refresh_all(state);
+            }
+            ui.label(t("Dashboard_Every"));
+            let mut secs = self.spec.refresh_seconds;
+            let named = egui::ComboBox::from_id_salt(("dash_every", self.id))
+                .width(80.0)
+                .selected_text(if secs == 0 {
+                    t("Dashboard_Manual")
+                } else {
+                    format!("{secs} s")
+                })
+                .show_ui(ui, |ui| {
+                    for s in [0u64, 2, 5, 10, 30, 60, 300] {
+                        let label = if s == 0 {
+                            t("Dashboard_Manual")
+                        } else {
+                            format!("{s} s")
+                        };
+                        ui.selectable_value(&mut secs, s, label);
+                    }
+                });
+            crate::widgets::name_combo(&named.response, &t("Dashboard_Every"));
+            self.spec.refresh_seconds = secs;
+            if secs > 0 {
+                let (icon, key) = if self.paused {
+                    (icons::PLAY, "Dashboard_Resume")
+                } else {
+                    (icons::STOP, "Dashboard_Pause")
+                };
+                if ui.add(IconButton::new(icon, t(key))).clicked() {
+                    self.paused = !self.paused;
+                }
+            }
+            widgets::toolbar_separator(ui);
+            if ui
+                .add(IconButton::new(icons::SAVE, t("Common_Save")))
+                .clicked()
+                && let Err(e) = self.save(state)
+            {
+                state.add_message(self.spec.name.clone(), e, true);
+            }
+        });
+        self.variables_bar(ui, state);
+        ui.add_space(4.0);
+        let mut actions = Vec::new();
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.spec.tiles.is_empty() {
+                    widgets::placeholder(ui, t("Dashboard_Empty"));
+                    return;
+                }
+                let width = ui.available_width();
+                let column = ((width - 12.0) / 2.0).max(200.0);
+                let height = 260.0;
+                let mut i = 0;
+                while i < self.spec.tiles.len() {
+                    ui.horizontal(|ui| {
+                        let wide = self.spec.tiles[i].wide;
+                        let size =
+                            Vec2::new(if wide { column * 2.0 + 8.0 } else { column }, height);
+                        if let Some(a) = self.tile_ui(ui, i, size, state) {
+                            actions.push((i, a));
+                        }
+                        i += 1;
+                        if !wide && i < self.spec.tiles.len() && !self.spec.tiles[i].wide {
+                            if let Some(a) = self.tile_ui(ui, i, size, state) {
+                                actions.push((i, a));
+                            }
+                            i += 1;
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+                let _ = p;
+            });
+        for (i, action) in actions.into_iter().rev() {
+            match action {
+                TileAction::Refresh => self.refresh(i, state),
+                TileAction::Edit => self.editing = Some((Some(i), self.spec.tiles[i].clone())),
+                TileAction::Remove => {
+                    self.spec.tiles.remove(i);
+                    self.tiles.remove(i);
+                }
+            }
+        }
+    }
+
+    fn on_close(&mut self, _state: &mut AppState) {
+        for t in &self.tiles {
+            if let Some(p) = &t.pending {
+                p.cancel();
+            }
+        }
+        for v in &self.variables {
+            if let Some(p) = &v.pending {
+                p.cancel();
+            }
+        }
+    }
+
+    fn status(&self) -> DocumentStatus {
+        DocumentStatus::default()
+    }
+
+    fn on_session_closed(&mut self, session_id: uuid::Uuid) {
+        if self.session.as_ref().is_some_and(|s| s.id() == session_id) {
+            self.session = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specs_round_trip_through_json() {
+        let spec = DashboardSpec {
+            name: "a".into(),
+            refresh_seconds: 5,
+            tiles: vec![TileSpec {
+                title: "t".into(),
+                sql: "select 1".into(),
+                view: "value".into(),
+                ..Default::default()
+            }],
+            variables: vec![VariableSpec {
+                name: "region".into(),
+                kind: "text".into(),
+                values: vec!["North".into(), "South".into()],
+                query: String::new(),
+                selected: "South".into(),
+            }],
+        };
+        let text = serde_json::to_string(&spec).unwrap();
+        assert_eq!(serde_json::from_str::<DashboardSpec>(&text).unwrap(), spec);
+    }
+
+    fn var(name: &str, kind: &str, selected: &str) -> VariableSpec {
+        VariableSpec {
+            name: name.into(),
+            kind: kind.into(),
+            selected: selected.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn variables_are_written_into_tile_sql_by_kind() {
+        let vars = [
+            var("region", "text", "North's"),
+            var("year", "number", "2024"),
+            var("cols", "raw", "a, b"),
+        ];
+        assert_eq!(
+            expand_variables(
+                "select ${cols} from t where r = ${region} and y = :year and z = ?",
+                &vars,
+                None
+            )
+            .unwrap(),
+            "select a, b from t where r = 'North''s' and y = 2024 and z = ?"
+        );
+        // A variable without a value, or not the number it claims, is refused.
+        assert_eq!(
+            expand_variables("select :year", &[var("year", "number", "")], None).unwrap_err(),
+            "year"
+        );
+        assert_eq!(
+            expand_variables("select :year", &[var("year", "number", "x")], None).unwrap_err(),
+            "year"
+        );
+        assert_eq!(
+            expand_variables("select 1", &vars, None).unwrap(),
+            "select 1"
+        );
+        assert!(uses_variable("select ${Region}", "region"));
+        assert!(!uses_variable("select '${region}'", "region"));
+    }
+
+    #[test]
+    fn old_dashboards_without_variables_still_load() {
+        let spec: DashboardSpec =
+            serde_json::from_str(r#"{"name":"a","refreshSeconds":0,"tiles":[]}"#).unwrap();
+        assert!(spec.variables.is_empty());
+    }
+}

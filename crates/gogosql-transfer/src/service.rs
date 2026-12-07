@@ -1,0 +1,2246 @@
+//! Facade: moves rows between a database and a file.
+//!
+//! Rows travel in batches from a reader to a writer. Every transfer runs on a connection of its
+//! own, so a long export never blocks the queries the user runs meanwhile, and every file is
+//! written beside its destination as `<file>.<id>.partial` and takes its name only once whole: a
+//! failure half-way — a lost connection, a full disk, a cancel — leaves nothing that looks like a
+//! result, and a previous file at that path is not destroyed by an export that did not finish.
+
+use crate::endpoint::TransferEndpoint;
+use crate::format::{
+    Batches, DataFormat, DataSource, MultiTableDataSink, TransferContext, io_error,
+};
+use crate::formats::SqlInsertDataFormat;
+use crate::inference::{convert_for_column, infer};
+use crate::registry::FormatRegistry;
+use crate::text::NEW_LINE;
+use gogosql_abstractions::{
+    CancellationToken, ColumnMapping, DataColumn, DataRow, DataSchema, DdlScript, ErrorDetail,
+    ExportItemOutcome, ExportItemResult, ExportLayout, ExportSource, FormatOptions, GgsError,
+    GgsResult, ImportConflictPolicy, ImportErrorPolicy, ImportResult, InferredColumn,
+    InferredColumnType, MetadataNode, MetadataNodeKind, RejectedRow, ScriptKind, TableDefinition,
+    TaskContext, TaskProgress, Value, ValueKind,
+};
+use gogosql_data::{CommandOptions, DriverColumn, DriverConnection, DriverResult};
+use gogosql_sql::Dialect;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+// ---- requests and results ------------------------------------------------------------------------
+
+/// Everything an export of one source needs.
+#[derive(Clone)]
+pub struct ExportRequest {
+    pub source: ExportSource,
+    pub format: Arc<dyn DataFormat>,
+    pub options: FormatOptions,
+    pub destination_path: PathBuf,
+    /// Rows moved per batch.
+    pub batch_size: usize,
+    /// The most rows to export; zero means all of them.
+    pub max_rows: usize,
+}
+
+impl ExportRequest {
+    pub fn new(
+        source: ExportSource,
+        format: Arc<dyn DataFormat>,
+        destination_path: impl Into<PathBuf>,
+    ) -> Self {
+        let options = format.create_options();
+        Self {
+            source,
+            format,
+            options,
+            destination_path: destination_path.into(),
+            batch_size: 1_000,
+            max_rows: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportResult {
+    pub row_count: u64,
+    pub destination_path: PathBuf,
+    pub elapsed: Duration,
+}
+
+/// What to do with a file that is already where an object's file would go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExportExistingFilePolicy {
+    #[default]
+    Overwrite,
+    Skip,
+}
+
+/// What to do when one object of an export of several cannot be exported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ExportErrorPolicy {
+    #[default]
+    Stop,
+    Continue,
+}
+
+/// Everything an export of several objects needs.
+#[derive(Clone)]
+pub struct ExportBatchRequest {
+    pub sources: Vec<ExportSource>,
+    pub format: Arc<dyn DataFormat>,
+    pub options: FormatOptions,
+    /// The folder for [`ExportLayout::FilePerObjectInFolder`], the archive or the file otherwise.
+    pub destination_path: PathBuf,
+    pub layout: ExportLayout,
+    pub existing_files: ExportExistingFilePolicy,
+    /// Every object in one file is written together, so there a failure always stops the export
+    /// and leaves no file.
+    pub error_policy: ExportErrorPolicy,
+    pub batch_size: usize,
+    pub max_rows: usize,
+}
+
+impl ExportBatchRequest {
+    pub fn new(
+        sources: Vec<ExportSource>,
+        format: Arc<dyn DataFormat>,
+        destination_path: impl Into<PathBuf>,
+    ) -> Self {
+        let options = format.create_options();
+        Self {
+            sources,
+            format,
+            options,
+            destination_path: destination_path.into(),
+            layout: ExportLayout::FilePerObjectInFolder,
+            existing_files: ExportExistingFilePolicy::Overwrite,
+            error_policy: ExportErrorPolicy::Stop,
+            batch_size: 1_000,
+            max_rows: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportBatchResult {
+    pub items: Vec<ExportItemResult>,
+    pub destination_path: PathBuf,
+    pub elapsed: Duration,
+}
+
+impl ExportBatchResult {
+    pub fn exported_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.outcome == ExportItemOutcome::Exported)
+            .count()
+    }
+    pub fn skipped_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.outcome == ExportItemOutcome::Skipped)
+            .count()
+    }
+    pub fn failed_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i.outcome,
+                    ExportItemOutcome::Failed | ExportItemOutcome::NotRun
+                )
+            })
+            .count()
+    }
+    pub fn row_count(&self) -> u64 {
+        self.items.iter().map(|i| i.row_count).sum()
+    }
+}
+
+/// Everything a script of object definitions needs.
+#[derive(Debug, Clone)]
+pub struct ExportScriptRequest {
+    /// The tables, views and routines to script.
+    pub objects: Vec<MetadataNode>,
+    pub destination_path: PathBuf,
+    pub include_drop: bool,
+    pub include_indexes: bool,
+    pub include_foreign_keys: bool,
+    /// The tables' rows follow their definitions, as INSERT statements.
+    pub include_data: bool,
+    pub max_rows: usize,
+    pub batch_size: usize,
+}
+
+impl ExportScriptRequest {
+    pub fn new(objects: Vec<MetadataNode>, destination_path: impl Into<PathBuf>) -> Self {
+        Self {
+            objects,
+            destination_path: destination_path.into(),
+            include_drop: false,
+            include_indexes: true,
+            include_foreign_keys: true,
+            include_data: false,
+            max_rows: 0,
+            batch_size: 1_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScriptedObjectResult {
+    pub node: MetadataNode,
+    pub outcome: ExportItemOutcome,
+    pub row_count: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportScriptResult {
+    pub items: Vec<ScriptedObjectResult>,
+    pub destination_path: PathBuf,
+    pub elapsed: Duration,
+}
+
+impl ExportScriptResult {
+    pub fn scripted_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.outcome == ExportItemOutcome::Exported)
+            .count()
+    }
+    pub fn failed_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.outcome != ExportItemOutcome::Exported)
+            .count()
+    }
+    pub fn row_count(&self) -> u64 {
+        self.items.iter().map(|i| i.row_count).sum()
+    }
+}
+
+/// Everything an import needs.
+#[derive(Clone)]
+pub struct ImportRequest {
+    pub source_path: PathBuf,
+    pub format: Arc<dyn DataFormat>,
+    pub options: FormatOptions,
+    /// The quoted, qualified name of the table the rows go into.
+    pub target_qualified_name: String,
+    /// The column mapping; empty means match by name.
+    pub mappings: Vec<ColumnMapping>,
+    pub create_target_if_missing: bool,
+    /// The columns to declare when the target is created; empty infers them from the file.
+    pub target_columns: Vec<InferredColumn>,
+    /// How many rows are sampled when inferring the column types.
+    pub type_sample_size: usize,
+    pub error_policy: ImportErrorPolicy,
+    pub conflict_policy: ImportConflictPolicy,
+    /// Rows read per batch; progress is reported after each.
+    pub batch_size: usize,
+    /// Target columns that identify a row: when set, a row whose key exists is updated instead
+    /// of inserted.
+    pub upsert_keys: Vec<String>,
+    /// Where the rows skipped under [`ImportErrorPolicy::SkipRow`] are written (CSV: the row
+    /// number, the reason and the row's values), so they can be fixed and imported again.
+    pub rejected_rows_file: Option<PathBuf>,
+    /// The CREATE TABLE to run when the target is created, as the user edited it; `None` writes
+    /// it from the inferred columns.
+    pub create_statement: Option<String>,
+    /// Statements run before the import (outside its transaction), the engine's way of
+    /// switching indexes, triggers or constraint checks off.
+    pub before_statements: Vec<String>,
+    /// Statements run after the import, whatever its outcome: switching them back on.
+    pub after_statements: Vec<String>,
+}
+
+impl ImportRequest {
+    pub fn new(
+        source_path: impl Into<PathBuf>,
+        format: Arc<dyn DataFormat>,
+        target_qualified_name: impl Into<String>,
+    ) -> Self {
+        let options = format.create_options();
+        Self {
+            source_path: source_path.into(),
+            format,
+            options,
+            target_qualified_name: target_qualified_name.into(),
+            mappings: Vec::new(),
+            create_target_if_missing: false,
+            target_columns: Vec::new(),
+            type_sample_size: 200,
+            error_policy: ImportErrorPolicy::Abort,
+            conflict_policy: ImportConflictPolicy::Insert,
+            upsert_keys: Vec::new(),
+            batch_size: 500,
+            rejected_rows_file: None,
+            create_statement: None,
+            before_statements: Vec::new(),
+            after_statements: Vec::new(),
+        }
+    }
+}
+
+// ---- the facade ----------------------------------------------------------------------------------
+
+/// The transfer service: export, export of several objects, scripts, preview and import.
+pub struct TransferService {
+    registry: Arc<FormatRegistry>,
+}
+
+impl Default for TransferService {
+    fn default() -> Self {
+        Self::new(Arc::new(FormatRegistry::with_defaults()))
+    }
+}
+
+const ROW_SAVEPOINT: &str = "ggs_import_row";
+
+impl TransferService {
+    pub fn new(registry: Arc<FormatRegistry>) -> Self {
+        Self { registry }
+    }
+
+    pub fn registry(&self) -> &Arc<FormatRegistry> {
+        &self.registry
+    }
+
+    /// Writes the rows of one source into a file.
+    pub fn export(
+        &self,
+        endpoint: &dyn TransferEndpoint,
+        request: &ExportRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+    ) -> GgsResult<ExportResult> {
+        let started = Instant::now();
+        let mut conn = endpoint.open_connection(cancel)?;
+        let rows = export_to_file(
+            conn.as_mut(),
+            &request.source,
+            request.format.as_ref(),
+            &request.options,
+            &transfer_context_for(endpoint, &request.source),
+            &request.destination_path,
+            request.batch_size,
+            request.max_rows,
+            &mut |rows| {
+                report(
+                    context,
+                    None,
+                    "Transfer_ExportedRows",
+                    vec![rows.to_string()],
+                )
+            },
+            cancel,
+        )?;
+        report(
+            context,
+            Some(1.0),
+            "Transfer_ExportedRows",
+            vec![rows.to_string()],
+        );
+        Ok(ExportResult {
+            row_count: rows,
+            destination_path: request.destination_path.clone(),
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// Writes the rows of several objects into a folder, an archive or one file.
+    pub fn export_many(
+        &self,
+        endpoint: &dyn TransferEndpoint,
+        request: &ExportBatchRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+    ) -> GgsResult<ExportBatchResult> {
+        if request.sources.is_empty() {
+            return Err(GgsError::other("An export needs at least one object."));
+        }
+        if request.layout == ExportLayout::SingleFile && !request.format.can_write_several_tables()
+        {
+            return Err(GgsError::other(format!(
+                "The '{}' format holds one table per file.",
+                request.format.id().0
+            )));
+        }
+        let started = Instant::now();
+        let mut conn = endpoint.open_connection(cancel)?;
+        let items = match request.layout {
+            ExportLayout::FilePerObjectInFolder => {
+                export_to_folder(endpoint, conn.as_mut(), request, context, cancel)?
+            }
+            ExportLayout::FilePerObjectInZip => {
+                export_to_archive(endpoint, conn.as_mut(), request, context, cancel)?
+            }
+            ExportLayout::SingleFile => {
+                export_to_single_file(endpoint, conn.as_mut(), request, context, cancel)?
+            }
+        };
+        let exported = items
+            .iter()
+            .filter(|i| i.outcome == ExportItemOutcome::Exported)
+            .count();
+        report(
+            context,
+            Some(1.0),
+            "Transfer_ExportedObjects",
+            vec![exported.to_string(), items.len().to_string()],
+        );
+        Ok(ExportBatchResult {
+            items,
+            destination_path: request.destination_path.clone(),
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// Writes the definitions of tables, views and routines into one SQL script, in the dialect
+    /// of the connection they come from, and optionally the tables' rows with them.
+    pub fn export_script(
+        &self,
+        endpoint: &dyn TransferEndpoint,
+        request: &ExportScriptRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+    ) -> GgsResult<ExportScriptResult> {
+        if request.objects.is_empty() {
+            return Err(GgsError::other("A script needs at least one object."));
+        }
+        let started = Instant::now();
+        let mut conn = endpoint.open_connection(cancel)?;
+        let mut plan = plan_script(endpoint, conn.as_mut(), request, context, cancel)?;
+
+        // Written beside the destination and named only once whole, as every export is: a script
+        // cut short by a failure would run as if it were complete.
+        let temporary = partial_path_for(&request.destination_path);
+        let written = (|| -> GgsResult<()> {
+            let file = File::create_new(&temporary)?;
+            write_script(
+                file,
+                endpoint,
+                conn.as_mut(),
+                request,
+                &mut plan,
+                context,
+                cancel,
+            )?;
+            std::fs::rename(&temporary, &request.destination_path)?;
+            Ok(())
+        })();
+        if let Err(e) = written {
+            try_delete(&temporary);
+            return Err(e);
+        }
+
+        let total = request.objects.len();
+        report(
+            context,
+            Some(1.0),
+            "Transfer_ScriptedObjects",
+            vec![(total - plan.failures.len()).to_string(), total.to_string()],
+        );
+        let items = request
+            .objects
+            .iter()
+            .enumerate()
+            .map(
+                |(i, node)| match plan.failures.iter().find(|(f, _)| *f == i) {
+                    Some((_, reason)) => ScriptedObjectResult {
+                        node: node.clone(),
+                        outcome: ExportItemOutcome::Failed,
+                        row_count: 0,
+                        error: Some(reason.clone()),
+                    },
+                    None => ScriptedObjectResult {
+                        node: node.clone(),
+                        outcome: ExportItemOutcome::Exported,
+                        row_count: plan.rows.get(&i).copied().unwrap_or(0),
+                        error: None,
+                    },
+                },
+            )
+            .collect();
+        Ok(ExportScriptResult {
+            items,
+            destination_path: request.destination_path.clone(),
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// Reads the columns of an existing table, for the wizard's mapping page; `None` when the
+    /// table does not exist.
+    pub fn read_target_schema(
+        &self,
+        endpoint: &dyn TransferEndpoint,
+        qualified_name: &str,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<DataSchema>> {
+        let mut conn = endpoint.open_connection(cancel)?;
+        // A query that matches nothing is the portable way to ask any engine for a table's shape:
+        // the catalogue views that would answer the same question differ per engine.
+        match query(
+            conn.as_mut(),
+            &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
+            0,
+            cancel,
+        ) {
+            // The target's own names, exactly: renaming one that only differs by case — "ID" next
+            // to "id" on PostgreSQL — made the import write to a column that does not exist.
+            Ok((columns, _)) => Ok(Some(schema_of(&columns, false))),
+            Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
+            // A table that is not there is an ordinary answer here, not a failure: the wizard uses
+            // it to decide whether it has to be created.
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Reads the shape and the first rows of a file, for the wizard's preview.
+    pub fn preview(
+        &self,
+        path: &Path,
+        format: &dyn DataFormat,
+        options: &FormatOptions,
+        row_count: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<(DataSchema, Vec<DataRow>)> {
+        let mut source = open_source(path, format, options, &TransferContext::none())?;
+        let schema = source.read_schema(cancel)?;
+        let mut rows = Vec::new();
+        for batch in Batches::of(source.as_mut(), row_count.max(1), cancel) {
+            for row in batch? {
+                rows.push(row);
+                if rows.len() >= row_count {
+                    return Ok((schema, rows));
+                }
+            }
+        }
+        Ok((schema, rows))
+    }
+
+    /// The CREATE TABLE an import of `request` would run if its target is missing.
+    pub fn preview_create_statement(
+        &self,
+        dialect: Arc<dyn Dialect>,
+        request: &ImportRequest,
+        cancel: &CancellationToken,
+    ) -> GgsResult<String> {
+        let context = TransferContext::with_dialect(dialect.clone());
+        let mut source = open_source(
+            &request.source_path,
+            request.format.as_ref(),
+            &request.options,
+            &context,
+        )?;
+        let schema = source.read_schema(cancel)?;
+        let mappings = resolve_mappings(request, &schema);
+        let columns = if request.target_columns.is_empty() {
+            infer_columns(request, &schema, &context, cancel)?
+        } else {
+            request.target_columns.clone()
+        };
+        Ok(create_table_statement(
+            dialect.as_ref(),
+            &request.target_qualified_name,
+            &mappings,
+            &columns,
+        ))
+    }
+
+    /// Writes rows from a file into a database table.
+    ///
+    /// The rows go in inside one transaction, and so does the delete that clears the table for
+    /// "replace all": emptying the table and then failing on row forty would otherwise leave the
+    /// user with neither their old data nor the new. Skipping a bad row inside a transaction needs
+    /// a savepoint, because several engines abandon the whole transaction on the first error; an
+    /// engine without savepoints keeps the one-row-at-a-time behaviour for that one policy rather
+    /// than failing every row after the first.
+    pub fn import(
+        &self,
+        endpoint: &dyn TransferEndpoint,
+        request: &ImportRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+    ) -> GgsResult<ImportResult> {
+        if endpoint.descriptor().is_read_only {
+            // An import writes, and a connection tagged read-only promised it would not.
+            return Err(GgsError::detailed(
+                ErrorDetail::new("Error_ReadOnlyConnection")
+                    .code("GGS-RO-0002")
+                    .remediation("Remediation_UseWritableConnection")
+                    .technical("An import was requested on a connection tagged read-only."),
+            ));
+        }
+        let started = Instant::now();
+        let dialect = endpoint.dialect();
+        let mut conn = endpoint.open_connection(cancel)?;
+        let transfer_context = TransferContext::with_dialect(dialect.clone());
+        let mut source = open_source(
+            &request.source_path,
+            request.format.as_ref(),
+            &request.options,
+            &transfer_context,
+        )?;
+        let schema = source.read_schema(cancel)?;
+        let mappings = resolve_mappings(request, &schema);
+        if mappings.is_empty() {
+            return Err(GgsError::other(
+                "No file column could be mapped onto the target table.",
+            ));
+        }
+
+        let target = &request.target_qualified_name;
+        if request.create_target_if_missing && !target_exists(conn.as_mut(), target, cancel)? {
+            let columns = if request.target_columns.is_empty() {
+                infer_columns(request, &schema, &transfer_context, cancel)?
+            } else {
+                request.target_columns.clone()
+            };
+            match request
+                .create_statement
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(statement) => {
+                    execute(conn.as_mut(), statement.trim_end_matches(';'), &[], cancel)
+                        .map(|_| ())?
+                }
+                None => create_target(
+                    conn.as_mut(),
+                    dialect.as_ref(),
+                    target,
+                    &mappings,
+                    &columns,
+                    cancel,
+                )?,
+            }
+        }
+        for statement in &request.before_statements {
+            execute(conn.as_mut(), statement, &[], cancel)?;
+        }
+
+        // Read once the table is certainly there, created or not, and before the transaction: the
+        // types decide how each text value from the file is bound.
+        let target_types = read_column_types(conn.as_mut(), target, cancel)?;
+
+        // The driver says whether its engine takes savepoints, and which statements set one.
+        let skip_rows = request.error_policy == ImportErrorPolicy::SkipRow;
+        let has_savepoints = conn.supports_savepoints();
+        let use_transaction = !skip_rows || has_savepoints;
+        let skip_with_savepoints = skip_rows && has_savepoints;
+        if request.conflict_policy == ImportConflictPolicy::ReplaceAll && !use_transaction {
+            // Without savepoints a skipped row cannot be undone inside a transaction, so there
+            // would be none, and the DELETE would stand even if the import then failed.
+            return Err(GgsError::other(
+                "Replacing all rows while skipping bad ones needs savepoints, which this engine does not \
+                 have. Choose to stop at the first error, or append instead of replacing.",
+            ));
+        }
+
+        if use_transaction {
+            conn.begin()?;
+        }
+        let mut inserted = 0u64;
+        let mut row_number = 0u64;
+        let mut rejected = Vec::new();
+        let mut rejected_values: Vec<(u64, String, DataRow)> = Vec::new();
+        let keep_rejected = request.rejected_rows_file.is_some();
+
+        let insert_sql = if request.upsert_keys.is_empty() {
+            insert_statement(dialect.as_ref(), target, &mappings)
+        } else {
+            let columns: Vec<String> = mappings.iter().map(|m| m.target_column.clone()).collect();
+            let values: Vec<String> = (0..mappings.len())
+                .map(|index| dialect.parameter_reference(&format!("p{index}")))
+                .collect();
+            crate::db_copy::upsert_sql(
+                gogosql_data::admin::Engine::of(&dialect.provider_id()),
+                dialect.as_ref(),
+                target,
+                &columns,
+                &request.upsert_keys,
+                &values,
+            )
+            .ok_or_else(|| {
+                GgsError::other("This engine has no upsert, or the key columns are not mapped.")
+            })?
+        };
+        let outcome = (|| -> GgsResult<()> {
+            if request.conflict_policy == ImportConflictPolicy::ReplaceAll {
+                execute(conn.as_mut(), &format!("DELETE FROM {target}"), &[], cancel)?;
+            }
+            for batch in Batches::of(source.as_mut(), request.batch_size.max(1), cancel) {
+                for row in batch? {
+                    cancel.check()?;
+                    row_number += 1;
+                    if skip_with_savepoints {
+                        conn.savepoint(ROW_SAVEPOINT)?;
+                    }
+                    let kept = (keep_rejected && skip_rows).then(|| row.clone());
+                    match insert_row(
+                        conn.as_mut(),
+                        dialect.as_ref(),
+                        &insert_sql,
+                        &mappings,
+                        &target_types,
+                        row,
+                        cancel,
+                    ) {
+                        Ok(()) => {
+                            inserted += 1;
+                            if skip_with_savepoints {
+                                conn.release_savepoint(ROW_SAVEPOINT)?;
+                            }
+                        }
+                        Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+                        // A driver refuses some values before the engine sees them, and that is a
+                        // bad row too, not a reason to roll back the whole import under "skip rows
+                        // that fail". The row is recorded rather than silently dropped: an import
+                        // that reports "done" while having discarded rows is worse than one that
+                        // fails outright.
+                        // Only errors about the row itself are skipped; a lost connection or an
+                        // aborted transaction fails the import.
+                        Err(e) if skip_rows && is_row_error(&e) => {
+                            if skip_with_savepoints {
+                                conn.rollback_to_savepoint(ROW_SAVEPOINT)?;
+                                conn.release_savepoint(ROW_SAVEPOINT)?;
+                            }
+                            if let Some(values) = kept {
+                                rejected_values.push((row_number, e.to_string(), values));
+                            }
+                            rejected.push(RejectedRow {
+                                row_number,
+                                reason: e.to_string(),
+                            });
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                report(
+                    context,
+                    None,
+                    "Transfer_ImportedRows",
+                    vec![inserted.to_string()],
+                );
+            }
+            if use_transaction {
+                conn.commit()?;
+            }
+            Ok(())
+        })();
+
+        if outcome.is_err() && use_transaction {
+            // A rollback fails when the connection is already gone or the commit itself was
+            // what failed. The engine then discards the transaction on its own, and the error
+            // worth reporting is the one that caused all this.
+            let _ = conn.rollback();
+        }
+        for statement in &request.after_statements {
+            // Switched back on whatever happened; a failure here must not hide the import's own.
+            if let Err(e) = execute(conn.as_mut(), statement, &[], &CancellationToken::none()) {
+                tracing::warn!(target: "gogosql_transfer", "After-import statement failed: {e}");
+            }
+        }
+        if let Some(path) = &request.rejected_rows_file
+            && !rejected_values.is_empty()
+        {
+            write_rejected_rows(path, &mappings, &rejected_values)?;
+        }
+        outcome?;
+
+        report(
+            context,
+            Some(1.0),
+            "Transfer_ImportedRows",
+            vec![inserted.to_string()],
+        );
+        Ok(ImportResult {
+            inserted_rows: inserted,
+            rejected,
+            elapsed: started.elapsed(),
+        })
+    }
+
+    /// Exports rows already in memory — a grid's result — to a file.
+    pub fn export_result_set(
+        &self,
+        result: &gogosql_abstractions::ResultSet,
+        format: &dyn DataFormat,
+        options: &FormatOptions,
+        path: &Path,
+        context: &TransferContext,
+        cancel: &CancellationToken,
+    ) -> GgsResult<ExportResult> {
+        export_result_set(result, format, options, path, context, cancel)
+    }
+}
+
+/// Exports rows already in memory — a grid's result — to a file, through the same partial-file
+/// discipline as every export. The columns keep the names the grid shows, made unique.
+pub fn export_result_set(
+    result: &gogosql_abstractions::ResultSet,
+    format: &dyn DataFormat,
+    options: &FormatOptions,
+    path: &Path,
+    context: &TransferContext,
+    cancel: &CancellationToken,
+) -> GgsResult<ExportResult> {
+    let started = Instant::now();
+    let columns: Vec<DriverColumn> = result
+        .columns
+        .iter()
+        .map(|c| DriverColumn::new(c.name.clone(), c.engine_type_name.clone(), c.kind))
+        .collect();
+    let schema = schema_of(&columns, true);
+    let rows = write_file(path, |output| {
+        let mut sink = format.create_sink(output, options, context)?;
+        sink.start(&schema, cancel)?;
+        let count = copy_rows(
+            &result.rows.rows,
+            schema.columns.len(),
+            &mut |b| sink.write(b, cancel),
+            1_000,
+            0,
+            &mut |_| {},
+            cancel,
+        )?;
+        sink.complete(cancel)?;
+        Ok(count)
+    })?;
+    Ok(ExportResult {
+        row_count: rows,
+        destination_path: path.to_path_buf(),
+        elapsed: started.elapsed(),
+    })
+}
+
+// ---- helpers -------------------------------------------------------------------------------------
+
+fn report(context: &dyn TaskContext, fraction: Option<f64>, key: &str, args: Vec<String>) {
+    context.report(TaskProgress {
+        fraction: fraction.map(|f| f.clamp(0.0, 1.0)),
+        message_key: Some(key.to_string()),
+        message_arguments: args,
+    });
+}
+
+fn transfer_context_for(endpoint: &dyn TransferEndpoint, source: &ExportSource) -> TransferContext {
+    TransferContext {
+        dialect: Some(endpoint.dialect()),
+        source_name: match source {
+            ExportSource::Table { display_name, .. } => Some(display_name.clone()),
+            ExportSource::Query { .. } => None,
+        },
+    }
+}
+
+fn build_export_sql(source: &ExportSource) -> String {
+    match source {
+        ExportSource::Table { qualified_name, .. } => format!("SELECT * FROM {qualified_name}"),
+        ExportSource::Query { sql, .. } => sql.clone(),
+    }
+}
+
+/// `<path>.<id>.partial`, beside the destination.
+pub(crate) fn partial_path_for(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.partial", uuid::Uuid::new_v4().simple()));
+    PathBuf::from(name)
+}
+
+fn try_delete(path: &Path) {
+    // The export already failed and that failure is what gets reported; a leftover partial file
+    // carries its own suffix and cannot be mistaken for the result.
+    let _ = std::fs::remove_file(path);
+}
+
+/// Writes a file through a partial file that takes the destination's name only once `write`
+/// succeeds; on failure the partial file is removed.
+fn write_file<R>(
+    path: &Path,
+    write: impl FnOnce(crate::format::Output) -> GgsResult<R>,
+) -> GgsResult<R> {
+    let temporary = partial_path_for(path);
+    let result = (|| {
+        let file = File::create_new(&temporary)?;
+        // The sink owns the file and closes it when it is dropped, inside `write`, before the
+        // rename: Windows refuses to move a file that is still open.
+        let value = write(Box::new(file))?;
+        std::fs::rename(&temporary, path)?;
+        Ok(value)
+    })();
+    if result.is_err() {
+        try_delete(&temporary);
+    }
+    result
+}
+
+/// Runs a statement and returns its first row set.
+fn query(
+    conn: &mut dyn DriverConnection,
+    sql: &str,
+    max_rows: usize,
+    cancel: &CancellationToken,
+) -> GgsResult<(Vec<DriverColumn>, Vec<Vec<Value>>)> {
+    cancel.check()?;
+    let (results, _) = conn.run(
+        sql,
+        &[],
+        &CommandOptions {
+            max_rows,
+            ..CommandOptions::default()
+        },
+        cancel,
+    )?;
+    for result in results {
+        if let DriverResult::Rows { columns, rows, .. } = result {
+            return Ok((columns, rows));
+        }
+    }
+    Ok((Vec::new(), Vec::new()))
+}
+
+/// Streams the first row set of a statement: `start` gets its shape once, before any row; `write`
+/// gets the rows a batch at a time, each checked for cancellation, so an export never holds the
+/// whole result. Returns the number of rows written.
+#[allow(clippy::too_many_arguments)]
+fn stream_query(
+    conn: &mut dyn DriverConnection,
+    sql: &str,
+    max_rows: usize,
+    batch_size: usize,
+    unique_names: bool,
+    cancel: &CancellationToken,
+    start: &mut dyn FnMut(&DataSchema) -> GgsResult<()>,
+    write: &mut dyn FnMut(&[DataRow]) -> GgsResult<()>,
+    report_rows: &mut dyn FnMut(u64),
+) -> GgsResult<u64> {
+    cancel.check()?;
+    let mut width: Option<usize> = None;
+    let mut count = 0u64;
+    let limit = if max_rows > 0 {
+        max_rows as u64
+    } else {
+        u64::MAX
+    };
+    let options = CommandOptions {
+        max_rows,
+        ..CommandOptions::default()
+    };
+    conn.stream_rows(
+        sql,
+        &[],
+        &options,
+        batch_size.max(1),
+        cancel,
+        &mut |columns, mut rows| {
+            cancel.check()?;
+            let width = match width {
+                Some(w) => w,
+                None => {
+                    let schema = schema_of(columns, unique_names);
+                    start(&schema)?;
+                    *width.insert(schema.columns.len())
+                }
+            };
+            rows.truncate(usize::try_from(limit - count).unwrap_or(usize::MAX));
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for row in &mut rows {
+                row.resize(width, Value::Null);
+            }
+            write(&rows)?;
+            count += rows.len() as u64;
+            report_rows(count);
+            Ok(())
+        },
+    )?;
+    if width.is_none() {
+        start(&schema_of(&[], unique_names))?;
+    }
+    Ok(count)
+}
+
+fn execute(
+    conn: &mut dyn DriverConnection,
+    sql: &str,
+    params: &[(String, Value)],
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
+    cancel.check()?;
+    conn.run(sql, params, &CommandOptions::default(), cancel)
+        .map(|_| ())
+}
+
+/// The shape of a result. A join easily returns two columns called id, and an expression may have
+/// no name at all; every format that keys a row by name kept only one of the duplicates, so with
+/// `unique_names` each column is given a name of its own here, once, for all.
+pub(crate) fn schema_of(columns: &[DriverColumn], unique_names: bool) -> DataSchema {
+    let mut taken = std::collections::HashSet::new();
+    DataSchema {
+        columns: columns
+            .iter()
+            .enumerate()
+            .map(|(ordinal, column)| {
+                let name = if column.name.trim().is_empty() {
+                    format!("column{}", ordinal + 1)
+                } else {
+                    column.name.clone()
+                };
+                let mut unique = name.clone();
+                let mut suffix = 2;
+                while unique_names && !taken.insert(unique.to_lowercase()) {
+                    unique = format!("{name}_{suffix}");
+                    suffix += 1;
+                }
+                DataColumn {
+                    name: unique,
+                    kind: column.kind,
+                    is_nullable: true,
+                }
+            })
+            .collect(),
+    }
+}
+
+/// Moves rows to a writer a batch at a time; returns the number moved.
+/// A row handed to [`copy_rows`]: owned rows are moved into the batch, borrowed ones copied.
+trait IntoRow {
+    fn into_row(self, width: usize) -> DataRow;
+}
+
+impl IntoRow for Vec<Value> {
+    fn into_row(mut self, width: usize) -> DataRow {
+        self.resize(width, Value::Null);
+        self
+    }
+}
+
+impl IntoRow for &Vec<Value> {
+    fn into_row(self, width: usize) -> DataRow {
+        (0..width)
+            .map(|i| self.get(i).cloned().unwrap_or(Value::Null))
+            .collect()
+    }
+}
+
+fn copy_rows<R: IntoRow>(
+    rows: impl IntoIterator<Item = R>,
+    width: usize,
+    write: &mut dyn FnMut(&[DataRow]) -> GgsResult<()>,
+    batch_size: usize,
+    max_rows: usize,
+    report_rows: &mut dyn FnMut(u64),
+    cancel: &CancellationToken,
+) -> GgsResult<u64> {
+    let size = batch_size.max(1);
+    let limit = if max_rows > 0 { max_rows } else { usize::MAX };
+    let mut count = 0u64;
+    let mut rows = rows.into_iter().take(limit).peekable();
+    while rows.peek().is_some() {
+        cancel.check()?;
+        let batch: Vec<DataRow> = rows
+            .by_ref()
+            .take(size)
+            .map(|r| r.into_row(width))
+            .collect();
+        write(&batch)?;
+        count += batch.len() as u64;
+        if batch.len() == size {
+            report_rows(count);
+        }
+    }
+    Ok(count)
+}
+
+/// Writes the rows of one source to a file, which takes its name only once it is whole.
+#[allow(clippy::too_many_arguments)]
+fn export_to_file(
+    conn: &mut dyn DriverConnection,
+    source: &ExportSource,
+    format: &dyn DataFormat,
+    options: &FormatOptions,
+    context: &TransferContext,
+    destination: &Path,
+    batch_size: usize,
+    max_rows: usize,
+    report_rows: &mut dyn FnMut(u64),
+    cancel: &CancellationToken,
+) -> GgsResult<u64> {
+    write_file(destination, |output| {
+        let mut sink = format.create_sink(output, options, context)?;
+        let sink = std::cell::RefCell::new(&mut sink);
+        let count = stream_query(
+            conn,
+            &build_export_sql(source),
+            max_rows,
+            batch_size,
+            true,
+            cancel,
+            &mut |schema| sink.borrow_mut().start(schema, cancel),
+            &mut |b| sink.borrow_mut().write(b, cancel),
+            report_rows,
+        )?;
+        sink.into_inner().complete(cancel)?;
+        Ok(count)
+    })
+}
+
+/// Reports that an object of an export of several is under way; returns what reports its rows.
+fn report_object<'a>(
+    context: &'a dyn TaskContext,
+    index: usize,
+    count: usize,
+    source: &'a ExportSource,
+) -> impl FnMut(u64) + 'a {
+    let fraction = index as f64 / count as f64;
+    report(
+        context,
+        Some(fraction),
+        "Transfer_ExportingObject",
+        vec![
+            (index + 1).to_string(),
+            count.to_string(),
+            source.display_name().to_string(),
+        ],
+    );
+    move |rows| {
+        report(
+            context,
+            Some(fraction),
+            "Transfer_ExportingObjectRows",
+            vec![
+                (index + 1).to_string(),
+                count.to_string(),
+                source.display_name().to_string(),
+                rows.to_string(),
+            ],
+        )
+    }
+}
+
+/// Names a file for each object, from its name, never twice the same. The characters Windows
+/// refuses in a file name are replaced whatever system the export runs on: a folder or an archive
+/// made on a Mac is as likely to be opened on Windows.
+pub fn file_names_for(sources: &[ExportSource], format: &dyn DataFormat) -> Vec<String> {
+    let extension = format.default_extension();
+    let mut taken = std::collections::HashSet::new();
+    sources
+        .iter()
+        .map(|source| {
+            let replaced: String = source
+                .display_name()
+                .chars()
+                .map(|c| {
+                    if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                        '_'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            let mut stem = replaced.trim().trim_matches('.').to_string();
+            if stem.is_empty() {
+                stem = "export".into();
+            }
+            let mut name = format!("{stem}{extension}");
+            let mut suffix = 2;
+            while !taken.insert(name.to_lowercase()) {
+                name = format!("{stem}_{suffix}{extension}");
+                suffix += 1;
+            }
+            name
+        })
+        .collect()
+}
+
+fn item(
+    source: &ExportSource,
+    outcome: ExportItemOutcome,
+    rows: u64,
+    name: &str,
+    error: Option<String>,
+) -> ExportItemResult {
+    ExportItemResult {
+        source: source.clone(),
+        outcome,
+        row_count: rows,
+        file_name: Some(name.to_string()),
+        error,
+    }
+}
+
+/// Exports each object to a file of its own in a folder.
+fn export_to_folder(
+    endpoint: &dyn TransferEndpoint,
+    conn: &mut dyn DriverConnection,
+    request: &ExportBatchRequest,
+    context: &dyn TaskContext,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<ExportItemResult>> {
+    std::fs::create_dir_all(&request.destination_path)?;
+    let names = file_names_for(&request.sources, request.format.as_ref());
+    let mut items = Vec::with_capacity(request.sources.len());
+    let count = request.sources.len();
+
+    for (index, source) in request.sources.iter().enumerate() {
+        let path = request.destination_path.join(&names[index]);
+        if request.existing_files == ExportExistingFilePolicy::Skip && path.exists() {
+            items.push(item(
+                source,
+                ExportItemOutcome::Skipped,
+                0,
+                &names[index],
+                None,
+            ));
+            continue;
+        }
+        let mut reporter = report_object(context, index, count, source);
+        let result = export_to_file(
+            conn,
+            source,
+            request.format.as_ref(),
+            &request.options,
+            &transfer_context_for(endpoint, source),
+            &path,
+            request.batch_size,
+            request.max_rows,
+            &mut reporter,
+            cancel,
+        );
+        match result {
+            Ok(rows) => items.push(item(
+                source,
+                ExportItemOutcome::Exported,
+                rows,
+                &names[index],
+                None,
+            )),
+            Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+            Err(e) => {
+                // The files already written are whole and stay: each took its name only once it
+                // was complete, and a later failure changes nothing about them.
+                items.push(item(
+                    source,
+                    ExportItemOutcome::Failed,
+                    0,
+                    &names[index],
+                    Some(e.to_string()),
+                ));
+                if request.error_policy == ExportErrorPolicy::Stop {
+                    for (later, source) in request.sources.iter().enumerate().skip(index + 1) {
+                        items.push(item(
+                            source,
+                            ExportItemOutcome::NotRun,
+                            0,
+                            &names[later],
+                            None,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    Ok(items)
+}
+
+/// Exports each object to a file of its own inside a ZIP archive.
+///
+/// Each file is written whole before it goes into the archive: an entry cannot be taken back out
+/// of an archive being created, so one that failed half-way would otherwise stay in it, cut short.
+/// The archive itself is built beside the destination and takes its name only once it is
+/// finished. An object that fails with the Stop policy abandons the whole archive, since an
+/// archive is one result.
+fn export_to_archive(
+    endpoint: &dyn TransferEndpoint,
+    conn: &mut dyn DriverConnection,
+    request: &ExportBatchRequest,
+    context: &dyn TaskContext,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<ExportItemResult>> {
+    use zip::write::SimpleFileOptions;
+
+    let names = file_names_for(&request.sources, request.format.as_ref());
+    let temporary_archive = partial_path_for(&request.destination_path);
+    let work_folder =
+        std::env::temp_dir().join(format!("gogosql-export-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&work_folder)?;
+    let count = request.sources.len();
+    let mut items = Vec::with_capacity(count);
+
+    let result = (|| -> GgsResult<()> {
+        let file = File::create_new(&temporary_archive)?;
+        let mut archive = zip::ZipWriter::new(BufWriter::new(file));
+        let entry_options = SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
+        for (index, source) in request.sources.iter().enumerate() {
+            let path = work_folder.join(&names[index]);
+            let mut reporter = report_object(context, index, count, source);
+            let rows = match export_to_file(
+                conn,
+                source,
+                request.format.as_ref(),
+                &request.options,
+                &transfer_context_for(endpoint, source),
+                &path,
+                request.batch_size,
+                request.max_rows,
+                &mut reporter,
+                cancel,
+            ) {
+                Ok(rows) => rows,
+                Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+                Err(e) if request.error_policy == ExportErrorPolicy::Continue => {
+                    items.push(item(
+                        source,
+                        ExportItemOutcome::Failed,
+                        0,
+                        &names[index],
+                        Some(e.to_string()),
+                    ));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            archive
+                .start_file(names[index].as_str(), entry_options)
+                .map_err(io_error)?;
+            let mut content = File::open(&path)?;
+            std::io::copy(&mut content, &mut archive)?;
+            drop(content);
+            try_delete(&path);
+            items.push(item(
+                source,
+                ExportItemOutcome::Exported,
+                rows,
+                &names[index],
+                None,
+            ));
+        }
+        let mut finished = archive.finish().map_err(io_error)?;
+        finished.flush()?;
+        drop(finished);
+        if items
+            .iter()
+            .any(|i| i.outcome == ExportItemOutcome::Exported)
+        {
+            std::fs::rename(&temporary_archive, &request.destination_path)?;
+        } else {
+            // Nothing went into it: an empty archive would replace an earlier one for nothing.
+            try_delete(&temporary_archive);
+        }
+        Ok(())
+    })();
+
+    let _ = std::fs::remove_dir_all(&work_folder);
+    if let Err(e) = result {
+        try_delete(&temporary_archive);
+        return Err(e);
+    }
+    Ok(items)
+}
+
+/// Exports every object into one file of a format that holds several tables. The tables are
+/// written together, so any failure abandons the file: a workbook missing one sheet, or a script
+/// cut short, would pass for a complete export.
+fn export_to_single_file(
+    endpoint: &dyn TransferEndpoint,
+    conn: &mut dyn DriverConnection,
+    request: &ExportBatchRequest,
+    context: &dyn TaskContext,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<ExportItemResult>> {
+    let file_name = request
+        .destination_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let count = request.sources.len();
+    let transfer_context = TransferContext::with_dialect(endpoint.dialect());
+    write_file(&request.destination_path, |output| {
+        let mut sink: Box<dyn MultiTableDataSink> =
+            request
+                .format
+                .create_multi_table_sink(output, &request.options, &transfer_context)?;
+        let mut items = Vec::with_capacity(count);
+        for (index, source) in request.sources.iter().enumerate() {
+            let mut reporter = report_object(context, index, count, source);
+            let table = std::cell::RefCell::new(&mut sink);
+            let written = stream_query(
+                conn,
+                &build_export_sql(source),
+                request.max_rows,
+                request.batch_size,
+                true,
+                cancel,
+                &mut |schema| {
+                    table
+                        .borrow_mut()
+                        .begin_table(source.display_name(), schema, cancel)
+                },
+                &mut |b| table.borrow_mut().write(b, cancel),
+                &mut reporter,
+            )?;
+            sink.end_table(cancel)?;
+            items.push(item(
+                source,
+                ExportItemOutcome::Exported,
+                written,
+                &file_name,
+                None,
+            ));
+        }
+        sink.complete(cancel)?;
+        Ok(items)
+    })
+}
+
+/// Opens a file for a format to read.
+fn open_source(
+    path: &Path,
+    format: &dyn DataFormat,
+    options: &FormatOptions,
+    context: &TransferContext,
+) -> GgsResult<Box<dyn DataSource>> {
+    let file = File::open(path)?;
+    format.open_source(Box::new(std::io::BufReader::new(file)), options, context)
+}
+
+fn resolve_mappings(request: &ImportRequest, schema: &DataSchema) -> Vec<ColumnMapping> {
+    if !request.mappings.is_empty() {
+        return request.mappings.clone();
+    }
+    // With no explicit mapping the file's own column names are used, which is what a file
+    // exported from the same table will always match.
+    schema
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, c)| ColumnMapping {
+            source_column: c.name.clone(),
+            target_column: c.name.clone(),
+            source_index: index,
+        })
+        .collect()
+}
+
+/// Asks the engine whether a table exists, the portable way.
+fn target_exists(
+    conn: &mut dyn DriverConnection,
+    qualified_name: &str,
+    cancel: &CancellationToken,
+) -> GgsResult<bool> {
+    match execute(
+        conn,
+        &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
+        &[],
+        cancel,
+    ) {
+        Ok(()) => Ok(true),
+        Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
+        // A lost connection is not a missing table; creating one would only fail less clearly.
+        Err(e) if !is_row_error(&e) => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether an error is about one statement's data or target (a bad value, a constraint, a missing
+/// table) rather than the connection or the transaction, which no later statement survives.
+fn is_row_error(error: &GgsError) -> bool {
+    if error.is_connection_lost() {
+        return false;
+    }
+    match error {
+        GgsError::Cancelled | GgsError::Io(_) => false,
+        GgsError::Database {
+            sql_state: Some(state),
+            ..
+        } => {
+            let class = state.get(..2).unwrap_or("");
+            // 25 invalid transaction state, 40 rollback, 53 resources, 57 operator intervention
+            // (shutdown), 58 system error, HY/IM driver-manager failures. Class 08 (connection)
+            // is the providers' structured connection-lost kind, handled above.
+            !matches!(class, "25" | "40" | "53" | "57" | "58" | "IM")
+                && !matches!(state.as_str(), "HYT00" | "HYT01" | "HY000")
+        }
+        GgsError::Database { .. } | GgsError::Detailed(_) | GgsError::Other(_) => true,
+    }
+}
+
+/// Reads a sample of the file and works out what each column holds. The sample is read through a
+/// second reader over the same file, so inference never consumes rows the import needs.
+fn infer_columns(
+    request: &ImportRequest,
+    schema: &DataSchema,
+    context: &TransferContext,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<InferredColumn>> {
+    if request.type_sample_size == 0 {
+        return Ok(schema
+            .columns
+            .iter()
+            .map(|c| InferredColumn {
+                name: c.name.clone(),
+                kind: InferredColumnType::Text,
+                is_nullable: true,
+                type_name: None,
+            })
+            .collect());
+    }
+    let mut source = open_source(
+        &request.source_path,
+        request.format.as_ref(),
+        &request.options,
+        context,
+    )?;
+    source.read_schema(cancel)?;
+    let mut rows = Vec::new();
+    for batch in Batches::of(source.as_mut(), request.type_sample_size, cancel) {
+        rows.extend(batch?);
+        if rows.len() >= request.type_sample_size {
+            break;
+        }
+    }
+    Ok(infer(schema, &rows))
+}
+
+/// The rows an import skipped, as CSV: row number, reason, then the file's values.
+fn write_rejected_rows(
+    path: &std::path::Path,
+    mappings: &[ColumnMapping],
+    rows: &[(u64, String, DataRow)],
+) -> GgsResult<()> {
+    fn field(text: &str) -> String {
+        if text.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", text.replace('"', "\"\""))
+        } else {
+            text.to_string()
+        }
+    }
+    let mut out = String::from("row_number,reason");
+    for m in mappings {
+        out.push(',');
+        out.push_str(&field(&m.source_column));
+    }
+    out.push('\n');
+    for (number, reason, values) in rows {
+        out.push_str(&number.to_string());
+        out.push(',');
+        out.push_str(&field(reason));
+        for v in values {
+            out.push(',');
+            out.push_str(&field(&v.to_invariant_string().unwrap_or_default()));
+        }
+        out.push('\n');
+    }
+    std::fs::write(path, out).map_err(|e| GgsError::other(format!("{}: {e}", path.display())))
+}
+
+/// The CREATE TABLE an import would run for a missing target, for the user to review and edit.
+pub fn create_table_statement(
+    dialect: &dyn Dialect,
+    qualified_name: &str,
+    mappings: &[ColumnMapping],
+    inferred: &[InferredColumn],
+) -> String {
+    let declarations: Vec<String> = mappings
+        .iter()
+        .map(|mapping| {
+            let found = inferred
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&mapping.source_column));
+            let type_name = match found {
+                Some(c) if c.type_name.as_deref().is_some_and(|t| !t.trim().is_empty()) => c
+                    .type_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                Some(c) => dialect.column_type_name(c.kind),
+                None => dialect.column_type_name(InferredColumnType::Text),
+            };
+            format!(
+                "    {} {type_name}",
+                dialect.quote_identifier(&mapping.target_column)
+            )
+        })
+        .collect();
+    format!(
+        "CREATE TABLE {qualified_name} (\n{}\n)",
+        declarations.join(",\n")
+    )
+}
+
+fn create_target(
+    conn: &mut dyn DriverConnection,
+    dialect: &dyn Dialect,
+    qualified_name: &str,
+    mappings: &[ColumnMapping],
+    inferred: &[InferredColumn],
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
+    let declarations: Vec<String> = mappings
+        .iter()
+        .map(|mapping| {
+            // A column the sample said nothing about falls back to text, which accepts anything.
+            let found = inferred
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(&mapping.source_column));
+            let type_name = match found {
+                Some(c) if c.type_name.as_deref().is_some_and(|t| !t.trim().is_empty()) => c
+                    .type_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string(),
+                Some(c) => dialect.column_type_name(c.kind),
+                None => dialect.column_type_name(InferredColumnType::Text),
+            };
+            format!(
+                "{} {type_name}",
+                dialect.quote_identifier(&mapping.target_column)
+            )
+        })
+        .collect();
+    // A plain CREATE TABLE, after asking whether the table is there: IF NOT EXISTS is not SQL that
+    // SQL Server or Oracle accept, and on those engines every such import used to fail.
+    execute(
+        conn,
+        &format!(
+            "CREATE TABLE {qualified_name} ({})",
+            declarations.join(", ")
+        ),
+        &[],
+        cancel,
+    )
+}
+
+/// The kind and engine type of each target column, by lower-cased name; empty when the driver
+/// cannot say. The engine's type name goes with the kind: both timestamp and timestamptz may
+/// arrive as the same kind, and each takes a different value.
+fn read_column_types(
+    conn: &mut dyn DriverConnection,
+    qualified_name: &str,
+    cancel: &CancellationToken,
+) -> GgsResult<HashMap<String, (ValueKind, String)>> {
+    let mut types = HashMap::new();
+    match query(
+        conn,
+        &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
+        0,
+        cancel,
+    ) {
+        Ok((columns, _)) => {
+            for c in columns {
+                types
+                    .entry(c.name.to_lowercase())
+                    .or_insert((c.kind, c.engine_type_name));
+            }
+        }
+        Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+        // Without the types the values go in as read, which every engine but the strictly typed
+        // ones accepts; the insert itself then says what it refuses.
+        Err(_) => {}
+    }
+    Ok(types)
+}
+
+/// The parameterized INSERT every row of an import runs, built once.
+fn insert_statement(
+    dialect: &dyn Dialect,
+    qualified_name: &str,
+    mappings: &[ColumnMapping],
+) -> String {
+    let columns: Vec<String> = mappings
+        .iter()
+        .map(|m| dialect.quote_identifier(&m.target_column))
+        .collect();
+    // The engine's own placeholder: @p0 is a syntax error on Oracle, DuckDB and ODBC.
+    let placeholders: Vec<String> = (0..mappings.len())
+        .map(|index| dialect.parameter_reference(&format!("p{index}")))
+        .collect();
+    format!(
+        "INSERT INTO {qualified_name} ({}) VALUES ({})",
+        columns.join(", "),
+        placeholders.join(", ")
+    )
+}
+
+fn insert_row(
+    conn: &mut dyn DriverConnection,
+    dialect: &dyn Dialect,
+    sql: &str,
+    mappings: &[ColumnMapping],
+    target_types: &HashMap<String, (ValueKind, String)>,
+    row: DataRow,
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
+    let mut params = Vec::with_capacity(mappings.len());
+    for (index, mapping) in mappings.iter().enumerate() {
+        let name = format!("p{index}");
+        let value = match row.get(mapping.source_index) {
+            Some(v) if !v.is_null() => {
+                let target = target_types
+                    .get(&mapping.target_column.to_lowercase())
+                    .map(|(k, t)| (*k, t.as_str()));
+                convert_for_column(v.clone(), target)
+            }
+            _ => Value::Null,
+        };
+        params.push((dialect.parameter_binding_name(&name), value));
+    }
+    // Values are always bound, never interpolated: an imported file is untrusted input, and a
+    // value containing a quote would otherwise become executable SQL.
+    execute(conn, sql, &params, cancel)
+}
+
+// ---- structure scripts ---------------------------------------------------------------------------
+
+struct PlannedTable {
+    index: usize,
+    definition: Option<TableDefinition>,
+    text: Option<String>,
+}
+
+struct PlannedDefinition {
+    index: usize,
+    text: String,
+}
+
+/// What a script holds, in the order it is written. Objects are referred to by their position in
+/// the request.
+#[derive(Default)]
+struct ScriptPlan {
+    tables: Vec<PlannedTable>,
+    views: Vec<PlannedDefinition>,
+    routines: Vec<PlannedDefinition>,
+    failures: Vec<(usize, String)>,
+    rows: HashMap<usize, u64>,
+}
+
+fn name_of(node: &MetadataNode) -> String {
+    match node.schema_name.as_deref() {
+        Some(s) if !s.is_empty() => format!("{s}.{}", node.name),
+        _ => node.name.clone(),
+    }
+}
+
+fn script_create(
+    endpoint: &dyn TransferEndpoint,
+    conn: &mut dyn DriverConnection,
+    node: &MetadataNode,
+) -> GgsResult<Option<String>> {
+    if !endpoint.can_script(node, ScriptKind::Create) {
+        return Ok(None);
+    }
+    Ok(endpoint
+        .script(conn, node, ScriptKind::Create)?
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty()))
+}
+
+/// Reads every definition the script needs, and puts the objects in an order that runs.
+fn plan_script(
+    endpoint: &dyn TransferEndpoint,
+    conn: &mut dyn DriverConnection,
+    request: &ExportScriptRequest,
+    context: &dyn TaskContext,
+    cancel: &CancellationToken,
+) -> GgsResult<ScriptPlan> {
+    let mut plan = ScriptPlan::default();
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    let mut routines = Vec::new();
+    let total = request.objects.len();
+
+    for (index, node) in request.objects.iter().enumerate() {
+        cancel.check()?;
+        report(
+            context,
+            Some(index as f64 / total as f64 / 2.0),
+            "Transfer_ScriptingObject",
+            vec![
+                (index + 1).to_string(),
+                total.to_string(),
+                node.name.clone(),
+            ],
+        );
+        let outcome = (|| -> GgsResult<Option<String>> {
+            match node.kind {
+                MetadataNodeKind::Table => {
+                    // The table is written from its design, as the designer writes it, so that its
+                    // foreign keys can be told apart and added once every table exists.
+                    let definition = endpoint.table_definition(conn, node)?;
+                    let text = if definition.is_none() {
+                        script_create(endpoint, conn, node)?
+                    } else {
+                        None
+                    };
+                    if definition.is_none() && text.is_none() {
+                        return Ok(Some("The engine gave no definition for it.".into()));
+                    }
+                    tables.push(PlannedTable {
+                        index,
+                        definition,
+                        text,
+                    });
+                    Ok(None)
+                }
+                MetadataNodeKind::View
+                | MetadataNodeKind::MaterializedView
+                | MetadataNodeKind::Procedure
+                | MetadataNodeKind::Function => match script_create(endpoint, conn, node)? {
+                    None => Ok(Some(
+                        "This engine does not script objects of this kind.".into(),
+                    )),
+                    Some(text) => {
+                        let planned = PlannedDefinition { index, text };
+                        if matches!(
+                            node.kind,
+                            MetadataNodeKind::Procedure | MetadataNodeKind::Function
+                        ) {
+                            routines.push(planned);
+                        } else {
+                            views.push(planned);
+                        }
+                        Ok(None)
+                    }
+                },
+                _ => Ok(Some("Objects of this kind are not scripted.".into())),
+            }
+        })();
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(reason)) => plan.failures.push((index, reason)),
+            Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+            // One object that cannot be read is said in the script and the result, and the rest of
+            // the script is still written.
+            Err(e) => plan.failures.push((index, e.to_string())),
+        }
+    }
+
+    let objects = &request.objects;
+    // A table after the tables it points at, a view after the views it reads, a routine after the
+    // routines it calls, functions before procedures.
+    plan.tables = order_by_dependencies(tables, |t, o| references(t, &objects[o.index]));
+    // Each text and name is lower-cased once, not once per pair.
+    let lowered: HashMap<usize, (String, String)> = views
+        .iter()
+        .chain(routines.iter())
+        .map(|d| {
+            (
+                d.index,
+                (d.text.to_lowercase(), objects[d.index].name.to_lowercase()),
+            )
+        })
+        .collect();
+    let mentions_other = |a: &PlannedDefinition, b: &PlannedDefinition| {
+        mentions(&lowered[&a.index].0, &lowered[&b.index].1)
+    };
+    plan.views = order_by_dependencies(views, mentions_other);
+    routines.sort_by_key(|r| {
+        if objects[r.index].kind == MetadataNodeKind::Function {
+            0
+        } else {
+            1
+        }
+    });
+    plan.routines = order_by_dependencies(routines, mentions_other);
+    Ok(plan)
+}
+
+/// Whether a table has a foreign key to another one of the script.
+fn references(table: &PlannedTable, other: &MetadataNode) -> bool {
+    table.definition.as_ref().is_some_and(|d| {
+        d.foreign_keys.iter().any(|k| {
+            k.referenced_table.eq_ignore_ascii_case(&other.name)
+                && match k.referenced_schema.as_deref() {
+                    None | Some("") => true,
+                    Some(s) => other
+                        .schema_name
+                        .as_deref()
+                        .is_some_and(|o| o.eq_ignore_ascii_case(s)),
+                }
+        })
+    })
+}
+
+/// Whether a definition names another object, as a whole word. The engines do not all say what a
+/// view or a routine depends on, so its text is read for the names of the other objects of the
+/// script. A name inside a comment or a string counts too; that only moves an object earlier than
+/// it had to be.
+/// Both arguments are already lower-cased.
+fn mentions(text: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@');
+    text.match_indices(name).any(|(start, m)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + m.len()..].chars().next();
+        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+    })
+}
+
+/// Puts items after the items they depend on, keeping their order otherwise. Items that depend on
+/// each other in a circle stay in the order they came in.
+fn order_by_dependencies<T>(items: Vec<T>, depends_on: impl Fn(&T, &T) -> bool) -> Vec<T> {
+    let n = items.len();
+    let mut order = Vec::with_capacity(n);
+    let mut placed = vec![false; n];
+    let mut visiting = vec![false; n];
+
+    fn visit<T>(
+        index: usize,
+        items: &[T],
+        depends_on: &dyn Fn(&T, &T) -> bool,
+        placed: &mut [bool],
+        visiting: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        if placed[index] || visiting[index] {
+            return;
+        }
+        visiting[index] = true;
+        for other in 0..items.len() {
+            if other != index && depends_on(&items[index], &items[other]) {
+                visit(other, items, depends_on, placed, visiting, order);
+            }
+        }
+        visiting[index] = false;
+        if !placed[index] {
+            placed[index] = true;
+            order.push(index);
+        }
+    }
+
+    for index in 0..n {
+        visit(
+            index,
+            &items,
+            &depends_on,
+            &mut placed,
+            &mut visiting,
+            &mut order,
+        );
+    }
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
+/// Writes the script the plan describes.
+fn write_script(
+    file: File,
+    endpoint: &dyn TransferEndpoint,
+    conn: &mut dyn DriverConnection,
+    request: &ExportScriptRequest,
+    plan: &mut ScriptPlan,
+    context: &dyn TaskContext,
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
+    let dialect = endpoint.dialect();
+    let terminator = dialect.statement_terminator();
+    let blank_line = format!("{NEW_LINE}{NEW_LINE}");
+    let separator = dialect.script_separator();
+    // After a statement the application generated, which ends with its terminator: a blank line
+    // where the engine needs no more, GO on SQL Server. Oracle's slash is left out there, since
+    // in an Oracle script a slash after a terminated statement runs it a second time.
+    let after_statement = if terminator.is_empty() {
+        blank_line.clone()
+    } else {
+        separator.clone()
+    };
+    let objects = &request.objects;
+    let mut deferred_keys: Vec<String> = Vec::new();
+    let data_file = file.try_clone()?;
+    let mut writer = BufWriter::with_capacity(1 << 16, file);
+
+    let put = |writer: &mut BufWriter<File>, text: &str| {
+        writer.write_all(text.as_bytes()).map_err(GgsError::from)
+    };
+    let section =
+        |writer: &mut BufWriter<File>, title: &str| put(writer, &format!("-- {title}{NEW_LINE}"));
+    // A definition the engine returned: terminated if it is not, then followed by what lets the
+    // next one run on its own. A PL/SQL unit always takes Oracle's slash, a plain statement that
+    // already ends with a semicolon does not.
+    let definition = |writer: &mut BufWriter<File>, text: &str, is_routine: bool| {
+        let mut body = text.trim().to_string();
+        if !terminator.is_empty() && !body.ends_with(terminator) {
+            body.push_str(terminator);
+        }
+        let after = if !is_routine && terminator.is_empty() && body.ends_with(';') {
+            &blank_line
+        } else {
+            &separator
+        };
+        put(writer, &format!("{body}{after}"))
+    };
+
+    put(
+        &mut writer,
+        &format!(
+            "-- Structure of \"{}\", written by GoGoSql on {} UTC.{NEW_LINE}",
+            endpoint.descriptor().display_name,
+            chrono::Utc::now().format("%Y-%m-%d %H:%M")
+        ),
+    )?;
+    for (index, reason) in &plan.failures {
+        let reason = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
+        put(
+            &mut writer,
+            &format!(
+                "-- Not in this script: {}: {reason}{NEW_LINE}",
+                name_of(&objects[*index])
+            ),
+        )?;
+    }
+    put(&mut writer, NEW_LINE)?;
+
+    if request.include_drop {
+        section(
+            &mut writer,
+            "Drop the objects, those that depend on others first",
+        )?;
+        let drop_order: Vec<usize> = plan
+            .routines
+            .iter()
+            .rev()
+            .map(|r| r.index)
+            .chain(plan.views.iter().rev().map(|v| v.index))
+            .chain(plan.tables.iter().rev().map(|t| t.index))
+            .collect();
+        for index in drop_order {
+            let node = &objects[index];
+            if endpoint.can_script(node, ScriptKind::Drop)
+                && let Some(drop) = endpoint.script(conn, node, ScriptKind::Drop)?
+            {
+                put(&mut writer, &format!("{}{after_statement}", drop.trim()))?;
+            }
+        }
+    }
+
+    if !plan.tables.is_empty() {
+        section(&mut writer, "Tables")?;
+    }
+    for table in &plan.tables {
+        let Some(design) = &table.definition else {
+            definition(
+                &mut writer,
+                table.text.as_deref().unwrap_or_default(),
+                false,
+            )?;
+            continue;
+        };
+        let bare = TableDefinition {
+            foreign_keys: Vec::new(),
+            indexes: if request.include_indexes {
+                design.indexes.clone()
+            } else {
+                Vec::new()
+            },
+            ..design.clone()
+        };
+        let keys_afterwards = if request.include_foreign_keys && !design.foreign_keys.is_empty() {
+            let with_keys = TableDefinition {
+                foreign_keys: design.foreign_keys.clone(),
+                ..bare.clone()
+            };
+            dialect
+                .ddl()
+                .generate_alter(dialect.as_ref(), &bare, &with_keys)
+        } else {
+            DdlScript::default()
+        };
+        // An engine that cannot add a foreign key to a table that exists declares it with the
+        // table; the tables are already in an order where the table it points at comes first.
+        let declare_inline = keys_afterwards.has_limitations();
+        let create = if declare_inline {
+            let with_keys = TableDefinition {
+                foreign_keys: design.foreign_keys.clone(),
+                ..bare.clone()
+            };
+            dialect.ddl().generate_create(dialect.as_ref(), &with_keys)
+        } else {
+            dialect.ddl().generate_create(dialect.as_ref(), &bare)
+        };
+        for statement in &create.statements {
+            put(
+                &mut writer,
+                &format!("{}{after_statement}", statement.trim()),
+            )?;
+        }
+        if !declare_inline {
+            deferred_keys.extend(keys_afterwards.statements);
+        }
+    }
+
+    if request.include_data && !plan.tables.is_empty() {
+        section(&mut writer, "Data")?;
+        writer.flush()?;
+        // The statements are written by the SQL format itself, straight into the same file through
+        // a second handle that shares its position; the script goes on after it.
+        let format = SqlInsertDataFormat;
+        let output = Box::new(data_file);
+        let mut sink = format.create_multi_table_sink(
+            output,
+            &format.create_options(),
+            &TransferContext::with_dialect(dialect.clone()),
+        )?;
+        let count = plan.tables.len();
+        for (position, table) in plan.tables.iter().enumerate() {
+            let node = &objects[table.index];
+            report(
+                context,
+                Some(0.5 + position as f64 / count as f64 / 2.0),
+                "Transfer_ScriptingObject",
+                vec![
+                    (position + 1).to_string(),
+                    count.to_string(),
+                    node.name.clone(),
+                ],
+            );
+            let source = node
+                .qualified_name
+                .clone()
+                .unwrap_or_else(|| dialect.quote_identifier(&node.name));
+            // Each part quoted on its own, so a dot inside a name is not taken for a separator.
+            let target = match node.schema_name.as_deref() {
+                Some(s) if !s.is_empty() => format!(
+                    "{}.{}",
+                    dialect.quote_identifier(s),
+                    dialect.quote_identifier(&node.name)
+                ),
+                _ => dialect.quote_identifier(&node.name),
+            };
+            let shared = std::cell::RefCell::new(&mut sink);
+            // The table's own column names (not made unique): the statements insert into those
+            // columns.
+            let written = stream_query(
+                conn,
+                &format!("SELECT * FROM {source}"),
+                request.max_rows,
+                request.batch_size,
+                false,
+                cancel,
+                &mut |schema| shared.borrow_mut().begin_table(&target, schema, cancel),
+                &mut |b| shared.borrow_mut().write(b, cancel),
+                &mut |_| {},
+            )?;
+            sink.end_table(cancel)?;
+            plan.rows.insert(table.index, written);
+        }
+        sink.complete(cancel)?;
+        drop(sink);
+        // SQL Server wants a view or a routine to start a batch of its own.
+        if !terminator.is_empty() {
+            put(&mut writer, separator.trim_start())?;
+        }
+    }
+
+    if !plan.views.is_empty() {
+        section(&mut writer, "Views")?;
+    }
+    for view in &plan.views {
+        definition(&mut writer, &view.text, false)?;
+    }
+    if !plan.routines.is_empty() {
+        section(&mut writer, "Routines")?;
+    }
+    for routine in &plan.routines {
+        definition(&mut writer, &routine.text, true)?;
+    }
+    if !deferred_keys.is_empty() {
+        section(
+            &mut writer,
+            "Foreign keys, once every table they join exists",
+        )?;
+        for statement in &deferred_keys {
+            put(
+                &mut writer,
+                &format!("{}{after_statement}", statement.trim()),
+            )?;
+        }
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mentions_match_whole_words_only() {
+        assert!(mentions("SELECT * FROM orders o", "orders"));
+        assert!(mentions(
+            &"select * from \"Orders\"".to_lowercase(),
+            "orders"
+        ));
+        assert!(!mentions("SELECT * FROM orders_archive", "orders"));
+        assert!(!mentions("SELECT * FROM my$orders", "orders"));
+        assert!(!mentions("anything", ""));
+    }
+
+    #[test]
+    fn dependencies_come_first_and_circles_keep_their_order() {
+        let items = vec!["c", "a", "b"];
+        // c depends on b, b on a.
+        let ordered =
+            order_by_dependencies(items, |x, y| matches!((*x, *y), ("c", "b") | ("b", "a")));
+        assert_eq!(ordered, ["a", "b", "c"]);
+        let circle = order_by_dependencies(vec!["x", "y"], |_, _| true);
+        assert_eq!(circle, ["y", "x"]);
+    }
+
+    #[test]
+    fn file_names_are_valid_and_unique() {
+        let sources = vec![
+            ExportSource::Table {
+                qualified_name: "a".into(),
+                display_name: "dbo.orders".into(),
+            },
+            ExportSource::Table {
+                qualified_name: "b".into(),
+                display_name: "DBO.ORDERS".into(),
+            },
+            ExportSource::Query {
+                sql: "x".into(),
+                display_name: "a/b:c".into(),
+            },
+            ExportSource::Query {
+                sql: "x".into(),
+                display_name: " .. ".into(),
+            },
+        ];
+        let names = file_names_for(&sources, &crate::formats::CsvDataFormat);
+        assert_eq!(
+            names,
+            [
+                "dbo.orders.csv",
+                "DBO.ORDERS_2.csv",
+                "a_b_c.csv",
+                "export.csv"
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_and_blank_column_names_are_made_unique() {
+        let columns = vec![
+            DriverColumn::new("id", "int", ValueKind::Int),
+            DriverColumn::new("ID", "int", ValueKind::Int),
+            DriverColumn::new(" ", "int", ValueKind::Int),
+        ];
+        assert_eq!(schema_of(&columns, true).names(), ["id", "ID_2", "column3"]);
+        assert_eq!(schema_of(&columns, false).names(), ["id", "ID", "column3"]);
+    }
+}

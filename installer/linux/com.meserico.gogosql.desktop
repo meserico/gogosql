@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GoGoSql
+GenericName=SQL Client
+Comment=Database client for SQLite, PostgreSQL, SQL Server, MySQL, Oracle, DuckDB and ODBC
+Exec=gogosql
+Icon=gogosql
+Terminal=false
+Categories=Development;Database;
+StartupWMClass=com.meserico.gogosql

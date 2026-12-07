@@ -1,0 +1,130 @@
+//! Documents: what the centre of the workspace shows (the welcome page, SQL editors, data
+//! editors, and the phase-2 designers).
+//!
+//! **State** pattern (GoF): every document is an object implementing [`Document`]; the shell
+//! never asks what concrete kind a tab is, it asks the document for its title, whether it holds
+//! unsaved work, and lets it draw itself. A new kind of document (table designer, ER diagram…)
+//! is one more implementation, with no change to the dock or the close/quit logic.
+
+pub mod activity_monitor;
+pub mod canvas;
+pub mod dashboard;
+pub mod data_editor;
+pub mod er_diagram;
+pub mod er_print;
+pub mod monitor;
+pub mod object_editor;
+pub mod pdf_font;
+pub mod plugin_panel;
+pub mod query_builder;
+pub mod query_store;
+pub mod reports;
+pub mod routine_debugger;
+pub mod snapshot;
+pub mod sql_editor;
+pub mod table_designer;
+pub mod trigger_editor;
+pub mod welcome;
+
+use crate::state::AppState;
+use gogosql_data::Session;
+use std::sync::Arc;
+
+/// A process-unique document id, the dock's stable key for a tab.
+pub type DocumentId = u64;
+
+/// What the status bar shows about the document in front.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DocumentStatus {
+    /// One-based line and column of the caret, for text documents.
+    pub caret: Option<(usize, usize)>,
+    /// Rows and elapsed time of the last run.
+    pub last_run: Option<(usize, std::time::Duration)>,
+    /// A transaction is open in manual-commit mode.
+    pub pending_transaction: bool,
+}
+
+/// One document of the workspace.
+pub trait Document {
+    fn id(&self) -> DocumentId;
+
+    /// The caption of the tab, already localized. A document with unsaved work is marked by
+    /// the shell, not by the title.
+    fn title(&self) -> String;
+
+    /// The glyph shown in front of the title.
+    fn icon(&self) -> &'static str;
+
+    /// Whether closing the document would lose work.
+    fn has_unsaved_work(&self) -> bool {
+        false
+    }
+
+    /// The session the document works against, for the status bar and the database menu.
+    fn session(&self) -> Option<Arc<Session>> {
+        None
+    }
+
+    /// Draws the document.
+    fn ui(&mut self, ui: &mut egui::Ui, state: &mut AppState);
+
+    /// Called once the tab is really going away: running work is cancelled here.
+    fn on_close(&mut self, _state: &mut AppState) {}
+
+    /// The status-bar facts about this document.
+    fn status(&self) -> DocumentStatus {
+        DocumentStatus::default()
+    }
+
+    /// The SQL editor behind this document, when it is one; the shell's Query and Edit menus
+    /// act on it.
+    fn as_sql_editor(&mut self) -> Option<&mut sql_editor::SqlEditorDocument> {
+        None
+    }
+
+    /// Whether this is the welcome page (reset-layout reopens it only when nothing else is open).
+    fn is_welcome(&self) -> bool {
+        false
+    }
+
+    /// Called when the language changes, for documents that cache translated text.
+    fn relocalize(&mut self) {}
+
+    /// Lets a document know a session went away so it can drop it.
+    fn on_session_closed(&mut self, _session_id: uuid::Uuid) {}
+    /// Something the document asked for through the shell came back, for example a confirmation
+    /// the user accepted ([`crate::commands::AppCommand::DocumentAction`]). **Command** pattern:
+    /// the action is a name the document itself chose, so the shell needs no knowledge of it.
+    fn on_action(&mut self, _action: &str, _state: &mut AppState) {}
+
+    /// What the document needs to be opened again (work sessions, reopen closed tab); `None` for
+    /// a document that is not worth restoring.
+    fn snapshot(&self) -> Option<snapshot::DocumentSnapshot> {
+        None
+    }
+
+    /// Changes that live only on the server connection or in memory and cannot be restored as
+    /// they are (an open transaction, grid edits not applied): the tab is marked and quitting
+    /// asks about them.
+    fn has_uncommitted_changes(&self) -> bool {
+        self.status().pending_transaction
+    }
+}
+
+/// The saved-connection id behind a session (sessions opened from the form share it once saved).
+pub fn connection_id(session: &Session) -> uuid::Uuid {
+    session.descriptor().id
+}
+
+/// Hands out document ids.
+#[derive(Debug, Default)]
+pub struct DocumentIds {
+    next: DocumentId,
+}
+
+impl DocumentIds {
+    pub fn next_id(&mut self) -> DocumentId {
+        self.next += 1;
+        self.next
+    }
+}

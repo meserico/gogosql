@@ -1,0 +1,504 @@
+//! Reads the SQLite catalogue.
+//!
+//! SQLite has no schemas and no users, so the tree starts directly at the object folders the
+//! engine actually has, rather than showing empty branches.
+
+use gogosql_abstractions::{
+    ColumnDefinition, ColumnIdentity, ConnectionDescriptor, DetailProperty, DetailTable, GgsResult,
+    MetadataNode, MetadataNodeKind, ObjectDetail, TableDefinition, Value,
+};
+use gogosql_data::information_schema::{
+    ForeignKeyRow, IndexRow, action_of, group_foreign_keys, group_indexes, int,
+    text as opt_text_at, text_or_empty as text_at,
+};
+use gogosql_data::{CatalogReader, DriverConnection};
+use gogosql_sql::Dialect;
+
+pub const TABLES_FOLDER_ID: &str = "folder:tables";
+pub const VIEWS_FOLDER_ID: &str = "folder:views";
+pub const INDEXES_FOLDER_ID: &str = "folder:indexes";
+pub const TRIGGERS_FOLDER_ID: &str = "folder:triggers";
+
+/// Strategy reading SQLite's `sqlite_master` and pragmas.
+#[derive(Default)]
+pub struct SqliteCatalogReader;
+
+/// The `sqlite_master` type a node kind is stored under.
+pub fn master_type(kind: MetadataNodeKind) -> &'static str {
+    match kind {
+        MetadataNodeKind::View => "view",
+        MetadataNodeKind::Index => "index",
+        MetadataNodeKind::Trigger => "trigger",
+        _ => "table",
+    }
+}
+
+fn param(name: &str, value: &str) -> (String, Value) {
+    (name.to_string(), Value::Text(value.to_string()))
+}
+
+impl SqliteCatalogReader {
+    fn load_objects(
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        parent: &MetadataNode,
+        sqlite_type: &str,
+        kind: MetadataNodeKind,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        let (_, rows) = conn.query(
+            "SELECT name\nFROM sqlite_master\nWHERE type = $p0 AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'\nORDER BY name",
+            &[param("$p0", sqlite_type)],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let name = text_at(row, 0);
+                let mut node =
+                    MetadataNode::new(format!("{}/{name}", parent.id), name.clone(), kind);
+                node.parent_id = Some(parent.id.clone());
+                node.qualified_name = Some(dialect.quote_identifier(&name));
+                node.has_children =
+                    matches!(kind, MetadataNodeKind::Table | MetadataNodeKind::View);
+                node
+            })
+            .collect())
+    }
+
+    fn load_columns(
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        parent: &MetadataNode,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        // PRAGMA does not accept bound parameters, so the identifier is quoted through the
+        // dialect instead. The name comes from sqlite_master, never from user input.
+        let (_, rows) = conn.query(
+            &format!(
+                "PRAGMA table_info({})",
+                dialect.quote_identifier(&parent.name)
+            ),
+            &[],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let name = text_at(row, 1);
+                let mut node = MetadataNode::new(
+                    format!("{}/col:{name}", parent.id),
+                    name.clone(),
+                    MetadataNodeKind::Column,
+                );
+                node.parent_id = Some(parent.id.clone());
+                node.annotation = Some(build_annotation(
+                    &text_at(row, 2),
+                    int_at(row, 3) == 1,
+                    int_at(row, 5) > 0,
+                ));
+                node
+            })
+            .collect())
+    }
+
+    fn read_source(
+        conn: &mut dyn DriverConnection,
+        name: &str,
+        sqlite_type: &str,
+    ) -> GgsResult<Option<String>> {
+        // By type as well as name: a trigger may share its table's name, and showed its SQL.
+        let (_, rows) = conn.query(
+            "SELECT sql FROM sqlite_master WHERE name = $p0 AND type = $p1",
+            &[param("$p0", name), param("$p1", sqlite_type)],
+        )?;
+        Ok(rows.first().and_then(|r| opt_text_at(r, 0)))
+    }
+
+    fn read_column_table(
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        name: &str,
+    ) -> GgsResult<DetailTable> {
+        let (_, rows) = conn.query(
+            &format!("PRAGMA table_info({})", dialect.quote_identifier(name)),
+            &[],
+        )?;
+        Ok(DetailTable {
+            title_key: "Detail_Columns".into(),
+            column_name_keys: [
+                "Detail_Column",
+                "Detail_Type",
+                "Detail_Nullable",
+                "Detail_Default",
+                "Detail_Key",
+            ]
+            .map(String::from)
+            .to_vec(),
+            rows: rows
+                .iter()
+                .map(|row| {
+                    vec![
+                        text_at(row, 1),
+                        text_at(row, 2),
+                        if int_at(row, 3) == 1 { "NO" } else { "YES" }.to_string(),
+                        text_at(row, 4),
+                        if int_at(row, 5) > 0 { "PK" } else { "" }.to_string(),
+                    ]
+                })
+                .collect(),
+        })
+    }
+
+    fn read_index_table(
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        name: &str,
+    ) -> GgsResult<Option<DetailTable>> {
+        let (_, rows) = conn.query(
+            &format!("PRAGMA index_list({})", dialect.quote_identifier(name)),
+            &[],
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let index = text_at(row, 1);
+            let unique = int_at(row, 2) == 1;
+            let (_, columns) = conn.query(
+                &format!("PRAGMA index_info({})", dialect.quote_identifier(&index)),
+                &[],
+            )?;
+            let columns: Vec<String> = columns.iter().map(|c| text_at(c, 2)).collect();
+            out.push(vec![
+                index,
+                columns.join(", "),
+                if unique { "UNIQUE" } else { "" }.to_string(),
+            ]);
+        }
+        Ok(Some(DetailTable {
+            title_key: "Detail_Indexes".into(),
+            column_name_keys: ["Detail_Name", "Detail_Columns", "Detail_Kind"]
+                .map(String::from)
+                .to_vec(),
+            rows: out,
+        }))
+    }
+
+    fn read_foreign_key_table(
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        name: &str,
+    ) -> GgsResult<Option<DetailTable>> {
+        let (_, rows) = conn.query(
+            &format!(
+                "PRAGMA foreign_key_list({})",
+                dialect.quote_identifier(name)
+            ),
+            &[],
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(DetailTable {
+            title_key: "Detail_ForeignKeys".into(),
+            column_name_keys: [
+                "Detail_Column",
+                "Detail_ReferencedTable",
+                "Detail_ReferencedColumn",
+                "Detail_OnUpdate",
+                "Detail_OnDelete",
+            ]
+            .map(String::from)
+            .to_vec(),
+            // The pragma's columns 3, 2, 4, 5, 6.
+            rows: rows
+                .iter()
+                .map(|row| {
+                    vec![
+                        text_at(row, 3),
+                        text_at(row, 2),
+                        text_at(row, 4),
+                        text_at(row, 5),
+                        text_at(row, 6),
+                    ]
+                })
+                .collect(),
+        }))
+    }
+
+    /// The foreign keys of a table. SQLite does not report a name for them, so each is named
+    /// after the table and its position: the designer shows what the table declares, and SQLite
+    /// cannot change one anyway.
+    fn read_foreign_keys(
+        conn: &mut dyn DriverConnection,
+        name: &str,
+    ) -> GgsResult<Vec<gogosql_abstractions::ForeignKeyDefinition>> {
+        let (_, rows) = conn.query(
+            "SELECT id, \"table\", \"from\", \"to\", on_delete, on_update\nFROM pragma_foreign_key_list($p0)\nORDER BY id, seq",
+            &[param("$p0", name)],
+        )?;
+        Ok(group_foreign_keys(rows.iter().map(|row| {
+            let from = text_at(row, 2);
+            // A key that names no column on the other side points at that table's own key.
+            let to = opt_text_at(row, 3).unwrap_or_else(|| from.clone());
+            ForeignKeyRow {
+                name: format!("fk_{name}_{}", int_at(row, 0)),
+                column: from,
+                referenced_schema: None,
+                referenced_table: text_at(row, 1),
+                referenced_column: to,
+                on_delete: action_of(opt_text_at(row, 4).as_deref()),
+                on_update: action_of(opt_text_at(row, 5).as_deref()),
+            }
+        })))
+    }
+
+    /// The table's indexes: only those the schema declares with CREATE INDEX. SQLite also lists
+    /// the ones it makes for a UNIQUE column and for the key itself, and neither can be dropped
+    /// on its own.
+    fn read_indexes(
+        conn: &mut dyn DriverConnection,
+        name: &str,
+    ) -> GgsResult<Vec<gogosql_abstractions::IndexDefinition>> {
+        let (_, rows) = conn.query(
+            "SELECT l.name, l.\"unique\", x.name, x.desc\nFROM pragma_index_list($p0) AS l\nJOIN pragma_index_xinfo(l.name) AS x\nWHERE l.origin = 'c' AND x.key = 1 AND x.name IS NOT NULL\nORDER BY l.name, x.seqno",
+            &[param("$p0", name)],
+        )?;
+        Ok(group_indexes(rows.iter().map(|row| IndexRow {
+            index: text_at(row, 0),
+            is_unique: int_at(row, 1) != 0,
+            column: text_at(row, 2),
+            is_descending: int_at(row, 3) != 0,
+        })))
+    }
+}
+
+fn int_at(row: &[Value], index: usize) -> i64 {
+    int(row, index).unwrap_or(0)
+}
+
+/// `type [PK] [NOT NULL]`, `?` for a column declared without a type.
+pub fn build_annotation(type_name: &str, not_null: bool, is_primary_key: bool) -> String {
+    let mut annotation = if type_name.is_empty() {
+        "?".to_string()
+    } else {
+        type_name.to_string()
+    };
+    if is_primary_key {
+        annotation.push_str(" PK");
+    }
+    if not_null {
+        annotation.push_str(" NOT NULL");
+    }
+    annotation
+}
+
+impl CatalogReader for SqliteCatalogReader {
+    fn find_objects(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        text: &str,
+        limit: usize,
+    ) -> GgsResult<Option<Vec<gogosql_data::FoundObject>>> {
+        gogosql_data::run_find_query(
+            conn,
+            dialect,
+            "SELECT NULL, name, CASE type WHEN 'view' THEN 'V' ELSE 'T' END\n\
+             FROM sqlite_master\n\
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND lower(name) LIKE {p0} ESCAPE '!'\n\
+             ORDER BY name LIMIT {limit}",
+            text,
+            limit,
+        )
+        .map(Some)
+    }
+
+    fn roots(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        _descriptor: &ConnectionDescriptor,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        Ok(vec![
+            MetadataNode::folder(TABLES_FOLDER_ID, "Metadata_Tables", None),
+            MetadataNode::folder(VIEWS_FOLDER_ID, "Metadata_Views", None),
+            MetadataNode::folder(INDEXES_FOLDER_ID, "Metadata_Indexes", None),
+            MetadataNode::folder(TRIGGERS_FOLDER_ID, "Metadata_Triggers", None),
+        ])
+    }
+
+    fn children(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        match node.id.as_str() {
+            TABLES_FOLDER_ID => {
+                Self::load_objects(conn, dialect, node, "table", MetadataNodeKind::Table)
+            }
+            VIEWS_FOLDER_ID => {
+                Self::load_objects(conn, dialect, node, "view", MetadataNodeKind::View)
+            }
+            INDEXES_FOLDER_ID => {
+                Self::load_objects(conn, dialect, node, "index", MetadataNodeKind::Index)
+            }
+            TRIGGERS_FOLDER_ID => {
+                Self::load_objects(conn, dialect, node, "trigger", MetadataNodeKind::Trigger)
+            }
+            _ if matches!(node.kind, MetadataNodeKind::Table | MetadataNodeKind::View) => {
+                Self::load_columns(conn, dialect, node)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn detail(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Option<ObjectDetail>> {
+        if !matches!(
+            node.kind,
+            MetadataNodeKind::Table
+                | MetadataNodeKind::View
+                | MetadataNodeKind::Index
+                | MetadataNodeKind::Trigger
+        ) {
+            return Ok(None);
+        }
+        let source = Self::read_source(conn, &node.name, master_type(node.kind))?;
+        let mut detail = ObjectDetail {
+            node: node.clone(),
+            properties: vec![DetailProperty {
+                name_key: "Detail_Name".into(),
+                value: node.name.clone(),
+            }],
+            tables: Vec::new(),
+            source,
+        };
+        if !matches!(node.kind, MetadataNodeKind::Table | MetadataNodeKind::View) {
+            return Ok(Some(detail));
+        }
+        detail
+            .tables
+            .push(Self::read_column_table(conn, dialect, &node.name)?);
+        if let Some(indexes) = Self::read_index_table(conn, dialect, &node.name)? {
+            detail.tables.push(indexes);
+        }
+        if let Some(keys) = Self::read_foreign_key_table(conn, dialect, &node.name)? {
+            detail.tables.push(keys);
+        }
+        Ok(Some(detail))
+    }
+
+    fn table_definition(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Option<TableDefinition>> {
+        if node.kind != MetadataNodeKind::Table {
+            return Ok(None);
+        }
+        let (_, rows) = conn.query(
+            &format!(
+                "PRAGMA table_info({})",
+                dialect.quote_identifier(&node.name)
+            ),
+            &[],
+        )?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut columns: Vec<ColumnDefinition> = rows
+            .iter()
+            .map(|row| {
+                let declared = text_at(row, 2);
+                let pk = int_at(row, 5);
+                let mut column = ColumnDefinition::new(
+                    text_at(row, 1),
+                    if declared.is_empty() {
+                        "TEXT".to_string()
+                    } else {
+                        declared
+                    },
+                );
+                // SQLite does not mark an INTEGER PRIMARY KEY as NOT NULL, because that column is
+                // an alias for the rowid and a null there means "assign one". A key column still
+                // cannot hold a null, and reporting it as nullable would make the designer see a
+                // change the moment it opened an untouched table.
+                column.is_nullable = int_at(row, 3) == 0 && pk == 0;
+                column.is_primary_key = pk > 0;
+                // table_info's pk is the column's 1-based position within the key.
+                column.key_ordinal = if pk > 0 { u32::try_from(pk).ok() } else { None };
+                column.default_expression = opt_text_at(row, 4);
+                column
+            })
+            .collect();
+
+        // SQLite says AUTOINCREMENT only in the statement that created the table: the pragma does
+        // not report it. Read as an ordinary column, the key would be written back as one and
+        // the table would stop filling it in.
+        let created = Self::read_source(conn, &node.name, "table")?.unwrap_or_default();
+        if declares_autoincrement(&created) {
+            for column in columns.iter_mut().filter(|c| c.is_primary_key) {
+                column.identity = Some(ColumnIdentity {
+                    always: false,
+                    seed: None,
+                    increment: None,
+                });
+            }
+        }
+
+        // Kept so that a rebuild of the table (to change a constraint) can recreate them.
+        let (_, trigger_rows) = conn.query(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = $p0 \
+             AND sql IS NOT NULL ORDER BY name",
+            &[param("$p0", &node.name)],
+        )?;
+        // Views go too: once the table is dropped, SQLite refuses the rename of its replacement
+        // while any view still names it.
+        let (_, view_rows) = conn.query(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'view' AND sql IS NOT NULL \
+             ORDER BY rowid",
+            &[],
+        )?;
+        let views: Vec<(String, String)> = view_rows
+            .iter()
+            .filter_map(|r| Some((opt_text_at(r, 0)?, opt_text_at(r, 1)?)))
+            .collect();
+        let (_, enforced) = conn.query("PRAGMA foreign_keys", &[])?;
+        let dependents = gogosql_abstractions::TableDependents {
+            referencing_tables: Vec::new(),
+            referencing_definitions: Vec::new(),
+            views: gogosql_sql::ddl::dependent_views(&node.name, &views),
+            foreign_keys_enforced: enforced.first().map(|r| int_at(r, 0) != 0),
+        };
+        Ok(Some(TableDefinition {
+            dependents,
+            triggers: trigger_rows
+                .iter()
+                .filter_map(|r| opt_text_at(r, 0))
+                .collect(),
+            name: node.name.clone(),
+            schema_name: None,
+            columns,
+            indexes: Self::read_indexes(conn, &node.name)?,
+            foreign_keys: Self::read_foreign_keys(conn, &node.name)?,
+            // SQLite keeps CHECK and UNIQUE constraints only in the CREATE TABLE statement.
+            constraints: gogosql_sql::ddl_reader::read_table_constraints(&created),
+        }))
+    }
+}
+
+/// Whether a CREATE TABLE says AUTOINCREMENT as a keyword, not in a comment, a string, a quoted
+/// name or as part of a longer word.
+pub(crate) fn declares_autoincrement(create_sql: &str) -> bool {
+    gogosql_sql::tokenizer::tokenize(
+        create_sql,
+        Some(crate::SqliteDialect::instance().splitter_options()),
+    )
+    .iter()
+    .any(|t| t.kind == gogosql_sql::TokenKind::Word && t.text.eq_ignore_ascii_case("AUTOINCREMENT"))
+}

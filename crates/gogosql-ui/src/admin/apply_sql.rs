@@ -1,0 +1,560 @@
+//! "Apply directly" (parity plan, phase 6): generated SQL is shown, editable, and run on the
+//! connection only after the user says so. Every destructive action of the explorer, the table
+//! designer's Apply, maintenance and the SQL dump import go through this one dialog, so the rules
+//! live in one place:
+//!
+//! - a read-only connection cannot run a change (the button is disabled with the reason);
+//! - a Production connection needs an explicit acknowledgement before the button enables;
+//! - "continue after errors" turns the batch into a dump import that reports every failure.
+//!
+//! Command pattern: what to run is data (the SQL text), what to do afterwards is a list of
+//! [`AppCommand`]s sent once the run succeeded.
+
+use crate::commands::{AppCommand, EditorRequest};
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::overlays::{Overlay, OverlayResult};
+use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use egui::{RichText, Ui};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionEnvironment, ExecutionOptions,
+    ExecutionRequest, StatementInfo, StatementResult,
+};
+use gogosql_data::Session;
+use std::sync::Arc;
+
+/// Rebuilds the SQL from what the user typed in the dialog's input (rename, new schema…).
+pub type SqlBuilder = Box<dyn Fn(&str) -> Option<String>>;
+
+/// One line of the run log.
+#[derive(Clone)]
+struct LogLine {
+    ok: bool,
+    text: String,
+}
+
+#[derive(Clone, Default)]
+struct RunOutcome {
+    lines: Vec<LogLine>,
+    failed: usize,
+    succeeded: usize,
+}
+
+pub struct ApplySql {
+    title: String,
+    message: Option<String>,
+    session: Arc<Session>,
+    sql: String,
+    input: Option<(String, String, SqlBuilder)>,
+    /// The action only reads (maintenance CHECK): allowed on a read-only connection.
+    read_only_ok: bool,
+    destructive: bool,
+    continue_on_error: bool,
+    acknowledged: bool,
+    running: Option<Pending<RunOutcome>>,
+    outcome: Option<RunOutcome>,
+    after: Vec<AppCommand>,
+    succeeded: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Statements already cut into complete batches, with the text they were shown as: run one
+    /// by one as long as the text is not edited (routine bodies must not be split again).
+    prepared: Option<(String, Vec<String>)>,
+    /// The prepared statements run as one transaction: all of them or none (a trigger replaced
+    /// by DROP and CREATE on an engine with transactional DDL).
+    atomic: bool,
+}
+
+/// Complete statements as an execution request's statement list, unsplit: each is run as one
+/// command, so routine bodies, SQL Server batches and PL/SQL blocks reach the server whole.
+pub fn prepared(session: &Session, statements: &[String]) -> Vec<StatementInfo> {
+    let dialect = session.dialect();
+    let mut line = 1;
+    let mut offset = 0;
+    statements
+        .iter()
+        .enumerate()
+        .map(|(index, text)| {
+            let info = StatementInfo {
+                index,
+                text: text.clone(),
+                start_offset: offset,
+                length: text.len(),
+                start_line: line,
+                kind: gogosql_sql::classifier::classify(text, Some(dialect.splitter_options())),
+            };
+            line += text.lines().count() + 1;
+            offset += text.len() + 1;
+            info
+        })
+        .collect()
+}
+
+impl ApplySql {
+    pub fn new(session: Arc<Session>, title: impl Into<String>, sql: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            message: None,
+            session,
+            sql: sql.into(),
+            input: None,
+            read_only_ok: false,
+            destructive: false,
+            continue_on_error: false,
+            acknowledged: false,
+            running: None,
+            outcome: None,
+            after: Vec::new(),
+            succeeded: None,
+            prepared: None,
+            atomic: false,
+        }
+    }
+
+    /// Runs the prepared statements in one transaction, rolled back whole when one fails.
+    pub fn atomic(mut self, value: bool) -> Self {
+        self.atomic = value;
+        self
+    }
+
+    /// Runs `statements` one by one, unsplit, while the shown text (`shown`) is left as it is;
+    /// an edited text is split by the dialect as usual.
+    pub fn statements(mut self, shown: String, statements: Vec<String>) -> Self {
+        self.sql = shown.clone();
+        self.prepared = Some((shown, statements));
+        self
+    }
+
+    /// Raised once the statements ran without an error (the designer reloads its table then).
+    pub fn signal(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.succeeded = Some(flag);
+        self
+    }
+
+    pub fn message(mut self, text: impl Into<String>) -> Self {
+        self.message = Some(text.into());
+        self
+    }
+
+    /// A text field whose value rebuilds the SQL as it is typed.
+    pub fn input(
+        mut self,
+        label: impl Into<String>,
+        initial: impl Into<String>,
+        build: SqlBuilder,
+    ) -> Self {
+        let initial = initial.into();
+        if let Some(sql) = build(&initial) {
+            self.sql = sql;
+        }
+        self.input = Some((label.into(), initial, build));
+        self
+    }
+
+    pub fn read_only_ok(mut self) -> Self {
+        self.read_only_ok = true;
+        self
+    }
+
+    /// Drops or empties something: the run button turns red and always asks on Production.
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    pub fn continue_on_error(mut self, value: bool) -> Self {
+        self.continue_on_error = value;
+        self
+    }
+
+    /// Sent after a successful run (besides refreshing the explorer).
+    pub fn then(mut self, commands: Vec<AppCommand>) -> Self {
+        self.after = commands;
+        self
+    }
+
+    pub fn boxed(self) -> AppCommand {
+        AppCommand::ShowOverlay(Box::new(self))
+    }
+
+    fn production(&self) -> bool {
+        self.session.descriptor().environment == ConnectionEnvironment::Production
+    }
+
+    fn blocked_reason(&self) -> Option<String> {
+        if self.session.descriptor().is_read_only && !self.read_only_ok {
+            return Some(t("Admin_ReadOnlyBlocked"));
+        }
+        if self.sql.trim().is_empty() {
+            return Some(t("Admin_NothingToRun"));
+        }
+        None
+    }
+
+    fn start(&mut self, state: &AppState) {
+        let session = self.session.clone();
+        let dialect = session.dialect();
+        let statements = match &self.prepared {
+            Some((shown, statements)) if *shown == self.sql => prepared(&session, statements),
+            _ => dialect.split(&self.sql),
+        };
+        let stop_on_error = !self.continue_on_error;
+        // Only the statements as prepared are atomic: an edited text is an ordinary script.
+        let atomic =
+            self.atomic && matches!(&self.prepared, Some((shown, _)) if *shown == self.sql);
+        let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
+            .category(BackgroundTaskCategory::Ddl)
+            .owner(session.id().to_string());
+        self.outcome = None;
+        self.running = Some(state.spawn(descriptor, move |context, cancel| {
+            let request = ExecutionRequest {
+                statements,
+                options: ExecutionOptions {
+                    max_rows: 500,
+                    command_timeout_seconds: 0,
+                    stop_on_error,
+                    ..Default::default()
+                },
+            };
+            let mut out = RunOutcome::default();
+            if atomic {
+                run_atomic(&session, &request.statements, &mut out);
+                return Ok(out);
+            }
+            let result = session.execute(&request, context, cancel, &mut |r| {
+                let (ok, text) = describe(&r);
+                if ok {
+                    out.succeeded += 1;
+                } else {
+                    out.failed += 1;
+                }
+                out.lines.push(LogLine { ok, text });
+            });
+            if let Err(e) = result {
+                out.failed += 1;
+                out.lines.push(LogLine {
+                    ok: false,
+                    text: e.to_string(),
+                });
+            }
+            Ok(out)
+        }));
+    }
+}
+
+/// Runs `statements` in one transaction through the session's gate: a failure rolls every one
+/// of them back, and the log says so.
+fn run_atomic(session: &Session, statements: &[StatementInfo], out: &mut RunOutcome) {
+    let terminator = session.dialect().statement_terminator().to_string();
+    let mut ran = Vec::with_capacity(statements.len());
+    let result = session.run_in_transaction(|conn| {
+        for statement in statements {
+            let text = statement.text.trim_end();
+            // A statement sent through the driver is already one statement.
+            let text = match text.strip_suffix(terminator.as_str()) {
+                Some(rest) if !terminator.is_empty() => rest,
+                _ => text,
+            };
+            conn.execute(text, &[])?;
+            ran.push(first_line(text));
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => {
+            out.succeeded = ran.len();
+            out.lines = ran
+                .into_iter()
+                .map(|text| LogLine { ok: true, text })
+                .collect();
+        }
+        Err(error) => {
+            out.failed = 1;
+            out.lines.push(LogLine {
+                ok: false,
+                text: format!("{error} — {}", t("Admin_RolledBack")),
+            });
+        }
+    }
+}
+
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 90 {
+        format!("{}…", line.chars().take(90).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+/// A one-line account of a statement's outcome; result sets are written out as text so the
+/// output of CHECK TABLE, integrity checks and the like is readable in the log.
+fn describe(r: &StatementResult) -> (bool, String) {
+    match r {
+        StatementResult::ResultSet(set) => {
+            let mut text = format!("✓ {}", first_line(&set.statement.text));
+            let header: Vec<&str> = set.columns.iter().map(|c| c.name.as_str()).collect();
+            text.push_str(&format!("\n    {}", header.join(" | ")));
+            for row in set.rows.rows.iter().take(200) {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|v| v.to_invariant_string().unwrap_or_else(|| "NULL".into()))
+                    .collect();
+                text.push_str(&format!("\n    {}", cells.join(" | ")));
+            }
+            (true, text)
+        }
+        StatementResult::AffectedRows {
+            statement,
+            affected_rows,
+            ..
+        } => (
+            true,
+            format!(
+                "✓ {} — {}",
+                first_line(&statement.text),
+                tf("Admin_RowsAffected", &[affected_rows])
+            ),
+        ),
+        StatementResult::SchemaChange { statement, .. } => {
+            (true, format!("✓ {}", first_line(&statement.text)))
+        }
+        StatementResult::Messages {
+            statement,
+            messages,
+            ..
+        } => (
+            true,
+            format!(
+                "✓ {}\n    {}",
+                first_line(&statement.text),
+                messages.join("\n    ")
+            ),
+        ),
+        StatementResult::Error {
+            statement, error, ..
+        } => (
+            false,
+            format!(
+                "✗ {} (line {})\n    {}",
+                first_line(&statement.text),
+                statement.start_line,
+                crate::results::cards::error_text(error)
+            ),
+        ),
+        #[allow(unreachable_patterns)]
+        _ => (true, String::new()),
+    }
+}
+
+impl Overlay for ApplySql {
+    fn width(&self) -> f32 {
+        720.0
+    }
+
+    fn cancel(&mut self, _state: &mut AppState) -> bool {
+        if let Some(p) = &self.running {
+            p.cancel();
+        }
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        if let Some(done) = take_finished(&mut self.running) {
+            match done {
+                Ok(outcome) => {
+                    if outcome.failed == 0 || self.continue_on_error {
+                        state.send(AppCommand::InvalidateExplorer {
+                            session_id: self.session.id(),
+                        });
+                        if outcome.failed == 0 {
+                            if let Some(flag) = &self.succeeded {
+                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            for c in self.after.drain(..) {
+                                state.send(c);
+                            }
+                        }
+                    }
+                    self.outcome = Some(outcome);
+                }
+                Err(e) => {
+                    self.outcome = Some(RunOutcome {
+                        lines: vec![LogLine {
+                            ok: false,
+                            text: e.to_string(),
+                        }],
+                        failed: 1,
+                        succeeded: 0,
+                    });
+                }
+            }
+        }
+        let busy = self.running.is_some();
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&self.title)
+                    .size(18.0)
+                    .family(theme::semibold_family()),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let d = self.session.descriptor();
+                ui.label(
+                    RichText::new(crate::workspace::connection_name(d))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                if d.environment == ConnectionEnvironment::Production {
+                    widgets::soft_badge(ui, &t("Environment_Production"), p.danger);
+                }
+            });
+        });
+        if let Some(m) = &self.message {
+            ui.add_space(4.0);
+            ui.add(egui::Label::new(RichText::new(m).color(p.muted)).wrap());
+        }
+        ui.add_space(8.0);
+        if let Some((label, value, build)) = &mut self.input {
+            ui.horizontal(|ui| {
+                ui.label(label.as_str());
+                let r = ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(value).desired_width(320.0),
+                );
+                if r.changed() {
+                    self.sql = build(value).unwrap_or_default();
+                }
+            });
+            ui.add_space(6.0);
+        }
+        egui::Frame::new()
+            .fill(p.surface_alt)
+            .stroke(egui::Stroke::new(1.0, p.border))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(8))
+            .show(ui, |ui| {
+                egui::ScrollArea::both()
+                    .id_salt("apply_sql_text")
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::multiline(&mut self.sql)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(6)
+                                .frame(egui::Frame::NONE),
+                        );
+                    });
+            });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.add_enabled(
+                !busy,
+                egui::Checkbox::new(&mut self.continue_on_error, t("Admin_ContinueOnError")),
+            );
+        });
+        let needs_ack = self.production() && (self.destructive || !self.read_only_ok);
+        if needs_ack {
+            ui.add_enabled(
+                !busy,
+                egui::Checkbox::new(&mut self.acknowledged, t("Admin_ProductionAck")),
+            );
+        }
+
+        if let Some(outcome) = &self.outcome {
+            ui.add_space(8.0);
+            let summary = tf("Admin_RunSummary", &[&outcome.succeeded, &outcome.failed]);
+            ui.label(
+                RichText::new(summary)
+                    .color(if outcome.failed == 0 {
+                        p.success
+                    } else {
+                        p.danger
+                    })
+                    .family(theme::semibold_family()),
+            );
+            egui::ScrollArea::vertical()
+                .id_salt("apply_sql_log")
+                .max_height(200.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for line in &outcome.lines {
+                        ui.label(
+                            RichText::new(&line.text)
+                                .monospace()
+                                .size(12.0)
+                                .color(if line.ok { p.foreground } else { p.danger }),
+                        );
+                    }
+                });
+        } else if busy {
+            ui.add_space(8.0);
+            widgets::indeterminate_bar(ui, ui.available_width(), 4.0);
+        }
+
+        ui.add_space(12.0);
+        let blocked = self.blocked_reason();
+        ui.horizontal(|ui| {
+            if widgets::button(ui, Some(icons::COPY), &t("Menu_Edit_Copy")).clicked() {
+                ui.ctx().copy_text(self.sql.clone());
+            }
+            if widgets::button(ui, Some(icons::NEW_QUERY), &t("Query_OpenInEditor")).clicked() {
+                state.send(AppCommand::NewQuery(EditorRequest {
+                    session: Some(self.session.clone()),
+                    sql: Some(self.sql.clone()),
+                    title: Some(self.title.clone()),
+                    ..Default::default()
+                }));
+                result = OverlayResult::Close;
+            }
+            if let Some(reason) = &blocked {
+                ui.label(RichText::new(reason).size(12.0).color(p.warning));
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let done = self.outcome.as_ref().is_some_and(|o| o.failed == 0);
+                    if done {
+                        if ui
+                            .add(AccentButton::new(t("Common_Close")).min_width(90.0))
+                            .clicked()
+                        {
+                            result = OverlayResult::Close;
+                        }
+                        return;
+                    }
+                    let enabled = !busy && blocked.is_none() && (!needs_ack || self.acknowledged);
+                    let label = if self.destructive {
+                        t("Admin_RunDestructive")
+                    } else {
+                        t("Admin_Run")
+                    };
+                    let button = AccentButton::new(label)
+                        .icon(icons::PLAY)
+                        .enabled(enabled)
+                        .min_width(110.0);
+                    if ui.add(button).clicked() {
+                        self.start(state);
+                    }
+                    if busy {
+                        if ui.button(t("Common_Cancel")).clicked()
+                            && let Some(p) = &self.running
+                        {
+                            p.cancel();
+                        }
+                    } else if ui.button(t("Common_Close")).clicked() {
+                        result = OverlayResult::Close;
+                    }
+                },
+            );
+        });
+        result
+    }
+}

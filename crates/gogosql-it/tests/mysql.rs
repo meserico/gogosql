@@ -1,0 +1,454 @@
+//! MySQL 8. `GOGOSQL_IT_MYSQL_HOST`, `_PORT`, `_USER`, `_PASSWORD` (defaults: the container of
+//! scripts/integration-tests.py). The tests work in the database `it`.
+
+mod common;
+use common::*;
+use gogosql_data::admin::AdminView;
+
+/// MySQL lists a UNIQUE constraint as a unique index.
+const UNIQUE_AS_INDEX: bool = true;
+const OPTIONAL_VIEWS: &[AdminView] = &[];
+use gogosql_abstractions::{MetadataNode, MetadataNodeKind};
+use gogosql_data::{DatabaseProvider, Session};
+use std::sync::Arc;
+
+fn provider() -> Arc<dyn DatabaseProvider> {
+    Arc::new(gogosql_provider_mysql::MySqlProvider::new())
+}
+
+fn session() -> Arc<Session> {
+    open(
+        provider(),
+        &[
+            ("Host", env("GOGOSQL_IT_MYSQL_HOST", "127.0.0.1")),
+            ("Port", env("GOGOSQL_IT_MYSQL_PORT", "53306")),
+            ("Database", "it".to_string()),
+            ("Username", env("GOGOSQL_IT_MYSQL_USER", "root")),
+            ("Password", env("GOGOSQL_IT_MYSQL_PASSWORD", "GoGoSql2026")),
+        ],
+    )
+}
+
+fn table(s: &Session, name: &str) -> String {
+    exec_raw(s, &format!("DROP TABLE IF EXISTS it.{name}"));
+    exec_raw(
+        s,
+        &format!(
+            "CREATE TABLE it.{name} (id int PRIMARY KEY, name varchar(50) NOT NULL, \
+             qty int, code varchar(10), \
+             CONSTRAINT {name}_ck_qty CHECK (qty >= 0), CONSTRAINT {name}_uq_code UNIQUE (code))"
+        ),
+    );
+    exec_raw(
+        s,
+        &format!(
+            "INSERT INTO it.{name} VALUES (1, 'one', 1, 'a'), (2, 'two', 2, 'b'), (3, 'three', 3, 'c')"
+        ),
+    );
+    format!("it.{name}")
+}
+
+fn opener(n: &MetadataNode) -> bool {
+    n.name.eq_ignore_ascii_case("it")
+}
+
+fn node(s: &Session, name: &str) -> MetadataNode {
+    s.invalidate(None);
+    find(s, name, MetadataNodeKind::Table, &opener)
+        .unwrap_or_else(|| panic!("{name} not in the tree"))
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn connect_and_query() {
+    let s = session();
+    let info = s.server_info().expect("server info");
+    assert!(info.parsed_version.is_some_and(|v| v.0 >= 8), "{info:?}");
+    let t = table(&s, "q");
+    let r = rows(&s, &format!("SELECT id, name, qty FROM {t} ORDER BY id"));
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[1][1].as_deref(), Some("two"));
+    run(&s, "DELIMITER //\nSELECT 1 //\nDELIMITER ;\nSELECT 2;");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn metadata_tree() {
+    let s = session();
+    table(&s, "meta");
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE VIEW it.meta_v AS SELECT id FROM it.meta",
+    );
+    exec_raw(&s, "DROP PROCEDURE IF EXISTS it.meta_p");
+    exec_raw(&s, "CREATE PROCEDURE it.meta_p(IN a int) SELECT a + 1");
+    exec_raw(&s, "DROP FUNCTION IF EXISTS it.meta_f");
+    exec_raw(
+        &s,
+        "CREATE FUNCTION it.meta_f(a int) RETURNS int DETERMINISTIC RETURN a + 1",
+    );
+    s.invalidate(None);
+    assert!(find(&s, "meta", MetadataNodeKind::Table, &opener).is_some());
+    assert!(find(&s, "meta_v", MetadataNodeKind::View, &opener).is_some());
+    let p = find(&s, "meta_p", MetadataNodeKind::Procedure, &opener).expect("procedure");
+    assert!(find(&s, "meta_f", MetadataNodeKind::Function, &opener).is_some());
+    assert!(s.routine_definition(&p).unwrap().is_some());
+    let t = node(&s, "meta");
+    let def = s.table_definition(&t).unwrap().unwrap();
+    assert_eq!(def.columns.len(), 4);
+    assert!(def.columns[0].is_primary_key);
+    let script = s
+        .script(&t, gogosql_abstractions::ScriptKind::Create)
+        .unwrap()
+        .unwrap_or_default();
+    assert!(script.to_lowercase().contains("create table"), "{script}");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn data_editor_apply() {
+    let s = session();
+    let t = table(&s, "edit");
+    data_editor(
+        &s,
+        &format!("SELECT id, name, qty FROM {t} ORDER BY id"),
+        &t,
+        10,
+    );
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn table_designer_constraints() {
+    let s = session();
+    table(&s, "design");
+    designer(&s, &node(&s, "design"), "design_", UNIQUE_AS_INDEX);
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn admin_functions() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.adm_renamed");
+    table(&s, "adm");
+    let mut failures = Failures::default();
+    admin(
+        &s,
+        &node(&s, "adm"),
+        "adm_renamed",
+        OPTIONAL_VIEWS,
+        &mut failures,
+    );
+    failures.assert_none("MySQL admin");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn export_import_roundtrip() {
+    let s = session();
+    let t = table(&s, "xfer");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.xfer_csv");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.xfer_json");
+    transfer_roundtrip(
+        &s,
+        &t,
+        "it.xfer_csv",
+        "it.xfer_json",
+        "SELECT id, name, qty FROM {t} ORDER BY id",
+    );
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn emulated_debugger_session() {
+    use gogosql_data::debugger::DebugReadiness;
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.dbg_src");
+    exec_raw(&s, "CREATE TABLE it.dbg_src (id int PRIMARY KEY)");
+    exec_raw(&s, "INSERT INTO it.dbg_src VALUES (1), (2)");
+    exec_raw(&s, "DROP PROCEDURE IF EXISTS it.ggs_dbg");
+    let source = "CREATE PROCEDURE it.ggs_dbg(IN n INT, OUT total INT)
+BEGIN
+  DECLARE i INT DEFAULT 1;
+  DECLARE done INT DEFAULT 0;
+  DECLARE v INT;
+  DECLARE c CURSOR FOR SELECT id FROM dbg_src ORDER BY id;
+  DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1;
+  SET total = 0;
+  WHILE i <= n DO
+    SET total = total + i;
+    SET i = i + 1;
+  END WHILE;
+  OPEN c;
+  read_loop: LOOP
+    FETCH c INTO v;
+    IF done = 1 THEN
+      LEAVE read_loop;
+    END IF;
+    SET total = total + v * 100;
+  END LOOP;
+  CLOSE c;
+  SELECT total AS final_total;
+END";
+    exec_raw(&s, source);
+    let debugger = provider().debugger().expect("a debugger");
+    assert!(debugger.is_emulated() && debugger.self_hosted());
+    let id = "it.ggs_dbg";
+    assert_eq!(
+        s.with_connection(|c| debugger.readiness(c, id)).unwrap(),
+        DebugReadiness::Ready
+    );
+    let line_of = |needle: &str| {
+        source
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle}")) as i64
+            + 1
+    };
+    let conn = provider()
+        .connect(
+            s.descriptor(),
+            &gogosql_abstractions::CancellationToken::none(),
+        )
+        .unwrap();
+    let mut protocol = debugger
+        .prepare(conn, "", id, "CALL `it`.`ggs_dbg`(3, @out);")
+        .unwrap();
+    let first = protocol.wait_for_target().unwrap();
+    assert_eq!(first.line, line_of("DECLARE i INT"));
+    assert!(
+        protocol
+            .source(id)
+            .unwrap()
+            .ends_with(&source[source.find("(IN n").unwrap()..])
+    );
+    // Step through the declarations into the WHILE.
+    let mut at = first;
+    while at.line != line_of("WHILE i <= n") {
+        at = protocol.step_over().unwrap();
+    }
+    let vars = protocol.variables().unwrap();
+    let value = |vars: &[gogosql_data::debugger::DebugVariable], n: &str| {
+        vars.iter()
+            .find(|v| v.name == n)
+            .unwrap_or_else(|| panic!("{n} in {vars:?}"))
+            .value
+            .clone()
+    };
+    assert_eq!(value(&vars, "n").as_deref(), Some("3"));
+    assert_eq!(value(&vars, "total").as_deref(), Some("0"));
+    assert_eq!(value(&vars, "i").as_deref(), Some("1"));
+    let cursor_line = line_of("SET total = total + v * 100");
+    protocol.set_breakpoint(id, cursor_line).unwrap();
+    assert!(protocol.set_breakpoint(id, line_of("END LOOP")).is_err());
+    let at = protocol.resume().unwrap();
+    assert_eq!(at.line, cursor_line);
+    let vars = protocol.variables().unwrap();
+    assert_eq!(value(&vars, "total").as_deref(), Some("6"));
+    assert_eq!(value(&vars, "v").as_deref(), Some("1"));
+    let total = vars.iter().find(|v| v.name == "total").unwrap().clone();
+    assert!(protocol.deposit(&total, "1000").unwrap());
+    let at = protocol.resume().unwrap();
+    assert_eq!(at.line, cursor_line);
+    let vars = protocol.variables().unwrap();
+    assert_eq!(value(&vars, "total").as_deref(), Some("1100"));
+    assert_eq!(value(&vars, "v").as_deref(), Some("2"));
+    protocol.drop_breakpoint(id, cursor_line).unwrap();
+    assert!(protocol.resume().is_err(), "the routine ended");
+    let outcome = protocol.take_outcome().expect("an outcome");
+    assert_eq!(outcome.error, None);
+    assert!(
+        outcome
+            .row_sets
+            .iter()
+            .any(|(c, r)| c == &["final_total".to_string()] && r == &[vec!["1300".to_string()]]),
+        "{outcome:?}"
+    );
+    assert!(
+        outcome
+            .row_sets
+            .iter()
+            .any(|(c, r)| c == &["total".to_string()] && r == &[vec!["1300".to_string()]]),
+        "{outcome:?}"
+    );
+
+    // A construct outside the subset is refused with its line.
+    exec_raw(&s, "DROP PROCEDURE IF EXISTS it.ggs_dbg_bad");
+    exec_raw(
+        &s,
+        "CREATE PROCEDURE it.ggs_dbg_bad()\nBEGIN\n  DECLARE EXIT HANDLER FOR SQLEXCEPTION ROLLBACK;\n  SELECT 1;\nEND",
+    );
+    match s
+        .with_connection(|c| debugger.readiness(c, "it.ggs_dbg_bad"))
+        .unwrap()
+    {
+        DebugReadiness::Missing { reason_key, hint } => {
+            assert_eq!(reason_key, "Debugger_EmulatedUnsupported");
+            assert!(hint.unwrap_or_default().starts_with("line 3:"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn emulated_debugger_function_through_the_controller() {
+    use gogosql_data::debugger::{DebugCommand, DebugController, DebugPhase};
+    let s = session();
+    exec_raw(&s, "DROP FUNCTION IF EXISTS it.ggs_twice");
+    exec_raw(
+        &s,
+        "CREATE FUNCTION it.ggs_twice(a INT) RETURNS INT DETERMINISTIC\nBEGIN\n  DECLARE r INT DEFAULT 0;\n  SET r = a * 2;\n  RETURN r;\nEND",
+    );
+    let debugger = provider().debugger().unwrap();
+    // The server re-formats the header: lines are those of SHOW CREATE.
+    let shown = rows(&s, "SHOW CREATE FUNCTION it.ggs_twice")[0][2]
+        .clone()
+        .unwrap();
+    let line_of = |needle: &str| shown.lines().position(|l| l.contains(needle)).unwrap() as i64 + 1;
+    let (declare, ret) = (line_of("DECLARE r"), line_of("RETURN r"));
+    let descriptor = s.descriptor().clone();
+    let controller = DebugController::start(
+        debugger,
+        Box::new(move || {
+            provider().connect(
+                &descriptor,
+                &gogosql_abstractions::CancellationToken::none(),
+            )
+        }),
+        "it.ggs_twice".into(),
+        "SELECT `it`.`ggs_twice`(21);".into(),
+        vec![("it.ggs_twice".into(), ret)],
+        Vec::new(),
+        Box::new(|| {}),
+    );
+    let wait = |pred: &dyn Fn(&DebugPhase) -> bool| {
+        for _ in 0..100 {
+            let snap = controller.snapshot();
+            if pred(&snap.phase) {
+                return snap;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("timeout: {:?}", controller.snapshot().phase);
+    };
+    let snap = wait(&|p| matches!(p, DebugPhase::Paused(_)));
+    assert!(
+        matches!(&snap.phase, DebugPhase::Paused(l) if l.line == declare),
+        "{:?}",
+        snap.phase
+    );
+    let snap = wait(&|_| controller.snapshot().breakpoints_restored);
+    assert_eq!(snap.breakpoints, vec![("it.ggs_twice".to_string(), ret)]);
+    controller.send(DebugCommand::Continue);
+    let snap = wait(&|p| matches!(p, DebugPhase::Paused(l) if l.line == ret));
+    assert!(
+        snap.variables
+            .iter()
+            .any(|v| v.name == "r" && v.value.as_deref() == Some("42"))
+    );
+    controller.send(DebugCommand::Continue);
+    let snap = wait(&|p| matches!(p, DebugPhase::Finished));
+    let outcome = snap.outcome.expect("outcome");
+    assert_eq!(outcome.error, None);
+    assert_eq!(outcome.row_sets[0].1, vec![vec!["42".to_string()]]);
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn cursor_load_more() {
+    let s = session();
+    scenario_cursor_load_more(
+        &s,
+        "WITH RECURSIVE s (g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 100) \
+         SELECT g FROM s ORDER BY g",
+        100,
+        "START TRANSACTION",
+        false,
+    );
+    // A plain read of a table: closing its cursor early stops the query on the server.
+    exec_raw(&s, "DROP TABLE IF EXISTS it.cursor_series");
+    exec_raw(&s, "CREATE TABLE it.cursor_series (g int PRIMARY KEY)");
+    exec_raw(
+        &s,
+        "INSERT INTO it.cursor_series WITH RECURSIVE s (g) AS \
+         (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 100) SELECT g FROM s",
+    );
+    scenario_cursor_load_more(
+        &s,
+        "SELECT g FROM it.cursor_series ORDER BY g",
+        100,
+        "START TRANSACTION",
+        false,
+    );
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn job_mysql_events_lifecycle() {
+    let s = session();
+    exec_raw(&s, "CREATE TABLE IF NOT EXISTS it.job_log (n int)");
+    let mut failures = Failures::default();
+    job_scenario(
+        &s,
+        &JobCase {
+            flavour: gogosql_data::jobs::JobFlavour::MySqlEvents,
+            database: "it",
+            body: "INSERT INTO it.job_log VALUES (1)",
+            count_sql: "SELECT COUNT(*) FROM it.job_log",
+        },
+        &mut failures,
+    );
+    failures.assert_none("MySQL events");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn admin_monitor_overview() {
+    let s = session();
+    let mut failures = Failures::default();
+    monitor_overview(
+        &s,
+        "SELECT COUNT(*) FROM information_schema.tables",
+        &mut failures,
+    );
+    failures.assert_none("MySQL monitor");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn privilege_columns_grant_revoke() {
+    let s = session();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    table(&s, "colpriv");
+    try_raw(&s, "DROP USER IF EXISTS 'it_colpriv'@'%'");
+    run(
+        &s,
+        &admin
+            .create_user(d.as_ref(), "it_colpriv", "Secret_2026")
+            .unwrap(),
+    );
+    let mut failures = Failures::default();
+    column_privilege_scenario(
+        &s,
+        Some("it"),
+        "colpriv",
+        "it.colpriv",
+        "it_colpriv",
+        ["name", "qty"],
+        &mut failures,
+    );
+    try_raw(&s, &admin.drop_user(d.as_ref(), "it_colpriv").unwrap());
+    failures.assert_none("MySQL column privileges");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn admin_server_properties_views() {
+    let s = session();
+    table(&s, "props");
+    let mut failures = Failures::default();
+    server_properties(&s, &mut failures);
+    failures.assert_none("MySQL server properties");
+}

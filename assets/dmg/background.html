@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<!--
+  The background of the macOS disk image, rendered by scripts/build-dmg-background.sh at 660x480
+  and at twice that for Retina screens. The Finder draws the application and the Applications
+  link on top, on the two slots, the icons centred at 170,205 and 490,205 with their names beneath. Keep those in step with
+  scripts/dmg-settings.py. Everything that matters sits in the top 400 pixels: recent Finders keep
+  a bar above the window's content that the disk image cannot hide, and it takes the rest.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; width: 660px; height: 480px; overflow: hidden; }
+  body {
+    position: relative;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    background: linear-gradient(160deg, #FDFBFF 0%, #F3ECFE 55%, #E7DCFB 100%);
+    color: #2E1065;
+  }
+  .glow { position: absolute; border-radius: 50%; filter: blur(40px); opacity: .55; }
+  .glow.one { width: 260px; height: 260px; left: -80px; top: 220px; background: #C4B5FD; }
+  .glow.two { width: 300px; height: 300px; right: -110px; top: -120px; background: #DDD6FE; }
+  header {
+    position: absolute; top: 30px; left: 0; right: 0;
+    display: flex; align-items: center; justify-content: center; gap: 12px;
+  }
+  header img { width: 34px; height: 34px; filter: drop-shadow(0 4px 8px rgba(124, 58, 237, .35)); }
+  header h1 { margin: 0; font-size: 25px; font-weight: 700; letter-spacing: -.3px; }
+  .tagline {
+    position: absolute; top: 72px; left: 0; right: 0; text-align: center;
+    font-size: 13px; color: #6B6485;
+  }
+  .slot {
+    position: absolute; width: 164px; height: 188px; border-radius: 38px;
+    background: rgba(255, 255, 255, .6);
+    border: 1px solid rgba(124, 58, 237, .14);
+    box-shadow: 0 10px 30px rgba(76, 29, 149, .10);
+  }
+  .slot.app { left: 88px; top: 120px; }
+  .slot.apps { left: 408px; top: 120px; }
+  svg.arrow { position: absolute; left: 250px; top: 168px; }
+  .hint {
+    position: absolute; top: 344px; left: 0; right: 0; text-align: center;
+    font-size: 15px; font-weight: 600; color: #4C1D95;
+  }
+  .sub {
+    position: absolute; top: 368px; left: 0; right: 0; text-align: center;
+    font-size: 12px; color: #7C6FA0;
+  }
+</style>
+</head>
+<body>
+  <div class="glow one"></div>
+  <div class="glow two"></div>
+
+  <header>
+    <img src="../icon/gogosql-1024.png" alt="">
+    <h1>GoGoSql</h1>
+  </header>
+  <div class="tagline">Multi-dialect SQL IDE</div>
+
+  <div class="slot app"></div>
+  <div class="slot apps"></div>
+
+  <svg class="arrow" width="160" height="80" viewBox="0 0 160 80">
+    <defs>
+      <linearGradient id="stroke" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0" stop-color="#8B5CF6" />
+        <stop offset="1" stop-color="#6D28D9" />
+      </linearGradient>
+    </defs>
+    <path d="M10 52 C 50 12, 104 12, 136 42" fill="none" stroke="url(#stroke)"
+          stroke-width="5" stroke-linecap="round" stroke-dasharray="1 12" />
+    <path d="M122 44 L 142 47 L 139 27" fill="none" stroke="#6D28D9"
+          stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+  </svg>
+
+  <div class="hint">Drag GoGoSql onto Applications to install it</div>
+  <div class="sub">Then open it from Launchpad or the Applications folder</div>
+</body>
+</html>

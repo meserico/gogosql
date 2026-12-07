@@ -1,0 +1,245 @@
+//! The wizard frame shared by the export and import wizards: a title, "step n of m", the
+//! current step's header, its content, and Back / Next / Finish / Cancel. Steps can be skipped
+//! by what earlier steps chose (a script has no format to pick), and the numbering counts only
+//! the steps that are shown.
+//!
+//! **Template Method** (GoF): [`WizardNav`] owns the walk through the steps; each wizard fills in
+//! what a step shows and whether it may be left.
+
+use crate::i18n::{t, tf};
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use egui::{Layout, RichText, Ui};
+
+/// Where a wizard is, and which of its steps are skipped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WizardNav {
+    pub current: usize,
+    pub count: usize,
+}
+
+impl WizardNav {
+    pub fn new(count: usize) -> Self {
+        Self { current: 0, count }
+    }
+
+    /// The next step that is not skipped, if any.
+    pub fn next_index(&self, skipped: impl Fn(usize) -> bool) -> Option<usize> {
+        (self.current + 1..self.count).find(|i| !skipped(*i))
+    }
+
+    /// The previous step that is not skipped, if any.
+    pub fn previous_index(&self, skipped: impl Fn(usize) -> bool) -> Option<usize> {
+        (0..self.current).rev().find(|i| !skipped(*i))
+    }
+
+    pub fn is_last(&self, skipped: impl Fn(usize) -> bool) -> bool {
+        self.next_index(skipped).is_none()
+    }
+
+    /// One-based number of the current step among the shown ones.
+    pub fn step_number(&self, skipped: impl Fn(usize) -> bool) -> usize {
+        (0..=self.current).filter(|i| !skipped(*i)).count()
+    }
+
+    pub fn step_count(&self, skipped: impl Fn(usize) -> bool) -> usize {
+        (0..self.count).filter(|i| !skipped(*i)).count()
+    }
+}
+
+/// What the footer was asked to do this frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WizardAction {
+    None,
+    Back,
+    Next,
+    Finish,
+    Cancel,
+}
+
+/// The wizard's title, its step counter and the step's header.
+pub fn header(ui: &mut Ui, title_key: &str, step_header_key: &str, number: usize, count: usize) {
+    let p = Palette::of(ui.ctx());
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(t(title_key))
+                .size(18.0)
+                .family(theme::semibold_family()),
+        );
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(tf("Wizard_StepOf", &[&number, &count]))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+        });
+    });
+    // The dots say how far along the wizard is at a glance.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for i in 0..count {
+            let (rect, _) = ui.allocate_exact_size(egui::vec2(28.0, 4.0), egui::Sense::hover());
+            let color = if i < number { p.accent } else { p.accent_soft };
+            ui.painter()
+                .rect_filled(rect, egui::CornerRadius::same(2), color);
+        }
+    });
+    ui.add_space(10.0);
+    ui.label(
+        RichText::new(t(step_header_key))
+            .size(14.0)
+            .family(theme::semibold_family()),
+    );
+    ui.add_space(6.0);
+}
+
+/// Back / Next or Finish / Cancel, right-aligned; `extra` adds buttons on the left (for example
+/// "Save definition…").
+pub fn footer(
+    ui: &mut Ui,
+    can_back: bool,
+    is_last: bool,
+    busy: bool,
+    finish_key: &str,
+    extra: impl FnOnce(&mut Ui),
+) -> WizardAction {
+    let mut action = WizardAction::None;
+    ui.add_space(12.0);
+    widgets::hairline(ui);
+    ui.add_space(10.0);
+    ui.horizontal(|ui| {
+        extra(ui);
+        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+            if is_last {
+                if ui
+                    .add(
+                        AccentButton::new(t(finish_key))
+                            .enabled(!busy)
+                            .min_width(96.0),
+                    )
+                    .clicked()
+                {
+                    action = WizardAction::Finish;
+                }
+            } else if ui
+                .add(
+                    AccentButton::new(t("Wizard_Next"))
+                        .enabled(!busy)
+                        .min_width(96.0),
+                )
+                .clicked()
+            {
+                action = WizardAction::Next;
+            }
+            if widgets::button_enabled(ui, can_back && !busy, None, &t("Wizard_Back")).clicked() {
+                action = WizardAction::Back;
+            }
+            if widgets::button_enabled(ui, !busy, None, &t("Common_Cancel")).clicked() {
+                action = WizardAction::Cancel;
+            }
+            if busy {
+                widgets::indeterminate_bar(ui, 80.0, 4.0);
+            }
+        });
+    });
+    action
+}
+
+/// One line of a summary: label, value.
+pub fn summary(ui: &mut Ui, lines: &[(String, String)]) {
+    let p = Palette::of(ui.ctx());
+    widgets::card_frame(p).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        egui::Grid::new(ui.scope_id().with("summary"))
+            .num_columns(2)
+            .spacing([16.0, 6.0])
+            .show(ui, |ui| {
+                for (label, value) in lines {
+                    ui.label(RichText::new(label).color(p.muted));
+                    ui.add(egui::Label::new(value).wrap());
+                    ui.end_row();
+                }
+            });
+    });
+}
+
+/// The settings of a transfer format: text boxes, check boxes and
+/// drop-downs, generated from what the format declares.
+pub fn format_settings(
+    ui: &mut Ui,
+    id: egui::Id,
+    options: &mut gogosql_abstractions::FormatOptions,
+) {
+    use gogosql_abstractions::FormatSettingKind;
+    if options.settings.is_empty() {
+        return;
+    }
+    egui::Grid::new(id)
+        .num_columns(2)
+        .spacing([16.0, 8.0])
+        .show(ui, |ui| {
+            for (index, setting) in options.settings.iter_mut().enumerate() {
+                ui.label(t(setting.display_name_key));
+                ui.vertical(|ui| {
+                    match setting.kind {
+                        FormatSettingKind::Text => {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut setting.value).desired_width(260.0),
+                            );
+                        }
+                        FormatSettingKind::Boolean => {
+                            let mut on = setting.value.eq_ignore_ascii_case("true");
+                            if ui.checkbox(&mut on, "").changed() {
+                                setting.value = if on { "True".into() } else { "False".into() };
+                            }
+                        }
+                        FormatSettingKind::Choice => {
+                            let allowed: Vec<String> = setting
+                                .allowed_values
+                                .iter()
+                                .map(|s| s.to_string())
+                                .collect();
+                            widgets::combo(
+                                ui,
+                                id.with(index),
+                                &t(setting.display_name_key),
+                                &mut setting.value,
+                                &allowed,
+                                240.0,
+                                |v| v.clone(),
+                            );
+                        }
+                    }
+                    if let Some(hint) = setting.description_key {
+                        widgets::hint(ui, t(hint));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_steps_are_jumped_and_not_counted() {
+        let skipped = |i: usize| i == 1;
+        let mut nav = WizardNav::new(4);
+        assert_eq!(nav.next_index(skipped), Some(2));
+        nav.current = 2;
+        assert_eq!(nav.previous_index(skipped), Some(0));
+        assert_eq!(nav.step_number(skipped), 2);
+        assert_eq!(nav.step_count(skipped), 3);
+        nav.current = 3;
+        assert!(nav.is_last(skipped));
+    }
+
+    #[test]
+    fn the_first_step_has_no_previous() {
+        let nav = WizardNav::new(3);
+        assert_eq!(nav.previous_index(|_| false), None);
+        assert!(!nav.is_last(|_| false));
+    }
+}

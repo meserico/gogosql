@@ -1,0 +1,283 @@
+//! The non-grid outcomes of a statement: rows affected, a schema change, the engine's messages, and an error card
+//! that links back to where the statement is in the editor.
+
+use crate::i18n::{format_elapsed, t, tf, tf_strings};
+use crate::icons;
+use crate::theme::{self, Palette};
+use crate::widgets;
+use egui::{Color32, RichText, Ui};
+use gogosql_abstractions::{ErrorDetail, StatementInfo};
+
+/// What a card asks of its document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardEvent {
+    /// Select this byte range of the editor (the failing statement, or the error position).
+    GoTo { start: usize, end: usize },
+}
+
+fn card(ui: &mut Ui, accent: Color32, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+    let p = Palette::of(ui.ctx());
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    widgets::card_frame(p)
+                        .inner_margin(egui::Margin::same(16))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width().min(820.0));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon).size(22.0).color(accent));
+                                ui.label(
+                                    RichText::new(title)
+                                        .size(16.0)
+                                        .family(theme::semibold_family()),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            add(ui);
+                        });
+                });
+        });
+}
+
+fn statement_preview(ui: &mut Ui, statement: &StatementInfo) {
+    let p = Palette::of(ui.ctx());
+    let text: String = statement.text.chars().take(600).collect();
+    egui::Frame::new()
+        .fill(p.surface_alt)
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(
+                egui::Label::new(RichText::new(text).monospace().size(12.0).color(p.muted)).wrap(),
+            );
+        });
+}
+
+pub fn affected_rows(
+    ui: &mut Ui,
+    statement: &StatementInfo,
+    elapsed: std::time::Duration,
+    affected: i64,
+) {
+    let p = Palette::of(ui.ctx());
+    let title = if affected >= 0 {
+        tf("Results_AffectedRows", &[&affected])
+    } else {
+        t("Results_SchemaChanged")
+    };
+    card(ui, p.success, icons::SUCCESS, &title, |ui| {
+        ui.label(
+            RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
+                .color(p.muted)
+                .size(12.0),
+        );
+        ui.add_space(6.0);
+        statement_preview(ui, statement);
+    });
+}
+
+pub fn schema_change(ui: &mut Ui, statement: &StatementInfo, elapsed: std::time::Duration) {
+    let p = Palette::of(ui.ctx());
+    card(
+        ui,
+        p.success,
+        icons::SUCCESS,
+        &t("Results_SchemaChanged"),
+        |ui| {
+            ui.label(
+                RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
+                    .color(p.muted)
+                    .size(12.0),
+            );
+            ui.label(
+                RichText::new(t("Results_SchemaChangedHint"))
+                    .size(12.0)
+                    .color(p.muted),
+            );
+            ui.add_space(6.0);
+            statement_preview(ui, statement);
+        },
+    );
+}
+
+pub fn messages(
+    ui: &mut Ui,
+    statement: &StatementInfo,
+    elapsed: std::time::Duration,
+    messages: &[String],
+) {
+    let p = Palette::of(ui.ctx());
+    card(ui, p.accent, icons::MESSAGES, &t("Panel_Messages"), |ui| {
+        ui.label(
+            RichText::new(tf("Results_Elapsed", &[&format_elapsed(elapsed)]))
+                .color(p.muted)
+                .size(12.0),
+        );
+        ui.add_space(6.0);
+        for m in messages {
+            ui.add(
+                egui::Label::new(RichText::new(m).monospace().size(12.5))
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+        ui.add_space(6.0);
+        statement_preview(ui, statement);
+    });
+}
+
+/// A result written as text (`/*csv*/`, `/*json*/`…): selectable, with a copy button.
+pub fn text_result(ui: &mut Ui, statement: &StatementInfo, text: &str) {
+    let p = Palette::of(ui.ctx());
+    crate::widgets::toolbar(ui, |ui| {
+        ui.label(
+            RichText::new(statement.text.lines().next().unwrap_or_default())
+                .monospace()
+                .size(12.0)
+                .color(p.muted),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(crate::widgets::IconButton::new(
+                    icons::COPY,
+                    t("Menu_Edit_Copy"),
+                ))
+                .clicked()
+            {
+                ui.ctx().copy_text(text.to_string());
+            }
+        });
+    });
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let mut shown: &str = text;
+            ui.add(
+                egui::TextEdit::multiline(&mut shown)
+                    .code_editor()
+                    .desired_width(f32::INFINITY),
+            );
+        });
+}
+
+/// The localized message of an error, with its remediation hints.
+pub fn error_text(error: &ErrorDetail) -> String {
+    tf_strings(&error.message_key, &error.message_arguments)
+}
+
+pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Option<CardEvent> {
+    let p = Palette::of(ui.ctx());
+    let mut event = None;
+    card(ui, p.danger, icons::ERROR, &t("Results_Failed"), |ui| {
+        ui.add(
+            egui::Label::new(RichText::new(error_text(error)).color(p.foreground))
+                .wrap()
+                .selectable(true),
+        );
+        if let Some(technical) = error.technical_message.as_deref().filter(|m| !m.is_empty())
+            && technical != error_text(error)
+        {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(technical)
+                        .monospace()
+                        .size(12.0)
+                        .color(p.muted),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        }
+        let codes: Vec<String> = [
+            error.code.clone(),
+            error.engine_error_code.clone(),
+            error.sql_state.clone().map(|s| format!("SQLSTATE {s}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !codes.is_empty() {
+            ui.label(RichText::new(codes.join(" · ")).size(11.5).color(p.muted));
+        }
+        for key in &error.remediation_keys {
+            ui.label(
+                RichText::new(format!("{}  {}", icons::INFO, t(key)))
+                    .size(12.5)
+                    .color(p.accent),
+            );
+        }
+        ui.add_space(8.0);
+        statement_preview(ui, statement);
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let line = statement.start_line;
+            if widgets::button(
+                ui,
+                Some(icons::LINK),
+                &tf("Results_GoToStatement", &[&line]),
+            )
+            .clicked()
+            {
+                event = Some(go_to(statement, error.statement_offset));
+            }
+            if widgets::button(ui, Some(icons::COPY), &t("Common_CopyDiagnostics")).clicked() {
+                let mut text = error_text(error);
+                if let Some(technical) = &error.technical_message {
+                    text.push_str(&format!("\n{technical}"));
+                }
+                text.push_str(&format!("\n{}\n{}", error.correlation_id.0, statement.text));
+                ui.ctx().copy_text(text);
+            }
+        });
+    });
+    event
+}
+
+/// Where "Go to statement" leads. The data layer already made the engine's position absolute in
+/// the buffer (a byte offset, like the statement's own): it is used as is, kept inside the
+/// statement, and shown as a caret; without one the whole statement is selected.
+pub fn go_to(statement: &StatementInfo, offset: Option<usize>) -> CardEvent {
+    let start = statement.start_offset;
+    let end = start + statement.length;
+    match offset {
+        Some(offset) => {
+            let at = offset.clamp(start, end);
+            CardEvent::GoTo { start: at, end: at }
+        }
+        None => CardEvent::GoTo { start, end },
+    }
+}
+
+#[cfg(test)]
+mod go_to_tests {
+    use super::*;
+
+    #[test]
+    fn the_engine_position_is_already_absolute() {
+        let statement = StatementInfo {
+            index: 1,
+            text: "SELEC 1".into(),
+            start_offset: 10,
+            length: 7,
+            start_line: 2,
+            kind: Default::default(),
+        };
+        assert_eq!(
+            go_to(&statement, Some(14)),
+            CardEvent::GoTo { start: 14, end: 14 }
+        );
+        assert_eq!(
+            go_to(&statement, Some(400)),
+            CardEvent::GoTo { start: 17, end: 17 }
+        );
+        assert_eq!(
+            go_to(&statement, None),
+            CardEvent::GoTo { start: 10, end: 17 }
+        );
+    }
+}

@@ -1,0 +1,56 @@
+//! Turns PostgreSQL failures into actionable messages.
+//! The engine reports a precise position inside the failing statement, which the driver already
+//! turned into a zero-based offset so the editor can highlight it.
+//!
+//! Chain of Responsibility: the engine's link ([`translator`]) stamps `GGS-PG-0001` and the
+//! remediation below, ahead of the generic database translator.
+
+use gogosql_abstractions::ExceptionTranslator;
+use gogosql_data::diagnostics::DbExceptionTranslator;
+use std::sync::Arc;
+
+/// The engine's link of the error-translation chain.
+pub fn translator() -> Arc<dyn ExceptionTranslator> {
+    Arc::new(DbExceptionTranslator::engine("GGS-PG-0001", remediation))
+}
+
+/// What to suggest for a SQLSTATE (PostgreSQL reports its SQLSTATE as its own code as well).
+pub fn remediation(sql_state: Option<&str>, _engine_code: Option<&str>) -> Vec<&'static str> {
+    match sql_state.unwrap_or_default() {
+        "42P01" => vec!["Remediation_CheckObjectName"],
+        "42703" => vec!["Remediation_CheckColumnName"],
+        "28P01" | "28000" => vec!["Remediation_CheckCredentials"],
+        "3D000" => vec!["Remediation_CheckDatabaseName"],
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::{CorrelationId, GgsError};
+
+    #[test]
+    fn a_missing_table_points_at_the_name() {
+        let error = GgsError::Database {
+            message: "relation \"nope\" does not exist".into(),
+            sql_state: Some("42P01".into()),
+            engine_code: Some("42P01".into()),
+            position: Some(14),
+        };
+        let detail = translator()
+            .try_translate(&error, CorrelationId::new())
+            .unwrap();
+        assert_eq!(detail.message_key, "Error_DatabaseFailure");
+        assert_eq!(detail.code.as_deref(), Some("GGS-PG-0001"));
+        assert_eq!(detail.statement_offset, Some(14));
+        assert_eq!(detail.sql_state.as_deref(), Some("42P01"));
+        assert_eq!(detail.remediation_keys, vec!["Remediation_CheckObjectName"]);
+        assert_eq!(translator().order(), 10);
+        assert!(
+            translator()
+                .try_translate(&GgsError::other("x"), CorrelationId::new())
+                .is_none()
+        );
+    }
+}

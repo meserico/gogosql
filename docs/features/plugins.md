@@ -1,0 +1,69 @@
+# Plugins
+
+Plugins add commands, export formats and tool panels to GoGoSql. Each plugin is a WebAssembly
+module that runs in a sandbox: it has no access to files, network, clock, environment or other
+programs, and it can use only the abilities its manifest declares and you accept. To write one,
+see [the plugin API](../development/plugin-api.md).
+
+## Installing and managing plugins
+
+- **Where:** Preferences ▸ Plugins
+- **How:**
+  - **Install from file…** picks a `.wasm` file. GoGoSql checks the plugin before copying it into
+    your profile. A new or updated plugin starts **disabled**.
+  - Each plugin shows its id, version, author, description and the **permissions it asks for**.
+  - **Enabled** turns it on: its commands appear in the **Plugins** menu of the title bar and in
+    the command palette.
+  - **Remove** deletes it.
+
+| Permission | The plugin may |
+|---|---|
+| `grid.read` | read the results grid in front of the active SQL editor |
+| `editor.read` | read the text and the selection of the active SQL editor |
+| `editor.write` | insert text at the caret or over the selection |
+| `query` | run SQL on the active connection, once you allow it for that connection |
+| `commands` | add entries to the Plugins menu and the command palette |
+| `export` | add export formats |
+| `ui` | show dialogs and panels, drawn by GoGoSql |
+
+## Export formats from plugins
+
+A plugin with the `export` permission adds formats to the **export wizard**, listed as
+"Format (Plugin name)", with the settings the format declares. The same formats can be run from
+the **Plugins** menu: the settings dialog comes first, then the file to write, then the export
+runs in the background.
+
+- **Largest export file** (in the plugin's entry): the most one export may write, in MiB; `0`
+  means no limit. An export that goes past it stops with an error.
+- A plugin built for streaming receives every row in batches, with no row limit; an older-style
+  plugin receives at most 100 000 rows.
+
+## Dialogs and panels
+
+A plugin with the `ui` permission shows forms drawn with GoGoSql's own widgets: labels, text
+fields, check boxes, choices, tables and buttons. A dialog is a window that closes when you press
+a button. A **panel** is a document tab, which you can dock anywhere like any other tab; it stays
+open and the plugin updates it in place, so it works as a small tool view.
+
+## Letting a plugin query a connection
+
+The first time a plugin with the `query` permission runs on a connection, GoGoSql asks
+**Allow** or **Refuse**. On a connection in the **Production** environment you must also tick an
+explicit acknowledgement. The answer is remembered for that plugin and connection;
+**Connections it may query** in the plugin's entry lists them, and **Revoke** asks again next time.
+
+Queries from a plugin run with the connection's own rights, and the app's safety confirmations do
+not apply to them: allow only plugins you trust, on connections where that is acceptable.
+
+## Limits
+
+Every run starts fresh, on a background thread, so the interface never waits for a plugin.
+
+- **Work:** about two billion instructions; an endless loop stops with an error.
+- **Time:** 10 seconds of running time. Waiting for a query or for you to answer a dialog does
+  not count.
+- **Memory:** 64 MiB.
+- **Output:** 32 MiB of inserted text or export output per call.
+- **Notifications:** at most 10 per run.
+- **Dialogs:** tables show at most 1 000 rows.
+- **Exports:** one table per file. Query results come back with every value as text.

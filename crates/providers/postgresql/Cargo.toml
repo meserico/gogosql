@@ -1,0 +1,19 @@
+[package]
+name = "gogosql-provider-postgresql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+postgres = "0.19"
+postgres-native-tls = "0.5"
+native-tls = "0.2"
+bytes = "1"

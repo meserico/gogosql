@@ -1,0 +1,1412 @@
+//! Printing the ER diagram. egui cannot print, so the diagram is written as a vector PDF (drawn
+//! from the same layout as the SVG export: boxes, columns, keys and relation curves, with the
+//! PDF's built-in fonts when the text is Latin-1, else with fonts embedded by `pdf_font`) on the
+//! paper chosen, fitted to one page or tiled over several, and the file is handed to the system: `lp`/`lpr` on Linux and macOS
+//! (the PDF viewer when neither is there), the shell's "print" verb on Windows.
+
+use super::er_diagram::{ErTable, HEADER, ROW, Relation};
+use super::pdf_font::{PdfFonts, TextStyle};
+use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
+use crate::i18n::{t, tf};
+use crate::state::AppState;
+use crate::theme::PRINT as P;
+use crate::widgets;
+use egui::{Pos2, Rect, pos2, vec2};
+use gogosql_abstractions::{Notification, NotificationSeverity};
+use std::fmt::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Diagram pixels to PDF points at 100% (96 dpi to 72).
+const PX_TO_PT: f32 = 0.75;
+const MARGIN_PT: f32 = 28.0;
+const DIAGRAM_MARGIN: f32 = 24.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Paper {
+    A4,
+    A3,
+    Letter,
+    Legal,
+}
+
+impl Paper {
+    pub const ALL: [Paper; 4] = [Paper::A4, Paper::A3, Paper::Letter, Paper::Legal];
+
+    /// Portrait width and height in points.
+    pub fn size(self) -> (f32, f32) {
+        match self {
+            Paper::A4 => (595.28, 841.89),
+            Paper::A3 => (841.89, 1190.55),
+            Paper::Letter => (612.0, 792.0),
+            Paper::Legal => (612.0, 1008.0),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Paper::A4 => "A4",
+            Paper::A3 => "A3",
+            Paper::Letter => "Letter",
+            Paper::Legal => "Legal",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Orientation {
+    /// Landscape when the diagram is wider than tall.
+    Auto,
+    Portrait,
+    Landscape,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PageFit {
+    /// The whole diagram on one page, shrunk when needed (never enlarged).
+    FitToPage,
+    /// At this zoom (percent), over as many pages as it takes.
+    Tile { percent: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrintSettings {
+    pub paper: Paper,
+    pub orientation: Orientation,
+    pub fit: PageFit,
+}
+
+impl Default for PrintSettings {
+    fn default() -> Self {
+        Self {
+            paper: Paper::A4,
+            orientation: Orientation::Auto,
+            fit: PageFit::FitToPage,
+        }
+    }
+}
+
+/// How the diagram goes onto paper.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PagePlan {
+    pub page_width: f32,
+    pub page_height: f32,
+    /// Points per diagram pixel.
+    pub scale: f32,
+    pub columns: usize,
+    pub rows: usize,
+}
+
+impl PagePlan {
+    pub fn pages(&self) -> usize {
+        self.columns * self.rows
+    }
+
+    fn printable(&self) -> (f32, f32) {
+        (
+            self.page_width - 2.0 * MARGIN_PT,
+            self.page_height - 2.0 * MARGIN_PT,
+        )
+    }
+
+    /// The diagram offset (in diagram pixels) shown at the top-left of each page, row by row.
+    pub fn tiles(&self) -> Vec<(f32, f32)> {
+        let (pw, ph) = self.printable();
+        let (tw, th) = (pw / self.scale, ph / self.scale);
+        (0..self.rows)
+            .flat_map(|r| (0..self.columns).map(move |c| (c as f32 * tw, r as f32 * th)))
+            .collect()
+    }
+}
+
+/// Lays a diagram of `width` × `height` pixels onto pages.
+pub fn plan_pages(width: f32, height: f32, settings: &PrintSettings) -> PagePlan {
+    let (w, h) = (width.max(1.0), height.max(1.0));
+    let (short, long) = settings.paper.size();
+    let landscape = match settings.orientation {
+        Orientation::Auto => w > h,
+        Orientation::Portrait => false,
+        Orientation::Landscape => true,
+    };
+    let (page_width, page_height) = if landscape {
+        (long, short)
+    } else {
+        (short, long)
+    };
+    let (pw, ph) = (page_width - 2.0 * MARGIN_PT, page_height - 2.0 * MARGIN_PT);
+    match settings.fit {
+        PageFit::FitToPage => PagePlan {
+            page_width,
+            page_height,
+            scale: (pw / w).min(ph / h).min(PX_TO_PT),
+            columns: 1,
+            rows: 1,
+        },
+        PageFit::Tile { percent } => {
+            let scale = PX_TO_PT * percent.clamp(10, 400) as f32 / 100.0;
+            // A sliver under a thousandth of a page is rounding, not a page.
+            let count = |content: f32, page: f32| ((content * scale / page) - 1e-3).ceil().max(1.0);
+            PagePlan {
+                page_width,
+                page_height,
+                scale,
+                columns: count(w, pw) as usize,
+                rows: count(h, ph) as usize,
+            }
+        }
+    }
+}
+
+// ---- drawing ------------------------------------------------------------------------------
+
+/// The diagram's extent with its margin, in diagram pixels.
+pub fn diagram_bounds(tables: &[ErTable]) -> Rect {
+    if tables.is_empty() {
+        return Rect::from_min_size(Pos2::ZERO, vec2(2.0 * DIAGRAM_MARGIN, 2.0 * DIAGRAM_MARGIN));
+    }
+    let b = super::canvas::bounds(tables.iter().map(|t| t.rect()));
+    Rect::from_min_max(
+        b.min - vec2(DIAGRAM_MARGIN, DIAGRAM_MARGIN),
+        b.max + vec2(DIAGRAM_MARGIN + 40.0, DIAGRAM_MARGIN),
+    )
+}
+
+fn rgb(c: egui::Color32) -> String {
+    crate::theme::pdf(c)
+}
+
+/// Text as a PDF string in WinAnsi: Latin-1 passes, anything else becomes `?`.
+fn pdf_string(text: &str) -> String {
+    let mut out = String::from("(");
+    for c in text.chars() {
+        match c {
+            '(' | ')' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            ' '..='~' => out.push(c),
+            '\u{a0}'..='\u{ff}' => {
+                let _ = write!(out, "\\{:03o}", c as u32);
+            }
+            _ => out.push('?'),
+        }
+    }
+    out.push(')');
+    out
+}
+
+fn rounded_rect(out: &mut String, r: Rect, radius: f32) {
+    let k = radius * 0.5523;
+    let (x0, y0, x1, y1) = (r.left(), r.top(), r.right(), r.bottom());
+    let _ = write!(
+        out,
+        "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+         {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+         {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c \
+         {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h ",
+        x0 + radius,
+        y0,
+        x1 - radius,
+        y0,
+        x1 - radius + k,
+        y0,
+        x1,
+        y0 + radius - k,
+        x1,
+        y0 + radius,
+        x1,
+        y1 - radius,
+        x1,
+        y1 - radius + k,
+        x1 - radius + k,
+        y1,
+        x1 - radius,
+        y1,
+        x0 + radius,
+        y1,
+        x0 + radius - k,
+        y1,
+        x0,
+        y1 - radius + k,
+        x0,
+        y1 - radius,
+        x0,
+        y0 + radius,
+        x0,
+        y0 + radius - k,
+        x0 + radius - k,
+        y0,
+        x0 + radius,
+        y0
+    );
+}
+
+/// Text whose vertical middle is at `y` (the y axis points down; the text matrix flips the
+/// glyphs back upright). `font`: F1 Helvetica, F2 Helvetica-Bold, F3 Courier. With embedded
+/// fonts (text beyond Latin-1), every text is set in them, in the matching style.
+#[allow(clippy::too_many_arguments)]
+fn text_at(
+    out: &mut String,
+    unicode: &mut Option<PdfFonts>,
+    x: f32,
+    y: f32,
+    font: &str,
+    size: f32,
+    color: egui::Color32,
+    text: &str,
+) {
+    if let Some(fonts) = unicode.as_mut() {
+        let style = match font {
+            "F2" => TextStyle::Bold,
+            "F3" => TextStyle::Mono,
+            _ => TextStyle::Regular,
+        };
+        let _ = writeln!(
+            out,
+            "BT {} rg 1 0 0 -1 {x:.2} {:.2} Tm {}ET",
+            rgb(color),
+            y + size * 0.35,
+            fonts.show(text, size, style, &rgb(color))
+        );
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "BT /{font} {size} Tf {} rg 1 0 0 -1 {x:.2} {:.2} Tm {} Tj ET",
+        rgb(color),
+        y + size * 0.35,
+        pdf_string(text)
+    );
+}
+
+/// The curve of one column pair, as in the SVG export.
+fn curve(from: &ErTable, to: &ErTable, same: bool, pair: &(String, String)) -> [Pos2; 4] {
+    let (fr, tr) = (from.rect(), to.rect());
+    let y_from = from
+        .row_y(&pair.0)
+        .unwrap_or(from.position.y + HEADER / 2.0);
+    let y_to = to.row_y(&pair.1).unwrap_or(to.position.y + HEADER / 2.0);
+    let (start, sd, end, ed, reach) = if same {
+        (
+            pos2(fr.right(), y_from),
+            1.0,
+            pos2(fr.right(), y_to),
+            1.0,
+            40.0,
+        )
+    } else {
+        let overlap = fr.left() < tr.right() && tr.left() < fr.right();
+        let (start, sd, end, ed) = if overlap {
+            (pos2(fr.right(), y_from), 1.0, pos2(tr.right(), y_to), 1.0)
+        } else if tr.center().x >= fr.center().x {
+            (pos2(fr.right(), y_from), 1.0, pos2(tr.left(), y_to), -1.0)
+        } else {
+            (pos2(fr.left(), y_from), -1.0, pos2(tr.right(), y_to), 1.0)
+        };
+        let reach = if overlap {
+            36.0 + (y_to - y_from).abs() * 0.08
+        } else {
+            ((end.x - start.x).abs() * 0.5).max(30.0)
+        };
+        (start, sd, end, ed, reach)
+    };
+    [
+        start,
+        pos2(start.x + reach * sd, start.y),
+        pos2(end.x + reach * ed, end.y),
+        end,
+    ]
+}
+
+/// A table's title, with its schema when asked.
+fn table_title(table: &ErTable, show_schema: bool) -> String {
+    match &table.definition.schema_name {
+        Some(schema) if show_schema => format!("{schema}.{}", table.definition.name),
+        _ => table.definition.name.clone(),
+    }
+}
+
+fn type_text(column: &gogosql_abstractions::ColumnDefinition) -> String {
+    if column.is_nullable {
+        column.type_name.to_lowercase()
+    } else {
+        format!("{} *", column.type_name.to_lowercase())
+    }
+}
+
+/// Whether some text of the diagram is beyond Latin-1 (WinAnsi), needing an embedded font.
+fn needs_unicode_font(tables: &[ErTable], show_schema: bool) -> bool {
+    let wide = |s: &str| s.chars().any(|c| c as u32 > 0xff);
+    tables.iter().any(|t| {
+        wide(&table_title(t, show_schema))
+            || t.definition
+                .columns
+                .iter()
+                .any(|c| wide(&c.name) || wide(&c.type_name))
+    })
+}
+
+/// The fonts for a diagram with text beyond Latin-1; `None` when the PDF's own fonts do.
+pub fn diagram_fonts(tables: &[ErTable], show_schema: bool) -> Option<PdfFonts> {
+    if !needs_unicode_font(tables, show_schema) {
+        return None;
+    }
+    let mut texts = vec!["PKFK".to_string()];
+    let mut types = Vec::new();
+    for t in tables {
+        texts.push(table_title(t, show_schema));
+        for c in &t.definition.columns {
+            texts.push(c.name.clone());
+            types.push(type_text(c));
+        }
+    }
+    PdfFonts::for_texts(&texts, &types)
+}
+
+/// The drawing operators of the whole diagram, in diagram pixels (y down).
+fn diagram_ops(
+    tables: &[ErTable],
+    relations: &[Relation],
+    show_schema: bool,
+    unicode: &mut Option<PdfFonts>,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{} RG 1.4 w", rgb(P.accent));
+    for relation in relations {
+        let (from, to) = (&tables[relation.from], &tables[relation.to]);
+        for pair in &relation.pairs {
+            let [a, b, c, d] = curve(from, to, relation.from == relation.to, pair);
+            let _ = writeln!(
+                out,
+                "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c S",
+                a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y
+            );
+        }
+    }
+    let _ = writeln!(out, "0.8 w");
+    for table in tables {
+        let r = table.rect();
+        let _ = write!(out, "{} rg {} RG ", rgb(P.card), rgb(P.border));
+        rounded_rect(&mut out, r, 6.0);
+        let _ = writeln!(out, "B");
+        let _ = writeln!(
+            out,
+            "{} rg {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c {:.2} {:.2} l \
+             {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c h f",
+            rgb(P.header),
+            r.left(),
+            r.top() + HEADER,
+            r.left(),
+            r.top() + 6.0,
+            r.left(),
+            r.top() + 2.7,
+            r.left() + 2.7,
+            r.top(),
+            r.left() + 6.0,
+            r.top(),
+            r.right() - 6.0,
+            r.top(),
+            r.right() - 2.7,
+            r.top(),
+            r.right(),
+            r.top() + 2.7,
+            r.right(),
+            r.top() + 6.0,
+        );
+        let _ = writeln!(
+            out,
+            "{:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l h f",
+            r.right(),
+            r.top() + 6.0,
+            r.right(),
+            r.top() + HEADER,
+            r.left(),
+            r.top() + HEADER
+        );
+        let title = table_title(table, show_schema);
+        text_at(
+            &mut out,
+            unicode,
+            r.left() + 10.0,
+            r.top() + HEADER / 2.0,
+            "F2",
+            13.0,
+            P.text,
+            &title,
+        );
+        for (i, column) in table.definition.columns.iter().enumerate() {
+            let y = r.top() + HEADER + (i as f32 + 0.5) * ROW;
+            let is_fk = table
+                .definition
+                .foreign_keys
+                .iter()
+                .flat_map(|f| f.columns.iter())
+                .any(|c| c.eq_ignore_ascii_case(&column.name));
+            if column.is_primary_key {
+                text_at(
+                    &mut out,
+                    unicode,
+                    r.left() + 4.0,
+                    y,
+                    "F2",
+                    8.0,
+                    P.primary_key,
+                    "PK",
+                );
+            } else if is_fk {
+                text_at(
+                    &mut out,
+                    unicode,
+                    r.left() + 4.0,
+                    y,
+                    "F2",
+                    8.0,
+                    P.foreign_key,
+                    "FK",
+                );
+            }
+            let (font, color) = (
+                if column.is_primary_key { "F2" } else { "F1" },
+                if column.is_nullable { P.muted } else { P.text },
+            );
+            text_at(
+                &mut out,
+                unicode,
+                r.left() + 22.0,
+                y,
+                font,
+                12.0,
+                color,
+                &column.name,
+            );
+            let type_text = type_text(column);
+            // Courier is 0.6 em a glyph, so the right edge is exact.
+            let width = match unicode.as_ref() {
+                Some(f) => f.width(&type_text, 10.0, TextStyle::Mono),
+                None => type_text.chars().count() as f32 * 10.0 * 0.6,
+            };
+            text_at(
+                &mut out,
+                unicode,
+                r.right() - 8.0 - width,
+                y,
+                "F3",
+                10.0,
+                P.muted,
+                &type_text,
+            );
+        }
+    }
+    out
+}
+
+/// A PDF of the pages' content streams, all of one size, with the three base fonts and, when
+/// given, the embedded ones (F4 on).
+pub fn pdf_document(
+    pages: &[String],
+    width: f32,
+    height: f32,
+    unicode: Option<&PdfFonts>,
+) -> Vec<u8> {
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    let first_page = 6;
+    let first_font = first_page + 2 * pages.len();
+    let kids: Vec<String> = (0..pages.len())
+        .map(|i| format!("{} 0 R", first_page + 2 * i))
+        .collect();
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    objects.push(
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            pages.len()
+        )
+        .into_bytes(),
+    );
+    for font in ["Helvetica", "Helvetica-Bold", "Courier"] {
+        objects.push(
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /{font} /Encoding /WinAnsiEncoding >>"
+            )
+            .into_bytes(),
+        );
+    }
+    let embedded = unicode.map(PdfFonts::embedded).unwrap_or_default();
+    let mut font_objects = Vec::new();
+    let mut resources = String::new();
+    for (name, font) in &embedded {
+        let (names, objs) = font.pdf_objects(name, first_font + font_objects.len());
+        for (name, number) in names {
+            let _ = write!(resources, " /{name} {number} 0 R");
+        }
+        font_objects.extend(objs);
+    }
+    for (i, content) in pages.iter().enumerate() {
+        objects.push(
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.2} {height:.2}] \
+                 /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R{resources} >> >> /Contents {} 0 R >>",
+                first_page + 2 * i + 1
+            )
+            .into_bytes(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len() + 1
+            )
+            .into_bytes(),
+        );
+    }
+    objects.extend(font_objects);
+    let mut out = b"%PDF-1.4\n".to_vec();
+    out.extend_from_slice(b"%\xe2\xe3\xcf\xd3\n");
+    let mut offsets = Vec::new();
+    for (i, object) in objects.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(object);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    let mut tail = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for offset in offsets {
+        let _ = writeln!(tail, "{offset:010} 00000 n ");
+    }
+    let _ = write!(
+        tail,
+        "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+        objects.len() + 1
+    );
+    out.extend_from_slice(tail.as_bytes());
+    out
+}
+
+/// The diagram as a PDF laid out by `settings`.
+pub fn to_pdf(
+    tables: &[ErTable],
+    relations: &[Relation],
+    show_schema: bool,
+    settings: &PrintSettings,
+) -> Vec<u8> {
+    let bounds = diagram_bounds(tables);
+    let plan = plan_pages(bounds.width(), bounds.height(), settings);
+    let mut unicode = diagram_fonts(tables, show_schema);
+    let ops = diagram_ops(tables, relations, show_schema, &mut unicode);
+    let (pw, ph) = plan.printable();
+    let pages: Vec<String> = plan
+        .tiles()
+        .into_iter()
+        .map(|(ox, oy)| {
+            let s = plan.scale;
+            let (tx, ty) = (bounds.min.x + ox, bounds.min.y + oy);
+            format!(
+                "q {MARGIN_PT:.2} {MARGIN_PT:.2} {pw:.2} {ph:.2} re W n\n\
+                 {s:.5} 0 0 {:.5} {:.3} {:.3} cm\n{ops}Q",
+                -s,
+                MARGIN_PT - tx * s,
+                plan.page_height - MARGIN_PT + ty * s
+            )
+        })
+        .collect();
+    pdf_document(&pages, plan.page_width, plan.page_height, unicode.as_ref())
+}
+
+// ---- printing -----------------------------------------------------------------------------
+
+/// What happened to a print request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintRoute {
+    /// Queued on the default printer through this command.
+    Spooled(&'static str),
+    /// No spooler: the PDF was opened in the viewer, to print from there.
+    Opened,
+}
+
+/// The printers `lpstat -a` lists (`<name> accepting requests since …`).
+pub fn parse_lpstat(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The printers `Get-Printer | Select-Object -ExpandProperty Name` lists, one a line.
+pub fn parse_printer_names(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The installed printers (empty when they cannot be listed).
+pub fn list_printers() -> Vec<String> {
+    #[cfg(windows)]
+    let output = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Get-Printer | Select-Object -ExpandProperty Name",
+        ])
+        .output();
+    #[cfg(not(windows))]
+    let output = std::process::Command::new("lpstat").arg("-a").output();
+    match output {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            if cfg!(windows) {
+                parse_printer_names(&text)
+            } else {
+                parse_lpstat(&text)
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The arguments of `lp` (or `lpr`) for a printer (`None`: the default one) and copies.
+pub fn spooler_args(spooler: &str, printer: Option<&str>, copies: u32, path: &Path) -> Vec<String> {
+    let mut args = Vec::new();
+    let copies = copies.max(1);
+    if spooler == "lp" {
+        if let Some(p) = printer {
+            args.extend(["-d".to_string(), p.to_string()]);
+        }
+        args.extend(["-n".to_string(), copies.to_string()]);
+    } else {
+        if let Some(p) = printer {
+            args.push(format!("-P{p}"));
+        }
+        args.push(format!("-#{copies}"));
+    }
+    args.push(path.display().to_string());
+    args
+}
+
+/// Temporary PDFs a viewer or the Windows shell still reads; deleted on exit.
+static TEMP_FILES: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
+
+/// SumatraPDF's command line printing `copies` copies of `path` to `printer` (`None`: the
+/// default one), silently.
+pub fn sumatra_args(printer: Option<&str>, copies: u32, path: &Path) -> Vec<String> {
+    let mut args = match printer {
+        Some(p) => vec!["-print-to".to_string(), p.to_string()],
+        None => vec!["-print-to-default".to_string()],
+    };
+    args.extend([
+        "-print-settings".to_string(),
+        format!("{}x", copies.max(1)),
+        "-silent".to_string(),
+        path.display().to_string(),
+    ]);
+    args
+}
+
+/// SumatraPDF's executable: on the PATH or where its installer puts it.
+#[cfg(windows)]
+fn sumatra_exe() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join("SumatraPDF.exe"))
+                .collect()
+        })
+        .unwrap_or_default();
+    for var in ["LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = std::env::var_os(var) {
+            candidates.push(PathBuf::from(dir).join("SumatraPDF").join("SumatraPDF.exe"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Deletes the temporary PDFs that could not be deleted when printed (call on exit).
+pub fn delete_temp_files() {
+    for path in TEMP_FILES.lock().drain(..) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Sends a PDF file to the system's printing: to `printer` (`None`: the default), `copies`
+/// times. A file the spooler has queued is deleted at once (the spooler keeps its own copy);
+/// one handed to a viewer or the shell is deleted on exit.
+pub fn print_file(path: &Path, printer: Option<&str>, copies: u32) -> Result<PrintRoute, String> {
+    let route = print_file_inner(path, printer, copies);
+    match &route {
+        Ok(PrintRoute::Spooled(by)) if *by != "ShellExecute print" => {
+            let _ = std::fs::remove_file(path);
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+        }
+        _ => TEMP_FILES.lock().push(path.to_path_buf()),
+    }
+    route
+}
+
+fn print_file_inner(path: &Path, printer: Option<&str>, copies: u32) -> Result<PrintRoute, String> {
+    #[cfg(windows)]
+    {
+        // SumatraPDF, when installed, prints silently with a real copy count.
+        if let Some(sumatra) = sumatra_exe() {
+            let status = std::process::Command::new(sumatra)
+                .args(sumatra_args(printer, copies, path))
+                .status()
+                .map_err(|e| e.to_string())?;
+            if status.success() {
+                return Ok(PrintRoute::Spooled("SumatraPDF"));
+            }
+        }
+        // Otherwise ShellExecute's "print" / "printto" verb, through PowerShell's Start-Process.
+        let quoted = path.display().to_string().replace('\'', "''");
+        let command = match printer {
+            Some(p) => format!(
+                "Start-Process -FilePath '{quoted}' -Verb PrintTo -ArgumentList '\"{}\"'",
+                p.replace('\'', "''").replace('"', "")
+            ),
+            None => format!("Start-Process -FilePath '{quoted}' -Verb Print"),
+        };
+        for _ in 0..copies.max(1) {
+            let status = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &command])
+                .status()
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err(format!("Start-Process -Verb Print: {status}"));
+            }
+        }
+        Ok(PrintRoute::Spooled("ShellExecute print"))
+    }
+    #[cfg(not(windows))]
+    {
+        for spooler in ["lp", "lpr"] {
+            let args = spooler_args(spooler, printer, copies, path);
+            match std::process::Command::new(spooler).args(&args).output() {
+                Ok(output) if output.status.success() => return Ok(PrintRoute::Spooled(spooler)),
+                Ok(output) => {
+                    let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+                    // `lp` exists but there is no default printer: the viewer can still print.
+                    if spooler == "lpr" || message.is_empty() {
+                        return Err(format!("{spooler}: {message}"));
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(path)
+            .spawn()
+            .map(|_| PrintRoute::Opened)
+            .map_err(|e| e.to_string())
+    }
+}
+
+// ---- the dialog ---------------------------------------------------------------------------
+
+/// Print… (`print`) or Export PDF… (not `print`): the page settings, then the action.
+pub struct PrintPanel {
+    pub print: bool,
+    settings: PrintSettings,
+    percent: u32,
+    save_dialog: Option<PendingDialog>,
+    /// The printers, listed in the background; `None` while listing.
+    printers: Option<Vec<String>>,
+    printers_rx: Option<std::sync::mpsc::Receiver<Vec<String>>>,
+    /// The chosen printer; empty for the default one.
+    printer: String,
+    copies: u32,
+    /// The characters no font found can draw, worked out when the window first shows.
+    missing: Option<Vec<char>>,
+}
+
+impl PrintPanel {
+    pub fn new(print: bool) -> Self {
+        Self {
+            print,
+            settings: PrintSettings::default(),
+            percent: 100,
+            save_dialog: None,
+            printers: None,
+            printers_rx: print.then(|| {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(list_printers());
+                });
+                rx
+            }),
+            printer: String::new(),
+            copies: 1,
+            missing: None,
+        }
+    }
+
+    /// Draws the window; `false` once it is done.
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        state: &AppState,
+        tables: &[ErTable],
+        relations: &[Relation],
+        show_schema: bool,
+        file_stem: &str,
+    ) -> bool {
+        if let Some(dialog) = &self.save_dialog {
+            let Some(answer) = dialog.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return true;
+            };
+            self.save_dialog = None;
+            let Some(path) = answer else {
+                return true;
+            };
+            let pdf = to_pdf(tables, relations, show_schema, &self.settings);
+            match std::fs::write(&path, pdf) {
+                Ok(()) => {
+                    state.notify(
+                        Notification::new("Er_ExportedTitle", NotificationSeverity::Success)
+                            .message("Er_Exported", &[&path.display()])
+                            .dismiss_after(Duration::from_secs(5)),
+                    );
+                }
+                Err(e) => {
+                    state.report(&gogosql_abstractions::GgsError::from(e), "Er_ExportFailed");
+                }
+            }
+            return false;
+        }
+        if let Some(rx) = &self.printers_rx {
+            match rx.try_recv() {
+                Ok(list) => {
+                    self.printers = Some(list);
+                    self.printers_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(_) => self.printers_rx = None,
+            }
+        }
+        let mut open = true;
+        let mut go = false;
+        let title = if self.print {
+            t("Er_Print")
+        } else {
+            t("Er_ExportPdf")
+        };
+        egui::Window::new(title)
+            .id(egui::Id::unique("er_print_panel"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .open(&mut open)
+            .show(ctx, |ui| {
+                egui::Grid::new("er_print_grid")
+                    .num_columns(2)
+                    .spacing(vec2(12.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.label(t("Er_PrintPaper"));
+                        ui.horizontal(|ui| {
+                            for paper in Paper::ALL {
+                                ui.radio_value(&mut self.settings.paper, paper, paper.label());
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("Er_PrintOrientation"));
+                        ui.horizontal(|ui| {
+                            for (o, key) in [
+                                (Orientation::Auto, "Er_PrintAuto"),
+                                (Orientation::Portrait, "Er_PrintPortrait"),
+                                (Orientation::Landscape, "Er_PrintLandscape"),
+                            ] {
+                                ui.radio_value(&mut self.settings.orientation, o, t(key));
+                            }
+                        });
+                        ui.end_row();
+                        ui.label(t("Er_PrintScale"));
+                        ui.vertical(|ui| {
+                            let fit = matches!(self.settings.fit, PageFit::FitToPage);
+                            if ui.radio(fit, t("Er_PrintFit")).clicked() {
+                                self.settings.fit = PageFit::FitToPage;
+                            }
+                            ui.horizontal(|ui| {
+                                let tile = ui.radio(!fit, t("Er_PrintTile"));
+                                if tile.clicked() {
+                                    self.settings.fit = PageFit::Tile {
+                                        percent: self.percent,
+                                    };
+                                }
+                                // Named by the radio for screen readers (they had no name).
+                                let slider = ui
+                                    .add_enabled(
+                                        !fit,
+                                        egui::Slider::new(&mut self.percent, 25..=200).suffix(" %"),
+                                    )
+                                    .labelled_by(tile.id);
+                                if slider.changed() {
+                                    self.settings.fit = PageFit::Tile {
+                                        percent: self.percent,
+                                    };
+                                }
+                            });
+                        });
+                        ui.end_row();
+                        if self.print {
+                            let printer_label = ui.label(t("Er_PrintPrinter"));
+                            let default = t("Er_PrintDefaultPrinter");
+                            egui::ComboBox::from_id_salt("er_print_printer")
+                                .width(240.0)
+                                .selected_text(if self.printer.is_empty() {
+                                    default.clone()
+                                } else {
+                                    self.printer.clone()
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.printer, String::new(), default);
+                                    for p in self.printers.iter().flatten() {
+                                        ui.selectable_value(&mut self.printer, p.clone(), p);
+                                    }
+                                })
+                                .response
+                                .labelled_by(printer_label.id);
+                            ui.end_row();
+                            let copies_label = ui.label(t("Er_PrintCopies"));
+                            ui.add(egui::DragValue::new(&mut self.copies).range(1..=99))
+                                .labelled_by(copies_label.id);
+                            ui.end_row();
+                        }
+                    });
+                let bounds = diagram_bounds(tables);
+                let plan = plan_pages(bounds.width(), bounds.height(), &self.settings);
+                widgets::hint(
+                    ui,
+                    tf(
+                        "Er_PrintPages",
+                        &[
+                            &plan.pages(),
+                            &plan.columns,
+                            &plan.rows,
+                            &((plan.scale / PX_TO_PT * 100.0).round()),
+                        ],
+                    ),
+                );
+                let missing = self.missing.get_or_insert_with(|| {
+                    diagram_fonts(tables, show_schema)
+                        .map(|f| f.missing)
+                        .unwrap_or_default()
+                });
+                if !missing.is_empty() {
+                    let list: String = missing
+                        .iter()
+                        .take(40)
+                        .map(|c| c.to_string())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let more = if missing.len() > 40 { " …" } else { "" };
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(tf(
+                                "Er_PrintMissingGlyphs",
+                                &[&missing.len(), &format!("{list}{more}")],
+                            ))
+                            .color(ui.visuals().warn_fg_color),
+                        )
+                        .wrap(),
+                    );
+                }
+                ui.add_space(6.0);
+                let label = if self.print {
+                    t("Er_PrintGo")
+                } else {
+                    t("Er_ExportPdf")
+                };
+                if widgets::button(ui, Some(crate::icons::EXPORT), &label).clicked() {
+                    go = true;
+                }
+            });
+        if go {
+            if self.print {
+                let pdf = to_pdf(tables, relations, show_schema, &self.settings);
+                let path = print_path(file_stem);
+                let done = std::fs::write(&path, pdf)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| {
+                        let printer = Some(self.printer.as_str()).filter(|p| !p.is_empty());
+                        print_file(&path, printer, self.copies)
+                    });
+                match done {
+                    Ok(PrintRoute::Spooled(by)) => {
+                        state.notify(
+                            Notification::new("Er_PrintedTitle", NotificationSeverity::Success)
+                                .message("Er_Printed", &[&by])
+                                .dismiss_after(Duration::from_secs(5)),
+                        );
+                    }
+                    Ok(PrintRoute::Opened) => {
+                        state.notify(
+                            Notification::new("Er_PrintedTitle", NotificationSeverity::Information)
+                                .message("Er_PrintOpened", &[&path.display()])
+                                .dismiss_after(Duration::from_secs(8)),
+                        );
+                    }
+                    Err(e) => {
+                        state.report(&gogosql_abstractions::GgsError::other(e), "Er_PrintFailed");
+                    }
+                }
+                return false;
+            }
+            self.save_dialog = Some(file_dialogs::save_file(
+                ctx,
+                DialogPurpose::Other("er-pdf".into()),
+                t("Er_ExportPdf"),
+                format!("{file_stem}.pdf"),
+                vec![("PDF".into(), vec!["pdf".into()])],
+            ));
+            return true;
+        }
+        open
+    }
+}
+
+/// Where the PDF sent to the printer is written (deleted once queued, or on exit).
+fn print_path(stem: &str) -> PathBuf {
+    let safe: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    std::env::temp_dir().join(format!("gogosql-er-{safe}.pdf"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings(paper: Paper, orientation: Orientation, fit: PageFit) -> PrintSettings {
+        PrintSettings {
+            paper,
+            orientation,
+            fit,
+        }
+    }
+
+    #[test]
+    fn fit_to_page_uses_one_page_and_only_shrinks() {
+        let plan = plan_pages(
+            4000.0,
+            1000.0,
+            &settings(Paper::A4, Orientation::Auto, PageFit::FitToPage),
+        );
+        assert_eq!(plan.pages(), 1);
+        assert!(
+            plan.page_width > plan.page_height,
+            "auto turns a wide diagram landscape"
+        );
+        assert!((plan.scale - (841.89 - 2.0 * MARGIN_PT) / 4000.0).abs() < 1e-4);
+        let small = plan_pages(
+            100.0,
+            100.0,
+            &settings(Paper::A4, Orientation::Auto, PageFit::FitToPage),
+        );
+        assert_eq!(small.scale, PX_TO_PT);
+        assert!(small.page_height > small.page_width);
+    }
+
+    #[test]
+    fn tiling_counts_the_pages_it_takes() {
+        let s = settings(
+            Paper::A4,
+            Orientation::Portrait,
+            PageFit::Tile { percent: 100 },
+        );
+        let (pw, ph) = (595.28 - 2.0 * MARGIN_PT, 841.89 - 2.0 * MARGIN_PT);
+        // Exactly two pages wide at 100%, a bit more than one page tall.
+        let plan = plan_pages(2.0 * pw / PX_TO_PT, ph / PX_TO_PT + 10.0, &s);
+        assert_eq!((plan.columns, plan.rows), (2, 2));
+        let tiles = plan.tiles();
+        assert_eq!(tiles.len(), 4);
+        assert_eq!(tiles[0], (0.0, 0.0));
+        assert!((tiles[1].0 - pw / PX_TO_PT).abs() < 1e-3 && tiles[1].1 == 0.0);
+        assert!((tiles[2].1 - ph / PX_TO_PT).abs() < 1e-3 && tiles[2].0 == 0.0);
+        let half = plan_pages(
+            2.0 * pw / PX_TO_PT,
+            ph / PX_TO_PT + 10.0,
+            &settings(
+                Paper::A4,
+                Orientation::Portrait,
+                PageFit::Tile { percent: 50 },
+            ),
+        );
+        assert_eq!((half.columns, half.rows), (1, 1));
+    }
+
+    #[test]
+    fn the_pdf_is_well_formed() {
+        let pdf = pdf_document(&["0 0 m 10 10 l S".into(), "".into()], 595.0, 842.0, None);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("/Count 2"));
+        assert!(text.trim_end().ends_with("%%EOF"));
+        // Every xref offset points at its object.
+        let xref = text.find("xref\n").unwrap();
+        let start: usize = text[text.find("startxref\n").unwrap() + 10..]
+            .lines()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(start, pdf.len() - text[xref..].len());
+        for (i, line) in text[xref..].lines().skip(3).take(9).enumerate() {
+            let offset: usize = line[..10].parse().unwrap();
+            assert!(pdf[offset..].starts_with(format!("{} 0 obj", i + 1).as_bytes()));
+        }
+    }
+
+    #[test]
+    fn printers_are_listed_from_lpstat_and_powershell() {
+        let lpstat =
+            "HP_LaserJet accepting requests since Mon 01 Jan\nPDF accepting requests since x\n";
+        assert_eq!(parse_lpstat(lpstat), ["HP_LaserJet", "PDF"]);
+        assert_eq!(
+            parse_printer_names("Microsoft Print to PDF\r\n\r\nOneNote\r\n"),
+            ["Microsoft Print to PDF", "OneNote"]
+        );
+    }
+
+    #[test]
+    fn spooler_arguments_name_the_printer_and_copies() {
+        let p = Path::new("/tmp/x.pdf");
+        assert_eq!(
+            spooler_args("lp", Some("HP"), 2, p),
+            ["-d", "HP", "-n", "2", "/tmp/x.pdf"]
+        );
+        assert_eq!(spooler_args("lp", None, 0, p), ["-n", "1", "/tmp/x.pdf"]);
+        assert_eq!(
+            spooler_args("lpr", Some("HP"), 3, p),
+            ["-PHP", "-#3", "/tmp/x.pdf"]
+        );
+    }
+
+    #[test]
+    fn sumatra_prints_copies_in_one_job() {
+        let p = Path::new("C:/t/x.pdf");
+        assert_eq!(
+            sumatra_args(Some("HP"), 3, p),
+            [
+                "-print-to",
+                "HP",
+                "-print-settings",
+                "3x",
+                "-silent",
+                "C:/t/x.pdf"
+            ]
+        );
+        assert_eq!(
+            sumatra_args(None, 0, p)[..3],
+            ["-print-to-default", "-print-settings", "1x"]
+        );
+    }
+
+    #[test]
+    fn non_latin_text_embeds_a_font_with_a_to_unicode_map() {
+        let table = ErTable {
+            definition: gogosql_abstractions::TableDefinition {
+                name: "заказы".into(),
+                ..Default::default()
+            },
+            position: pos2(0.0, 0.0),
+        };
+        let s = settings(Paper::A4, Orientation::Portrait, PageFit::FitToPage);
+        let pdf = to_pdf(&[table], &[], false, &s);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(
+            text.contains("/F4 "),
+            "the text is set in the embedded font"
+        );
+        assert!(text.contains("/FontFile2"));
+        assert!(text.contains("/ToUnicode"));
+        assert!(text.contains("<0437>"), "з is mapped back to Unicode");
+        assert!(!text.contains("(?"));
+    }
+
+    #[test]
+    fn strings_are_escaped_for_winansi() {
+        assert_eq!(pdf_string("a(b)\\"), "(a\\(b\\)\\\\)");
+        assert_eq!(pdf_string("è€"), "(\\350?)");
+    }
+
+    #[test]
+    fn a_diagram_becomes_tiled_pages() {
+        let table = ErTable {
+            definition: gogosql_abstractions::TableDefinition {
+                name: "orders".into(),
+                ..Default::default()
+            },
+            position: pos2(0.0, 0.0),
+        };
+        let wide = ErTable {
+            position: pos2(3000.0, 0.0),
+            ..table.clone()
+        };
+        let s = settings(
+            Paper::A4,
+            Orientation::Portrait,
+            PageFit::Tile { percent: 100 },
+        );
+        let pdf = to_pdf(&[table, wide], &[], false, &s);
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("(orders) Tj"));
+        assert!(!text.contains("/Count 1 "));
+    }
+
+    fn sample(name: &str, columns: &[(&str, &str, bool)]) -> ErTable {
+        ErTable {
+            definition: gogosql_abstractions::TableDefinition {
+                name: name.into(),
+                columns: columns
+                    .iter()
+                    .map(|(n, ty, pk)| {
+                        let mut c = gogosql_abstractions::ColumnDefinition::new(*n, *ty);
+                        c.is_primary_key = *pk;
+                        c
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            position: pos2(0.0, 0.0),
+        }
+    }
+
+    /// Latin, Cyrillic and CJK diagrams; with `GGS_PDF_OUT` set, written there to be checked
+    /// with pdffonts and pdftotext.
+    #[test]
+    fn diagrams_in_three_scripts_embed_regular_bold_and_monospaced_fonts() {
+        let s = settings(Paper::A4, Orientation::Portrait, PageFit::FitToPage);
+        let cases = [
+            (
+                "latin",
+                sample(
+                    "Bestellung",
+                    &[("id", "integer", true), ("Größe", "varchar(10)", false)],
+                ),
+            ),
+            (
+                "cyrillic",
+                sample(
+                    "заказы",
+                    &[("номер", "integer", true), ("имя", "текст", false)],
+                ),
+            ),
+            (
+                "cjk",
+                sample(
+                    "顧客",
+                    &[("编号", "integer", true), ("名前", "varchar(20)", false)],
+                ),
+            ),
+        ];
+        for (label, table) in cases {
+            let pdf = to_pdf(std::slice::from_ref(&table), &[], false, &s);
+            if let Some(dir) = std::env::var_os("GGS_PDF_OUT") {
+                std::fs::write(PathBuf::from(dir).join(format!("{label}.pdf")), &pdf).unwrap();
+            }
+            let text = String::from_utf8_lossy(&pdf);
+            if label == "latin" {
+                // Latin-1 needs no embedded font.
+                assert!(!text.contains("/F4 "), "{label}");
+                continue;
+            }
+            let fonts = diagram_fonts(&[table], false).expect("a font");
+            assert!(text.contains("/F4 "), "{label}");
+            if label == "cyrillic" {
+                // The bundled Inter and Cascadia cover Cyrillic: nothing is missing, the bold is
+                // a real bold face and the types are set in the monospaced one.
+                assert!(fonts.has_bold() && fonts.has_mono());
+                assert!(text.contains("/F5 ") && text.contains("/F6 "));
+                assert!(!text.contains("2 Tr"));
+                assert!(fonts.missing.is_empty(), "{:?}", fonts.missing);
+            }
+        }
+    }
+
+    /// A diagram with more distinct CJK characters than one Type 3 font holds stays small and
+    /// keeps every character searchable (when the system has a CJK font).
+    #[test]
+    fn a_large_cjk_diagram_stays_small() {
+        let chars: Vec<char> = (0x4E00u32..0x4E00 + 600)
+            .filter_map(char::from_u32)
+            .collect();
+        let columns: Vec<(String, &str, bool)> = chars
+            .chunks(20)
+            .map(|c| (c.iter().collect::<String>(), "integer", false))
+            .collect();
+        let columns: Vec<(&str, &str, bool)> = columns
+            .iter()
+            .map(|(n, t, k)| (n.as_str(), *t, *k))
+            .collect();
+        let table = sample("顧客", &columns);
+        let fonts = diagram_fonts(std::slice::from_ref(&table), false).expect("fonts");
+        if !fonts.missing.is_empty() {
+            return; // no CJK font installed
+        }
+        let s = settings(Paper::A4, Orientation::Portrait, PageFit::FitToPage);
+        let pdf = to_pdf(std::slice::from_ref(&table), &[], false, &s);
+        if let Some(dir) = std::env::var_os("GGS_PDF_OUT") {
+            std::fs::write(PathBuf::from(dir).join("cjk-large.pdf"), &pdf).unwrap();
+        }
+        assert!(pdf.len() < 1_000_000, "{} bytes", pdf.len());
+        let text = String::from_utf8_lossy(&pdf);
+        if text.contains("/Type3") {
+            assert!(
+                text.contains("/F4_2 "),
+                "600 glyphs take three Type 3 fonts"
+            );
+        }
+    }
+
+    #[test]
+    fn characters_no_font_has_are_listed_as_missing() {
+        let table = sample("заказы\u{2FFFD}", &[("id", "integer", true)]);
+        let fonts = diagram_fonts(&[table], false).expect("fonts");
+        assert_eq!(fonts.missing, ['\u{2FFFD}']);
+    }
+
+    /// With `GGS_PDF_FONT` naming a font file (a CFF `.otf`, say) and `GGS_PDF_OUT` a directory,
+    /// writes `custom.pdf` with every text set in that font, to be checked with pdffonts.
+    #[test]
+    fn a_chosen_font_file_is_embedded() {
+        let (Some(font), Some(dir)) = (
+            std::env::var_os("GGS_PDF_FONT"),
+            std::env::var_os("GGS_PDF_OUT"),
+        ) else {
+            return;
+        };
+        let data = std::fs::read(font).unwrap();
+        let face = super::super::pdf_font::UnicodeFont::new(data, 0).expect("a usable font");
+        let mut fonts = Some(PdfFonts::from_faces(vec![face]));
+        let table = sample(
+            "顧客 заказы",
+            &[
+                ("编号 Größe", "integer", true),
+                ("名前", "varchar(20)", false),
+            ],
+        );
+        let ops = diagram_ops(std::slice::from_ref(&table), &[], false, &mut fonts);
+        let page = format!("1 0 0 -1 30 800 cm\n{ops}");
+        let pdf = pdf_document(&[page], 595.0, 842.0, fonts.as_ref());
+        std::fs::write(PathBuf::from(dir).join("custom.pdf"), pdf).unwrap();
+    }
+}

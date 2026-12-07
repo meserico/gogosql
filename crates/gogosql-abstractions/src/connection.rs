@@ -1,0 +1,252 @@
+//! Connections: what an engine needs to be opened, and the form it is opened from.
+
+use bitflags::bitflags;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Stable, case-insensitive key of an engine, persisted in saved connections.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
+#[serde(transparent)]
+pub struct ProviderId(pub String);
+
+impl ProviderId {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq for ProviderId {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.eq_ignore_ascii_case(&other.0)
+    }
+}
+
+impl std::hash::Hash for ProviderId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_ascii_lowercase().hash(state);
+    }
+}
+
+impl fmt::Display for ProviderId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// How careful the application should be with a given connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ConnectionEnvironment {
+    #[default]
+    Development,
+    Staging,
+    Production,
+}
+
+impl ConnectionEnvironment {
+    pub const ALL: [Self; 3] = [Self::Development, Self::Staging, Self::Production];
+
+    /// Localization key, `Environment_<Name>`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Development => "Environment_Development",
+            Self::Staging => "Environment_Staging",
+            Self::Production => "Environment_Production",
+        }
+    }
+}
+
+/// Everything needed to open one connection. Immutable once built and cheap to clone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConnectionDescriptor {
+    pub id: uuid::Uuid,
+    pub display_name: String,
+    pub provider_id: ProviderId,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, String>,
+    #[serde(default)]
+    pub environment: ConnectionEnvironment,
+    #[serde(default)]
+    pub is_read_only: bool,
+}
+
+impl ConnectionDescriptor {
+    /// Reads a parameter, returning `fallback` when it is absent or empty.
+    pub fn parameter(&self, name: &str, fallback: &str) -> String {
+        match self.parameters.get(name) {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => fallback.to_string(),
+        }
+    }
+}
+
+/// The editor a connection parameter is rendered with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConnectionParameterKind {
+    Text,
+    /// Masked; the value is a secret and never written to the application's own files.
+    Password,
+    Number,
+    Boolean,
+    FilePath,
+    Choice,
+}
+
+/// One field of a provider's connection form. The form is generated from these, so a new
+/// engine brings its own form without any UI code.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectionParameter {
+    pub name: &'static str,
+    pub display_name_key: &'static str,
+    pub kind: ConnectionParameterKind,
+    pub default_value: Option<&'static str>,
+    pub is_required: bool,
+    pub allowed_values: Vec<&'static str>,
+    /// Localization keys naming each allowed value, in the same order; empty shows values as-is.
+    pub allowed_value_keys: Vec<&'static str>,
+    pub description_key: Option<&'static str>,
+    /// Shown only while another parameter holds one of these values (e.g. the Entra ID fields
+    /// only for Entra sign-in); `None` always shows it.
+    pub shown_when: Option<(&'static str, &'static [&'static str])>,
+}
+
+impl ConnectionParameter {
+    /// Builder entry point: a free-text field.
+    pub fn new(name: &'static str, display_name_key: &'static str) -> Self {
+        Self {
+            name,
+            display_name_key,
+            kind: ConnectionParameterKind::Text,
+            default_value: None,
+            is_required: false,
+            allowed_values: Vec::new(),
+            allowed_value_keys: Vec::new(),
+            description_key: None,
+            shown_when: None,
+        }
+    }
+    pub fn kind(mut self, kind: ConnectionParameterKind) -> Self {
+        self.kind = kind;
+        self
+    }
+    pub fn default(mut self, value: &'static str) -> Self {
+        self.default_value = Some(value);
+        self
+    }
+    pub fn required(mut self) -> Self {
+        self.is_required = true;
+        self
+    }
+    pub fn choices(mut self, values: &[&'static str], keys: &[&'static str]) -> Self {
+        self.kind = ConnectionParameterKind::Choice;
+        self.allowed_values = values.to_vec();
+        self.allowed_value_keys = keys.to_vec();
+        self
+    }
+    pub fn hint(mut self, key: &'static str) -> Self {
+        self.description_key = Some(key);
+        self
+    }
+    pub fn shown_when(mut self, parameter: &'static str, values: &'static [&'static str]) -> Self {
+        self.shown_when = Some((parameter, values));
+        self
+    }
+    /// Whether the field applies given the form's values (a missing value counts as `default`
+    /// of the controlling field, which the caller passes in `value_of`).
+    pub fn is_shown(&self, value_of: impl Fn(&str) -> Option<String>) -> bool {
+        match self.shown_when {
+            None => true,
+            Some((name, values)) => value_of(name)
+                .is_some_and(|v| values.iter().any(|a| a.eq_ignore_ascii_case(v.trim()))),
+        }
+    }
+}
+
+bitflags! {
+    /// What an engine supports. The UI branches on these, never on a concrete provider.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    pub struct ProviderCapabilities: u64 {
+        const SCHEMAS = 1 << 0;
+        const MULTIPLE_DATABASES = 1 << 1;
+        const STORED_PROCEDURES = 1 << 2;
+        const FUNCTIONS = 1 << 3;
+        const PACKAGES = 1 << 4;
+        const TRIGGERS = 1 << 5;
+        const VIEWS = 1 << 6;
+        const MATERIALIZED_VIEWS = 1 << 7;
+        const SEQUENCES = 1 << 8;
+        const USERS = 1 << 9;
+        const ROLES = 1 << 10;
+        const FOREIGN_KEYS = 1 << 11;
+        const TRANSACTIONS = 1 << 12;
+        const TRANSACTIONAL_DDL = 1 << 13;
+        const MULTIPLE_RESULT_SETS = 1 << 14;
+        const CANCEL_QUERY = 1 << 15;
+        const EXECUTION_PLAN = 1 << 16;
+        const BULK_COPY = 1 << 17;
+        const SERVER_MESSAGES = 1 << 18;
+    }
+}
+
+/// Lifecycle states of a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionState {
+    Disconnected,
+    Connecting,
+    Open,
+    /// The connection failed; the session must be reopened.
+    Broken,
+}
+
+/// Identity and version of the connected server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub product_name: String,
+    pub server_version: String,
+    pub parsed_version: Option<(u32, u32, u32)>,
+    pub database_name: String,
+}
+
+impl ServerInfo {
+    pub fn new(
+        product: impl Into<String>,
+        version: impl Into<String>,
+        database: impl Into<String>,
+    ) -> Self {
+        let version = version.into();
+        let parsed_version = parse_version(&version);
+        Self {
+            product_name: product.into(),
+            server_version: version,
+            parsed_version,
+            database_name: database.into(),
+        }
+    }
+}
+
+/// Takes the first `n[.n[.n]]` found in a banner.
+pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
+    let start = text.find(|c: char| c.is_ascii_digit())?;
+    let run = text[start..]
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()?;
+    // Components in order, stopping at the first that is not a number: "12..3" is 12, not 12.3.
+    let mut parts = run.split('.').map_while(|p| p.parse::<u32>().ok()).fuse();
+    let major = parts.next()?;
+    Some((major, parts.next().unwrap_or(0), parts.next().unwrap_or(0)))
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::parse_version;
+
+    #[test]
+    fn versions_stop_at_a_missing_component() {
+        assert_eq!(parse_version("PostgreSQL 16.2 on x86"), Some((16, 2, 0)));
+        assert_eq!(parse_version("12..3"), Some((12, 0, 0)));
+        assert_eq!(parse_version("8.0.36-log"), Some((8, 0, 36)));
+    }
+}

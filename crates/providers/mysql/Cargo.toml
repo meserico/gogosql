@@ -1,0 +1,16 @@
+[package]
+name = "gogosql-provider-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+mysql = { version = "28", default-features = false, features = ["minimal-rust", "buffer-pool", "native-tls"] }

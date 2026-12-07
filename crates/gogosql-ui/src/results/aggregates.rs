@@ -1,0 +1,111 @@
+//! Aggregates of the selected cells: count,
+//! distinct, NULLs, and for numbers sum, average, minimum, maximum and median.
+
+use super::copy::display;
+use super::grid::compare_values;
+use gogosql_abstractions::Value;
+use std::collections::HashSet;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Aggregates {
+    pub count: usize,
+    pub nulls: usize,
+    pub distinct: usize,
+    pub numbers: usize,
+    pub sum: Option<f64>,
+    pub avg: Option<f64>,
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub median: Option<f64>,
+}
+
+pub fn number(v: &Value) -> Option<f64> {
+    match v {
+        Value::Int(i) => Some(*i as f64),
+        Value::UInt(u) => Some(*u as f64),
+        Value::Float(f) => Some(*f),
+        Value::Decimal(d) => d.parse().ok(),
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        _ => None,
+    }
+}
+
+/// The aggregates of `values`.
+pub fn compute(values: &[&Value]) -> Aggregates {
+    let mut a = Aggregates {
+        count: values.len(),
+        ..Default::default()
+    };
+    let mut distinct = HashSet::new();
+    let mut numbers: Vec<f64> = Vec::new();
+    let mut min: Option<&Value> = None;
+    let mut max: Option<&Value> = None;
+    for v in values {
+        if v.is_null() {
+            a.nulls += 1;
+            continue;
+        }
+        distinct.insert(display(v));
+        if let Some(n) = number(v).filter(|_| !matches!(v, Value::Bool(_))) {
+            numbers.push(n);
+        }
+        if min.is_none_or(|m| compare_values(v, m).is_lt()) {
+            min = Some(v);
+        }
+        if max.is_none_or(|m| compare_values(v, m).is_gt()) {
+            max = Some(v);
+        }
+    }
+    a.distinct = distinct.len();
+    a.numbers = numbers.len();
+    a.min = min.map(display);
+    a.max = max.map(display);
+    if !numbers.is_empty() {
+        let sum: f64 = numbers.iter().sum();
+        a.sum = Some(sum);
+        a.avg = Some(sum / numbers.len() as f64);
+        numbers.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+        let mid = numbers.len() / 2;
+        a.median = Some(if numbers.len().is_multiple_of(2) {
+            (numbers[mid - 1] + numbers[mid]) / 2.0
+        } else {
+            numbers[mid]
+        });
+    }
+    a
+}
+
+/// A number written compactly for the status line.
+pub fn short(n: f64) -> String {
+    if n.fract() == 0.0 && n.abs() < 1e15 {
+        format!("{n:.0}")
+    } else {
+        let s = format!("{n:.4}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_the_usual_aggregates() {
+        let vals = [
+            Value::Int(1),
+            Value::Int(3),
+            Value::Null,
+            Value::Int(3),
+            Value::Int(5),
+        ];
+        let refs: Vec<&Value> = vals.iter().collect();
+        let a = compute(&refs);
+        assert_eq!(a.count, 5);
+        assert_eq!(a.nulls, 1);
+        assert_eq!(a.distinct, 3);
+        assert_eq!(a.sum, Some(12.0));
+        assert_eq!(a.median, Some(3.0));
+        assert_eq!(a.min.as_deref(), Some("1"));
+        assert_eq!(a.max.as_deref(), Some("5"));
+    }
+}

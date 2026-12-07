@@ -1,0 +1,22 @@
+[package]
+name = "gogosql-it"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Integration tests against real database servers (scripts/integration-tests.py)."
+
+[dependencies]
+
+[dev-dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+gogosql-transfer.workspace = true
+gogosql-provider-postgresql.workspace = true
+gogosql-provider-sqlserver.workspace = true
+gogosql-provider-mysql.workspace = true
+gogosql-provider-oracle.workspace = true
+gogosql-provider-odbc.workspace = true
+uuid.workspace = true
+tempfile.workspace = true

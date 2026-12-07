@@ -1,0 +1,648 @@
+//! Users, roles and privileges and the grant wizard:
+//! pick an action, the account, the privileges and objects; the statements are previewed and
+//! applied through [`super::apply_sql::ApplySql`]. The account list is read from the engine's
+//! users view so the grantee can be chosen rather than typed. Grant and Revoke can be narrowed
+//! to chosen columns of one table (`GRANT SELECT (a, b) ON t`) where the engine has column
+//! privileges; started on a table, its columns are read and offered as check boxes.
+//! When the objects name one table, the column grants it already has are read in the
+//! background and listed (grantee, privilege, columns), each with a Revoke button; choosing a
+//! grantee pre-ticks the privileges and columns it holds.
+
+use super::apply_sql::ApplySql;
+use crate::i18n::{t, tf};
+use crate::overlays::{Overlay, OverlayResult};
+use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
+use crate::theme::{self, Palette};
+use crate::widgets::AccentButton;
+use egui::{RichText, Ui};
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, MetadataNode};
+use gogosql_data::Session;
+use gogosql_data::admin::{AdminView, ColumnGrant};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+/// The accessible name of a text field.
+fn named(name: String) -> egui::WidgetInfo {
+    egui::WidgetInfo::labeled(egui::Role::TextInput, true, name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    CreateUser,
+    CreateRole,
+    ChangePassword,
+    DropUser,
+    Grant,
+    Revoke,
+    GrantRole,
+    CopyUser,
+}
+
+impl Action {
+    const ALL: [Action; 8] = [
+        Self::CreateUser,
+        Self::CreateRole,
+        Self::ChangePassword,
+        Self::DropUser,
+        Self::Grant,
+        Self::Revoke,
+        Self::GrantRole,
+        Self::CopyUser,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::CreateUser => "Admin_User_Create",
+            Self::CreateRole => "Admin_User_CreateRole",
+            Self::ChangePassword => "Admin_User_Password",
+            Self::DropUser => "Admin_User_Drop",
+            Self::Grant => "Admin_User_Grant",
+            Self::Revoke => "Admin_User_Revoke",
+            Self::GrantRole => "Admin_User_GrantRole",
+            Self::CopyUser => "Admin_User_Copy",
+        }
+    }
+}
+
+pub struct UsersAndRoles {
+    session: Arc<Session>,
+    action: Action,
+    name: String,
+    password: String,
+    role: String,
+    privileges: BTreeSet<String>,
+    objects: String,
+    with_grant: bool,
+    accounts: Vec<String>,
+    loading: Option<Pending<Vec<String>>>,
+    started: bool,
+    /// The table the wizard was started on, whose columns are offered.
+    table: Option<MetadataNode>,
+    table_columns: Vec<String>,
+    columns_loading: Option<Pending<Vec<String>>>,
+    /// The columns ticked (from `table_columns`), or typed when the columns are not known.
+    columns: BTreeSet<String>,
+    columns_text: String,
+    /// The table (`schema`, `name`) whose column grants are shown, read or being read.
+    grants_table: Option<(Option<String>, String)>,
+    grants: Result<Vec<ColumnGrant>, String>,
+    grants_loading: Option<Pending<Vec<ColumnGrant>>>,
+    /// The account the grants were last pre-ticked for (lower case).
+    prefilled_for: Option<String>,
+    /// Whether the objects field had the focus last frame (no reading while typing).
+    objects_editing: bool,
+}
+
+/// Splits `a.b."c.d"` into its parts with the quotes (`"…"`, `` `…` ``, `[…]`) removed.
+fn split_qualified(name: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut close = None;
+    for ch in name.trim().chars() {
+        match (close, ch) {
+            (Some(c), _) if ch == c => close = None,
+            (Some(_), _) => parts.last_mut().expect("one part").push(ch),
+            (None, '"' | '`') => close = Some(ch),
+            (None, '[') => close = Some(']'),
+            (None, '.') => parts.push(String::new()),
+            (None, _) => parts.last_mut().expect("one part").push(ch),
+        }
+    }
+    parts.iter().map(|p| p.trim().to_string()).collect()
+}
+
+impl UsersAndRoles {
+    pub fn new(session: Arc<Session>) -> Self {
+        Self {
+            session,
+            action: Action::CreateUser,
+            name: String::new(),
+            password: String::new(),
+            role: String::new(),
+            privileges: BTreeSet::new(),
+            objects: String::new(),
+            with_grant: false,
+            accounts: Vec::new(),
+            loading: None,
+            started: false,
+            table: None,
+            table_columns: Vec::new(),
+            columns_loading: None,
+            columns: BTreeSet::new(),
+            columns_text: String::new(),
+            grants_table: None,
+            grants: Ok(Vec::new()),
+            grants_loading: None,
+            prefilled_for: None,
+            objects_editing: false,
+        }
+    }
+
+    /// The one table the objects name (`schema`, `table`), when they name exactly one and the
+    /// engine has column privileges.
+    fn grants_target(&self) -> Option<(Option<String>, String)> {
+        if self
+            .session
+            .provider()
+            .admin()
+            .column_privileges()
+            .is_empty()
+        {
+            return None;
+        }
+        let mut objects = self.objects.split(',').filter(|o| !o.trim().is_empty());
+        let (Some(object), None) = (objects.next(), objects.next()) else {
+            return None;
+        };
+        let mut parts = split_qualified(object);
+        let table = parts.pop().filter(|t| !t.is_empty())?;
+        Some((parts.pop().filter(|s| !s.is_empty()), table))
+    }
+
+    /// Reads the column grants of the objects' table in the background when it changed.
+    fn load_grants(&mut self, state: &AppState) {
+        if !matches!(self.action, Action::Grant | Action::Revoke)
+            || self.objects_editing
+            || self.grants_loading.is_some()
+        {
+            return;
+        }
+        let target = self.grants_target();
+        if target == self.grants_table {
+            return;
+        }
+        self.grants_table = target.clone();
+        self.grants = Ok(Vec::new());
+        self.prefilled_for = None;
+        let Some((schema, table)) = target else {
+            return;
+        };
+        let s = self.session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(s.id().to_string());
+        self.grants_loading = Some(state.spawn(descriptor, move |_, _| {
+            ColumnGrant::read(&s, schema.as_deref(), &table)
+        }));
+    }
+
+    /// Ticks the privileges and columns the chosen account already holds on the table, once
+    /// per account.
+    fn prefill(&mut self) {
+        let name = self.name.trim().to_ascii_lowercase();
+        if self.prefilled_for.as_deref() == Some(name.as_str()) {
+            return;
+        }
+        let Ok(grants) = &self.grants else { return };
+        let held: Vec<&ColumnGrant> = grants.iter().filter(|g| g.is_for(&name)).collect();
+        self.prefilled_for = Some(name);
+        if held.is_empty() {
+            return;
+        }
+        self.privileges = held.iter().map(|g| g.privilege.clone()).collect();
+        let columns: BTreeSet<String> = held
+            .iter()
+            .flat_map(|g| g.columns.iter().cloned())
+            .collect();
+        self.columns_text = columns.iter().cloned().collect::<Vec<_>>().join(", ");
+        self.columns = columns;
+    }
+
+    /// The statement revoking one listed grant: column by column where the engine can, the
+    /// privilege on the whole table otherwise.
+    fn revoke_sql(&self, grant: &ColumnGrant) -> Option<String> {
+        let admin = self.session.provider().admin();
+        let d = self.session.dialect();
+        let object = self.objects.trim();
+        let columns: Vec<&str> = if admin.revokes_columns() {
+            grant.columns.iter().map(String::as_str).collect()
+        } else {
+            Vec::new()
+        };
+        let privileges = gogosql_data::admin::on_columns(
+            d.as_ref(),
+            std::slice::from_ref(&grant.privilege),
+            &columns,
+        );
+        admin
+            .revoke(d.as_ref(), &privileges, Some(object), &grant.grantee)
+            .map(|sql| sql + ";")
+    }
+
+    /// The table's existing column grants, each with its Revoke button.
+    fn grants_ui(&mut self, ui: &mut Ui, state: &mut AppState, p: &Palette) {
+        if self.grants_table.is_none() {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Admin_User_ColumnGrants")).color(p.muted));
+            if self.grants_loading.is_none()
+                && ui.button(t("Admin_User_ColumnGrantsRefresh")).clicked()
+            {
+                self.grants_table = None;
+            }
+        });
+        if self.grants_loading.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(t("Admin_User_ColumnGrantsLoading")).color(p.muted));
+            });
+            return;
+        }
+        let grants = match &self.grants {
+            Err(e) => {
+                ui.label(RichText::new(tf("Admin_User_ColumnGrantsFailed", &[e])).color(p.danger));
+                return;
+            }
+            Ok(g) if g.is_empty() => {
+                ui.label(RichText::new(t("Admin_User_ColumnGrantsNone")).color(p.muted));
+                return;
+            }
+            Ok(g) => g,
+        };
+        let whole_table = !self.session.provider().admin().revokes_columns();
+        let mut revoke = None;
+        egui::ScrollArea::vertical()
+            .id_salt("users_column_grants")
+            .max_height(130.0)
+            .show(ui, |ui| {
+                egui::Grid::new("users_column_grants_grid")
+                    .num_columns(4)
+                    .spacing([12.0, 4.0])
+                    .show(ui, |ui| {
+                        for grant in grants {
+                            ui.label(&grant.grantee);
+                            ui.label(&grant.privilege);
+                            ui.label(grant.columns.join(", "));
+                            let name = tf(
+                                "Admin_User_ColumnGrantRevokeName",
+                                &[&grant.privilege, &grant.grantee],
+                            );
+                            let mut r = ui.button(t("Admin_User_ColumnGrantRevoke"));
+                            r = r.on_hover_text(if whole_table {
+                                t("Admin_User_NoColumnRevoke")
+                            } else {
+                                name.clone()
+                            });
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, &name)
+                            });
+                            if r.clicked() {
+                                revoke = Some(grant.clone());
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
+        if let Some(grant) = revoke
+            && let Some(sql) = self.revoke_sql(&grant)
+        {
+            // The list is read again once the dialog has been shown: Refresh after applying.
+            let title = tf(
+                "Admin_User_ColumnGrantRevokeName",
+                &[&grant.privilege, &grant.grantee],
+            );
+            state.send(
+                ApplySql::new(self.session.clone(), title, sql)
+                    .destructive()
+                    .boxed(),
+            );
+        }
+    }
+
+    /// The columns chosen for a column privilege (none: the privilege is on the whole object).
+    fn chosen_columns(&self) -> Vec<String> {
+        if self.table_columns.is_empty() {
+            self.columns_text
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(str::to_string)
+                .collect()
+        } else {
+            self.columns.iter().cloned().collect()
+        }
+    }
+
+    /// Why the chosen columns cannot be used, if they cannot.
+    fn column_problem(&self) -> Option<&'static str> {
+        if !matches!(self.action, Action::Grant | Action::Revoke)
+            || self.chosen_columns().is_empty()
+        {
+            return None;
+        }
+        let admin = self.session.provider().admin();
+        let allowed = admin.column_privileges();
+        if allowed.is_empty() {
+            return Some("Admin_User_NoColumnPrivileges");
+        }
+        if self.action == Action::Revoke && !admin.revokes_columns() {
+            return Some("Admin_User_NoColumnRevoke");
+        }
+        let objects = self
+            .objects
+            .split(',')
+            .filter(|o| !o.trim().is_empty())
+            .count();
+        if objects != 1 {
+            return Some("Admin_User_ColumnsOneTable");
+        }
+        if self
+            .privileges
+            .iter()
+            .any(|p| !allowed.contains(&p.as_str()))
+        {
+            return Some("Admin_User_ColumnPrivilegeOnly");
+        }
+        None
+    }
+
+    /// The grant wizard on objects chosen in the explorer.
+    pub fn grant_on(session: Arc<Session>, nodes: Vec<MetadataNode>) -> Self {
+        let mut me = Self::new(session);
+        me.action = Action::Grant;
+        me.objects = nodes
+            .iter()
+            .map(|n| n.qualified_name.clone().unwrap_or_else(|| n.name.clone()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        me.privileges.insert("SELECT".into());
+        if let [node] = nodes.as_slice()
+            && node.is_relation()
+        {
+            me.table = Some(node.clone());
+        }
+        me
+    }
+
+    fn sql(&self) -> Option<String> {
+        let admin = self.session.provider().admin();
+        let d = self.session.dialect();
+        let d = d.as_ref();
+        let name = self.name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if self.column_problem().is_some() {
+            return None;
+        }
+        let privileges: Vec<String> = self.privileges.iter().cloned().collect();
+        let columns = self.chosen_columns();
+        let column_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
+        let privileges = gogosql_data::admin::on_columns(d, &privileges, &column_refs);
+        let objects: Vec<&str> = self
+            .objects
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let per_object = |f: &dyn Fn(Option<&str>) -> Option<String>| -> Option<String> {
+            let parts: Vec<String> = if objects.is_empty() {
+                f(None).into_iter().collect()
+            } else {
+                objects.iter().filter_map(|o| f(Some(o))).collect()
+            };
+            (!parts.is_empty()).then(|| parts.join(";\n") + ";")
+        };
+        match self.action {
+            Action::CreateUser => admin.create_user(d, name, &self.password),
+            Action::CreateRole => admin.create_role(d, name),
+            Action::ChangePassword => admin.change_password(d, name, &self.password),
+            Action::DropUser => admin.drop_user(d, name),
+            Action::Grant => per_object(&|o| admin.grant(d, &privileges, o, name, self.with_grant)),
+            Action::Revoke => per_object(&|o| admin.revoke(d, &privileges, o, name)),
+            Action::GrantRole => admin.grant_role(d, self.role.trim(), name),
+            Action::CopyUser => {
+                // A copy is a new login with the source's role memberships: the role field
+                // names the source account, whose roles the new one is granted.
+                let create = admin.create_user(d, name, &self.password)?;
+                let source = self.role.trim();
+                if source.is_empty() {
+                    return Some(create);
+                }
+                let grant = admin.grant_role(d, source, name)?;
+                Some(format!("{create};\n{grant};"))
+            }
+        }
+    }
+}
+
+impl Overlay for UsersAndRoles {
+    fn width(&self) -> f32 {
+        640.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        if !self.started {
+            self.started = true;
+            if let Some(sql) = self
+                .session
+                .provider()
+                .admin()
+                .view_query(AdminView::UsersAndRoles)
+            {
+                let s = self.session.clone();
+                let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+                    .category(BackgroundTaskCategory::Metadata)
+                    .owner(s.id().to_string());
+                self.loading = Some(state.spawn(descriptor, move |_, _| {
+                    s.with_connection(|c| c.query_strings(&sql, &[]))
+                }));
+            }
+        }
+        if let Some(Ok(accounts)) = take_finished(&mut self.loading) {
+            self.accounts = accounts;
+        }
+        if let Some(node) = self.table.take() {
+            let s = self.session.clone();
+            let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+                .category(BackgroundTaskCategory::Metadata)
+                .owner(s.id().to_string());
+            self.columns_loading = Some(state.spawn(descriptor, move |_, _| {
+                Ok(s.table_definition(&node)?
+                    .map(|t| t.columns.into_iter().map(|c| c.name).collect())
+                    .unwrap_or_default())
+            }));
+        }
+        if let Some(Ok(columns)) = take_finished(&mut self.columns_loading) {
+            self.table_columns = columns;
+        }
+        if let Some(read) = take_finished(&mut self.grants_loading) {
+            self.grants = read.map_err(|e| e.to_string());
+            self.prefilled_for = None;
+        }
+        self.load_grants(state);
+        if self.grants_loading.is_none() {
+            self.prefill();
+        }
+        ui.label(
+            RichText::new(t("Admin_UsersRoles"))
+                .size(18.0)
+                .family(theme::semibold_family()),
+        );
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            for a in Action::ALL {
+                ui.selectable_value(&mut self.action, a, t(a.key()));
+            }
+        });
+        ui.add_space(8.0);
+        egui::Grid::new("users_form")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(t("Admin_User_Name"));
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(240.0))
+                        .widget_info(|| named(t("Admin_User_Name")));
+                    if !self.accounts.is_empty() {
+                        let named = egui::ComboBox::from_id_salt("users_pick")
+                            .selected_text("…")
+                            .show_ui(ui, |ui| {
+                                for a in &self.accounts {
+                                    if ui.selectable_label(false, a).clicked() {
+                                        self.name = a.clone();
+                                    }
+                                }
+                            });
+                        crate::widgets::name_combo(&named.response, &t("Admin_User_Name"));
+                    }
+                });
+                ui.end_row();
+                if matches!(
+                    self.action,
+                    Action::CreateUser | Action::ChangePassword | Action::CopyUser
+                ) {
+                    ui.label(t("Connection_Password"));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .desired_width(240.0),
+                    )
+                    .widget_info(|| named(t("Connection_Password")));
+                    ui.end_row();
+                }
+                if matches!(self.action, Action::GrantRole | Action::CopyUser) {
+                    ui.label(if self.action == Action::CopyUser {
+                        t("Admin_User_Source")
+                    } else {
+                        t("Admin_User_Role")
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.role).desired_width(240.0))
+                            .widget_info(|| named(t("Admin_User_Role")));
+                        if !self.accounts.is_empty() {
+                            let named = egui::ComboBox::from_id_salt("roles_pick")
+                                .selected_text("…")
+                                .show_ui(ui, |ui| {
+                                    for a in &self.accounts {
+                                        if ui.selectable_label(false, a).clicked() {
+                                            self.role = a.clone();
+                                        }
+                                    }
+                                });
+                            crate::widgets::name_combo(&named.response, &t("Admin_User_Role"));
+                        }
+                    });
+                    ui.end_row();
+                }
+                if matches!(self.action, Action::Grant | Action::Revoke) {
+                    ui.label(t("Admin_User_Objects"));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.objects)
+                            .hint_text(t("Admin_User_ObjectsHint"))
+                            .desired_width(360.0),
+                    );
+                    r.widget_info(|| named(t("Admin_User_Objects")));
+                    self.objects_editing = r.has_focus();
+                    ui.end_row();
+                }
+            });
+        if matches!(self.action, Action::Grant | Action::Revoke) {
+            ui.add_space(6.0);
+            ui.label(RichText::new(t("Admin_User_Privileges")).color(p.muted));
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for privilege in self.session.provider().admin().privileges() {
+                            let mut on = self.privileges.contains(privilege);
+                            if ui.checkbox(&mut on, privilege).changed() {
+                                if on {
+                                    self.privileges.insert(privilege.to_string());
+                                } else {
+                                    self.privileges.remove(privilege);
+                                }
+                            }
+                        }
+                    });
+                });
+            if self.action == Action::Grant {
+                ui.checkbox(&mut self.with_grant, t("Admin_User_WithGrant"));
+            }
+            let column_privileges = self.session.provider().admin().column_privileges();
+            ui.add_space(6.0);
+            ui.label(RichText::new(t("Admin_User_Columns")).color(p.muted));
+            if column_privileges.is_empty() {
+                ui.label(RichText::new(t("Admin_User_NoColumnPrivileges")).color(p.muted));
+            } else if self.table_columns.is_empty() {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.columns_text)
+                        .hint_text(t("Admin_User_ColumnsHint"))
+                        .desired_width(360.0),
+                );
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, t("Admin_User_Columns"))
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .id_salt("users_columns")
+                    .max_height(110.0)
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for column in &self.table_columns {
+                                let mut on = self.columns.contains(column);
+                                if ui.checkbox(&mut on, column).changed() {
+                                    if on {
+                                        self.columns.insert(column.clone());
+                                    } else {
+                                        self.columns.remove(column);
+                                    }
+                                }
+                            }
+                        });
+                    });
+            }
+            if let Some(problem) = self.column_problem() {
+                ui.label(RichText::new(t(problem)).color(p.warning));
+            }
+            self.grants_ui(ui, state, p);
+        }
+        ui.add_space(12.0);
+        let sql = self.sql();
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .add(AccentButton::new(t("Admin_Preview")).enabled(sql.is_some()))
+                    .clicked()
+                    && let Some(sql) = sql
+                {
+                    let mut dialog = ApplySql::new(self.session.clone(), t(self.action.key()), sql);
+                    if matches!(self.action, Action::DropUser | Action::Revoke) {
+                        dialog = dialog.destructive();
+                    }
+                    state.send(dialog.boxed());
+                }
+                if ui.button(t("Common_Close")).clicked() {
+                    result = OverlayResult::Close;
+                }
+            },
+        );
+        result
+    }
+}

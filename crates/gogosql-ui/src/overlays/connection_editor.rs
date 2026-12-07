@@ -1,0 +1,918 @@
+//! The connection editor. The
+//! form is generated from the engine's `connection_parameters`, so a new engine brings its own
+//! fields without UI code.
+//!
+//! Flow: Test opens and closes a connection in the background and reports inline and in
+//! a notification; Connect opens the session (Escape or Cancel abandons it, and a session that
+//! opens anyway is closed); the connection is saved only once it opened, and only when
+//! "Remember" is ticked.
+
+use super::panes;
+use super::{Overlay, OverlayResult};
+use crate::commands::AppCommand;
+use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use crate::workspace::connection_form::{self, Tab};
+use egui::{RichText, Ui};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, ConnectionEnvironment,
+    ConnectionParameter, ConnectionParameterKind, NotificationSeverity, ProviderId, ServerInfo,
+};
+use gogosql_data::Session;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Status {
+    None,
+    Working(String),
+    Succeeded(String, String),
+    Failed(String, String),
+}
+
+pub struct ConnectionEditor {
+    id: uuid::Uuid,
+    is_edit: bool,
+    provider: Option<ProviderId>,
+    name: String,
+    values: BTreeMap<String, String>,
+    environment: ConnectionEnvironment,
+    read_only: bool,
+    remember: bool,
+    errors: HashMap<String, String>,
+    status: Status,
+    test: Option<Pending<ServerInfo>>,
+    connect: Option<Pending<Arc<Session>>>,
+    browse: Option<(String, PendingDialog)>,
+    /// A connection URL being pasted into the form.
+    url_paste: String,
+    /// The engine's fields, read once per engine rather than every frame.
+    params: Vec<ConnectionParameter>,
+    tab: Tab,
+    size: egui::Vec2,
+}
+
+impl ConnectionEditor {
+    /// A blank form for a new connection, on the first installed engine.
+    pub fn new_connection(state: &AppState) -> Self {
+        let provider = state.registry.providers().first().map(|p| p.id());
+        let mut editor = Self {
+            id: uuid::Uuid::new_v4(),
+            is_edit: false,
+            provider: None,
+            name: String::new(),
+            values: BTreeMap::new(),
+            environment: ConnectionEnvironment::Development,
+            read_only: false,
+            remember: true,
+            errors: HashMap::new(),
+            status: Status::None,
+            test: None,
+            connect: None,
+            browse: None,
+            url_paste: String::new(),
+            params: Vec::new(),
+            tab: Tab::General,
+            size: egui::vec2(900.0, 620.0),
+        };
+        if let Some(provider) = provider {
+            editor.select_provider(state, provider);
+        }
+        editor
+    }
+
+    /// The form filled from a saved connection (`is_edit`), or a copy of it under a new id.
+    pub fn from_descriptor(
+        state: &AppState,
+        descriptor: &ConnectionDescriptor,
+        is_edit: bool,
+    ) -> Self {
+        let mut editor = Self::new_connection(state);
+        editor.provider = Some(descriptor.provider_id.clone());
+        editor.params = editor.read_parameters(state);
+        editor.values = descriptor.parameters.clone();
+        editor.environment = descriptor.environment;
+        editor.read_only = descriptor.is_read_only;
+        if is_edit {
+            editor.id = descriptor.id;
+            editor.is_edit = true;
+            editor.name = descriptor.display_name.clone();
+        } else {
+            editor.name = tf("Connection_CopyName", &[&descriptor.display_name]);
+        }
+        editor
+    }
+
+    fn read_parameters(&self, state: &AppState) -> Vec<ConnectionParameter> {
+        self.provider
+            .as_ref()
+            .and_then(|id| state.registry.find(id))
+            .map(|p| p.connection_parameters())
+            .unwrap_or_default()
+    }
+
+    fn select_provider(&mut self, state: &AppState, provider: ProviderId) {
+        self.provider = Some(provider);
+        self.values.clear();
+        self.errors.clear();
+        let parameters = self.read_parameters(state);
+        for parameter in &parameters {
+            if !self.is_shown(&parameters, parameter) {
+                continue;
+            }
+            if let Some(default) = parameter.default_value {
+                self.values
+                    .insert(parameter.name.to_string(), default.to_string());
+            }
+        }
+        self.params = parameters;
+    }
+
+    /// Whether a field applies to the values chosen so far (e.g. the Entra ID fields only for
+    /// Entra sign-in); an unset controlling field counts as its default.
+    fn is_shown(
+        &self,
+        parameters: &[ConnectionParameter],
+        parameter: &ConnectionParameter,
+    ) -> bool {
+        parameter.is_shown(|name| {
+            self.values.get(name).cloned().or_else(|| {
+                parameters
+                    .iter()
+                    .find(|p| p.name == name)
+                    .and_then(|p| p.default_value.map(str::to_string))
+            })
+        })
+    }
+
+    fn busy(&self) -> bool {
+        self.test.is_some() || self.connect.is_some()
+    }
+
+    /// Checks required fields and numbers; the error shows under each field.
+    fn validate(&mut self) -> bool {
+        self.errors.clear();
+        for parameter in &self.params {
+            let value = self
+                .values
+                .get(parameter.name)
+                .map(|v| v.trim())
+                .unwrap_or("");
+            if parameter.is_required
+                && value.is_empty()
+                && parameter.kind != ConnectionParameterKind::Boolean
+            {
+                self.errors.insert(
+                    parameter.name.to_string(),
+                    tf(
+                        "Connection_RequiredField",
+                        &[&t(parameter.display_name_key)],
+                    ),
+                );
+            } else if parameter.kind == ConnectionParameterKind::Number
+                && !value.is_empty()
+                && value.parse::<u64>().is_err()
+            {
+                self.errors.insert(
+                    parameter.name.to_string(),
+                    tf("Connection_NumberField", &[&t(parameter.display_name_key)]),
+                );
+            }
+        }
+        self.errors.is_empty()
+    }
+
+    /// The name shown when none was typed: `"{engine} · {file name of the host or file}"`.
+    fn fallback_name(&self, state: &AppState) -> String {
+        let engine = self
+            .provider
+            .as_ref()
+            .and_then(|id| state.registry.find(id))
+            .map(|p| t(p.display_name_key()))
+            .unwrap_or_default();
+        let target = ["Host", "DataSource", "Database", "Dsn", "ServiceName"]
+            .iter()
+            .filter_map(|k| self.values.get(*k))
+            .find(|v| !v.trim().is_empty())
+            .map(|v| {
+                std::path::Path::new(v.trim())
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| v.trim().to_string())
+            });
+        match target {
+            Some(target) => format!("{engine} · {target}"),
+            None => engine,
+        }
+    }
+
+    fn descriptor(&self, state: &AppState) -> Option<ConnectionDescriptor> {
+        let provider_id = self.provider.clone()?;
+        let name = if self.name.trim().is_empty() {
+            self.fallback_name(state)
+        } else {
+            self.name.trim().to_string()
+        };
+        // A password typed each time or read from a command is never kept with the connection.
+        let mut values = self.values.clone();
+        if values
+            .get(gogosql_abstractions::connection_options::PASSWORD_SOURCE)
+            .is_some_and(|s| !s.is_empty() && s != "Saved")
+            && let Some(name) = state
+                .registry
+                .find(&provider_id)
+                .and_then(|p| gogosql_data::connection_setup::password_parameter(p.as_ref()))
+        {
+            values.remove(name);
+        }
+        Some(ConnectionDescriptor {
+            id: self.id,
+            display_name: name,
+            provider_id,
+            parameters: values
+                .iter()
+                .filter(|(_, v)| !v.is_empty())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            environment: self.environment,
+            is_read_only: self.read_only,
+        })
+    }
+
+    fn start_test(&mut self, state: &mut AppState) {
+        if !self.validate() {
+            return;
+        }
+        let Some(descriptor) = self.descriptor(state) else {
+            return;
+        };
+        let manager = state.connections.clone();
+        let task = BackgroundTaskDescriptor::new("Connection_Testing")
+            .category(BackgroundTaskCategory::Connection)
+            .args(&[&descriptor.display_name]);
+        self.status = Status::Working(tf("Connection_Testing", &[&descriptor.display_name]));
+        self.test = Some(state.spawn(task, move |_, cancel| manager.test(&descriptor, cancel)));
+    }
+
+    /// Starts opening the connection; true when the overlay is done (the session was open already).
+    fn start_connect(&mut self, state: &mut AppState) -> bool {
+        if !self.validate() {
+            return false;
+        }
+        let Some(descriptor) = self.descriptor(state) else {
+            return false;
+        };
+        // An edited connection that is already open (or opening) keeps its one session: the
+        // changes are saved and the shell shows the open session instead of opening a twin.
+        if self.is_edit && state.is_open_or_opening(descriptor.id) {
+            if self.remember {
+                if let Err(error) = state.stores.save_connection(&descriptor) {
+                    state.report(&error, "Connection_SaveFailed");
+                }
+                state.send(AppCommand::ReloadSavedConnections);
+            }
+            state.notify_simple(
+                NotificationSeverity::Information,
+                "Connection_AlreadyOpen",
+                None,
+                &[],
+            );
+            state.send(AppCommand::Connect(descriptor));
+            return true;
+        }
+        let manager = state.connections.clone();
+        let task = BackgroundTaskDescriptor::new("Connection_Opening")
+            .category(BackgroundTaskCategory::Connection)
+            .args(&[&descriptor.display_name]);
+        self.status = Status::Working(tf("Connection_Opening", &[&descriptor.display_name]));
+        self.connect =
+            Some(state.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel)));
+        false
+    }
+
+    fn poll(&mut self, state: &mut AppState) -> OverlayResult {
+        if let Some(pending) = &self.test
+            && let Some(outcome) = pending.poll()
+        {
+            self.test = None;
+            match outcome {
+                Ok(info) => {
+                    let message = tf(
+                        "Connection_TestSucceeded",
+                        &[&info.product_name, &info.server_version],
+                    );
+                    self.status = Status::Succeeded(t("Connection_TestSucceededTitle"), message);
+                    state.notify(
+                        gogosql_abstractions::Notification::new(
+                            "Connection_TestSucceededTitle",
+                            NotificationSeverity::Success,
+                        )
+                        .message(
+                            "Connection_TestSucceeded",
+                            &[&info.product_name, &info.server_version],
+                        )
+                        .dismiss_after(std::time::Duration::from_secs(6)),
+                    );
+                }
+                Err(error) if error.is_cancelled() => self.status = Status::None,
+                Err(error) => {
+                    let detail = state.reporter.translate(
+                        &error,
+                        "Connection_OpenFailed",
+                        gogosql_abstractions::CorrelationId::new(),
+                    );
+                    self.status = Status::Failed(
+                        t("Connection_Failed"),
+                        crate::results::cards::error_text(&detail),
+                    );
+                }
+            }
+        }
+        if let Some(pending) = &self.connect
+            && let Some(outcome) = pending.poll()
+        {
+            self.connect = None;
+            match outcome {
+                Ok(session) => {
+                    if self.remember {
+                        let descriptor = session.descriptor().clone();
+                        if let Err(error) = state.stores.save_connection(&descriptor) {
+                            // The session is open either way; only remembering it failed.
+                            state.report(&error, "Connection_SaveFailed");
+                        }
+                        state.send(AppCommand::ReloadSavedConnections);
+                    }
+                    state.send(AppCommand::Connected {
+                        session,
+                        open_editor: !self.is_edit,
+                    });
+                    return OverlayResult::Close;
+                }
+                Err(error) if error.is_cancelled() => self.status = Status::None,
+                Err(error) => {
+                    let detail = state.reporter.translate(
+                        &error,
+                        "Connection_OpenFailed",
+                        gogosql_abstractions::CorrelationId::new(),
+                    );
+                    self.status = Status::Failed(
+                        t("Connection_Failed"),
+                        crate::results::cards::error_text(&detail),
+                    );
+                }
+            }
+        }
+        if let Some((name, dialog)) = &self.browse
+            && let Some(answer) = dialog.poll()
+        {
+            if let Some(path) = answer {
+                self.values
+                    .insert(name.clone(), path.to_string_lossy().into_owned());
+            }
+            self.browse = None;
+        }
+        OverlayResult::Keep
+    }
+
+    fn field(&mut self, ui: &mut Ui, parameter: &ConnectionParameter) {
+        let p = Palette::of(ui.ctx());
+        let label = if parameter.is_required {
+            format!("{} *", t(parameter.display_name_key))
+        } else {
+            t(parameter.display_name_key)
+        };
+        let value = self.values.entry(parameter.name.to_string()).or_default();
+        match parameter.kind {
+            ConnectionParameterKind::Boolean => {
+                let mut checked = matches!(value.to_lowercase().as_str(), "true" | "1" | "yes");
+                if ui.checkbox(&mut checked, label).changed() {
+                    *value = checked.to_string();
+                }
+            }
+            kind => {
+                ui.label(
+                    RichText::new(label.as_str())
+                        .family(theme::semibold_family())
+                        .size(13.0),
+                );
+                match kind {
+                    ConnectionParameterKind::Choice => {
+                        let caption = |v: &str| {
+                            parameter
+                                .allowed_values
+                                .iter()
+                                .position(|a| *a == v)
+                                .and_then(|i| parameter.allowed_value_keys.get(i))
+                                .map(|k| t(k))
+                                .unwrap_or_else(|| v.to_string())
+                        };
+                        let current = caption(value);
+                        let named = egui::ComboBox::from_id_salt(("param", parameter.name))
+                            .selected_text(current)
+                            .width(ui.available_width())
+                            .show_ui(ui, |ui| {
+                                for v in &parameter.allowed_values {
+                                    if ui.selectable_label(value == v, caption(v)).clicked() {
+                                        *value = v.to_string();
+                                    }
+                                }
+                            });
+                        crate::widgets::name_combo(&named.response, &label);
+                    }
+                    ConnectionParameterKind::FilePath => {
+                        let mut browse = false;
+                        ui.horizontal(|ui| {
+                            let width = ui.available_width() - 100.0;
+                            ui.add(
+                                egui::TextEdit::singleline(value)
+                                    .password(
+                                        crate::workspace::prefs::privacy()
+                                            && crate::workspace::PRIVATE_PARAMETERS
+                                                .contains(&parameter.name),
+                                    )
+                                    .desired_width(width)
+                                    .margin(egui::Margin::symmetric(8, 5)),
+                            );
+                            browse =
+                                widgets::button(ui, Some(icons::OPEN), &t("Connection_Browse"))
+                                    .clicked();
+                        });
+                        if browse && self.browse.is_none() {
+                            let dialog = file_dialogs::open_file(
+                                ui.ctx(),
+                                DialogPurpose::Other(parameter.name.to_string()),
+                                t(parameter.display_name_key),
+                                Vec::new(),
+                            );
+                            self.browse = Some((parameter.name.to_string(), dialog));
+                        }
+                    }
+                    ConnectionParameterKind::Password => {
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .margin(egui::Margin::symmetric(8, 5)),
+                        );
+                    }
+                    _ => {
+                        // Privacy mode masks where the server is and who logs in.
+                        let hidden = crate::workspace::prefs::privacy()
+                            && crate::workspace::PRIVATE_PARAMETERS.contains(&parameter.name);
+                        ui.add(
+                            egui::TextEdit::singleline(value)
+                                .password(hidden)
+                                .desired_width(f32::INFINITY)
+                                .margin(egui::Margin::symmetric(8, 5)),
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(error) = self.errors.get(parameter.name) {
+            widgets::field_error(ui, error.clone());
+        } else if let Some(key) = parameter.description_key {
+            widgets::hint(ui, t(key));
+        }
+        let _ = p;
+        ui.add_space(8.0);
+    }
+
+    /// The General tab: name and the engine's own fields, related ones side by side (host and
+    /// port, user and password).
+    fn general_tab(&mut self, ui: &mut Ui, state: &AppState) {
+        panes::card(ui, None, |ui| {
+            ui.label(
+                RichText::new(t("Connection_Name"))
+                    .family(theme::semibold_family())
+                    .size(13.0),
+            );
+            let privacy = crate::workspace::prefs::privacy();
+            let placeholder = if privacy {
+                crate::workspace::PRIVACY_MASK.to_string()
+            } else {
+                self.fallback_name(state)
+            };
+            ui.add(
+                egui::TextEdit::singleline(&mut self.name)
+                    .password(privacy)
+                    .hint_text(placeholder)
+                    .desired_width(f32::INFINITY)
+                    .margin(egui::Margin::symmetric(8, 5)),
+            );
+            widgets::hint(ui, t("Hint_Connection_Name"));
+        });
+        let parameters = std::mem::take(&mut self.params);
+        let visible: Vec<&ConnectionParameter> = parameters
+            .iter()
+            .filter(|p| self.is_shown(&parameters, p))
+            .collect();
+        panes::card(ui, None, |ui| {
+            let mut i = 0;
+            while i < visible.len() {
+                let a = visible[i];
+                let pair = visible
+                    .get(i + 1)
+                    .and_then(|b| paired(a.display_name_key, b.display_name_key).map(|r| (b, r)));
+                match pair {
+                    Some((b, ratio)) => {
+                        ui.horizontal_top(|ui| {
+                            let gap = 14.0;
+                            let width = ui.available_width() - gap;
+                            for (param, w) in [(a, width * ratio), (*b, width * (1.0 - ratio))] {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_width(w);
+                                        self.field(ui, param);
+                                    },
+                                );
+                                ui.add_space(gap);
+                            }
+                        });
+                        i += 2;
+                    }
+                    None => {
+                        self.field(ui, a);
+                        i += 1;
+                    }
+                }
+            }
+            ui.checkbox(&mut self.remember, t("Connection_Remember"));
+        });
+        drop(visible);
+        self.params = parameters;
+    }
+
+    /// The Safety & environment tab's own part: the environment and read-only.
+    fn environment_card(&mut self, ui: &mut Ui) {
+        panes::card(ui, None, |ui| {
+            ui.label(
+                RichText::new(t("Connection_Environment"))
+                    .family(theme::semibold_family())
+                    .size(13.0),
+            );
+            environment_picker(ui, &mut self.environment);
+            widgets::hint(ui, t("Info_Connection_Environment"));
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.read_only, t("Connection_ReadOnly"));
+        });
+    }
+
+    /// The sidebar: the engine picker on top, the tabs below.
+    fn sidebar(&mut self, ui: &mut Ui, state: &AppState) {
+        let p = Palette::of(ui.ctx());
+        ui.label(
+            RichText::new(t("Connection_Engine"))
+                .size(12.0)
+                .family(theme::semibold_family())
+                .color(p.muted),
+        );
+        let current = self
+            .provider
+            .as_ref()
+            .and_then(|id| state.registry.find(id))
+            .map(|p| t(p.display_name_key()))
+            .unwrap_or_default();
+        let mut chosen = None;
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            let named = egui::ComboBox::from_id_salt("connection_engine")
+                .selected_text(
+                    RichText::new(format!("{}  {current}", icons::DATABASE))
+                        .family(theme::semibold_family()),
+                )
+                .width(ui.available_width())
+                .height(420.0)
+                .show_ui(ui, |ui| {
+                    for provider in state.registry.providers() {
+                        let selected = self.provider.as_ref() == Some(&provider.id());
+                        let text =
+                            format!("{}  {}", icons::DATABASE, t(provider.display_name_key()));
+                        if ui.selectable_label(selected, text).clicked() {
+                            chosen = Some(provider.id());
+                        }
+                    }
+                });
+            crate::widgets::name_combo(&named.response, &t("Connection_Engine"));
+        })
+        .response
+        .on_hover_text(t("Info_Connection_Engine"));
+        if let Some(id) = chosen
+            && self.provider.as_ref() != Some(&id)
+        {
+            self.select_provider(state, id);
+        }
+        ui.add_space(14.0);
+        for tab in Tab::ALL {
+            let dot = match tab {
+                Tab::Safety => {
+                    self.environment != ConnectionEnvironment::Development
+                        || self.read_only
+                        || tab.modified(&self.values)
+                }
+                _ => tab.modified(&self.values),
+            };
+            let response = panes::sidebar_item(
+                ui,
+                self.tab == tab,
+                tab.icon(),
+                &t(tab.title_key()),
+                dot,
+                false,
+            );
+            let response = if dot {
+                response.on_hover_text(t("ConnectionForm_Modified"))
+            } else {
+                response
+            };
+            if response.clicked() {
+                self.tab = tab;
+            }
+        }
+        // A required field left empty sends the user back to where it is.
+        if !self.errors.is_empty() && self.tab != Tab::General {
+            ui.add_space(8.0);
+            if ui
+                .link(
+                    RichText::new(format!("{}  {}", icons::ERROR, t("Settings_General")))
+                        .color(p.danger),
+                )
+                .clicked()
+            {
+                self.tab = Tab::General;
+            }
+        }
+    }
+
+    /// Test, the inline result, Cancel, Save (when editing) and Connect.
+    fn footer(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        if widgets::button_enabled(
+            ui,
+            !self.busy(),
+            Some(icons::CONNECT),
+            &t("Connection_Test"),
+        )
+        .clicked()
+        {
+            self.start_test(state);
+        }
+        let (color, icon, title, message) = match &self.status {
+            Status::Working(m) => (p.accent, icons::TASKS, m.as_str(), ""),
+            Status::Succeeded(title, m) => (p.success, icons::SUCCESS, title.as_str(), m.as_str()),
+            Status::Failed(title, m) => (p.danger, icons::ERROR, title.as_str(), m.as_str()),
+            Status::None => (p.muted, "", "", ""),
+        };
+        let right = 340.0;
+        let room = (ui.available_width() - right).max(60.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(room, ui.available_height()),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(room);
+                if !title.is_empty() {
+                    ui.label(RichText::new(icon).color(color).size(15.0));
+                    if self.busy() {
+                        widgets::indeterminate_bar(ui, 48.0, 4.0);
+                    }
+                    let text = if message.is_empty() {
+                        title.to_string()
+                    } else {
+                        format!("{title} · {message}")
+                    };
+                    let label = ui.add(
+                        egui::Label::new(RichText::new(text).color(color).size(12.5)).truncate(),
+                    );
+                    if !message.is_empty() {
+                        label.on_hover_text(message);
+                    }
+                }
+            },
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    AccentButton::new(t("Connection_Connect"))
+                        .icon(icons::CONNECT)
+                        .enabled(!self.busy())
+                        .min_width(110.0),
+                )
+                .clicked()
+            {
+                if self.start_connect(state) {
+                    result = OverlayResult::Close;
+                } else if !self.errors.is_empty() {
+                    self.tab = Tab::General;
+                }
+            }
+            if widgets::button(ui, None, &t("Common_Cancel")).clicked() && self.cancel(state) {
+                result = OverlayResult::Close;
+            }
+            if self.is_edit
+                && widgets::button_enabled(ui, !self.busy(), Some(icons::SAVE), &t("Common_Save"))
+                    .clicked()
+            {
+                if self.validate()
+                    && let Some(descriptor) = self.descriptor(state)
+                {
+                    // Editing a saved connection can be kept without opening it.
+                    if let Err(error) = state.stores.save_connection(&descriptor) {
+                        state.report(&error, "Connection_SaveFailed");
+                    }
+                    state.send(AppCommand::ReloadSavedConnections);
+                    result = OverlayResult::Close;
+                } else {
+                    self.tab = Tab::General;
+                }
+            }
+        });
+        result
+    }
+}
+
+/// Fields shown side by side, with the share of the row the first one takes.
+fn paired(a: &str, b: &str) -> Option<f32> {
+    match (a, b) {
+        ("Connection_Host", "Connection_Port") => Some(0.72),
+        ("Connection_Username", "Connection_Password") => Some(0.5),
+        _ => None,
+    }
+}
+
+/// Development / Staging / Production as one segmented control, each in its colour so the
+/// choice reads at a glance.
+fn environment_picker(ui: &mut Ui, current: &mut ConnectionEnvironment) {
+    let p = Palette::of(ui.ctx());
+    let height = 34.0;
+    let width = ui.available_width().min(480.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    let radius = egui::CornerRadius::same(theme::CONTROL_RADIUS);
+    ui.painter().rect(
+        rect,
+        radius,
+        p.surface,
+        egui::Stroke::new(1.0, p.border_strong),
+        egui::StrokeKind::Inside,
+    );
+    let count = ConnectionEnvironment::ALL.len() as f32;
+    let segment = rect.width() / count;
+    for (i, env) in ConnectionEnvironment::ALL.into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + segment * i as f32, rect.top()),
+            egui::vec2(segment, height),
+        )
+        .shrink(3.0);
+        let response = ui
+            .interact(
+                r,
+                ui.scope_id().with(("env_segment", i)),
+                egui::Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let color = p.environment(env);
+        let selected = *current == env;
+        let (fill, fg) = if selected {
+            // Dark themes use light environment colours: dark text keeps the contrast.
+            (color, if p.dark { p.surface } else { p.on_accent })
+        } else if response.hovered() {
+            (p.hover, p.foreground)
+        } else {
+            (egui::Color32::TRANSPARENT, p.foreground)
+        };
+        ui.painter()
+            .rect_filled(r, egui::CornerRadius::same(6), fill);
+        let label = t(env.key());
+        let font = egui::FontId::new(13.0, theme::semibold_family());
+        let galley = ui.painter().layout_no_wrap(label, font, fg);
+        let dot = 8.0;
+        let total = dot + 8.0 + galley.size().x;
+        let x = r.center().x - total / 2.0;
+        ui.painter().circle_filled(
+            egui::pos2(x + dot / 2.0, r.center().y),
+            dot / 2.0,
+            if selected { fg } else { color },
+        );
+        ui.painter().galley(
+            egui::pos2(x + dot + 8.0, r.center().y - galley.size().y / 2.0),
+            galley,
+            fg,
+        );
+        if response.clicked() {
+            *current = env;
+        }
+    }
+}
+
+impl Overlay for ConnectionEditor {
+    fn width(&self) -> f32 {
+        self.size.x
+    }
+
+    fn panes_size(&mut self) -> Option<&mut egui::Vec2> {
+        Some(&mut self.size)
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        if self.poll(state) == OverlayResult::Close {
+            return OverlayResult::Close;
+        }
+        if self.busy() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let title = format!(
+            "{} — {}",
+            if self.is_edit {
+                t("Connection_EditTitle")
+            } else {
+                t("Connection_Title")
+            },
+            t(self.tab.title_key())
+        );
+        let tab = self.tab;
+        let mut data = (&mut *self, &mut *state);
+        panes::show(
+            ui,
+            (236.0, &title),
+            tab,
+            &mut data,
+            |ui, (me, state)| me.sidebar(ui, state),
+            |ui, (me, state)| {
+                if let Status::Failed(title, message) = &me.status {
+                    let p = Palette::of(ui.ctx());
+                    egui::Frame::new()
+                        .fill(p.danger.gamma_multiply(0.1))
+                        .stroke(egui::Stroke::new(1.0, p.danger.gamma_multiply(0.4)))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icons::ERROR).color(p.danger).size(16.0));
+                                ui.label(RichText::new(title).family(theme::semibold_family()));
+                            });
+                            ui.add(
+                                egui::Label::new(RichText::new(message).size(12.5))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                    ui.add_space(12.0);
+                }
+                ui.add_enabled_ui(!me.busy(), |ui| match tab {
+                    Tab::General => me.general_tab(ui, state),
+                    other => {
+                        if other == Tab::Safety {
+                            me.environment_card(ui);
+                        }
+                        let provider = me.provider.as_ref().map(|p| p.as_str().to_string());
+                        if let Some(parsed) = connection_form::tab(
+                            ui,
+                            other,
+                            &mut me.values,
+                            provider.as_deref(),
+                            &mut me.url_paste,
+                        ) {
+                            if me.provider.as_ref().map(|p| p.as_str())
+                                != Some(parsed.provider.as_str())
+                            {
+                                me.select_provider(state, ProviderId::new(parsed.provider.clone()));
+                            }
+                            me.values.extend(parsed.parameters);
+                        }
+                    }
+                });
+            },
+            |ui, (me, state)| me.footer(ui, state),
+        )
+    }
+
+    fn cancel(&mut self, state: &mut AppState) -> bool {
+        if let Some(test) = self.test.take() {
+            test.cancel();
+        }
+        if let Some(connect) = self.connect.take() {
+            // A connection that opens after all is closed by the shell.
+            connect.cancel();
+            state.abandoned_connects.push(connect);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statuses_compare() {
+        assert_ne!(Status::Working("a".into()), Status::None);
+    }
+}

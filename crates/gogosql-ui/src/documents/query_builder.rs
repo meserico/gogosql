@@ -1,0 +1,2030 @@
+//! The visual query builder:
+//! tables as boxes on a canvas, joined by dragging a column onto a column of another box; the
+//! columns ticked in the boxes become the grid of outputs, where each can be renamed,
+//! aggregated, sorted and filtered. The SQL is written live by `gogosql_sql::query_writer` in
+//! the connection's own dialect, and opened in an editor, run there, or wrapped in a CREATE VIEW.
+//!
+//! **Builder** pattern (GoF): [`QueryDesign`] is assembled step by step by the user and turned
+//! into a [`SelectQuery`] by [`QueryDesign::to_query`]; the query writer is the director that
+//! spells it in SQL.
+
+use super::canvas::{self, Canvas};
+use super::{Document, DocumentId};
+use crate::commands::EditorRequest;
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton, IconButton};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Id, Margin, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    Vec2, pos2, vec2,
+};
+use gogosql_abstractions::{
+    AggregateFunction, BackgroundTaskCategory, BackgroundTaskDescriptor, FilterOperator, JoinKind,
+    MetadataNode, MetadataNodeKind, QueryFilter, QueryHaving, QueryJoin, QueryJoinCondition,
+    QueryProjection, QuerySort, QuerySource, QueryUnion, QueryValueKind, SelectQuery, SetOperator,
+    TableDefinition,
+};
+use gogosql_data::Session;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// How an output is sorted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    #[default]
+    None,
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    pub const ALL: [Self; 3] = [Self::None, Self::Ascending, Self::Descending];
+    fn label(self) -> String {
+        match self {
+            Self::None => "—".into(),
+            Self::Ascending => t("Enum_QuerySortDirection_Ascending"),
+            Self::Descending => t("Enum_QuerySortDirection_Descending"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxColumn {
+    pub name: String,
+    pub type_name: String,
+    pub is_key: bool,
+}
+
+/// One table on the canvas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryTable {
+    pub node: MetadataNode,
+    pub alias: String,
+    pub columns: Vec<BoxColumn>,
+    /// False when the definition could not be read: the box still works, as `*`.
+    pub has_columns: bool,
+    pub position: Pos2,
+}
+
+impl QueryTable {
+    fn source(&self) -> QuerySource {
+        QuerySource {
+            name: self.node.name.clone(),
+            schema_name: self.node.schema_name.clone(),
+            alias: self.alias.clone(),
+        }
+    }
+}
+
+/// A line drawn between two columns: the left one was dragged onto the right one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DesignJoin {
+    pub left_alias: String,
+    pub left_column: String,
+    pub right_alias: String,
+    pub right_column: String,
+    pub kind: JoinKind,
+}
+
+impl DesignJoin {
+    fn touches(&self, alias: &str) -> bool {
+        self.left_alias == alias || self.right_alias == alias
+    }
+
+    /// (near, far): the side on another table, and the side on `joined`.
+    fn sides(&self, joined: &str) -> ((&str, &str), (&str, &str)) {
+        let left = (self.left_alias.as_str(), self.left_column.as_str());
+        let right = (self.right_alias.as_str(), self.right_column.as_str());
+        if self.right_alias == joined {
+            (left, right)
+        } else {
+            (right, left)
+        }
+    }
+}
+
+/// One row of the grid: a ticked column and what the query does with it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub alias: String,
+    pub column: String,
+    pub output_alias: String,
+    pub aggregate: AggregateFunction,
+    pub sort: SortDirection,
+    pub sort_priority: u32,
+    pub shown: bool,
+    pub has_filter: bool,
+    pub operator: FilterOperator,
+    pub value: String,
+    pub value_kind: QueryValueKind,
+    pub is_or: bool,
+}
+
+impl Output {
+    pub fn new(alias: &str, column: &str) -> Self {
+        Self {
+            alias: alias.into(),
+            column: column.into(),
+            output_alias: String::new(),
+            aggregate: AggregateFunction::None,
+            sort: SortDirection::None,
+            sort_priority: 0,
+            shown: true,
+            has_filter: false,
+            operator: FilterOperator::Equals,
+            value: String::new(),
+            value_kind: QueryValueKind::Text,
+            is_or: false,
+        }
+    }
+}
+
+/// A HAVING condition: an aggregate of a column compared with a value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HavingRow {
+    pub aggregate: AggregateFunction,
+    /// `alias.column`; empty column means `COUNT(*)`.
+    pub alias: String,
+    pub column: String,
+    pub operator: FilterOperator,
+    pub value: String,
+    pub value_kind: QueryValueKind,
+    pub is_or: bool,
+}
+
+/// A further SELECT combined with the designed one, kept as SQL the user typed or loaded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnionPart {
+    pub operator: SetOperator,
+    pub sql: String,
+}
+
+/// The whole design.
+#[derive(Debug, Clone, Default)]
+pub struct QueryDesign {
+    pub having: Vec<HavingRow>,
+    pub unions: Vec<UnionPart>,
+    pub tables: Vec<QueryTable>,
+    pub joins: Vec<DesignJoin>,
+    pub outputs: Vec<Output>,
+    pub is_distinct: bool,
+    pub has_row_limit: bool,
+    pub row_limit: u32,
+    alias_counter: usize,
+    /// Bumped by `clear`: the aliases start over, so widget ids are salted with it to keep a
+    /// new `t1` from inheriting the drag or hover state of the box that had the name before.
+    pub generation: u64,
+}
+
+impl QueryDesign {
+    pub fn new() -> Self {
+        Self {
+            has_row_limit: true,
+            row_limit: 200,
+            ..Default::default()
+        }
+    }
+
+    pub fn add_table(
+        &mut self,
+        node: MetadataNode,
+        definition: Option<&TableDefinition>,
+    ) -> String {
+        self.alias_counter += 1;
+        let mut alias = format!("t{}", self.alias_counter);
+        while self.table(&alias).is_some() {
+            self.alias_counter += 1;
+            alias = format!("t{}", self.alias_counter);
+        }
+        self.add_table_as(node, definition, alias)
+    }
+
+    /// Adds a box under a given alias (a design read back from SQL keeps the statement's own).
+    pub fn add_table_as(
+        &mut self,
+        node: MetadataNode,
+        definition: Option<&TableDefinition>,
+        alias: String,
+    ) -> String {
+        let columns: Vec<BoxColumn> = definition
+            .map(|d| {
+                d.columns
+                    .iter()
+                    .map(|c| BoxColumn {
+                        name: c.name.clone(),
+                        type_name: c.type_name.clone(),
+                        is_key: c.is_primary_key,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        // The boxes are laid out in a row as they arrive; the user drags them wherever they want.
+        let position = canvas::grid_position(self.tables.len(), 4, vec2(236.0, 260.0));
+        self.tables.push(QueryTable {
+            node,
+            alias: alias.clone(),
+            has_columns: !columns.is_empty(),
+            columns,
+            position,
+        });
+        alias
+    }
+
+    pub fn table(&self, alias: &str) -> Option<&QueryTable> {
+        self.tables.iter().find(|t| t.alias == alias)
+    }
+
+    /// Joins two columns of different boxes, once.
+    pub fn add_join(&mut self, left: (&str, &str), right: (&str, &str)) -> bool {
+        // A table joined to itself through the same box is a cross join written the long way.
+        if left.0 == right.0 {
+            return false;
+        }
+        let same = |j: &DesignJoin, a: (&str, &str), b: (&str, &str)| {
+            j.left_alias == a.0
+                && j.left_column == a.1
+                && j.right_alias == b.0
+                && j.right_column == b.1
+        };
+        if self
+            .joins
+            .iter()
+            .any(|j| same(j, left, right) || same(j, right, left))
+        {
+            return false;
+        }
+        self.joins.push(DesignJoin {
+            left_alias: left.0.into(),
+            left_column: left.1.into(),
+            right_alias: right.0.into(),
+            right_column: right.1.into(),
+            kind: JoinKind::Inner,
+        });
+        true
+    }
+
+    /// Everything referring to the box goes with it: a join or an output naming an alias the
+    /// statement no longer declares would make the SQL unwritable.
+    pub fn remove_table(&mut self, alias: &str) {
+        self.joins.retain(|j| !j.touches(alias));
+        self.outputs.retain(|o| o.alias != alias);
+        self.tables.retain(|t| t.alias != alias);
+    }
+
+    pub fn clear(&mut self) {
+        self.tables.clear();
+        self.joins.clear();
+        self.outputs.clear();
+        self.having.clear();
+        self.unions.clear();
+        self.alias_counter = 0;
+        self.generation += 1;
+    }
+
+    pub fn is_selected(&self, alias: &str, column: &str) -> bool {
+        self.outputs
+            .iter()
+            .any(|o| o.alias == alias && o.column == column)
+    }
+
+    /// Ticking a column in its box adds it to the grid; unticking takes it away, so the box
+    /// and the grid can never disagree about what the query returns.
+    pub fn toggle_column(&mut self, alias: &str, column: &str) {
+        if let Some(index) = self
+            .outputs
+            .iter()
+            .position(|o| o.alias == alias && o.column == column)
+        {
+            self.outputs.remove(index);
+        } else {
+            self.outputs.push(Output::new(alias, column));
+        }
+    }
+
+    pub fn move_output(&mut self, index: usize, up: bool) {
+        let target = if up {
+            index.checked_sub(1)
+        } else {
+            Some(index + 1)
+        };
+        if let Some(target) = target.filter(|t| *t < self.outputs.len()) {
+            self.outputs.swap(index, target);
+        }
+    }
+
+    /// A sort just switched on goes after the sorts already there.
+    pub fn set_sort(&mut self, index: usize, sort: SortDirection) {
+        let next = self
+            .outputs
+            .iter()
+            .map(|o| o.sort_priority)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        if let Some(output) = self.outputs.get_mut(index) {
+            if output.sort == SortDirection::None && sort != SortDirection::None {
+                output.sort_priority = next;
+            }
+            output.sort = sort;
+        }
+    }
+
+    pub fn to_query(&self) -> SelectQuery {
+        let Some(first) = self.tables.first() else {
+            return SelectQuery::default();
+        };
+        let mut joins = Vec::new();
+        let mut placed: Vec<&str> = vec![first.alias.as_str()];
+        for table in self.tables.iter().skip(1) {
+            let alias = table.alias.as_str();
+            // Every line between this table and one already placed is part of the join: the second
+            // column of a composite key, or a table joined to two earlier ones.
+            let connecting: Vec<&DesignJoin> = self
+                .joins
+                .iter()
+                .filter(|j| {
+                    j.touches(alias)
+                        && placed
+                            .iter()
+                            .any(|earlier| *earlier != alias && j.touches(earlier))
+                })
+                .collect();
+            match connecting.split_first() {
+                None => {
+                    // Nothing connects this table yet: saying so in the statement is honest;
+                    // leaving it out would quietly drop a table the user put on the canvas.
+                    joins.push(QueryJoin {
+                        kind: JoinKind::Cross,
+                        source: table.source(),
+                        left_alias: String::new(),
+                        left_column: String::new(),
+                        right_column: String::new(),
+                        more_conditions: Vec::new(),
+                    });
+                }
+                Some((first_join, more)) => {
+                    let (near, far) = first_join.sides(alias);
+                    // When the line was drawn the other way round, its outer side is mirrored to keep
+                    // meaning the same rows: "every customer" must not turn into "every order".
+                    let kind = if first_join.right_alias == alias {
+                        first_join.kind
+                    } else {
+                        first_join.kind.mirrored()
+                    };
+                    joins.push(QueryJoin {
+                        kind,
+                        source: table.source(),
+                        left_alias: near.0.into(),
+                        left_column: near.1.into(),
+                        right_column: far.1.into(),
+                        more_conditions: more
+                            .iter()
+                            .map(|j| {
+                                let (n, f) = j.sides(alias);
+                                QueryJoinCondition {
+                                    left_alias: n.0.into(),
+                                    left_column: n.1.into(),
+                                    right_column: f.1.into(),
+                                }
+                            })
+                            .collect(),
+                    });
+                }
+            }
+            placed.push(alias);
+        }
+        let mut sorted: Vec<&Output> = self
+            .outputs
+            .iter()
+            .filter(|o| o.sort != SortDirection::None)
+            .collect();
+        sorted.sort_by_key(|o| o.sort_priority);
+        SelectQuery {
+            from: Some(first.source()),
+            joins,
+            projections: self
+                .outputs
+                .iter()
+                .filter(|o| o.shown)
+                .map(|o| QueryProjection {
+                    alias: o.alias.clone(),
+                    column: o.column.clone(),
+                    aggregate: o.aggregate,
+                    output_alias: (!o.output_alias.trim().is_empty())
+                        .then(|| o.output_alias.trim().to_string()),
+                })
+                .collect(),
+            filters: self
+                .outputs
+                .iter()
+                .filter(|o| o.has_filter)
+                .map(|o| QueryFilter {
+                    alias: o.alias.clone(),
+                    column: o.column.clone(),
+                    operator: o.operator,
+                    value: o.operator.needs_value().then(|| o.value.clone()),
+                    value_kind: o.value_kind,
+                    is_or: o.is_or,
+                })
+                .collect(),
+            sorts: sorted
+                .iter()
+                .map(|o| QuerySort {
+                    alias: o.alias.clone(),
+                    column: o.column.clone(),
+                    descending: o.sort == SortDirection::Descending,
+                })
+                .collect(),
+            is_distinct: self.is_distinct,
+            row_limit: (self.has_row_limit && self.row_limit > 0).then_some(self.row_limit),
+            having: self
+                .having
+                .iter()
+                .map(|h| QueryHaving {
+                    aggregate: h.aggregate,
+                    filter: QueryFilter {
+                        alias: h.alias.clone(),
+                        column: h.column.clone(),
+                        operator: h.operator,
+                        value: h.operator.needs_value().then(|| h.value.clone()),
+                        value_kind: h.value_kind,
+                        is_or: h.is_or,
+                    },
+                })
+                .collect(),
+            unions: self
+                .unions
+                .iter()
+                .filter_map(|u| {
+                    let read = gogosql_sql::query_reader::read(&u.sql)?;
+                    read.query.from.is_some().then_some(QueryUnion {
+                        operator: u.operator,
+                        query: read.query,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Rebuilds the design from a query read back from SQL. `tables` gives, per alias, the
+    /// object and its definition as they were found in the catalogue.
+    pub fn load_query(
+        &mut self,
+        query: &SelectQuery,
+        tables: Vec<(String, MetadataNode, Option<TableDefinition>)>,
+        dialect: &dyn gogosql_sql::Dialect,
+    ) {
+        self.clear();
+        for (alias, node, definition) in tables {
+            self.add_table_as(node, definition.as_ref(), alias);
+        }
+        for join in &query.joins {
+            if join.kind == JoinKind::Cross {
+                continue;
+            }
+            let right = join.source.alias.clone();
+            let mut pairs = vec![(
+                join.left_alias.clone(),
+                join.left_column.clone(),
+                join.right_column.clone(),
+            )];
+            pairs.extend(join.more_conditions.iter().map(|c| {
+                (
+                    c.left_alias.clone(),
+                    c.left_column.clone(),
+                    c.right_column.clone(),
+                )
+            }));
+            for (left_alias, left_column, right_column) in pairs {
+                self.joins.push(DesignJoin {
+                    left_alias,
+                    left_column,
+                    right_alias: right.clone(),
+                    right_column,
+                    kind: join.kind,
+                });
+            }
+        }
+        for projection in &query.projections {
+            let mut output = Output::new(&projection.alias, &projection.column);
+            output.aggregate = projection.aggregate;
+            output.output_alias = projection.output_alias.clone().unwrap_or_default();
+            self.outputs.push(output);
+        }
+        for filter in &query.filters {
+            let index =
+                match self.outputs.iter().position(|o| {
+                    o.alias == filter.alias && o.column == filter.column && !o.has_filter
+                }) {
+                    Some(index) => index,
+                    None => {
+                        let mut output = Output::new(&filter.alias, &filter.column);
+                        output.shown = false;
+                        self.outputs.push(output);
+                        self.outputs.len() - 1
+                    }
+                };
+            let output = &mut self.outputs[index];
+            output.has_filter = true;
+            output.operator = filter.operator;
+            output.value = filter.value.clone().unwrap_or_default();
+            output.value_kind = filter.value_kind;
+            output.is_or = filter.is_or;
+        }
+        for (priority, sort) in query.sorts.iter().enumerate() {
+            let index = match self.outputs.iter().position(|o| {
+                o.alias == sort.alias && o.column == sort.column && o.sort == SortDirection::None
+            }) {
+                Some(index) => index,
+                None => {
+                    let mut output = Output::new(&sort.alias, &sort.column);
+                    output.shown = false;
+                    self.outputs.push(output);
+                    self.outputs.len() - 1
+                }
+            };
+            let output = &mut self.outputs[index];
+            output.sort = if sort.descending {
+                SortDirection::Descending
+            } else {
+                SortDirection::Ascending
+            };
+            output.sort_priority = priority as u32 + 1;
+        }
+        self.having = query
+            .having
+            .iter()
+            .map(|h| HavingRow {
+                aggregate: h.aggregate,
+                alias: h.filter.alias.clone(),
+                column: h.filter.column.clone(),
+                operator: h.filter.operator,
+                value: h.filter.value.clone().unwrap_or_default(),
+                value_kind: h.filter.value_kind,
+                is_or: h.filter.is_or,
+            })
+            .collect();
+        self.unions = query
+            .unions
+            .iter()
+            .map(|u| {
+                let sql = gogosql_sql::query_writer::write(dialect, &u.query);
+                let sql = sql
+                    .trim_end()
+                    .trim_end_matches(dialect.statement_terminator().trim())
+                    .trim_end()
+                    .to_string();
+                UnionPart {
+                    operator: u.operator,
+                    sql,
+                }
+            })
+            .collect();
+        self.is_distinct = query.is_distinct;
+        self.has_row_limit = query.row_limit.is_some();
+        if let Some(limit) = query.row_limit {
+            self.row_limit = limit;
+        }
+    }
+
+    /// What the user should know about the query, in their language.
+    pub fn warnings(&self, query: &SelectQuery) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if query.joins.iter().any(|j| j.kind == JoinKind::Cross) {
+            warnings.push(t("Query_Warning_CrossJoin"));
+        }
+        let semi: HashSet<&str> = query
+            .joins
+            .iter()
+            .filter(|j| j.kind.is_semi())
+            .map(|j| j.source.alias.as_str())
+            .collect();
+        if query
+            .projections
+            .iter()
+            .any(|p| semi.contains(p.alias.as_str()))
+            || query
+                .filters
+                .iter()
+                .any(|f| semi.contains(f.alias.as_str()))
+            || query.sorts.iter().any(|s| semi.contains(s.alias.as_str()))
+        {
+            warnings.push(t("Query_Warning_SemiJoinColumns"));
+        }
+        for part in &self.unions {
+            match gogosql_sql::query_reader::read(&part.sql) {
+                Some(read) if read.query.from.is_some() && read.unsupported.is_empty() => {
+                    let columns = read.query.projections.len();
+                    if columns != query.projections.len() {
+                        warnings.push(t("Query_Warning_UnionColumns"));
+                    }
+                }
+                _ => warnings.push(t("Query_Warning_UnionUnreadable")),
+            }
+        }
+        if !self.tables.is_empty() && self.outputs.is_empty() {
+            warnings.push(t("Query_Warning_NoColumns"));
+        }
+        if query
+            .projections
+            .iter()
+            .any(|p| p.aggregate != AggregateFunction::None)
+        {
+            // A grouped query can only order by what it groups by. Filters are written as WHERE,
+            // which applies before the grouping, so any filter is valid.
+            let grouped: Vec<(&str, &str)> = query
+                .projections
+                .iter()
+                .filter(|p| p.aggregate == AggregateFunction::None)
+                .map(|p| (p.alias.as_str(), p.column.as_str()))
+                .collect();
+            for sort in &query.sorts {
+                if !grouped.contains(&(sort.alias.as_str(), sort.column.as_str())) {
+                    warnings.push(tf(
+                        "Query_Warning_GroupedSort",
+                        &[&format!("{}.{}", sort.alias, sort.column)],
+                    ));
+                }
+            }
+        }
+        for table in self.tables.iter().filter(|t| !t.has_columns) {
+            warnings.push(tf("Query_Warning_NoColumnList", &[&table.node.name]));
+        }
+        if !self.sort_priorities_valid() {
+            warnings.push(t("Query_Warning_SortPriority"));
+        }
+        warnings
+    }
+
+    /// Every sorted output has its own priority, 1 or more: two equal ones would leave the
+    /// order of the ORDER BY to chance.
+    pub fn sort_priorities_valid(&self) -> bool {
+        let mut seen = HashSet::new();
+        self.outputs
+            .iter()
+            .filter(|o| o.sort != SortDirection::None)
+            .all(|o| o.sort_priority >= 1 && seen.insert(o.sort_priority))
+    }
+}
+
+const BOX_WIDTH: f32 = 210.0;
+const HEADER: f32 = 28.0;
+const ROW: f32 = 20.0;
+const MAX_ROWS: usize = 14;
+
+fn box_rect(table: &QueryTable) -> Rect {
+    let rows = table.columns.len().clamp(1, MAX_ROWS);
+    Rect::from_min_size(
+        table.position,
+        vec2(BOX_WIDTH, HEADER + rows as f32 * ROW + 6.0),
+    )
+}
+
+/// The tables of a statement read back from SQL, with their definitions when they could be read.
+type LoadedTables = Vec<(String, MetadataNode, Option<TableDefinition>)>;
+
+/// The builder document.
+pub struct QueryBuilderDocument {
+    id: DocumentId,
+    session: Arc<Session>,
+    design: QueryDesign,
+    catalogue: Option<Pending<Vec<MetadataNode>>>,
+    available: Vec<MetadataNode>,
+    filter: String,
+    adding: Vec<Pending<(MetadataNode, Option<TableDefinition>)>>,
+    canvas: Canvas,
+    /// The column being dragged towards another box, to join on.
+    dragging: Option<(String, String)>,
+    /// The box being moved.
+    moving: Option<String>,
+    sql: String,
+    warnings: Vec<String>,
+    /// The name being typed for "Save as view", while its dialog is up.
+    view_name: Option<String>,
+    /// The SQL being typed in the "Load SQL" dialog, while it is up.
+    load_sql: Option<String>,
+    /// A statement read back from SQL, waiting for its tables' definitions.
+    loading: Option<(gogosql_sql::query_reader::ReadQuery, Pending<LoadedTables>)>,
+    /// The parts of the last loaded statement the builder could not express.
+    load_notes: Vec<String>,
+}
+
+impl QueryBuilderDocument {
+    pub fn new(
+        state: &AppState,
+        id: DocumentId,
+        session: Arc<Session>,
+        node: Option<MetadataNode>,
+    ) -> Self {
+        let worker = session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        let catalogue = Some(state.spawn(descriptor, move |_, _| {
+            canvas::collect_tables(&worker, None)
+        }));
+        let mut document = Self {
+            id,
+            session,
+            design: QueryDesign::new(),
+            catalogue,
+            available: Vec::new(),
+            filter: String::new(),
+            adding: Vec::new(),
+            canvas: Canvas::default(),
+            dragging: None,
+            moving: None,
+            sql: String::new(),
+            warnings: Vec::new(),
+            view_name: None,
+            load_sql: None,
+            loading: None,
+            load_notes: Vec::new(),
+        };
+        if let Some(node) = node {
+            document.add(state, node);
+        }
+        document.refresh();
+        document
+    }
+
+    /// A builder opened on a design already made (the documentation screenshots use it).
+    pub fn with_design(
+        state: &AppState,
+        id: DocumentId,
+        session: Arc<Session>,
+        design: QueryDesign,
+    ) -> Self {
+        let mut document = Self::new(state, id, session, None);
+        document.design = design;
+        document.refresh();
+        document
+    }
+
+    fn add(&mut self, state: &AppState, node: MetadataNode) {
+        let session = self.session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        // A box with no column list is still usable, and the warnings say so.
+        self.adding.push(state.spawn(descriptor, move |_, _| {
+            let definition = session.table_definition(&node).ok().flatten();
+            Ok((node, definition))
+        }));
+    }
+
+    /// Reads `sql` and starts loading the definitions of the tables it names.
+    fn start_load(&mut self, state: &AppState, sql: &str) {
+        let Some(read) = gogosql_sql::query_reader::read(sql) else {
+            self.load_notes = vec![t("Query_Load_NotSelect")];
+            return;
+        };
+        let mut sources = Vec::new();
+        if let Some(from) = &read.query.from {
+            sources.push(from.clone());
+        }
+        sources.extend(read.query.joins.iter().map(|j| j.source.clone()));
+        let found: Vec<(String, MetadataNode)> = sources
+            .into_iter()
+            .map(|source| {
+                let node = self
+                    .available
+                    .iter()
+                    .find(|n| {
+                        n.name.eq_ignore_ascii_case(&source.name)
+                            && source.schema_name.as_deref().is_none_or(|s| {
+                                n.schema_name
+                                    .as_deref()
+                                    .is_some_and(|ns| ns.eq_ignore_ascii_case(s))
+                            })
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        let mut node = MetadataNode::new(
+                            source.name.clone(),
+                            source.name.clone(),
+                            MetadataNodeKind::Table,
+                        );
+                        node.schema_name = source.schema_name.clone();
+                        node
+                    });
+                (source.alias, node)
+            })
+            .collect();
+        let session = self.session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        let pending = state.spawn(descriptor, move |_, _| {
+            Ok(found
+                .into_iter()
+                .map(|(alias, node)| {
+                    let definition = session.table_definition(&node).ok().flatten();
+                    (alias, node, definition)
+                })
+                .collect())
+        });
+        self.loading = Some((read, pending));
+    }
+
+    /// The "Load SQL" dialog.
+    fn load_sql_dialog(&mut self, ui: &mut Ui, state: &AppState) {
+        let Some(text) = &mut self.load_sql else {
+            return;
+        };
+        let mut done: Option<bool> = None;
+        let modal = egui::Modal::new(Id::unique(("qb_load_sql", self.id))).show(ui.ctx(), |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new(t("Query_LoadSql")).family(theme::semibold_family()));
+            ui.label(
+                RichText::new(t("Query_LoadSql_Hint"))
+                    .size(12.0)
+                    .color(Palette::of(ui.ctx()).muted),
+            );
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(text)
+                            .code_editor()
+                            .desired_rows(12)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if widgets::button_enabled(ui, !text.trim().is_empty(), None, &t("Common_Ok"))
+                    .clicked()
+                {
+                    done = Some(true);
+                }
+                if ui.button(t("Common_Cancel")).clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            done = done.or(Some(false));
+        }
+        match done {
+            Some(true) => {
+                let sql = self.load_sql.take().unwrap_or_default();
+                self.start_load(state, &sql);
+            }
+            Some(false) => self.load_sql = None,
+            None => {}
+        }
+    }
+
+    /// HAVING conditions and UNION parts.
+    fn having_and_unions(&mut self, ui: &mut Ui) -> bool {
+        let p = Palette::of(ui.ctx());
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Query_Having")).family(theme::semibold_family()));
+            if ui
+                .add(IconButton::new(icons::PLUS, t("Query_AddHaving")).color(p.muted))
+                .clicked()
+            {
+                let (alias, column) = self
+                    .design
+                    .outputs
+                    .iter()
+                    .find(|o| o.aggregate != AggregateFunction::None)
+                    .map(|o| (o.alias.clone(), o.column.clone()))
+                    .unwrap_or_default();
+                self.design.having.push(HavingRow {
+                    aggregate: AggregateFunction::Count,
+                    alias,
+                    column,
+                    operator: FilterOperator::GreaterThan,
+                    value: "0".into(),
+                    value_kind: QueryValueKind::Number,
+                    is_or: false,
+                });
+                changed = true;
+            }
+        });
+        let mut columns: Vec<(String, String)> = vec![(String::new(), String::new())];
+        for table in &self.design.tables {
+            for column in &table.columns {
+                columns.push((table.alias.clone(), column.name.clone()));
+            }
+        }
+        let aggregates: Vec<AggregateFunction> = AggregateFunction::ALL
+            .into_iter()
+            .filter(|a| *a != AggregateFunction::None)
+            .collect();
+        let operators: Vec<FilterOperator> = FilterOperator::ALL
+            .into_iter()
+            .filter(|o| {
+                !matches!(
+                    o,
+                    FilterOperator::Contains
+                        | FilterOperator::StartsWith
+                        | FilterOperator::EndsWith
+                        | FilterOperator::IsNull
+                        | FilterOperator::IsNotNull
+                        | FilterOperator::In
+                )
+            })
+            .collect();
+        let mut removed = None;
+        for (index, row) in self.design.having.iter_mut().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                if index > 0 {
+                    let mut or = row.is_or;
+                    changed |= widgets::combo(
+                        ui,
+                        ("qb_hv_or", index),
+                        &t("A11y_AndOr"),
+                        &mut or,
+                        &[false, true],
+                        52.0,
+                        |o| {
+                            if *o { "OR".into() } else { "AND".into() }
+                        },
+                    );
+                    row.is_or = or;
+                }
+                changed |= widgets::combo(
+                    ui,
+                    ("qb_hv_agg", index),
+                    &t("A11y_Aggregate"),
+                    &mut row.aggregate,
+                    &aggregates,
+                    90.0,
+                    |a| t(&a.key()),
+                );
+                let mut selected = (row.alias.clone(), row.column.clone());
+                if widgets::combo(
+                    ui,
+                    ("qb_hv_col", index),
+                    &t("Detail_Column"),
+                    &mut selected,
+                    &columns,
+                    120.0,
+                    |(a, c)| {
+                        if c.is_empty() {
+                            "*".into()
+                        } else {
+                            format!("{a}.{c}")
+                        }
+                    },
+                ) {
+                    row.alias = selected.0;
+                    row.column = selected.1;
+                    changed = true;
+                }
+                changed |= widgets::combo(
+                    ui,
+                    ("qb_hv_op", index),
+                    &t("A11y_Operator"),
+                    &mut row.operator,
+                    &operators,
+                    80.0,
+                    |o| t(&o.key()),
+                );
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut row.value).desired_width(70.0))
+                    .changed();
+                changed |= widgets::combo(
+                    ui,
+                    ("qb_hv_kind", index),
+                    &t("A11y_ValueKind"),
+                    &mut row.value_kind,
+                    &QueryValueKind::ALL,
+                    80.0,
+                    |k| t(&k.key()),
+                );
+                if ui
+                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
+                    .clicked()
+                {
+                    removed = Some(index);
+                }
+            });
+        }
+        if let Some(index) = removed {
+            self.design.having.remove(index);
+            changed = true;
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(t("Query_Unions")).family(theme::semibold_family()));
+            if ui
+                .add(IconButton::new(icons::PLUS, t("Query_AddUnion")).color(p.muted))
+                .clicked()
+            {
+                self.design.unions.push(UnionPart {
+                    operator: SetOperator::Union,
+                    sql: "SELECT ".into(),
+                });
+                changed = true;
+            }
+        });
+        let mut removed = None;
+        for (index, part) in self.design.unions.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                changed |= widgets::combo(
+                    ui,
+                    ("qb_union_op", index),
+                    &t("A11y_SetOperator"),
+                    &mut part.operator,
+                    &SetOperator::ALL,
+                    110.0,
+                    |o| o.keyword().to_string(),
+                );
+                if ui
+                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveRow")).color(p.muted))
+                    .clicked()
+                {
+                    removed = Some(index);
+                }
+            });
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut part.sql)
+                        .code_editor()
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
+        }
+        if let Some(index) = removed {
+            self.design.unions.remove(index);
+            changed = true;
+        }
+        changed
+    }
+
+    fn refresh(&mut self) {
+        let query = self.design.to_query();
+        // A dangling reference means the design is mid-edit; the warnings say what is missing.
+        self.sql = gogosql_sql::query_writer::try_write(self.session.dialect().as_ref(), &query)
+            .unwrap_or_default();
+        self.warnings = self.design.warnings(&query);
+    }
+
+    fn send_sql(&self, state: &mut AppState, sql: String, run: bool) {
+        state.send(
+            EditorRequest {
+                session: Some(self.session.clone()),
+                sql: Some(sql),
+                title: Some(t("Query_Title")),
+                run,
+                path: None,
+            }
+            .into_command(),
+        );
+    }
+
+    /// Asks the view's name before writing the CREATE VIEW.
+    fn view_name_dialog(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let Some(name) = &mut self.view_name else {
+            return;
+        };
+        let mut done: Option<bool> = None;
+        let modal = egui::Modal::new(Id::unique(("qb_view_name", self.id))).show(ui.ctx(), |ui| {
+            ui.set_width(320.0);
+            ui.label(RichText::new(t("Query_SaveAsView")).family(theme::semibold_family()));
+            ui.add_space(6.0);
+            ui.label(t("Query_ViewName"));
+            let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+            r.request_focus();
+            let valid = !name.trim().is_empty();
+            if !valid {
+                ui.label(
+                    RichText::new(t("Validation_ViewNameRequired"))
+                        .size(12.0)
+                        .color(Palette::of(ui.ctx()).muted),
+                );
+            }
+            if valid && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                done = Some(true);
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if widgets::button_enabled(ui, valid, None, &t("Common_Ok")).clicked() {
+                    done = Some(true);
+                }
+                if ui.button(t("Common_Cancel")).clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        if modal.should_close() {
+            done = done.or(Some(false));
+        }
+        match done {
+            Some(true) => {
+                let name = self.view_name.take().unwrap_or_default();
+                let schema = self
+                    .design
+                    .tables
+                    .first()
+                    .and_then(|t| t.node.schema_name.clone());
+                let statement = self.session.dialect().write_create_view(
+                    schema.as_deref(),
+                    name.trim(),
+                    &self.sql,
+                );
+                self.send_sql(state, statement, false);
+            }
+            Some(false) => self.view_name = None,
+            None => {}
+        }
+    }
+
+    fn tables_panel(&mut self, ui: &mut Ui, state: &AppState) {
+        let p = Palette::of(ui.ctx());
+        ui.label(RichText::new(t("Query_Tables")).family(theme::semibold_family()));
+        widgets::search_field(
+            ui,
+            &mut self.filter,
+            &t("Query_TableFilter"),
+            ui.available_width(),
+        );
+        ui.add_space(4.0);
+        if self.catalogue.is_some() {
+            widgets::indeterminate_bar(ui, ui.available_width(), 3.0);
+        }
+        let needle = self.filter.trim().to_lowercase();
+        let mut chosen = None;
+        egui::ScrollArea::vertical()
+            .id_salt(("qb_tables", self.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for node in self
+                    .available
+                    .iter()
+                    .filter(|n| needle.is_empty() || n.name.to_lowercase().contains(&needle))
+                {
+                    let icon = if node.kind == gogosql_abstractions::MetadataNodeKind::Table {
+                        icons::TABLE
+                    } else {
+                        icons::VIEW
+                    };
+                    let response = widgets::list_row(ui, false, 24.0, |ui| {
+                        ui.label(RichText::new(icon).color(p.muted));
+                        ui.label(&node.name);
+                        if let Some(schema) = &node.schema_name {
+                            ui.label(RichText::new(schema).size(11.0).color(p.muted));
+                        }
+                    })
+                    .on_hover_text(t("Query_AddTable"));
+                    // The second click of a double-click is also a click: it must not add the table twice.
+                    if response.clicked() && !response.double_clicked() {
+                        chosen = Some(node.clone());
+                    }
+                }
+            });
+        if let Some(node) = chosen {
+            self.add(state, node);
+        }
+    }
+
+    fn diagram(&mut self, ui: &mut Ui) -> bool {
+        let p = Palette::of(ui.ctx());
+        let mut changed = false;
+        let (rect, background) =
+            ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, p.surface_alt);
+        // A dotted grid says "this is a canvas you can move".
+        let origin = rect.min;
+        let spacing = 24.0 * self.canvas.zoom;
+        if spacing > 6.0 {
+            let start = self.canvas.offset.x.rem_euclid(spacing);
+            let start_y = self.canvas.offset.y.rem_euclid(spacing);
+            let mut x = rect.left() + start;
+            while x < rect.right() {
+                let mut y = rect.top() + start_y;
+                while y < rect.bottom() {
+                    painter.circle_filled(pos2(x, y), 0.8, p.border);
+                    y += spacing;
+                }
+                x += spacing;
+            }
+        }
+        if self.design.tables.is_empty() {
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                t("Query_Empty"),
+                FontId::proportional(14.0),
+                p.muted,
+            );
+        } else {
+            painter.text(
+                rect.left_bottom() + vec2(10.0, -10.0),
+                Align2::LEFT_BOTTOM,
+                t("Query_JoinHint"),
+                FontId::proportional(12.0),
+                p.muted,
+            );
+        }
+        let zoom = self.canvas.zoom;
+        let mut column_rects: Vec<(String, String, Rect)> = Vec::new();
+        let mut box_rects: Vec<(String, Rect)> = Vec::new();
+        for table in &self.design.tables {
+            let screen = self.canvas.rect_to_screen(origin, box_rect(table));
+            box_rects.push((table.alias.clone(), screen));
+            for (i, column) in table.columns.iter().take(MAX_ROWS).enumerate() {
+                let top = screen.top() + (HEADER + i as f32 * ROW) * zoom;
+                column_rects.push((
+                    table.alias.clone(),
+                    column.name.clone(),
+                    Rect::from_min_max(
+                        pos2(screen.left(), top),
+                        pos2(screen.right(), top + ROW * zoom),
+                    ),
+                ));
+            }
+        }
+        // Lines first, under the boxes.
+        for join in &self.design.joins {
+            let find = |a: &str, c: &str| {
+                column_rects
+                    .iter()
+                    .find(|(x, y, _)| x == a && y == c)
+                    .map(|(_, _, r)| *r)
+            };
+            let boxes = |a: &str| box_rects.iter().find(|(x, _)| x == a).map(|(_, r)| *r);
+            if let (Some(l), Some(r), Some(lb), Some(rb)) = (
+                find(&join.left_alias, &join.left_column),
+                find(&join.right_alias, &join.right_column),
+                boxes(&join.left_alias),
+                boxes(&join.right_alias),
+            ) {
+                let middle = canvas::link(
+                    &painter,
+                    lb,
+                    rb,
+                    l.center().y,
+                    r.center().y,
+                    Stroke::new(1.6, p.accent),
+                );
+                painter.text(
+                    middle,
+                    Align2::CENTER_CENTER,
+                    t(join.kind.key()),
+                    FontId::proportional(10.0 * zoom.max(0.8)),
+                    p.muted,
+                );
+            }
+        }
+        let mut toggled = None;
+        let mut removed = None;
+        let generation = self.design.generation;
+        for table in &self.design.tables {
+            let screen = self.canvas.rect_to_screen(origin, box_rect(table));
+            painter.rect(
+                screen,
+                CornerRadius::same(6),
+                p.surface,
+                Stroke::new(1.0, p.border),
+                egui::StrokeKind::Inside,
+            );
+            let header = Rect::from_min_size(screen.min, vec2(screen.width(), HEADER * zoom));
+            painter.rect_filled(
+                header,
+                CornerRadius {
+                    nw: 6,
+                    ne: 6,
+                    sw: 0,
+                    se: 0,
+                },
+                p.accent_soft,
+            );
+            painter.text(
+                header.left_center() + vec2(8.0 * zoom, 0.0),
+                Align2::LEFT_CENTER,
+                format!("{}  {}", table.node.name, table.alias),
+                FontId::proportional(13.0 * zoom),
+                p.foreground,
+            );
+            let close = Rect::from_center_size(
+                header.right_center() - vec2(12.0 * zoom, 0.0),
+                Vec2::splat(16.0 * zoom),
+            );
+            let close_response = ui.interact(
+                close,
+                Id::unique(("qb_close", self.id, generation, &table.alias)),
+                Sense::click(),
+            );
+            painter.text(
+                close.center(),
+                Align2::CENTER_CENTER,
+                icons::CLOSE,
+                FontId::proportional(12.0 * zoom),
+                if close_response.hovered() {
+                    p.danger
+                } else {
+                    p.muted
+                },
+            );
+            if close_response
+                .on_hover_text(t("Query_RemoveTable"))
+                .clicked()
+            {
+                removed = Some(table.alias.clone());
+            }
+            let header_response = ui.interact(
+                header.with_max_x(close.left()),
+                Id::unique(("qb_header", self.id, generation, &table.alias)),
+                Sense::drag(),
+            );
+            if header_response.drag_started() {
+                self.moving = Some(table.alias.clone());
+            }
+            if !table.has_columns {
+                painter.text(
+                    screen.center() + vec2(0.0, HEADER * zoom / 2.0),
+                    Align2::CENTER_CENTER,
+                    "*",
+                    FontId::monospace(14.0 * zoom),
+                    p.muted,
+                );
+            }
+            for (i, column) in table.columns.iter().take(MAX_ROWS).enumerate() {
+                let top = screen.top() + (HEADER + i as f32 * ROW) * zoom;
+                let row = Rect::from_min_max(
+                    pos2(screen.left() + 1.0, top),
+                    pos2(screen.right() - 1.0, top + ROW * zoom),
+                );
+                let response = ui.interact(
+                    row,
+                    Id::unique(("qb_col", self.id, generation, &table.alias, &column.name)),
+                    Sense::click_and_drag(),
+                );
+                if response.hovered() {
+                    painter.rect_filled(row, 0.0, p.hover);
+                }
+                let selected = self.design.is_selected(&table.alias, &column.name);
+                let check = Rect::from_center_size(
+                    row.left_center() + vec2(12.0 * zoom, 0.0),
+                    Vec2::splat(11.0 * zoom),
+                );
+                painter.rect(
+                    check,
+                    CornerRadius::same(2),
+                    if selected {
+                        p.accent
+                    } else {
+                        Color32::TRANSPARENT
+                    },
+                    Stroke::new(1.0, if selected { p.accent } else { p.border_strong }),
+                    egui::StrokeKind::Inside,
+                );
+                if selected {
+                    painter.text(
+                        check.center(),
+                        Align2::CENTER_CENTER,
+                        icons::CHECK,
+                        FontId::proportional(9.0 * zoom),
+                        Color32::WHITE,
+                    );
+                }
+                let name = if column.is_key {
+                    format!("{}  {}", icons::KEY, column.name)
+                } else {
+                    column.name.clone()
+                };
+                painter.text(
+                    check.right_center() + vec2(6.0 * zoom, 0.0),
+                    Align2::LEFT_CENTER,
+                    name,
+                    FontId::proportional(12.0 * zoom),
+                    p.foreground,
+                );
+                painter.text(
+                    row.right_center() - vec2(6.0 * zoom, 0.0),
+                    Align2::RIGHT_CENTER,
+                    &column.type_name,
+                    FontId::monospace(10.0 * zoom),
+                    p.muted,
+                );
+                if response.clicked() {
+                    toggled = Some((table.alias.clone(), column.name.clone()));
+                }
+                if response.drag_started() {
+                    self.dragging = Some((table.alias.clone(), column.name.clone()));
+                }
+            }
+        }
+        // The box being moved follows the pointer.
+        if let Some(alias) = &self.moving {
+            let delta = ui.input(|i| i.pointer.delta()) / zoom;
+            if let Some(table) = self.design.tables.iter_mut().find(|t| &t.alias == alias) {
+                table.position += delta;
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                self.moving = None;
+            }
+        }
+        // A column being dragged draws a line to the pointer; dropped on another column, it joins.
+        if let Some((alias, column)) = self.dragging.clone() {
+            let pointer = ui.input(|i| i.pointer.interact_pos());
+            if let (Some(pointer), Some((_, _, from))) = (
+                pointer,
+                column_rects
+                    .iter()
+                    .find(|(a, c, _)| *a == alias && *c == column),
+            ) {
+                painter.line_segment([from.right_center(), pointer], Stroke::new(1.5, p.accent));
+            }
+            if !ui.input(|i| i.pointer.primary_down()) {
+                if let Some(pointer) = pointer
+                    && let Some((a, c, _)) = column_rects
+                        .iter()
+                        .find(|(a, _, r)| r.contains(pointer) && *a != alias)
+                {
+                    changed |= self.design.add_join((&alias, &column), (a, c));
+                }
+                self.dragging = None;
+            }
+            ui.ctx().request_repaint();
+        }
+        if self.moving.is_none() && self.dragging.is_none() {
+            self.canvas.interact(ui, origin, &background);
+        }
+        if let Some((alias, column)) = toggled {
+            self.design.toggle_column(&alias, &column);
+            changed = true;
+        }
+        if let Some(alias) = removed {
+            self.design.remove_table(&alias);
+            changed = true;
+        }
+        changed
+    }
+
+    fn grid(&mut self, ui: &mut Ui) -> bool {
+        let p = Palette::of(ui.ctx());
+        let mut changed = false;
+        let mut moved = None;
+        let mut removed = None;
+        let mut sorts = Vec::new();
+        egui::ScrollArea::both()
+            .id_salt(("qb_grid", self.id))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Grid::new(("qb_outputs", self.id))
+                    .num_columns(11)
+                    .striped(true)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        for key in [
+                            "Query_Grid_Column",
+                            "Query_Grid_Alias",
+                            "Query_Grid_Show",
+                            "Query_Grid_Aggregate",
+                            "Query_Grid_Sort",
+                            "Query_Grid_Order",
+                            "Query_Grid_Operator",
+                            "Query_Grid_Value",
+                            "Query_Grid_ValueKind",
+                            "Query_Grid_Or",
+                        ] {
+                            ui.label(RichText::new(t(key)).size(12.0).color(p.muted));
+                        }
+                        ui.label("");
+                        ui.end_row();
+                        let count = self.design.outputs.len();
+                        for (index, output) in self.design.outputs.iter_mut().enumerate() {
+                            ui.label(
+                                RichText::new(format!("{}.{}", output.alias, output.column))
+                                    .monospace(),
+                            );
+                            changed |= ui
+                                .add_sized(
+                                    [90.0, 24.0],
+                                    egui::TextEdit::singleline(&mut output.output_alias),
+                                )
+                                .changed();
+                            changed |= ui.checkbox(&mut output.shown, "").changed();
+                            changed |= widgets::combo(
+                                ui,
+                                ("qb_agg", index),
+                                &t("A11y_Aggregate"),
+                                &mut output.aggregate,
+                                &AggregateFunction::ALL,
+                                120.0,
+                                |a| t(&a.key()),
+                            );
+                            let mut sort = output.sort;
+                            if widgets::combo(
+                                ui,
+                                ("qb_sort", index),
+                                &t("A11y_SortOrder"),
+                                &mut sort,
+                                &SortDirection::ALL,
+                                110.0,
+                                |s| s.label(),
+                            ) {
+                                sorts.push((index, sort));
+                            }
+                            ui.add_enabled_ui(output.sort != SortDirection::None, |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut output.sort_priority)
+                                            .range(1..=99),
+                                    )
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut output.has_filter, "").changed();
+                                // Choosing a comparison is how a user says they want to filter.
+                                if widgets::combo(
+                                    ui,
+                                    ("qb_op", index),
+                                    &t("A11y_Operator"),
+                                    &mut output.operator,
+                                    &FilterOperator::ALL,
+                                    120.0,
+                                    |o| t(&o.key()),
+                                ) {
+                                    output.has_filter = true;
+                                    changed = true;
+                                }
+                            });
+                            let needs_value = output.operator.needs_value();
+                            let r = ui
+                                .add_enabled_ui(needs_value, |ui| {
+                                    ui.add_sized(
+                                        [110.0, 24.0],
+                                        egui::TextEdit::singleline(&mut output.value),
+                                    )
+                                })
+                                .inner;
+                            if r.changed() {
+                                if !output.value.is_empty() {
+                                    output.has_filter = true;
+                                }
+                                changed = true;
+                            }
+                            changed |= widgets::combo(
+                                ui,
+                                ("qb_kind", index),
+                                &t("A11y_ValueKind"),
+                                &mut output.value_kind,
+                                &QueryValueKind::ALL,
+                                110.0,
+                                |k| t(&k.key()),
+                            );
+                            changed |= ui.checkbox(&mut output.is_or, "").changed();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        IconButton::new(icons::ARROW_UP, t("Query_MoveUp"))
+                                            .enabled(index > 0),
+                                    )
+                                    .clicked()
+                                {
+                                    moved = Some((index, true));
+                                }
+                                if ui
+                                    .add(
+                                        IconButton::new(icons::ARROW_DOWN, t("Query_MoveDown"))
+                                            .enabled(index + 1 < count),
+                                    )
+                                    .clicked()
+                                {
+                                    moved = Some((index, false));
+                                }
+                                if ui
+                                    .add(IconButton::new(icons::DELETE, t("Query_Remove")).danger())
+                                    .clicked()
+                                {
+                                    removed = Some(index);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+        for (index, sort) in sorts {
+            self.design.set_sort(index, sort);
+            changed = true;
+        }
+        if let Some((index, up)) = moved {
+            self.design.move_output(index, up);
+            changed = true;
+        }
+        if let Some(index) = removed {
+            self.design.outputs.remove(index);
+            changed = true;
+        }
+        changed
+    }
+
+    fn joins_list(&mut self, ui: &mut Ui) -> bool {
+        let p = Palette::of(ui.ctx());
+        let mut changed = false;
+        let mut removed = None;
+        if self.design.joins.is_empty() {
+            return false;
+        }
+        ui.label(RichText::new(t("Query_Joins")).family(theme::semibold_family()));
+        for (index, join) in self.design.joins.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("{}.{}", join.left_alias, join.left_column))
+                        .monospace()
+                        .size(12.0),
+                );
+                changed |= widgets::combo(
+                    ui,
+                    ("qb_join", index),
+                    &t("A11y_JoinKind"),
+                    &mut join.kind,
+                    &JoinKind::OFFERED,
+                    110.0,
+                    |k| t(k.key()),
+                );
+                ui.label(
+                    RichText::new(format!("{}.{}", join.right_alias, join.right_column))
+                        .monospace()
+                        .size(12.0),
+                );
+                if ui
+                    .add(IconButton::new(icons::CLOSE, t("Query_RemoveJoin")).color(p.muted))
+                    .clicked()
+                {
+                    removed = Some(index);
+                }
+            });
+        }
+        if let Some(index) = removed {
+            self.design.joins.remove(index);
+            changed = true;
+        }
+        changed
+    }
+}
+
+impl Document for QueryBuilderDocument {
+    fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        Some(super::snapshot::DocumentSnapshot::QueryBuilder {
+            connection_id: super::connection_id(&self.session),
+        })
+    }
+
+    fn title(&self) -> String {
+        t("Query_Title")
+    }
+
+    fn icon(&self) -> &'static str {
+        icons::BUILDER
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        Some(self.session.clone())
+    }
+
+    fn relocalize(&mut self) {
+        // The warnings are sentences in the user's language, written when the query changes.
+        self.refresh();
+    }
+
+    fn on_close(&mut self, _state: &mut AppState) {
+        if let Some(p) = self.catalogue.take() {
+            p.cancel();
+        }
+        for p in self.adding.drain(..) {
+            p.cancel();
+        }
+        if let Some((_, p)) = self.loading.take() {
+            p.cancel();
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        let mut changed = false;
+        if let Some(result) = take_finished(&mut self.catalogue) {
+            match result {
+                Ok(found) => self.available = found,
+                Err(error) if !error.is_cancelled() => {
+                    state.report(&error, "Query_CatalogueFailed");
+                }
+                Err(_) => {}
+            }
+        }
+        let mut index = 0;
+        while index < self.adding.len() {
+            if let Some(result) = self.adding[index].poll() {
+                self.adding.remove(index);
+                if let Ok((node, definition)) = result {
+                    self.design.add_table(node, definition.as_ref());
+                    changed = true;
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if let Some((_, pending)) = &mut self.loading
+            && let Some(result) = pending.poll()
+        {
+            let (read, _) = self.loading.take().expect("just polled");
+            match result {
+                Ok(tables) => {
+                    let dialect = self.session.dialect();
+                    self.design
+                        .load_query(&read.query, tables, dialect.as_ref());
+                    self.load_notes = read.unsupported;
+                    changed = true;
+                }
+                Err(error) if !error.is_cancelled() => {
+                    state.report(&error, "Query_CatalogueFailed");
+                }
+                Err(_) => {}
+            }
+        }
+        if self.catalogue.is_some() || !self.adding.is_empty() || self.loading.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+
+        let mut action = None;
+        widgets::toolbar(ui, |ui| {
+            changed |= ui
+                .checkbox(&mut self.design.is_distinct, t("Query_Distinct"))
+                .changed();
+            changed |= ui
+                .checkbox(&mut self.design.has_row_limit, t("Query_RowLimit"))
+                .changed();
+            ui.add_enabled_ui(self.design.has_row_limit, |ui| {
+                changed |= ui
+                    .add(egui::DragValue::new(&mut self.design.row_limit).range(1..=1_000_000))
+                    .changed();
+            });
+            widgets::toolbar_separator(ui);
+            if widgets::button(ui, Some(icons::CLEAR), &t("Query_Clear")).clicked() {
+                self.design.clear();
+                self.load_notes.clear();
+                changed = true;
+            }
+            if widgets::button(ui, Some(icons::OPEN), &t("Query_LoadSql")).clicked() {
+                self.load_sql = Some(self.sql.clone());
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let has_sql = !self.sql.is_empty();
+                if ui
+                    .add(
+                        AccentButton::new(t("Query_Run"))
+                            .icon(icons::PLAY)
+                            .enabled(has_sql),
+                    )
+                    .clicked()
+                {
+                    action = Some(0);
+                }
+                if widgets::button_enabled(
+                    ui,
+                    has_sql,
+                    Some(icons::NEW_QUERY),
+                    &t("Query_OpenInEditor"),
+                )
+                .clicked()
+                {
+                    action = Some(1);
+                }
+                if widgets::button_enabled(ui, has_sql, Some(icons::VIEW), &t("Query_SaveAsView"))
+                    .clicked()
+                {
+                    action = Some(2);
+                }
+            });
+        });
+
+        egui::Panel::left(Id::unique(("qb_left", self.id)))
+            .resizable(true)
+            .default_size(220.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| self.tables_panel(ui, state));
+        egui::Panel::right(Id::unique(("qb_sql", self.id)))
+            .resizable(true)
+            .default_size(320.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                ui.label(RichText::new(t("Query_Sql")).family(theme::semibold_family()));
+                egui::ScrollArea::vertical()
+                    .id_salt(("qb_sql_scroll", self.id))
+                    .max_height(ui.available_height() * 0.6)
+                    .show(ui, |ui| {
+                        // Read-only, borrowed rather than copied each frame; egui keeps the laid-out
+                        // text while it does not change.
+                        let mut sql: &str = &self.sql;
+                        ui.add(
+                            egui::TextEdit::multiline(&mut sql)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .interactive(true),
+                        );
+                    });
+                ui.add_space(6.0);
+                changed |= self.joins_list(ui);
+                ui.add_space(6.0);
+                changed |= self.having_and_unions(ui);
+                if !self.load_notes.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  {}",
+                            icons::WARNING,
+                            t("Query_Load_Unsupported")
+                        ))
+                        .color(p.warning)
+                        .size(12.0),
+                    );
+                    for note in &self.load_notes {
+                        ui.add(egui::Label::new(RichText::new(note).monospace().size(11.0)).wrap());
+                    }
+                }
+                for warning in &self.warnings {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {warning}", icons::WARNING))
+                                .color(p.warning)
+                                .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
+        let available = ui.available_height();
+        egui::Panel::bottom(Id::unique(("qb_grid_panel", self.id)))
+            .resizable(true)
+            .default_size(available * 0.38)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .inner_margin(Margin::same(8)),
+            )
+            .show(ui, |ui| {
+                ui.label(RichText::new(t("Query_Grid")).family(theme::semibold_family()));
+                changed |= self.grid(ui);
+            });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            changed |= self.diagram(ui);
+        });
+
+        if changed {
+            self.refresh();
+        }
+        match action {
+            Some(0) => self.send_sql(state, self.sql.clone(), true),
+            Some(1) => self.send_sql(state, self.sql.clone(), false),
+            Some(2) => self.view_name = Some(String::new()),
+            _ => {}
+        }
+        self.view_name_dialog(ui, state);
+        self.load_sql_dialog(ui, state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::{ColumnDefinition, MetadataNodeKind};
+
+    fn node(name: &str) -> MetadataNode {
+        MetadataNode::new(name, name, MetadataNodeKind::Table)
+    }
+
+    fn definition(name: &str, columns: &[&str]) -> TableDefinition {
+        TableDefinition {
+            name: name.into(),
+            columns: columns
+                .iter()
+                .map(|c| ColumnDefinition::new(*c, "int"))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn two_tables() -> QueryDesign {
+        let mut design = QueryDesign::new();
+        design.add_table(
+            node("customers"),
+            Some(&definition("customers", &["id", "name"])),
+        );
+        design.add_table(
+            node("orders"),
+            Some(&definition("orders", &["id", "customer_id"])),
+        );
+        design
+    }
+
+    #[test]
+    fn an_unjoined_table_is_a_cross_join_and_warned() {
+        let mut design = two_tables();
+        design.toggle_column("t1", "name");
+        let query = design.to_query();
+        assert_eq!(query.joins[0].kind, JoinKind::Cross);
+        assert!(
+            design
+                .warnings(&query)
+                .iter()
+                .any(|w| *w == t("Query_Warning_CrossJoin"))
+        );
+    }
+
+    #[test]
+    fn a_line_drawn_backwards_is_mirrored() {
+        let mut design = two_tables();
+        // Dragged from orders (placed second) onto customers (placed first).
+        assert!(design.add_join(("t2", "customer_id"), ("t1", "id")));
+        assert!(
+            !design.add_join(("t1", "id"), ("t2", "customer_id")),
+            "the same join twice"
+        );
+        design.joins[0].kind = JoinKind::Left;
+        let query = design.to_query();
+        assert_eq!(query.joins[0].kind, JoinKind::Right);
+        assert_eq!(query.joins[0].left_alias, "t1");
+        assert_eq!(query.joins[0].left_column, "id");
+        assert_eq!(query.joins[0].right_column, "customer_id");
+    }
+
+    #[test]
+    fn every_line_between_two_tables_is_a_condition() {
+        let mut design = two_tables();
+        design.add_join(("t1", "id"), ("t2", "customer_id"));
+        design.add_join(("t1", "name"), ("t2", "id"));
+        let query = design.to_query();
+        assert_eq!(query.joins[0].more_conditions.len(), 1);
+    }
+
+    #[test]
+    fn removing_a_table_removes_what_names_it() {
+        let mut design = two_tables();
+        design.add_join(("t1", "id"), ("t2", "customer_id"));
+        design.toggle_column("t2", "id");
+        design.remove_table("t2");
+        assert!(design.joins.is_empty() && design.outputs.is_empty());
+    }
+
+    #[test]
+    fn sorts_follow_the_order_they_were_switched_on_and_grouping_is_checked() {
+        let mut design = two_tables();
+        design.add_join(("t1", "id"), ("t2", "customer_id"));
+        design.toggle_column("t1", "name");
+        design.toggle_column("t2", "id");
+        design.set_sort(1, SortDirection::Descending);
+        design.set_sort(0, SortDirection::Ascending);
+        let query = design.to_query();
+        assert_eq!(query.sorts[0].column, "id");
+        assert!(query.sorts[0].descending);
+        design.outputs[0].aggregate = AggregateFunction::Count;
+        let query = design.to_query();
+        assert_eq!(
+            design.warnings(&query).len(),
+            1,
+            "{:?}",
+            design.warnings(&query)
+        );
+        assert!(design.sort_priorities_valid());
+        design.outputs[0].sort_priority = design.outputs[1].sort_priority;
+        assert!(!design.sort_priorities_valid());
+        design.outputs[0].sort_priority = 0;
+        assert!(!design.sort_priorities_valid());
+    }
+
+    #[test]
+    fn clearing_starts_a_new_generation() {
+        let mut design = two_tables();
+        let before = design.generation;
+        design.clear();
+        assert_ne!(design.generation, before);
+        assert_eq!(design.add_table(node("a"), None), "t1");
+    }
+
+    #[test]
+    fn the_sql_is_written_in_the_dialect() {
+        let mut design = two_tables();
+        design.add_join(("t1", "id"), ("t2", "customer_id"));
+        design.toggle_column("t1", "name");
+        let dialect = gogosql_providers::all()[0].dialect();
+        let sql = gogosql_sql::query_writer::write(dialect.as_ref(), &design.to_query());
+        assert!(sql.contains("JOIN") && sql.contains("LIMIT 200"), "{sql}");
+    }
+}

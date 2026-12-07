@@ -1,0 +1,2005 @@
+//! The shell side of the workbench: work sessions (named sets of tabs, connections and layout,
+//! switched without losing anything and restored at the next start), reopening closed tabs,
+//! Alt+1…9 and panel cycling, bookmarks, local history, the connection options that need the
+//! shell (password asked each time, safety blocks, auto-commit default, idle transactions), the
+//! lock screen and idle disconnection.
+//!
+//! A child of `app` so it can reach the dock and the shell's own operations; the shell calls it
+//! from a handful of hooks (start-up, each frame, dispatch, close, quit, save, connect).
+
+use super::GoGoSqlApp;
+use crate::commands::{AppCommand, EditorRequest, ErScope};
+use crate::docking::{self, Tab, ToolKind};
+use crate::documents::data_editor::DataEditorDocument;
+use crate::documents::snapshot::DocumentSnapshot;
+use crate::documents::sql_editor::{SqlEditorDocument, TitleSource};
+use crate::documents::welcome::WelcomeDocument;
+use crate::documents::{Document, DocumentId};
+use crate::i18n::{t, tf};
+use crate::overlays::confirmation::Confirmation;
+use crate::workspace::sessions_view;
+use crate::workspace::{WorkbenchCommand as W, wb};
+use egui_dock::DockState;
+use gogosql_abstractions::connection_options::{self as opts, PasswordSource};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, NotificationSeverity,
+};
+use gogosql_data::Session;
+use gogosql_persistence::{WorkSessionRecord, WorkSessions};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// A work session that is not in front: its live dock (connections stay open while the app
+/// runs), and the documents still waiting for their connection.
+struct Parked {
+    dock: DockState<Tab>,
+    deferred: Vec<DocumentSnapshot>,
+    awaiting: Vec<(DocumentId, uuid::Uuid)>,
+    active_document: Option<DocumentId>,
+}
+
+pub struct WorkState {
+    sessions: WorkSessions,
+    active: uuid::Uuid,
+    parked: HashMap<uuid::Uuid, Parked>,
+    /// Documents of the session in front that need a connection not open yet.
+    deferred: Vec<DocumentSnapshot>,
+    /// SQL editors restored unconnected, and the saved connection they had.
+    awaiting: Vec<(DocumentId, uuid::Uuid)>,
+    /// Saved connections opened while each work session was in front.
+    opened: HashMap<uuid::Uuid, HashSet<uuid::Uuid>>,
+    /// Closed tabs, newest last (Ctrl+Shift+T).
+    closed: Vec<DocumentSnapshot>,
+    /// Connections opened by a restore: no new editor is opened for them.
+    quiet: HashSet<uuid::Uuid>,
+    last_saved: String,
+    last_autosave: Instant,
+    last_revisions: Instant,
+    last_activity: Instant,
+    locked: bool,
+    idle_disconnected: bool,
+    /// When each session's open transaction was first seen, and whether it was warned about.
+    transactions: HashMap<uuid::Uuid, (Instant, bool)>,
+    unbounded_for: u64,
+    started: bool,
+    /// A work session is loaded in the dock. `false` while the start page waits for a choice:
+    /// nothing is saved then, so the placeholder dock never overwrites a session.
+    loaded: bool,
+    /// The work sessions page, when it covers the main area.
+    page: Option<crate::shell::sessions_page::SessionsPage>,
+    /// Bumped by every change the published sessions view shows.
+    revision: u64,
+    /// What the published view was built from; a different key rebuilds it.
+    view_key: Option<ViewKey>,
+    /// Today, refreshed once a minute (the "last used" texts are relative to it).
+    today: (chrono::NaiveDate, Instant),
+    /// The window title last sent to the system.
+    window_title: String,
+    /// What the main area showed last frame (the page, or which session) and since when: a
+    /// change fades the main area in briefly.
+    shown: Option<(bool, uuid::Uuid)>,
+    shown_since: f64,
+}
+
+/// The inputs of the published sessions view: it is rebuilt only when one of them moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ViewKey {
+    revision: u64,
+    culture: u64,
+    privacy: bool,
+    today: chrono::NaiveDate,
+    documents: usize,
+    connections: usize,
+}
+
+impl Default for WorkState {
+    fn default() -> Self {
+        Self {
+            sessions: WorkSessions::default(),
+            active: uuid::Uuid::nil(),
+            parked: HashMap::new(),
+            deferred: Vec::new(),
+            awaiting: Vec::new(),
+            opened: HashMap::new(),
+            closed: Vec::new(),
+            quiet: HashSet::new(),
+            last_saved: String::new(),
+            last_autosave: Instant::now(),
+            last_revisions: Instant::now(),
+            last_activity: Instant::now(),
+            locked: false,
+            idle_disconnected: false,
+            transactions: HashMap::new(),
+            unbounded_for: 0,
+            started: false,
+            loaded: false,
+            page: None,
+            revision: 0,
+            view_key: None,
+            today: (chrono::Local::now().date_naive(), Instant::now()),
+            window_title: String::new(),
+            shown: None,
+            shown_since: 0.0,
+        }
+    }
+}
+
+const AUTOSAVE: Duration = Duration::from_secs(20);
+const REVISIONS: Duration = Duration::from_secs(300);
+const CLOSED_KEEP: usize = 30;
+
+// ---- start-up ----------------------------------------------------------------------------------
+
+/// Loads the work sessions and shows the sessions page, the last session's card selected.
+pub fn startup(app: &mut GoGoSqlApp) {
+    app.state.connections.start_keep_alive();
+    crate::workspace::prefs::apply(&app.state.ctx, &app.state.settings);
+    let mut sessions = app.state.stores.work.load();
+    if sessions.sessions.is_empty() {
+        sessions.sessions.push(WorkSessionRecord {
+            id: uuid::Uuid::new_v4(),
+            name: t("WorkSession_Default"),
+            ..Default::default()
+        });
+    }
+    let active = sessions
+        .active
+        .filter(|id| sessions.sessions.iter().any(|s| s.id == *id))
+        .unwrap_or(sessions.sessions[0].id);
+    sessions.active = Some(active);
+    // Sessions saved before colours existed get one by position, kept from now on.
+    for (position, record) in sessions.sessions.iter_mut().enumerate() {
+        record.color = Some(sessions_view::color_of(record.color, position));
+    }
+    app.work.sessions = sessions;
+    app.work.active = active;
+    if !demo_skips_page(app) {
+        // The start page, always: the user picks the session to open (the last one is
+        // preselected, so Enter carries on where they left off).
+        app.work.page = Some(crate::shell::sessions_page::SessionsPage::opening());
+        app.work.last_saved = serde_json::to_string(&app.work.sessions).unwrap_or_default();
+        publish(app);
+        return;
+    }
+    app.work.loaded = true;
+    if let Some(record) = app
+        .work
+        .sessions
+        .sessions
+        .iter()
+        .find(|s| s.id == active)
+        .cloned()
+        && !record.documents.is_empty()
+    {
+        let (dock, deferred, awaiting, front) = build_dock(app, &record);
+        app.dock = dock;
+        app.work.deferred = deferred;
+        app.work.awaiting = awaiting;
+        app.active_document = front;
+        ask_reconnect(app, &record);
+    }
+    restore_explorer_layout(app, active);
+    app.work.last_saved = serde_json::to_string(&app.work.sessions).unwrap_or_default();
+    publish(app);
+}
+
+/// Scripted screenshots of anything but the sessions page start inside the last session.
+fn demo_skips_page(app: &GoGoSqlApp) -> bool {
+    #[cfg(feature = "demo")]
+    {
+        app.demo.as_ref().is_some_and(|d| !d.shows_sessions())
+    }
+    #[cfg(not(feature = "demo"))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+/// Puts back the explorer layout a work session was left in (sessions saved before layouts
+/// existed keep the current one).
+fn restore_explorer_layout(app: &mut GoGoSqlApp, id: uuid::Uuid) {
+    let layout = app
+        .work
+        .sessions
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .and_then(|r| r.explorer_layout.clone())
+        .and_then(|v| serde_json::from_value(v).ok());
+    if let Some(layout) = layout
+        && app.state.settings.ext.explorer_layout != layout
+    {
+        app.state.settings.ext.explorer_layout = layout;
+        app.state.save_settings();
+    }
+}
+
+/// Marks the published sessions view stale: the next frame rebuilds it.
+fn publish(app: &mut GoGoSqlApp) {
+    app.work.revision = app.work.revision.wrapping_add(1);
+}
+
+/// Rebuilds the sessions view when what it shows changed, and keeps the window title on the
+/// session in front. Cheap when nothing moved: a few counters compared, nothing allocated.
+fn refresh_view(app: &mut GoGoSqlApp, ctx: &egui::Context) {
+    if app.work.today.1.elapsed() >= Duration::from_secs(60) {
+        app.work.today = (chrono::Local::now().date_naive(), Instant::now());
+    }
+    let key = ViewKey {
+        revision: app.work.revision,
+        culture: gogosql_localization::version(),
+        privacy: crate::workspace::prefs::privacy() || app.state.settings.ext.privacy_mode,
+        today: app.work.today.0,
+        documents: docking::documents(&app.dock).count(),
+        connections: app
+            .work
+            .opened
+            .get(&app.work.active)
+            .map_or(0, HashSet::len),
+    };
+    if app.work.view_key == Some(key) {
+        return;
+    }
+    app.work.view_key = Some(key);
+    let view = build_view(app, key.today);
+    if view.window_title != app.work.window_title {
+        app.work.window_title = view.window_title.clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(view.window_title.clone()));
+    }
+    sessions_view::publish(ctx, view);
+}
+
+/// The summaries of every work session: live docks for the sessions open in this run, the
+/// saved records for the others.
+fn build_view(app: &GoGoSqlApp, today: chrono::NaiveDate) -> sessions_view::SessionsView {
+    use sessions_view::{LastUsed, SessionSummary, TabRef, TabSummary};
+    let mut sessions = Vec::with_capacity(app.work.sessions.sessions.len());
+    let mut window_title = t("App_Title");
+    for (position, record) in app.work.sessions.sessions.iter().enumerate() {
+        let active = app.work.loaded && record.id == app.work.active;
+        let live = if active {
+            Some(&app.dock)
+        } else {
+            app.work.parked.get(&record.id).map(|p| &p.dock)
+        };
+        let mut connection_ids: Vec<uuid::Uuid> = record.connection_ids.clone();
+        let mut names: Vec<(uuid::Uuid, String)> = Vec::new();
+        let mut tabs = Vec::new();
+        match live {
+            Some(dock) => {
+                for d in docking::documents(dock).filter(|d| !d.is_welcome()) {
+                    tabs.push(TabSummary::new(TabRef::Live(d.id()), d.icon(), d.title()));
+                    if let Some(s) = d.session() {
+                        let descriptor = s.descriptor();
+                        if !names.iter().any(|(id, _)| *id == descriptor.id) {
+                            names.push((
+                                descriptor.id,
+                                crate::workspace::connection_name(descriptor),
+                            ));
+                        }
+                    }
+                }
+                if let Some(opened) = app.work.opened.get(&record.id) {
+                    connection_ids.extend(opened.iter().copied());
+                }
+            }
+            None => {
+                for (index, value) in record.documents.iter().enumerate() {
+                    let Ok(snapshot) = serde_json::from_value::<DocumentSnapshot>(value.clone())
+                    else {
+                        continue;
+                    };
+                    if matches!(snapshot, DocumentSnapshot::Welcome) {
+                        continue;
+                    }
+                    if let Some(c) = snapshot.connection_id() {
+                        connection_ids.push(c);
+                    }
+                    tabs.push(TabSummary::new(
+                        TabRef::Stored(index),
+                        egui_phosphor::regular::FILE_TEXT,
+                        snapshot.caption(),
+                    ));
+                }
+            }
+        }
+        for id in connection_ids {
+            if names.iter().any(|(n, _)| *n == id) {
+                continue;
+            }
+            if let Some(d) = app.state.saved_connections.iter().find(|d| d.id == id) {
+                names.push((id, crate::workspace::connection_name(d)));
+            }
+        }
+        let connections: Vec<String> = names.into_iter().map(|(_, n)| n).collect();
+        let last_used = if active {
+            LastUsed::Today
+        } else {
+            LastUsed::of(
+                today,
+                record
+                    .updated
+                    .map(|u| u.with_timezone(&chrono::Local).date_naive()),
+            )
+        };
+        if active {
+            window_title = tf("Sessions_WindowTitle", &[&record.name]);
+        }
+        sessions.push(SessionSummary {
+            id: record.id,
+            name: record.name.clone(),
+            color: sessions_view::color_of(record.color, position),
+            active,
+            last: record.id == app.work.active,
+            counts: sessions_view::counts(connections.len(), tabs.len()),
+            connections_line: if connections.is_empty() {
+                t("Sessions_NoConnections")
+            } else {
+                connections.join(", ")
+            },
+            connections,
+            tabs,
+            last_used: last_used.text(),
+        });
+    }
+    sessions_view::SessionsView {
+        sessions,
+        window_title,
+    }
+}
+
+/// Opens a work session from the start page, the selector or the panel: switches to it, or
+/// loads it when the start page was shown before any session was.
+fn open_session(app: &mut GoGoSqlApp, id: uuid::Uuid) {
+    if !app.work.sessions.sessions.iter().any(|s| s.id == id) {
+        return;
+    }
+    if app.work.loaded {
+        switch_to(app, id);
+    } else {
+        let record = app
+            .work
+            .sessions
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .unwrap_or_default();
+        let (dock, deferred, awaiting, front) = build_dock(app, &record);
+        // The placeholder dock holds only the welcome page: dropping it loses nothing.
+        app.dock = dock;
+        app.work.deferred = deferred;
+        app.work.awaiting = awaiting;
+        app.active_document = front;
+        app.work.active = id;
+        app.work.sessions.active = Some(id);
+        app.work.loaded = true;
+        restore_explorer_layout(app, id);
+        ask_reconnect(app, &record);
+        save(app);
+    }
+    app.work.page = None;
+    publish(app);
+}
+
+/// The `sessions` demo scenario: three sample work sessions on the start page (in memory only:
+/// nothing is saved while no session is loaded).
+#[cfg(feature = "demo")]
+pub(super) fn demo_sessions(app: &mut GoGoSqlApp) {
+    use gogosql_abstractions::ProviderId;
+    let connection = |name: &str, provider: &str| ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: name.into(),
+        provider_id: ProviderId::new(provider),
+        parameters: Default::default(),
+        environment: Default::default(),
+        is_read_only: false,
+    };
+    let connections = [
+        connection("Acme production", "postgresql"),
+        connection("Acme staging", "postgresql"),
+        connection("Billing (SQL Server)", "sqlserver"),
+        connection("Analytics warehouse", "duckdb"),
+        connection("Local notes", "sqlite"),
+    ];
+    let editor = |title: &str, connection: uuid::Uuid| {
+        serde_json::json!({
+            "kind": "sqlEditor", "title": title, "path": null, "text": "", "savedText": "",
+            "caret": 0, "connectionId": connection
+        })
+    };
+    let ago = |days: i64| Some(chrono::Utc::now() - chrono::Duration::days(days));
+    let sessions = vec![
+        WorkSessionRecord {
+            id: uuid::Uuid::new_v4(),
+            name: "Acme migration".into(),
+            connection_ids: vec![connections[0].id, connections[1].id],
+            documents: vec![
+                editor("schema diff", connections[0].id),
+                editor("orders backfill", connections[1].id),
+                editor("checks", connections[0].id),
+            ],
+            color: Some(0),
+            updated: ago(0),
+            ..Default::default()
+        },
+        WorkSessionRecord {
+            id: uuid::Uuid::new_v4(),
+            name: "Monthly billing".into(),
+            connection_ids: vec![connections[2].id],
+            documents: vec![
+                editor("invoices", connections[2].id),
+                editor("late payments", connections[2].id),
+            ],
+            color: Some(2),
+            updated: ago(1),
+            ..Default::default()
+        },
+        WorkSessionRecord {
+            id: uuid::Uuid::new_v4(),
+            name: "Analytics".into(),
+            connection_ids: vec![connections[3].id, connections[4].id],
+            documents: vec![editor("weekly cohorts", connections[3].id)],
+            color: Some(6),
+            updated: ago(5),
+            ..Default::default()
+        },
+    ];
+    app.state.saved_connections.extend(connections);
+    app.work.active = sessions[0].id;
+    app.work.sessions = WorkSessions {
+        active: Some(sessions[0].id),
+        sessions,
+    };
+    app.work.parked.clear();
+    app.work.loaded = false;
+    app.work.page = Some(crate::shell::sessions_page::SessionsPage::opening());
+    publish(app);
+}
+
+/// A document is about to open: the start page gives way to the session in front (loading it
+/// first when none was chosen yet), so the document lands in a real session.
+pub fn before_open(app: &mut GoGoSqlApp) {
+    if app.work.page.is_none() {
+        return;
+    }
+    if !app.work.loaded {
+        let active = app.work.active;
+        open_session(app, active);
+    }
+    app.work.page = None;
+}
+
+/// The opacity of the main area this frame: switching session, or between the sessions page
+/// and the session, fades it in from 60 % ([`crate::motion`], `Standard`). The first frame
+/// shows at once.
+pub fn main_area_opacity(app: &mut GoGoSqlApp, ctx: &egui::Context) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let key = (app.work.page.is_some(), app.work.active);
+    match app.work.shown {
+        Some(shown) if shown == key => {}
+        Some(_) => {
+            app.work.shown = Some(key);
+            app.work.shown_since = now;
+        }
+        None => {
+            app.work.shown = Some(key);
+            app.work.shown_since = f64::NEG_INFINITY;
+            return 1.0;
+        }
+    }
+    let t = crate::motion::since(
+        ctx,
+        now,
+        app.work.shown_since,
+        crate::motion::Speed::Standard,
+    );
+    0.6 + 0.4 * t
+}
+
+/// Draws the work sessions page over the main area when it is shown; `false` otherwise.
+pub fn page(app: &mut GoGoSqlApp, ui: &mut egui::Ui) -> bool {
+    let Some(page) = app.work.page.as_mut() else {
+        return false;
+    };
+    let view = sessions_view::get(ui.ctx());
+    page.ui(ui, &mut app.state, &view, app.work.loaded);
+    true
+}
+
+fn open_session_for(app: &GoGoSqlApp, connection: uuid::Uuid) -> Option<Arc<Session>> {
+    app.state
+        .sessions()
+        .into_iter()
+        .find(|s| s.descriptor().id == connection && s.is_open())
+}
+
+/// A SQL editor from its snapshot.
+fn sql_editor(
+    app: &mut GoGoSqlApp,
+    snapshot: &DocumentSnapshot,
+    session: Option<Arc<Session>>,
+) -> Option<SqlEditorDocument> {
+    let DocumentSnapshot::SqlEditor {
+        title,
+        path,
+        text,
+        saved_text,
+        caret,
+        row_limit,
+        ..
+    } = snapshot
+    else {
+        return None;
+    };
+    let id = app.ids.next_id();
+    let source = match (path, title) {
+        (Some(p), _) => TitleSource::File(p.clone()),
+        (None, Some(t)) => TitleSource::Custom(t.clone()),
+        _ => {
+            app.untitled += 1;
+            TitleSource::Untitled(app.untitled)
+        }
+    };
+    let mut doc = SqlEditorDocument::new(id, source, text.clone(), session);
+    if let Some(p) = path {
+        doc = doc.with_path(p.clone());
+    }
+    doc = doc
+        .with_saved_text(saved_text.clone())
+        .with_row_limit(*row_limit);
+    let caret = (*caret).min(text.chars().count());
+    doc.editor.select(caret, caret);
+    Some(doc)
+}
+
+/// Any other document from its snapshot, on its session.
+fn document_for(
+    app: &mut GoGoSqlApp,
+    snapshot: &DocumentSnapshot,
+    session: Arc<Session>,
+) -> Option<Box<dyn Document>> {
+    let id = app.ids.next_id();
+    Some(match snapshot.clone() {
+        DocumentSnapshot::SqlEditor { .. } => Box::new(sql_editor(app, snapshot, Some(session))?),
+        DocumentSnapshot::DataEditor {
+            node,
+            filter,
+            order,
+            pending,
+            ..
+        } => Box::new(
+            DataEditorDocument::new(id, session, node)
+                .with_filter(filter, order)
+                .with_pending(pending),
+        ),
+        DocumentSnapshot::TableDesigner { node, schema, .. } => match node {
+            Some(node) => Box::new(
+                crate::documents::table_designer::TableDesignerDocument::open(id, session, node),
+            ),
+            None => Box::new(
+                crate::documents::table_designer::TableDesignerDocument::new_table(
+                    id, session, schema,
+                ),
+            ),
+        },
+        DocumentSnapshot::ViewEditor { node, .. } => Box::new(
+            crate::documents::object_editor::ViewEditorDocument::new(id, session, node),
+        ),
+        DocumentSnapshot::RoutineEditor { node, .. } => Box::new(
+            crate::documents::object_editor::RoutineEditorDocument::new(id, session, node),
+        ),
+        DocumentSnapshot::TriggerEditor { node, .. } => Box::new(
+            crate::documents::trigger_editor::TriggerEditorDocument::new(id, session, node),
+        ),
+        DocumentSnapshot::QueryBuilder { .. } => {
+            Box::new(crate::documents::query_builder::QueryBuilderDocument::new(
+                &app.state, id, session, None,
+            ))
+        }
+        DocumentSnapshot::ErDiagram { schema, tables, .. } => {
+            let scope = match tables {
+                Some(tables) => ErScope::Tables(tables),
+                None => ErScope::Schema(schema),
+            };
+            Box::new(crate::documents::er_diagram::ErDiagramDocument::new(
+                &app.state, id, session, scope,
+            ))
+        }
+        DocumentSnapshot::ActivityMonitor { .. } => {
+            Box::new(crate::documents::activity_monitor::ActivityMonitorDocument::new(id, session))
+        }
+        DocumentSnapshot::RoutineDebugger { node, values, .. } => Box::new(
+            crate::documents::routine_debugger::RoutineDebuggerDocument::new(id, session, node)
+                .with_values(values),
+        ),
+        DocumentSnapshot::Welcome => Box::new(WelcomeDocument::new(id)),
+    })
+}
+
+type Built = (
+    DockState<Tab>,
+    Vec<DocumentSnapshot>,
+    Vec<(DocumentId, uuid::Uuid)>,
+    Option<DocumentId>,
+);
+
+/// The dock of a saved work session: what can open now opens, the rest waits for its connection.
+fn build_dock(app: &mut GoGoSqlApp, record: &WorkSessionRecord) -> Built {
+    let mut documents: Vec<Box<dyn Document>> = Vec::new();
+    let mut deferred = Vec::new();
+    let mut awaiting = Vec::new();
+    let mut front = None;
+    for (index, value) in record.documents.iter().enumerate() {
+        let Ok(snapshot) = serde_json::from_value::<DocumentSnapshot>(value.clone()) else {
+            continue;
+        };
+        let session = snapshot
+            .connection_id()
+            .and_then(|c| open_session_for(app, c));
+        let doc: Option<Box<dyn Document>> = match (&snapshot, session) {
+            (_, Some(session)) => document_for(app, &snapshot, session),
+            (DocumentSnapshot::SqlEditor { connection_id, .. }, None) => {
+                let doc = sql_editor(app, &snapshot, None);
+                if let (Some(doc), Some(c)) = (&doc, connection_id) {
+                    awaiting.push((doc.id(), *c));
+                }
+                doc.map(|d| Box::new(d) as Box<dyn Document>)
+            }
+            (DocumentSnapshot::Welcome, None) => {
+                Some(Box::new(WelcomeDocument::new(app.ids.next_id())))
+            }
+            (_, None) => {
+                deferred.push(snapshot.clone());
+                None
+            }
+        };
+        if let Some(doc) = doc {
+            if record.active_document == Some(index) {
+                front = Some(doc.id());
+            }
+            documents.push(doc);
+        }
+    }
+    if documents.is_empty() {
+        documents.push(Box::new(WelcomeDocument::new(app.ids.next_id())));
+    }
+    let mut dock = match &record.layout {
+        Some(json) => {
+            docking::layout_from_json(json, documents).unwrap_or_else(docking::default_layout)
+        }
+        None => docking::default_layout(documents),
+    };
+    if let Some(id) = front {
+        docking::focus_document(&mut dock, id);
+    }
+    (dock, deferred, awaiting, front)
+}
+
+/// Asks whether to reopen the saved session's connections (or follows the remembered answer).
+fn ask_reconnect(app: &mut GoGoSqlApp, record: &WorkSessionRecord) {
+    let mut wanted: Vec<uuid::Uuid> = record.connection_ids.clone();
+    for value in &record.documents {
+        if let Ok(s) = serde_json::from_value::<DocumentSnapshot>(value.clone())
+            && let Some(c) = s.connection_id()
+            && !wanted.contains(&c)
+        {
+            wanted.push(c);
+        }
+    }
+    let connections: Vec<ConnectionDescriptor> = wanted
+        .iter()
+        .filter(|c| !app.state.is_open_or_opening(**c))
+        .filter_map(|c| {
+            app.state
+                .saved_connections
+                .iter()
+                .find(|d| d.id == *c)
+                .cloned()
+        })
+        .collect();
+    if connections.is_empty() {
+        return;
+    }
+    match app.state.settings.ext.reconnect_answer.as_str() {
+        "all" => dispatch(
+            app,
+            W::Reconnect {
+                connections,
+                remember: None,
+            },
+        ),
+        "none" => {}
+        _ => {
+            let now = app.now();
+            app.overlays.push(
+                Box::new(crate::overlays::work_sessions::ReconnectPrompt::new(
+                    record.name.clone(),
+                    connections,
+                )),
+                now,
+            );
+        }
+    }
+}
+
+// ---- saving ----------------------------------------------------------------------------------------
+
+fn snapshots_of(
+    dock: &DockState<Tab>,
+    active: Option<DocumentId>,
+) -> (Vec<serde_json::Value>, Option<usize>, HashSet<uuid::Uuid>) {
+    let mut out = Vec::new();
+    let mut front = None;
+    let mut connections = HashSet::new();
+    for doc in docking::documents(dock) {
+        if let Some(snapshot) = doc.snapshot() {
+            if let Some(c) = snapshot.connection_id() {
+                connections.insert(c);
+            }
+            if Some(doc.id()) == active {
+                front = Some(out.len());
+            }
+            if let Ok(v) = serde_json::to_value(&snapshot) {
+                out.push(v);
+            }
+        }
+    }
+    (out, front, connections)
+}
+
+fn record_live(
+    record: &mut WorkSessionRecord,
+    dock: &DockState<Tab>,
+    deferred: &[DocumentSnapshot],
+    active: Option<DocumentId>,
+    opened: Option<&HashSet<uuid::Uuid>>,
+    open_now: &HashSet<uuid::Uuid>,
+) {
+    let (mut documents, front, used) = snapshots_of(dock, active);
+    let mut connections: HashSet<uuid::Uuid> =
+        used.into_iter().filter(|c| open_now.contains(c)).collect();
+    for d in deferred {
+        if let Ok(v) = serde_json::to_value(d) {
+            documents.push(v);
+        }
+        if let Some(c) = d.connection_id() {
+            connections.insert(c);
+        }
+    }
+    if let Some(opened) = opened {
+        connections.extend(opened.iter().filter(|c| open_now.contains(c)));
+    }
+    record.documents = documents;
+    record.active_document = front;
+    record.layout = docking::layout_to_json(dock);
+    record.connection_ids = connections.into_iter().collect();
+    record.connection_ids.sort();
+}
+
+/// Brings every live work session into the records and writes them when they changed.
+pub fn save(app: &mut GoGoSqlApp) {
+    if !app.work.loaded {
+        return;
+    }
+    let open_now: HashSet<uuid::Uuid> = app
+        .state
+        .sessions()
+        .iter()
+        .map(|s| s.descriptor().id)
+        .collect();
+    let active = app.work.active;
+    let active_document = app.active_document;
+    let mut sessions = std::mem::take(&mut app.work.sessions);
+    let explorer_layout = serde_json::to_value(app.state.settings.ext.explorer_layout).ok();
+    for record in sessions.sessions.iter_mut() {
+        if record.id == active {
+            record.explorer_layout = explorer_layout.clone();
+            record_live(
+                record,
+                &app.dock,
+                &app.work.deferred,
+                active_document,
+                app.work.opened.get(&record.id),
+                &open_now,
+            );
+        } else if let Some(parked) = app.work.parked.get(&record.id) {
+            record_live(
+                record,
+                &parked.dock,
+                &parked.deferred,
+                parked.active_document,
+                app.work.opened.get(&record.id),
+                &open_now,
+            );
+        }
+    }
+    sessions.active = Some(active);
+    let json = serde_json::to_string(&sessions).unwrap_or_default();
+    if json != app.work.last_saved {
+        app.work.revision = app.work.revision.wrapping_add(1);
+        // Timestamps only for what really changed.
+        for record in sessions.sessions.iter_mut() {
+            if record.id == active {
+                record.updated = Some(chrono::Utc::now());
+            }
+        }
+        match app.state.stores.work.save(&sessions) {
+            Ok(()) => app.work.last_saved = json,
+            Err(error) => {
+                tracing::warn!(target: "gogosql_ui", "The work sessions could not be saved: {error}");
+            }
+        }
+    }
+    app.work.sessions = sessions;
+}
+
+// ---- hooks -------------------------------------------------------------------------------------------
+
+/// A connection the shell is opening for a restore: no fresh editor is opened for it.
+pub fn take_quiet(app: &mut GoGoSqlApp, session: &Session) -> bool {
+    app.work.quiet.remove(&session.descriptor().id)
+}
+
+/// A session opened: remembered for the work session, and its default auto-commit applied.
+pub fn on_connected(app: &mut GoGoSqlApp, session: &Arc<Session>) {
+    let id = session.descriptor().id;
+    let active = app.work.active;
+    app.work.opened.entry(active).or_default().insert(id);
+    let rules = crate::workspace::safety::rules(&app.state, session.descriptor());
+    if !rules.auto_commit && session.auto_commit() {
+        let worker = session.clone();
+        let task = BackgroundTaskDescriptor::new("Safety_ManualCommit")
+            .category(BackgroundTaskCategory::Connection)
+            .owner(session.id().to_string())
+            .args(&[&session.descriptor().display_name]);
+        let _ = app
+            .state
+            .spawn(task, move |_, _| worker.set_auto_commit(false));
+    }
+}
+
+/// A document is about to close for good: kept for "reopen closed tab".
+pub fn on_close_document(app: &mut GoGoSqlApp, id: DocumentId) {
+    if let Some(doc) = docking::document_mut(&mut app.dock, id)
+        && let Some(snapshot) = doc.snapshot()
+        && snapshot != DocumentSnapshot::Welcome
+    {
+        app.work.closed.push(snapshot);
+        if app.work.closed.len() > CLOSED_KEEP {
+            app.work.closed.remove(0);
+        }
+    }
+    app.work.awaiting.retain(|(d, _)| *d != id);
+}
+
+/// A script was written to its file: kept in the local history.
+pub fn on_saved_file(app: &GoGoSqlApp, path: &std::path::Path, text: &str) {
+    if let Err(error) = app.state.stores.local_history.add(path, text) {
+        tracing::warn!(target: "gogosql_ui", "The local history could not be written: {error}");
+    }
+}
+
+/// Documents whose state cannot be restored as it is (open transactions, pending grid edits,
+/// unapplied designer changes), as `(title, uncommitted)`.
+fn at_risk(app: &GoGoSqlApp) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut check = |dock: &DockState<Tab>| {
+        for d in docking::documents(dock) {
+            let restorable_text = matches!(d.snapshot(), Some(DocumentSnapshot::SqlEditor { .. }));
+            if d.has_uncommitted_changes() || (d.has_unsaved_work() && !restorable_text) {
+                out.push(d.title());
+            }
+        }
+    };
+    check(&app.dock);
+    for parked in app.work.parked.values() {
+        check(&parked.dock);
+    }
+    // A transaction opened outside any tab (a session in manual-commit mode).
+    for s in app.state.sessions() {
+        if s.has_pending_transaction() {
+            let name = tf("Quit_OpenTransaction", &[&s.descriptor().display_name]);
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
+/// Whether closing the window must be stopped to ask first.
+pub fn blocks_window_close(app: &GoGoSqlApp) -> bool {
+    !at_risk(app).is_empty()
+}
+
+/// File ▸ Exit. Work sessions keep unsaved scripts, so they are not asked about; only state
+/// that cannot come back is. Returns `true` when handled here.
+pub fn on_quit(app: &mut GoGoSqlApp) -> bool {
+    let risky = at_risk(app);
+    if risky.is_empty() {
+        app.dispatch(AppCommand::ForceQuit);
+        return true;
+    }
+    let message = format!(
+        "{}\n\n• {}",
+        t("Quit_UncommittedMessage"),
+        risky.join("\n• ")
+    );
+    let confirmation = Confirmation::new(
+        t("Quit_UncommittedTitle"),
+        message,
+        t("Quit_CommitAndQuit"),
+        vec![wb(W::QuitResolving(true))],
+    )
+    .alternative(t("Quit_RollbackAndQuit"), vec![wb(W::QuitResolving(false))]);
+    let now = app.now();
+    app.overlays.push(Box::new(confirmation), now);
+    true
+}
+
+/// Intercepts commands the workbench has a say on; `None` when it took the command over.
+pub fn filter(app: &mut GoGoSqlApp, command: AppCommand) -> Option<AppCommand> {
+    use crate::workspace::safety::rules;
+    let blocked = |app: &GoGoSqlApp, session: &Session, key: &str| {
+        app.state.notify_simple(
+            NotificationSeverity::Warning,
+            "Safety_BlockedTitle",
+            Some(key),
+            &[session.descriptor().display_name.clone()],
+        );
+    };
+    match &command {
+        AppCommand::Connect(descriptor)
+            if PasswordSource::of(descriptor) == PasswordSource::Ask
+                && !app.state.is_open_or_opening(descriptor.id) =>
+        {
+            let now = app.now();
+            app.overlays.push(
+                Box::new(crate::overlays::password_prompt::PasswordPrompt::new(
+                    &app.state,
+                    descriptor.clone(),
+                )),
+                now,
+            );
+            None
+        }
+        AppCommand::OpenDataEditor { session, .. }
+            if rules(&app.state, session.descriptor()).block_data_edit =>
+        {
+            blocked(app, session, "Safety_BlockedData");
+            None
+        }
+        AppCommand::OpenTableDesigner { session, .. }
+        | AppCommand::NewTable { session, .. }
+        | AppCommand::OpenViewEditor { session, .. }
+        | AppCommand::NewView { session, .. }
+        | AppCommand::OpenRoutineEditor { session, .. }
+        | AppCommand::OpenTriggerEditor { session, .. }
+        | AppCommand::NewRoutine { session, .. }
+            if rules(&app.state, session.descriptor()).block_structure =>
+        {
+            blocked(app, session, "Safety_BlockedStructure");
+            None
+        }
+        AppCommand::ImportWizard {
+            session: Some(session),
+            ..
+        } if rules(&app.state, session.descriptor()).block_import => {
+            blocked(app, session, "Safety_BlockedImport");
+            None
+        }
+        AppCommand::Disconnect(id) => {
+            if let Some(s) = app.state.find_session(*id) {
+                let c = s.descriptor().id;
+                if let Some(set) = app.work.opened.get_mut(&app.work.active) {
+                    set.remove(&c);
+                }
+            }
+            Some(command)
+        }
+        _ => Some(command),
+    }
+}
+
+/// Copies what a plugin may read (the active editor and its grid in front) and starts it.
+fn run_plugin(app: &mut GoGoSqlApp, plugin: &str, entry: gogosql_plugins::Entry) {
+    let mut context = crate::workspace::plugins::RunContext::default();
+    if let Some(editor) = app.active_editor() {
+        context.editor_selection = editor.editor.selected_text();
+        context.editor_text = Some(editor.text().to_string());
+        context.session = editor.session_ref().cloned();
+        context.grid = editor.results().selected_grid().map(|g| {
+            let shown = g.result.without_hidden();
+            let names: Vec<String> = shown.columns.iter().map(|c| c.name.clone()).collect();
+            crate::workspace::plugins::table_json(&names, &shown.rows.rows)
+        });
+    }
+    if context.session.is_none() {
+        context.session = app
+            .state
+            .active_session
+            .or(app.state.explorer_session)
+            .and_then(|id| app.state.find_session(id));
+    }
+    crate::workspace::plugins::run(&mut app.state, plugin, entry, context);
+}
+
+// ---- each frame --------------------------------------------------------------------------------------
+
+pub fn frame(app: &mut GoGoSqlApp, ctx: &egui::Context) {
+    if !app.work.started {
+        app.work.started = true;
+    }
+    crate::workspace::prefs::apply(ctx, &app.state.settings);
+    crate::workspace::mcp::frame(&mut app.state, ctx);
+    crate::workspace::extensions::frame(&mut app.state, ctx);
+    let plugin_texts = crate::workspace::plugins::frame(&mut app.state, ctx);
+    // Panels a plugin opened (`"placement": "panel"`) become document tabs.
+    for plugin in crate::workspace::plugins::take_new_panels() {
+        let id = app.ids.next_id();
+        app.open(Box::new(
+            crate::documents::plugin_panel::PluginPanelDocument::new(id, plugin),
+        ));
+    }
+    for text in plugin_texts {
+        match app.active_editor() {
+            Some(editor) => editor.insert_snippet(&text),
+            None => app
+                .state
+                .send(AppCommand::NewQuery(crate::commands::EditorRequest {
+                    sql: Some(text),
+                    ..Default::default()
+                })),
+        }
+    }
+    attach_sessions(app);
+    refresh_view(app, ctx);
+    unbounded_warning(app);
+    idle(app, ctx);
+    idle_transactions(app);
+    if app.work.last_autosave.elapsed() >= AUTOSAVE {
+        app.work.last_autosave = Instant::now();
+        save(app);
+    }
+    if app.work.last_revisions.elapsed() >= REVISIONS {
+        app.work.last_revisions = Instant::now();
+        for doc in docking::documents(&app.dock) {
+            if let Some(DocumentSnapshot::SqlEditor {
+                path: Some(path),
+                text,
+                saved_text,
+                ..
+            }) = doc.snapshot()
+                && text != saved_text
+            {
+                on_saved_file(app, &path, &text);
+            }
+        }
+    }
+    if !app.work.deferred.is_empty()
+        || !app.work.awaiting.is_empty()
+        || !app.state.tasks.active().is_empty()
+    {
+        ctx.request_repaint_after(Duration::from_millis(500));
+    } else {
+        ctx.request_repaint_after(Duration::from_secs(5));
+    }
+}
+
+/// Restored documents get their connection as soon as it is open.
+fn attach_sessions(app: &mut GoGoSqlApp) {
+    if app.work.awaiting.is_empty() && app.work.deferred.is_empty() {
+        return;
+    }
+    let awaiting = std::mem::take(&mut app.work.awaiting);
+    for (doc_id, connection) in awaiting {
+        match open_session_for(app, connection) {
+            Some(session) => {
+                if let Some(doc) = docking::document_mut(&mut app.dock, doc_id)
+                    && let Some(editor) = doc.as_sql_editor()
+                    && editor.session_ref().is_none()
+                {
+                    editor.set_session(Some(session));
+                }
+            }
+            None => app.work.awaiting.push((doc_id, connection)),
+        }
+    }
+    let deferred = std::mem::take(&mut app.work.deferred);
+    for snapshot in deferred {
+        match snapshot
+            .connection_id()
+            .and_then(|c| open_session_for(app, c))
+        {
+            Some(session) => {
+                let front = app.active_document;
+                if let Some(doc) = document_for(app, &snapshot, session) {
+                    app.open(doc);
+                    // A restored document does not take the front from what the user is on.
+                    if let Some(front) = front {
+                        docking::focus_document(&mut app.dock, front);
+                        app.active_document = Some(front);
+                    }
+                }
+            }
+            None => app.work.deferred.push(snapshot),
+        }
+    }
+}
+
+fn unbounded_warning(app: &mut GoGoSqlApp) {
+    let enabled = app.state.settings.ext.warn_unbounded_writes;
+    let session_dialect = app
+        .state
+        .active_session
+        .and_then(|id| app.state.find_session(id))
+        .map(|s| s.dialect());
+    let fallback = app.state.registry.providers().first().map(|p| p.dialect());
+    let Some(editor) = app.active_editor() else {
+        app.state.ctx.data_mut(|d| {
+            d.remove::<Vec<usize>>(egui::Id::unique(crate::workspace::UNBOUNDED_KEY))
+        });
+        app.work.unbounded_for = 0;
+        return;
+    };
+    let text = editor.text().to_string();
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    enabled.hash(&mut h);
+    let hash = h.finish();
+    if hash == app.work.unbounded_for {
+        return;
+    }
+    app.work.unbounded_for = hash;
+    let lines = match (enabled, session_dialect.or(fallback)) {
+        (true, Some(dialect)) if text.len() < 2_000_000 => {
+            crate::workspace::safety::unbounded_lines(&dialect.split(&text))
+        }
+        _ => Vec::new(),
+    };
+    app.state
+        .ctx
+        .data_mut(|d| d.insert_temp(egui::Id::unique(crate::workspace::UNBOUNDED_KEY), lines));
+}
+
+/// Lock after idle minutes (with a PIN), disconnect after idle minutes.
+fn idle(app: &mut GoGoSqlApp, ctx: &egui::Context) {
+    let active =
+        ctx.input(|i| !i.events.is_empty() || i.pointer.is_moving() || i.pointer.any_down());
+    if active {
+        app.work.last_activity = Instant::now();
+        app.work.idle_disconnected = false;
+    }
+    if app.work.locked {
+        return;
+    }
+    let idle = app.work.last_activity.elapsed();
+    let ext = &app.state.settings.ext;
+    if ext.lock_after_minutes > 0
+        && !ext.lock_pin_hash.is_empty()
+        && idle >= Duration::from_secs(u64::from(ext.lock_after_minutes) * 60)
+    {
+        dispatch(app, W::Lock);
+        return;
+    }
+    let ext = &app.state.settings.ext;
+    if ext.disconnect_after_minutes > 0
+        && !app.work.idle_disconnected
+        && idle >= Duration::from_secs(u64::from(ext.disconnect_after_minutes) * 60)
+    {
+        app.work.idle_disconnected = true;
+        let ids: Vec<uuid::Uuid> = app
+            .state
+            .sessions()
+            .iter()
+            .filter(|s| !s.has_pending_transaction())
+            .map(|s| s.id())
+            .collect();
+        if !ids.is_empty() {
+            for id in ids {
+                app.disconnect(id);
+            }
+            app.state.notify_simple(
+                NotificationSeverity::Information,
+                "Idle_DisconnectedTitle",
+                Some("Idle_Disconnected"),
+                &[],
+            );
+        }
+    }
+    if ext_wants_tick(&app.state.settings.ext) {
+        ctx.request_repaint_after(Duration::from_secs(15));
+    }
+}
+
+fn ext_wants_tick(ext: &gogosql_abstractions::ExtendedSettings) -> bool {
+    ext.lock_after_minutes > 0 || ext.disconnect_after_minutes > 0
+}
+
+/// Open transactions idle past the connection's limit are warned about, then rolled back.
+fn idle_transactions(app: &mut GoGoSqlApp) {
+    let sessions = app.state.sessions();
+    app.work.transactions.retain(|id, _| {
+        sessions
+            .iter()
+            .any(|s| s.id() == *id && s.has_pending_transaction())
+    });
+    for session in sessions {
+        if !session.has_pending_transaction() {
+            continue;
+        }
+        let limit = crate::workspace::safety::rules(&app.state, session.descriptor())
+            .idle_transaction_seconds;
+        if limit == 0 {
+            continue;
+        }
+        let entry = app
+            .work
+            .transactions
+            .entry(session.id())
+            .or_insert((Instant::now(), false));
+        let age = entry.0.elapsed();
+        let limit = Duration::from_secs(u64::from(limit));
+        let warn_at = limit.saturating_sub(Duration::from_secs(60).min(limit / 2));
+        if age >= limit {
+            app.work.transactions.remove(&session.id());
+            let worker = session.clone();
+            let task = BackgroundTaskDescriptor::new("Safety_IdleRollback")
+                .category(BackgroundTaskCategory::Connection)
+                .owner(session.id().to_string())
+                .args(&[&session.descriptor().display_name]);
+            let _ = app.state.spawn(task, move |_, _| worker.rollback());
+            app.state.notify_simple(
+                NotificationSeverity::Warning,
+                "Safety_IdleRollbackTitle",
+                Some("Safety_IdleRollback"),
+                &[session.descriptor().display_name.clone()],
+            );
+        } else if age >= warn_at && !entry.1 {
+            entry.1 = true;
+            let left = (limit - age).as_secs();
+            app.state.notify_simple(
+                NotificationSeverity::Warning,
+                "Safety_IdleWarningTitle",
+                Some("Safety_IdleWarning"),
+                &[session.descriptor().display_name.clone(), left.to_string()],
+            );
+        }
+    }
+}
+
+// ---- commands ------------------------------------------------------------------------------------------
+
+fn document_ids(dock: &DockState<Tab>) -> Vec<(DocumentId, String)> {
+    docking::documents(dock)
+        .filter(|d| !d.is_welcome())
+        .map(|d| (d.id(), d.title()))
+        .collect()
+}
+
+fn reopen(app: &mut GoGoSqlApp, snapshot: DocumentSnapshot) {
+    let session = snapshot
+        .connection_id()
+        .and_then(|c| open_session_for(app, c));
+    match session {
+        Some(session) => {
+            if let Some(doc) = document_for(app, &snapshot, session) {
+                app.open(doc);
+            }
+        }
+        None if snapshot.works_offline() => {
+            if let Some(doc) = sql_editor(app, &snapshot, None) {
+                if let Some(c) = snapshot.connection_id() {
+                    app.work.awaiting.push((doc.id(), c));
+                }
+                app.open(Box::new(doc));
+            }
+        }
+        None => {
+            // Reopens its connection first, quietly, then the document follows.
+            if let Some(c) = snapshot.connection_id()
+                && let Some(d) = app
+                    .state
+                    .saved_connections
+                    .iter()
+                    .find(|d| d.id == c)
+                    .cloned()
+            {
+                app.work.quiet.insert(c);
+                app.work.deferred.push(snapshot);
+                app.dispatch(AppCommand::Connect(d));
+            }
+        }
+    }
+}
+
+fn switch_to(app: &mut GoGoSqlApp, id: uuid::Uuid) {
+    if id == app.work.active || !app.work.sessions.sessions.iter().any(|s| s.id == id) {
+        return;
+    }
+    save(app);
+    let leaving = app.work.active;
+    let dock = std::mem::replace(&mut app.dock, DockState::new(Vec::new()));
+    app.work.parked.insert(
+        leaving,
+        Parked {
+            dock,
+            deferred: std::mem::take(&mut app.work.deferred),
+            awaiting: std::mem::take(&mut app.work.awaiting),
+            active_document: app.active_document,
+        },
+    );
+    match app.work.parked.remove(&id) {
+        Some(parked) => {
+            app.dock = parked.dock;
+            app.work.deferred = parked.deferred;
+            app.work.awaiting = parked.awaiting;
+            app.active_document = parked.active_document;
+        }
+        None => {
+            let record = app
+                .work
+                .sessions
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+                .unwrap_or_default();
+            let (dock, deferred, awaiting, front) = build_dock(app, &record);
+            app.dock = dock;
+            app.work.deferred = deferred;
+            app.work.awaiting = awaiting;
+            app.active_document = front;
+            ask_reconnect(app, &record);
+        }
+    }
+    app.work.active = id;
+    app.work.sessions.active = Some(id);
+    restore_explorer_layout(app, id);
+    publish(app);
+    save(app);
+    let name = app
+        .work
+        .sessions
+        .sessions
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.name.clone())
+        .unwrap_or_default();
+    app.state.notify_simple(
+        NotificationSeverity::Information,
+        "WorkSession_SwitchedTitle",
+        Some("WorkSession_Switched"),
+        &[name],
+    );
+}
+
+pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
+    let now = app.now();
+    match command {
+        W::OpenAnything => {
+            let documents = document_ids(&app.dock);
+            let palette = crate::overlays::palette::Palette::new(&app.state, documents);
+            app.overlays.push(Box::new(palette), now);
+        }
+        W::ReopenClosedTab => match app.work.closed.pop() {
+            Some(snapshot) => reopen(app, snapshot),
+            None => app.state.notify_simple(
+                NotificationSeverity::Information,
+                "Workbench_NothingClosed",
+                None,
+                &[],
+            ),
+        },
+        W::GoToTab(n) => {
+            if let Some((id, _)) = document_ids(&app.dock).get(n) {
+                let id = *id;
+                docking::focus_document(&mut app.dock, id);
+                app.active_document = Some(id);
+            }
+        }
+        W::FocusDocument(id) => {
+            docking::focus_document(&mut app.dock, id);
+            app.active_document = Some(id);
+        }
+        W::NextPanel => {
+            // Every leaf of the dock in order; the one after the focused leaf takes the focus.
+            let leaves: Vec<egui_dock::NodePath> =
+                app.dock.iter_leaves().map(|(path, _)| path).collect();
+            if leaves.is_empty() {
+                return;
+            }
+            let current = app.dock.focused_leaf();
+            let index = current
+                .and_then(|c| leaves.iter().position(|l| *l == c))
+                .map(|i| (i + 1) % leaves.len())
+                .unwrap_or(0);
+            app.dock.set_focused_node_and_surface(leaves[index]);
+            // The keyboard focus follows: the panel's focus anchor takes it next frame.
+            let leaf = leaves[index];
+            if let Ok(node) = app.dock.leaf(leaf)
+                && let Some(tab) = node.tabs.get(node.active.0)
+            {
+                let id = match tab {
+                    Tab::Tool(kind) => egui::Id::unique(("tool", *kind)),
+                    Tab::Document(d) => egui::Id::unique(("document", d.id())),
+                };
+                crate::workspace::keyboard::request_panel_focus(&app.state.ctx, id);
+            }
+        }
+        W::RunExternalTool(index) => {
+            let mut context = crate::workspace::extensions::ToolContext::default();
+            if let Some(editor) = app.active_editor() {
+                context.selection = editor.editor.selected_text();
+                context.text = editor.text().to_string();
+                context.file = editor.path.clone();
+                context.session = editor.session_ref().cloned();
+            }
+            if context.session.is_none() {
+                context.session = app
+                    .state
+                    .active_session
+                    .or(app.state.explorer_session)
+                    .and_then(|id| app.state.find_session(id));
+            }
+            crate::workspace::extensions::run(&app.state, index, context);
+        }
+        W::RunPlugin { plugin, entry } => run_plugin(app, &plugin, entry),
+        W::PluginConsent {
+            plugin,
+            connection,
+            allow,
+            then,
+        } => {
+            crate::workspace::plugins::set_consent(&app.state, &plugin, &connection, allow);
+            if let Some(entry) = then {
+                run_plugin(app, &plugin, entry);
+            }
+        }
+        W::ToggleBookmark => toggle_line_bookmark(app),
+        W::BookmarkObject { session, node } => {
+            let bookmark = gogosql_persistence::Bookmark {
+                id: uuid::Uuid::new_v4(),
+                kind: gogosql_persistence::BookmarkKind::Object,
+                label: node.qualified_name.clone().unwrap_or(node.name.clone()),
+                connection_id: Some(session.descriptor().id),
+                connection_name: session.descriptor().display_name.clone(),
+                target: serde_json::to_string(&node).unwrap_or_default(),
+                line: 0,
+                created: Some(chrono::Utc::now()),
+            };
+            // The same object bookmarked twice stays one bookmark.
+            let exists = app.state.stores.bookmarks.load().iter().any(|b| {
+                b.kind == bookmark.kind
+                    && b.connection_id == bookmark.connection_id
+                    && b.target == bookmark.target
+            });
+            if exists {
+                app.state.notify_simple(
+                    NotificationSeverity::Information,
+                    "Bookmarks_Exists",
+                    None,
+                    &[],
+                );
+                return;
+            }
+            if let Err(error) = app.state.stores.bookmarks.add(bookmark) {
+                app.state.report(&error, "Error_IoFailure");
+                return;
+            }
+            app.state
+                .notify_simple(NotificationSeverity::Success, "Bookmarks_Added", None, &[]);
+        }
+        W::OpenBookmark(bookmark) => open_bookmark(app, bookmark),
+        W::SearchData | W::SearchSource => {
+            let source = matches!(command, W::SearchSource);
+            let session = app
+                .state
+                .active_session
+                .or(app.state.explorer_session)
+                .and_then(|id| app.state.find_session(id))
+                .or_else(|| app.state.sessions().into_iter().next());
+            let overlay = crate::overlays::search::SearchOverlay::new(session, source);
+            app.overlays.push(Box::new(overlay), now);
+        }
+        W::LocalHistory => {
+            let Some(id) = app.active_document else {
+                return;
+            };
+            let Some(editor) = app.active_editor() else {
+                return;
+            };
+            let Some(path) = editor.path.clone() else {
+                app.state.notify_simple(
+                    NotificationSeverity::Information,
+                    "LocalHistory_Title",
+                    Some("LocalHistory_NeedsFile"),
+                    &[],
+                );
+                return;
+            };
+            let current = editor.text().to_string();
+            let overlay =
+                crate::overlays::local_history::LocalHistory::new(&app.state, id, path, current);
+            app.overlays.push(Box::new(overlay), now);
+        }
+        W::ReplaceEditorText(id, text) => {
+            if let Some(doc) = docking::document_mut(&mut app.dock, id)
+                && let Some(editor) = doc.as_sql_editor()
+            {
+                editor.editor.replace_text_keep_caret(text);
+            }
+        }
+        W::OpenDataFiltered {
+            session,
+            node,
+            filter,
+        } => {
+            if crate::workspace::safety::rules(&app.state, session.descriptor()).block_data_edit {
+                app.state.notify_simple(
+                    NotificationSeverity::Warning,
+                    "Safety_BlockedTitle",
+                    Some("Safety_BlockedData"),
+                    &[session.descriptor().display_name.clone()],
+                );
+                return;
+            }
+            let id = app.ids.next_id();
+            app.open(Box::new(
+                DataEditorDocument::new(id, session, node).with_filter(filter, String::new()),
+            ));
+        }
+        W::OpenPath(path, line) => match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                app.new_query(EditorRequest {
+                    sql: Some(text),
+                    path: Some(path),
+                    ..Default::default()
+                });
+                if let (Some(line), Some(editor)) = (line, app.active_editor()) {
+                    let text = editor.text();
+                    let char_index = text
+                        .split_inclusive('\n')
+                        .take(line.saturating_sub(1))
+                        .map(|l| l.chars().count())
+                        .sum();
+                    editor.editor.select(char_index, char_index);
+                }
+            }
+            Err(error) => {
+                app.state.report(&error.into(), "File_OpenFailed");
+            }
+        },
+        W::ConnectWithPassword(descriptor) => app.connect(descriptor),
+        W::ExportConnections | W::ImportConnections => {
+            let export = matches!(command, W::ExportConnections);
+            let overlay = crate::overlays::connections_io::ConnectionsIo::new(&app.state, export);
+            app.overlays.push(Box::new(overlay), now);
+        }
+        W::CopyConnectionUrl(id) => {
+            if let Some(d) = app.state.saved_connections.iter().find(|d| d.id == id)
+                && let Some(url) =
+                    crate::workspace::url::format(d.provider_id.as_str(), &d.parameters, false)
+            {
+                app.state.ctx.copy_text(url);
+                app.state.notify_simple(
+                    NotificationSeverity::Success,
+                    "Connection_UrlCopied",
+                    None,
+                    &[],
+                );
+            }
+        }
+        W::MoveConnection { id, folder } => {
+            update_connection(app, id, |d| {
+                if folder.trim().is_empty() {
+                    d.parameters.remove(opts::FOLDER);
+                } else {
+                    d.parameters
+                        .insert(opts::FOLDER.into(), folder.trim().to_string());
+                }
+            });
+        }
+        W::RenameConnection { id, name } => {
+            if !name.trim().is_empty() {
+                update_connection(app, id, |d| d.display_name = name.trim().to_string());
+            }
+        }
+        W::RenameFolder { from, to } => {
+            let ids: Vec<uuid::Uuid> = app
+                .state
+                .saved_connections
+                .iter()
+                .filter(|d| {
+                    let f = d.parameter(opts::FOLDER, "");
+                    f == from || f.starts_with(&format!("{from}/"))
+                })
+                .map(|d| d.id)
+                .collect();
+            for id in ids {
+                let from = from.clone();
+                let to = to.trim().to_string();
+                update_connection(app, id, move |d| {
+                    let f = d.parameter(opts::FOLDER, "");
+                    let renamed = format!("{to}{}", &f[from.len()..]);
+                    d.parameters
+                        .insert(opts::FOLDER.into(), renamed.trim_matches('/').to_string());
+                });
+            }
+        }
+        W::TogglePrivacy => {
+            app.state.settings.ext.privacy_mode = !app.state.settings.ext.privacy_mode;
+            app.state.save_settings();
+        }
+        W::ApproveNextRun(_) => crate::workspace::safety::approve_next_run(&app.state.ctx),
+        W::ShowWorkSessions => {
+            save(app);
+            app.work.page = Some(crate::shell::sessions_page::SessionsPage::opening());
+        }
+        W::HideWorkSessions => {
+            // Before any session is loaded there is nothing behind the page.
+            if app.work.loaded {
+                app.work.page = None;
+            }
+        }
+        W::StartRenameWorkSession(id) => {
+            save(app);
+            let name = app
+                .work
+                .sessions
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            app.work.page = Some(crate::shell::sessions_page::SessionsPage::renaming(
+                id, name,
+            ));
+        }
+        W::ConfirmDeleteWorkSession(id) => {
+            save(app);
+            app.work.page = Some(crate::shell::sessions_page::SessionsPage::deleting(id));
+        }
+        W::StartNewWorkSession => {
+            save(app);
+            app.work.page = Some(crate::shell::sessions_page::SessionsPage::creating());
+        }
+        W::SwitchWorkSession(id) => open_session(app, id),
+        W::FocusWorkSessionTab(id, tab) => {
+            open_session(app, id);
+            let target = match tab {
+                sessions_view::TabRef::Live(doc) => Some(doc),
+                // A saved tab is found by its place among the restored documents.
+                sessions_view::TabRef::Stored(index) => {
+                    let before = app
+                        .work
+                        .sessions
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == id)
+                        .map(|r| {
+                            r.documents[..index.min(r.documents.len())]
+                                .iter()
+                                .filter(|v| {
+                                    v.get("kind").and_then(|k| k.as_str()) != Some("welcome")
+                                })
+                                .count()
+                        });
+                    before.and_then(|n| {
+                        docking::documents(&app.dock)
+                            .filter(|d| !d.is_welcome())
+                            .nth(n)
+                            .map(|d| d.id())
+                    })
+                }
+            };
+            if let Some(doc) = target {
+                docking::focus_document(&mut app.dock, doc);
+                app.active_document = Some(doc);
+            }
+        }
+        W::NewWorkSession(name, color) => {
+            let id = uuid::Uuid::new_v4();
+            let name = if name.trim().is_empty() {
+                tf(
+                    "WorkSession_NewName",
+                    &[&(app.work.sessions.sessions.len() + 1)],
+                )
+            } else {
+                name.trim().to_string()
+            };
+            let color = color.unwrap_or_else(|| {
+                sessions_view::next_color(
+                    app.work
+                        .sessions
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| sessions_view::color_of(s.color, i)),
+                )
+            });
+            app.work.sessions.sessions.push(WorkSessionRecord {
+                id,
+                name,
+                color: Some(color),
+                ..Default::default()
+            });
+            open_session(app, id);
+        }
+        W::SetWorkSessionColor(id, color) => {
+            if let Some(r) = app.work.sessions.sessions.iter_mut().find(|s| s.id == id) {
+                r.color = Some(color % crate::theme::SESSION_COLOR_COUNT);
+            }
+            save(app);
+            publish(app);
+        }
+        W::RenameWorkSession(id, name) => {
+            if let Some(r) = app.work.sessions.sessions.iter_mut().find(|s| s.id == id)
+                && !name.trim().is_empty()
+            {
+                r.name = name.trim().to_string();
+            }
+            save(app);
+            publish(app);
+        }
+        W::DuplicateWorkSession(id) => {
+            save(app);
+            if let Some(mut copy) = app
+                .work
+                .sessions
+                .sessions
+                .iter()
+                .find(|s| s.id == id)
+                .cloned()
+            {
+                copy.id = uuid::Uuid::new_v4();
+                copy.name = tf("WorkSession_CopyName", &[&copy.name]);
+                copy.color = Some(sessions_view::next_color(
+                    app.work
+                        .sessions
+                        .sessions
+                        .iter()
+                        .enumerate()
+                        .map(|(i, s)| sessions_view::color_of(s.color, i)),
+                ));
+                app.work.sessions.sessions.push(copy);
+            }
+            save(app);
+            publish(app);
+        }
+        W::DeleteWorkSession(id) => {
+            if id == app.work.active || app.work.sessions.sessions.len() <= 1 {
+                app.state.notify_simple(
+                    NotificationSeverity::Warning,
+                    "WorkSession_CannotDelete",
+                    None,
+                    &[],
+                );
+                return;
+            }
+            if let Some(mut parked) = app.work.parked.remove(&id) {
+                for (_, tab) in parked.dock.iter_all_tabs_mut() {
+                    if let Tab::Document(d) = tab {
+                        d.on_close(&mut app.state);
+                    }
+                }
+            }
+            app.work.sessions.sessions.retain(|s| s.id != id);
+            app.work.opened.remove(&id);
+            save(app);
+            publish(app);
+        }
+        W::Reconnect {
+            connections,
+            remember,
+        } => {
+            if let Some(answer) = remember {
+                app.state.settings.ext.reconnect_answer = answer.to_string();
+                app.state.save_settings();
+            }
+            for d in connections {
+                app.work.quiet.insert(d.id);
+                app.dispatch(AppCommand::Connect(d));
+            }
+        }
+        W::QuitResolving(commit) => {
+            for s in app.state.sessions() {
+                if s.has_pending_transaction() {
+                    let outcome = if commit { s.commit() } else { s.rollback() };
+                    if let Err(error) = outcome {
+                        app.state.report(&error, "Transaction_Failed");
+                        // Nothing is lost silently: the quit stops so the user can look.
+                        return;
+                    }
+                }
+            }
+            app.dispatch(AppCommand::ForceQuit);
+        }
+        W::Lock => {
+            if app.work.locked || app.state.settings.ext.lock_pin_hash.is_empty() {
+                return;
+            }
+            app.work.locked = true;
+            save(app);
+            app.overlays
+                .push(Box::new(crate::overlays::lock::LockScreen::default()), now);
+        }
+        W::Unlocked => {
+            app.work.locked = false;
+            app.work.last_activity = Instant::now();
+        }
+        W::ShowAssistant => {
+            if !app.state.settings.ext.ai.enabled {
+                app.state.notify_simple(
+                    NotificationSeverity::Information,
+                    "Assistant_Title",
+                    Some("Assistant_Disabled"),
+                    &[],
+                );
+                app.dispatch(AppCommand::ShowPreferences);
+                return;
+            }
+            docking::show_tool(&mut app.dock, ToolKind::Assistant);
+            // Whatever the editor in front holds becomes the assistant's context.
+            let context = app.active_editor().map(|e| {
+                e.editor
+                    .selected_text()
+                    .unwrap_or_else(|| e.text().to_string())
+            });
+            app.tools.assistant.set_context(context);
+        }
+        W::SettingsChanged => {
+            crate::workspace::prefs::apply(&app.state.ctx, &app.state.settings);
+        }
+    }
+}
+
+fn update_connection(
+    app: &mut GoGoSqlApp,
+    id: uuid::Uuid,
+    change: impl FnOnce(&mut ConnectionDescriptor),
+) {
+    let Some(mut d) = app
+        .state
+        .saved_connections
+        .iter()
+        .find(|d| d.id == id)
+        .cloned()
+    else {
+        return;
+    };
+    change(&mut d);
+    if let Err(error) = app.state.stores.save_connection(&d) {
+        app.state.report(&error, "Connection_SaveFailed");
+    }
+    app.dispatch(AppCommand::ReloadSavedConnections);
+}
+
+fn toggle_line_bookmark(app: &mut GoGoSqlApp) {
+    let Some(editor) = app.active_editor() else {
+        return;
+    };
+    let Some(path) = editor.path.clone() else {
+        app.state.notify_simple(
+            NotificationSeverity::Information,
+            "Bookmarks_Title",
+            Some("Bookmarks_NeedsFile"),
+            &[],
+        );
+        return;
+    };
+    let text = editor.text().to_string();
+    let caret = editor.editor.selection().1;
+    let line = text.chars().take(caret).filter(|c| *c == '\n').count() + 1;
+    let label = text
+        .lines()
+        .nth(line - 1)
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(80)
+        .collect::<String>();
+    let target = path.to_string_lossy().into_owned();
+    let existing = app.state.stores.bookmarks.load().into_iter().find(|b| {
+        b.kind == gogosql_persistence::BookmarkKind::ScriptLine
+            && b.target == target
+            && b.line == line
+    });
+    let outcome = match existing {
+        Some(b) => app.state.stores.bookmarks.remove(b.id),
+        None => app
+            .state
+            .stores
+            .bookmarks
+            .add(gogosql_persistence::Bookmark {
+                id: uuid::Uuid::new_v4(),
+                kind: gogosql_persistence::BookmarkKind::ScriptLine,
+                label: format!(
+                    "{}:{line}  {label}",
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                ),
+                connection_id: None,
+                connection_name: String::new(),
+                target,
+                line,
+                created: Some(chrono::Utc::now()),
+            }),
+    };
+    if let Err(error) = outcome {
+        app.state.report(&error, "Error_IoFailure");
+    }
+    docking::show_tool(&mut app.dock, ToolKind::Bookmarks);
+}
+
+fn open_bookmark(app: &mut GoGoSqlApp, bookmark: gogosql_persistence::Bookmark) {
+    match bookmark.kind {
+        gogosql_persistence::BookmarkKind::ScriptLine => {
+            let path = std::path::PathBuf::from(&bookmark.target);
+            // Already open: jump there.
+            let open = docking::documents(&app.dock)
+                .find(|d| matches!(d.snapshot(), Some(DocumentSnapshot::SqlEditor { path: Some(p), .. }) if p == path))
+                .map(|d| d.id());
+            match open {
+                Some(id) => {
+                    docking::focus_document(&mut app.dock, id);
+                    app.active_document = Some(id);
+                    if let Some(editor) = app.active_editor() {
+                        let text = editor.text();
+                        let index = text
+                            .split_inclusive('\n')
+                            .take(bookmark.line.saturating_sub(1))
+                            .map(|l| l.chars().count())
+                            .sum();
+                        editor.editor.select(index, index);
+                    }
+                }
+                None => dispatch(app, W::OpenPath(path, Some(bookmark.line))),
+            }
+        }
+        gogosql_persistence::BookmarkKind::Object => {
+            let Ok(node) =
+                serde_json::from_str::<gogosql_abstractions::MetadataNode>(&bookmark.target)
+            else {
+                return;
+            };
+            let Some(connection) = bookmark.connection_id else {
+                return;
+            };
+            match open_session_for(app, connection) {
+                Some(session) => {
+                    app.state.explorer_session = Some(session.id());
+                    if node.is_relation() {
+                        app.dispatch(AppCommand::OpenDataEditor {
+                            session: session.clone(),
+                            node: node.clone(),
+                        });
+                    }
+                    app.dispatch(AppCommand::ShowProperties { session, node });
+                }
+                None => {
+                    if let Some(d) = app
+                        .state
+                        .saved_connections
+                        .iter()
+                        .find(|d| d.id == connection)
+                        .cloned()
+                    {
+                        app.dispatch(AppCommand::Connect(d));
+                        app.state.notify_simple(
+                            NotificationSeverity::Information,
+                            "Bookmarks_Connecting",
+                            None,
+                            &[],
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

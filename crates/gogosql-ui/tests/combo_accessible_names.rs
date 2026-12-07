@@ -1,0 +1,72 @@
+//! Guard: every drop-down built with `ComboBox::from_id_salt` has no accessible name of its own,
+//! so each one must be named right where it is built: through `widgets::name_combo`, a
+//! `labelled_by` on its response, or an explicit `widget_info`.
+
+use std::path::{Path, PathBuf};
+
+const MARKERS: [&str; 3] = ["name_combo(", "labelled_by(", "widget_info("];
+const NEEDLE: &str = "ComboBox::from_id_salt(";
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("readable source dir") {
+        let path = entry.expect("dir entry").path();
+        if path.is_dir() {
+            rust_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// The end of the statement that starts at `from`: the first `;` at bracket depth zero, or the
+/// bracket that closes the enclosing block.
+fn statement_end(src: &[u8], from: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, &c) in src.iter().enumerate().skip(from) {
+        match c {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return i;
+                }
+            }
+            b';' if depth == 0 => return i,
+            _ => {}
+        }
+    }
+    src.len()
+}
+
+#[test]
+fn every_combo_box_has_an_accessible_name() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root, &mut files);
+    let mut unnamed = Vec::new();
+    for file in files {
+        let src = std::fs::read_to_string(&file).expect("readable source");
+        let bytes = src.as_bytes();
+        for (at, _) in src.match_indices(NEEDLE) {
+            let end = statement_end(bytes, at + NEEDLE.len() - 1);
+            // The statement itself, plus the line that follows it (`name_combo(&r.response, ..)`
+            // right after a `let r = ComboBox..` binding).
+            let tail_end = src[end..]
+                .match_indices('\n')
+                .nth(1)
+                .map_or(src.len(), |(i, _)| end + i);
+            let span = &src[at..tail_end];
+            if !MARKERS.iter().any(|m| span.contains(m)) {
+                let line = src[..at].lines().count();
+                unnamed.push(format!(
+                    "{}:{line}",
+                    file.strip_prefix(&root).unwrap_or(&file).display()
+                ));
+            }
+        }
+    }
+    assert!(
+        unnamed.is_empty(),
+        "ComboBox without an accessible name (use widgets::name_combo): {unnamed:#?}"
+    );
+}

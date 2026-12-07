@@ -1,0 +1,1041 @@
+//! The view editor and the routine editor. Both edit one object of the database
+//! in place: the text is changed in a code editor and written back only when the user presses
+//! Save (Ctrl+S), through the statement the engine's dialect writes for a change
+//! (`write_view_replace` / `write_view_rename`, `write_routine_replace`). A connection tagged
+//! production asks first; a read-only one refuses in the session itself.
+//!
+//! The routine editor also writes a call from the values typed into the parameter form
+//! (`write_routine_call`): "Open the call" puts it in a SQL editor, "Run" does the same and runs
+//! it there, so its results are shown where results always are.
+//!
+//! **Template Method** (GoF): [`SaveRun`] owns how a script runs and how its outcome is told;
+//! each editor says which script to write and what to do once it is saved.
+
+use super::{Document, DocumentId};
+use crate::commands::{AppCommand, EditorRequest};
+use crate::editor::code_editor::{CodeEditor, EditorEnv};
+use crate::editor::highlight::Keywords;
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::overlays::confirmation::Confirmation;
+use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use egui::{Id, Margin, RichText, Ui};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionEnvironment, ErrorDetail,
+    ExecutionOptions, ExecutionRequest, MetadataNode, Notification, NotificationSeverity,
+    RoutineArgument, RoutineDefinition, RoutineParameter, RoutineParameterDirection, ScriptKind,
+    StatementResult,
+};
+use gogosql_data::Session;
+use gogosql_sql::view_statement::{self, ViewStatementParts};
+use std::sync::Arc;
+use std::time::Duration;
+
+const SAVE: &str = "save";
+const SAVE_CONFIRMED: &str = "save-confirmed";
+
+/// A script running on the object's session, and what it said.
+#[derive(Default)]
+struct SaveRun {
+    pending: Option<Pending<Option<ErrorDetail>>>,
+    /// The refusal, told in the tab next to what to fix, and the engine's own words.
+    failure: Option<(String, Option<String>)>,
+}
+
+impl SaveRun {
+    fn is_running(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Runs `script` statement by statement and keeps the first error.
+    fn start(
+        &mut self,
+        state: &AppState,
+        session: &Arc<Session>,
+        script: String,
+        title_key: &str,
+        name: &str,
+    ) {
+        let dialect = session.dialect();
+        let request = ExecutionRequest {
+            statements: dialect.split(&script),
+            options: ExecutionOptions::default(),
+        };
+        let session = session.clone();
+        let descriptor = BackgroundTaskDescriptor::new(title_key)
+            .category(BackgroundTaskCategory::Query)
+            .owner(session.id().to_string())
+            .args(&[&name]);
+        self.failure = None;
+        self.pending = Some(state.spawn(descriptor, move |ctx, cancel| {
+            let mut first_error = None;
+            session.execute(&request, ctx, cancel, &mut |result| {
+                if let StatementResult::Error { error, .. } = result
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            })?;
+            Ok(first_error)
+        }));
+    }
+
+    /// `Some(true)` once the script ran clean, `Some(false)` when it failed.
+    fn poll(&mut self, state: &AppState, failed_key: &str) -> Option<bool> {
+        let result = take_finished(&mut self.pending)?;
+        match result {
+            Ok(None) => Some(true),
+            Ok(Some(error)) => {
+                let message = crate::results::cards::error_text(&error);
+                let detail = error
+                    .technical_message
+                    .clone()
+                    .filter(|d| !message.contains(d.as_str()));
+                self.failure = Some((message, detail));
+                Some(false)
+            }
+            Err(error) if error.is_cancelled() => Some(false),
+            Err(error) => {
+                let detail = state.report(&error, failed_key);
+                self.failure = Some((
+                    t(failed_key),
+                    Some(crate::results::cards::error_text(&detail)),
+                ));
+                Some(false)
+            }
+        }
+    }
+
+    fn ui(&self, ui: &mut Ui) {
+        let p = Palette::of(ui.ctx());
+        if let Some((message, detail)) = &self.failure {
+            egui::Frame::new()
+                .fill(p.danger.gamma_multiply(0.12))
+                .corner_radius(6)
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new(format!("{}  {message}", icons::ERROR)).color(p.danger));
+                    if let Some(detail) = detail {
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).monospace().size(12.0)).wrap(),
+                        );
+                    }
+                });
+        }
+    }
+}
+
+fn is_production(session: &Session) -> bool {
+    session.descriptor().environment == ConnectionEnvironment::Production
+}
+
+fn editor_env<'a>(
+    keywords: &'a Keywords,
+    splitter: Option<&'a gogosql_abstractions::SplitterOptions>,
+    session: &Arc<Session>,
+    state: &AppState,
+) -> EditorEnv<'a> {
+    EditorEnv {
+        keywords,
+        splitter,
+        session: Some(session.clone()).filter(|s| s.is_open()),
+        show_line_numbers: state.settings.show_line_numbers,
+        font_size: state.settings.editor_font_size,
+        marked_line: None,
+    }
+}
+
+/// What is wrong with a view's name, as a localization key.
+pub fn view_name_error(name: &str) -> Option<&'static str> {
+    if name.trim().is_empty() {
+        Some("Validation_ViewNameRequired")
+    } else if name.contains('.') {
+        // A dotted name would move the view to another schema, which is not a rename.
+        Some("Validation_ViewNamePlain")
+    } else {
+        None
+    }
+}
+
+/// Writes the whole CREATE VIEW again: the name as it is now, the query as it is now; what the
+/// engine wrote around the query (DEFINER, a column list) is carried through untouched.
+pub fn build_view_statement(
+    dialect: &dyn gogosql_sql::Dialect,
+    parts: Option<&ViewStatementParts>,
+    schema: Option<&str>,
+    name: &str,
+    query: &str,
+) -> String {
+    let qualified = dialect.qualified_name(schema, name);
+    match parts {
+        Some(parts) => view_statement::write(
+            &ViewStatementParts {
+                select: query.to_string(),
+                ..parts.clone()
+            },
+            &qualified,
+        ),
+        None => format!("CREATE VIEW {qualified} AS\n{}", query.trim()),
+    }
+}
+
+/// The view editor.
+pub struct ViewEditorDocument {
+    id: DocumentId,
+    session: Arc<Session>,
+    node: MetadataNode,
+    loading: Option<Pending<Option<String>>>,
+    loaded: bool,
+    parts: Option<ViewStatementParts>,
+    editor: CodeEditor,
+    keywords: Keywords,
+    name: String,
+    original: String,
+    original_name: String,
+    save: SaveRun,
+    saving: Option<(String, String, bool)>,
+}
+
+impl ViewEditorDocument {
+    pub fn new(id: DocumentId, session: Arc<Session>, node: MetadataNode) -> Self {
+        let keywords = Keywords::new(session.dialect().keywords().iter().copied());
+        Self {
+            id,
+            name: node.name.clone(),
+            original_name: node.name.clone(),
+            session,
+            node,
+            loading: None,
+            loaded: false,
+            parts: None,
+            editor: CodeEditor::new(Id::unique(("view_editor", id)), String::new()),
+            keywords,
+            original: String::new(),
+            save: SaveRun::default(),
+            saving: None,
+        }
+    }
+
+    fn load(&mut self, definition: String) {
+        // Only the query is edited. A statement the reader cannot make sense of is shown whole
+        // rather than hidden, so nothing is ever lost behind a parser.
+        match view_statement::try_parse(&definition) {
+            Some(parts) => {
+                self.editor.set_text(parts.select.clone());
+                self.name = view_statement::unquote(&parts.name);
+                self.parts = Some(parts);
+            }
+            None => self.editor.set_text(definition),
+        }
+        self.original = self.editor.text().to_string();
+        self.original_name = self.name.clone();
+        self.loaded = true;
+    }
+
+    fn is_renaming(&self) -> bool {
+        !self.name.trim().is_empty() && self.name.trim() != self.original_name
+    }
+
+    fn has_changes(&self) -> bool {
+        self.loaded && (self.editor.text() != self.original || self.is_renaming())
+    }
+
+    fn can_save(&self) -> bool {
+        self.has_changes()
+            && !self.save.is_running()
+            && !self.editor.text().trim().is_empty()
+            && view_name_error(&self.name).is_none()
+    }
+
+    fn request_save(&mut self, state: &mut AppState) {
+        if !self.can_save() {
+            return;
+        }
+        if is_production(&self.session) {
+            state.send(AppCommand::ShowConfirmation(Box::new(Confirmation::new(
+                t("View_ProductionTitle"),
+                tf(
+                    "View_ProductionMessage",
+                    &[
+                        &self.name.trim(),
+                        &crate::workspace::connection_name(self.session.descriptor()),
+                    ],
+                ),
+                t("View_Save"),
+                vec![AppCommand::DocumentAction {
+                    id: self.id,
+                    action: SAVE_CONFIRMED,
+                }],
+            ))));
+            return;
+        }
+        self.start_save(state);
+    }
+
+    fn start_save(&mut self, state: &mut AppState) {
+        if !self.can_save() {
+            return;
+        }
+        let dialect = self.session.dialect();
+        let name = self.name.trim().to_string();
+        let query = self.editor.text().to_string();
+        let renaming = self.is_renaming();
+        let schema = self.node.schema_name.as_deref();
+        let statement =
+            build_view_statement(dialect.as_ref(), self.parts.as_ref(), schema, &name, &query);
+        let script = if renaming {
+            dialect.write_view_rename(schema, &self.original_name, &statement)
+        } else {
+            dialect.write_view_replace(schema, &self.original_name, &statement)
+        };
+        self.save
+            .start(state, &self.session, script, "View_Saving", &name);
+        self.saving = Some((query, name, renaming));
+    }
+
+    fn finish_save(&mut self, state: &mut AppState) {
+        let Some(ok) = self.save.poll(state, "View_SaveFailed") else {
+            return;
+        };
+        let Some((query, name, renaming)) = self.saving.take() else {
+            return;
+        };
+        if !ok {
+            return;
+        }
+        // What was saved is what the database holds now; anything typed while it ran is still a
+        // change to save.
+        self.original = query;
+        self.original_name = name.clone();
+        if renaming {
+            // The tab follows the view to its new name rather than describing one that is gone.
+            self.node.id = match self.node.parent_id.as_deref() {
+                Some(parent) if !parent.is_empty() => format!("{parent}/{name}"),
+                _ => name.clone(),
+            };
+            self.node.name = name.clone();
+            self.node.qualified_name = None;
+        }
+        let key = if renaming {
+            "View_Renamed"
+        } else {
+            "View_Saved"
+        };
+        state.notify(
+            Notification::new("View_SavedTitle", NotificationSeverity::Success)
+                .message(key, &[&name])
+                .dismiss_after(Duration::from_secs(4)),
+        );
+        state.send(AppCommand::InvalidateExplorer {
+            session_id: self.session.id(),
+        });
+    }
+
+    fn format(&mut self) {
+        let dialect = self.session.dialect();
+        let laid_out = gogosql_sql::formatter::format(self.editor.text(), dialect.as_ref());
+        if !laid_out.trim().is_empty() {
+            self.editor.replace_text_keep_caret(laid_out);
+        }
+    }
+}
+
+impl Document for ViewEditorDocument {
+    fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        Some(super::snapshot::DocumentSnapshot::ViewEditor {
+            connection_id: super::connection_id(&self.session),
+            node: self.node.clone(),
+        })
+    }
+
+    fn title(&self) -> String {
+        tf("View_Title", &[&self.node.name])
+    }
+
+    fn icon(&self) -> &'static str {
+        icons::VIEW
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.has_changes()
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        Some(self.session.clone())
+    }
+
+    fn on_close(&mut self, _state: &mut AppState) {
+        if let Some(p) = self.loading.take() {
+            p.cancel();
+        }
+    }
+
+    fn on_action(&mut self, action: &str, state: &mut AppState) {
+        match action {
+            SAVE => self.request_save(state),
+            SAVE_CONFIRMED => self.start_save(state),
+            _ => {}
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        if !self.loaded && self.loading.is_none() {
+            let session = self.session.clone();
+            let node = self.node.clone();
+            let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+                .category(BackgroundTaskCategory::Metadata)
+                .owner(session.id().to_string());
+            self.loading = Some(state.spawn(descriptor, move |_, _| {
+                session.script(&node, ScriptKind::Create)
+            }));
+        }
+        if let Some(result) = take_finished(&mut self.loading) {
+            match result {
+                Ok(definition) => self.load(definition.unwrap_or_default()),
+                Err(error) => {
+                    self.loaded = true;
+                    if !error.is_cancelled() {
+                        state.report(&error, "Error_MetadataLoadFailed");
+                    }
+                }
+            }
+        }
+        if self.loading.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            widgets::placeholder(ui, t("Metadata_Loading"));
+            return;
+        }
+        self.finish_save(state);
+        if self.save.is_running() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+
+        let mut save = false;
+        let mut format = false;
+        widgets::toolbar(ui, |ui| {
+            if let Some(schema) = &self.node.schema_name {
+                ui.label(RichText::new(format!("{schema}.")).color(p.muted));
+            }
+            let name_error = view_name_error(&self.name);
+            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0))
+                .on_hover_text(t("View_NameTip"));
+            if let Some(error) = name_error {
+                ui.label(RichText::new(t(error)).color(p.danger).size(12.0));
+            } else if self.is_renaming() {
+                widgets::soft_badge(ui, &t("View_WillRename"), p.warning);
+            }
+            widgets::toolbar_separator(ui);
+            if widgets::button_enabled(
+                ui,
+                !self.editor.text().trim().is_empty() && !self.save.is_running(),
+                Some(icons::FORMAT),
+                &t("View_Format"),
+            )
+            .clicked()
+            {
+                format = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        AccentButton::new(t("View_Save"))
+                            .icon(icons::SAVE)
+                            .enabled(self.can_save()),
+                    )
+                    .clicked()
+                {
+                    save = true;
+                }
+                if self.save.is_running() {
+                    widgets::indeterminate_bar(ui, 80.0, 4.0);
+                }
+            });
+        });
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                widgets::hint(ui, t("View_SourceHint"));
+                self.save.ui(ui);
+            });
+        let dialect = self.session.dialect();
+        let splitter = dialect.splitter_options().clone();
+        let env = editor_env(&self.keywords, Some(&splitter), &self.session, state);
+        let output = self.editor.show(ui, &env);
+        for command in output.commands {
+            state.send(command);
+        }
+        if format {
+            self.format();
+        }
+        if save {
+            self.request_save(state);
+        }
+    }
+}
+
+/// The parameter values typed in, as the arguments of a call: an empty box is NULL, which keeps
+/// the call runnable while the rest is filled in.
+pub fn call_arguments(parameters: &[RoutineParameter], values: &[String]) -> Vec<RoutineArgument> {
+    parameters
+        .iter()
+        .zip(values)
+        .filter(|(p, _)| {
+            matches!(
+                p.direction,
+                RoutineParameterDirection::In | RoutineParameterDirection::InOut
+            )
+        })
+        .map(|(p, v)| RoutineArgument {
+            name: p.name.clone(),
+            value: if v.trim().is_empty() {
+                "NULL".into()
+            } else {
+                v.trim().to_string()
+            },
+        })
+        .collect()
+}
+
+/// The values typed for the parameters that are still there after the signature changed: by
+/// name, or by position for the parameters the engine names none
+/// (keyed by name alone, two unnamed parameters would collide).
+pub fn carry_values(
+    old: &[RoutineParameter],
+    values: &[String],
+    new: &[RoutineParameter],
+) -> Vec<String> {
+    new.iter()
+        .map(|parameter| {
+            old.iter()
+                .zip(values)
+                .find(|(o, _)| {
+                    if parameter.name.is_empty() || o.name.is_empty() {
+                        parameter.name.is_empty()
+                            && o.name.is_empty()
+                            && o.position == parameter.position
+                    } else {
+                        o.name.eq_ignore_ascii_case(&parameter.name)
+                    }
+                })
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+fn shown_parameters(definition: &RoutineDefinition) -> Vec<RoutineParameter> {
+    definition
+        .parameters
+        .iter()
+        .filter(|p| p.direction != RoutineParameterDirection::Return)
+        .cloned()
+        .collect()
+}
+
+/// The routine editor.
+pub struct RoutineEditorDocument {
+    id: DocumentId,
+    session: Arc<Session>,
+    node: MetadataNode,
+    loading: Option<Pending<(Option<RoutineDefinition>, Option<String>)>>,
+    reloading: Option<Pending<Option<RoutineDefinition>>>,
+    loaded: bool,
+    definition: Option<RoutineDefinition>,
+    parameters: Vec<RoutineParameter>,
+    values: Vec<String>,
+    editor: CodeEditor,
+    keywords: Keywords,
+    original: String,
+    save: SaveRun,
+    saving: Option<String>,
+}
+
+impl RoutineEditorDocument {
+    pub fn new(id: DocumentId, session: Arc<Session>, node: MetadataNode) -> Self {
+        let keywords = Keywords::new(session.dialect().keywords().iter().copied());
+        Self {
+            id,
+            session,
+            node,
+            loading: None,
+            reloading: None,
+            loaded: false,
+            definition: None,
+            parameters: Vec::new(),
+            values: Vec::new(),
+            editor: CodeEditor::new(Id::unique(("routine_editor", id)), String::new()),
+            keywords,
+            original: String::new(),
+            save: SaveRun::default(),
+            saving: None,
+        }
+    }
+
+    fn call(&self) -> String {
+        match &self.definition {
+            Some(definition) => self
+                .session
+                .dialect()
+                .write_routine_call(definition, &call_arguments(&self.parameters, &self.values)),
+            None => String::new(),
+        }
+    }
+
+    fn has_changes(&self) -> bool {
+        self.loaded && self.editor.text() != self.original
+    }
+
+    fn can_save(&self) -> bool {
+        // An empty body would replace the routine with nothing, so it is refused.
+        self.has_changes()
+            && !self.save.is_running()
+            && !self.editor.text().trim().is_empty()
+            && self.definition.is_some()
+    }
+
+    fn request_save(&mut self, state: &mut AppState) {
+        if !self.can_save() {
+            return;
+        }
+        if is_production(&self.session) {
+            state.send(AppCommand::ShowConfirmation(Box::new(Confirmation::new(
+                t("Routine_ProductionTitle"),
+                tf(
+                    "Routine_ProductionMessage",
+                    &[
+                        &self.node.name,
+                        &crate::workspace::connection_name(self.session.descriptor()),
+                    ],
+                ),
+                t("Routine_Save"),
+                vec![AppCommand::DocumentAction {
+                    id: self.id,
+                    action: SAVE_CONFIRMED,
+                }],
+            ))));
+            return;
+        }
+        self.start_save(state);
+    }
+
+    fn start_save(&mut self, state: &mut AppState) {
+        if !self.can_save() {
+            return;
+        }
+        let Some(definition) = &self.definition else {
+            return;
+        };
+        let body = self.editor.text().to_string();
+        let script = self
+            .session
+            .dialect()
+            .write_routine_replace(definition, &body);
+        let name = definition.name.clone();
+        self.save
+            .start(state, &self.session, script, "Routine_Saving", &name);
+        self.saving = Some(body);
+    }
+
+    fn finish_save(&mut self, state: &mut AppState) {
+        let Some(ok) = self.save.poll(state, "Routine_SaveFailed") else {
+            return;
+        };
+        let Some(body) = self.saving.take() else {
+            return;
+        };
+        if !ok {
+            return;
+        }
+        self.original = body.clone();
+        let name = self
+            .definition
+            .as_ref()
+            .map(|d| d.name.clone())
+            .unwrap_or_default();
+        state.notify(
+            Notification::new("Routine_SavedTitle", NotificationSeverity::Success)
+                .message("Routine_Saved", &[&name])
+                .dismiss_after(Duration::from_secs(4)),
+        );
+        // A body saved under another name renamed the routine: this tab follows it.
+        if let Some((schema, new_name)) = gogosql_sql::routine_header::try_read_name(&body)
+            && !new_name.eq_ignore_ascii_case(&self.node.name)
+        {
+            self.node.id = match self.node.parent_id.as_deref().filter(|p| !p.is_empty()) {
+                Some(parent) => format!("{parent}/{new_name}"),
+                // No parent: the old id with its last segment replaced, never "/name".
+                None => match self.node.id.rsplit_once('/') {
+                    Some((prefix, _)) => format!("{prefix}/{new_name}"),
+                    None => new_name.clone(),
+                },
+            };
+            self.node.name = new_name;
+            if schema.is_some() {
+                self.node.schema_name = schema;
+            }
+        }
+        // The signature may have changed with the body.
+        let session = self.session.clone();
+        let node = self.node.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        self.reloading =
+            Some(state.spawn(descriptor, move |_, _| session.routine_definition(&node)));
+        state.send(AppCommand::InvalidateExplorer {
+            session_id: self.session.id(),
+        });
+    }
+
+    fn open_call(&self, state: &mut AppState, run: bool) {
+        state.send(
+            EditorRequest {
+                session: Some(self.session.clone()),
+                sql: Some(self.call()),
+                title: Some(self.node.name.clone()),
+                run,
+                path: None,
+            }
+            .into_command(),
+        );
+    }
+
+    fn parameters_ui(&mut self, ui: &mut Ui) {
+        let p = Palette::of(ui.ctx());
+        ui.label(RichText::new(t("Routine_Parameters")).family(theme::semibold_family()));
+        if self.parameters.is_empty() {
+            ui.label(RichText::new(t("Routine_NoParameters")).color(p.muted));
+            return;
+        }
+        egui::Grid::new(("routine_parameters", self.id))
+            .num_columns(4)
+            .spacing([12.0, 6.0])
+            .striped(true)
+            .show(ui, |ui| {
+                for (parameter, value) in self.parameters.iter().zip(self.values.iter_mut()) {
+                    let name = if parameter.name.is_empty() {
+                        tf("Routine_PositionalParameter", &[&parameter.position])
+                    } else {
+                        parameter.name.clone()
+                    };
+                    ui.label(RichText::new(name).family(theme::semibold_family()));
+                    ui.label(
+                        RichText::new(&parameter.type_name)
+                            .color(p.muted)
+                            .monospace(),
+                    );
+                    let direction = format!("{:?}", parameter.direction);
+                    ui.label(
+                        RichText::new(t(&format!("Enum_RoutineParameterDirection_{direction}")))
+                            .color(p.muted)
+                            .size(12.0),
+                    );
+                    let input = matches!(
+                        parameter.direction,
+                        RoutineParameterDirection::In | RoutineParameterDirection::InOut
+                    );
+                    ui.add_enabled(
+                        input,
+                        egui::TextEdit::singleline(value)
+                            .desired_width(220.0)
+                            .hint_text("NULL"),
+                    );
+                    ui.end_row();
+                }
+            });
+        widgets::hint(ui, t("Routine_ValueHint"));
+    }
+}
+
+impl Document for RoutineEditorDocument {
+    fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        Some(super::snapshot::DocumentSnapshot::RoutineEditor {
+            connection_id: super::connection_id(&self.session),
+            node: self.node.clone(),
+        })
+    }
+
+    fn title(&self) -> String {
+        tf("Routine_Title", &[&self.node.name])
+    }
+
+    fn icon(&self) -> &'static str {
+        match &self.definition {
+            Some(d) if d.is_function => icons::FUNCTION,
+            _ => icons::PROCEDURE,
+        }
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.has_changes()
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        Some(self.session.clone())
+    }
+
+    fn on_close(&mut self, _state: &mut AppState) {
+        if let Some(p) = self.loading.take() {
+            p.cancel();
+        }
+    }
+
+    fn on_action(&mut self, action: &str, state: &mut AppState) {
+        match action {
+            SAVE => self.request_save(state),
+            SAVE_CONFIRMED => self.start_save(state),
+            _ => {}
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        if !self.loaded && self.loading.is_none() {
+            let session = self.session.clone();
+            let node = self.node.clone();
+            let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+                .category(BackgroundTaskCategory::Metadata)
+                .owner(session.id().to_string());
+            self.loading = Some(state.spawn(descriptor, move |_, _| {
+                let definition = session.routine_definition(&node)?;
+                let source = session.script(&node, ScriptKind::Create)?;
+                Ok((definition, source))
+            }));
+        }
+        if let Some(result) = take_finished(&mut self.loading) {
+            self.loaded = true;
+            match result {
+                Ok((definition, source)) => {
+                    if let Some(definition) = &definition {
+                        self.parameters = shown_parameters(definition);
+                        self.values = vec![String::new(); self.parameters.len()];
+                    }
+                    self.definition = definition;
+                    self.editor.set_text(source.unwrap_or_default());
+                    self.original = self.editor.text().to_string();
+                }
+                Err(error) => {
+                    if !error.is_cancelled() {
+                        state.report(&error, "Error_MetadataLoadFailed");
+                    }
+                }
+            }
+        }
+        if let Some(Ok(Some(reloaded))) = take_finished(&mut self.reloading) {
+            // The values already typed in are kept for the parameters that are still there.
+            let parameters = shown_parameters(&reloaded);
+            self.values = carry_values(&self.parameters, &self.values, &parameters);
+            self.parameters = parameters;
+            self.definition = Some(reloaded);
+        }
+        if self.loading.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+            widgets::placeholder(ui, t("Metadata_Loading"));
+            return;
+        }
+        if self.definition.is_none() {
+            widgets::placeholder(ui, t("Designer_CannotRead"));
+            return;
+        }
+        self.finish_save(state);
+        if self.save.is_running() || self.reloading.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+
+        let mut save = false;
+        let mut format = false;
+        let mut open_call = None;
+        widgets::toolbar(ui, |ui| {
+            let definition = self.definition.as_ref();
+            let kind = if definition.is_some_and(|d| d.is_function) {
+                t("Routine_Function")
+            } else {
+                t("Routine_Procedure")
+            };
+            ui.label(RichText::new(&self.node.name).family(theme::semibold_family()));
+            widgets::soft_badge(ui, &kind, p.accent);
+            if let Some(returns) = definition
+                .filter(|d| d.is_function)
+                .and_then(|d| d.return_type_name.as_deref())
+            {
+                ui.label(RichText::new(tf("Routine_Returns", &[&returns])).color(p.muted));
+            }
+            widgets::toolbar_separator(ui);
+            if widgets::button(ui, Some(icons::PLAY), &t("Routine_Run")).clicked() {
+                open_call = Some(true);
+            }
+            if widgets::button(ui, Some(icons::NEW_QUERY), &t("Routine_OpenCall")).clicked() {
+                open_call = Some(false);
+            }
+            let debuggable = super::routine_debugger::availability(&self.session);
+            if widgets::button_enabled(
+                ui,
+                debuggable.is_ok(),
+                Some(egui_phosphor::regular::BUG),
+                &t("Debugger_Debug"),
+            )
+            .on_disabled_hover_text(debuggable.err().map(t).unwrap_or_default())
+            .clicked()
+            {
+                state.send(crate::commands::AppCommand::Studio(
+                    crate::workbench::StudioCommand::DebugRoutine {
+                        session: self.session.id(),
+                        node: Box::new(self.node.clone()),
+                    },
+                ));
+            }
+            if widgets::button_enabled(
+                ui,
+                !self.editor.text().trim().is_empty() && !self.save.is_running(),
+                Some(icons::FORMAT),
+                &t("View_Format"),
+            )
+            .clicked()
+            {
+                format = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        AccentButton::new(t("Routine_Save"))
+                            .icon(icons::SAVE)
+                            .enabled(self.can_save()),
+                    )
+                    .clicked()
+                {
+                    save = true;
+                }
+                if self.save.is_running() {
+                    widgets::indeterminate_bar(ui, 80.0, 4.0);
+                }
+            });
+        });
+
+        let call = self.call();
+        egui::Panel::top(Id::unique(("routine_form", self.id)))
+            .resizable(true)
+            .frame(egui::Frame::new().inner_margin(Margin::same(10)))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        self.parameters_ui(ui);
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(t("Routine_Call")).family(theme::semibold_family()));
+                        widgets::card_frame(p).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(egui::Label::new(RichText::new(&call).monospace()).wrap());
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(t("Routine_Source")).family(theme::semibold_family()),
+                        );
+                        widgets::hint(ui, t("Routine_SourceHint"));
+                        self.save.ui(ui);
+                    });
+            });
+        let dialect = self.session.dialect();
+        let splitter = dialect.splitter_options().clone();
+        let env = editor_env(&self.keywords, Some(&splitter), &self.session, state);
+        let output = self.editor.show(ui, &env);
+        for command in output.commands {
+            state.send(command);
+        }
+        if format {
+            let laid_out = gogosql_sql::formatter::format(self.editor.text(), dialect.as_ref());
+            if !laid_out.trim().is_empty() {
+                self.editor.replace_text_keep_caret(laid_out);
+            }
+        }
+        if let Some(run) = open_call {
+            self.open_call(state, run);
+        }
+        if save {
+            self.request_save(state);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parameter(
+        name: &str,
+        position: usize,
+        direction: RoutineParameterDirection,
+    ) -> RoutineParameter {
+        RoutineParameter {
+            name: name.into(),
+            type_name: "int".into(),
+            direction,
+            position,
+        }
+    }
+
+    #[test]
+    fn view_names_are_plain_and_present() {
+        assert_eq!(view_name_error("  "), Some("Validation_ViewNameRequired"));
+        assert_eq!(view_name_error("s.v"), Some("Validation_ViewNamePlain"));
+        assert_eq!(view_name_error("v"), None);
+    }
+
+    #[test]
+    fn an_empty_value_is_null_and_outputs_are_left_out() {
+        let parameters = vec![
+            parameter("a", 1, RoutineParameterDirection::In),
+            parameter("b", 2, RoutineParameterDirection::Out),
+            parameter("c", 3, RoutineParameterDirection::InOut),
+        ];
+        let arguments = call_arguments(&parameters, &[" ".into(), "x".into(), " 'y' ".into()]);
+        assert_eq!(arguments.len(), 2);
+        assert_eq!(arguments[0].value, "NULL");
+        assert_eq!(arguments[1].value, "'y'");
+    }
+
+    #[test]
+    fn typed_values_survive_a_new_signature_and_unnamed_ones_do_not_collide() {
+        let old = vec![
+            parameter("", 1, RoutineParameterDirection::In),
+            parameter("", 2, RoutineParameterDirection::In),
+            parameter("Name", 3, RoutineParameterDirection::In),
+        ];
+        let values = vec!["1".to_string(), "2".to_string(), "'n'".to_string()];
+        let new = vec![
+            parameter("name", 1, RoutineParameterDirection::In),
+            parameter("", 2, RoutineParameterDirection::In),
+            parameter("other", 3, RoutineParameterDirection::In),
+        ];
+        assert_eq!(
+            carry_values(&old, &values, &new),
+            vec!["'n'".to_string(), "2".to_string(), String::new()]
+        );
+    }
+
+    #[test]
+    fn a_view_statement_keeps_what_the_engine_wrote_around_the_query() {
+        let dialect = gogosql_providers::all()[1].dialect();
+        let parts = view_statement::try_parse("CREATE VIEW v (a) AS SELECT 1").expect("parsed");
+        let written =
+            build_view_statement(dialect.as_ref(), Some(&parts), Some("s"), "w", "SELECT 2");
+        assert!(written.contains("SELECT 2"), "{written}");
+        assert!(written.contains("(a)"), "{written}");
+        assert!(
+            written.contains("\"w\"") || written.contains("w"),
+            "{written}"
+        );
+    }
+}

@@ -1,0 +1,54 @@
+[package]
+name = "gogosql-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+gogosql-core.workspace = true
+gogosql-localization.workspace = true
+gogosql-persistence.workspace = true
+gogosql-transfer.workspace = true
+gogosql-providers.workspace = true
+gogosql-plugins.workspace = true
+# The LISTEN / NOTIFY panel talks to the PostgreSQL driver directly.
+gogosql-provider-postgresql.workspace = true
+# The Query Store document reads stored showplan XML with the SQL Server plan parser.
+gogosql-provider-sqlserver.workspace = true
+
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "glow", "persistence", "wayland", "x11"] }
+egui = "0.38"
+egui_extras = { version = "0.38", default-features = false }
+egui_dock = { version = "0.23", features = ["serde"] }
+egui-phosphor = { version = "0.15", default-features = false, features = ["regular", "fill"] }
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+arboard = { version = "3", default-features = false }
+# Font tables for the ER diagram's PDF (character map, advances); already in the tree via epaint.
+skrifa = { version = "0.49", default-features = false, features = ["std"] }
+# Memory-maps the system fallback fonts (only touched pages become resident).
+memmap2 = "0.9"
+# The optional assistant's HTTP calls (blocking, rustls: no OpenSSL needed on any platform).
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi"] }
+
+[features]
+# Scripted screenshots driven by GOGOSQL_DEMO; off in release builds.
+demo = []
+
+[dev-dependencies]
+wat = "1"
+egui_kittest = { version = "0.38", default-features = false, features = ["eframe"] }
+tempfile.workspace = true

@@ -1,0 +1,892 @@
+//! Charts from a result: lines, bars (grouped or
+//! stacked), areas, pie and scatter, with the X column and the series chosen by the user, zoom
+//! and pan on the X axis, and export to SVG (written here) or PNG (a screenshot of the chart's
+//! own pixels).
+//!
+//! **Builder** + **Strategy** (GoF): the chart is first laid out into a [`Scene`] of plain shapes
+//! in its own coordinates; one renderer paints the scene with egui, another writes it as SVG, so
+//! the file and the screen can never disagree.
+
+use super::aggregates::number;
+use super::copy::display;
+use crate::i18n::t;
+use crate::theme::Palette;
+use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use gogosql_abstractions::{ResultColumn, Value};
+use gogosql_sql::directives::{ChartDirective, ChartKind};
+
+/// The categorical palette, from the theme (accent blue first).
+pub const SERIES: [Color32; 8] = crate::theme::CHART_SERIES;
+
+/// One shape of a laid-out chart, in chart coordinates (origin top-left).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shape {
+    Line {
+        points: Vec<Pos2>,
+        color: Color32,
+        width: f32,
+    },
+    Rect {
+        rect: Rect,
+        color: Color32,
+    },
+    Polygon {
+        points: Vec<Pos2>,
+        color: Color32,
+    },
+    Circle {
+        center: Pos2,
+        radius: f32,
+        color: Color32,
+    },
+    Text {
+        pos: Pos2,
+        text: String,
+        color: Color32,
+        size: f32,
+        /// -1 right-aligned, 0 centred, 1 left-aligned.
+        align: i8,
+    },
+}
+
+/// A laid-out chart.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Scene {
+    pub size: Vec2,
+    pub shapes: Vec<Shape>,
+}
+
+/// What a chart shows.
+pub struct ChartState {
+    pub kind: ChartKind,
+    pub x: Option<usize>,
+    pub ys: Vec<usize>,
+    pub stacked: bool,
+    /// The visible part of the X range, as fractions.
+    pub zoom: (f64, f64),
+    pending_png: Option<crate::file_dialogs::PendingDialog>,
+    pending_svg: Option<crate::file_dialogs::PendingDialog>,
+    png_outcome: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    last_rect: Option<Rect>,
+    pub message: Option<String>,
+}
+
+impl ChartState {
+    /// A first guess from the columns: X is the first non-numeric column, the series every
+    /// numeric one.
+    pub fn guess(columns: &[ResultColumn], rows: &[Vec<Value>]) -> Self {
+        let numeric = |c: usize| {
+            columns[c].kind.is_numeric()
+                || rows
+                    .iter()
+                    .take(20)
+                    .filter_map(|r| r.get(c))
+                    .filter(|v| !v.is_null())
+                    .all(|v| number(v).is_some())
+                    && rows
+                        .iter()
+                        .take(20)
+                        .any(|r| r.get(c).is_some_and(|v| !v.is_null()))
+        };
+        let x = (0..columns.len()).find(|c| !numeric(*c)).or(Some(0));
+        let ys: Vec<usize> = (0..columns.len())
+            .filter(|c| Some(*c) != x && numeric(*c))
+            .take(4)
+            .collect();
+        Self {
+            kind: ChartKind::Bar,
+            x,
+            ys,
+            stacked: false,
+            zoom: (0.0, 1.0),
+            pending_png: None,
+            pending_svg: None,
+            png_outcome: Default::default(),
+            last_rect: None,
+            message: None,
+        }
+    }
+
+    /// From a `-- chart:` directive, columns matched by name.
+    pub fn from_directive(
+        directive: &ChartDirective,
+        columns: &[ResultColumn],
+        rows: &[Vec<Value>],
+    ) -> Self {
+        let mut state = Self::guess(columns, rows);
+        let find = |name: &str| {
+            columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(name))
+        };
+        state.kind = directive.kind;
+        state.stacked = directive.stacked;
+        if let Some(x) = directive.x.as_deref().and_then(find) {
+            state.x = Some(x);
+        }
+        let ys: Vec<usize> = directive.y.iter().filter_map(|y| find(y)).collect();
+        if !ys.is_empty() {
+            state.ys = ys;
+        }
+        state
+    }
+
+    pub fn directive(&self, columns: &[ResultColumn]) -> ChartDirective {
+        ChartDirective {
+            kind: self.kind,
+            x: self.x.and_then(|x| columns.get(x)).map(|c| c.name.clone()),
+            y: self
+                .ys
+                .iter()
+                .filter_map(|y| columns.get(*y))
+                .map(|c| c.name.clone())
+                .collect(),
+            stacked: self.stacked,
+        }
+    }
+}
+
+fn nice_step(range: f64, ticks: usize) -> f64 {
+    let raw = range / ticks.max(1) as f64;
+    if raw <= 0.0 || !raw.is_finite() {
+        return 1.0;
+    }
+    let magnitude = 10f64.powf(raw.log10().floor());
+    let residual = raw / magnitude;
+    let nice = if residual > 5.0 {
+        10.0
+    } else if residual > 2.0 {
+        5.0
+    } else if residual > 1.0 {
+        2.0
+    } else {
+        1.0
+    };
+    nice * magnitude
+}
+
+fn short_number(v: f64) -> String {
+    let a = v.abs();
+    if a >= 1e9 {
+        format!("{:.1}G", v / 1e9)
+    } else if a >= 1e6 {
+        format!("{:.1}M", v / 1e6)
+    } else if a >= 1e4 {
+        format!("{:.1}k", v / 1e3)
+    } else if v.fract() == 0.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+/// Lays a chart out in a `size` box.
+pub fn layout(
+    state: &ChartState,
+    columns: &[ResultColumn],
+    rows: &[Vec<Value>],
+    size: Vec2,
+    foreground: Color32,
+    muted: Color32,
+    grid: Color32,
+) -> Scene {
+    let mut scene = Scene {
+        size,
+        shapes: Vec::new(),
+    };
+    let label_of = |r: &Vec<Value>| match state.x.and_then(|x| r.get(x)) {
+        Some(Value::Null) | None => "NULL".to_string(),
+        Some(v) => display(v),
+    };
+    let n = rows.len();
+    if n == 0 || state.ys.is_empty() {
+        scene.shapes.push(Shape::Text {
+            pos: Pos2::new(size.x / 2.0, size.y / 2.0),
+            text: t("Chart_NoData"),
+            color: muted,
+            size: 13.0,
+            align: 0,
+        });
+        return scene;
+    }
+    let first = ((state.zoom.0 * n as f64).floor() as usize).min(n - 1);
+    let last = ((state.zoom.1 * n as f64).ceil() as usize).clamp(first + 1, n);
+    let rows = &rows[first..last];
+    let value = |r: &Vec<Value>, c: usize| r.get(c).and_then(number).unwrap_or(0.0);
+
+    // Legend on top.
+    let legend_h = 22.0;
+    let mut lx = 8.0;
+    for (i, y) in state.ys.iter().enumerate() {
+        let color = SERIES[i % SERIES.len()];
+        scene.shapes.push(Shape::Rect {
+            rect: Rect::from_min_size(Pos2::new(lx, 6.0), Vec2::splat(10.0)),
+            color,
+        });
+        let name = columns.get(*y).map(|c| c.name.clone()).unwrap_or_default();
+        scene.shapes.push(Shape::Text {
+            pos: Pos2::new(lx + 14.0, 11.0),
+            text: name.clone(),
+            color: foreground,
+            size: 12.0,
+            align: 1,
+        });
+        lx += 28.0 + name.chars().count() as f32 * 7.0;
+    }
+
+    if state.kind == ChartKind::Pie {
+        let y = state.ys[0];
+        let total: f64 = rows.iter().map(|r| value(r, y).max(0.0)).sum();
+        let center = Pos2::new(size.x * 0.4, legend_h + (size.y - legend_h) / 2.0);
+        let radius = ((size.y - legend_h) / 2.0 - 16.0)
+            .min(size.x * 0.3)
+            .max(10.0);
+        let mut angle = -std::f64::consts::FRAC_PI_2;
+        for (i, r) in rows.iter().enumerate() {
+            let v = value(r, y).max(0.0);
+            if total <= 0.0 || v <= 0.0 {
+                continue;
+            }
+            let sweep = v / total * std::f64::consts::TAU;
+            let steps = ((sweep * 30.0) as usize).max(2);
+            let mut points = vec![center];
+            for s in 0..=steps {
+                let a = angle + sweep * s as f64 / steps as f64;
+                points.push(center + Vec2::new(a.cos() as f32, a.sin() as f32) * radius);
+            }
+            let color = SERIES[i % SERIES.len()];
+            scene.shapes.push(Shape::Polygon { points, color });
+            // Slice labels in a list on the right.
+            let ly = legend_h + 8.0 + i as f32 * 16.0;
+            if ly < size.y - 8.0 {
+                scene.shapes.push(Shape::Rect {
+                    rect: Rect::from_min_size(
+                        Pos2::new(size.x * 0.75, ly - 5.0),
+                        Vec2::splat(10.0),
+                    ),
+                    color,
+                });
+                scene.shapes.push(Shape::Text {
+                    pos: Pos2::new(size.x * 0.75 + 14.0, ly),
+                    text: format!("{}  {:.1}%", label_of(r), v / total * 100.0),
+                    color: foreground,
+                    size: 11.5,
+                    align: 1,
+                });
+            }
+            angle += sweep;
+        }
+        return scene;
+    }
+
+    // Cartesian charts.
+    let plot = Rect::from_min_max(
+        Pos2::new(56.0, legend_h + 10.0),
+        Pos2::new(size.x - 12.0, size.y - 40.0),
+    );
+    if plot.width() < 20.0 || plot.height() < 20.0 {
+        return scene;
+    }
+    let scatter = state.kind == ChartKind::Scatter;
+    let numeric_x: Option<Vec<f64>> = state.x.and_then(|x| {
+        let xs: Option<Vec<f64>> = rows.iter().map(|r| r.get(x).and_then(number)).collect();
+        xs.filter(|_| scatter || matches!(state.kind, ChartKind::Line | ChartKind::Area))
+    });
+    let stacked = state.stacked && matches!(state.kind, ChartKind::Bar | ChartKind::Area);
+    let (mut lo, mut hi) = (0.0f64, 0.0f64);
+    for r in rows {
+        let mut acc_pos = 0.0;
+        let mut acc_neg = 0.0;
+        for y in &state.ys {
+            let v = value(r, *y);
+            if stacked {
+                if v >= 0.0 {
+                    acc_pos += v;
+                } else {
+                    acc_neg += v;
+                }
+                hi = hi.max(acc_pos);
+                lo = lo.min(acc_neg);
+            } else {
+                hi = hi.max(v);
+                lo = lo.min(v);
+            }
+        }
+    }
+    if scatter {
+        // A scatter needs no zero baseline.
+        let vals: Vec<f64> = rows
+            .iter()
+            .flat_map(|r| state.ys.iter().map(|y| value(r, *y)))
+            .collect();
+        lo = vals.iter().cloned().fold(f64::INFINITY, f64::min);
+        hi = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+    }
+    if (hi - lo).abs() < f64::EPSILON {
+        hi += 1.0;
+        lo -= if lo == 0.0 { 0.0 } else { 1.0 };
+    }
+    let step = nice_step(hi - lo, 5);
+    let lo = (lo / step).floor() * step;
+    let hi = (hi / step).ceil() * step;
+    let to_y = |v: f64| plot.bottom() - ((v - lo) / (hi - lo)) as f32 * plot.height();
+    // Gridlines and Y labels.
+    let mut tick = lo;
+    while tick <= hi + step * 0.5 {
+        let y = to_y(tick);
+        scene.shapes.push(Shape::Line {
+            points: vec![Pos2::new(plot.left(), y), Pos2::new(plot.right(), y)],
+            color: grid,
+            width: 1.0,
+        });
+        scene.shapes.push(Shape::Text {
+            pos: Pos2::new(plot.left() - 6.0, y),
+            text: short_number(tick),
+            color: muted,
+            size: 11.0,
+            align: -1,
+        });
+        tick += step;
+    }
+    let (x_lo, x_hi) = match &numeric_x {
+        Some(xs) => {
+            let a = xs.iter().cloned().fold(f64::INFINITY, f64::min);
+            let b = xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+            if (b - a).abs() < f64::EPSILON {
+                (a - 1.0, b + 1.0)
+            } else {
+                (a, b)
+            }
+        }
+        None => (0.0, rows.len() as f64),
+    };
+    let slot = plot.width() / rows.len() as f32;
+    let to_x = |i: usize| -> f32 {
+        match &numeric_x {
+            Some(xs) => plot.left() + ((xs[i] - x_lo) / (x_hi - x_lo)) as f32 * plot.width(),
+            None => plot.left() + slot * (i as f32 + 0.5),
+        }
+    };
+    // X labels, thinned to fit.
+    let every = ((rows.len() as f32 * 70.0 / plot.width()).ceil() as usize).max(1);
+    for (i, r) in rows.iter().enumerate() {
+        if i % every != 0 {
+            continue;
+        }
+        let mut text = match &numeric_x {
+            Some(xs) => short_number(xs[i]),
+            None => label_of(r),
+        };
+        if text.chars().count() > 14 {
+            text = text.chars().take(13).collect::<String>() + "…";
+        }
+        scene.shapes.push(Shape::Text {
+            pos: Pos2::new(to_x(i), plot.bottom() + 12.0),
+            text,
+            color: muted,
+            size: 11.0,
+            align: 0,
+        });
+    }
+    scene.shapes.push(Shape::Line {
+        points: vec![
+            Pos2::new(plot.left(), to_y(0.0f64.clamp(lo, hi))),
+            Pos2::new(plot.right(), to_y(0.0f64.clamp(lo, hi))),
+        ],
+        color: muted,
+        width: 1.0,
+    });
+    match state.kind {
+        ChartKind::Bar => {
+            let groups = if stacked { 1 } else { state.ys.len() };
+            let bar_w = (slot * 0.8 / groups as f32).max(1.0);
+            for (i, r) in rows.iter().enumerate() {
+                let mut base_pos = 0.0;
+                let mut base_neg = 0.0;
+                for (s, y) in state.ys.iter().enumerate() {
+                    let v = value(r, *y);
+                    let color = SERIES[s % SERIES.len()];
+                    let (from, to) = if stacked {
+                        if v >= 0.0 {
+                            let f = base_pos;
+                            base_pos += v;
+                            (f, base_pos)
+                        } else {
+                            let f = base_neg;
+                            base_neg += v;
+                            (f, base_neg)
+                        }
+                    } else {
+                        (0.0, v)
+                    };
+                    let left = to_x(i) - slot * 0.4 + if stacked { 0.0 } else { bar_w * s as f32 };
+                    let width = if stacked { slot * 0.8 } else { bar_w };
+                    let (a, b) = (to_y(from), to_y(to));
+                    scene.shapes.push(Shape::Rect {
+                        rect: Rect::from_min_max(
+                            Pos2::new(left, a.min(b)),
+                            Pos2::new(left + width.max(1.0), a.max(b)),
+                        ),
+                        color,
+                    });
+                }
+            }
+        }
+        ChartKind::Line | ChartKind::Area => {
+            let mut baseline: Vec<f64> = vec![0.0; rows.len()];
+            for (s, y) in state.ys.iter().enumerate() {
+                let color = SERIES[s % SERIES.len()];
+                let tops: Vec<f64> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| value(r, *y) + if stacked { baseline[i] } else { 0.0 })
+                    .collect();
+                let points: Vec<Pos2> = tops
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| Pos2::new(to_x(i), to_y(*v)))
+                    .collect();
+                if state.kind == ChartKind::Area {
+                    let mut poly = points.clone();
+                    for i in (0..rows.len()).rev() {
+                        let b = if stacked {
+                            baseline[i]
+                        } else {
+                            0.0f64.clamp(lo, hi)
+                        };
+                        poly.push(Pos2::new(to_x(i), to_y(b)));
+                    }
+                    scene.shapes.push(Shape::Polygon {
+                        points: poly,
+                        color: color.gamma_multiply(0.35),
+                    });
+                }
+                scene.shapes.push(Shape::Line {
+                    points,
+                    color,
+                    width: 2.0,
+                });
+                if stacked {
+                    baseline = tops;
+                }
+            }
+        }
+        ChartKind::Scatter => {
+            for (s, y) in state.ys.iter().enumerate() {
+                let color = SERIES[s % SERIES.len()];
+                for (i, r) in rows.iter().enumerate() {
+                    scene.shapes.push(Shape::Circle {
+                        center: Pos2::new(to_x(i), to_y(value(r, *y))),
+                        radius: 3.0,
+                        color,
+                    });
+                }
+            }
+        }
+        ChartKind::Pie => {}
+    }
+    scene
+}
+
+/// Paints a scene at `origin`.
+pub fn paint(painter: &egui::Painter, origin: Pos2, scene: &Scene) {
+    let at = |p: Pos2| origin + p.to_vec2();
+    for shape in &scene.shapes {
+        match shape {
+            Shape::Line {
+                points,
+                color,
+                width,
+            } => {
+                painter.add(egui::Shape::line(
+                    points.iter().map(|p| at(*p)).collect(),
+                    Stroke::new(*width, *color),
+                ));
+            }
+            Shape::Rect { rect, color } => {
+                painter.rect_filled(rect.translate(origin.to_vec2()), 1.0, *color);
+            }
+            Shape::Polygon { points, color } => {
+                // Areas are not convex: drawn as thin vertical strips would be heavy, so the
+                // polygon goes to egui's path tessellator, which fills non-convex shapes well
+                // enough for monotonic X.
+                let pts: Vec<Pos2> = points.iter().map(|p| at(*p)).collect();
+                painter.add(egui::Shape::Path(egui::epaint::PathShape {
+                    points: pts,
+                    closed: true,
+                    fill: *color,
+                    stroke: egui::epaint::PathStroke::NONE,
+                }));
+            }
+            Shape::Circle {
+                center,
+                radius,
+                color,
+            } => {
+                painter.circle_filled(at(*center), *radius, *color);
+            }
+            Shape::Text {
+                pos,
+                text,
+                color,
+                size,
+                align,
+            } => {
+                let anchor = match align {
+                    -1 => egui::Align2::RIGHT_CENTER,
+                    0 => egui::Align2::CENTER_CENTER,
+                    _ => egui::Align2::LEFT_CENTER,
+                };
+                painter.text(
+                    at(*pos),
+                    anchor,
+                    text,
+                    egui::FontId::proportional(*size),
+                    *color,
+                );
+            }
+        }
+    }
+}
+
+fn svg_color(c: Color32) -> String {
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if a == 255 {
+        format!("#{r:02x}{g:02x}{b:02x}")
+    } else {
+        format!("rgba({r},{g},{b},{:.3})", a as f32 / 255.0)
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Writes a scene as an SVG document.
+pub fn to_svg(scene: &Scene, background: Color32) -> String {
+    let mut out = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\" viewBox=\"0 0 {w} {h}\" font-family=\"sans-serif\">\n<rect width=\"100%\" height=\"100%\" fill=\"{bg}\"/>\n",
+        w = scene.size.x,
+        h = scene.size.y,
+        bg = svg_color(background)
+    );
+    let pts = |points: &[Pos2]| {
+        points
+            .iter()
+            .map(|p| format!("{:.1},{:.1}", p.x, p.y))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for shape in &scene.shapes {
+        match shape {
+            Shape::Line {
+                points,
+                color,
+                width,
+            } => out.push_str(&format!(
+                "<polyline points=\"{}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{width}\"/>\n",
+                pts(points),
+                svg_color(*color)
+            )),
+            Shape::Rect { rect, color } => out.push_str(&format!(
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"{}\"/>\n",
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                rect.height(),
+                svg_color(*color)
+            )),
+            Shape::Polygon { points, color } => out.push_str(&format!(
+                "<polygon points=\"{}\" fill=\"{}\"/>\n",
+                pts(points),
+                svg_color(*color)
+            )),
+            Shape::Circle {
+                center,
+                radius,
+                color,
+            } => out.push_str(&format!(
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"{radius}\" fill=\"{}\"/>\n",
+                center.x,
+                center.y,
+                svg_color(*color)
+            )),
+            Shape::Text {
+                pos,
+                text,
+                color,
+                size,
+                align,
+            } => {
+                let anchor = match align {
+                    -1 => "end",
+                    0 => "middle",
+                    _ => "start",
+                };
+                out.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"{size}\" fill=\"{}\" text-anchor=\"{anchor}\" dominant-baseline=\"middle\">{}</text>\n",
+                    pos.x,
+                    pos.y,
+                    svg_color(*color),
+                    xml_escape(text)
+                ));
+            }
+        }
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// What the chart view asks of the grid.
+pub enum ChartEvent {
+    SaveToScript(String),
+}
+
+/// Draws the chart view: its bar of choices and the chart.
+pub fn show(
+    ui: &mut Ui,
+    state: &mut ChartState,
+    columns: &[ResultColumn],
+    rows: &[Vec<Value>],
+) -> Option<ChartEvent> {
+    let p = Palette::of(ui.ctx());
+    let mut event = None;
+    crate::widgets::toolbar(ui, |ui| {
+        for kind in ChartKind::ALL {
+            let key = match kind {
+                ChartKind::Bar => "Chart_Bar",
+                ChartKind::Line => "Chart_Line",
+                ChartKind::Area => "Chart_Area",
+                ChartKind::Pie => "Chart_Pie",
+                ChartKind::Scatter => "Chart_Scatter",
+            };
+            ui.selectable_value(&mut state.kind, kind, t(key));
+        }
+        crate::widgets::toolbar_separator(ui);
+        let x_name = state
+            .x
+            .and_then(|x| columns.get(x))
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let named = egui::ComboBox::from_id_salt("chart_x")
+            .selected_text(format!("X: {x_name}"))
+            .show_ui(ui, |ui| {
+                for (i, c) in columns.iter().enumerate() {
+                    ui.selectable_value(&mut state.x, Some(i), &c.name);
+                }
+            });
+        crate::widgets::name_combo(&named.response, &t("A11y_XAxis"));
+        ui.menu_button(format!("Y ({})", state.ys.len()), |ui| {
+            for (i, c) in columns.iter().enumerate() {
+                let mut on = state.ys.contains(&i);
+                if ui.checkbox(&mut on, &c.name).changed() {
+                    if on {
+                        state.ys.push(i);
+                    } else {
+                        state.ys.retain(|y| *y != i);
+                    }
+                }
+            }
+        });
+        if matches!(state.kind, ChartKind::Bar | ChartKind::Area) {
+            ui.checkbox(&mut state.stacked, t("Chart_Stacked"));
+        }
+        crate::widgets::toolbar_separator(ui);
+        if ui.button(t("Chart_ResetZoom")).clicked() {
+            state.zoom = (0.0, 1.0);
+        }
+        if ui
+            .button("SVG")
+            .on_hover_text(t("Chart_ExportSvg"))
+            .clicked()
+        {
+            state.pending_svg = Some(crate::file_dialogs::save_file(
+                ui.ctx(),
+                crate::file_dialogs::DialogPurpose::Other("chart-svg".into()),
+                t("Chart_ExportSvg"),
+                "chart.svg".into(),
+                vec![("SVG".into(), vec!["svg".into()])],
+            ));
+        }
+        if ui
+            .button("PNG")
+            .on_hover_text(t("Chart_ExportPng"))
+            .clicked()
+        {
+            state.pending_png = Some(crate::file_dialogs::save_file(
+                ui.ctx(),
+                crate::file_dialogs::DialogPurpose::Other("chart-png".into()),
+                t("Chart_ExportPng"),
+                "chart.png".into(),
+                vec![("PNG".into(), vec!["png".into()])],
+            ));
+        }
+        if ui
+            .button(t("Chart_SaveToScript"))
+            .on_hover_text(t("Chart_SaveToScriptTip"))
+            .clicked()
+        {
+            event = Some(ChartEvent::SaveToScript(
+                state.directive(columns).to_comment(),
+            ));
+        }
+        if let Some(message) = &state.message {
+            ui.label(RichText::new(message).size(12.0).color(p.muted));
+        }
+    });
+
+    let size = ui.available_size().max(Vec2::new(200.0, 160.0));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    state.last_rect = Some(rect);
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, p.surface);
+    let scene = layout(
+        state,
+        columns,
+        rows,
+        rect.size(),
+        p.foreground,
+        p.muted,
+        p.border,
+    );
+    paint(&painter, rect.min, &scene);
+
+    // Zoom with the wheel around the pointer, pan by dragging, reset with a double-click.
+    if response.hovered() {
+        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.0
+            && let Some(pos) = response.hover_pos()
+        {
+            let (a, b) = state.zoom;
+            let at = a + (b - a) * ((pos.x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64;
+            let factor = if scroll > 0.0 { 0.85 } else { 1.0 / 0.85 };
+            let na = (at - (at - a) * factor).max(0.0);
+            let nb = (at + (b - at) * factor).min(1.0);
+            if nb - na > 1.0 / rows.len().max(1) as f64 {
+                state.zoom = (na, nb);
+            }
+        }
+    }
+    if response.dragged() {
+        let dx = response.drag_delta().x as f64 / rect.width() as f64;
+        let (a, b) = state.zoom;
+        let w = b - a;
+        let na = (a - dx * w).clamp(0.0, 1.0 - w);
+        state.zoom = (na, na + w);
+    }
+    if response.double_clicked() {
+        state.zoom = (0.0, 1.0);
+    }
+
+    // SVG: written straight from the scene.
+    if let Some(dialog) = &state.pending_svg
+        && let Some(answer) = dialog.poll()
+    {
+        state.pending_svg = None;
+        if let Some(path) = answer {
+            let svg = to_svg(&scene, p.surface);
+            state.message = Some(match std::fs::write(&path, svg) {
+                Ok(()) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
+                Err(e) => e.to_string(),
+            });
+        }
+    }
+    // PNG: a screenshot of the window, cut to the chart.
+    if let Some(dialog) = &state.pending_png
+        && let Some(answer) = dialog.poll()
+    {
+        state.pending_png = None;
+        if let Some(path) = answer {
+            let ppp = ui.ctx().pixels_per_point();
+            let outcome = state.png_outcome.clone();
+            let ctx = ui.ctx().clone();
+            ui.ctx().request_screenshot(move |image| {
+                let crop = image.region(&rect, Some(ppp));
+                let [w, h] = crop.resolution();
+                let bytes: Vec<u8> = crop
+                    .pixels()
+                    .iter()
+                    .flat_map(|c| c.to_srgba_unmultiplied())
+                    .collect();
+                let saved = image::RgbaImage::from_raw(w as u32, h as u32, bytes)
+                    .ok_or_else(|| "image".to_string())
+                    .and_then(|img| img.save(&path).map_err(|e| e.to_string()));
+                *outcome.lock() = Some(match saved {
+                    Ok(()) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
+                    Err(e) => e,
+                });
+                ctx.request_repaint();
+            });
+        }
+    }
+    if let Some(message) = state.png_outcome.lock().take() {
+        state.message = Some(message);
+    }
+    event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::ValueKind;
+
+    fn cols() -> Vec<ResultColumn> {
+        vec![
+            ResultColumn {
+                ordinal: 0,
+                name: "m".into(),
+                engine_type_name: "text".into(),
+                kind: ValueKind::Text,
+                hidden: false,
+            },
+            ResultColumn {
+                ordinal: 1,
+                name: "v".into(),
+                engine_type_name: "int".into(),
+                kind: ValueKind::Int,
+                hidden: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn guesses_x_and_series_and_reads_a_directive() {
+        let rows = vec![vec![Value::Text("a".into()), Value::Int(1)]];
+        let s = ChartState::guess(&cols(), &rows);
+        assert_eq!(s.x, Some(0));
+        assert_eq!(s.ys, vec![1]);
+        let d = ChartDirective::parse("line x=m y=v").unwrap();
+        let s = ChartState::from_directive(&d, &cols(), &rows);
+        assert_eq!(s.kind, ChartKind::Line);
+        assert_eq!(s.directive(&cols()).to_comment(), "-- chart: line x=m y=v");
+    }
+
+    #[test]
+    fn lays_out_bars_and_writes_svg() {
+        let rows = vec![
+            vec![Value::Text("a".into()), Value::Int(1)],
+            vec![Value::Text("b".into()), Value::Int(3)],
+        ];
+        let s = ChartState::guess(&cols(), &rows);
+        let scene = layout(
+            &s,
+            &cols(),
+            &rows,
+            Vec2::new(400.0, 300.0),
+            Color32::BLACK,
+            Color32::GRAY,
+            Color32::LIGHT_GRAY,
+        );
+        let bars = scene
+            .shapes
+            .iter()
+            .filter(|s| matches!(s, Shape::Rect { .. }))
+            .count();
+        assert!(bars >= 2);
+        let svg = to_svg(&scene, Color32::WHITE);
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("<rect"));
+    }
+}

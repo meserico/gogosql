@@ -1,0 +1,498 @@
+//! SQL rules of Oracle Database.
+//!
+//! Template Method: only the hooks where Oracle differs from the standard are overridden here.
+
+use crate::ddl::OracleDdlGenerator;
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
+use gogosql_abstractions::{
+    InferredColumnType, ProviderId, RoutineArgument, RoutineBodyRule, RoutineDefinition,
+    RowLimitPlacement, SplitterOptions,
+};
+use gogosql_sql::dialect::{format_timestamp, hex_upper};
+use gogosql_sql::{DdlGenerator, Dialect};
+use std::sync::{Arc, LazyLock};
+
+/// The identifier of the Oracle engine, persisted in saved connections.
+pub const PROVIDER_KEY: &str = "oracle";
+
+/// SQL rules of Oracle. Stateless, so one shared instance serves every session.
+pub struct OracleDialect {
+    options: SplitterOptions,
+    ddl: OracleDdlGenerator,
+    /// The server predates 12c, which brought FETCH FIRST: a preview is limited with ROWNUM.
+    pre_12c: bool,
+}
+
+static INSTANCE: LazyLock<Arc<OracleDialect>> =
+    LazyLock::new(|| Arc::new(OracleDialect::new(false)));
+static INSTANCE_11G: LazyLock<Arc<OracleDialect>> =
+    LazyLock::new(|| Arc::new(OracleDialect::new(true)));
+
+/// The major release of a version text such as `11.2.0.4.0`; `None` when it does not parse.
+pub fn major_version(version: &str) -> Option<u32> {
+    version.trim().split('.').next()?.trim().parse().ok()
+}
+
+impl OracleDialect {
+    fn new(pre_12c: bool) -> Self {
+        Self {
+            pre_12c,
+            // A PL/SQL unit (an anonymous block, a procedure, a package, a trigger, a type) ends at
+            // a line holding only a slash, the convention every Oracle script follows;
+            // its own semicolons, the final END; included, are part of it.
+            options: SplitterOptions {
+                batch_separator_word: Some("/"),
+                routine_bodies: RoutineBodyRule::UntilBatchSeparator,
+                supports_plsql_blocks: true,
+                ..SplitterOptions::ansi()
+            },
+            ddl: OracleDdlGenerator,
+        }
+    }
+
+    /// The shared instance.
+    pub fn instance() -> Arc<OracleDialect> {
+        INSTANCE.clone()
+    }
+
+    /// The dialect for a server of this version: before 12c, without FETCH FIRST.
+    pub fn for_version(version: &str) -> Arc<OracleDialect> {
+        match major_version(version) {
+            Some(major) if major < 12 => INSTANCE_11G.clone(),
+            _ => INSTANCE.clone(),
+        }
+    }
+}
+
+impl Dialect for OracleDialect {
+    fn provider_id(&self) -> ProviderId {
+        ProviderId::new(PROVIDER_KEY)
+    }
+
+    fn splitter_options(&self) -> &SplitterOptions {
+        &self.options
+    }
+
+    /// ROWID is a pseudo-column: quoted, it names a column no table can have. The grid finds a
+    /// row of a table without a primary key by it (see `source`), so it is written bare.
+    fn quote_identifier(&self, identifier: &str) -> String {
+        if identifier == crate::source::ROWID {
+            return identifier.to_string();
+        }
+        format!("\"{}\"", identifier.replace('"', "\"\""))
+    }
+
+    fn keywords(&self) -> &[&'static str] {
+        KEYWORDS
+    }
+
+    fn ddl(&self) -> &dyn DdlGenerator {
+        &self.ddl
+    }
+
+    /// FETCH FIRST is the modern form, supported from Oracle 12c onwards, which is every release
+    /// still under support.
+    fn row_limit_placement(&self) -> RowLimitPlacement {
+        RowLimitPlacement::TrailingFetchFirst
+    }
+
+    /// Before 12c there is no OFFSET: pages are read without a limit, capped by `max_rows`.
+    fn page_row_limit(&self) -> Option<RowLimitPlacement> {
+        (!self.pre_12c).then_some(RowLimitPlacement::TrailingFetchFirst)
+    }
+
+    /// Before 12c the only row limit is ROWNUM, applied around the query so an ORDER BY inside
+    /// it would still be honoured first.
+    fn build_row_limited_select(&self, qualified_name: &str, row_count: u32) -> String {
+        if self.pre_12c {
+            format!("SELECT *\nFROM {qualified_name}\nWHERE ROWNUM <= {row_count}")
+        } else {
+            format!("SELECT *\nFROM {qualified_name}\nFETCH FIRST {row_count} ROWS ONLY")
+        }
+    }
+
+    /// Oracle rejects a semicolon on a plain query.
+    fn statement_terminator(&self) -> &'static str {
+        ""
+    }
+
+    /// Oracle reserves AS for column aliases and rejects the whole statement when it appears
+    /// after a table.
+    fn supports_as_for_table_alias(&self) -> bool {
+        false
+    }
+
+    /// A PL/SQL unit runs on to the slash that ends it, as in any Oracle script: without one the
+    /// DROP after it was read as part of the routine being created.
+    fn script_separator(&self) -> String {
+        "\n/\n\n".to_string()
+    }
+
+    fn parameter_reference(&self, name: &str) -> String {
+        format!(":{name}")
+    }
+
+    /// The driver wants the name without its colon.
+    fn parameter_binding_name(&self, name: &str) -> String {
+        name.to_string()
+    }
+
+    fn column_type_name(&self, kind: InferredColumnType) -> String {
+        match kind {
+            InferredColumnType::WholeNumber => "NUMBER(19)",
+            InferredColumnType::FractionalNumber => "NUMBER(38, 10)",
+            // Oracle has no boolean column type before 23c, so the portable choice is a small number.
+            InferredColumnType::Boolean => "NUMBER(1)",
+            InferredColumnType::Date | InferredColumnType::DateTime => "TIMESTAMP",
+            InferredColumnType::Text => "VARCHAR2(4000)",
+        }
+        .to_string()
+    }
+
+    fn write_routine_template(
+        &self,
+        schema: Option<&str>,
+        name: &str,
+        is_function: bool,
+    ) -> Option<String> {
+        let name = self.qualified_name(schema, name);
+        Some(if is_function {
+            format!(
+                "CREATE OR REPLACE FUNCTION {name} (p_value IN NUMBER) RETURN NUMBER\nIS\nBEGIN\n    RETURN p_value;\nEND;"
+            )
+        } else {
+            format!(
+                "CREATE OR REPLACE PROCEDURE {name} (p_value IN NUMBER)\nIS\nBEGIN\n    NULL;\nEND;"
+            )
+        })
+    }
+
+    /// Oracle has no boolean column type before 23ai; flags are stored as numbers.
+    fn boolean_literal(&self, value: bool) -> String {
+        if value { "1" } else { "0" }.to_string()
+    }
+
+    fn binary_literal(&self, value: &[u8]) -> String {
+        format!("HEXTORAW('{}')", hex_upper(value))
+    }
+
+    /// A typed literal, because a plain string is converted through the session's NLS date
+    /// format, which differs between installations.
+    fn datetime_literal(&self, value: &NaiveDateTime) -> String {
+        format!("TIMESTAMP '{}'", format_timestamp(value, ' '))
+    }
+
+    fn datetime_tz_literal(&self, value: &DateTime<FixedOffset>) -> String {
+        format!(
+            "TIMESTAMP '{} {}'",
+            format_timestamp(&value.naive_local(), ' '),
+            value.format("%:z")
+        )
+    }
+
+    fn date_literal(&self, value: &NaiveDate) -> String {
+        format!("DATE '{}'", value.format("%Y-%m-%d"))
+    }
+
+    /// Oracle has no bare CALL statement in SQL and no SELECT without a table: a function is
+    /// queried from dual, and a procedure runs inside an anonymous block.
+    fn write_routine_call(
+        &self,
+        routine: &RoutineDefinition,
+        arguments: &[RoutineArgument],
+    ) -> String {
+        let values: Vec<&str> = arguments.iter().map(|a| a.value.as_str()).collect();
+        let call = format!(
+            "{}({})",
+            self.qualified_name(routine.schema_name.as_deref(), &routine.name),
+            values.join(", ")
+        );
+        if routine.is_function {
+            format!("SELECT {call} FROM dual")
+        } else {
+            format!("BEGIN {call}; END;")
+        }
+    }
+}
+
+/// Reserved words offered by completion and highlighted as keywords.
+pub const KEYWORDS: &[&str] = &[
+    "ACCESS",
+    "ADD",
+    "ALL",
+    "ALTER",
+    "AND",
+    "ANY",
+    "AS",
+    "ASC",
+    "AUDIT",
+    "BEGIN",
+    "BETWEEN",
+    "BY",
+    "CASE",
+    "CHAR",
+    "CHECK",
+    "CLUSTER",
+    "COLUMN",
+    "COMMENT",
+    "COMMIT",
+    "CONNECT",
+    "CONSTRAINT",
+    "CREATE",
+    "CURRENT",
+    "CURSOR",
+    "DATE",
+    "DECIMAL",
+    "DECLARE",
+    "DEFAULT",
+    "DELETE",
+    "DESC",
+    "DISTINCT",
+    "DROP",
+    "ELSE",
+    "END",
+    "EXCEPTION",
+    "EXCLUSIVE",
+    "EXISTS",
+    "FETCH",
+    "FILE",
+    "FLOAT",
+    "FOR",
+    "FOREIGN",
+    "FROM",
+    "FUNCTION",
+    "GRANT",
+    "GROUP",
+    "HAVING",
+    "IDENTIFIED",
+    "IF",
+    "IMMEDIATE",
+    "IN",
+    "INDEX",
+    "INITIAL",
+    "INNER",
+    "INSERT",
+    "INTEGER",
+    "INTERSECT",
+    "INTO",
+    "IS",
+    "JOIN",
+    "LEFT",
+    "LEVEL",
+    "LIKE",
+    "LOCK",
+    "LONG",
+    "LOOP",
+    "MERGE",
+    "MINUS",
+    "MODE",
+    "MODIFY",
+    "NOAUDIT",
+    "NOT",
+    "NOWAIT",
+    "NULL",
+    "NUMBER",
+    "OF",
+    "OFFLINE",
+    "ON",
+    "ONLINE",
+    "OPTION",
+    "OR",
+    "ORDER",
+    "OUTER",
+    "OVER",
+    "PACKAGE",
+    "PARTITION",
+    "PCTFREE",
+    "PRIMARY",
+    "PRIOR",
+    "PROCEDURE",
+    "PUBLIC",
+    "RAW",
+    "RENAME",
+    "RESOURCE",
+    "RETURN",
+    "REVOKE",
+    "RIGHT",
+    "ROLLBACK",
+    "ROW",
+    "ROWID",
+    "ROWNUM",
+    "ROWS",
+    "SELECT",
+    "SEQUENCE",
+    "SESSION",
+    "SET",
+    "SHARE",
+    "SIZE",
+    "SMALLINT",
+    "START",
+    "SUCCESSFUL",
+    "SYNONYM",
+    "SYSDATE",
+    "TABLE",
+    "THEN",
+    "TO",
+    "TRIGGER",
+    "TRUNCATE",
+    "UID",
+    "UNION",
+    "UNIQUE",
+    "UPDATE",
+    "USER",
+    "USING",
+    "VALIDATE",
+    "VALUES",
+    "VARCHAR",
+    "VARCHAR2",
+    "VIEW",
+    "WHEN",
+    "WHENEVER",
+    "WHERE",
+    "WITH",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn routine(name: &str, is_function: bool) -> RoutineDefinition {
+        RoutineDefinition {
+            name: name.into(),
+            schema_name: Some("GOGOSQL".into()),
+            is_function,
+            return_type_name: None,
+            parameters: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn uses_fetch_first_without_a_semicolon() {
+        let sql = OracleDialect::instance().build_row_limited_select("\"HR\".\"EMPLOYEES\"", 50);
+        assert!(
+            sql.contains("FETCH FIRST 50 ROWS ONLY") && !sql.contains("LIMIT"),
+            "{sql}"
+        );
+        assert!(!sql.ends_with(';'));
+    }
+
+    #[test]
+    fn an_11g_server_gets_rownum() {
+        let sql = OracleDialect::for_version("11.2.0.4.0").build_row_limited_select("\"T\"", 5);
+        assert_eq!(sql, "SELECT *\nFROM \"T\"\nWHERE ROWNUM <= 5");
+        assert!(
+            OracleDialect::for_version("19.3.0.0.0")
+                .build_row_limited_select("\"T\"", 5)
+                .contains("FETCH FIRST")
+        );
+        assert!(
+            OracleDialect::for_version("")
+                .build_row_limited_select("\"T\"", 5)
+                .contains("FETCH FIRST")
+        );
+    }
+
+    #[test]
+    fn writes_literals_the_engine_reads_back() {
+        let d = OracleDialect::instance();
+        let at = NaiveDate::from_ymd_opt(2024, 1, 2)
+            .unwrap()
+            .and_hms_milli_opt(3, 4, 5, 120)
+            .unwrap();
+        assert_eq!(
+            d.datetime_literal(&at),
+            "TIMESTAMP '2024-01-02 03:04:05.12'"
+        );
+        assert_eq!(d.binary_literal(&[0xDE, 0xAD]), "HEXTORAW('DEAD')");
+        assert_eq!(d.boolean_literal(true), "1");
+        assert_eq!(d.escape_literal("it's"), "'it''s'");
+        assert_eq!(
+            d.date_literal(&NaiveDate::from_ymd_opt(2024, 1, 2).unwrap()),
+            "DATE '2024-01-02'"
+        );
+    }
+
+    #[test]
+    fn binds_parameters_without_their_colon() {
+        let d = OracleDialect::instance();
+        assert_eq!(d.parameter_reference("p0"), ":p0");
+        assert_eq!(d.parameter_binding_name("p0"), "p0");
+        assert!(!d.supports_as_for_table_alias());
+    }
+
+    #[test]
+    fn writes_a_view_again_with_or_replace() {
+        let script = OracleDialect::instance().write_view_replace(
+            None,
+            "V_ORDERS",
+            "CREATE VIEW V_ORDERS AS SELECT 1 AS n FROM DUAL",
+        );
+        assert!(script.starts_with("CREATE OR REPLACE VIEW"), "{script}");
+    }
+
+    #[test]
+    fn a_plsql_block_runs_to_its_slash() {
+        let d = OracleDialect::instance();
+        let statements = d.split("BEGIN\n  NULL;\nEND;\n/\nSELECT 1 FROM dual\n");
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(
+            statements[0].text.ends_with("END;"),
+            "{}",
+            statements[0].text
+        );
+        assert_eq!(statements[1].text, "SELECT 1 FROM dual");
+        assert_eq!(d.split("SELECT 1 FROM dual; SELECT 2 FROM dual").len(), 2);
+    }
+
+    #[test]
+    fn a_renamed_routine_is_created_then_the_old_one_dropped() {
+        let d = OracleDialect::instance();
+        let body = "CREATE OR REPLACE FUNCTION \"GOGOSQL\".\"COUNT_ORDERS_V2\" RETURN NUMBER\nIS\nBEGIN\n    RETURN 1;\nEND;";
+        let script = d.write_routine_replace(&routine("COUNT_ORDERS", true), body);
+        assert!(script.starts_with("CREATE FUNCTION"), "{script}");
+        assert!(script.contains("END;\n/\n"), "{script}");
+        assert!(
+            script.ends_with("DROP FUNCTION \"GOGOSQL\".\"COUNT_ORDERS\""),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn calls_a_function_from_dual_and_a_procedure_in_a_block() {
+        let d = OracleDialect::instance();
+        let arguments = [RoutineArgument {
+            name: "p_value".into(),
+            value: "42".into(),
+        }];
+        let mut function = routine("double_it", true);
+        function.schema_name = Some("app".into());
+        let mut procedure = routine("purge", false);
+        procedure.schema_name = Some("app".into());
+        assert_eq!(
+            d.write_routine_call(&function, &arguments),
+            "SELECT \"app\".\"double_it\"(42) FROM dual"
+        );
+        assert_eq!(
+            d.write_routine_call(&procedure, &arguments),
+            "BEGIN \"app\".\"purge\"(42); END;"
+        );
+        assert!(
+            d.write_routine_template(Some("s"), "f", true)
+                .is_some_and(|t| !t.trim().is_empty())
+        );
+        assert!(
+            d.write_routine_template(Some("s"), "p", false)
+                .is_some_and(|t| !t.trim().is_empty())
+        );
+    }
+
+    #[test]
+    fn pages_use_fetch_first_from_12c_and_no_sql_limit_before() {
+        use gogosql_sql::Dialect as _;
+        assert_eq!(
+            OracleDialect::for_version("19.3.0").page_row_limit(),
+            Some(RowLimitPlacement::TrailingFetchFirst)
+        );
+        assert_eq!(OracleDialect::for_version("11.2.0").page_row_limit(), None);
+    }
+}

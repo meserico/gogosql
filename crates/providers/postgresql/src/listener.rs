@@ -1,0 +1,182 @@
+//! LISTEN / NOTIFY on a dedicated connection for the notification panel.
+//!
+//! The listening connection belongs to a background thread: it takes LISTEN / UNLISTEN orders
+//! through a channel and, between orders, waits a short while for notifications, which it keeps
+//! in a shared list the UI reads. Dropping the [`PgListener`] closes the connection.
+
+use crate::driver::map_error;
+use crate::{PostgreSqlProvider, SSL_MODE_PARAMETER, SslMode, tls_connector_for};
+use gogosql_abstractions::{ConnectionDescriptor, GgsResult};
+use parking_lot::Mutex;
+use postgres::fallible_iterator::FallibleIterator;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::Duration;
+
+/// One notification as it arrived.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PgNotification {
+    pub received: chrono::DateTime<chrono::Local>,
+    pub channel: String,
+    pub pid: i32,
+    pub payload: String,
+}
+
+enum Order {
+    Listen(String),
+    Unlisten(String),
+    Notify(String, String),
+}
+
+/// What the listening thread shares with the UI.
+#[derive(Default)]
+pub struct ListenerShared {
+    pub notifications: Vec<PgNotification>,
+    pub channels: Vec<String>,
+    /// The last error (a failed LISTEN, a lost connection).
+    pub error: Option<String>,
+    pub closed: bool,
+}
+
+pub struct PgListener {
+    orders: Sender<Order>,
+    pub shared: Arc<Mutex<ListenerShared>>,
+}
+
+/// A channel name as an identifier: quoted, doubled quotes inside.
+pub fn quote_channel(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+impl PgListener {
+    /// Connects (blocking) and starts listening; `wake` is called whenever something changed.
+    pub fn start(
+        descriptor: &ConnectionDescriptor,
+        wake: impl Fn() + Send + 'static,
+    ) -> GgsResult<Self> {
+        let mode = SslMode::parse(&descriptor.parameter(SSL_MODE_PARAMETER, "Prefer"));
+        let tls = tls_connector_for(mode, descriptor)?;
+        let mut config = PostgreSqlProvider::build_config(descriptor);
+        config.application_name("GoGoSql (LISTEN)");
+        let client = config.connect(tls).map_err(|e| map_error(&e, None))?;
+        let shared = Arc::new(Mutex::new(ListenerShared::default()));
+        let (orders, rx) = channel();
+        let thread_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("pg-listen".into())
+            .spawn(move || run(client, rx, thread_shared, wake))
+            .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))?;
+        Ok(Self { orders, shared })
+    }
+
+    pub fn listen(&self, channel: &str) {
+        let _ = self.orders.send(Order::Listen(channel.to_string()));
+    }
+
+    pub fn unlisten(&self, channel: &str) {
+        let _ = self.orders.send(Order::Unlisten(channel.to_string()));
+    }
+
+    /// Sends a notification from the listening connection (handy for testing a channel).
+    pub fn notify(&self, channel: &str, payload: &str) {
+        let _ = self
+            .orders
+            .send(Order::Notify(channel.to_string(), payload.to_string()));
+    }
+}
+
+fn run(
+    mut client: postgres::Client,
+    orders: Receiver<Order>,
+    shared: Arc<Mutex<ListenerShared>>,
+    wake: impl Fn(),
+) {
+    loop {
+        loop {
+            let order = match orders.try_recv() {
+                Ok(order) => order,
+                Err(TryRecvError::Empty) => break,
+                // The listener was dropped: the connection closes with the client.
+                Err(TryRecvError::Disconnected) => return,
+            };
+            let (sql, change) = match &order {
+                Order::Listen(c) => (
+                    format!("LISTEN {}", quote_channel(c)),
+                    Some((c.clone(), true)),
+                ),
+                Order::Unlisten(c) => (
+                    format!("UNLISTEN {}", quote_channel(c)),
+                    Some((c.clone(), false)),
+                ),
+                Order::Notify(c, p) => (
+                    format!("NOTIFY {}, '{}'", quote_channel(c), p.replace('\'', "''")),
+                    None,
+                ),
+            };
+            let result = client.batch_execute(&sql);
+            let mut s = shared.lock();
+            match result {
+                Ok(()) => {
+                    s.error = None;
+                    match change {
+                        Some((c, true)) if !s.channels.contains(&c) => s.channels.push(c),
+                        Some((c, false)) => s.channels.retain(|x| *x != c),
+                        _ => {}
+                    }
+                }
+                Err(e) => s.error = Some(map_error(&e, Some(&sql)).to_string()),
+            }
+            drop(s);
+            wake();
+        }
+        let mut arrived = Vec::new();
+        let mut failed = None;
+        {
+            let mut notes = client.notifications();
+            let mut iter = notes.timeout_iter(Duration::from_millis(250));
+            loop {
+                match iter.next() {
+                    Ok(Some(n)) => arrived.push(PgNotification {
+                        received: chrono::Local::now(),
+                        channel: n.channel().to_string(),
+                        pid: n.process_id(),
+                        payload: n.payload().to_string(),
+                    }),
+                    Ok(None) => break,
+                    Err(e) => {
+                        failed = Some(map_error(&e, None).to_string());
+                        break;
+                    }
+                }
+            }
+        }
+        if !arrived.is_empty() || failed.is_some() {
+            let mut s = shared.lock();
+            s.notifications.extend(arrived);
+            if let Some(error) = failed {
+                s.error = Some(error);
+                s.closed = true;
+                drop(s);
+                wake();
+                return;
+            }
+            drop(s);
+            wake();
+        }
+        if client.is_closed() {
+            let mut s = shared.lock();
+            s.closed = true;
+            drop(s);
+            wake();
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn channels_are_quoted() {
+        assert_eq!(super::quote_channel("a\"b"), "\"a\"\"b\"");
+    }
+}

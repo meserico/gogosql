@@ -1,0 +1,97 @@
+# Work sessions are the centre of GoGoSql
+
+A work session is a named set of open tabs, open connections and panel layout: one per project or
+customer. GoGoSql is organised around them. Every start opens on the sessions page, the
+session in front is always visible (title bar, status bar, window title, Sessions panel), and
+switching between sessions closes nothing: each one is found exactly as you left it, also the
+next time GoGoSql starts.
+
+![The work sessions page](../screenshots/25-sessions.png)
+
+## The work sessions page
+
+The start screen and the place where sessions are managed.
+
+- **Where:** shown every time GoGoSql starts, with the last session's card already selected, so
+  Enter carries on where you left off; at any time from the title-bar selector (**All sessions…**), File > Work sessions… (Ctrl+Alt+S), the
+  session name in the status bar, the Sessions panel, or "Work sessions…" in Open anything
+  (Ctrl+P). It covers the main area; **Back to the current session** (or Esc) returns to the tabs.
+- **How:**
+  - One card per session: its colour, its name (**Current** on the one in front), the number of
+    connections and tabs, the names of its connections (masked in privacy mode) and when it was
+    last used ("Used today", "Used yesterday", "Used 3 days ago", or the date).
+  - A click on a card, or Enter on it with the keyboard, opens the session.
+  - The card's menu (the **Session actions** button or a right click): **Open**, **Rename**,
+    **Duplicate**, **Change colour**, **Delete**. Delete asks first ("Delete this work session and
+    its tabs?") and is not offered for the session in front.
+  - The **New session** card asks for a name and a colour (the first colour no session uses is
+    preselected); **Create** opens the new, empty session.
+- **Notes:** every card and button can be reached with Tab and has an accessible name. The page
+  reads the sessions from memory: nothing is read from disk while it is shown. Opening a
+  document while the page is shown (for example from a menu) opens the last session first.
+
+## Session selector in the title bar
+
+- **Where:** the pill right of the menus: the session's colour dot, its name and a chevron.
+- **How:** a click lists the sessions (the current one ticked, each with its colour dot); a
+  click on one switches to it. Below: **New session…**, **All sessions…** and **Rename…** (the
+  current session, renamed on its card). The rest of the title bar still moves the window.
+
+## Sessions panel
+
+- **Where:** View > Sessions; in the default layout it has its own group at the top of the left
+  column, above Object Explorer and Connections.
+- **How:**
+  - A tree with each session (colour, name, a tick on the current one); unfolding one shows the
+    number of connections and tabs, its connections and its tabs.
+  - Double-click a session to switch to it, or a tab to switch to its session and bring the tab
+    to the front.
+  - Right click a session: **Open**, **Rename…**, **Duplicate**, **Change colour**, **Delete…**
+    (asked on the session's card).
+  - The **New session…** and **All sessions…** buttons at the top.
+
+## Session colour
+
+- Each session has one of eight colours (Blue, Teal, Green, Amber, Orange, Red, Pink, Violet),
+  lighter in the dark theme. A new or duplicated session takes the first colour no other session
+  uses; sessions saved by older versions get one by position.
+- The colour draws a thin strip along the bottom of the title bar (with a light hairline above it,
+  so every colour stays visible on the title bar's blue), rings the title-bar selector,
+  tints the session's segment at the left of the status bar (a click on it shows every session)
+  and marks the session's card and tree entry.
+- The window title (taskbar) reads "GoGoSql — <session name>".
+- Change it from a card's or the panel's **Change colour**.
+
+## What a session keeps
+
+- **How:**
+  - Switching keeps the session you leave as it is; the tabs of the new one come back.
+  - A session keeps the open documents with their state (SQL text and caret, unsaved text
+    included, connection of each editor, data editor filters and pending grid edits, the
+    object of each designer, ER diagram, query builder, activity monitor and debugger), the
+    tab in front, the panel layout and the explorer layout.
+- **Notes:** the active work session cannot be deleted. The first session is called "Default".
+
+## Reconnecting a session's connections
+
+- **Where:** Preferences > Work sessions: **When a session opens** (Ask, Reconnect all,
+  Don't connect).
+- **How:** when the session you open used connections that are not open, GoGoSql asks:
+  **Reconnect all**, **Reconnect selected** (tick the ones you want) or **Don't connect**.
+  **Remember my answer** stores the choice in the preference above.
+
+## Unsaved work
+
+Unsaved scripts are never lost, and modified tabs are marked.
+
+- **Where:** document tabs; the quit and close questions.
+- **How:**
+  - A dot (`•`) before a tab's title marks unsaved text or uncommitted changes (grid edits,
+    open transactions, designers).
+  - Scripts never saved to a file are kept in the app data and come back next time; you decide
+    later whether to save them.
+  - On quit, GoGoSql only asks about what cannot come back live: an open transaction, with
+    **Commit and quit** or **Roll back and quit**.
+  - Closing a single modified tab asks first ("Unsaved changes").
+- **Notes:** a data editor's restored pending edits are dropped, with a message, when their row
+  or column no longer exists.

@@ -1,0 +1,24 @@
+[package]
+name = "gogosql-provider-odbc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-abstractions.workspace = true
+gogosql-sql.workspace = true
+gogosql-data.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+odbc-api = { version = "30", default-features = false }
+
+# ODBC 3.80 with UTF-16 text where the driver manager supports it (Windows, unixODBC).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+odbc-api = { version = "30", default-features = false, features = ["odbc_version_3_80"] }
+
+# macOS ships iODBC in the system (unixODBC would make the app depend on Homebrew at run time):
+# ODBC 3.5 with narrow (UTF-8) text, since iODBC's wide characters are 32-bit.
+[target.'cfg(target_os = "macos")'.dependencies]
+odbc-api = { version = "30", default-features = false, features = ["iodbc"] }

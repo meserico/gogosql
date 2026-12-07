@@ -1,0 +1,168 @@
+//! Local history of a `.sql` file: the revisions kept when it was saved and while it
+//! was edited, each shown beside the current text, and restorable into the editor (the restore
+//! itself is undoable and leaves the file untouched until saved).
+
+use super::{Overlay, OverlayResult};
+use crate::documents::DocumentId;
+use crate::i18n::{t, tf};
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use crate::workspace::{WorkbenchCommand as W, wb};
+use egui::{RichText, Ui};
+use gogosql_persistence::Revision;
+use std::path::PathBuf;
+
+pub struct LocalHistory {
+    document: DocumentId,
+    path: PathBuf,
+    current: String,
+    revisions: Vec<Revision>,
+    selected: Option<usize>,
+    text: String,
+}
+
+impl LocalHistory {
+    pub fn new(state: &AppState, document: DocumentId, path: PathBuf, current: String) -> Self {
+        let revisions = state.stores.local_history.revisions(&path);
+        let mut me = Self {
+            document,
+            path,
+            current,
+            revisions,
+            selected: None,
+            text: String::new(),
+        };
+        me.select(0);
+        me
+    }
+
+    fn select(&mut self, index: usize) {
+        if let Some(r) = self.revisions.get(index) {
+            self.selected = Some(index);
+            self.text = std::fs::read_to_string(&r.file).unwrap_or_default();
+        }
+    }
+}
+
+/// Lines only in `a` and only in `b` (a cheap summary of how far a revision is from the text).
+fn line_changes(a: &str, b: &str) -> (usize, usize) {
+    use std::collections::HashMap;
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    for l in a.lines() {
+        *counts.entry(l).or_default() += 1;
+    }
+    for l in b.lines() {
+        *counts.entry(l).or_default() -= 1;
+    }
+    let removed = counts
+        .values()
+        .filter(|v| **v > 0)
+        .map(|v| *v as usize)
+        .sum();
+    let added = counts
+        .values()
+        .filter(|v| **v < 0)
+        .map(|v| (-*v) as usize)
+        .sum();
+    (added, removed)
+}
+
+impl Overlay for LocalHistory {
+    fn width(&self) -> f32 {
+        760.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        ui.label(
+            RichText::new(t("LocalHistory_Title"))
+                .size(20.0)
+                .family(theme::semibold_family()),
+        );
+        ui.label(
+            RichText::new(self.path.display().to_string())
+                .size(11.5)
+                .color(p.muted),
+        );
+        ui.add_space(8.0);
+        if self.revisions.is_empty() {
+            ui.label(RichText::new(t("LocalHistory_Empty")).color(p.muted));
+        }
+        let mut chosen = None;
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(220.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("revisions")
+                    .max_height(380.0)
+                    .show(ui, |ui| {
+                        for (index, r) in self.revisions.iter().enumerate() {
+                            let selected = self.selected == Some(index);
+                            if widgets::list_row(ui, selected, 26.0, |ui| {
+                                ui.label(r.when.format("%Y-%m-%d %H:%M:%S").to_string());
+                            })
+                            .clicked()
+                            {
+                                chosen = Some(index);
+                            }
+                        }
+                    });
+            });
+            ui.vertical(|ui| {
+                if self.selected.is_some() {
+                    let (added, removed) = line_changes(&self.text, &self.current);
+                    ui.label(
+                        RichText::new(tf("LocalHistory_Changes", &[&added, &removed]))
+                            .size(11.5)
+                            .color(p.muted),
+                    );
+                }
+                egui::ScrollArea::both()
+                    .id_salt("revision_text")
+                    .max_height(360.0)
+                    .show(ui, |ui| {
+                        crate::workspace::keyboard::named(
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.text.as_str())
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY),
+                            ),
+                            &crate::i18n::t("LocalHistory_Title"),
+                        );
+                    });
+            });
+        });
+        if let Some(index) = chosen {
+            self.select(index);
+        }
+        ui.add_space(10.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), super::FOOTER_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                if ui
+                    .add(
+                        AccentButton::new(t("LocalHistory_Restore"))
+                            .enabled(self.selected.is_some()),
+                    )
+                    .clicked()
+                {
+                    // The text being replaced is kept too, so a restore can be undone from here.
+                    let _ = state.stores.local_history.add(&self.path, &self.current);
+                    state.send(wb(W::ReplaceEditorText(self.document, self.text.clone())));
+                    result = OverlayResult::Close;
+                }
+                if widgets::button(ui, Some(crate::icons::COPY), &t("LocalHistory_Copy")).clicked()
+                {
+                    ui.ctx().copy_text(self.text.clone());
+                }
+                if widgets::button(ui, None, &t("Common_Close")).clicked() {
+                    result = OverlayResult::Close;
+                }
+            },
+        );
+        result
+    }
+}

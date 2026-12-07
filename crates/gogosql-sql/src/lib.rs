@@ -1,0 +1,32 @@
+//! SQL text and per-engine SQL rules: the dialect (Template Method over a set of overridable
+//! hooks), the statement splitter, tokenizer, classifier and formatter (which share one set of
+//! lexical rules), the completion scope, and the generators that write SQL from data (DDL from a
+//! table design, a SELECT from a visually built query).
+
+pub mod classifier;
+pub mod completion;
+pub mod ddl;
+pub mod ddl_reader;
+pub mod dialect;
+pub mod directives;
+pub mod formatter;
+mod lex;
+pub mod mcp_guard;
+pub mod name_resolver;
+pub mod package_sync;
+pub mod params;
+pub mod query_reader;
+pub mod query_writer;
+pub mod references;
+pub mod routine_header;
+pub mod splitter;
+pub mod sqlcmd;
+pub mod tokenizer;
+pub mod view_statement;
+
+#[cfg(test)]
+mod test_support;
+
+pub use ddl::{AlterPhase, AnsiDdlGenerator, DdlGenerator};
+pub use dialect::{Dialect, format_time_of_day};
+pub use tokenizer::{Token, TokenKind};

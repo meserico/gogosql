@@ -1,0 +1,369 @@
+//! DDL for SQL Server, which spells almost every clause
+//! differently from the standard: a column is added without the `COLUMN` keyword, its type and
+//! nullability change together in one statement, and a default is a named constraint rather than
+//! a property of the column.
+
+use gogosql_abstractions::{ColumnDefinition, DdlLimitation, IndexDefinition, TableDefinition};
+use gogosql_sql::{DdlGenerator, Dialect};
+
+/// Types offered by the designer's type box.
+pub const COLUMN_TYPES: &[&str] = &[
+    "nvarchar(255)",
+    "nvarchar(4000)",
+    "nvarchar(max)",
+    "varchar(255)",
+    "char(1)",
+    "tinyint",
+    "smallint",
+    "int",
+    "bigint",
+    "decimal(18, 2)",
+    "decimal(38, 10)",
+    "float",
+    "real",
+    "bit",
+    "date",
+    "time",
+    "datetime2",
+    "datetimeoffset",
+    "uniqueidentifier",
+    "varbinary(max)",
+];
+
+/// Template Method hooks for SQL Server; everything not overridden is the standard generator.
+#[derive(Debug, Default)]
+pub struct SqlServerDdlGenerator;
+
+fn is_blank(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim().is_empty())
+}
+
+impl DdlGenerator for SqlServerDdlGenerator {
+    fn column_types(&self) -> &[&'static str] {
+        COLUMN_TYPES
+    }
+
+    /// SQL Server has no ALTER TABLE ... RENAME; renaming goes through a stored procedure.
+    fn rename_table_statement(
+        &self,
+        dialect: &dyn Dialect,
+        original: &TableDefinition,
+        modified: &TableDefinition,
+    ) -> String {
+        format!(
+            "EXEC sp_rename {}, {};",
+            dialect.escape_literal(&self.qualified_name(dialect, original)),
+            dialect.escape_literal(&modified.name)
+        )
+    }
+
+    /// A column is renamed through the same procedure as a table, told which kind it is.
+    fn append_rename_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        let target = format!(
+            "{}.{}",
+            self.qualified_name(dialect, table),
+            dialect.quote_identifier(&before.name)
+        );
+        statements.push(format!(
+            "EXEC sp_rename {}, {}, 'COLUMN';",
+            dialect.escape_literal(&target),
+            dialect.escape_literal(&after.name)
+        ));
+    }
+
+    fn append_add_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        if !column.is_nullable && is_blank(column.default_expression.as_deref()) {
+            limitations.push(DdlLimitation::new(
+                "Ddl_NotNullColumnNeedsDefault",
+                &[&column.name],
+            ));
+        }
+        statements.push(format!(
+            "ALTER TABLE {} ADD {};",
+            self.qualified_name(dialect, table),
+            self.column_clause(dialect, column)
+        ));
+    }
+
+    fn append_alter_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        let name = dialect.quote_identifier(&after.name);
+        if !before.type_name.eq_ignore_ascii_case(&after.type_name)
+            || before.is_nullable != after.is_nullable
+        {
+            // One statement carries both, because SQL Server resets the nullability of a column
+            // whose type is altered without it being restated.
+            let nullability = if after.is_nullable {
+                "NULL"
+            } else {
+                "NOT NULL"
+            };
+            statements.push(format!(
+                "ALTER TABLE {} ALTER COLUMN {name} {} {nullability};",
+                self.qualified_name(dialect, table),
+                after.type_name
+            ));
+        }
+        if before.default_expression != after.default_expression {
+            // A default lives in a constraint whose generated name the catalogue does not report,
+            // so it cannot be dropped without knowing it.
+            limitations.push(DdlLimitation::new(
+                "Ddl_SqlServerDefaultChangeUnsupported",
+                &[&after.name],
+            ));
+        }
+    }
+
+    /// An index name is unique per table on SQL Server, so it is dropped through its table.
+    fn drop_index_statement(
+        &self,
+        dialect: &dyn Dialect,
+        table: &TableDefinition,
+        index: &IndexDefinition,
+    ) -> String {
+        format!(
+            "DROP INDEX {} ON {};",
+            dialect.quote_identifier(&index.name),
+            self.qualified_name(dialect, table)
+        )
+    }
+
+    fn column_clause(&self, dialect: &dyn Dialect, column: &ColumnDefinition) -> String {
+        // SQL Server's computed column has no type of its own, only its expression.
+        if let Some(expression) = column
+            .computed_expression
+            .as_deref()
+            .filter(|e| !e.is_empty())
+        {
+            return format!(
+                "{} AS ({expression}){}",
+                dialect.quote_identifier(&column.name),
+                if column.is_computed_stored {
+                    " PERSISTED"
+                } else {
+                    ""
+                }
+            );
+        }
+
+        let mut clause = format!(
+            "{} {}",
+            dialect.quote_identifier(&column.name),
+            column.type_name
+        );
+        if let Some(identity) = &column.identity {
+            clause.push_str(&format!(
+                " IDENTITY({}, {})",
+                identity.seed.unwrap_or(1),
+                identity.increment.unwrap_or(1)
+            ));
+        } else if let Some(default) = column
+            .default_expression
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+        {
+            clause.push_str(&format!(" DEFAULT {default}"));
+        }
+
+        // SQL Server needs the nullability stated either way; omitting it leaves the column's
+        // nullability to a database setting rather than to the design.
+        clause.push_str(if !column.is_nullable || column.is_primary_key {
+            " NOT NULL"
+        } else {
+            " NULL"
+        });
+        clause
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dialect::SqlServerDialect;
+    use gogosql_abstractions::{
+        ColumnDefinition, ColumnIdentity, IndexColumn, IndexDefinition, TableDefinition,
+    };
+    use gogosql_sql::Dialect;
+
+    fn sample() -> TableDefinition {
+        let mut id = ColumnDefinition::new("id", "int");
+        id.is_primary_key = true;
+        id.key_ordinal = Some(0);
+        id.is_nullable = false;
+        id.original_name = Some("id".into());
+        let mut name = ColumnDefinition::new("name", "nvarchar(100)");
+        name.is_nullable = false;
+        name.original_name = Some("name".into());
+        TableDefinition {
+            name: "person".into(),
+            schema_name: None,
+            columns: vec![id, name],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn every_engine_creates_a_table_with_its_columns_and_key() {
+        let d = SqlServerDialect::instance();
+        let script = d.ddl().generate_create(d.as_ref(), &sample());
+        let statement = &script.statements[0];
+        assert!(statement.starts_with("CREATE TABLE"));
+        assert!(statement.contains("[id]") && statement.contains("[name]"));
+        assert!(statement.contains("PRIMARY KEY") && statement.contains("NOT NULL"));
+        assert!(!d.ddl().column_types().is_empty());
+    }
+
+    #[test]
+    fn restates_the_type_and_nullability_together() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].type_name = "nvarchar(500)".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(script.statements.len(), 1);
+        assert!(script.statements[0].contains("ALTER COLUMN [name] nvarchar(500) NOT NULL"));
+    }
+
+    #[test]
+    fn renames_through_its_stored_procedure() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.name = "people".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert!(
+            script
+                .statements
+                .iter()
+                .any(|s| s.starts_with("EXEC sp_rename"))
+        );
+    }
+
+    #[test]
+    fn adds_a_column_without_the_column_keyword() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns.push(ColumnDefinition::new("note", "int"));
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(script.statements.len(), 1);
+        assert!(script.statements[0].contains("ADD [note] int NULL"));
+        assert!(!script.statements[0].contains("ADD COLUMN"));
+    }
+
+    #[test]
+    fn renames_a_column_through_its_stored_procedure() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].name = "full_name".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            vec!["EXEC sp_rename N'[person].[name]', N'full_name', 'COLUMN';".to_string()]
+        );
+    }
+
+    #[test]
+    fn spells_identity_and_computed_columns_its_own_way() {
+        let d = SqlServerDialect::instance();
+        let mut id = ColumnDefinition::new("id", "integer");
+        id.is_nullable = false;
+        id.is_primary_key = true;
+        id.identity = Some(ColumnIdentity {
+            always: false,
+            seed: Some(5),
+            increment: Some(3),
+        });
+        let a = ColumnDefinition::new("a", "integer");
+        let mut computed = ColumnDefinition::new("d", "integer");
+        computed.computed_expression = Some("a * 2".into());
+        computed.is_computed_stored = true;
+        let table = TableDefinition {
+            name: "t".into(),
+            columns: vec![id, a, computed],
+            ..Default::default()
+        };
+        let script = d.ddl().generate_create(d.as_ref(), &table).to_script();
+        assert!(
+            script.contains("[id] integer IDENTITY(5, 3) NOT NULL"),
+            "{script}"
+        );
+        assert!(script.contains("[d] AS (a * 2) PERSISTED"), "{script}");
+    }
+
+    #[test]
+    fn numbers_a_column_with_identity_one_one() {
+        let d = SqlServerDialect::instance();
+        let mut id = ColumnDefinition::new("id", "int");
+        id.is_nullable = false;
+        id.is_primary_key = true;
+        id.identity = Some(ColumnIdentity::default());
+        let table = TableDefinition {
+            name: "t".into(),
+            columns: vec![id],
+            ..Default::default()
+        };
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(script.to_script().contains("IDENTITY(1, 1)"));
+        assert!(script.limitations.is_empty());
+    }
+
+    #[test]
+    fn drops_an_index_through_its_table() {
+        let d = SqlServerDialect::instance();
+        let mut original = sample();
+        original.indexes.push(IndexDefinition {
+            name: "ix_t_a".into(),
+            original_name: Some("ix_t_a".into()),
+            is_unique: false,
+            columns: vec![IndexColumn {
+                name: "name".into(),
+                is_descending: false,
+            }],
+        });
+        original.name = "t".into();
+        let mut without = original.clone();
+        without.indexes.clear();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &without);
+        assert_eq!(
+            script.statements,
+            vec!["DROP INDEX [ix_t_a] ON [t];".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_changed_default_is_reported_rather_than_guessed() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].default_expression = Some("N'x'".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert!(script.statements.is_empty());
+        assert_eq!(
+            script.limitations[0].message_key,
+            "Ddl_SqlServerDefaultChangeUnsupported"
+        );
+    }
+}

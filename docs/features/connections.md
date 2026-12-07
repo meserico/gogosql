@@ -1,0 +1,195 @@
+# Connections
+
+Connections are the saved servers and files GoGoSql opens. The connection editor holds the
+engine's own fields plus tabs for tunnels, certificates, session options, safety rules and
+appearance. Each connection belongs to an environment (Development, Staging, Production) whose
+safety rules decide what must be confirmed or is refused.
+
+![The connection editor](../screenshots/04-connection-editor.png)
+
+## Connection editor
+
+Creates or edits a saved connection. A dot in the editor's sidebar marks every tab that holds
+settings different from the defaults.
+
+- **Where:** Database > New Connection… (Ctrl+Shift+N); Edit in a connection's context menu in
+  the Connections panel.
+- **How:** tabs: the engine's own fields, **SSH tunnel**, **SOCKS proxy**, **SSL certificates**,
+  **Session**, **Safety & environment**, **Appearance and URL**.
+- **Notes:** the editor also offers **Open read-only**. The Connections panel menu has Connect,
+  Disconnect, Duplicate and Forget (removes the connection and its stored password).
+
+## Folders and colours
+
+Saved connections can be grouped in folders and given their own colour.
+
+- **Where:** Appearance and URL tab (**Folder**, **Colour**); Connections panel context menu
+  (Move to folder, Rename folder); New folder / Delete folder in the
+  explorer's unified layout.
+- **How:**
+  - Folders nest: write the path with `/` (for example `Clients/ACME`).
+  - Drag a saved connection onto a folder (or onto another connection in it) to move it.
+  - Rename a folder in place from its context menu.
+  - The colour tints the connection's indicator in the status bar and marks its document tabs.
+
+## Connection URLs
+
+A connection can be filled from a URL and copied back as one.
+
+- **Where:** Appearance and URL tab (**URL**, **Fill from URL**, **Copy URL**); Copy URL in the
+  Connections panel context menu.
+- **How:** accepted schemes: `postgres://` (`postgresql`, `pg`), `mysql://` (`mariadb`),
+  `sqlserver://` (`mssql`), `oracle://host:1521/service`, `sqlite:///path/file.db`,
+  `duckdb:///path`. The SSH form puts the tunnel first:
+  `postgres+ssh://sshuser@sshhost:22/user:pass@dbhost:5432/db`. PostgreSQL TLS parameters
+  (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) are read too.
+- **Notes:** Copy URL never includes the password.
+
+## SSH tunnel
+
+Reaches a database server through an SSH host.
+
+- **Where:** SSH tunnel tab, **Connect through SSH**.
+- **How:**
+  - **Host**, **Port**, **User**; authentication by **Password**, **Key file** (with **Key
+    passphrase**) or **SSH agent**.
+  - **Read ~/.ssh/config** takes host, user, key and port from your SSH configuration.
+  - **Jump host** goes through an intermediate host.
+  - **SSH keep-alive (s)** keeps idle tunnels open.
+  - **Refuse unknown host keys** refuses hosts not already in the known hosts.
+- **Engines:** network engines (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle).
+- **Notes:** a SQL Server named instance (`host\instance`) cannot be tunnelled; use `host,port`.
+
+## SOCKS proxy
+
+Connects through a SOCKS5 proxy, alone or together with the SSH tunnel.
+
+- **Where:** SOCKS proxy tab, **Connect through a SOCKS5 proxy**.
+- **Engines:** network engines.
+
+## SSL certificates
+
+Client certificates and a custom certificate authority for encrypted connections.
+
+- **Where:** SSL certificates tab; the TLS mode stays among the engine's own fields.
+- **How:** **CA certificate**, **Client certificate**, **Key file**, **Key passphrase**. PEM
+  files; MySQL client certificates must be PKCS#12 (`.p12`).
+- **Engines:** PostgreSQL, MySQL/MariaDB, SQL Server.
+- **Notes:** on SQL Server the CA file (PEM or DER) replaces "Trust server certificate", and
+  **Server certificate SHA-256 fingerprint** pins the server certificate; the client
+  certificate can be PEM with its key or `.pfx`/`.p12` with its password.
+
+## Password source
+
+Where the password comes from.
+
+- **Where:** Session tab, **Password**.
+- **How:**
+  - **Saved in the keychain**: stored in the system's secure store.
+  - **Ask every time**: asked at each connect; used for that connection only, never saved.
+  - **From a command**: the **Password command** runs in the shell and the first line it prints
+    is used (handy for short-lived cloud tokens).
+- **Notes:** Preferences > General > **Remember passwords** decides whether passwords are kept at
+  all.
+
+## Session options: default schema, startup SQL, keep-alive, reconnect
+
+Options applied to every new connection to the server.
+
+- **Where:** Session tab.
+- **How:**
+  - **Default schema**: made current after connecting (`SET search_path` on PostgreSQL, `USE`
+    on MySQL, SQL Server and DuckDB, `ALTER SESSION SET CURRENT_SCHEMA` on Oracle).
+  - **SQL run after connecting**: any statements, run in order after connecting.
+  - **Keep-alive (s)**: pings the idle connection at that interval.
+  - **When the connection drops**: Never reconnect, Reconnect, or Reconnect and retry the
+    statement.
+- **Notes:** if the connection drops with a transaction open, GoGoSql says the server rolled it
+  back and reopens the connection on the next command.
+
+## Import and export of connections
+
+Moves saved connections between machines.
+
+- **Where:** Database > Export connections / Import connections; the Connections panel menu.
+- **How:** tick the connections to export; **Include passwords** and **Encrypt with a
+  passphrase** (at least 6 characters, AES-256-GCM) are optional. The file is JSON. Imported
+  connections are added as new ones; type the passphrase if the file is encrypted.
+- **Notes:** passwords are left out by default; without encryption they are readable by anyone
+  with the file.
+
+## Environments and safety rules
+
+Every connection has an environment, and every environment has safety rules. A connection can
+override them.
+
+- **Where:** Preferences > **Safety by environment** (defaults per environment); the **Safety &
+  environment** tab of the connection editor (**Environment** and overrides).
+- **How:**
+  - **Confirm before running**: Never confirm, Confirm statements that change data, Confirm
+    every statement. The dialog counts the statements and the writes and offers **Run anyway**.
+  - **Confirm grid edits** before saving changes made in the data grid.
+  - **Auto-commit** default; with it off, the status bar shows "Manual commit on …".
+  - **Roll back idle transactions after (s, 0 = never)**: a warning comes first, then the open
+    transaction is rolled back.
+  - **Block data editing**, **Block structure changes**, **Block scripts**, **Block imports**:
+    the action is refused with "Not allowed on this connection".
+  - **Detect concurrent changes**: saving a grid edit checks the row's other original values,
+    so a row changed by someone else is reported instead of overwritten.
+- **Notes:** on a Production connection, saving a routine is confirmed first.
+
+## UPDATE/DELETE without WHERE warning
+
+Statements that change every row are flagged while you type and again before they run.
+
+- **Where:** status bar badge **UPDATE/DELETE without WHERE** for the editor in front; the
+  execution confirmation lists their line numbers.
+- **How:** turned on with Preferences > Execution > **Warn about UPDATE/DELETE without WHERE**.
+- **Notes:** `WHERE CURRENT OF` counts as a WHERE.
+
+## History safety and privacy mode
+
+Keeps secrets out of the query history and hides connection details on screen.
+
+- **Where:** Preferences > **Privacy and security**; View > Turn privacy mode on/off; the "Toggle
+  privacy mode" command in Open anything.
+- **How:**
+  - **Don't keep statements with passwords in the history** leaves out whole statements such
+    as `CREATE/ALTER USER … PASSWORD`, `CREATE LOGIN … PASSWORD`, `IDENTIFIED BY`,
+    `SET PASSWORD`, `sp_password`, `sp_addlogin`. Other passwords are masked anyway.
+  - **Privacy mode** replaces connection names everywhere they are shown (explorer, connection
+    lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks)
+    with `•••••` followed by a four-character tag from the connection's id, so connections stay
+    distinguishable; masks the host, port, user name, server, data source, DSN, service name
+    and database fields (and the name) in the connection editor; hides the database name in
+    server properties; and masks the hosts, ports and user names of open connections inside
+    messages. A **Privacy** badge shows in the status bar.
+
+## ODBC connections
+
+Reaches any engine that has an ODBC driver when GoGoSql has no native provider for it.
+
+- **Where:** Database > New Connection… > **Other database (ODBC)**; fields **Data source name
+  (DSN)** and **ODBC connection string** (the connection string takes precedence), user name and
+  password.
+- **How:**
+  - The identifier quote and the row-limit syntax are asked of the driver once connected.
+  - The explorer lists **Tables** and **Views** (each annotated with its schema) and their
+    columns, through the driver's catalogue functions.
+  - **Design table** reads the columns (with length and precision), the primary key, the
+    indexes (unique ones included) and the foreign keys from the driver's catalogue, and writes
+    standard ALTER TABLE statements.
+  - Results are editable when the driver reports which table and column each result column
+    comes from and the table's primary key can be read; concurrent changes are detected as on
+    the other engines.
+  - Failures carry the code `GGS-ODBC-0001` and a remedy chosen from the SQLSTATE (driver not
+    installed, wrong user or password, unknown table or column).
+- **Notes:**
+  - The driver's catalogue has no CHECK constraints: the **CHECK / UNIQUE constraints** tab of
+    an existing table says the existing ones are not listed (UNIQUE constraints appear among
+    the indexes); new ones can still be added.
+  - Changing the type, nullability or default of an existing column is reported by the designer
+    rather than written, since engines disagree on the syntax.
+  - A driver that does not say where result columns come from leaves results read-only, with
+    the reason shown in the grid.
+  - Checked live through the PostgreSQL ODBC driver.

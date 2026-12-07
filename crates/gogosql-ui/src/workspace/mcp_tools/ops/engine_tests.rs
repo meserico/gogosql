@@ -1,0 +1,296 @@
+//! The MCP tools that write or compare go through the app's own engines (grid writer, import
+//! service, database copy, schema and data compare): checked end to end on two SQLite files.
+
+use crate::workspace::mcp_tools::{McpHost, call_tool};
+use gogosql_abstractions::{
+    CancellationToken, ConnectionDescriptor, McpMode, McpSettings, ProviderId,
+};
+use gogosql_data::Session;
+use serde_json::{Value as Json, json};
+use std::sync::Arc;
+
+struct Host {
+    settings: McpSettings,
+    sessions: Vec<Arc<Session>>,
+}
+
+impl McpHost for Host {
+    fn settings(&self) -> McpSettings {
+        self.settings.clone()
+    }
+    fn connections(&self) -> Vec<Json> {
+        Vec::new()
+    }
+    fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+        self.sessions
+            .iter()
+            .find(|s| s.descriptor().display_name == key)
+            .cloned()
+            .ok_or_else(|| format!("no {key}"))
+    }
+    fn approve(&self, _connection: &str, _sql: &str) -> bool {
+        true
+    }
+    fn record(&self, _peer: &str, _tool: &str, _detail: &str, _outcome: &str) {}
+    fn instructions(&self) -> &'static str {
+        ""
+    }
+}
+
+fn open(dir: &std::path::Path, name: &str) -> Arc<Session> {
+    let provider = gogosql_providers::all()
+        .into_iter()
+        .find(|p| p.id() == ProviderId::new("sqlite"))
+        .expect("sqlite provider");
+    let descriptor = ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: name.into(),
+        provider_id: provider.id(),
+        parameters: [(
+            "DataSource".to_string(),
+            dir.join(format!("{name}.db")).display().to_string(),
+        )]
+        .into(),
+        environment: Default::default(),
+        is_read_only: false,
+    };
+    let s = Arc::new(Session::new(provider, descriptor));
+    s.open(&CancellationToken::none()).expect("open");
+    s
+}
+
+fn raw(s: &Session, sql: &str) {
+    s.with_connection(|c| c.execute(sql, &[]))
+        .unwrap_or_else(|e| panic!("{sql}: {e}"));
+}
+
+fn count(s: &Session, sql: &str) -> String {
+    let (_, rows) = s.with_connection(|c| c.query(sql, &[])).unwrap();
+    rows[0][0].to_string()
+}
+
+fn host(dir: &std::path::Path, mode: McpMode) -> Host {
+    let mut settings = McpSettings::default();
+    settings.set_mode(mode);
+    let a = open(dir, "a");
+    let b = open(dir, "b");
+    for s in [&a, &b] {
+        raw(
+            s,
+            "CREATE TABLE IF NOT EXISTS t (id INTEGER PRIMARY KEY, name TEXT, amount REAL)",
+        );
+    }
+    Host {
+        settings,
+        sessions: vec![a, b],
+    }
+}
+
+fn call(h: &Host, tool: &str, args: Json) -> Result<Json, String> {
+    call_tool(tool, &args, "test", h)
+}
+
+#[test]
+fn edit_rows_uses_the_grid_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadWrite);
+    let a = &h.sessions[0];
+    raw(a, "INSERT INTO t VALUES (1, 'one', 1.0), (2, 'two', 2.0)");
+    // Preview: bound-statement shapes written with literals, nothing run.
+    let preview = call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t",
+               "insert": [{"id": "3", "name": "three"}],
+               "update": [{"where": {"id": 1}, "set": {"name": "uno"}}],
+               "delete": [{"id": 2}]}),
+    )
+    .unwrap();
+    assert_eq!(preview["applied"], false);
+    let text = preview["preview"].as_str().unwrap();
+    assert!(
+        text.contains("INSERT") && text.contains("UPDATE") && text.contains("DELETE"),
+        "{text}"
+    );
+    assert_eq!(count(a, "SELECT count(*) FROM t"), "2");
+    // Applied in one transaction.
+    let done = call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "apply": true,
+               "insert": [{"id": "3", "name": "three"}],
+               "update": [{"where": {"id": 1}, "set": {"name": "uno"}}],
+               "delete": [{"id": 2}]}),
+    )
+    .unwrap();
+    assert_eq!(done["affectedRows"], 3, "{done}");
+    assert_eq!(count(a, "SELECT name FROM t WHERE id = 1"), "uno");
+    assert_eq!(count(a, "SELECT count(*) FROM t"), "2");
+    // Concurrency detection: the client read 'one', the row now says 'uno': a conflict, no write.
+    let e = call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "apply": true,
+               "update": [{"where": {"id": 1}, "set": {"name": "x"}, "original": {"name": "one"}}]}),
+    )
+    .unwrap_err();
+    assert!(
+        e.to_lowercase().contains("changed") || e.contains("Concurrent"),
+        "{e}"
+    );
+    assert_eq!(count(a, "SELECT name FROM t WHERE id = 1"), "uno");
+    // With the right original it goes through.
+    call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "apply": true,
+               "update": [{"where": {"id": 1}, "set": {"name": "x"}, "original": {"name": "uno"}}]}),
+    )
+    .unwrap();
+    assert_eq!(count(a, "SELECT name FROM t WHERE id = 1"), "x");
+    // A key that matches nothing rolls the whole set back.
+    let e = call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "apply": true,
+               "insert": [{"id": 9, "name": "nine"}],
+               "delete": [{"id": 42}]}),
+    );
+    assert!(e.is_err());
+    assert_eq!(count(a, "SELECT count(*) FROM t WHERE id = 9"), "0");
+}
+
+#[test]
+fn edit_rows_follows_the_powers() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadOnly);
+    let e = call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "insert": [{"id": 1}]}),
+    )
+    .unwrap_err();
+    assert!(e.contains("Refused"), "{e}");
+}
+
+#[test]
+fn import_csv_uses_the_import_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadWrite);
+    let file = dir.path().join("rows.csv");
+    std::fs::write(&file, "id,name,amount\n1,\"a, b\",1.5\n2,c,2\n").unwrap();
+    let path = file.display().to_string();
+    // Files is not in Read-write: refused before anything is read.
+    let e = call(
+        &h,
+        "import_csv",
+        json!({"connection": "a", "table": "t", "path": path}),
+    )
+    .unwrap_err();
+    assert!(e.contains("Refused"), "{e}");
+    let mut h = h;
+    h.settings.set_mode(McpMode::Administrator);
+    let preview = call(
+        &h,
+        "import_csv",
+        json!({"connection": "a", "table": "t", "path": path}),
+    )
+    .unwrap();
+    assert_eq!(
+        preview["mappedColumns"].as_array().unwrap().len(),
+        3,
+        "{preview}"
+    );
+    let done = call(
+        &h,
+        "import_csv",
+        json!({"connection": "a", "table": "t", "path": path, "apply": true}),
+    )
+    .unwrap();
+    assert_eq!(done["rows"], 2, "{done}");
+    assert_eq!(
+        count(&h.sessions[0], "SELECT name FROM t WHERE id = 1"),
+        "a, b"
+    );
+}
+
+#[test]
+fn transfer_and_compare_use_the_app_engines() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadWrite);
+    let (a, b) = (&h.sessions[0], &h.sessions[1]);
+    raw(
+        a,
+        "INSERT INTO t VALUES (1, 'one', 1.0), (2, 'two', 2.0), (3, 'three', 3.0)",
+    );
+    raw(a, "CREATE VIEW v AS SELECT id FROM t");
+    // A filtered copy (a plain read on the source), appended.
+    let preview = call(
+        &h,
+        "transfer_table",
+        json!({"source": "a", "target": "b", "table": "t", "where": "id < 3"}),
+    )
+    .unwrap();
+    assert_eq!(preview["applied"], false);
+    let done = call(
+        &h,
+        "transfer_table",
+        json!({"source": "a", "target": "b", "table": "t", "where": "id < 3", "apply": true}),
+    )
+    .unwrap();
+    assert_eq!(done["rows"], 2, "{done}");
+    // A filter that writes is refused.
+    let e = call(
+        &h,
+        "transfer_table",
+        json!({"source": "a", "target": "b", "table": "t", "where": "1 = 1; DELETE FROM t", "apply": true}),
+    )
+    .unwrap_err();
+    assert!(e.contains("Refused"), "{e}");
+    // Truncate needs TRUNCATE (in Read-write) and recreate DROP + CREATE.
+    raw(b, "UPDATE t SET amount = 2.0004 WHERE id = 2");
+
+    // Data compare: one to insert; id 2 differs unless the tolerance covers it.
+    let cmp = call(
+        &h,
+        "data_compare",
+        json!({"source": "a", "target": "b", "table": "t"}),
+    )
+    .unwrap();
+    assert_eq!(cmp["toInsert"], 1, "{cmp}");
+    assert_eq!(cmp["toUpdate"], 1, "{cmp}");
+    assert_eq!(cmp["identical"], 1, "{cmp}");
+    assert!(cmp["syncScript"].as_array().unwrap().len() == 2);
+    let cmp = call(
+        &h,
+        "data_compare",
+        json!({"source": "a", "target": "b", "table": "t", "tolerance": 0.001}),
+    )
+    .unwrap();
+    assert_eq!(cmp["toUpdate"], 0, "{cmp}");
+    let cmp = call(
+        &h,
+        "data_compare",
+        json!({"source": "a", "target": "b", "table": "t", "ignore": "amount", "keys": "id"}),
+    )
+    .unwrap();
+    assert_eq!(cmp["toUpdate"], 0, "{cmp}");
+
+    // Schema compare: the view exists only in the source; with an extra column the table differs.
+    raw(b, "ALTER TABLE t ADD COLUMN extra TEXT");
+    let cmp = call(&h, "schema_compare", json!({"source": "a", "target": "b"})).unwrap();
+    let objects = cmp["objects"].as_array().unwrap();
+    assert!(
+        objects
+            .iter()
+            .any(|o| o["name"] == "v" && o["status"] == "onlyInSource" && o["kind"] == "View"),
+        "{cmp}"
+    );
+    assert!(
+        objects
+            .iter()
+            .any(|o| o["name"] == "t" && o["status"] == "different"),
+        "{cmp}"
+    );
+    assert!(!cmp["syncScript"].as_array().unwrap().is_empty());
+}

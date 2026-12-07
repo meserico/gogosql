@@ -1,0 +1,252 @@
+//! The SQL workbench of the parity plan's phases 2–5: editor operations, run options,
+//! templates, dedicated sessions, filtered tables from the grid, dashboards and reports. One
+//! [`StudioCommand`] travels in one `AppCommand::Studio` variant and [`dispatch`] answers it
+//! like the phase-2 entry points do.
+
+pub mod menus;
+pub mod param_prompt;
+pub mod prefs;
+pub mod query;
+pub mod shared;
+pub mod templates;
+
+use crate::commands::{AppCommand, EditorRequest};
+use crate::documents::DocumentId;
+use crate::documents::sql_editor::SqlEditorDocument;
+use crate::phase2::Phase2Outcome;
+use crate::state::AppState;
+use gogosql_abstractions::{MetadataNode, NotificationSeverity, PlanOptions};
+use gogosql_data::Session;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// What the SQL editor in front is asked to do.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EditorOp {
+    InsertUuid,
+    DuplicateLine,
+    RunInNewTab,
+    ExplainWith(PlanOptions),
+    ExpandStar,
+    SuggestJoins,
+    ToggleSqlcmd,
+    PickDatabase,
+    PickSchema,
+    ManageVariables,
+    ToggleSidePanel,
+    ShowStatistics,
+    InsertText(String),
+}
+
+pub enum StudioCommand {
+    Editor(EditorOp),
+    /// A SQL editor with its own connection to the active session's server.
+    NewDedicatedQuery,
+    ShowRunOptions,
+    ShowFormatterOptions,
+    ManageTemplates,
+    OpenSavedQuery(PathBuf),
+    /// The data editor of a table, already filtered (follow a foreign key from the grid).
+    OpenTableFiltered {
+        session: uuid::Uuid,
+        node: Box<MetadataNode>,
+        filter: String,
+    },
+    NewDashboard,
+    OpenDashboard(PathBuf),
+    /// A monitor: one query on several connections side by side, differences highlighted.
+    NewMonitor,
+    /// Reports: per-engine health reports, SQL Server's Query Store, the user's own.
+    OpenReports,
+    /// SQL Server's Query Store: regressed queries, top consumers, forced plans.
+    OpenQueryStore,
+    /// The routine debugger on a function or procedure (PostgreSQL through pldebugger).
+    DebugRoutine {
+        session: uuid::Uuid,
+        node: Box<MetadataNode>,
+    },
+}
+
+impl StudioCommand {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Editor(_) => "Studio.Editor",
+            Self::NewDedicatedQuery => "Studio.NewDedicatedQuery",
+            Self::ShowRunOptions => "Studio.ShowRunOptions",
+            Self::ShowFormatterOptions => "Studio.ShowFormatterOptions",
+            Self::ManageTemplates => "Studio.ManageTemplates",
+            Self::OpenSavedQuery(_) => "Studio.OpenSavedQuery",
+            Self::OpenTableFiltered { .. } => "Studio.OpenTableFiltered",
+            Self::NewDashboard => "Studio.NewDashboard",
+            Self::NewMonitor => "Studio.NewMonitor",
+            Self::OpenDashboard(_) => "Studio.OpenDashboard",
+            Self::OpenReports => "Studio.OpenReports",
+            Self::OpenQueryStore => "Studio.OpenQueryStore",
+            Self::DebugRoutine { .. } => "Studio.DebugRoutine",
+        }
+    }
+}
+
+/// The application command carrying `command`.
+pub fn cmd(command: StudioCommand) -> AppCommand {
+    AppCommand::Studio(command)
+}
+
+/// The application command for an editor operation.
+pub fn op(op: EditorOp) -> AppCommand {
+    AppCommand::Studio(StudioCommand::Editor(op))
+}
+
+/// The engine family of a session (provider ids are strings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    PostgreSql,
+    SqlServer,
+    MySql,
+    Oracle,
+    Sqlite,
+    DuckDb,
+    Other,
+}
+
+pub fn engine_of(session: &Session) -> Engine {
+    match session.provider().id().to_string().to_lowercase().as_str() {
+        "postgresql" => Engine::PostgreSql,
+        "sqlserver" => Engine::SqlServer,
+        "mysql" | "mariadb" => Engine::MySql,
+        "oracle" => Engine::Oracle,
+        "sqlite" => Engine::Sqlite,
+        "duckdb" => Engine::DuckDb,
+        _ => Engine::Other,
+    }
+}
+
+/// The session the menus act on.
+pub fn active_session(state: &AppState) -> Option<Arc<Session>> {
+    state
+        .active_session
+        .or(state.explorer_session)
+        .and_then(|id| state.find_session(id))
+        .filter(|s| s.is_open())
+}
+
+/// Answers a studio command; `editor` is the SQL editor in front, if any.
+pub fn dispatch(
+    state: &mut AppState,
+    id: DocumentId,
+    editor: Option<&mut SqlEditorDocument>,
+    command: StudioCommand,
+) -> Phase2Outcome {
+    prefs::ensure(state);
+    match command {
+        StudioCommand::Editor(operation) => {
+            match editor {
+                Some(editor) => editor.workbench_op(operation, state),
+                None => state.notify_simple(
+                    NotificationSeverity::Information,
+                    "Workbench_NoEditor",
+                    None,
+                    &[],
+                ),
+            }
+            Phase2Outcome::Nothing
+        }
+        StudioCommand::NewDedicatedQuery => {
+            let Some(session) = editor
+                .and_then(|e| e.session_ref().cloned())
+                .or_else(|| active_session(state))
+            else {
+                state.notify_simple(
+                    NotificationSeverity::Warning,
+                    "Execution_NoConnection",
+                    None,
+                    &[],
+                );
+                return Phase2Outcome::Nothing;
+            };
+            Phase2Outcome::Document(Box::new(SqlEditorDocument::dedicated(id, session, state)))
+        }
+        StudioCommand::ShowRunOptions => {
+            Phase2Outcome::Overlay(Box::new(prefs::RunOptionsOverlay::default()))
+        }
+        StudioCommand::ShowFormatterOptions => {
+            Phase2Outcome::Overlay(Box::new(prefs::FormatterOverlay::new(state)))
+        }
+        StudioCommand::ManageTemplates => {
+            Phase2Outcome::Overlay(Box::new(templates::TemplatesOverlay::new(state)))
+        }
+        StudioCommand::OpenSavedQuery(path) => match std::fs::read_to_string(&path) {
+            Ok(text) => Phase2Outcome::Editor(EditorRequest {
+                session: active_session(state),
+                sql: Some(text),
+                title: None,
+                run: false,
+                path: Some(path),
+            }),
+            Err(e) => {
+                state.add_message(path.display().to_string(), e.to_string(), true);
+                Phase2Outcome::Nothing
+            }
+        },
+        StudioCommand::OpenTableFiltered {
+            session,
+            node,
+            filter,
+        } => {
+            let Some(session) = state.find_session(session).filter(|s| s.is_open()) else {
+                state.notify_simple(NotificationSeverity::Warning, "Grid_SessionGone", None, &[]);
+                return Phase2Outcome::Nothing;
+            };
+            Phase2Outcome::Document(Box::new(
+                crate::documents::data_editor::DataEditorDocument::new(id, session, *node)
+                    .with_filter(filter, String::new()),
+            ))
+        }
+        StudioCommand::NewDashboard => Phase2Outcome::Document(Box::new(
+            crate::documents::dashboard::DashboardDocument::new(id, None),
+        )),
+        StudioCommand::NewMonitor => Phase2Outcome::Document(Box::new(
+            crate::documents::monitor::MonitorDocument::new(id, active_session(state)),
+        )),
+        StudioCommand::OpenDashboard(path) => {
+            match crate::documents::dashboard::DashboardDocument::open(id, path) {
+                Ok(doc) => Phase2Outcome::Document(Box::new(doc)),
+                Err(e) => {
+                    state.add_message(t_dashboard(), e, true);
+                    Phase2Outcome::Nothing
+                }
+            }
+        }
+        StudioCommand::OpenReports => {
+            let session = active_session(state);
+            Phase2Outcome::Document(Box::new(crate::documents::reports::ReportsDocument::new(
+                id, session,
+            )))
+        }
+        StudioCommand::OpenQueryStore => {
+            let session = active_session(state);
+            Phase2Outcome::Document(Box::new(
+                crate::documents::query_store::QueryStoreDocument::new(id, session),
+            ))
+        }
+        StudioCommand::DebugRoutine { session, node } => {
+            let Some(session) = state.find_session(session).filter(|s| s.is_open()) else {
+                state.notify_simple(NotificationSeverity::Warning, "Grid_SessionGone", None, &[]);
+                return Phase2Outcome::Nothing;
+            };
+            if let Err(key) = crate::documents::routine_debugger::availability(&session) {
+                state.notify_simple(NotificationSeverity::Information, key, None, &[]);
+                return Phase2Outcome::Nothing;
+            }
+            Phase2Outcome::Document(Box::new(
+                crate::documents::routine_debugger::RoutineDebuggerDocument::new(
+                    id, session, *node,
+                ),
+            ))
+        }
+    }
+}
+
+fn t_dashboard() -> String {
+    crate::i18n::t("Dashboard_Title")
+}

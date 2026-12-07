@@ -1,0 +1,15 @@
+[package]
+name = "gogosql-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "gogosql"
+path = "src/main.rs"
+
+[dependencies]
+gogosql-ui.workspace = true
+
+[features]
+demo = ["gogosql-ui/demo"]

@@ -1,0 +1,477 @@
+//! Scheduled jobs of the server: the job editor (create or change a job: name, enabled,
+//! schedule, the SQL it runs, a description) and the actions of the explorer's Jobs node
+//! (enable or disable, run now, delete). Every statement comes from the scheduler's
+//! [`JobFlavour`] strategy and is run through [`ApplySql`], which shows it first and asks for
+//! the acknowledgement a Production connection needs; a scheduler that cannot do something
+//! shows the action disabled with the reason.
+
+use super::apply_sql::ApplySql;
+use crate::commands::AppCommand;
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::overlays::{Overlay, OverlayResult};
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use egui::{RichText, Ui};
+use gogosql_abstractions::MetadataNode;
+use gogosql_data::Session;
+use gogosql_data::jobs::{FLAVOUR_ATTRIBUTE, IntervalUnit, Job, JobFlavour, JobSpec, Schedule};
+use std::sync::Arc;
+
+/// How the editor sets the schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleMode {
+    /// Leave the job's schedule as it is (changing a job only).
+    Keep,
+    /// No schedule: the job runs only when asked.
+    None,
+    /// Every n minutes, hours or days.
+    Every,
+    /// The scheduler's own schedule text.
+    Native,
+}
+
+impl ScheduleMode {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Keep => "Jobs_Schedule_Keep",
+            Self::None => "Jobs_Schedule_None",
+            Self::Every => "Jobs_Schedule_Every",
+            Self::Native => "Jobs_Schedule_Native",
+        }
+    }
+}
+
+/// The schedulers named by the explorer's Jobs folder.
+pub fn folder_flavours(folder: &MetadataNode) -> Vec<JobFlavour> {
+    let tokens: Vec<String> = folder
+        .attributes
+        .get(FLAVOUR_ATTRIBUTE)
+        .map(|s| s.split(',').map(str::to_string).collect())
+        .unwrap_or_default();
+    gogosql_data::jobs::flavours_from(&tokens)
+}
+
+pub struct JobEditor {
+    session: Arc<Session>,
+    flavours: Vec<JobFlavour>,
+    flavour: JobFlavour,
+    /// The job being changed; `None` when creating one.
+    original: Option<Job>,
+    name: String,
+    enabled: bool,
+    description: String,
+    body: String,
+    mode: ScheduleMode,
+    every: u32,
+    unit: IntervalUnit,
+    native: String,
+}
+
+impl JobEditor {
+    /// A new job on one of the schedulers the server has (the first is preselected).
+    pub fn create(session: Arc<Session>, flavours: Vec<JobFlavour>) -> Option<Self> {
+        let flavour = *flavours.first()?;
+        Some(Self {
+            session,
+            flavours,
+            flavour,
+            original: None,
+            name: "new_job".into(),
+            enabled: true,
+            description: String::new(),
+            body: String::new(),
+            mode: ScheduleMode::Every,
+            every: 1,
+            unit: IntervalUnit::Day,
+            native: String::new(),
+        })
+    }
+
+    /// Changes a job listed under the Jobs folder.
+    pub fn edit(session: Arc<Session>, flavour: JobFlavour, job: Job) -> Self {
+        Self {
+            session,
+            flavours: vec![flavour],
+            flavour,
+            name: job.name.clone(),
+            enabled: job.enabled,
+            description: job.description.trim().to_string(),
+            body: job.body.trim().to_string(),
+            mode: ScheduleMode::Keep,
+            every: 1,
+            unit: IntervalUnit::Day,
+            native: job.schedule.trim().to_string(),
+            original: Some(job),
+        }
+    }
+
+    /// The schedule choices the scheduler accepts.
+    fn modes(&self) -> Vec<ScheduleMode> {
+        let mut out = Vec::new();
+        if self.original.is_some() {
+            out.push(ScheduleMode::Keep);
+        }
+        if self.flavour.supports_unscheduled() {
+            out.push(ScheduleMode::None);
+        }
+        out.push(ScheduleMode::Every);
+        if self.flavour.supports_native() {
+            out.push(ScheduleMode::Native);
+        }
+        out
+    }
+
+    pub fn spec(&self) -> JobSpec {
+        JobSpec {
+            name: self.name.trim().to_string(),
+            enabled: self.enabled,
+            schedule: match self.mode {
+                ScheduleMode::Keep | ScheduleMode::None => None,
+                ScheduleMode::Every => Some(Schedule::Every(self.every, self.unit)),
+                ScheduleMode::Native => Some(Schedule::Native(self.native.clone())),
+            },
+            body: self.body.clone(),
+            description: self.description.clone(),
+        }
+    }
+
+    /// The statements to run, or the localization key of what is wrong.
+    pub fn statements(&self) -> Result<Vec<String>, &'static str> {
+        let dialect = self.session.dialect();
+        let database = self
+            .session
+            .server_info()
+            .map(|i| i.database_name)
+            .unwrap_or_default();
+        let spec = self.spec();
+        match &self.original {
+            None if self.mode == ScheduleMode::None && !self.flavour.supports_unscheduled() => {
+                Err("Jobs_ScheduleRequired")
+            }
+            None => self.flavour.create(dialect.as_ref(), &spec, &database),
+            Some(job) => self
+                .flavour
+                .alter(dialect.as_ref(), &job.name, &spec, &database),
+        }
+    }
+}
+
+/// The preview-and-run dialog for a job's statements; read-only connections refuse them there.
+fn apply(session: &Arc<Session>, title: String, statements: Vec<String>, drop: bool) -> AppCommand {
+    let shown = statements.join(";\n\n");
+    let mut dialog =
+        ApplySql::new(session.clone(), title, shown.clone()).statements(shown, statements);
+    if drop {
+        dialog = dialog.destructive();
+    }
+    dialog.boxed()
+}
+
+/// The entries of a job's context menu: edit, enable or disable, run now, delete.
+pub fn job_menu(
+    ui: &mut Ui,
+    session: &Arc<Session>,
+    node: &MetadataNode,
+    out: &mut Vec<AppCommand>,
+) {
+    let Some((flavour, job)) = gogosql_data::session::job_of(node) else {
+        return;
+    };
+    let d = session.dialect();
+    let read_only = session.descriptor().is_read_only;
+    let entry = |ui: &mut Ui, icon: &str, key: &str, reason: Option<String>| {
+        let response = ui.add_enabled(
+            reason.is_none() && !read_only,
+            egui::Button::new(format!("{icon}  {}", t(key))),
+        );
+        let response = match (&reason, read_only) {
+            (Some(r), _) => response.on_disabled_hover_text(r),
+            (None, true) => response.on_disabled_hover_text(t("Admin_ReadOnlyBlocked")),
+            _ => response,
+        };
+        let clicked = response.clicked();
+        if clicked {
+            ui.close();
+        }
+        clicked
+    };
+    if entry(ui, icons::EDIT, "Jobs_Edit", None) {
+        out.push(AppCommand::ShowOverlay(Box::new(JobEditor::edit(
+            session.clone(),
+            flavour,
+            job.clone(),
+        ))));
+    }
+    let (key, on) = if job.enabled {
+        ("Jobs_Disable", false)
+    } else {
+        ("Jobs_Enable", true)
+    };
+    if entry(ui, icons::SETTINGS, key, None) {
+        out.push(apply(
+            session,
+            t(key),
+            vec![flavour.set_enabled(d.as_ref(), &job.name, on)],
+            false,
+        ));
+    }
+    let run = flavour.run_now(&job);
+    if entry(
+        ui,
+        icons::PLAY,
+        "Jobs_RunNow",
+        run.as_ref().err().map(|k| t(k)),
+    ) && let Ok(sql) = run
+    {
+        out.push(apply(
+            session,
+            tf("Jobs_RunTitle", &[&job.name]),
+            vec![sql],
+            false,
+        ));
+    }
+    if entry(ui, icons::DELETE, "Jobs_Delete", None) {
+        out.push(apply(
+            session,
+            tf("Jobs_DeleteTitle", &[&job.name]),
+            vec![flavour.drop(d.as_ref(), &job.name)],
+            true,
+        ));
+    }
+}
+
+/// The entry of the Jobs folder's context menu: a new job.
+pub fn folder_menu(
+    ui: &mut Ui,
+    session: &Arc<Session>,
+    node: &MetadataNode,
+    out: &mut Vec<AppCommand>,
+) {
+    let read_only = session.descriptor().is_read_only;
+    let response = ui.add_enabled(
+        !read_only,
+        egui::Button::new(format!("{}  {}", icons::JOB, t("Jobs_New"))),
+    );
+    let response = response.on_disabled_hover_text(t("Admin_ReadOnlyBlocked"));
+    if response.clicked() {
+        ui.close();
+        if let Some(editor) = JobEditor::create(session.clone(), folder_flavours(node)) {
+            out.push(AppCommand::ShowOverlay(Box::new(editor)));
+        }
+    }
+}
+
+impl Overlay for JobEditor {
+    fn width(&self) -> f32 {
+        680.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        let mut result = OverlayResult::Keep;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icons::JOB).size(22.0).color(p.accent));
+            ui.label(
+                RichText::new(if self.original.is_some() {
+                    t("Jobs_EditTitle")
+                } else {
+                    t("Jobs_NewTitle")
+                })
+                .size(18.0)
+                .family(theme::semibold_family()),
+            );
+        });
+        ui.label(
+            RichText::new(crate::workspace::connection_name(self.session.descriptor()))
+                .color(p.muted),
+        );
+        ui.add_space(8.0);
+        egui::Grid::new("job_form")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(t("Jobs_Scheduler"));
+                if self.original.is_none() && self.flavours.len() > 1 {
+                    let flavours = self.flavours.clone();
+                    if widgets::combo(
+                        ui,
+                        "job_flavour",
+                        &t("Jobs_Scheduler"),
+                        &mut self.flavour,
+                        &flavours,
+                        220.0,
+                        |f| t(f.label_key()),
+                    ) && !self.modes().contains(&self.mode)
+                    {
+                        self.mode = ScheduleMode::Every;
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(t(self.flavour.label_key())).family(theme::semibold_family()),
+                    );
+                }
+                ui.end_row();
+
+                ui.label(t("Jobs_Name"));
+                let r = ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(300.0));
+                r.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::TextInput, true, t("Jobs_Name"))
+                });
+                ui.end_row();
+
+                ui.label("");
+                ui.checkbox(&mut self.enabled, t("Jobs_Enabled"));
+                ui.end_row();
+
+                ui.label(t("Jobs_Schedule"));
+                ui.horizontal(|ui| {
+                    let modes = self.modes();
+                    widgets::combo(
+                        ui,
+                        "job_schedule_mode",
+                        &t("Jobs_Schedule"),
+                        &mut self.mode,
+                        &modes,
+                        180.0,
+                        |m| t(m.key()),
+                    );
+                    match self.mode {
+                        ScheduleMode::Every => {
+                            let r = ui.add(egui::DragValue::new(&mut self.every).range(1..=59));
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::SpinButton,
+                                    true,
+                                    t("Jobs_Interval"),
+                                )
+                            });
+                            widgets::combo(
+                                ui,
+                                "job_schedule_unit",
+                                &t("Jobs_Unit"),
+                                &mut self.unit,
+                                &IntervalUnit::ALL,
+                                110.0,
+                                |u| t(u.label_key()),
+                            );
+                        }
+                        ScheduleMode::Native => {
+                            let r = ui.add(
+                                egui::TextEdit::singleline(&mut self.native)
+                                    .hint_text(t(match self.flavour {
+                                        JobFlavour::PgCron => "Jobs_NativeHint_Cron",
+                                        JobFlavour::MySqlEvents => "Jobs_NativeHint_Events",
+                                        _ => "Jobs_NativeHint_Scheduler",
+                                    }))
+                                    .desired_width(260.0),
+                            );
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::TextInput,
+                                    true,
+                                    t("Jobs_Schedule"),
+                                )
+                            });
+                        }
+                        ScheduleMode::Keep => {
+                            if let Some(job) = &self.original {
+                                ui.label(RichText::new(job.schedule.trim()).color(p.muted));
+                            }
+                        }
+                        ScheduleMode::None => {}
+                    }
+                });
+                ui.end_row();
+
+                if self.flavour.supports_description() {
+                    ui.label(t("Jobs_Description"));
+                    let r = ui.add(
+                        egui::TextEdit::singleline(&mut self.description).desired_width(420.0),
+                    );
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::TextInput,
+                            true,
+                            t("Jobs_Description"),
+                        )
+                    });
+                    ui.end_row();
+                }
+            });
+        ui.add_space(6.0);
+        ui.label(RichText::new(t("Jobs_Body")).color(p.muted));
+        let r = ui.add(
+            egui::TextEdit::multiline(&mut self.body)
+                .code_editor()
+                .desired_rows(6)
+                .desired_width(f32::INFINITY),
+        );
+        r.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, true, t("Jobs_Body"))
+        });
+        ui.add_space(6.0);
+        let statements = self.statements();
+        ui.label(RichText::new(t("Admin_Preview")).color(p.muted));
+        match &statements {
+            Ok(list) => {
+                let mut shown = list.join(";\n\n");
+                egui::ScrollArea::vertical()
+                    .id_salt("job_preview")
+                    .max_height(160.0)
+                    .show(ui, |ui| {
+                        let r = ui.add(
+                            egui::TextEdit::multiline(&mut shown)
+                                .code_editor()
+                                .interactive(false)
+                                .desired_width(f32::INFINITY),
+                        );
+                        r.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::MultilineTextInput,
+                                false,
+                                t("Admin_Preview"),
+                            )
+                        });
+                    });
+            }
+            Err(key) => {
+                ui.label(RichText::new(t(key)).color(p.warning));
+            }
+        }
+        ui.add_space(10.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let read_only = self.session.descriptor().is_read_only;
+                let response = ui.add(
+                    AccentButton::new(t("Jobs_Apply"))
+                        .icon(icons::PLAY)
+                        .enabled(statements.is_ok() && !read_only),
+                );
+                let response = if read_only {
+                    response.on_disabled_hover_text(t("Admin_ReadOnlyBlocked"))
+                } else {
+                    response
+                };
+                if response.clicked()
+                    && let Ok(list) = statements
+                {
+                    let title = if self.original.is_some() {
+                        t("Jobs_EditTitle")
+                    } else {
+                        t("Jobs_NewTitle")
+                    };
+                    state.send(apply(&self.session, title, list, false));
+                    result = OverlayResult::Close;
+                }
+                if ui.button(t("Common_Cancel")).clicked() {
+                    result = OverlayResult::Close;
+                }
+            },
+        );
+        result
+    }
+}

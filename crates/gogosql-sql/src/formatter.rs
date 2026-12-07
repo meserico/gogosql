@@ -1,0 +1,389 @@
+//! SQL formatter.
+//!
+//! Lays a statement out one clause per line. It works on the tokenizer's output and only ever
+//! replaces whitespace: literals, comments, quoted identifiers and the case of anything that is
+//! not a keyword are written back exactly as the user typed them.
+
+use crate::Dialect;
+use crate::tokenizer::{Token, TokenKind, tokenize};
+
+const LINE_BREAK_BEFORE: &[&str] = &[
+    "SELECT",
+    "FROM",
+    "WHERE",
+    "GROUP",
+    "HAVING",
+    "ORDER",
+    "LIMIT",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "SET",
+    "VALUES",
+    "RETURNING",
+    "FETCH",
+    "JOIN",
+    "INNER",
+    "LEFT",
+    "RIGHT",
+    "FULL",
+    "CROSS",
+    "OUTER",
+];
+
+const INDENTED_BREAK_BEFORE: &[&str] = &["AND", "OR", "ON"];
+
+/// How keywords are written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeywordCase {
+    #[default]
+    Upper,
+    Lower,
+    /// As the user typed them.
+    Preserve,
+}
+
+/// Where the commas of a top-level list go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CommaStyle {
+    /// `a, b, c` on one line.
+    #[default]
+    Inline,
+    /// One item per line, comma at the end of the line.
+    Trailing,
+    /// One item per line, comma at the start of the next line.
+    Leading,
+}
+
+/// What the formatter can be told: keyword case, indent width and where
+/// list commas go.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FormatOptions {
+    pub keyword_case: KeywordCase,
+    pub indent: usize,
+    pub commas: CommaStyle,
+}
+
+impl Default for FormatOptions {
+    fn default() -> Self {
+        Self {
+            keyword_case: KeywordCase::Upper,
+            indent: 4,
+            commas: CommaStyle::Inline,
+        }
+    }
+}
+
+pub fn format(sql: &str, dialect: &dyn Dialect) -> String {
+    format_with(sql, dialect, &FormatOptions::default())
+}
+
+/// [`format`] with the user's options.
+pub fn format_with(sql: &str, dialect: &dyn Dialect, options: &FormatOptions) -> String {
+    let indent = options.indent.clamp(1, 12);
+    let keywords = dialect.keywords();
+    let is_keyword = |word: &str| keywords.iter().any(|k| k.eq_ignore_ascii_case(word));
+
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut depth = 0usize;
+    let mut at_line_start = true;
+    let mut previous_was_break = false;
+
+    // Whether the original had whitespace before the current token, and what came before it.
+    // Two tokens the user wrote side by side stay side by side where a space would change the
+    // meaning: a function and its bracket (MySQL rejects COUNT (*)), and the parts of a qualified
+    // name ("s"."t").
+    let mut had_space = false;
+    let mut previous: Option<Token<'_>> = None;
+
+    let tokens = tokenize(sql, Some(dialect.splitter_options()));
+    for (position, token) in tokens.iter().cloned().enumerate() {
+        if token.kind == TokenKind::Whitespace {
+            // Whitespace is the only thing the formatter is free to replace, so it is dropped
+            // here and put back where the layout calls for it.
+            had_space = true;
+            continue;
+        }
+
+        let glued = !had_space
+            && previous.as_ref().is_some_and(|before| {
+                token.text == "."
+                    || before.text == "."
+                    || (token.text == "("
+                        && matches!(before.kind, TokenKind::Word | TokenKind::QuotedIdentifier))
+            });
+
+        previous = Some(token.clone());
+        had_space = false;
+
+        if glued && token.kind != TokenKind::Comment {
+            out.push_str(token.text);
+            at_line_start = false;
+            previous_was_break = false;
+            if token.text == "(" {
+                depth += 1;
+            }
+            continue;
+        }
+
+        match (token.kind, token.text) {
+            (TokenKind::Comment, text) => {
+                append_break(&mut out, &mut at_line_start, depth, true, indent);
+                out.push_str(text);
+                // A line comment swallows whatever follows it on the line, so the newline that
+                // ends it is not the formatter's to remove.
+                if !text.starts_with("/*") {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+            }
+            (TokenKind::Word, text) => {
+                let keyword = is_keyword(text);
+                let upper = text.to_uppercase();
+                // LEFT(x, 3) and RIGHT(x, 3) are functions, not joins: a word followed by its
+                // bracket is a call and never starts a clause.
+                let is_call = tokens[position + 1..]
+                    .iter()
+                    .find(|t| t.kind != TokenKind::Whitespace)
+                    .is_some_and(|t| t.text == "(");
+                let breaks = keyword
+                    && !(is_call && matches!(upper.as_str(), "LEFT" | "RIGHT"))
+                    && LINE_BREAK_BEFORE.contains(&upper.as_str());
+
+                if breaks && depth == 0 {
+                    append_break(
+                        &mut out,
+                        &mut at_line_start,
+                        depth,
+                        !previous_was_break,
+                        indent,
+                    );
+                } else if keyword && INDENTED_BREAK_BEFORE.contains(&upper.as_str()) {
+                    append_break(&mut out, &mut at_line_start, depth + 1, true, indent);
+                } else {
+                    append_space(&mut out, &mut at_line_start);
+                }
+
+                // Only a keyword is rewritten. Anything else may be a name the engine treats as
+                // case-sensitive, and changing it would point the statement elsewhere.
+                let written = match (keyword, options.keyword_case) {
+                    (false, _) | (true, KeywordCase::Preserve) => text.to_string(),
+                    (true, KeywordCase::Upper) => upper.clone(),
+                    (true, KeywordCase::Lower) => text.to_lowercase(),
+                };
+                out.push_str(&written);
+                previous_was_break = breaks;
+            }
+            (TokenKind::Punctuation, "(") => {
+                append_space(&mut out, &mut at_line_start);
+                out.push('(');
+                depth += 1;
+                previous_was_break = false;
+            }
+            (TokenKind::Punctuation, ")") => {
+                out.push(')');
+                depth = depth.saturating_sub(1);
+                at_line_start = false;
+                previous_was_break = false;
+            }
+            (TokenKind::Punctuation, ",") if depth == 0 && options.commas != CommaStyle::Inline => {
+                if options.commas == CommaStyle::Trailing {
+                    out.push_str(",\n");
+                    out.push_str(&" ".repeat(indent));
+                } else {
+                    out.push('\n');
+                    out.push_str(&" ".repeat(indent.saturating_sub(2)));
+                    out.push_str(", ");
+                }
+                at_line_start = false;
+                previous_was_break = false;
+                continue;
+            }
+            (TokenKind::Punctuation, ",") => {
+                out.push(',');
+                at_line_start = false;
+                previous_was_break = false;
+            }
+            (TokenKind::Punctuation, ";") => {
+                out.push_str(";\n");
+                at_line_start = true;
+                depth = 0;
+                previous_was_break = false;
+            }
+            (_, text) => {
+                append_space(&mut out, &mut at_line_start);
+                out.push_str(text);
+                previous_was_break = false;
+            }
+        }
+    }
+
+    let mut result = out.trim_end().to_string();
+    if sql.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}
+
+fn append_space(out: &mut String, at_line_start: &mut bool) {
+    if *at_line_start {
+        *at_line_start = false;
+        return;
+    }
+    if out
+        .chars()
+        .next_back()
+        .is_some_and(|c| !matches!(c, ' ' | '\n' | '('))
+    {
+        out.push(' ');
+    }
+}
+
+fn append_break(
+    out: &mut String,
+    at_line_start: &mut bool,
+    depth: usize,
+    force: bool,
+    indent: usize,
+) {
+    if !*at_line_start && force && !out.is_empty() {
+        out.push('\n');
+        *at_line_start = true;
+    }
+    if *at_line_start {
+        out.push_str(&" ".repeat(depth * indent));
+        *at_line_start = false;
+    } else {
+        append_space(out, at_line_start);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestDialect;
+
+    fn fmt(sql: &str) -> String {
+        format(sql, &TestDialect::ansi())
+    }
+
+    #[test]
+    fn options_change_case_indent_and_commas() {
+        let options = FormatOptions {
+            keyword_case: KeywordCase::Lower,
+            indent: 2,
+            commas: CommaStyle::Leading,
+        };
+        let out = format_with("SELECT a, b FROM t", &TestDialect::ansi(), &options);
+        assert_eq!(out, "select a\n, b\nfrom t");
+        let options = FormatOptions {
+            commas: CommaStyle::Trailing,
+            ..Default::default()
+        };
+        let out = format_with("select a, b from t", &TestDialect::ansi(), &options);
+        assert_eq!(out, "SELECT a,\n    b\nFROM t");
+    }
+
+    #[test]
+    fn left_and_right_functions_do_not_start_a_clause() {
+        let out = fmt("select left(name, 3), right(name, 2) from t left join u on 1 = 1");
+        assert!(
+            out.starts_with("SELECT LEFT(name, 3), RIGHT(name, 2)\nFROM t\nLEFT JOIN"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn keywords_are_upper_cased_and_clauses_get_their_own_line() {
+        assert_eq!(
+            fmt("select id, name from people where id = 1 order by name"),
+            "SELECT id, name\nFROM people\nWHERE id = 1\nORDER BY name"
+        );
+    }
+
+    #[test]
+    fn literals_comments_and_quoted_names_are_left_exactly_as_they_were() {
+        assert!(fmt("select 'select from where' as t").contains("'select from where'"));
+        let quoted = fmt("select \"Order\" from \"MyTable\"");
+        assert!(quoted.contains("\"Order\"") && quoted.contains("\"MyTable\""));
+        assert!(fmt("SELECT * FROM people").contains("people"));
+        assert!(fmt("select /* select from where */ 1").contains("/* select from where */"));
+    }
+
+    #[test]
+    fn a_line_comment_keeps_the_newline_that_ends_it() {
+        let formatted = fmt("select 1 -- the answer\nfrom people");
+        assert!(formatted.contains("-- the answer\n"));
+        assert!(formatted.contains("FROM people"));
+    }
+
+    #[test]
+    fn conditions_are_indented_under_their_clause() {
+        let formatted = fmt("select * from people where a = 1 and b = 2 or c = 3");
+        assert!(formatted.contains("\n    AND b = 2"));
+        assert!(formatted.contains("\n    OR c = 3"));
+    }
+
+    #[test]
+    fn a_join_and_its_condition_are_readable_separately() {
+        let formatted = fmt("select * from a inner join b on a.id = b.id");
+        assert!(formatted.contains("\nINNER JOIN b"), "{formatted}");
+        assert!(formatted.contains("\n    ON a.id = b.id"), "{formatted}");
+    }
+
+    #[test]
+    fn a_clause_inside_parentheses_does_not_start_a_new_line() {
+        let formatted = fmt("select * from people where id in (select id from pets)");
+        assert!(formatted.contains("(SELECT id FROM pets)"), "{formatted}");
+    }
+
+    #[test]
+    fn each_statement_of_a_script_ends_its_own_line() {
+        assert_eq!(fmt("select 1; select 2;"), "SELECT 1;\nSELECT 2;");
+    }
+
+    #[test]
+    fn formatting_twice_changes_nothing_the_second_time() {
+        let once = fmt("select id, name from people where id = 1 and name like '%a%' order by id");
+        assert_eq!(fmt(&once), once);
+    }
+
+    #[test]
+    fn nothing_is_lost_from_the_statement() {
+        let formatted = fmt("select a,b from t where x='q''uote' and y like '%_%' -- note\n");
+        assert!(formatted.contains("'q''uote'"));
+        assert!(formatted.contains("'%_%'"));
+        assert!(formatted.contains("-- note"));
+        assert!(formatted.ends_with('\n'));
+        assert!(fmt("select 'oops").contains("'oops"));
+        assert_eq!(fmt(""), "");
+    }
+
+    #[test]
+    fn a_function_and_a_qualified_name_stay_glued() {
+        let formatted = fmt("select count(*) from \"s\".\"t\"");
+        assert!(formatted.contains("COUNT(*)"), "{formatted}");
+        assert!(formatted.contains("\"s\".\"t\""), "{formatted}");
+        // A space the user typed before a bracket is kept as a space.
+        assert!(fmt("select a from t where b in (1, 2)").contains("IN (1, 2)"));
+    }
+
+    #[test]
+    fn a_dialect_comment_rule_is_honoured() {
+        let formatted = format("select 1 # note\nfrom t", &TestDialect::mysql());
+        assert!(formatted.contains("# note\n"), "{formatted}");
+    }
+
+    #[test]
+    fn the_tokenizer_rebuilds_what_it_was_given() {
+        let sql = "select /*c*/ 'a''b', \"X\", [Y], `z` from t; -- end\n";
+        let rebuilt: String = crate::tokenizer::tokenize(sql, None)
+            .iter()
+            .map(|t| t.text)
+            .collect();
+        assert_eq!(rebuilt, sql);
+    }
+}

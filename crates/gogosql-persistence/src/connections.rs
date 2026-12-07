@@ -1,0 +1,505 @@
+//! Saved connections as a readable JSON file, with their secrets kept elsewhere (port of
+//! `JsonConnectionStore`).
+//!
+//! Which parameters are secret is not a guess: the provider declares each one's kind, and every
+//! parameter it marks as a password is stripped from the file and handed to the
+//! [`SecretStore`] instead. A provider that is not installed keeps its connections in the file
+//! untouched rather than having them silently dropped on the next save.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gogosql_abstractions::{
+    ConnectionDescriptor, ConnectionEnvironment, GgsError, GgsResult, ProviderId,
+};
+use parking_lot::Mutex;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::json::{set_aside, write_atomic};
+use crate::{PersistenceError, SecretStore, SettingsStore};
+
+/// Names the password-kind parameters of a provider (from its `ConnectionParameter` list); an
+/// empty list for a provider that is not installed.
+pub type SecretParameterResolver = Arc<dyn Fn(&ProviderId) -> Vec<String> + Send + Sync>;
+
+/// The file name, in the user data folder.
+pub const FILE_NAME: &str = "connections.json";
+
+pub struct ConnectionStore {
+    path: PathBuf,
+    gate: Mutex<()>,
+    secret_parameters: SecretParameterResolver,
+    secrets: Arc<dyn SecretStore>,
+    settings: Arc<SettingsStore>,
+}
+
+impl ConnectionStore {
+    pub fn new(
+        paths: &gogosql_core::AppPaths,
+        secret_parameters: SecretParameterResolver,
+        secrets: Arc<dyn SecretStore>,
+        settings: Arc<SettingsStore>,
+    ) -> Self {
+        Self {
+            path: paths.user_data_dir().join(FILE_NAME),
+            gate: Mutex::new(()),
+            secret_parameters,
+            secrets,
+            settings,
+        }
+    }
+
+    /// Where secrets go, as a localization key.
+    pub fn secret_location_key(&self) -> String {
+        self.secrets.location_key().to_owned()
+    }
+
+    /// Every saved connection, with its secrets restored from the secret store.
+    pub fn load(&self) -> GgsResult<Vec<ConnectionDescriptor>> {
+        // Read under the same lock as a save, so a load never meets the file half-way through
+        // being moved into place.
+        let stored = {
+            let _gate = self.gate.lock();
+            self.read_file()?
+        };
+        Ok(stored
+            .into_iter()
+            .map(|entry| self.restore_secrets(entry.into_descriptor()))
+            .collect())
+    }
+
+    /// Saves (adds or replaces) a connection.
+    ///
+    /// When the secret store refuses the password the connection is still saved and
+    /// [`PersistenceError::SecretNotStored`] says precisely what did not happen.
+    pub fn save(&self, descriptor: &ConnectionDescriptor) -> Result<(), PersistenceError> {
+        let secret_names = (self.secret_parameters)(&descriptor.provider_id);
+        let keep = self.settings.current().remember_passwords && self.secrets.is_available();
+        let mut secret_failure: Option<GgsError> = None;
+
+        for name in &secret_names {
+            let value = descriptor
+                .parameters
+                .get(name)
+                .map(String::as_str)
+                .unwrap_or("");
+            let key = secret_key(descriptor.id, name);
+            // The keychain can exist and still refuse — locked, denied, no keyring daemon. The
+            // connection itself is saved regardless: losing the whole entry over its password
+            // would be worse than asking for the password again next time.
+            let outcome = if keep && !value.is_empty() {
+                self.secrets.set(&key, value)
+            } else {
+                // Turning the preference off has to take the stored password with it, or it
+                // would stay in the keychain after the user asked for it not to be kept.
+                self.secrets.delete(&key)
+            };
+            if let Err(error) = outcome {
+                tracing::warn!(target: "gogosql_persistence", "The secret store refused the password of {}: {error}", descriptor.display_name);
+                secret_failure.get_or_insert(error);
+            }
+        }
+
+        {
+            let _gate = self.gate.lock();
+            let mut stored = self.read_file()?;
+            stored.retain(|entry| entry.id != descriptor.id);
+            stored.push(StoredConnection::from_descriptor(descriptor, &secret_names));
+            self.write_file(&stored)?;
+        }
+
+        match secret_failure {
+            // Said once the entry is safely written, so the caller can tell the user precisely
+            // what did not happen: the connection is there, its password is not.
+            Some(error) => Err(PersistenceError::SecretNotStored {
+                store_location_key: self.secrets.location_key().to_owned(),
+                reason: error.to_string(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Forgets a connection and its secrets.
+    pub fn delete(&self, id: uuid::Uuid) -> GgsResult<()> {
+        let removed = {
+            let _gate = self.gate.lock();
+            let mut stored = self.read_file()?;
+            let removed = stored.iter().find(|entry| entry.id == id).cloned();
+            stored.retain(|entry| entry.id != id);
+            self.write_file(&stored)?;
+            removed
+        };
+        // Forgetting a connection has to forget its password too; a secret nothing refers to
+        // would sit in the keychain with no way for the user to find it again.
+        for name in removed
+            .map(|entry| entry.secret_parameters)
+            .unwrap_or_default()
+        {
+            if let Err(error) = self.secrets.delete(&secret_key(id, &name)) {
+                // The connection is already gone; a keychain that refuses to drop the orphaned
+                // password is worth a log entry, not a failure of the forget itself.
+                tracing::warn!(target: "gogosql_persistence", "The secret store kept the password of a forgotten connection: {error}");
+            }
+        }
+        Ok(())
+    }
+
+    fn restore_secrets(&self, mut descriptor: ConnectionDescriptor) -> ConnectionDescriptor {
+        for name in (self.secret_parameters)(&descriptor.provider_id) {
+            match self.secrets.get(&secret_key(descriptor.id, &name)) {
+                Ok(Some(secret)) if !secret.is_empty() => {
+                    descriptor.parameters.insert(name, secret);
+                }
+                Ok(_) => {}
+                // A store that cannot answer now means the password is asked for again, not
+                // that the connection list fails to load.
+                Err(error) => {
+                    tracing::warn!(target: "gogosql_persistence", "A saved password could not be read: {error}")
+                }
+            }
+        }
+        descriptor
+    }
+
+    fn read_file(&self) -> GgsResult<Vec<StoredConnection>> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            // One that cannot be opened right now — a sharing violation, an antivirus or a sync
+            // client holding it — is fine and is left alone: the error goes to the caller, and a
+            // save does not write over it.
+            Err(error) => return Err(error.into()),
+        };
+        match serde_json::from_slice::<Option<Vec<StoredConnection>>>(strip_bom(&bytes)) {
+            Ok(list) => Ok(list.unwrap_or_default()),
+            Err(error) => {
+                // A damaged file must not stop the application from starting, but it must not
+                // vanish either: it is moved aside before anything is written over it.
+                tracing::error!(target: "gogosql_persistence", "The saved connections in {} could not be read: {error}", self.path.display());
+                set_aside(&self.path);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    fn write_file(&self, connections: &[StoredConnection]) -> GgsResult<()> {
+        let bytes =
+            serde_json::to_vec_pretty(connections).map_err(|e| GgsError::other(e.to_string()))?;
+        write_atomic(&self.path, &bytes)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn secret_key(id: uuid::Uuid, parameter: &str) -> String {
+    format!("connection/{}/{parameter}", id.simple())
+}
+
+/// One connection as it appears in the file: PascalCase names and the environment as a number,
+/// exactly as earlier versions wrote it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StoredConnection {
+    #[serde(default)]
+    id: uuid::Uuid,
+    #[serde(default)]
+    display_name: String,
+    #[serde(default)]
+    provider_id: String,
+    #[serde(default)]
+    parameters: BTreeMap<String, String>,
+    #[serde(
+        default,
+        serialize_with = "write_environment",
+        deserialize_with = "read_environment"
+    )]
+    environment: ConnectionEnvironment,
+    #[serde(default)]
+    is_read_only: bool,
+    /// The parameters whose values live in the secret store, not in this file.
+    #[serde(default)]
+    secret_parameters: Vec<String>,
+}
+
+impl StoredConnection {
+    fn from_descriptor(descriptor: &ConnectionDescriptor, secret_names: &[String]) -> Self {
+        Self {
+            id: descriptor.id,
+            display_name: descriptor.display_name.clone(),
+            provider_id: descriptor.provider_id.0.clone(),
+            parameters: descriptor
+                .parameters
+                .iter()
+                .filter(|(name, _)| !secret_names.contains(name))
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            environment: descriptor.environment,
+            is_read_only: descriptor.is_read_only,
+            secret_parameters: secret_names.to_vec(),
+        }
+    }
+
+    fn into_descriptor(self) -> ConnectionDescriptor {
+        ConnectionDescriptor {
+            id: self.id,
+            display_name: self.display_name,
+            provider_id: ProviderId(self.provider_id),
+            parameters: self.parameters,
+            environment: self.environment,
+            is_read_only: self.is_read_only,
+        }
+    }
+}
+
+fn write_environment<S: Serializer>(
+    environment: &ConnectionEnvironment,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u8(match environment {
+        ConnectionEnvironment::Development => 0,
+        ConnectionEnvironment::Staging => 1,
+        ConnectionEnvironment::Production => 2,
+    })
+}
+
+fn read_environment<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ConnectionEnvironment, D::Error> {
+    // Accept the number earlier versions wrote and, leniently, the name.
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(match &value {
+        serde_json::Value::Number(n) => match n.as_u64() {
+            Some(1) => ConnectionEnvironment::Staging,
+            Some(2) => ConnectionEnvironment::Production,
+            _ => ConnectionEnvironment::Development,
+        },
+        serde_json::Value::String(s) if s.eq_ignore_ascii_case("staging") => {
+            ConnectionEnvironment::Staging
+        }
+        serde_json::Value::String(s) if s.eq_ignore_ascii_case("production") => {
+            ConnectionEnvironment::Production
+        }
+        _ => ConnectionEnvironment::Development,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MemorySecretStore;
+    use gogosql_core::AppPaths;
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        paths: AppPaths,
+        secrets: Arc<MemorySecretStore>,
+        settings: Arc<SettingsStore>,
+    }
+
+    fn fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::with_user_data_dir(dir.path().join("GoGoSql"));
+        Fixture {
+            settings: Arc::new(SettingsStore::new(&paths)),
+            secrets: Arc::new(MemorySecretStore::new("Secrets_Test")),
+            paths,
+            _dir: dir,
+        }
+    }
+
+    fn postgres_secrets() -> SecretParameterResolver {
+        Arc::new(|provider: &ProviderId| {
+            if provider == &ProviderId::new("postgresql") {
+                vec!["Password".to_owned()]
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    fn store(f: &Fixture, secrets: Arc<dyn SecretStore>) -> ConnectionStore {
+        ConnectionStore::new(&f.paths, postgres_secrets(), secrets, f.settings.clone())
+    }
+
+    fn descriptor() -> ConnectionDescriptor {
+        ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "staging".into(),
+            provider_id: ProviderId::new("postgresql"),
+            parameters: [
+                ("Host", "db.example"),
+                ("Database", "app"),
+                ("Username", "app"),
+                ("Password", "hunter2"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect(),
+            environment: ConnectionEnvironment::Production,
+            is_read_only: true,
+        }
+    }
+
+    fn file(f: &Fixture) -> PathBuf {
+        f.paths.user_data_dir().join(FILE_NAME)
+    }
+
+    #[test]
+    fn a_saved_connection_comes_back() {
+        let f = fixture();
+        let store = store(&f, f.secrets.clone());
+        let d = descriptor();
+        store.save(&d).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0], d);
+    }
+
+    #[test]
+    fn the_password_is_never_in_the_file() {
+        let f = fixture();
+        store(&f, f.secrets.clone()).save(&descriptor()).unwrap();
+        let text = std::fs::read_to_string(file(&f)).unwrap();
+        assert!(!text.contains("hunter2"));
+        assert!(text.contains("db.example"));
+        assert!(text.contains("\"Environment\": 2"));
+        assert!(text.contains("\"SecretParameters\""));
+    }
+
+    #[test]
+    fn the_password_comes_back_from_the_secret_store() {
+        let f = fixture();
+        let store = store(&f, f.secrets.clone());
+        store.save(&descriptor()).unwrap();
+        assert_eq!(store.load().unwrap()[0].parameters["Password"], "hunter2");
+    }
+
+    #[test]
+    fn saving_twice_replaces_rather_than_duplicates() {
+        let f = fixture();
+        let store = store(&f, f.secrets.clone());
+        let mut d = descriptor();
+        store.save(&d).unwrap();
+        d.display_name = "renamed".into();
+        store.save(&d).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].display_name, "renamed");
+    }
+
+    #[test]
+    fn forgetting_a_connection_forgets_its_password_too() {
+        let f = fixture();
+        let store = store(&f, f.secrets.clone());
+        let d = descriptor();
+        store.save(&d).unwrap();
+        store.delete(d.id).unwrap();
+        assert!(store.load().unwrap().is_empty());
+        assert!(f.secrets.keys().is_empty());
+    }
+
+    #[test]
+    fn turning_off_remember_passwords_removes_the_one_already_stored() {
+        let f = fixture();
+        let store = store(&f, f.secrets.clone());
+        let d = descriptor();
+        store.save(&d).unwrap();
+        assert!(!f.secrets.keys().is_empty());
+        let mut settings = f.settings.current();
+        settings.remember_passwords = false;
+        f.settings.save(settings).unwrap();
+        store.save(&d).unwrap();
+        assert!(f.secrets.keys().is_empty());
+        assert!(!store.load().unwrap()[0].parameters.contains_key("Password"));
+    }
+
+    #[test]
+    fn nothing_is_stored_when_the_platform_has_nowhere_to_keep_it() {
+        let f = fixture();
+        let store = store(&f, Arc::new(crate::UnavailableSecretStore));
+        store.save(&descriptor()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded[0].display_name, "staging");
+        assert!(!loaded[0].parameters.contains_key("Password"));
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_aside_rather_than_overwritten_by_the_next_save() {
+        let f = fixture();
+        f.paths.ensure_created().unwrap();
+        std::fs::write(file(&f), "{ this is not json").unwrap();
+        let store = store(&f, f.secrets.clone());
+        assert!(store.load().unwrap().is_empty());
+        store.save(&descriptor()).unwrap();
+        let aside: Vec<_> = std::fs::read_dir(f.paths.user_data_dir())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("connections.json.unreadable-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert_eq!(
+            std::fs::read_to_string(aside[0].path()).unwrap(),
+            "{ this is not json"
+        );
+        assert_eq!(store.load().unwrap().len(), 1);
+    }
+
+    struct Refusing;
+    impl SecretStore for Refusing {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn location_key(&self) -> &str {
+            "Secrets_Test"
+        }
+        fn get(&self, _: &str) -> GgsResult<Option<String>> {
+            Ok(None)
+        }
+        fn set(&self, _: &str, _: &str) -> GgsResult<()> {
+            Err(GgsError::other("The keychain is locked."))
+        }
+        fn delete(&self, _: &str) -> GgsResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_keychain_that_refuses_the_secret_still_lets_the_connection_be_saved() {
+        let f = fixture();
+        let store = store(&f, Arc::new(Refusing));
+        match store.save(&descriptor()) {
+            Err(PersistenceError::SecretNotStored {
+                store_location_key,
+                reason,
+            }) => {
+                assert_eq!(store_location_key, "Secrets_Test");
+                assert_eq!(reason, "The keychain is locked.");
+            }
+            other => panic!("expected SecretNotStored, got {other:?}"),
+        }
+        assert_eq!(store.load().unwrap()[0].display_name, "staging");
+    }
+
+    #[test]
+    fn a_file_written_by_0_1_loads() {
+        let f = fixture();
+        f.paths.ensure_created().unwrap();
+        let id = uuid::Uuid::new_v4();
+        let earlier_file = format!(
+            "\u{feff}[\n  {{\n    \"Id\": \"{id}\",\n    \"DisplayName\": \"prod\",\n    \"ProviderId\": \"sqlserver\",\n    \"Parameters\": {{ \"Server\": \"db\" }},\n    \"Environment\": 1,\n    \"IsReadOnly\": false,\n    \"SecretParameters\": []\n  }}\n]"
+        );
+        std::fs::write(file(&f), earlier_file).unwrap();
+        let loaded = store(&f, f.secrets.clone()).load().unwrap();
+        assert_eq!(loaded[0].id, id);
+        assert_eq!(loaded[0].environment, ConnectionEnvironment::Staging);
+        assert_eq!(loaded[0].parameters["Server"], "db");
+    }
+}

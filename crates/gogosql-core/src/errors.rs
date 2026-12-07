@@ -1,0 +1,277 @@
+//! The single funnel every failure passes through ([`ErrorReporter`] and
+//! [`FallbackExceptionTranslator`]).
+//!
+//! **Chain of Responsibility** (GoF): translators are consulted in ascending
+//! [`ExceptionTranslator::order`]; the first that recognises the error describes it, and the
+//! [`FallbackExceptionTranslator`] (order `i32::MAX`) is always the last link. When nobody
+//! answers, the caller's fallback key is used, so no failure reaches the user without a message.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gogosql_abstractions::{
+    CorrelationId, ErrorDetail, ErrorSeverity, ExceptionTranslator, GgsError, Notification,
+    NotificationSeverity,
+};
+use parking_lot::RwLock;
+
+use crate::NotificationService;
+
+/// Last link of the chain: maps the common framework failures to actionable messages so the user
+/// never sees a bare technical message for them.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct FallbackExceptionTranslator;
+
+impl ExceptionTranslator for FallbackExceptionTranslator {
+    fn order(&self) -> i32 {
+        i32::MAX
+    }
+
+    fn try_translate(&self, error: &GgsError, correlation: CorrelationId) -> Option<ErrorDetail> {
+        // Timeouts, denied access, I/O failures and exhausted memory get their own descriptions.
+        // I/O errors arrive as text, so the kind is read back from the message `std::io::Error` produces.
+        let GgsError::Io(message) = error else {
+            return None;
+        };
+        let lower = message.to_lowercase();
+        let (key, code, severity) = if lower.contains("timed out") || lower.contains("timeout") {
+            (
+                "Error_OperationTimedOut",
+                "GGS-GEN-0001",
+                ErrorSeverity::Error,
+            )
+        } else if lower.contains("denied") || lower.contains("permission") {
+            ("Error_AccessDenied", "GGS-GEN-0002", ErrorSeverity::Error)
+        } else if lower.contains("out of memory") {
+            ("Error_OutOfMemory", "GGS-GEN-0004", ErrorSeverity::Fatal)
+        } else {
+            ("Error_IoFailure", "GGS-GEN-0003", ErrorSeverity::Error)
+        };
+        let mut detail = ErrorDetail::new(key)
+            .code(code)
+            .severity(severity)
+            .technical(message.clone());
+        detail.correlation_id = correlation;
+        Some(detail)
+    }
+}
+
+/// Logs every failure and, above `Information`, raises a user-visible notification — which is
+/// what makes silent errors impossible by construction.
+pub struct ErrorReporter {
+    translators: RwLock<Vec<Arc<dyn ExceptionTranslator>>>,
+    notifications: Arc<NotificationService>,
+}
+
+impl ErrorReporter {
+    /// A reporter whose chain holds only the fallback translator.
+    pub fn new(notifications: Arc<NotificationService>) -> Self {
+        Self {
+            translators: RwLock::new(vec![Arc::new(FallbackExceptionTranslator)]),
+            notifications,
+        }
+    }
+
+    /// Adds a translator, keeping the chain sorted by ascending order.
+    pub fn add_translator(&self, translator: Box<dyn ExceptionTranslator>) {
+        let mut translators = self.translators.write();
+        translators.push(Arc::from(translator));
+        // Stable: translators of equal order keep the order they were added in.
+        translators.sort_by_key(|translator| translator.order());
+    }
+
+    /// Asks the chain only; `None` when no translator recognises the error.
+    pub fn try_translate(
+        &self,
+        error: &GgsError,
+        correlation: CorrelationId,
+    ) -> Option<ErrorDetail> {
+        if let GgsError::Detailed(detail) = error {
+            return Some((**detail).clone());
+        }
+        // Snapshot first: a translator that itself reports or adds a translator must not deadlock
+        // on the chain's lock.
+        let chain: Vec<Arc<dyn ExceptionTranslator>> = self.translators.read().clone();
+        chain
+            .iter()
+            .find_map(|translator| translator.try_translate(error, correlation))
+    }
+
+    /// Describes an error: an already-described failure as it is, else the first translator that
+    /// answers, else the fallback key with the technical message attached.
+    pub fn translate(
+        &self,
+        error: &GgsError,
+        fallback_key: &str,
+        correlation: CorrelationId,
+    ) -> ErrorDetail {
+        if let Some(detail) = self.try_translate(error, correlation) {
+            return detail;
+        }
+        let mut detail = ErrorDetail::new(fallback_key)
+            .severity(ErrorSeverity::Error)
+            .technical(error.to_string());
+        detail.correlation_id = correlation;
+        if let GgsError::Database {
+            sql_state,
+            engine_code,
+            ..
+        } = error
+        {
+            detail.sql_state = sql_state.clone();
+            detail.engine_error_code = engine_code.clone();
+        }
+        detail
+    }
+
+    /// Translates, logs and surfaces an error; returns the detail that was reported.
+    pub fn report(
+        &self,
+        error: &GgsError,
+        fallback_key: &str,
+        correlation: CorrelationId,
+    ) -> ErrorDetail {
+        let detail = self.translate(error, fallback_key, correlation);
+        self.report_detail(detail.clone());
+        detail
+    }
+
+    /// Logs and surfaces an already-built detail.
+    pub fn report_detail(&self, detail: ErrorDetail) {
+        log(&detail);
+        self.surface(detail);
+    }
+
+    fn surface(&self, detail: ErrorDetail) {
+        if detail.severity == ErrorSeverity::Information {
+            return;
+        }
+        let warning = detail.severity == ErrorSeverity::Warning;
+        self.notifications.notify(Notification {
+            title_key: if warning {
+                "Notification_Warning"
+            } else {
+                "Notification_Error"
+            }
+            .to_owned(),
+            title_arguments: Vec::new(),
+            message_key: Some(detail.message_key.clone()),
+            message_arguments: detail.message_arguments.clone(),
+            severity: if warning {
+                NotificationSeverity::Warning
+            } else {
+                NotificationSeverity::Error
+            },
+            auto_dismiss_after: warning.then(|| Duration::from_secs(8)),
+            correlation_id: detail.correlation_id,
+            error: Some(detail),
+        });
+    }
+}
+
+fn log(detail: &ErrorDetail) {
+    let correlation = detail.correlation_id.to_string();
+    let code = detail.code.as_deref().unwrap_or("GGS-0000");
+    let sql_state = detail.sql_state.as_deref().unwrap_or("-");
+    let engine = detail.engine_error_code.as_deref().unwrap_or("-");
+    let technical = detail.technical_message.as_deref().unwrap_or("");
+    let key = detail.message_key.as_str();
+    match detail.severity {
+        ErrorSeverity::Information => tracing::info!(
+            target: "gogosql_core::errors",
+            "[{correlation}] {code} {key} (sqlstate: {sql_state}, engine: {engine}) {technical}"
+        ),
+        ErrorSeverity::Warning => tracing::warn!(
+            target: "gogosql_core::errors",
+            "[{correlation}] {code} {key} (sqlstate: {sql_state}, engine: {engine}) {technical}"
+        ),
+        ErrorSeverity::Error => tracing::error!(
+            target: "gogosql_core::errors",
+            "[{correlation}] {code} {key} (sqlstate: {sql_state}, engine: {engine}) {technical}"
+        ),
+        ErrorSeverity::Fatal => tracing::error!(
+            target: "gogosql_core::errors",
+            fatal = true,
+            "[{correlation}] {code} {key} (sqlstate: {sql_state}, engine: {engine}) {technical}"
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Recognises(i32, &'static str);
+
+    impl ExceptionTranslator for Recognises {
+        fn order(&self) -> i32 {
+            self.0
+        }
+        fn try_translate(&self, error: &GgsError, _: CorrelationId) -> Option<ErrorDetail> {
+            matches!(error, GgsError::Database { .. }).then(|| ErrorDetail::new(self.1))
+        }
+    }
+
+    fn reporter() -> (ErrorReporter, Arc<NotificationService>) {
+        let notifications = Arc::new(NotificationService::new());
+        (ErrorReporter::new(notifications.clone()), notifications)
+    }
+
+    #[test]
+    fn the_lowest_order_translator_wins() {
+        let (reporter, _) = reporter();
+        reporter.add_translator(Box::new(Recognises(20, "Second")));
+        reporter.add_translator(Box::new(Recognises(10, "First")));
+        let detail = reporter.translate(&GgsError::database("x"), "Fallback", CorrelationId::new());
+        assert_eq!(detail.message_key, "First");
+    }
+
+    #[test]
+    fn an_unrecognised_error_takes_the_fallback_key() {
+        let (reporter, _) = reporter();
+        let correlation = CorrelationId::new();
+        let detail = reporter.translate(&GgsError::other("boom"), "Error_Unexpected", correlation);
+        assert_eq!(detail.message_key, "Error_Unexpected");
+        assert_eq!(detail.correlation_id, correlation);
+        assert_eq!(detail.technical_message.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn io_errors_are_described_by_the_fallback_translator() {
+        let (reporter, _) = reporter();
+        let error: GgsError = std::io::Error::from(std::io::ErrorKind::PermissionDenied).into();
+        let detail = reporter.translate(&error, "Fallback", CorrelationId::new());
+        assert_eq!(detail.code.as_deref(), Some("GGS-GEN-0002"));
+        let detail = reporter.translate(
+            &GgsError::Io("disk full".into()),
+            "Fallback",
+            CorrelationId::new(),
+        );
+        assert_eq!(detail.message_key, "Error_IoFailure");
+    }
+
+    #[test]
+    fn a_described_error_is_reported_as_it_is() {
+        let (reporter, notifications) = reporter();
+        let error = GgsError::detailed(ErrorDetail::new("Known").severity(ErrorSeverity::Warning));
+        reporter.report(&error, "Fallback", CorrelationId::new());
+        let history = notifications.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].notification.title_key, "Notification_Warning");
+        assert_eq!(
+            history[0].notification.message_key.as_deref(),
+            Some("Known")
+        );
+        assert_eq!(
+            history[0].notification.auto_dismiss_after,
+            Some(Duration::from_secs(8))
+        );
+    }
+
+    #[test]
+    fn information_is_logged_but_not_surfaced() {
+        let (reporter, notifications) = reporter();
+        reporter.report_detail(ErrorDetail::new("Info").severity(ErrorSeverity::Information));
+        assert!(notifications.history().is_empty());
+    }
+}

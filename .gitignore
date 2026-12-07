@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+.idea/
+.vscode/
+*.user
+*.suo
+.DS_Store
+artifacts/
+logs/
+TestResults/
+target/
+__pycache__/

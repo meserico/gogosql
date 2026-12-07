@@ -1,0 +1,210 @@
+//! **Facade** (GoF): [`AppState`] is the one object every view talks to. It holds the services
+//! (sessions, background tasks, notifications, error reporting, stores, settings) and the queue
+//! of [`AppCommand`]s, so a view needs nothing but `&mut AppState` to read what it shows and to
+//! ask for what it wants done.
+
+use crate::commands::AppCommand;
+use crate::stores::Stores;
+use crate::tasks::Pending;
+use gogosql_abstractions::{
+    BackgroundTaskDescriptor, CancellationToken, ConnectionDescriptor, CorrelationId, ErrorDetail,
+    GgsError, GgsResult, Notification, NotificationSeverity, TaskContext, UserSettings,
+};
+use gogosql_core::{AppPaths, BackgroundTaskService, ErrorReporter, EventBus, NotificationService};
+use gogosql_data::{ConnectionManager, ProviderRegistry, Session};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// One line of the Messages tool: what the engine said, or what the shell did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MessageEntry {
+    pub timestamp: chrono::DateTime<chrono::Local>,
+    pub source: String,
+    pub text: String,
+    pub is_error: bool,
+}
+
+/// The services and shared state of the running application.
+pub struct AppState {
+    pub ctx: egui::Context,
+    pub paths: AppPaths,
+    pub registry: Arc<ProviderRegistry>,
+    pub connections: Arc<ConnectionManager>,
+    pub notifications: Arc<NotificationService>,
+    pub reporter: Arc<ErrorReporter>,
+    pub tasks: Arc<BackgroundTaskService>,
+    pub events: Arc<EventBus>,
+    pub stores: Stores,
+    pub settings: UserSettings,
+    pub saved_connections: Vec<ConnectionDescriptor>,
+    pub messages: Vec<MessageEntry>,
+    /// The session the explorer shows; the database menu falls back to it.
+    pub explorer_session: Option<uuid::Uuid>,
+    /// The session of the document in front (the status bar and the database menu follow it).
+    pub active_session: Option<uuid::Uuid>,
+    /// Bumped whenever the set of open sessions changes, so views re-read it.
+    pub sessions_version: u64,
+    /// Bumped whenever query history gains an entry.
+    pub history_version: u64,
+    /// Connects the user walked away from; a session that opens anyway is closed by the shell.
+    pub abandoned_connects: Vec<Pending<Arc<Session>>>,
+    /// Saved connections (descriptor ids) the shell is opening right now.
+    pub connects_in_flight: std::collections::HashSet<uuid::Uuid>,
+    /// Sessions being closed in the background: no view may pick them again.
+    pub closing_sessions: std::collections::HashSet<uuid::Uuid>,
+    /// Imports, exports and scripts (one service, shared by the wizards and the history).
+    pub transfer: Arc<gogosql_transfer::TransferService>,
+    commands: Vec<AppCommand>,
+}
+
+impl AppState {
+    pub fn new(ctx: egui::Context, paths: AppPaths, stores: Stores) -> Self {
+        let notifications = Arc::new(NotificationService::new());
+        let reporter = Arc::new(ErrorReporter::new(notifications.clone()));
+        let tasks = Arc::new(BackgroundTaskService::new(
+            notifications.clone(),
+            reporter.clone(),
+        ));
+
+        // Every service change wakes the UI: work finishes on other threads, and an
+        // immediate-mode UI only notices on its next frame.
+        let waker = |ctx: &egui::Context| {
+            let ctx = ctx.clone();
+            Box::new(move || ctx.request_repaint()) as gogosql_core::Waker
+        };
+        notifications.set_waker(waker(&ctx));
+        tasks.set_waker(waker(&ctx));
+
+        let registry = gogosql_providers::registry();
+        let connections = Arc::new(ConnectionManager::new(registry.clone()));
+        let settings = stores.load_settings(&reporter);
+        if let Some(culture) = settings.culture.as_deref().filter(|c| !c.is_empty()) {
+            gogosql_localization::set_culture(culture);
+        }
+
+        Self {
+            ctx,
+            paths,
+            registry,
+            connections,
+            notifications,
+            reporter,
+            tasks,
+            events: Arc::new(EventBus::new()),
+            stores,
+            settings,
+            saved_connections: Vec::new(),
+            messages: Vec::new(),
+            explorer_session: None,
+            active_session: None,
+            sessions_version: 0,
+            history_version: 0,
+            abandoned_connects: Vec::new(),
+            connects_in_flight: Default::default(),
+            closing_sessions: Default::default(),
+            transfer: Arc::new(gogosql_transfer::TransferService::new(Arc::new(
+                gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
+            ))),
+            commands: Vec::new(),
+        }
+    }
+
+    /// Queues a command for the shell to dispatch at the end of the frame.
+    pub fn send(&mut self, command: AppCommand) {
+        self.commands.push(command);
+    }
+
+    /// Whether commands wait to be dispatched.
+    pub fn has_commands(&self) -> bool {
+        !self.commands.is_empty()
+    }
+
+    /// Takes every queued command.
+    pub fn take_commands(&mut self) -> Vec<AppCommand> {
+        std::mem::take(&mut self.commands)
+    }
+
+    /// Runs work on the background task service and returns a handle the view polls.
+    pub fn spawn<T: Send + 'static>(
+        &self,
+        descriptor: BackgroundTaskDescriptor,
+        work: impl FnOnce(&dyn TaskContext, &CancellationToken) -> GgsResult<T> + Send + 'static,
+    ) -> Pending<T> {
+        Pending::new(self.tasks.run(descriptor, work))
+    }
+
+    /// The open sessions, in the order they were opened.
+    pub fn sessions(&self) -> Vec<Arc<Session>> {
+        let mut sessions = self.connections.sessions();
+        sessions.retain(|s| !self.closing_sessions.contains(&s.id()));
+        sessions
+    }
+
+    pub fn find_session(&self, id: uuid::Uuid) -> Option<Arc<Session>> {
+        if self.closing_sessions.contains(&id) {
+            return None;
+        }
+        self.connections.find(id)
+    }
+
+    /// Whether a saved connection is open or being opened by the shell.
+    pub fn is_open_or_opening(&self, descriptor_id: uuid::Uuid) -> bool {
+        self.connects_in_flight.contains(&descriptor_id)
+            || self
+                .sessions()
+                .iter()
+                .any(|s| s.descriptor().id == descriptor_id)
+    }
+
+    /// Reports a failure: logged and surfaced.
+    pub fn report(&self, error: &GgsError, fallback_key: &str) -> ErrorDetail {
+        self.reporter
+            .report(error, fallback_key, CorrelationId::new())
+    }
+
+    /// Posts a notification (toast plus notification centre).
+    pub fn notify(&self, notification: Notification) {
+        self.notifications.notify(notification);
+    }
+
+    /// A short-lived notification with a title key and an optional message.
+    pub fn notify_simple(
+        &self,
+        severity: NotificationSeverity,
+        title_key: &str,
+        message_key: Option<&str>,
+        args: &[String],
+    ) {
+        let mut n = Notification::new(title_key, severity).dismiss_after(Duration::from_secs(6));
+        if let Some(key) = message_key {
+            n.message_key = Some(key.to_string());
+            n.message_arguments = args.to_vec();
+        }
+        self.notify(n);
+    }
+
+    /// Appends a line to the Messages tool.
+    pub fn add_message(
+        &mut self,
+        source: impl Into<String>,
+        text: impl Into<String>,
+        is_error: bool,
+    ) {
+        self.messages.push(MessageEntry {
+            timestamp: chrono::Local::now(),
+            source: source.into(),
+            text: text.into(),
+            is_error,
+        });
+        // A long session must not grow the log without bound.
+        if self.messages.len() > 2000 {
+            let excess = self.messages.len() - 2000;
+            self.messages.drain(..excess);
+        }
+    }
+
+    /// Saves the settings, reporting a failure.
+    pub fn save_settings(&self) {
+        self.stores.save_settings(&self.settings, &self.reporter);
+    }
+}

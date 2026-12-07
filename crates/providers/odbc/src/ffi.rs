@@ -1,0 +1,284 @@
+//! The two ODBC calls `odbc-api` does not wrap: `SQLStatistics` (a table's indexes) and the
+//! string fields of `SQLColAttribute` (where a result column comes from).
+//!
+//! **Adapter** (GoF): both are exposed as safe functions over the handles `odbc-api` already
+//! owns. The text encoding follows the one `odbc-api` is built with ([`text`]): UTF-16 entry
+//! points with unixODBC and Windows, narrow (UTF-8) ones with macOS's iODBC, whose wide
+//! characters are 32-bit.
+
+use crate::driver::map_error;
+use gogosql_abstractions::{GgsError, GgsResult};
+use odbc_api::handles::{Record, Statement, StatementImpl};
+use odbc_api::sys::{Desc, HStmt, Len, Pointer, SqlReturn};
+use odbc_api::{Connection, Cursor, CursorImpl};
+
+/// The one place that knows how ODBC text is encoded on this system: the character unit, the
+/// matching entry points and the conversions.
+pub(crate) mod text {
+    use odbc_api::sys::{Desc, HStmt, Len, Pointer, SqlReturn};
+
+    #[cfg(not(target_os = "macos"))]
+    pub type Unit = u16;
+    #[cfg(target_os = "macos")]
+    pub type Unit = u8;
+
+    // The symbols come from the driver manager `odbc-sys` already links (odbc32, odbc, iodbc).
+    unsafe extern "system" {
+        #[cfg_attr(not(target_os = "macos"), link_name = "SQLStatisticsW")]
+        #[cfg_attr(target_os = "macos", link_name = "SQLStatistics")]
+        pub fn sql_statistics(
+            statement: HStmt,
+            catalog: *const Unit,
+            catalog_length: i16,
+            schema: *const Unit,
+            schema_length: i16,
+            table: *const Unit,
+            table_length: i16,
+            unique: u16,
+            reserved: u16,
+        ) -> SqlReturn;
+    }
+
+    /// `SQLColAttribute` in this system's encoding.
+    ///
+    /// # Safety
+    /// As the ODBC function: a statement with an open result set and a buffer of `length` bytes.
+    pub unsafe fn col_attribute(
+        statement: HStmt,
+        column: u16,
+        field: Desc,
+        buffer: Pointer,
+        length: i16,
+        written: *mut i16,
+        numeric: *mut Len,
+    ) -> SqlReturn {
+        // SAFETY: forwarded unchanged; the caller upholds the contract.
+        unsafe {
+            #[cfg(not(target_os = "macos"))]
+            {
+                odbc_api::sys::SQLColAttributeW(
+                    statement, column, field, buffer, length, written, numeric,
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                odbc_api::sys::SQLColAttribute(
+                    statement, column, field, buffer, length, written, numeric,
+                )
+            }
+        }
+    }
+
+    pub fn encode(text: &str) -> Vec<Unit> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            text.encode_utf16().collect()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            text.as_bytes().to_vec()
+        }
+    }
+
+    pub fn decode(units: &[Unit]) -> String {
+        #[cfg(not(target_os = "macos"))]
+        {
+            String::from_utf16_lossy(units)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            String::from_utf8_lossy(units).into_owned()
+        }
+    }
+
+    /// Reads a text field in this system's encoding into `buffer`; `false` for NULL.
+    pub fn fetch(
+        row: &mut odbc_api::CursorRow<'_>,
+        column: u16,
+        buffer: &mut Vec<Unit>,
+    ) -> Result<bool, odbc_api::Error> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            row.get_wide_text(column, buffer)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            row.get_text(column, buffer)
+        }
+    }
+
+    /// Bytes in one character unit.
+    pub const UNIT_BYTES: usize = std::mem::size_of::<Unit>();
+}
+
+/// `SQL_INDEX_ALL`: unique and non-unique indexes.
+const SQL_INDEX_ALL: u16 = 1;
+/// `SQL_QUICK`: cardinality and pages only if readily available; they are not used.
+const SQL_QUICK: u16 = 0;
+/// `SQL_TABLE_STAT` in the TYPE column: the row describes the table, not an index.
+const SQL_TABLE_STAT: i16 = 0;
+
+/// One column of one index, as `SQLStatistics` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatisticsRow {
+    pub index_name: String,
+    pub is_unique: bool,
+    pub ordinal: i16,
+    pub column: String,
+    pub is_descending: bool,
+}
+
+fn succeeded(ret: SqlReturn) -> bool {
+    ret == SqlReturn::SUCCESS || ret == SqlReturn::SUCCESS_WITH_INFO
+}
+
+/// The driver's first diagnostic on `statement`, as the application's database error.
+fn statement_error(statement: &StatementImpl<'_>, function: &'static str) -> GgsError {
+    let mut record = Record::with_capacity(512);
+    if record.fill_from(statement, 1) {
+        return map_error(odbc_api::Error::Diagnostics { record, function });
+    }
+    GgsError::database(format!("{function} failed without a diagnostic."))
+}
+
+fn length(text: &[text::Unit]) -> i16 {
+    i16::try_from(text.len()).unwrap_or(i16::MAX)
+}
+
+/// The index columns of `table` (catalogue and schema as the driver names them; empty for
+/// none), in index and key order. Table statistics rows and unnamed rows are left out.
+pub fn statistics(
+    connection: &Connection<'_>,
+    catalog: &str,
+    schema: &str,
+    table: &str,
+) -> GgsResult<Vec<StatisticsRow>> {
+    let statement = connection.preallocate().map_err(map_error)?.into_handle();
+    let (catalog, schema, table) = (
+        text::encode(catalog),
+        text::encode(schema),
+        text::encode(table),
+    );
+    // SAFETY: the handle is a freshly allocated statement owned by `statement`; the buffers
+    // outlive the call and their lengths are given in characters, as SQLStatistics expects.
+    let ret = unsafe {
+        text::sql_statistics(
+            statement.as_sys(),
+            catalog.as_ptr(),
+            length(&catalog),
+            schema.as_ptr(),
+            length(&schema),
+            table.as_ptr(),
+            length(&table),
+            SQL_INDEX_ALL,
+            SQL_QUICK,
+        )
+    };
+    if !succeeded(ret) {
+        return Err(statement_error(&statement, "SQLStatistics"));
+    }
+    // SAFETY: the statement now has an open result set, which is what a cursor wraps.
+    let mut cursor = unsafe { CursorImpl::new(statement) };
+    let mut rows = Vec::new();
+    let mut buffer = Vec::new();
+    let mut field = |row: &mut odbc_api::CursorRow<'_>, column: u16| -> GgsResult<String> {
+        buffer.clear();
+        Ok(
+            if row.get_wide_text(column, &mut buffer).map_err(map_error)? {
+                String::from_utf16_lossy(&buffer)
+            } else {
+                String::new()
+            },
+        )
+    };
+    while let Some(mut row) = cursor.next_row().map_err(map_error)? {
+        let kind = field(&mut row, 7)?.trim().parse::<i16>().unwrap_or(-1);
+        let index_name = field(&mut row, 6)?;
+        let column = field(&mut row, 9)?;
+        if kind == SQL_TABLE_STAT || index_name.is_empty() || column.is_empty() {
+            continue;
+        }
+        let non_unique = field(&mut row, 4)?;
+        rows.push(StatisticsRow {
+            index_name,
+            is_unique: matches!(non_unique.trim(), "0" | "f" | "false" | "FALSE"),
+            ordinal: field(&mut row, 8)?.trim().parse().unwrap_or(0),
+            column,
+            is_descending: field(&mut row, 10)?.trim().eq_ignore_ascii_case("D"),
+        });
+    }
+    Ok(rows)
+}
+
+/// Where a result column comes from, as the driver describes it (empty where it does not).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnSourceAttributes {
+    pub catalog: String,
+    pub schema: String,
+    pub base_table: String,
+    pub base_column: String,
+    pub auto_increment: bool,
+}
+
+/// One string field of `SQLColAttribute`; empty where the driver has none or fails.
+fn string_attribute(statement: HStmt, column: u16, field: Desc) -> String {
+    let mut buffer: Vec<text::Unit> = vec![0; 256];
+    let mut written: i16 = 0;
+    for _ in 0..2 {
+        // SAFETY: `statement` has an open result set (the caller's cursor); the buffer length is
+        // given in bytes, as SQLColAttribute expects for character attributes.
+        let ret = unsafe {
+            text::col_attribute(
+                statement,
+                column,
+                field,
+                buffer.as_mut_ptr() as Pointer,
+                i16::try_from(buffer.len() * text::UNIT_BYTES).unwrap_or(i16::MAX),
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if !succeeded(ret) {
+            return String::new();
+        }
+        let chars = usize::try_from(written).unwrap_or(0) / text::UNIT_BYTES;
+        if chars < buffer.len() {
+            buffer.truncate(chars);
+            return text::decode(&buffer);
+        }
+        buffer.resize(chars + 1, 0);
+    }
+    String::new()
+}
+
+fn numeric_attribute(statement: HStmt, column: u16, field: Desc) -> Option<Len> {
+    let mut out: Len = 0;
+    // SAFETY: as in `string_attribute`; numeric fields are written to `out` only.
+    let ret = unsafe {
+        text::col_attribute(
+            statement,
+            column,
+            field,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut out,
+        )
+    };
+    succeeded(ret).then_some(out)
+}
+
+/// The source of each of the `count` columns of the cursor's current result set.
+pub fn column_sources(cursor: &mut impl Cursor, count: u16) -> Vec<ColumnSourceAttributes> {
+    let statement = cursor.as_stmt_ref().as_sys();
+    (1..=count)
+        .map(|column| ColumnSourceAttributes {
+            catalog: string_attribute(statement, column, Desc::CatalogName),
+            schema: string_attribute(statement, column, Desc::SchemaName),
+            base_table: string_attribute(statement, column, Desc::BaseTableName),
+            base_column: string_attribute(statement, column, Desc::BaseColumnName),
+            auto_increment: numeric_attribute(statement, column, Desc::AutoUniqueValue)
+                .is_some_and(|v| v != 0),
+        })
+        .collect()
+}

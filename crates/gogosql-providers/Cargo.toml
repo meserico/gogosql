@@ -1,0 +1,15 @@
+[package]
+name = "gogosql-providers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gogosql-data.workspace = true
+gogosql-provider-sqlite.workspace = true
+gogosql-provider-postgresql.workspace = true
+gogosql-provider-sqlserver.workspace = true
+gogosql-provider-mysql.workspace = true
+gogosql-provider-oracle.workspace = true
+gogosql-provider-duckdb.workspace = true
+gogosql-provider-odbc.workspace = true

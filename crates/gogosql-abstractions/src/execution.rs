@@ -1,0 +1,384 @@
+//! Statements, their outcomes, and grid edits.
+
+use crate::{ErrorDetail, Value, ValueKind};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+/// Options controlling one execution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExecutionOptions {
+    pub max_rows: usize,
+    /// Zero disables the timeout.
+    pub command_timeout_seconds: u32,
+    /// Stop at the first failing statement; otherwise record it and continue.
+    pub stop_on_error: bool,
+    /// In manual-commit mode, commit after every N statements that succeeded; zero
+    /// leaves the transaction to the user.
+    pub commit_every: usize,
+    /// Keep a server-side cursor open over a result cut at `max_rows`, so "Load more" reads the
+    /// next rows from it instead of running the statement again (where the engine has one).
+    pub keep_cursor: bool,
+}
+
+impl Default for ExecutionOptions {
+    fn default() -> Self {
+        Self {
+            max_rows: 10_000,
+            command_timeout_seconds: 60,
+            stop_on_error: true,
+            commit_every: 0,
+            keep_cursor: false,
+        }
+    }
+}
+
+/// The statements to run and how.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ExecutionRequest {
+    pub statements: Vec<StatementInfo>,
+    pub options: ExecutionOptions,
+}
+
+/// What a statement does, decided from its words, never from what the driver returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StatementKind {
+    #[default]
+    Other,
+    Query,
+    DataModification,
+    SchemaChange,
+    TransactionControl,
+}
+
+/// One statement extracted from an editor buffer, with offsets back into the original text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementInfo {
+    pub index: usize,
+    /// The statement text, trimmed, without its terminator.
+    pub text: String,
+    /// Byte offset of the trimmed statement in the original buffer.
+    pub start_offset: usize,
+    pub length: usize,
+    /// One-based line the statement starts on.
+    pub start_line: usize,
+    pub kind: StatementKind,
+}
+
+/// One column of a result set.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultColumn {
+    pub ordinal: usize,
+    pub name: String,
+    pub engine_type_name: String,
+    pub kind: ValueKind,
+    /// An internal column the driver added to find rows again (Oracle's ROWID on a table without
+    /// a primary key). It stays in the rows so the editor can use it as the key, but nothing
+    /// shows, copies, exports, charts or compares it.
+    pub hidden: bool,
+}
+
+/// Fetched rows. Small results stay in memory; the type exists so a spill-to-disk store can
+/// replace it without the grid noticing.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RowStore {
+    pub rows: Vec<Vec<Value>>,
+    /// The engine had more rows than were fetched.
+    pub is_truncated: bool,
+    /// The session's open server-side cursor holding the rest of the rows, when one was kept
+    /// (`Session::fetch_cursor`).
+    pub cursor: Option<u64>,
+}
+
+/// Why a result set cannot be edited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ResultEditability {
+    Editable,
+    #[default]
+    UnknownSource,
+    MultipleTables,
+    NoKey,
+    Computed,
+    ReadOnlyConnection,
+}
+
+impl ResultEditability {
+    /// Localization key `Grid_NotEditable_<Reason>`.
+    pub fn reason_key(self) -> &'static str {
+        match self {
+            Self::Editable => "Grid_NotEditable_Editable",
+            Self::UnknownSource => "Grid_NotEditable_UnknownSource",
+            Self::MultipleTables => "Grid_NotEditable_MultipleTables",
+            Self::NoKey => "Grid_NotEditable_NoKey",
+            Self::Computed => "Grid_NotEditable_Computed",
+            Self::ReadOnlyConnection => "Grid_NotEditable_ReadOnlyConnection",
+        }
+    }
+}
+
+/// What the engine said about where a result's rows came from. Only the engine is trusted:
+/// guessing the table from the statement text is how an editor changes rows nobody selected.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ResultIdentity {
+    pub reason: ResultEditability,
+    /// Quoted, qualified table.
+    pub qualified_name: Option<String>,
+    pub schema_name: Option<String>,
+    pub table_name: Option<String>,
+    pub key_ordinals: Vec<usize>,
+    pub writable_ordinals: Vec<usize>,
+    /// The table's own column name per result ordinal (not the alias the result shows).
+    pub base_column_names: Vec<Option<String>>,
+    /// Where each result column came from, as the engine said (also for a joined result, which
+    /// is not editable as a whole but can be edited one table at a time when that table's key
+    /// is in it).
+    pub origins: Vec<Option<ColumnSource>>,
+}
+
+/// The table column a result column came from.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ColumnSource {
+    pub schema: Option<String>,
+    pub table: String,
+    pub column: String,
+    pub is_key: bool,
+    /// The engine would let it be written (not an expression, not read-only).
+    pub writable: bool,
+}
+
+impl ResultIdentity {
+    pub fn not_editable(reason: ResultEditability) -> Self {
+        Self {
+            reason,
+            ..Default::default()
+        }
+    }
+    pub fn is_editable(&self) -> bool {
+        self.reason == ResultEditability::Editable
+    }
+    pub fn base_column_name(&self, ordinal: usize) -> Option<&str> {
+        self.base_column_names
+            .get(ordinal)
+            .and_then(|n| n.as_deref())
+    }
+}
+
+/// A row-returning statement's outcome.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResultSet {
+    pub statement: StatementInfo,
+    pub elapsed: std::time::Duration,
+    pub result_set_index: usize,
+    pub columns: Vec<ResultColumn>,
+    pub rows: Arc<RowStore>,
+    pub identity: ResultIdentity,
+}
+
+impl ResultSet {
+    /// Whether any column is internal ([`ResultColumn::hidden`]).
+    pub fn has_hidden_columns(&self) -> bool {
+        self.columns.iter().any(|c| c.hidden)
+    }
+
+    /// The ordinals of the columns a user sees, in result order.
+    pub fn shown_ordinals(&self) -> Vec<usize> {
+        shown_ordinals(&self.columns)
+    }
+
+    /// The result as a user sees it: internal columns dropped from the columns and every row,
+    /// the rest renumbered. A result without internal columns is borrowed as it is. The copy is
+    /// for reading (compare, charts, plugins); its identity no longer matches, so it is not
+    /// editable.
+    pub fn without_hidden(&self) -> std::borrow::Cow<'_, ResultSet> {
+        if !self.has_hidden_columns() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let (columns, rows) = project_shown(&self.columns, &self.rows.rows);
+        std::borrow::Cow::Owned(ResultSet {
+            statement: self.statement.clone(),
+            elapsed: self.elapsed,
+            result_set_index: self.result_set_index,
+            columns,
+            rows: Arc::new(RowStore {
+                rows,
+                is_truncated: self.rows.is_truncated,
+                cursor: None,
+            }),
+            identity: ResultIdentity::not_editable(ResultEditability::UnknownSource),
+        })
+    }
+}
+
+/// The ordinals of the columns that are not internal ([`ResultColumn::hidden`]).
+pub fn shown_ordinals(columns: &[ResultColumn]) -> Vec<usize> {
+    columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.hidden)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Columns and rows with the internal columns dropped and the rest renumbered.
+pub fn project_shown(
+    columns: &[ResultColumn],
+    rows: &[Vec<Value>],
+) -> (Vec<ResultColumn>, Vec<Vec<Value>>) {
+    let shown = shown_ordinals(columns);
+    let columns = shown
+        .iter()
+        .enumerate()
+        .map(|(i, &c)| ResultColumn {
+            ordinal: i,
+            ..columns[c].clone()
+        })
+        .collect();
+    let rows = rows
+        .iter()
+        .map(|r| {
+            shown
+                .iter()
+                .map(|&c| r.get(c).cloned().unwrap_or(Value::Null))
+                .collect()
+        })
+        .collect();
+    (columns, rows)
+}
+
+/// One statement's outcome; the closed set lets the UI pick a presentation per outcome.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StatementResult {
+    /// Rendered as a grid.
+    ResultSet(ResultSet),
+    /// Rendered as an "N rows affected" card.
+    AffectedRows {
+        statement: StatementInfo,
+        elapsed: std::time::Duration,
+        affected_rows: i64,
+    },
+    /// Rendered as a success card.
+    SchemaChange {
+        statement: StatementInfo,
+        elapsed: std::time::Duration,
+    },
+    /// Informational messages the engine emitted.
+    Messages {
+        statement: StatementInfo,
+        elapsed: std::time::Duration,
+        messages: Vec<String>,
+    },
+    /// Rendered as an error card linked back to the editor.
+    Error {
+        statement: StatementInfo,
+        elapsed: std::time::Duration,
+        error: ErrorDetail,
+    },
+}
+
+impl StatementResult {
+    pub fn statement(&self) -> &StatementInfo {
+        match self {
+            Self::ResultSet(r) => &r.statement,
+            Self::AffectedRows { statement, .. }
+            | Self::SchemaChange { statement, .. }
+            | Self::Messages { statement, .. }
+            | Self::Error { statement, .. } => statement,
+        }
+    }
+    pub fn elapsed(&self) -> std::time::Duration {
+        match self {
+            Self::ResultSet(r) => r.elapsed,
+            Self::AffectedRows { elapsed, .. }
+            | Self::SchemaChange { elapsed, .. }
+            | Self::Messages { elapsed, .. }
+            | Self::Error { elapsed, .. } => *elapsed,
+        }
+    }
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Error { .. })
+    }
+}
+
+/// What a pending grid change does to a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChangeKind {
+    Update,
+    Insert,
+    Delete,
+}
+
+/// One pending change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowChange {
+    pub kind: RowChangeKind,
+    /// The row as read, used to find it again; `None` for an insert.
+    pub original_values: Option<Vec<Value>>,
+    /// New value per changed column ordinal.
+    pub changed_values: BTreeMap<usize, Value>,
+    /// `original_values` is the whole row as it was read, not only its key: with concurrent
+    /// change detection on, every comparable column is checked against it. `false` (a row
+    /// restored from a saved session without its original values) checks the key alone.
+    pub original_is_complete: bool,
+}
+
+/// What applying a set of changes produced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RowChangeResult {
+    pub affected_rows: u64,
+    pub statements: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(ordinal: usize, name: &str, hidden: bool) -> ResultColumn {
+        ResultColumn {
+            ordinal,
+            name: name.into(),
+            engine_type_name: "x".into(),
+            kind: ValueKind::Text,
+            hidden,
+        }
+    }
+
+    #[test]
+    fn hidden_columns_are_projected_out() {
+        let columns = vec![
+            column(0, "A", false),
+            column(1, "ROWID", true),
+            column(2, "B", false),
+        ];
+        let rows = vec![vec![Value::Int(1), Value::Text("r".into()), Value::Int(2)]];
+        assert_eq!(shown_ordinals(&columns), [0, 2]);
+        let (c, r) = project_shown(&columns, &rows);
+        assert_eq!(
+            c.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["A", "B"]
+        );
+        assert_eq!(c[1].ordinal, 1);
+        assert_eq!(r, vec![vec![Value::Int(1), Value::Int(2)]]);
+    }
+
+    #[test]
+    fn a_result_without_hidden_columns_is_borrowed() {
+        let set = ResultSet {
+            statement: StatementInfo {
+                index: 0,
+                text: String::new(),
+                start_offset: 0,
+                length: 0,
+                start_line: 1,
+                kind: StatementKind::Query,
+            },
+            elapsed: std::time::Duration::ZERO,
+            result_set_index: 0,
+            columns: vec![column(0, "A", false)],
+            rows: Arc::new(RowStore::default()),
+            identity: ResultIdentity::default(),
+        };
+        assert!(matches!(
+            set.without_hidden(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+    }
+}

@@ -1,0 +1,2027 @@
+//! A live connection to one database, and everything done through it.
+//!
+//! The session owns exactly one driver connection behind a mutex: that mutex is the
+//! connection's gate. A connection serves one command at a time, and the
+//! statement executor, the catalogue reader behind the explorer and completion, the plan reader,
+//! the grid writer and the scripter all share it, so every one of them waits for the same thing
+//! instead of failing with "a command is already in progress" or, worse, beginning a transaction
+//! under a query's open reader.
+//!
+//! State pattern: `Disconnected → Connecting → Open`, `Broken` when opening failed or the
+//! connection died under a command; every transition is announced to state listeners (Observer).
+//! Proxy: catalogue reads go through a cache keyed by node id, invalidated by subtree.
+
+use crate::completion::CompletionCache;
+use crate::diagnostics::TranslatorChain;
+use crate::driver::{CommandOptions, DriverColumn, DriverConnection, DriverResult};
+use crate::identity;
+use crate::provider::DatabaseProvider;
+use gogosql_abstractions::{
+    CancellationToken, ConnectionDescriptor, CorrelationId, ErrorDetail, ErrorSeverity,
+    ExecutionPlan, ExecutionRequest, GgsError, GgsResult, MetadataNode, ObjectDetail,
+    ProviderCapabilities, ResultColumn, ResultSet, RoutineDefinition, RowStore, ScriptKind,
+    ServerInfo, SessionState, StatementInfo, StatementKind, StatementResult, TableDefinition,
+    TaskContext,
+};
+use gogosql_sql::Dialect;
+use gogosql_sql::{classifier, tokenizer};
+use parking_lot::{Mutex, MutexGuard, RwLock};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// Hears every state change: `(previous, current)`.
+type SharedStateListener = Arc<dyn Fn(SessionState, SessionState) + Send + Sync>;
+
+pub type SessionStateListener = Box<dyn Fn(SessionState, SessionState) + Send + Sync>;
+
+type SharedCancel = Arc<dyn Fn() + Send + Sync>;
+type Gate<'a> = MutexGuard<'a, Option<Box<dyn DriverConnection>>>;
+
+/// The cache key of the root nodes; no node id can be it.
+const ROOT_KEY: &str = "\0root";
+
+/// How long closing waits for a running command to let go of the connection.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+/// How long work that has no cancellation token of its own (catalogue reads, plans, commit and
+/// rollback, grid writes, opening over an old connection) waits for a busy connection before
+/// giving up with an error instead of hanging the caller for ever.
+const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// What the session knows about transactions on its connection.
+#[derive(Debug, Default, Clone, Copy)]
+struct TransactionState {
+    /// Manual-commit mode (implicit transactions).
+    manual_commit: bool,
+    /// A transaction this session began through the driver, in manual-commit mode or for a
+    /// grid write that joined it.
+    driver_transaction: bool,
+    /// The user's own BEGIN / START TRANSACTION, as far as the statements run say.
+    explicit_transaction: bool,
+    /// MySQL `autocommit=0` or SQL Server `IMPLICIT_TRANSACTIONS ON`: the engine keeps a
+    /// transaction open after every statement until the user commits.
+    implicit_transactions: bool,
+}
+
+impl TransactionState {
+    fn pending(&self) -> bool {
+        self.driver_transaction || self.explicit_transaction
+    }
+    fn in_transaction(&self) -> bool {
+        self.pending() || self.implicit_transactions
+    }
+    fn clear_pending(&mut self) {
+        self.driver_transaction = false;
+        self.explicit_transaction = false;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TxEffect {
+    Begin,
+    End,
+    Implicit(bool),
+}
+
+/// What a statement does to the transaction, from its first words (upper-cased) and its text.
+fn transaction_effect(first: &str, second: &str, third: &str, text: &str) -> Option<TxEffect> {
+    match first {
+        // BEGIN alone, or followed by what opens a transaction — not T-SQL's BEGIN TRY or a
+        // PL/SQL block, which begin a block of statements.
+        "BEGIN"
+            if matches!(
+                second,
+                "" | "TRAN"
+                    | "TRANSACTION"
+                    | "WORK"
+                    | "ISOLATION"
+                    | "READ"
+                    | "DEFERRED"
+                    | "IMMEDIATE"
+                    | "EXCLUSIVE"
+                    | "DISTRIBUTED"
+            ) =>
+        {
+            Some(TxEffect::Begin)
+        }
+        "START" if second == "TRANSACTION" => Some(TxEffect::Begin),
+        "COMMIT" => Some(TxEffect::End),
+        // PostgreSQL's ABORT is ROLLBACK.
+        "ABORT" => Some(TxEffect::End),
+        "END" if matches!(second, "" | "TRANSACTION" | "WORK") => Some(TxEffect::End),
+        "ROLLBACK" => {
+            // ROLLBACK [WORK|TRAN|TRANSACTION] TO [SAVEPOINT] x, and T-SQL's
+            // ROLLBACK TRAN savepoint_name, undo part of the transaction and leave it open.
+            let partial = second == "TO"
+                || (matches!(second, "WORK" | "TRAN" | "TRANSACTION")
+                    && !matches!(third, "" | "AND" | "NO" | "RELEASE"));
+            (!partial).then_some(TxEffect::End)
+        }
+        "SET" => {
+            let compact: String = text
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>()
+                .to_uppercase();
+            // MySQL's autocommit and SQL Server's implicit transactions keep a transaction open
+            // after every statement until the user commits.
+            if compact.contains("AUTOCOMMIT=0")
+                || compact.contains("AUTOCOMMIT=OFF")
+                || compact.contains("IMPLICIT_TRANSACTIONSON")
+            {
+                Some(TxEffect::Implicit(true))
+            } else if compact.contains("AUTOCOMMIT=1")
+                || compact.contains("AUTOCOMMIT=ON")
+                || compact.contains("IMPLICIT_TRANSACTIONSOFF")
+            {
+                Some(TxEffect::Implicit(false))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A node found on the server, with the ids of the nodes above it (root first).
+pub type FoundNode = (MetadataNode, Vec<String>);
+
+/// A freshly opened connection, with the server's identity and the dialect chosen for it.
+type OpenedConnection = (Box<dyn DriverConnection>, ServerInfo, Arc<dyn Dialect>);
+
+pub struct Session {
+    id: uuid::Uuid,
+    descriptor: ConnectionDescriptor,
+    provider: Arc<dyn DatabaseProvider>,
+    dialect: RwLock<Arc<dyn Dialect>>,
+    state: Mutex<SessionState>,
+    server_info: RwLock<Option<ServerInfo>>,
+    /// The gate: one command at a time.
+    connection: Mutex<Option<Box<dyn DriverConnection>>>,
+    /// Set when closing could not wait for a running command; whoever next takes the gate drops
+    /// the connection.
+    close_requested: AtomicBool,
+    /// Cancels whatever runs on the connection right now; taken without the gate.
+    running_cancel: Mutex<Option<SharedCancel>>,
+    /// Children per node id (`ROOT_KEY` for roots).
+    metadata_cache: Mutex<HashMap<String, Vec<MetadataNode>>>,
+    transaction: Mutex<TransactionState>,
+    translators: TranslatorChain,
+    listeners: RwLock<Vec<SharedStateListener>>,
+    pub(crate) completion_cache: Mutex<CompletionCache>,
+    /// The connection died under the session: the next use reopens it transparently.
+    reopen_on_use: AtomicBool,
+    /// A transaction was pending when the connection died: the next use reports, once, that it
+    /// was rolled back, instead of reopening silently.
+    lost_transaction: AtomicBool,
+    /// Set when the session reopened on its own; the UI tells the user, once.
+    reconnected: AtomicBool,
+    /// The SSH tunnel or SOCKS forward the driver connects through, when the connection has one.
+    tunnel: Mutex<Option<gogosql_tunnel::Tunnel>>,
+    /// When the keep-alive last pinged the connection.
+    last_ping: Mutex<Instant>,
+    /// Server-side cursors kept open over results cut at the row limit.
+    cursors: Mutex<Vec<OpenCursor>>,
+    next_cursor: AtomicU64,
+    /// The session began a transaction only to hold cursors (PostgreSQL); it ends when the last
+    /// cursor closes.
+    cursor_transaction: AtomicBool,
+}
+
+/// A server-side cursor the session keeps open: **Iterator** (GoF) over the rest of a result,
+/// one "Load more" batch at a time.
+struct OpenCursor {
+    id: u64,
+    /// The engine's handle (a cursor name or an API cursor number); empty for a native cursor.
+    handle: String,
+    /// The cursor lives in the driver ([`DriverConnection::open_row_cursor`]), not in SQL.
+    native: bool,
+    /// A row read ahead to know whether more exist.
+    ahead: Vec<Vec<gogosql_abstractions::Value>>,
+}
+
+/// The rows a cursor fetch read.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CursorBatch {
+    pub rows: Vec<Vec<gogosql_abstractions::Value>>,
+    /// The cursor still has rows (and stays open).
+    pub more: bool,
+}
+
+impl Session {
+    pub fn new(provider: Arc<dyn DatabaseProvider>, descriptor: ConnectionDescriptor) -> Self {
+        let dialect = provider.dialect();
+        let translators = TranslatorChain::for_engine(provider.exception_translators());
+        Self {
+            id: uuid::Uuid::new_v4(),
+            descriptor,
+            provider,
+            dialect: RwLock::new(dialect),
+            state: Mutex::new(SessionState::Disconnected),
+            server_info: RwLock::new(None),
+            connection: Mutex::new(None),
+            close_requested: AtomicBool::new(false),
+            running_cancel: Mutex::new(None),
+            metadata_cache: Mutex::new(HashMap::new()),
+            transaction: Mutex::new(TransactionState::default()),
+            translators,
+            listeners: RwLock::new(Vec::new()),
+            completion_cache: Mutex::new(CompletionCache::default()),
+            reopen_on_use: AtomicBool::new(false),
+            lost_transaction: AtomicBool::new(false),
+            reconnected: AtomicBool::new(false),
+            tunnel: Mutex::new(None),
+            last_ping: Mutex::new(Instant::now()),
+            cursors: Mutex::new(Vec::new()),
+            next_cursor: AtomicU64::new(1),
+            cursor_transaction: AtomicBool::new(false),
+        }
+    }
+
+    pub fn id(&self) -> uuid::Uuid {
+        self.id
+    }
+    pub fn descriptor(&self) -> &ConnectionDescriptor {
+        &self.descriptor
+    }
+    pub fn provider(&self) -> &Arc<dyn DatabaseProvider> {
+        &self.provider
+    }
+    pub fn state(&self) -> SessionState {
+        *self.state.lock()
+    }
+    pub fn is_open(&self) -> bool {
+        self.state() == SessionState::Open
+    }
+    pub fn capabilities(&self) -> ProviderCapabilities {
+        self.provider.capabilities()
+    }
+    pub fn dialect(&self) -> Arc<dyn Dialect> {
+        self.dialect.read().clone()
+    }
+    pub fn server_info(&self) -> Option<ServerInfo> {
+        self.server_info.read().clone()
+    }
+    /// The error-translation chain this session uses.
+    pub fn translators(&self) -> &TranslatorChain {
+        &self.translators
+    }
+
+    /// Registers a listener told about every state change.
+    pub fn subscribe_state(&self, listener: SessionStateListener) {
+        self.listeners.write().push(Arc::from(listener));
+    }
+
+    fn set_state(&self, new_state: SessionState) {
+        let previous = {
+            let mut state = self.state.lock();
+            if *state == new_state {
+                return;
+            }
+            std::mem::replace(&mut *state, new_state)
+        };
+        // A snapshot: a listener that subscribes (or changes state) from its callback must not
+        // deadlock on the list's lock.
+        let listeners = self.listeners.read().clone();
+        for listener in listeners.iter() {
+            listener(previous, new_state);
+        }
+    }
+
+    // ---- lifecycle ---------------------------------------------------------------------------
+
+    /// Connects, reads the server's identity, picks the dialect for it, applies read-only.
+    pub fn open(&self, cancel: &CancellationToken) -> GgsResult<()> {
+        if self.state() == SessionState::Open {
+            return Ok(());
+        }
+        self.set_state(SessionState::Connecting);
+
+        let opened = (|| -> GgsResult<OpenedConnection> {
+            let effective = crate::connection_setup::effective_descriptor(
+                self.provider.as_ref(),
+                &self.descriptor,
+                &self.tunnel,
+            )?;
+            let mut conn = self.provider.connect(&effective, cancel)?;
+            crate::connection_setup::after_connect(
+                self.provider.as_ref(),
+                &self.descriptor,
+                conn.as_mut(),
+            )?;
+            // A connection tagged read-only is a promise to the user, usually about a production
+            // database: where the engine can enforce it for the whole session it is told so before
+            // anything runs, so the promise does not rest on reading statements alone.
+            if self.descriptor.is_read_only {
+                self.provider.apply_read_only(conn.as_mut())?;
+            }
+            let info = conn.server_info()?;
+            // Some engines need to ask the live connection (MySQL's sql_mode) to know their dialect.
+            let dialect = self.provider.dialect_for_connection(&info, conn.as_mut());
+            Ok((conn, info, dialect))
+        })();
+
+        match opened {
+            Ok((conn, info, dialect)) => {
+                *self.dialect.write() = dialect;
+                let cancel_handle: Option<SharedCancel> = conn.cancel_handle().map(Arc::from);
+                {
+                    // Bounded and cancellable: a command that will not let go must not hang open.
+                    let mut gate = match self.enter_within(cancel, Some(GATE_WAIT)) {
+                        Ok(gate) => gate,
+                        Err(error) => {
+                            *self.server_info.write() = None;
+                            self.set_state(SessionState::Broken);
+                            return Err(error);
+                        }
+                    };
+                    // An old connection still in the gate is rolled back and closed, not dropped
+                    // with the user's transaction in it.
+                    if let Some(mut old) = gate.take() {
+                        self.rollback_pending_quietly(old.as_mut());
+                    }
+                    *gate = Some(conn);
+                    self.close_requested.store(false, Ordering::SeqCst);
+                }
+                *self.running_cancel.lock() = cancel_handle;
+                *self.server_info.write() = Some(info);
+                self.metadata_cache.lock().clear();
+                *self.completion_cache.lock() = CompletionCache::default();
+                self.transaction.lock().clear_pending();
+                self.transaction.lock().implicit_transactions = false;
+                self.set_state(SessionState::Open);
+                tracing::info!(session = %self.id, name = %self.descriptor.display_name, "session opened");
+                Ok(())
+            }
+            Err(error) => {
+                // Everything built on the connection goes with it, so a second attempt to open
+                // starts clean.
+                *self.server_info.write() = None;
+                self.set_state(SessionState::Broken);
+                Err(error)
+            }
+        }
+    }
+
+    /// Closes the connection; the session stays usable for a later `open`. A running command is
+    /// cancelled and given a moment to let go; a transaction still pending is rolled back.
+    pub fn close(&self) {
+        self.cancel_running();
+        match self.connection.try_lock_for(CLOSE_WAIT) {
+            Some(mut gate) => {
+                if let Some(mut conn) = gate.take() {
+                    self.rollback_pending_quietly(conn.as_mut());
+                }
+            }
+            // A command that will not stop does not keep the session open for ever: the
+            // connection is dropped by whoever takes the gate next.
+            None => self.close_requested.store(true, Ordering::SeqCst),
+        }
+        *self.running_cancel.lock() = None;
+        self.metadata_cache.lock().clear();
+        *self.completion_cache.lock() = CompletionCache::default();
+        {
+            let mut tx = self.transaction.lock();
+            tx.clear_pending();
+            tx.implicit_transactions = false;
+        }
+        self.set_state(SessionState::Disconnected);
+        *self.tunnel.lock() = None;
+        tracing::info!(session = %self.id, "session closed");
+    }
+
+    fn rollback_pending_quietly(&self, conn: &mut dyn DriverConnection) {
+        let tx = *self.transaction.lock();
+        let outcome = if tx.driver_transaction {
+            conn.rollback()
+        } else if tx.explicit_transaction {
+            conn.execute("ROLLBACK", &[]).map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(error) = outcome {
+            tracing::warn!(session = %self.id, %error, "rolling back the pending transaction on close failed");
+        }
+    }
+
+    /// Interrupts the command running on the connection, where the driver can.
+    pub fn cancel_running(&self) {
+        let handle = self.running_cancel.lock().clone();
+        if let Some(handle) = handle {
+            handle();
+        }
+    }
+
+    // ---- the gate ----------------------------------------------------------------------------
+
+    /// Waits until nothing else runs on the connection, then holds it. The wait itself can be
+    /// cancelled.
+    fn enter(&self, cancel: &CancellationToken) -> GgsResult<Gate<'_>> {
+        self.enter_within(cancel, None)
+    }
+
+    /// Like [`Session::enter`], giving up after `limit` (when given) with a "busy" error.
+    fn enter_within(
+        &self,
+        cancel: &CancellationToken,
+        limit: Option<Duration>,
+    ) -> GgsResult<Gate<'_>> {
+        let deadline = limit.map(|l| std::time::Instant::now() + l);
+        loop {
+            cancel.check()?;
+            if let Some(mut gate) = self.connection.try_lock_for(Duration::from_millis(50)) {
+                if self.close_requested.swap(false, Ordering::SeqCst)
+                    && let Some(mut conn) = gate.take()
+                {
+                    self.rollback_pending_quietly(conn.as_mut());
+                }
+                return Ok(gate);
+            }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(GgsError::other(
+                    "The connection is busy with another command; try again when it has finished or cancel it.",
+                ));
+            }
+        }
+    }
+
+    /// The gate for work without a token of its own: bounded by [`GATE_WAIT`].
+    fn enter_bounded(&self) -> GgsResult<Gate<'_>> {
+        self.enter_within(&CancellationToken::none(), Some(GATE_WAIT))
+    }
+
+    fn not_open() -> GgsError {
+        GgsError::other("The session must be open before anything can run on it.")
+    }
+
+    /// After a failure: a connection that died takes the session to `Broken`.
+    fn check_alive(&self, gate: &mut Gate<'_>) {
+        let dead = gate.as_mut().is_some_and(|c| !c.is_alive());
+        if dead {
+            gate.take();
+            *self.running_cancel.lock() = None;
+            let pending = self.transaction.lock().in_transaction();
+            self.lost_transaction.store(pending, Ordering::SeqCst);
+            self.reopen_on_use.store(true, Ordering::SeqCst);
+            self.transaction.lock().clear_pending();
+            self.set_state(SessionState::Broken);
+            tracing::warn!(session = %self.id, "the connection died; the session is broken");
+        }
+    }
+
+    /// Reopens a connection that died under the session (SQL Server after a cancel, Oracle after
+    /// a call timeout), transparently, on the next use. Never while a transaction was pending: the
+    /// first use after such a loss reports that the transaction was rolled back, and only the
+    /// one after it reopens.
+    fn reopen_if_lost(&self, cancel: &CancellationToken) -> GgsResult<()> {
+        if self.state() != SessionState::Broken || !self.reopen_on_use.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        if self.lost_transaction.swap(false, Ordering::SeqCst) {
+            return Err(GgsError::detailed(transaction_lost()));
+        }
+        if gogosql_abstractions::connection_options::ReconnectPolicy::of(&self.descriptor)
+            == gogosql_abstractions::connection_options::ReconnectPolicy::Never
+        {
+            return Err(GgsError::other(
+                "The connection was lost. Its reconnection policy is \"never\": disconnect and connect again.",
+            ));
+        }
+        self.open(cancel)?;
+        self.reopen_on_use.store(false, Ordering::SeqCst);
+        self.reconnected.store(true, Ordering::SeqCst);
+        tracing::info!(session = %self.id, "the connection was lost and has been reopened");
+        Ok(())
+    }
+
+    /// Keep-alive: pings the connection when its interval has passed and nothing else holds it.
+    /// A dead connection is noticed here, between commands, rather than by the next statement.
+    pub fn keep_alive_tick(&self) {
+        let seconds: u64 = self
+            .descriptor
+            .parameter(
+                gogosql_abstractions::connection_options::KEEP_ALIVE_SECONDS,
+                "0",
+            )
+            .trim()
+            .parse()
+            .unwrap_or(0);
+        if seconds == 0 || self.state() != SessionState::Open {
+            return;
+        }
+        {
+            let mut last = self.last_ping.lock();
+            if last.elapsed() < Duration::from_secs(seconds) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        // Never waits: a busy connection is alive by definition.
+        let Some(mut gate) = self.connection.try_lock() else {
+            return;
+        };
+        let sql = crate::connection_setup::ping_sql(self.provider.id().as_str());
+        let failed = match gate.as_mut() {
+            Some(conn) => conn.execute(sql, &[]).is_err(),
+            None => false,
+        };
+        if failed {
+            self.check_alive(&mut gate);
+            if self.state() == SessionState::Broken
+                && gogosql_abstractions::connection_options::ReconnectPolicy::of(&self.descriptor)
+                    != gogosql_abstractions::connection_options::ReconnectPolicy::Never
+                && !self.lost_transaction.load(Ordering::SeqCst)
+            {
+                drop(gate);
+                if self.open(&CancellationToken::none()).is_ok() {
+                    self.reopen_on_use.store(false, Ordering::SeqCst);
+                    self.reconnected.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Whether the session reopened its connection on its own since the last call; true once.
+    pub fn take_reconnected(&self) -> bool {
+        self.reconnected.swap(false, Ordering::SeqCst)
+    }
+
+    /// Runs `work` on the connection, holding the gate.
+    pub fn with_connection<R>(
+        &self,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        self.reopen_if_lost(&CancellationToken::none())?;
+        let mut gate = self.enter_bounded()?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        // Raw access may write or change the schema: open cursors close first.
+        self.close_cursors_before(conn.as_mut());
+        let outcome = work(conn.as_mut());
+        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.check_alive(&mut gate);
+        }
+        outcome
+    }
+
+    /// Runs a catalogue read on the connection, holding the gate. Unlike
+    /// [`Session::with_connection`] it leaves open cursors alone: reads do not disturb them.
+    fn with_reader<R>(
+        &self,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        self.reopen_if_lost(&CancellationToken::none())?;
+        let mut gate = self.enter_bounded()?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        let outcome = work(conn.as_mut());
+        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.check_alive(&mut gate);
+        }
+        outcome
+    }
+
+    /// Like [`Session::with_connection`], with a token that cancels the wait for the gate and,
+    /// through the driver, the work itself.
+    pub fn with_connection_cancellable<R>(
+        &self,
+        cancel: &CancellationToken,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        self.reopen_if_lost(cancel)?;
+        let mut gate = self.enter(cancel)?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        self.close_cursors_before(conn.as_mut());
+        let registration = self.register_cancel(cancel);
+        let outcome = work(conn.as_mut());
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
+        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.check_alive(&mut gate);
+        }
+        outcome
+    }
+
+    fn register_cancel(&self, cancel: &CancellationToken) -> Option<u64> {
+        let handle = self.running_cancel.lock().clone()?;
+        Some(cancel.on_cancel(move || handle()))
+    }
+
+    /// The descriptor a new connection of this session would use (password command run, tunnel
+    /// in place): for engine-specific side connections such as PostgreSQL's LISTEN.
+    pub fn effective_descriptor(&self) -> GgsResult<ConnectionDescriptor> {
+        crate::connection_setup::effective_descriptor(
+            self.provider.as_ref(),
+            &self.descriptor,
+            &self.tunnel,
+        )
+    }
+
+    /// A second, private connection for long transfers, so the session's own stays free.
+    pub fn open_private_connection(
+        &self,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Box<dyn DriverConnection>> {
+        let effective = crate::connection_setup::effective_descriptor(
+            self.provider.as_ref(),
+            &self.descriptor,
+            &self.tunnel,
+        )?;
+        let mut conn = self.provider.connect(&effective, cancel)?;
+        crate::connection_setup::after_connect(
+            self.provider.as_ref(),
+            &self.descriptor,
+            conn.as_mut(),
+        )?;
+        if self.descriptor.is_read_only {
+            self.provider.apply_read_only(conn.as_mut())?;
+        }
+        Ok(conn)
+    }
+
+    // ---- execution ---------------------------------------------------------------------------
+
+    /// Runs the request's statements in order, handing each outcome to `on_result` as soon as it
+    /// is known. Read-only connections refuse unsafe statements (GGS-RO-0001) before they reach
+    /// the engine. Cancelling `cancel` interrupts the running command through the driver and ends
+    /// the call with [`GgsError::Cancelled`]; outcomes already handed over stay valid.
+    pub fn execute(
+        &self,
+        request: &ExecutionRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(StatementResult),
+    ) -> GgsResult<()> {
+        use gogosql_abstractions::connection_options::ReconnectPolicy;
+        if ReconnectPolicy::of(&self.descriptor) != ReconnectPolicy::ReconnectAndRetry {
+            return self.execute_once(request, context, cancel, on_result);
+        }
+        // "Reconnect and run again": outcomes are held back until the first one that succeeded,
+        // so a batch that met a dead connection before doing anything is run again on a fresh one
+        // without showing the failure; once something ran, nothing is repeated.
+        let mut held: Vec<StatementResult> = Vec::new();
+        let mut passing = false;
+        let first = {
+            let mut sink = |r: StatementResult| {
+                if passing {
+                    on_result(r);
+                } else if matches!(r, StatementResult::Error { .. }) {
+                    held.push(r);
+                } else {
+                    passing = true;
+                    for h in held.drain(..) {
+                        on_result(h);
+                    }
+                    on_result(r);
+                }
+            };
+            self.execute_once(request, context, cancel, &mut sink)
+        };
+        let died = self.state() == SessionState::Broken
+            && self.reopen_on_use.load(Ordering::SeqCst)
+            && !self.lost_transaction.load(Ordering::SeqCst);
+        if !passing && died && !cancel.is_cancelled() {
+            tracing::info!(session = %self.id, "the connection died; reconnecting and running the batch again");
+            return self.execute_once(request, context, cancel, on_result);
+        }
+        for h in held {
+            on_result(h);
+        }
+        first
+    }
+
+    fn execute_once(
+        &self,
+        request: &ExecutionRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(StatementResult),
+    ) -> GgsResult<()> {
+        self.reopen_if_lost(cancel)?;
+        // The gate is held for the whole batch, so nothing else can start a command while it runs.
+        let mut gate = self.enter(cancel)?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        let dialect = self.dialect();
+        // Running anything closes the cursors kept open by earlier runs.
+        self.close_all_cursors(conn.as_mut(), dialect.as_ref());
+        let registration = self.register_cancel(cancel);
+        let outcome = self.run_batch(
+            conn.as_mut(),
+            dialect.as_ref(),
+            request,
+            context,
+            cancel,
+            on_result,
+        );
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
+        match outcome {
+            Ok(true) => {
+                self.check_alive(&mut gate);
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(error) => {
+                if !error.is_cancelled() {
+                    self.check_alive(&mut gate);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns whether a statement failed (so the caller checks the connection is still alive).
+    fn run_batch(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        request: &ExecutionRequest,
+        context: &dyn TaskContext,
+        cancel: &CancellationToken,
+        on_result: &mut dyn FnMut(StatementResult),
+    ) -> GgsResult<bool> {
+        let total = request.statements.len();
+        let mut any_failed = false;
+        for (index, statement) in request.statements.iter().enumerate() {
+            cancel.check()?;
+            context.report_fraction(
+                index as f64 / total as f64,
+                Some("Execution_RunningStatement"),
+                &[(index + 1).to_string(), total.to_string()],
+            );
+
+            let last = index + 1 == total;
+            let failed =
+                self.execute_statement(conn, dialect, statement, request, last, cancel, on_result)?;
+            if !failed {
+                self.track_transaction(dialect, statement);
+                let every = request.options.commit_every;
+                if every > 0 && (index + 1) % every == 0 {
+                    self.commit_batch_part(conn)?;
+                }
+            } else {
+                any_failed = true;
+                // A dead connection cannot run the next statement either.
+                if request.options.stop_on_error || !conn.is_alive() {
+                    return Ok(true);
+                }
+            }
+        }
+        context.report_fraction(1.0, None, &[]);
+        Ok(any_failed)
+    }
+
+    /// Runs one statement, handing each outcome over as soon as it is known; returns whether the
+    /// statement failed. Result sets read before a failure are handed over first, then the
+    /// messages, then the error: a batch whose second result divides by zero keeps its first grid.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_statement(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        statement: &StatementInfo,
+        request: &ExecutionRequest,
+        last: bool,
+        cancel: &CancellationToken,
+        emit: &mut dyn FnMut(StatementResult),
+    ) -> GgsResult<bool> {
+        let started = Instant::now();
+
+        if self.descriptor.is_read_only
+            && !classifier::is_read_only_safe(
+                &statement.text,
+                statement.kind,
+                Some(dialect.splitter_options()),
+            )
+        {
+            // Only what is known to read is let through: on a read-only connection a false refusal
+            // costs a retry elsewhere, while a false acceptance can cost the data.
+            emit(StatementResult::Error {
+                statement: statement.clone(),
+                elapsed: Duration::ZERO,
+                error: read_only_refusal(statement),
+            });
+            return Ok(true);
+        }
+
+        let mut messages: Vec<String> = Vec::new();
+        let mut result_set_index = 0;
+        let mut affected: i64 = 0;
+
+        let outcome = match self.begin_if_manual(conn, dialect, statement) {
+            Err(error) => Err(error),
+            Ok(())
+                if last
+                    && request.options.keep_cursor
+                    && request.options.max_rows > 0
+                    && cursor_eligible(statement, dialect)
+                    && let Some(set) =
+                        self.open_cursor(conn, dialect, statement, request, started, cancel) =>
+            {
+                emit(StatementResult::ResultSet(set));
+                result_set_index += 1;
+                Ok(())
+            }
+            Ok(()) => {
+                let options = CommandOptions {
+                    max_rows: request.options.max_rows,
+                    timeout_seconds: request.options.command_timeout_seconds,
+                    in_transaction: self.transaction.lock().in_transaction(),
+                    describe_source: true,
+                };
+                let mut on_result = |result: DriverResult| match result {
+                    DriverResult::Rows {
+                        columns,
+                        rows,
+                        truncated,
+                        describes_source,
+                    } => {
+                        if columns.is_empty() {
+                            return;
+                        }
+                        let identity = identity::resolve(
+                            &columns,
+                            describes_source,
+                            &self.descriptor,
+                            dialect,
+                        );
+                        emit(StatementResult::ResultSet(ResultSet {
+                            statement: statement.clone(),
+                            elapsed: started.elapsed(),
+                            result_set_index,
+                            columns: result_columns(&columns),
+                            rows: Arc::new(RowStore {
+                                rows,
+                                is_truncated: truncated,
+                                cursor: None,
+                            }),
+                            identity,
+                        }));
+                        result_set_index += 1;
+                    }
+                    DriverResult::Affected(n) if n > 0 => affected += n,
+                    DriverResult::Affected(_) => {}
+                };
+                let mut on_message = |message: String| messages.push(message);
+                conn.run_streaming(
+                    &statement.text,
+                    &[],
+                    &options,
+                    cancel,
+                    &mut on_result,
+                    &mut on_message,
+                )
+            }
+        };
+        let elapsed = started.elapsed();
+
+        if let Err(error) = &outcome
+            && (error.is_cancelled() || cancel.is_cancelled())
+        {
+            return Err(GgsError::Cancelled);
+        }
+
+        if outcome.is_ok() && result_set_index == 0 {
+            // No result set means the statement changed data or schema. Which of the two comes from
+            // the statement's own keyword: drivers disagree on what they report for DDL.
+            emit(if statement.kind == StatementKind::SchemaChange {
+                StatementResult::SchemaChange {
+                    statement: statement.clone(),
+                    elapsed,
+                }
+            } else {
+                StatementResult::AffectedRows {
+                    statement: statement.clone(),
+                    elapsed,
+                    affected_rows: affected,
+                }
+            });
+        }
+        if !messages.is_empty() {
+            emit(StatementResult::Messages {
+                statement: statement.clone(),
+                elapsed,
+                messages,
+            });
+        }
+        match outcome {
+            Ok(()) => Ok(false),
+            Err(error) => {
+                emit(StatementResult::Error {
+                    statement: statement.clone(),
+                    elapsed,
+                    error: self.translate(statement, &error),
+                });
+                Ok(true)
+            }
+        }
+    }
+
+    fn translate(&self, statement: &StatementInfo, error: &GgsError) -> ErrorDetail {
+        let mut detail = self.translators.translate_statement_failure(error);
+        detail.statement_text = Some(statement.text.clone());
+        // The engine's position is inside the statement; the editor wants it in the buffer.
+        detail.statement_offset =
+            Some(statement.start_offset + detail.statement_offset.unwrap_or(0));
+        detail
+    }
+
+    /// In manual-commit mode, opens a transaction before the first statement that can change
+    /// something and leaves it open for the user to commit or roll back.
+    fn begin_if_manual(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        statement: &StatementInfo,
+    ) -> GgsResult<()> {
+        let tx = *self.transaction.lock();
+        if !tx.manual_commit || tx.in_transaction() || !self.needs_transaction(dialect, statement) {
+            return Ok(());
+        }
+        conn.begin()?;
+        self.transaction.lock().driver_transaction = true;
+        Ok(())
+    }
+
+    fn needs_transaction(&self, _dialect: &dyn Dialect, statement: &StatementInfo) -> bool {
+        match statement.kind {
+            StatementKind::DataModification => true,
+            // DDL is transactional only on some engines; elsewhere it commits on its own and a
+            // transaction around it would only mislead the pending indicator.
+            StatementKind::SchemaChange => self
+                .capabilities()
+                .contains(ProviderCapabilities::TRANSACTIONAL_DDL),
+            // A procedure call may write.
+            StatementKind::Other => {
+                matches!(
+                    classifier::leading_keyword(&statement.text).as_str(),
+                    "CALL" | "EXEC" | "EXECUTE"
+                )
+            }
+            StatementKind::Query | StatementKind::TransactionControl => false,
+        }
+    }
+
+    /// Follows whether the user has a transaction open, from the statements that open and end one.
+    fn track_transaction(&self, dialect: &dyn Dialect, statement: &StatementInfo) {
+        let words: Vec<String> =
+            tokenizer::tokenize(&statement.text, Some(dialect.splitter_options()))
+                .into_iter()
+                .filter(|t| {
+                    matches!(
+                        t.kind,
+                        tokenizer::TokenKind::Word | tokenizer::TokenKind::QuotedIdentifier
+                    )
+                })
+                .take(4)
+                .map(|t| t.text.to_uppercase())
+                .collect();
+        let Some(first) = words.first() else {
+            return;
+        };
+        let second = words.get(1).map(String::as_str).unwrap_or("");
+        let third = words.get(2).map(String::as_str).unwrap_or("");
+        let transactional_ddl = self
+            .capabilities()
+            .contains(ProviderCapabilities::TRANSACTIONAL_DDL);
+        let mut tx = self.transaction.lock();
+        // Engines without transactional DDL (MySQL, Oracle) commit implicitly around DDL.
+        if statement.kind == StatementKind::SchemaChange && !transactional_ddl {
+            tx.clear_pending();
+            return;
+        }
+        if let Some(effect) = transaction_effect(first, second, third, &statement.text) {
+            match effect {
+                TxEffect::Begin => tx.explicit_transaction = true,
+                TxEffect::End => tx.clear_pending(),
+                TxEffect::Implicit(on) => tx.implicit_transactions = on,
+            }
+        }
+    }
+
+    // ---- server-side cursors -------------------------------------------------------------------
+
+    /// Runs a query through a server-side cursor: reads `max_rows` rows (and one ahead) and, when
+    /// more exist, keeps the cursor open for [`Session::fetch_cursor`]. `None` when the engine has
+    /// no cursor or opening it failed: whatever was begun is undone and the statement runs the
+    /// ordinary way (which reports a real error the usual way).
+    fn open_cursor(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        statement: &StatementInfo,
+        request: &ExecutionRequest,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> Option<ResultSet> {
+        let id = self.next_cursor.fetch_add(1, Ordering::SeqCst);
+        let name = format!("gg_cursor_{id}");
+        let Some(open) = dialect.open_cursor_sql(&name, &statement.text) else {
+            return self.open_native_cursor(id, conn, dialect, statement, request, started, cancel);
+        };
+        let in_tx = self.transaction.lock().in_transaction();
+        let options = CommandOptions {
+            max_rows: 0,
+            timeout_seconds: request.options.command_timeout_seconds,
+            in_transaction: true,
+            describe_source: true,
+        };
+        let mut began = false;
+        let mut savepoint = false;
+        if in_tx || self.cursor_transaction.load(Ordering::SeqCst) {
+            if conn.supports_savepoints() {
+                conn.savepoint(CURSOR_SAVEPOINT).ok()?;
+                savepoint = true;
+            } else if in_tx {
+                return None;
+            }
+        } else if dialect.cursor_needs_transaction() {
+            conn.begin().ok()?;
+            began = true;
+        }
+        let undo = |conn: &mut dyn DriverConnection| {
+            if savepoint {
+                let _ = conn.rollback_to_savepoint(CURSOR_SAVEPOINT);
+                let _ = conn.release_savepoint(CURSOR_SAVEPOINT);
+            }
+            if began {
+                let _ = conn.rollback();
+            }
+        };
+        let handle = match conn.run(&open, &[], &options, cancel) {
+            Ok((results, _)) => {
+                let returned = results.into_iter().rev().find_map(|r| match r {
+                    DriverResult::Rows { rows, .. } => rows.into_iter().next()?.into_iter().next(),
+                    DriverResult::Affected(_) => None,
+                });
+                match returned {
+                    None => name,
+                    Some(gogosql_abstractions::Value::Int(h)) => h.to_string(),
+                    Some(gogosql_abstractions::Value::UInt(h)) => h.to_string(),
+                    Some(_) => {
+                        undo(conn);
+                        return None;
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::debug!(session = %self.id, %error, "opening a cursor failed; running the statement plainly");
+                undo(conn);
+                return None;
+            }
+        };
+        let max = request.options.max_rows;
+        let fetched = conn
+            .run(
+                &dialect.fetch_cursor_sql(&handle, max + 1),
+                &[],
+                &options,
+                cancel,
+            )
+            .ok()
+            .and_then(|(results, _)| {
+                results.into_iter().rev().find_map(|r| match r {
+                    DriverResult::Rows {
+                        columns,
+                        rows,
+                        describes_source,
+                        ..
+                    } if !columns.is_empty() => Some((columns, rows, describes_source)),
+                    _ => None,
+                })
+            });
+        let Some((columns, mut rows, describes_source)) = fetched else {
+            let _ = conn.run(&dialect.close_cursor_sql(&handle), &[], &options, cancel);
+            undo(conn);
+            return None;
+        };
+        if savepoint {
+            let _ = conn.release_savepoint(CURSOR_SAVEPOINT);
+        }
+        let more = rows.len() > max;
+        let ahead = if more {
+            rows.split_off(max)
+        } else {
+            Vec::new()
+        };
+        if more {
+            if began {
+                self.cursor_transaction.store(true, Ordering::SeqCst);
+            }
+            self.cursors.lock().push(OpenCursor {
+                id,
+                handle,
+                native: false,
+                ahead,
+            });
+        } else {
+            let _ = conn.run(&dialect.close_cursor_sql(&handle), &[], &options, cancel);
+            if began {
+                let _ = conn.commit();
+            }
+        }
+        let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
+        Some(ResultSet {
+            statement: statement.clone(),
+            elapsed: started.elapsed(),
+            result_set_index: 0,
+            columns: result_columns(&columns),
+            rows: Arc::new(RowStore {
+                rows,
+                is_truncated: more,
+                cursor: more.then_some(id),
+            }),
+            identity,
+        })
+    }
+
+    /// The driver-side twin of [`Session::open_cursor`] (SQLite, DuckDB, MySQL, Oracle, ODBC):
+    /// the driver keeps the statement's result open on the connection and reads on from it.
+    #[allow(clippy::too_many_arguments)]
+    fn open_native_cursor(
+        &self,
+        id: u64,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        statement: &StatementInfo,
+        request: &ExecutionRequest,
+        started: Instant,
+        cancel: &CancellationToken,
+    ) -> Option<ResultSet> {
+        let max = request.options.max_rows;
+        let options = CommandOptions {
+            max_rows: max + 1,
+            timeout_seconds: request.options.command_timeout_seconds,
+            in_transaction: self.transaction.lock().in_transaction(),
+            describe_source: true,
+        };
+        let opened = match conn.open_row_cursor(&statement.text, &options, cancel) {
+            Ok(Some(DriverResult::Rows {
+                columns,
+                rows,
+                truncated,
+                describes_source,
+            })) if !columns.is_empty() => Some((columns, rows, truncated, describes_source)),
+            Ok(_) => None,
+            Err(error) => {
+                tracing::debug!(session = %self.id, %error, "opening a native cursor failed; running the statement plainly");
+                None
+            }
+        };
+        let Some((columns, mut rows, open, describes_source)) = opened else {
+            conn.close_row_cursor();
+            return None;
+        };
+        // An exhausted cursor already handed over every row: they are all shown.
+        let more = open && rows.len() > max;
+        if more {
+            let ahead = rows.split_off(max);
+            self.cursors.lock().push(OpenCursor {
+                id,
+                handle: String::new(),
+                native: true,
+                ahead,
+            });
+        } else {
+            conn.close_row_cursor();
+        }
+        let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
+        Some(ResultSet {
+            statement: statement.clone(),
+            elapsed: started.elapsed(),
+            result_set_index: 0,
+            columns: result_columns(&columns),
+            rows: Arc::new(RowStore {
+                rows,
+                is_truncated: more,
+                cursor: more.then_some(id),
+            }),
+            identity,
+        })
+    }
+
+    /// Whether the cursor is still open (running anything else on the session, ending a
+    /// transaction or a write closes it).
+    pub fn has_cursor(&self, cursor: u64) -> bool {
+        self.cursors.lock().iter().any(|c| c.id == cursor)
+    }
+
+    /// The next `rows` rows of an open cursor (`0`: all the rest). `Ok(None)` when the cursor is
+    /// no longer open; the caller then runs the statement again, telling the user. The cursor is
+    /// closed once it has nothing more.
+    pub fn fetch_cursor(
+        &self,
+        cursor: u64,
+        rows: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<CursorBatch>> {
+        let mut gate = self.enter(cancel)?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        let dialect = self.dialect();
+        let Some(position) = self.cursors.lock().iter().position(|c| c.id == cursor) else {
+            return Ok(None);
+        };
+        let (handle, native, mut out) = {
+            let mut cursors = self.cursors.lock();
+            let c = &mut cursors[position];
+            (c.handle.clone(), c.native, std::mem::take(&mut c.ahead))
+        };
+        let options = CommandOptions {
+            max_rows: 0,
+            timeout_seconds: 0,
+            in_transaction: true,
+            describe_source: false,
+        };
+        let registration = self.register_cancel(cancel);
+        // Read until `rows` are there plus one ahead (all of it for 0), in chunks.
+        const CHUNK: usize = 50_000;
+        let wanted = if rows == 0 { usize::MAX } else { rows + 1 };
+        let mut exhausted = false;
+        let mut failure = None;
+        while out.len() < wanted {
+            let chunk = (wanted - out.len()).min(CHUNK);
+            if native {
+                match conn.fetch_row_cursor(chunk, cancel) {
+                    Ok(Some(got)) => {
+                        let short = got.len() < chunk;
+                        out.extend(got);
+                        if short {
+                            exhausted = true;
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        failure = Some(GgsError::database("the cursor was closed"));
+                        break;
+                    }
+                    Err(error) => {
+                        failure = Some(error);
+                        break;
+                    }
+                }
+                continue;
+            }
+            match conn.run(
+                &dialect.fetch_cursor_sql(&handle, chunk),
+                &[],
+                &options,
+                cancel,
+            ) {
+                Ok((results, _)) => {
+                    let got: Vec<Vec<gogosql_abstractions::Value>> = results
+                        .into_iter()
+                        .rev()
+                        .find_map(|r| match r {
+                            DriverResult::Rows { rows, .. } => Some(rows),
+                            DriverResult::Affected(_) => None,
+                        })
+                        .unwrap_or_default();
+                    let short = got.len() < chunk;
+                    out.extend(got);
+                    if short {
+                        exhausted = true;
+                        break;
+                    }
+                }
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
+        if let Some(error) = failure {
+            self.close_cursor_on(conn.as_mut(), dialect.as_ref(), cursor);
+            if error.is_cancelled() || cancel.is_cancelled() {
+                return Err(GgsError::Cancelled);
+            }
+            tracing::debug!(session = %self.id, %error, "a cursor fetch failed; the cursor is closed");
+            return Ok(None);
+        }
+        let more = !exhausted && rows != 0 && out.len() > rows;
+        let ahead = if more {
+            out.split_off(rows)
+        } else {
+            Vec::new()
+        };
+        if more {
+            if let Some(c) = self.cursors.lock().iter_mut().find(|c| c.id == cursor) {
+                c.ahead = ahead;
+            }
+        } else {
+            self.close_cursor_on(conn.as_mut(), dialect.as_ref(), cursor);
+        }
+        Ok(Some(CursorBatch { rows: out, more }))
+    }
+
+    /// Closes a cursor (a result tab closed); quietly does nothing when it is gone already.
+    pub fn close_cursor(&self, cursor: u64) {
+        if !self.has_cursor(cursor) {
+            return;
+        }
+        if let Ok(mut gate) = self.enter_bounded()
+            && let Some(conn) = gate.as_mut()
+        {
+            let dialect = self.dialect();
+            self.close_cursor_on(conn.as_mut(), dialect.as_ref(), cursor);
+        }
+    }
+
+    fn close_cursor_on(&self, conn: &mut dyn DriverConnection, dialect: &dyn Dialect, cursor: u64) {
+        let closed = {
+            let mut cursors = self.cursors.lock();
+            cursors
+                .iter()
+                .position(|c| c.id == cursor)
+                .map(|i| cursors.remove(i))
+        };
+        let Some(closed) = closed else { return };
+        if closed.native {
+            conn.close_row_cursor();
+            self.end_cursor_transaction_if_idle(conn, true);
+            return;
+        }
+        let options = CommandOptions {
+            in_transaction: true,
+            ..Default::default()
+        };
+        let ok = conn
+            .run(
+                &dialect.close_cursor_sql(&closed.handle),
+                &[],
+                &options,
+                &CancellationToken::new(),
+            )
+            .is_ok();
+        self.end_cursor_transaction_if_idle(conn, ok);
+    }
+
+    /// Closes every open cursor: a new run, a write, or the end of a transaction.
+    fn close_all_cursors(&self, conn: &mut dyn DriverConnection, dialect: &dyn Dialect) {
+        let all = std::mem::take(&mut *self.cursors.lock());
+        let mut ok = true;
+        for c in all {
+            if c.native {
+                conn.close_row_cursor();
+                continue;
+            }
+            let options = CommandOptions {
+                in_transaction: true,
+                ..Default::default()
+            };
+            ok &= conn
+                .run(
+                    &dialect.close_cursor_sql(&c.handle),
+                    &[],
+                    &options,
+                    &CancellationToken::new(),
+                )
+                .is_ok();
+        }
+        self.end_cursor_transaction_if_idle(conn, ok);
+    }
+
+    /// Ends the transaction begun only for cursors once none is left: committed (it only read),
+    /// or rolled back when closing failed (the transaction was aborted under the cursor).
+    fn end_cursor_transaction_if_idle(&self, conn: &mut dyn DriverConnection, ok: bool) {
+        if self.cursors.lock().is_empty() && self.cursor_transaction.swap(false, Ordering::SeqCst) {
+            let _ = if ok { conn.commit() } else { conn.rollback() };
+        }
+    }
+
+    /// Closes the cursors before the transaction they may live in ends or is written to.
+    fn close_cursors_before(&self, conn: &mut dyn DriverConnection) {
+        if !self.cursors.lock().is_empty() || self.cursor_transaction.load(Ordering::SeqCst) {
+            let dialect = self.dialect();
+            self.close_all_cursors(conn, dialect.as_ref());
+        }
+    }
+
+    // ---- transactions (manual-commit mode) ---------------------------------------------------
+
+    /// Whether every statement commits on its own (the default).
+    pub fn auto_commit(&self) -> bool {
+        !self.transaction.lock().manual_commit
+    }
+
+    /// Switches manual-commit mode. Turning auto-commit back on commits what is pending, as
+    /// as is customary; an engine without transactions refuses manual mode.
+    pub fn set_auto_commit(&self, auto_commit: bool) -> GgsResult<()> {
+        if !auto_commit {
+            if !self
+                .capabilities()
+                .contains(ProviderCapabilities::TRANSACTIONS)
+            {
+                return Err(GgsError::other(
+                    "This engine does not support transactions.",
+                ));
+            }
+            self.transaction.lock().manual_commit = true;
+            return Ok(());
+        }
+        if self.has_pending_transaction() {
+            self.commit()?;
+        }
+        self.transaction.lock().manual_commit = false;
+        Ok(())
+    }
+
+    /// Whether a transaction is open that the user has to commit or roll back: one begun in
+    /// manual-commit mode, or the user's own BEGIN.
+    pub fn has_pending_transaction(&self) -> bool {
+        self.transaction.lock().pending()
+    }
+
+    pub fn commit(&self) -> GgsResult<()> {
+        self.end_transaction(true)
+    }
+
+    pub fn rollback(&self) -> GgsResult<()> {
+        self.end_transaction(false)
+    }
+
+    /// "Commit every N": commits what a running batch has pending, on the batch's own
+    /// connection (the gate is already held).
+    fn commit_batch_part(&self, conn: &mut dyn DriverConnection) -> GgsResult<()> {
+        let tx = *self.transaction.lock();
+        if !tx.pending() {
+            return Ok(());
+        }
+        if tx.driver_transaction {
+            conn.commit()?;
+        } else {
+            conn.execute("COMMIT", &[])?;
+        }
+        self.transaction.lock().clear_pending();
+        Ok(())
+    }
+
+    fn end_transaction(&self, commit: bool) -> GgsResult<()> {
+        let mut gate = self.enter_bounded()?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        self.close_cursors_before(conn.as_mut());
+        let tx = *self.transaction.lock();
+        if !tx.pending() {
+            return Ok(());
+        }
+        let outcome = if tx.driver_transaction {
+            if commit {
+                conn.commit()
+            } else {
+                conn.rollback()
+            }
+        } else {
+            conn.execute(if commit { "COMMIT" } else { "ROLLBACK" }, &[])
+                .map(|_| ())
+        };
+        match outcome {
+            Ok(()) => {
+                self.transaction.lock().clear_pending();
+                Ok(())
+            }
+            Err(error) => {
+                // A failed rollback leaves nothing worth committing either; a failed commit keeps
+                // the transaction pending so the user can still roll it back.
+                if !commit {
+                    self.transaction.lock().clear_pending();
+                }
+                self.check_alive(&mut gate);
+                Err(error)
+            }
+        }
+    }
+
+    /// Runs `work` as one transaction, holding the gate: what the grid writer and an import use.
+    ///
+    /// With nothing pending in auto-commit mode the work gets its own transaction, committed on
+    /// success and rolled back on failure. In manual-commit mode with nothing pending, the work
+    /// begins the transaction and leaves it open for the user; a failure rolls back only what the
+    /// work did, which is all that transaction holds.
+    ///
+    /// When the user already has a transaction open, the work joins it inside a savepoint: a
+    /// failure rolls back to the savepoint only, leaving the user's earlier uncommitted work open
+    /// and intact; success releases the savepoint and leaves the transaction open. A driver without
+    /// savepoints makes the work refused before anything runs (`Grid_CommitPendingFirst`, code
+    /// GGS-TX-0001): the user's work is never rolled back silently.
+    pub fn run_in_transaction<R>(
+        &self,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        let mut gate = self.enter_bounded()?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        self.close_cursors_before(conn.as_mut());
+        let tx = *self.transaction.lock();
+
+        if tx.in_transaction() {
+            if !conn.supports_savepoints() {
+                return Err(GgsError::detailed(commit_pending_first()));
+            }
+            conn.savepoint(WRITE_SAVEPOINT)?;
+            let outcome = work(conn.as_mut());
+            return match outcome {
+                Ok(value) => {
+                    if let Err(error) = conn.release_savepoint(WRITE_SAVEPOINT) {
+                        // What the work did stands inside the user's transaction either way.
+                        tracing::warn!(session = %self.id, %error, "releasing the write savepoint failed");
+                    }
+                    Ok(value)
+                }
+                Err(work_error) => {
+                    let rolled_back = conn.rollback_to_savepoint(WRITE_SAVEPOINT);
+                    let result = match rolled_back {
+                        // The savepoint itself outlives a rollback to it on most engines.
+                        Ok(()) => {
+                            let _ = conn.release_savepoint(WRITE_SAVEPOINT);
+                            Err(work_error)
+                        }
+                        // The work's partial changes may still be inside the user's transaction:
+                        // that must reach the user, never only the log. The transaction stays
+                        // pending so the user can roll it back.
+                        Err(rollback_error) => {
+                            tracing::warn!(session = %self.id, %rollback_error, "rolling back to the write savepoint failed");
+                            Err(GgsError::other(format!(
+                                "{work_error} — and rolling back to the savepoint failed, so part of this change may \
+                                 still be in the open transaction: {rollback_error}"
+                            )))
+                        }
+                    };
+                    self.check_alive(&mut gate);
+                    result
+                }
+            };
+        }
+
+        if tx.manual_commit {
+            conn.begin()?;
+            self.transaction.lock().driver_transaction = true;
+            let outcome = work(conn.as_mut());
+            if outcome.is_err() {
+                // The transaction holds nothing but this work, so undoing it all undoes only it.
+                if let Err(error) = conn.rollback() {
+                    tracing::warn!(session = %self.id, %error, "rolling back after a failed write failed");
+                }
+                self.transaction.lock().clear_pending();
+                self.check_alive(&mut gate);
+            }
+            return outcome;
+        }
+
+        conn.begin()?;
+        match work(conn.as_mut()) {
+            Ok(value) => match conn.commit() {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = conn.rollback();
+                    self.check_alive(&mut gate);
+                    Err(error)
+                }
+            },
+            Err(error) => {
+                if let Err(rollback_error) = conn.rollback() {
+                    tracing::warn!(session = %self.id, %rollback_error, "rollback failed");
+                }
+                self.check_alive(&mut gate);
+                Err(error)
+            }
+        }
+    }
+
+    // ---- activity monitor / session manager ---------------------------------
+
+    /// The server's sessions, where the engine can list them; `None` where it cannot.
+    pub fn activity(&self) -> GgsResult<Option<crate::RowSet>> {
+        let Some(sql) = self.provider.activity_query() else {
+            return Ok(None);
+        };
+        self.with_reader(|conn| conn.query(sql, &[])).map(Some)
+    }
+
+    /// Ends another server session. Refused on a read-only connection, which promises not to
+    /// change the server, and where the engine has no such statement.
+    pub fn kill_session(&self, session_id: &str) -> GgsResult<()> {
+        let Some(sql) = self.provider.kill_session_sql(session_id) else {
+            return Err(GgsError::other("This engine cannot end another session."));
+        };
+        if self.descriptor.is_read_only {
+            let statement = StatementInfo {
+                index: 0,
+                length: sql.len(),
+                text: sql,
+                start_offset: 0,
+                start_line: 1,
+                kind: StatementKind::Other,
+            };
+            return Err(GgsError::detailed(read_only_refusal(&statement)));
+        }
+        self.with_connection(|conn| conn.execute(&sql, &[]))
+            .map(|_| ())
+    }
+
+    // ---- metadata (cached; ids are hierarchical with '/' separators) --------------------------
+
+    pub fn roots(&self) -> GgsResult<Vec<MetadataNode>> {
+        if let Some(cached) = self.metadata_cache.lock().get(ROOT_KEY) {
+            return Ok(cached.clone());
+        }
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        let mut roots =
+            self.with_reader(|conn| catalog.roots(conn, dialect.as_ref(), &self.descriptor))?;
+        if let Some(folder) = self.jobs_folder() {
+            roots.push(folder);
+        }
+        self.metadata_cache
+            .lock()
+            .insert(ROOT_KEY.to_string(), roots.clone());
+        Ok(roots)
+    }
+
+    pub fn children(&self, node: &MetadataNode) -> GgsResult<Vec<MetadataNode>> {
+        if let Some(cached) = self.metadata_cache.lock().get(&node.id) {
+            return Ok(cached.clone());
+        }
+        let children = if node.id == crate::jobs::JOBS_FOLDER_ID {
+            self.job_nodes(node)?
+        } else {
+            let catalog = self.provider.catalog();
+            let dialect = self.dialect();
+            self.with_reader(|conn| catalog.children(conn, dialect.as_ref(), node))?
+        };
+        self.metadata_cache
+            .lock()
+            .insert(node.id.clone(), children.clone());
+        Ok(children)
+    }
+
+    /// The schedulers installed on the server ([`crate::jobs::detect_query`]); empty where the
+    /// engine has none or the login cannot see them.
+    pub fn job_flavours(&self) -> Vec<crate::jobs::JobFlavour> {
+        let engine = crate::admin::Engine::of(&self.provider.id());
+        let Some(sql) = crate::jobs::detect_query(engine) else {
+            return Vec::new();
+        };
+        self.with_reader(|conn| conn.query_strings(sql, &[]))
+            .map(|tokens| crate::jobs::flavours_from(&tokens))
+            .unwrap_or_default()
+    }
+
+    /// The explorer's Jobs folder, where a scheduler is installed.
+    fn jobs_folder(&self) -> Option<MetadataNode> {
+        let flavours = self.job_flavours();
+        if flavours.is_empty() {
+            return None;
+        }
+        let mut folder = MetadataNode::folder(
+            crate::jobs::JOBS_FOLDER_ID,
+            crate::jobs::JOBS_FOLDER_KEY,
+            None,
+        );
+        folder.attributes.insert(
+            crate::jobs::FLAVOUR_ATTRIBUTE.into(),
+            flavours
+                .iter()
+                .map(|f| f.token())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        Some(folder)
+    }
+
+    /// The jobs of every scheduler named by the Jobs folder, as explorer nodes: the name, the
+    /// schedule as annotation, and the job's fields as attributes (`enabled`, `schedule`,
+    /// `description`, `body`, and the flavour).
+    fn job_nodes(&self, folder: &MetadataNode) -> GgsResult<Vec<MetadataNode>> {
+        let tokens: Vec<String> = folder
+            .attributes
+            .get(crate::jobs::FLAVOUR_ATTRIBUTE)
+            .map(|s| s.split(',').map(str::to_string).collect())
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for flavour in crate::jobs::flavours_from(&tokens) {
+            let (_, rows) = self.with_reader(|conn| conn.query(flavour.list_query(), &[]))?;
+            for row in rows {
+                let texts: Vec<Option<String>> =
+                    row.iter().map(|v| v.to_invariant_string()).collect();
+                out.push(job_node(
+                    folder,
+                    flavour,
+                    crate::jobs::Job::from_row(&texts),
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn detail(&self, node: &MetadataNode) -> GgsResult<Option<ObjectDetail>> {
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        self.with_reader(|conn| catalog.detail(conn, dialect.as_ref(), node))
+    }
+
+    pub fn routine_definition(&self, node: &MetadataNode) -> GgsResult<Option<RoutineDefinition>> {
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        self.with_reader(|conn| catalog.routine_definition(conn, dialect.as_ref(), node))
+    }
+
+    pub fn table_definition(&self, node: &MetadataNode) -> GgsResult<Option<TableDefinition>> {
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        self.with_reader(|conn| catalog.table_definition(conn, dialect.as_ref(), node))
+    }
+
+    /// Asks the server for objects whose name contains `text` and finds each again in the tree,
+    /// so it can be revealed and opened like any node: each comes with the ids of the nodes
+    /// above it, root first. `None` where the engine cannot be asked; an object the tree does
+    /// not show (a hidden schema) is left out.
+    pub fn find_objects(&self, text: &str, limit: usize) -> GgsResult<Option<Vec<FoundNode>>> {
+        let catalog = self.provider.catalog();
+        let dialect = self.dialect();
+        let Some(found) =
+            self.with_reader(|conn| catalog.find_objects(conn, dialect.as_ref(), text, limit))?
+        else {
+            return Ok(None);
+        };
+        let mut out: Vec<(MetadataNode, Vec<String>)> = Vec::new();
+        for object in found {
+            if let Some(hit) = self.locate(&object)?
+                && !out.iter().any(|(n, _)| n.id == hit.0.id)
+            {
+                out.push(hit);
+            }
+        }
+        Ok(Some(out))
+    }
+
+    /// Walks the (cached) tree to the node of a found object: into its schema, then the folder
+    /// holding its kind first, the other folders after.
+    fn locate(
+        &self,
+        object: &crate::provider::FoundObject,
+    ) -> GgsResult<Option<(MetadataNode, Vec<String>)>> {
+        use gogosql_abstractions::MetadataNodeKind as K;
+        let family = |kind: K| match kind {
+            K::View | K::MaterializedView => 1,
+            K::Procedure | K::Function => 2,
+            K::Table => 0,
+            _ => 3,
+        };
+        let is_it =
+            |n: &MetadataNode| n.name == object.name && family(n.kind) == family(object.kind);
+        let mut path = Vec::new();
+        let mut level = self.roots()?;
+        if let Some(schema) = &object.schema {
+            let container = level
+                .iter()
+                .find(|n| matches!(n.kind, K::Schema | K::Database) && n.name == *schema)
+                .or_else(|| {
+                    level.iter().find(|n| {
+                        matches!(n.kind, K::Schema | K::Database)
+                            && n.name.eq_ignore_ascii_case(schema)
+                    })
+                })
+                .cloned();
+            let Some(container) = container else {
+                return Ok(None);
+            };
+            path.push(container.id.clone());
+            level = self.children(&container)?;
+        }
+        if let Some(node) = level.iter().find(|n| is_it(n)) {
+            return Ok(Some((node.clone(), path)));
+        }
+        let folder_key = match family(object.kind) {
+            0 => "Metadata_Tables",
+            1 => "Metadata_Views",
+            _ => "Metadata_Routines",
+        };
+        // Only the folders that can hold such an object: reading triggers or indexes to look for
+        // a table would cost a round trip for nothing.
+        let holds = |n: &&MetadataNode| {
+            n.kind == K::Folder
+                && matches!(
+                    n.display_name_key.as_deref(),
+                    Some("Metadata_Tables" | "Metadata_Views" | "Metadata_Routines")
+                )
+        };
+        let mut folders: Vec<&MetadataNode> = level.iter().filter(holds).collect();
+        folders.sort_by_key(|f| f.display_name_key.as_deref() != Some(folder_key));
+        for folder in folders {
+            if let Some(node) = self.children(folder)?.into_iter().find(|n| is_it(n)) {
+                path.push(folder.id.clone());
+                return Ok(Some((node, path)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drops cached children of `scope` and of every node below it; `None` drops everything.
+    pub fn invalidate(&self, scope: Option<&MetadataNode>) {
+        // Whatever completion read from the catalogue is stale along with it.
+        *self.completion_cache.lock() = CompletionCache::default();
+        let mut cache = self.metadata_cache.lock();
+        let Some(scope) = scope else {
+            cache.clear();
+            return;
+        };
+        // Dropping the subtree root is not enough: descendants cached under their own ids would
+        // otherwise survive a refresh and keep showing objects that no longer exist.
+        let prefix = format!("{}/", scope.id);
+        cache.retain(|key, _| key != &scope.id && !key.starts_with(&prefix));
+    }
+
+    // ---- scripting and plans -----------------------------------------------------------------
+
+    pub fn can_script(&self, node: &MetadataNode, kind: ScriptKind) -> bool {
+        self.provider.scripter().can_script(node, kind)
+    }
+
+    pub fn script(&self, node: &MetadataNode, kind: ScriptKind) -> GgsResult<Option<String>> {
+        let scripter = self.provider.scripter();
+        if !scripter.can_script(node, kind) {
+            return Ok(None);
+        }
+        let dialect = self.dialect();
+        self.with_reader(|conn| scripter.script(conn, dialect.as_ref(), node, kind))
+    }
+
+    pub fn can_explain(&self) -> bool {
+        self.provider.plan_reader().is_some()
+    }
+
+    /// The engine's own plan for `sql`; an engine without plan support says so rather than
+    /// returning an empty plan.
+    /// The plan for `sql` with explain options (EXPLAIN ANALYZE, BUFFERS…). An engine that
+    /// cannot honour an option answers with the plain plan.
+    pub fn explain_with(
+        &self,
+        sql: &str,
+        options: gogosql_abstractions::PlanOptions,
+    ) -> GgsResult<ExecutionPlan> {
+        let Some(reader) = self.provider.plan_reader() else {
+            return Err(GgsError::other(
+                "This engine cannot show an execution plan.",
+            ));
+        };
+        if sql.trim().is_empty() {
+            return Err(GgsError::other("There is no statement to explain."));
+        }
+        let dialect = self.dialect();
+        self.with_connection(|conn| reader.explain_with(conn, dialect.as_ref(), sql, options))
+    }
+
+    /// Whether the engine can run a statement and report its real plan.
+    pub fn can_analyze(&self) -> bool {
+        self.provider
+            .plan_reader()
+            .is_some_and(|r| r.supports_analyze())
+    }
+
+    pub fn explain(&self, sql: &str) -> GgsResult<ExecutionPlan> {
+        let Some(reader) = self.provider.plan_reader() else {
+            return Err(GgsError::other(
+                "This engine cannot show an execution plan.",
+            ));
+        };
+        if sql.trim().is_empty() {
+            return Err(GgsError::other("There is no statement to explain."));
+        }
+        let dialect = self.dialect();
+        self.with_connection(|conn| reader.explain(conn, dialect.as_ref(), sql))
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A pending transaction is rolled back rather than left to the driver's whim.
+        if let Some(mut conn) = self.connection.get_mut().take() {
+            self.rollback_pending_quietly(conn.as_mut());
+        }
+    }
+}
+
+fn result_columns(columns: &[DriverColumn]) -> Vec<ResultColumn> {
+    columns
+        .iter()
+        .enumerate()
+        .map(|(ordinal, c)| ResultColumn {
+            ordinal,
+            name: c.name.clone(),
+            engine_type_name: c.engine_type_name.clone(),
+            kind: c.kind,
+            hidden: c.hidden,
+        })
+        .collect()
+}
+
+/// The savepoint a write joining the user's transaction runs inside.
+const WRITE_SAVEPOINT: &str = "ggs_write";
+/// The savepoint that protects the user's transaction while a cursor is opened in it.
+const CURSOR_SAVEPOINT: &str = "ggs_cursor";
+
+/// Whether a statement can be read through a cursor: a plain query (SELECT, WITH, VALUES, TABLE)
+/// that writes nothing and creates nothing (no INSERT/UPDATE/DELETE/MERGE, no SELECT INTO).
+fn cursor_eligible(statement: &StatementInfo, dialect: &dyn Dialect) -> bool {
+    if statement.kind != StatementKind::Query {
+        return false;
+    }
+    let mut words = tokenizer::tokenize(&statement.text, Some(dialect.splitter_options()))
+        .into_iter()
+        .filter(|t| t.kind == tokenizer::TokenKind::Word || t.text == ";")
+        .map(|t| t.text.to_ascii_uppercase());
+    let Some(first) = words.next() else {
+        return false;
+    };
+    matches!(first.as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE")
+        && words.all(|w| {
+            !matches!(
+                w.as_str(),
+                "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "INTO" | ";"
+            )
+        })
+}
+
+/// The refusal of a write while the user's transaction is pending on a driver without savepoints.
+pub fn commit_pending_first() -> ErrorDetail {
+    let mut detail = ErrorDetail::new("Grid_CommitPendingFirst")
+        .code("GGS-TX-0001")
+        .severity(ErrorSeverity::Warning)
+        .remediation("Remediation_CommitOrRollBackFirst");
+    detail.correlation_id = CorrelationId::new();
+    detail
+}
+
+/// What the first use after a lost connection reports when a transaction was pending: the server
+/// rolled it back; the next use reopens the connection.
+pub fn transaction_lost() -> ErrorDetail {
+    let mut detail = ErrorDetail::new("Session_TransactionLost")
+        .code("GGS-TX-0002")
+        .severity(ErrorSeverity::Error)
+        .connection_lost();
+    detail.correlation_id = CorrelationId::new();
+    detail
+}
+
+/// The refusal of a statement on a read-only connection.
+pub fn read_only_refusal(statement: &StatementInfo) -> ErrorDetail {
+    let mut detail = ErrorDetail::new("Error_ReadOnlyConnection")
+        .code("GGS-RO-0001")
+        .severity(ErrorSeverity::Error)
+        .remediation("Remediation_UseWritableConnection");
+    detail.correlation_id = CorrelationId::new();
+    detail.statement_text = Some(statement.text.clone());
+    detail.statement_offset = Some(statement.start_offset);
+    detail
+}
+
+#[cfg(test)]
+mod tests;
+
+/// An explorer node for a job of the Jobs folder.
+pub fn job_node(
+    folder: &MetadataNode,
+    flavour: crate::jobs::JobFlavour,
+    job: crate::jobs::Job,
+) -> MetadataNode {
+    let mut node = MetadataNode::new(
+        format!("{}/{}/{}", folder.id, flavour.token(), job.name),
+        job.name.clone(),
+        gogosql_abstractions::MetadataNodeKind::Job,
+    );
+    node.parent_id = Some(folder.id.clone());
+    let schedule = job.schedule.trim().to_string();
+    node.annotation = (!schedule.is_empty()).then(|| schedule.clone());
+    let a = &mut node.attributes;
+    a.insert(
+        crate::jobs::FLAVOUR_ATTRIBUTE.into(),
+        flavour.token().into(),
+    );
+    a.insert("enabled".into(), job.enabled.to_string());
+    a.insert("schedule".into(), schedule);
+    a.insert("description".into(), job.description.trim().to_string());
+    a.insert("body".into(), job.body);
+    node
+}
+
+/// The job an explorer node of the Jobs folder stands for, with its scheduler.
+pub fn job_of(node: &MetadataNode) -> Option<(crate::jobs::JobFlavour, crate::jobs::Job)> {
+    if node.kind != gogosql_abstractions::MetadataNodeKind::Job {
+        return None;
+    }
+    let a = &node.attributes;
+    let flavour = crate::jobs::JobFlavour::from_token(a.get(crate::jobs::FLAVOUR_ATTRIBUTE)?)?;
+    let text = |k: &str| a.get(k).cloned().unwrap_or_default();
+    Some((
+        flavour,
+        crate::jobs::Job {
+            name: node.name.clone(),
+            enabled: crate::jobs::is_true(&text("enabled")),
+            schedule: text("schedule"),
+            description: text("description"),
+            body: text("body"),
+        },
+    ))
+}

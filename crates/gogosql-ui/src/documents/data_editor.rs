@@ -1,0 +1,912 @@
+//! The data editor document: a table's rows a page at a time, with a WHERE filter and an ORDER BY
+//! typed by the user, and the same editable grid as query results (it is editable whenever the
+//! engine identifies the table, which a plain `SELECT *` of one table always lets it do).
+
+use super::{Document, DocumentId, DocumentStatus};
+use crate::commands::AppCommand;
+use crate::i18n::{t, tf};
+use crate::icons;
+use crate::results::grid::{GridEvent, ResultGrid};
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::Palette;
+use crate::widgets::{self, AccentButton, IconButton};
+use egui::{Id, Key, Margin, RichText, Ui};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionOptions, ExecutionRequest,
+    MetadataNode, RowChangeResult, RowLimitPlacement, StatementInfo, StatementKind,
+    StatementResult,
+};
+use gogosql_data::Session;
+use parking_lot::Mutex;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const PAGE_SIZE: usize = 200;
+
+/// The SELECT for one page. Paging is written per engine: `LIMIT/OFFSET`, `OFFSET … FETCH` (which
+/// SQL Server only accepts after an ORDER BY, hence the neutral one when none was given).
+pub fn page_sql(
+    placement: Option<RowLimitPlacement>,
+    terminator: &str,
+    table: &str,
+    filter: &str,
+    order: &str,
+    page: usize,
+    page_size: usize,
+) -> String {
+    let mut sql = format!("SELECT *\nFROM {table}");
+    let filter = filter.trim().trim_end_matches(';');
+    if !filter.is_empty() {
+        sql.push_str(&format!("\nWHERE {filter}"));
+    }
+    let order = order.trim().trim_end_matches(';');
+    // One row more than a page tells whether another page exists.
+    let fetch = page_size + 1;
+    let offset = page * page_size;
+    let Some(placement) = placement else {
+        // No OFFSET form on this connection: no limit; the read is capped by max_rows and the
+        // earlier pages are skipped by the caller (see `page_fetch`).
+        if !order.is_empty() {
+            sql.push_str(&format!("\nORDER BY {order}"));
+        }
+        sql.push_str(terminator);
+        return sql;
+    };
+    match placement {
+        RowLimitPlacement::TrailingLimit => {
+            if !order.is_empty() {
+                sql.push_str(&format!("\nORDER BY {order}"));
+            }
+            sql.push_str(&format!("\nLIMIT {fetch} OFFSET {offset}"));
+        }
+        RowLimitPlacement::TrailingFetchFirst | RowLimitPlacement::LeadingTop => {
+            if !order.is_empty() {
+                sql.push_str(&format!("\nORDER BY {order}"));
+            } else if placement == RowLimitPlacement::LeadingTop {
+                sql.push_str("\nORDER BY (SELECT NULL)");
+            }
+            sql.push_str(&format!(
+                "\nOFFSET {offset} ROWS FETCH NEXT {fetch} ROWS ONLY"
+            ));
+        }
+    }
+    sql.push_str(terminator);
+    sql
+}
+
+/// How many rows to read for a page, and how many of them to skip: with a SQL limit only the
+/// page (plus one row telling whether another follows); without one, every row up to the end of
+/// the page, the earlier pages' rows skipped.
+pub fn page_fetch(sql_limit: bool, page: usize, page_size: usize) -> (usize, usize) {
+    if sql_limit {
+        (page_size + 1, 0)
+    } else {
+        ((page + 1) * page_size + 1, page * page_size)
+    }
+}
+
+/// The edits kept for rows of other pages as the writer takes them. `original_values` is the row
+/// as it was read (kept with the edit), exactly as for an edit of the page shown, so the same
+/// checks apply; edits saved before rows were kept (older snapshots) fall back to the key values
+/// with the other cells NULL. Returns the changes and how many edits name a column the result no
+/// longer has.
+pub fn changes_from_pending(
+    result: &gogosql_abstractions::ResultSet,
+    edits: &super::snapshot::PendingEdits,
+) -> (Vec<gogosql_abstractions::RowChange>, usize) {
+    use gogosql_abstractions::{RowChange, RowChangeKind, Value};
+    let column = |name: &str| result.columns.iter().position(|c| c.name == name);
+    let mut missing = 0;
+    let Some(keys) = edits
+        .key_columns
+        .iter()
+        .map(|k| column(k))
+        .collect::<Option<Vec<usize>>>()
+    else {
+        return (
+            Vec::new(),
+            edits.updates.len() + edits.deletes.len() + edits.inserts.len(),
+        );
+    };
+    let saved_column = |name: &str| edits.columns.iter().position(|c| c == name);
+    // Whether every column of the result has its original value kept: only then can the
+    // concurrency check compare more than the key.
+    let complete = |key: &[Value]| {
+        edits.original(key).is_some()
+            && result
+                .columns
+                .iter()
+                .all(|c| saved_column(&c.name).is_some())
+    };
+    let row_of = |key: &[Value]| {
+        let original = edits.original(key);
+        let mut row: Vec<Value> = result
+            .columns
+            .iter()
+            .map(|c| {
+                original
+                    .and_then(|o| saved_column(&c.name).and_then(|i| o.get(i)))
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
+            .collect();
+        for (k, v) in keys.iter().zip(key) {
+            row[*k] = v.clone();
+        }
+        row
+    };
+    let mut cells = |named: &std::collections::BTreeMap<String, Value>| {
+        let mut out = std::collections::BTreeMap::new();
+        for (name, value) in named {
+            match column(name) {
+                Some(c) => {
+                    out.insert(c, value.clone());
+                }
+                None => missing += 1,
+            }
+        }
+        out
+    };
+    let mut out = Vec::new();
+    for key in &edits.deletes {
+        out.push(RowChange {
+            kind: RowChangeKind::Delete,
+            original_values: Some(row_of(key)),
+            changed_values: Default::default(),
+            original_is_complete: complete(key),
+        });
+    }
+    for u in &edits.updates {
+        let changed = cells(&u.cells);
+        if !changed.is_empty() {
+            out.push(RowChange {
+                kind: RowChangeKind::Update,
+                original_values: Some(row_of(&u.key)),
+                changed_values: changed,
+                original_is_complete: complete(&u.key),
+            });
+        }
+    }
+    for i in &edits.inserts {
+        let changed = cells(i);
+        if !changed.is_empty() {
+            out.push(RowChange {
+                kind: RowChangeKind::Insert,
+                original_values: None,
+                changed_values: changed,
+                original_is_complete: false,
+            });
+        }
+    }
+    (out, missing)
+}
+
+/// How many edits wait for other pages.
+fn other_pages_count(edits: Option<&super::snapshot::PendingEdits>) -> usize {
+    edits.map_or(0, |e| {
+        e.updates.len() + e.deletes.len() + e.inserts.iter().filter(|i| !i.is_empty()).count()
+    })
+}
+
+/// A page being read: the task, where its results arrive, and when it started.
+type PageLoad = (Pending<()>, Arc<Mutex<Vec<StatementResult>>>, Instant);
+
+pub struct DataEditorDocument {
+    id: DocumentId,
+    session: Arc<Session>,
+    node: MetadataNode,
+    filter: String,
+    order: String,
+    page: usize,
+    has_next: bool,
+    grid: Option<ResultGrid>,
+    loading: Option<PageLoad>,
+    /// The page being loaded: `page` moves to it only once rows arrive.
+    loading_page: usize,
+    /// Rows of earlier pages to drop from the page being read (no SQL OFFSET on the engine).
+    loading_skip: usize,
+    error: Option<String>,
+    apply: Option<(Pending<RowChangeResult>, usize)>,
+    last_run: Option<(usize, Duration)>,
+    started: bool,
+    /// Edits saved by an earlier run not yet reapplied: each page read takes the ones whose rows it
+    /// holds, the rest wait for their page.
+    restore: Option<super::snapshot::PendingEdits>,
+    /// The running apply also writes the edits kept for other pages.
+    applying_other_pages: bool,
+}
+
+impl DataEditorDocument {
+    pub fn new(id: DocumentId, session: Arc<Session>, node: MetadataNode) -> Self {
+        Self {
+            id,
+            session,
+            node,
+            filter: String::new(),
+            order: String::new(),
+            page: 0,
+            has_next: false,
+            grid: None,
+            loading: None,
+            loading_page: 0,
+            loading_skip: 0,
+            error: None,
+            apply: None,
+            last_run: None,
+            started: false,
+            restore: None,
+            applying_other_pages: false,
+        }
+    }
+
+    /// Edits from a snapshot, reapplied by row key when the rows arrive.
+    pub fn with_pending(mut self, pending: Option<super::snapshot::PendingEdits>) -> Self {
+        self.restore = pending.filter(|p| !p.is_empty());
+        self
+    }
+
+    /// Starts with a filter and an order (work sessions restore them).
+    pub fn with_filter(mut self, filter: String, order: String) -> Self {
+        self.filter = filter;
+        self.order = order;
+        self
+    }
+
+    fn table(&self) -> String {
+        self.node.qualified_name.clone().unwrap_or_else(|| {
+            let dialect = self.session.dialect();
+            dialect.qualified_name(self.node.schema_name.as_deref(), &self.node.name)
+        })
+    }
+
+    fn load(&mut self, state: &mut AppState) {
+        self.load_page(state, self.page);
+    }
+
+    fn load_page(&mut self, state: &mut AppState, page: usize) {
+        if self.loading.is_some() {
+            return;
+        }
+        // Edits of this page are kept by row key (with the rows as read) while another page is
+        // shown, and written together with that page's by one Apply; new rows move along with
+        // the page shown. Without a key, edits of existing rows could land on the wrong rows, so
+        // the page cannot change until they are applied.
+        if let Some(grid) = &mut self.grid
+            && (grid.pending_count() > 0 || grid.inserted_count() > 0)
+            && let Some(current) = grid.export_pending()
+        {
+            self.restore = Some(match self.restore.take() {
+                Some(r) => current.merged(&r),
+                None => current,
+            });
+            grid.revert();
+        }
+        if let Some(grid) = &self.grid
+            && grid.pending_count() > 0
+        {
+            state.notify_simple(
+                gogosql_abstractions::NotificationSeverity::Warning,
+                "Grid_DiscardTitle",
+                Some("DataEditor_ApplyFirst"),
+                &[],
+            );
+            return;
+        }
+        let dialect = self.session.dialect();
+        let placement = dialect.page_row_limit();
+        let sql = page_sql(
+            placement,
+            dialect.statement_terminator(),
+            &self.table(),
+            &self.filter,
+            &self.order,
+            page,
+            PAGE_SIZE,
+        );
+        let (max_rows, skip) = page_fetch(placement.is_some(), page, PAGE_SIZE);
+        self.loading_skip = skip;
+        let statement = StatementInfo {
+            index: 0,
+            length: sql.len(),
+            text: sql,
+            start_offset: 0,
+            start_line: 1,
+            kind: StatementKind::Query,
+        };
+        let request = ExecutionRequest {
+            statements: vec![statement],
+            options: ExecutionOptions {
+                max_rows,
+                ..Default::default()
+            },
+        };
+        let collector: Arc<Mutex<Vec<StatementResult>>> = Arc::default();
+        let sink = collector.clone();
+        let session = self.session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("DataEditor_Loading")
+            .category(BackgroundTaskCategory::Query)
+            .owner(self.session.id().to_string())
+            .args(&[&self.node.name]);
+        let pending = state.spawn(descriptor, move |ctx, cancel| {
+            session.execute(&request, ctx, cancel, &mut |r| sink.lock().push(r))
+        });
+        self.loading = Some((pending, collector, Instant::now()));
+        self.loading_page = page;
+        self.error = None;
+    }
+
+    fn poll(&mut self, state: &mut AppState) {
+        if let Some((pending, collector, started)) = &self.loading
+            && let Some(outcome) = pending.poll()
+        {
+            let elapsed = started.elapsed();
+            let results: Vec<StatementResult> = std::mem::take(&mut *collector.lock());
+            self.loading = None;
+            for result in results {
+                match result {
+                    StatementResult::ResultSet(mut set) => {
+                        self.page = self.loading_page;
+                        let mut rows = set.rows.rows.clone();
+                        rows.drain(..self.loading_skip.min(rows.len()));
+                        self.has_next = rows.len() > PAGE_SIZE;
+                        rows.truncate(PAGE_SIZE);
+                        self.last_run = Some((rows.len(), elapsed));
+                        set.rows = Arc::new(gogosql_abstractions::RowStore {
+                            rows,
+                            is_truncated: false,
+                            cursor: None,
+                        });
+                        match &mut self.grid {
+                            Some(grid) => grid.set_result(set),
+                            None => {
+                                let mut grid =
+                                    ResultGrid::new(Id::unique(("data_grid", self.id)), set);
+                                grid.show_export = true;
+                                grid.session_id = Some(self.session.id());
+                                self.grid = Some(grid);
+                            }
+                        }
+                    }
+                    StatementResult::Error { error, .. } => {
+                        self.error = Some(crate::results::cards::error_text(&error));
+                    }
+                    _ => {}
+                }
+            }
+            if let Err(error) = outcome
+                && !error.is_cancelled()
+                && self.error.is_none()
+            {
+                self.error = Some(error.to_string());
+            }
+            if let Some(grid) = &mut self.grid
+                && let Some(edits) = self.restore.take()
+            {
+                let (rest, missing) = grid.restore_pending(&edits);
+                // Edits of rows on other pages wait until their page is read.
+                self.restore = Some(rest).filter(|r| !r.is_empty());
+                if missing > 0 {
+                    state.notify_simple(
+                        gogosql_abstractions::NotificationSeverity::Warning,
+                        "DataEditor_RestoredEditsTitle",
+                        Some("DataEditor_RestoredEditsMissing"),
+                        &[missing.to_string()],
+                    );
+                }
+            }
+        }
+        if let Some((pending, count)) = &self.apply
+            && let Some(outcome) = pending.poll()
+        {
+            let count = *count;
+            self.apply = None;
+            if let Some(grid) = &mut self.grid {
+                grid.applying = false;
+                match outcome {
+                    Ok(_) => {
+                        grid.mark_applied(count);
+                        if std::mem::take(&mut self.applying_other_pages) {
+                            self.restore = None;
+                        }
+                    }
+                    Err(error) if !error.is_cancelled() => {
+                        self.applying_other_pages = false;
+                        state.report(&error, "Grid_ApplyFailed");
+                    }
+                    Err(_) => self.applying_other_pages = false,
+                }
+            }
+        }
+    }
+}
+
+impl Document for DataEditorDocument {
+    fn id(&self) -> DocumentId {
+        self.id
+    }
+
+    fn title(&self) -> String {
+        self.node.name.clone()
+    }
+
+    fn icon(&self) -> &'static str {
+        icons::DATA_EDITOR
+    }
+
+    fn has_unsaved_work(&self) -> bool {
+        self.grid.as_ref().is_some_and(|g| g.pending_count() > 0)
+            || other_pages_count(self.restore.as_ref()) > 0
+    }
+
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        Some(super::snapshot::DocumentSnapshot::DataEditor {
+            connection_id: super::connection_id(&self.session),
+            node: self.node.clone(),
+            filter: self.filter.clone(),
+            order: self.order.clone(),
+            // Still unrestored edits stay saved until the rows they belong to are read.
+            pending: {
+                let current = self.grid.as_ref().and_then(|g| g.export_pending());
+                match (current, &self.restore) {
+                    (Some(c), Some(r)) => Some(c.merged(r)),
+                    (Some(c), None) => Some(c),
+                    (None, r) => r.clone(),
+                }
+            },
+        })
+    }
+
+    fn has_uncommitted_changes(&self) -> bool {
+        self.has_unsaved_work()
+    }
+
+    fn session(&self) -> Option<Arc<Session>> {
+        Some(self.session.clone())
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        let p = Palette::of(ui.ctx());
+        if !std::mem::replace(&mut self.started, true) {
+            self.load(state);
+        }
+        self.poll(state);
+        if self.loading.is_some() || self.apply.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if !self.session.is_open() {
+            widgets::placeholder(ui, t("StatusBar_NoConnection"));
+            return;
+        }
+
+        let mut reload: Option<usize> = None;
+        widgets::toolbar(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{}  {}", icons::TABLE, self.table()))
+                    .family(crate::theme::semibold_family()),
+            );
+            widgets::toolbar_separator(ui);
+            ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text(t("DataEditor_FilterHint"))
+                    .code_editor()
+                    .desired_width(260.0)
+                    .margin(Margin::symmetric(6, 3)),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                reload = Some(0);
+            }
+            ui.label(
+                RichText::new("ORDER BY")
+                    .monospace()
+                    .color(p.syntax_keyword),
+            );
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut self.order)
+                    .hint_text(t("DataEditor_OrderHint"))
+                    .code_editor()
+                    .desired_width(160.0)
+                    .margin(Margin::symmetric(6, 3)),
+            );
+            if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                reload = Some(0);
+            }
+            if ui
+                .add(
+                    AccentButton::new(t("DataEditor_Apply"))
+                        .icon(icons::FILTER)
+                        .enabled(self.loading.is_none()),
+                )
+                .clicked()
+            {
+                reload = Some(0);
+            }
+            if ui
+                .add(
+                    IconButton::new(icons::REFRESH, t("Metadata_Refresh"))
+                        .enabled(self.loading.is_none()),
+                )
+                .clicked()
+            {
+                reload = Some(self.page);
+            }
+            widgets::toolbar_separator(ui);
+            if ui
+                .add(
+                    IconButton::new(icons::FIRST_PAGE, t("DataEditor_FirstPage"))
+                        .enabled(self.page > 0 && self.loading.is_none()),
+                )
+                .clicked()
+            {
+                reload = Some(0);
+            }
+            if ui
+                .add(
+                    IconButton::new(icons::CARET_LEFT, t("DataEditor_PreviousPage"))
+                        .enabled(self.page > 0 && self.loading.is_none()),
+                )
+                .clicked()
+            {
+                reload = Some(self.page - 1);
+            }
+            ui.label(RichText::new(tf("DataEditor_Page", &[&(self.page + 1)])).size(12.0));
+            if ui
+                .add(
+                    IconButton::new(icons::CARET_RIGHT, t("DataEditor_NextPage"))
+                        .enabled(self.has_next && self.loading.is_none()),
+                )
+                .clicked()
+            {
+                reload = Some(self.page + 1);
+            }
+            widgets::toolbar_separator(ui);
+            // The grid's column filter becomes the WHERE clause (read again on the server).
+            let grid_where = self.grid.as_ref().and_then(|g| {
+                g.tools.filter.is_active().then(|| {
+                    g.tools
+                        .filter
+                        .where_sql(&g.result.columns, Some(self.session.dialect().as_ref()))
+                })
+            });
+            if let Some(clause) = grid_where
+                && ui
+                    .add(IconButton::new(
+                        icons::FILTER,
+                        t("DataEditor_UseGridFilter"),
+                    ))
+                    .clicked()
+            {
+                self.filter = clause;
+                if let Some(g) = &mut self.grid {
+                    g.tools.filter.conditions.clear();
+                }
+                reload = Some(0);
+            }
+            if ui
+                .add(IconButton::new(
+                    icons::SQL_FILE,
+                    t("DataEditor_OpenInEditor"),
+                ))
+                .clicked()
+            {
+                let dialect = self.session.dialect();
+                let sql = page_sql(
+                    dialect.page_row_limit(),
+                    dialect.statement_terminator(),
+                    &self.table(),
+                    &self.filter,
+                    &self.order,
+                    self.page,
+                    PAGE_SIZE,
+                );
+                state.send(AppCommand::NewQuery(crate::commands::EditorRequest {
+                    session: Some(self.session.clone()),
+                    sql: Some(sql),
+                    title: None,
+                    run: false,
+                    path: None,
+                }));
+            }
+            if self.loading.is_some() {
+                widgets::indeterminate_bar(ui, 60.0, 4.0);
+            }
+        });
+        if let Some(page) = reload {
+            self.load_page(state, page);
+        }
+        if let Some(error) = &self.error {
+            egui::Frame::new()
+                .fill(p.danger.gamma_multiply(0.12))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}  {error}", icons::ERROR)).color(p.danger),
+                        )
+                        .wrap(),
+                    );
+                });
+        }
+        let Some(grid) = &mut self.grid else {
+            if self.loading.is_some() {
+                widgets::placeholder(ui, t("Metadata_Loading"));
+            }
+            return;
+        };
+        grid.other_pages_pending = other_pages_count(self.restore.as_ref());
+        let events = grid.show(ui, state);
+        if std::mem::take(&mut grid.reverted) {
+            self.restore = None;
+            grid.other_pages_pending = 0;
+        }
+        let mut reload_next = false;
+        for event in events {
+            match event {
+                GridEvent::Preview(mut changes) => {
+                    if let Some(other) = &self.restore {
+                        changes.extend(changes_from_pending(&grid.result, other).0);
+                    }
+                    super::sql_editor::show_preview(state, &self.session, &grid.result, &changes)
+                }
+                GridEvent::Apply(mut changes) => {
+                    if self.apply.is_none() {
+                        grid.applying = true;
+                        // One Apply writes every page's edits, in one transaction.
+                        if let Some(other) = &self.restore {
+                            let (more, missing) = changes_from_pending(&grid.result, other);
+                            if missing > 0 {
+                                state.notify_simple(
+                                    gogosql_abstractions::NotificationSeverity::Warning,
+                                    "DataEditor_RestoredEditsTitle",
+                                    Some("DataEditor_RestoredEditsMissing"),
+                                    &[missing.to_string()],
+                                );
+                            }
+                            changes.extend(more);
+                            self.applying_other_pages = true;
+                        }
+                        let count = changes.len();
+                        self.apply = Some((
+                            super::sql_editor::spawn_apply(
+                                state,
+                                self.session.clone(),
+                                grid.result.clone(),
+                                changes,
+                            ),
+                            count,
+                        ));
+                    }
+                }
+                GridEvent::Export => {
+                    let source = gogosql_abstractions::ExportSource::Table {
+                        qualified_name: self
+                            .node
+                            .qualified_name
+                            .clone()
+                            .unwrap_or_else(|| self.node.name.clone()),
+                        display_name: self.node.name.clone(),
+                    };
+                    state.send(AppCommand::ExportWizard {
+                        session: Some(self.session.clone()),
+                        sources: vec![source],
+                    });
+                }
+                // Pages already bring more rows: "load more" is the next page.
+                GridEvent::LoadMore(_) if self.has_next => reload_next = true,
+                GridEvent::LoadMore(_) | GridEvent::SaveChart(_) => {}
+                GridEvent::OpenSql(sql) => {
+                    state.send(AppCommand::NewQuery(crate::commands::EditorRequest {
+                        session: Some(self.session.clone()),
+                        sql: Some(sql),
+                        title: None,
+                        run: false,
+                        path: None,
+                    }));
+                }
+            }
+        }
+        if reload_next {
+            self.load_page(state, self.page + 1);
+        }
+    }
+
+    fn on_close(&mut self, _state: &mut AppState) {
+        if let Some((pending, _, _)) = &self.loading {
+            pending.cancel();
+        }
+    }
+
+    fn status(&self) -> DocumentStatus {
+        DocumentStatus {
+            caret: None,
+            last_run: self.last_run,
+            pending_transaction: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_kept_for_other_pages_become_changes_found_by_key() {
+        use crate::documents::snapshot::{PendingEdits, PendingUpdate};
+        use gogosql_abstractions::*;
+        let column = |ordinal, name: &str| ResultColumn {
+            ordinal,
+            name: name.into(),
+            engine_type_name: "text".into(),
+            kind: ValueKind::Text,
+            hidden: false,
+        };
+        let result = ResultSet {
+            statement: StatementInfo {
+                index: 0,
+                text: "select".into(),
+                start_offset: 0,
+                length: 6,
+                start_line: 1,
+                kind: StatementKind::Query,
+            },
+            elapsed: Duration::from_millis(1),
+            result_set_index: 0,
+            columns: vec![column(0, "id"), column(1, "name")],
+            rows: Arc::new(RowStore::default()),
+            identity: ResultIdentity {
+                reason: ResultEditability::Editable,
+                key_ordinals: vec![0],
+                writable_ordinals: vec![0, 1],
+                ..Default::default()
+            },
+        };
+        let edits = PendingEdits {
+            key_columns: vec!["id".into()],
+            updates: vec![PendingUpdate {
+                key: vec![Value::Int(7)],
+                cells: [
+                    ("name".to_string(), Value::Text("x".into())),
+                    ("gone".into(), Value::Null),
+                ]
+                .into(),
+            }],
+            deletes: vec![vec![Value::Int(9)]],
+            inserts: vec![],
+            ..Default::default()
+        };
+        let (changes, missing) = changes_from_pending(&result, &edits);
+        assert_eq!(missing, 1);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].kind, RowChangeKind::Delete);
+        assert_eq!(
+            changes[0].original_values,
+            Some(vec![Value::Int(9), Value::Null])
+        );
+        assert_eq!(changes[1].kind, RowChangeKind::Update);
+        assert_eq!(
+            changes[1].changed_values.get(&1),
+            Some(&Value::Text("x".into()))
+        );
+        assert_eq!(other_pages_count(Some(&edits)), 2);
+        // Keys the result does not have: nothing can be found, everything is missing.
+        let lost = PendingEdits {
+            key_columns: vec!["nope".into()],
+            ..edits
+        };
+        assert_eq!(changes_from_pending(&result, &lost), (vec![], 2));
+    }
+
+    #[test]
+    fn off_page_edits_carry_the_rows_as_read() {
+        use crate::documents::snapshot::{PendingEdits, PendingOriginal, PendingUpdate};
+        use gogosql_abstractions::{
+            ResultColumn, ResultEditability, ResultIdentity, ResultSet, RowStore, StatementInfo,
+            Value, ValueKind,
+        };
+        let column = |i: usize, n: &str| ResultColumn {
+            ordinal: i,
+            name: n.into(),
+            engine_type_name: "TEXT".into(),
+            kind: ValueKind::Text,
+            hidden: false,
+        };
+        // The result now lists the columns in another order than when the rows were read.
+        let result = ResultSet {
+            statement: StatementInfo {
+                index: 0,
+                text: String::new(),
+                start_offset: 0,
+                length: 0,
+                start_line: 1,
+                kind: StatementKind::Query,
+            },
+            elapsed: Duration::ZERO,
+            result_set_index: 0,
+            columns: vec![column(0, "name"), column(1, "id")],
+            rows: Arc::new(RowStore::default()),
+            identity: ResultIdentity {
+                reason: ResultEditability::Editable,
+                key_ordinals: vec![1],
+                writable_ordinals: vec![0, 1],
+                ..Default::default()
+            },
+        };
+        let edits = PendingEdits {
+            key_columns: vec!["id".into()],
+            updates: vec![PendingUpdate {
+                key: vec![Value::Int(7)],
+                cells: [("name".to_string(), Value::Text("new".into()))].into(),
+            }],
+            deletes: vec![vec![Value::Int(9)]],
+            inserts: vec![Default::default()],
+            columns: vec!["id".into(), "name".into()],
+            originals: vec![
+                PendingOriginal {
+                    key: vec![Value::Int(7)],
+                    row: vec![Value::Int(7), Value::Text("old".into())],
+                },
+                PendingOriginal {
+                    key: vec![Value::Int(9)],
+                    row: vec![Value::Int(9), Value::Text("gone".into())],
+                },
+            ],
+        };
+        let (changes, missing) = changes_from_pending(&result, &edits);
+        assert_eq!(missing, 0);
+        // The empty new row is no change.
+        assert_eq!(changes.len(), 2);
+        assert_eq!(
+            changes[0].original_values,
+            Some(vec![Value::Text("gone".into()), Value::Int(9)])
+        );
+        assert_eq!(
+            changes[1].original_values,
+            Some(vec![Value::Text("old".into()), Value::Int(7)])
+        );
+        assert_eq!(other_pages_count(Some(&edits)), 2);
+    }
+
+    #[test]
+    fn pages_are_written_per_engine() {
+        assert_eq!(
+            page_sql(
+                Some(RowLimitPlacement::TrailingLimit),
+                ";",
+                "t",
+                "a = 1",
+                "",
+                2,
+                10
+            ),
+            "SELECT *\nFROM t\nWHERE a = 1\nLIMIT 11 OFFSET 20;"
+        );
+        assert_eq!(
+            page_sql(Some(RowLimitPlacement::LeadingTop), ";", "t", "", "", 0, 10),
+            "SELECT *\nFROM t\nORDER BY (SELECT NULL)\nOFFSET 0 ROWS FETCH NEXT 11 ROWS ONLY;"
+        );
+        assert_eq!(
+            page_sql(
+                Some(RowLimitPlacement::TrailingFetchFirst),
+                "",
+                "t",
+                "",
+                "id desc;",
+                1,
+                5
+            ),
+            "SELECT *\nFROM t\nORDER BY id desc\nOFFSET 5 ROWS FETCH NEXT 6 ROWS ONLY"
+        );
+    }
+
+    #[test]
+    fn pages_without_an_offset_form_read_up_to_the_page_and_skip() {
+        assert_eq!(
+            page_sql(None, "", "t", "", "id", 3, 10),
+            "SELECT *\nFROM t\nORDER BY id"
+        );
+        assert_eq!(page_fetch(false, 3, 10), (41, 30));
+        assert_eq!(page_fetch(true, 3, 10), (11, 0));
+    }
+}

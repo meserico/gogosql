@@ -1,0 +1,273 @@
+# Object explorer and database objects
+
+The Object Explorer shows the catalogue of every open connection as a tree: databases, schemas,
+tables, views, routines, triggers, sequences, indexes and packages. From its context menus you
+open data, write scripts, design and edit objects, and run maintenance. Every action that changes
+the server shows its SQL first and asks before it runs.
+
+![Object Explorer with the Properties panel](../screenshots/08-explorer-properties.png)
+
+## Browsing the tree
+
+The tree loads each level on demand and keeps what it read until you refresh it.
+
+- **Where:** View > Object Explorer; Database > Refresh Metadata; context menu > Refresh on any
+  node with children.
+- **How:**
+  - Click a node to show it in the Properties panel; double-click a table to open its data, a
+    view to select its first rows, a routine or package to open its editor.
+  - Drag a node onto a SQL editor to drop its name there.
+  - Drag a file from the desktop onto a table or schema to open the import wizard for it.
+  - Context menu > Copy name copies the qualified name.
+  - The connection picker and the New Connection and Query on several servers… buttons sit above
+    the tree.
+
+## Filter and find
+
+- **Where:** the Filter objects box above the tree; the Find on the server button next to it.
+- **How:** the filter narrows what is already loaded. Find on the server searches the whole
+  catalogue on the server and lists the matches; click one to reveal it in the tree.
+- **Notes:** on engines that cannot be searched, the filter only looks at loaded objects.
+
+## View options, favourites and hidden objects
+
+- **Where:** the View options button above the tree; context menu > Add to favourites / Remove
+  from favourites.
+- **How:**
+  - Show row counts and sizes: shows them next to the tables.
+  - Hide system objects.
+  - Favourites only: shows just the objects you marked as favourites.
+  - Hide objects matching (per connection): name patterns such as `tmp_*, *_old`, saved for each
+    connection.
+
+## Explorer layouts
+
+The connections and their objects can be arranged in six ways; switching keeps everything already
+read or opened.
+
+- **Where:** View > Explorer layout; also in Preferences.
+- **How:**
+
+| Layout | What you see |
+|---|---|
+| Default layout | Separate Connections and Object Explorer panels |
+| Unified layout | One tree: your folders, the connections, then each connection's objects |
+| Grouped layout | One collapsible header per connection with its tree inside |
+| Selector layout | A drop-down of the active connection above its tree |
+| Columns layout | Columns per level, with the selected object's details below |
+| Tabs layout | One tab per open connection above its tree |
+
+In the unified layout you can create, rename and delete folders (New folder, Delete folder) and
+drag connections into them.
+
+## Properties panel
+
+Shows the selected object in tabs.
+
+- **Where:** click a node, or context menu > Properties; View > Properties.
+- **How:**
+  - **General:** columns (type, nullable, default, key), indexes and foreign keys.
+  - **Statistics:** row count, size and engine statistics of a table or view.
+  - **Dependencies:** what the object depends on and what depends on it.
+  - **DDL:** the CREATE script with a commented DROP above it; Open in editor copies it to a
+    SQL editor.
+  - **References:** a graph of the foreign keys going out of and coming into the table.
+- **Notes:** objects other than tables and views show General and DDL only.
+
+## Opening data and querying from the tree
+
+- **Where:** context menu on a table or view.
+- **How:**
+  - New Query opens an editor on the connection.
+  - Select first rows runs a SELECT of the first rows.
+  - Edit data (tables) opens the data editor, with a WHERE filter, an ORDER BY box and paging.
+  - Build a query… opens the query builder with the object already in it.
+  - Export Data… and Import Data… open the wizards on that object.
+
+## Script as
+
+![Explorer context menu](../screenshots/09-explorer-menu.png)
+
+- **Where:** context menu > Script as CREATE / Script as DROP on any scriptable object; on tables
+  also context menu > Script as.
+- **How:** Script as on a table offers INSERT, UPDATE, DELETE, SELECT with columns,
+  MERGE / upsert, CREATE with commented DROP, ALTER (open designer) and Open in table designer.
+  The script opens in a new SQL editor; nothing runs.
+- **Notes:** MERGE / upsert is not available on generic ODBC connections.
+
+## Table designer
+
+Creates a table or changes an existing one, and applies the change directly.
+
+![Table designer](../screenshots/13-table-designer.png)
+
+- **Where:** context menu on a table > Design table; context menu on a schema or database >
+  New table….
+- **How:**
+  - Tab **Columns, keys and indexes:** name, type, nullable, default, auto-increment, computed
+    (and stored) columns, comment, primary key order, indexes (unique, descending columns) and
+    foreign keys (on delete / on update).
+  - Tab **CHECK / UNIQUE constraints:** add, edit or drop constraints.
+  - Tab **Comment and options:** table comment and engine options (storage engine and collation
+    on MySQL, tablespace on PostgreSQL and Oracle).
+  - The generated script is shown as you edit. **Apply…** runs it after a preview;
+    **Open in editor** copies it to a SQL editor instead.
+- **Notes:** the designer explains what an engine cannot express (for example SQLite cannot
+  change a column without rebuilding the table, and the designer rebuilds it, copying the rows,
+  where possible). On ODBC connections the existing CHECK constraints cannot be read, and the
+  constraints tab says so (see [ODBC connections](connections.md#odbc-connections)). A dark-theme
+  view is in
+  [24-table-designer-dark](../screenshots/24-table-designer-dark.png).
+
+## View editor
+
+![View editor](../screenshots/16-view-editor.png)
+
+- **Where:** context menu on a view > Edit view…; context menu on a schema > New view….
+- **How:** you edit the query the view stands for; the CREATE VIEW around it is written for you.
+  Save view (Ctrl+S) applies it; saving under another name renames the view. Format lays out
+  the query. New view… asks whether to write the statement by hand or with the query builder.
+- **Notes:** on a connection tagged production, saving asks for confirmation.
+
+![New view](../screenshots/20-new-view.png)
+
+## Routine editor
+
+- **Where:** context menu on a procedure or function > Open routine; double-click; context menu
+  on a schema > New routine… (a function or a procedure).
+- **How:** edit the definition and Save (Ctrl+S) to write it to the database. The Parameters
+  form builds a call from the values you type: Open the call in an editor, or Run it there.
+- **Notes:** saving on a production connection asks first; a read-only connection refuses.
+
+## Routine debugger
+
+Steps through a stored routine line by line.
+
+- **Where:** context menu on a procedure or function > Debug….
+- **How:** enter the input parameters, then Start debugging. Set breakpoints in the gutter, use
+  Continue, Step over, Step into, Stop and Restart. The Call stack, Variables (double-click a value
+  to change it) and Result are shown beside the source. Breakpoints are remembered per routine.
+- **Engines:**
+  - PostgreSQL: PL/pgSQL through the pldebugger extension (`pldbgapi`, `plugin_debugger` in
+    `shared_preload_libraries`).
+  - Oracle: needs `DEBUG CONNECT SESSION`, the JDWP network ACL and the routine compiled for
+    debugging; packaged routines are reached by stepping into them.
+  - MySQL / MariaDB and SQL Server: an emulated debugger that runs the body statement by statement
+    on one session; calls to other routines run whole, and unsupported constructs are reported
+    with their line.
+- **Notes:** when something is missing, the debugger shows the exact statements to run.
+
+## Oracle packages
+
+- **Where:** context menu on a package routine > Open package; context menu on a schema >
+  Schema and database > New package.
+- **How:** Specification and Body are edited side by side. Load reads a package by name, Compile
+  writes it. Sync body adds a stub for every procedure and function the specification declares
+  and the body lacks.
+- **Engines:** Oracle.
+
+## Sequences and triggers
+
+- **Where:** context menu on a schema or database > Schema and database > New sequence…;
+  context menu on a table > New trigger; context menu on a sequence > Edit sequence; context
+  menu on a trigger > Edit trigger (a double-click opens them too).
+- **How:**
+  - New sequence… asks for name, start, increment, minimum, maximum, cache and cycle, with a SQL
+    preview. New trigger opens a trigger template for the table in a SQL editor.
+  - Edit sequence reads the sequence's settings and shows its Last value; change Increment,
+    Minimum, Maximum, Cache, Cycle, or type a value in Restart with. The Statement below the form
+    is the ALTER SEQUENCE with only what changed; Preview SQL runs it after confirmation.
+  - Edit trigger opens the trigger's definition in its own tab. Save (Ctrl+S) shows the
+    statements first and runs them after confirmation; a line under the toolbar says how this
+    engine replaces the trigger: CREATE OR REPLACE TRIGGER on Oracle (a definition that does not
+    compile is refused and the old trigger put back), CREATE OR ALTER TRIGGER on
+    SQL Server (renaming it in the text creates the new one and drops the old), DROP and CREATE
+    in one transaction on PostgreSQL and SQLite (a definition that fails leaves the old trigger
+    in place), DROP and CREATE on MySQL and MariaDB, which commit each DDL statement on their
+    own.
+- **Engines:** new sequences on PostgreSQL, SQL Server, Oracle and DuckDB; Edit sequence on
+  PostgreSQL, SQL Server, Oracle and MariaDB (DuckDB has no ALTER SEQUENCE: the entry is
+  disabled with the reason). Trigger templates and Edit trigger on PostgreSQL, MySQL, SQL Server,
+  Oracle and SQLite. On SQL Server and Oracle each schema has a Triggers folder listing its
+  triggers (renaming one in the text also works on Oracle: the new one is created, the old
+  dropped).
+- **Notes:** a production connection asks for an explicit acknowledgement before running; a
+  read-only one cannot run the statements.
+
+## Rename, empty and drop
+
+- **Where:** context menu on a table, view, sequence, routine, trigger or index > Rename…,
+  Empty (TRUNCATE)… (tables), Drop…; on a view also Delete view…, on a routine Delete routine….
+- **How:** each opens the statement in a dialog where you can read and edit it before running.
+  Drop lets you type `CASCADE` to drop dependent objects too (PostgreSQL, DuckDB, Oracle).
+- **Notes:** destructive actions are labelled "Run — cannot be undone"; on a production connection
+  you must tick "I understand this changes a Production server"; a read-only connection cannot run
+  them. Renaming is not available for every object on every engine (the entry says so on hover).
+
+## Constraints and table options
+
+- **Where:** context menu on a table > Constraints and options.
+- **How:** Add CHECK constraint…, Add UNIQUE constraint…, Table comment…, Table options… (type
+  `engine; collation`, or a tablespace).
+- **Engines:** CHECK and UNIQUE are not available on SQLite; table comments on PostgreSQL, MySQL,
+  SQL Server, Oracle and DuckDB; table options on MySQL, PostgreSQL and Oracle.
+
+## Create and drop schemas and databases
+
+- **Where:** context menu on a schema or database > Schema and database.
+- **How:** Create schema…, Drop schema…, Rename… (schema), Create database…, Drop database….
+- **Engines:** schemas on PostgreSQL, SQL Server, DuckDB and MySQL (where a schema is a
+  database); on Oracle a schema is a user, created from Users and roles…. Databases on PostgreSQL,
+  MySQL and SQL Server. Unsupported entries are disabled with the reason on hover.
+
+## Maintenance
+
+- **Where:** context menu on a table, or on a multi-selection of tables > Maintenance.
+- **How:** the statements are previewed, then run; with several tables you can continue after
+  errors and get a report.
+
+| Engine | Operations |
+|---|---|
+| PostgreSQL | Analyze, Vacuum, Vacuum full, Reindex |
+| MySQL | Analyze, Optimize, Check, Repair, Checksum |
+| SQL Server | Update statistics, Rebuild indexes, Reorganize indexes, Check |
+| Oracle | Analyze, Check, Rebuild indexes |
+| SQLite | Analyze, Vacuum, Reindex, Check |
+| DuckDB | Analyze, Vacuum |
+
+## Materialized views
+
+- **Where:** context menu on a materialized view > Refresh materialized view.
+- **Engines:** PostgreSQL, Oracle.
+
+## Statistics and dependencies
+
+- **Where:** context menu on a table or view > Statistics, Dependencies and dependents.
+- **How:** opens the engine's statistics or dependency query in a SQL editor and runs it.
+- **Engines:** statistics on all engines except SQLite and generic ODBC; dependencies on all except
+  generic ODBC.
+
+## Multi-selection and bulk actions
+
+- **Where:** Ctrl-click (Cmd-click on macOS) nodes, then right-click one of them.
+- **How:** the menu shows how many objects are selected and offers Script CREATE of the
+  selection, Export Data…, Transfer data to…, ER Diagram, Maintenance, Engine; collation (MySQL),
+  Move to schema… (PostgreSQL, DuckDB, SQL Server, MySQL), Empty (TRUNCATE)… and Drop….
+- **Notes:** each action runs over every selected object and reports failures one by one.
+
+## Generate scripts
+
+![Generate scripts](../screenshots/18-generate-scripts.png)
+
+- **Where:** Database > Generate Scripts…; context menu on a schema or database > Generate
+  Scripts….
+- **How:** the export wizard opens on Structure (DDL): pick the tables, views and routines, choose
+  whether to include indexes, foreign keys and a DROP before each CREATE, and write one script or
+  one file per object.
+
+## Grant permissions and deployment cart
+
+- **Where:** context menu on a table, view, routine or sequence > Grant permissions…; context menu
+  on any object > Add to deployment cart.
+- **How:** see [Administration](administration.md) for permissions and
+  [Import, export and compare](import-export-and-compare.md) for the cart.

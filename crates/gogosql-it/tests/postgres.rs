@@ -1,0 +1,678 @@
+//! PostgreSQL 16 with pldebugger. `GOGOSQL_IT_PG_HOST`, `_PORT`, `_DATABASE`, `_USER`,
+//! `_PASSWORD` (defaults: the container of scripts/integration-tests.py).
+
+mod common;
+use common::*;
+use gogosql_data::admin::AdminView;
+
+const UNIQUE_AS_INDEX: bool = false;
+const OPTIONAL_VIEWS: &[AdminView] = &[AdminView::ScheduledJobs, AdminView::ExpensiveQueries];
+use gogosql_abstractions::{CancellationToken, MetadataNodeKind};
+use gogosql_data::{DatabaseProvider, Session};
+use gogosql_provider_postgresql as pg;
+use std::sync::Arc;
+use std::time::Duration;
+
+const IGNORE: &str = "needs PostgreSQL (scripts/integration-tests.py)";
+
+fn parameters() -> Vec<(&'static str, String)> {
+    vec![
+        (pg::HOST_PARAMETER, env("GOGOSQL_IT_PG_HOST", "127.0.0.1")),
+        (pg::PORT_PARAMETER, env("GOGOSQL_IT_PG_PORT", "55432")),
+        (
+            pg::DATABASE_PARAMETER,
+            env("GOGOSQL_IT_PG_DATABASE", "postgres"),
+        ),
+        (
+            pg::USERNAME_PARAMETER,
+            env("GOGOSQL_IT_PG_USER", "postgres"),
+        ),
+        (
+            pg::PASSWORD_PARAMETER,
+            env("GOGOSQL_IT_PG_PASSWORD", "GoGoSql2026"),
+        ),
+        (pg::SSL_MODE_PARAMETER, "Disable".to_string()),
+    ]
+}
+
+fn provider() -> Arc<dyn DatabaseProvider> {
+    Arc::new(pg::PostgreSqlProvider::new())
+}
+
+fn session() -> Arc<Session> {
+    open(provider(), &parameters())
+}
+
+/// A fresh `it.<name>` with ids 1..=3, CHECK `ck_qty`, UNIQUE `uq_code`.
+fn table(s: &Session, name: &str) -> String {
+    exec_raw(s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(s, &format!("DROP TABLE IF EXISTS it.{name} CASCADE"));
+    exec_raw(
+        s,
+        &format!(
+            "CREATE TABLE it.{name} (id integer PRIMARY KEY, name varchar(50) NOT NULL, \
+             qty integer, code varchar(10), \
+             CONSTRAINT {name}_ck_qty CHECK (qty >= 0), CONSTRAINT {name}_uq_code UNIQUE (code))"
+        ),
+    );
+    exec_raw(
+        s,
+        &format!(
+            "INSERT INTO it.{name} VALUES (1, 'one', 1, 'a'), (2, 'two', 2, 'b'), (3, 'three', 3, 'c')"
+        ),
+    );
+    format!("it.{name}")
+}
+
+fn node(s: &Session, name: &str) -> gogosql_abstractions::MetadataNode {
+    s.invalidate(None);
+    find(s, name, MetadataNodeKind::Table, &|n| {
+        n.name.eq_ignore_ascii_case("it") || n.kind == MetadataNodeKind::Database
+    })
+    .unwrap_or_else(|| panic!("{name} not in the tree"))
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn connect_and_query() {
+    let _ = IGNORE;
+    let s = session();
+    let info = s.server_info().expect("server info");
+    assert!(
+        info.product_name.to_lowercase().contains("postgres"),
+        "{info:?}"
+    );
+    let t = table(&s, "q");
+    let r = rows(&s, &format!("SELECT id, name, qty FROM {t} ORDER BY id"));
+    assert_eq!(r.len(), 3);
+    assert_eq!(r[1][1].as_deref(), Some("two"));
+    let rs = result_set(&s, &format!("SELECT id, name FROM {t} WHERE id = 3"));
+    assert_eq!(rs.rows.rows.len(), 1);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn cursor_load_more() {
+    let s = session();
+    scenario_cursor_load_more(
+        &s,
+        "SELECT g FROM generate_series(1, 100) AS g ORDER BY g",
+        100,
+        "BEGIN",
+        true,
+    );
+    // A table read through the cursor stays editable: FETCH describes where columns come from.
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.cursor_rows");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.cursor_rows (id integer PRIMARY KEY, v text)",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO it.cursor_rows SELECT g, 'v' || g FROM generate_series(1, 30) g",
+    );
+    let request = gogosql_abstractions::ExecutionRequest {
+        statements: s
+            .dialect()
+            .split("SELECT * FROM it.cursor_rows ORDER BY id"),
+        options: gogosql_abstractions::ExecutionOptions {
+            max_rows: 10,
+            keep_cursor: true,
+            ..Default::default()
+        },
+    };
+    let mut set = None;
+    s.execute(
+        &request,
+        &gogosql_abstractions::NullTaskContext,
+        &CancellationToken::none(),
+        &mut |r| {
+            if let gogosql_abstractions::StatementResult::ResultSet(rs) = r {
+                set = Some(rs);
+            }
+        },
+    )
+    .unwrap();
+    let set = set.unwrap();
+    assert!(set.rows.cursor.is_some());
+    assert_eq!(
+        set.identity.reason,
+        gogosql_abstractions::ResultEditability::Editable
+    );
+    exec_raw(&s, "DROP TABLE it.cursor_rows");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn metadata_tree() {
+    let s = session();
+    table(&s, "meta");
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE VIEW it.meta_v AS SELECT id FROM it.meta",
+    );
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE FUNCTION it.meta_f(a integer) RETURNS integer LANGUAGE sql AS 'SELECT a + 1'",
+    );
+    exec_raw(&s, "CREATE SEQUENCE IF NOT EXISTS it.meta_s");
+    s.invalidate(None);
+    let open = |n: &gogosql_abstractions::MetadataNode| {
+        n.name.eq_ignore_ascii_case("it") || n.kind == MetadataNodeKind::Database
+    };
+    assert!(find(&s, "meta", MetadataNodeKind::Table, &open).is_some());
+    assert!(find(&s, "meta_v", MetadataNodeKind::View, &open).is_some());
+    assert!(find(&s, "meta_f", MetadataNodeKind::Function, &open).is_some());
+    assert!(find(&s, "meta_s", MetadataNodeKind::Sequence, &open).is_some());
+    let t = node(&s, "meta");
+    let def = s.table_definition(&t).unwrap().unwrap();
+    assert_eq!(def.columns.len(), 4);
+    assert!(def.columns[0].is_primary_key);
+    let f = find(&s, "meta_f", MetadataNodeKind::Function, &open).unwrap();
+    let routine = s.routine_definition(&f).unwrap();
+    assert!(routine.is_some(), "no routine definition for {f:?}");
+    let script = s
+        .script(&t, gogosql_abstractions::ScriptKind::Create)
+        .unwrap()
+        .unwrap_or_default();
+    assert!(script.to_lowercase().contains("create table"), "{script}");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn data_editor_apply() {
+    let s = session();
+    let t = table(&s, "edit");
+    data_editor(
+        &s,
+        &format!("SELECT id, name, qty FROM {t} ORDER BY id"),
+        &t,
+        10,
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn table_designer_constraints() {
+    let s = session();
+    table(&s, "design");
+    designer(&s, &node(&s, "design"), "design_", UNIQUE_AS_INDEX);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn admin_functions() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.adm_renamed");
+    table(&s, "adm");
+    let mut failures = Failures::default();
+    admin(
+        &s,
+        &node(&s, "adm"),
+        "adm_renamed",
+        OPTIONAL_VIEWS,
+        &mut failures,
+    );
+    failures.assert_none("PostgreSQL admin");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn export_import_roundtrip() {
+    let s = session();
+    let t = table(&s, "xfer");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.xfer_csv");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.xfer_json");
+    transfer_roundtrip(
+        &s,
+        &t,
+        "it.xfer_csv",
+        "it.xfer_json",
+        "SELECT id, name, qty FROM {t} ORDER BY id",
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn routine_debugger_session() {
+    let s = session();
+    exec_raw(&s, "CREATE EXTENSION IF NOT EXISTS pldbgapi");
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE FUNCTION it.ggs_dbg(n integer) RETURNS integer LANGUAGE plpgsql AS $$\n\
+         DECLARE\n\
+           total integer := 0;\n\
+           i integer;\n\
+         BEGIN\n\
+           FOR i IN 1..n LOOP\n\
+             total := total + i;\n\
+           END LOOP;\n\
+           RETURN total;\n\
+         END;\n\
+         $$",
+    );
+    let oid = rows(&s, "SELECT 'it.ggs_dbg(integer)'::regprocedure::oid")[0][0]
+        .clone()
+        .unwrap();
+    let debugger = provider().debugger().expect("a debugger");
+    let readiness = s
+        .with_connection(|c| debugger.readiness(c, &oid))
+        .expect("readiness");
+    assert_eq!(
+        readiness,
+        gogosql_data::debugger::DebugReadiness::Ready,
+        "pldebugger missing"
+    );
+
+    let descriptor = s.descriptor().clone();
+    let mut target = provider()
+        .connect(&descriptor, &CancellationToken::none())
+        .unwrap();
+    let proxy = provider()
+        .connect(&descriptor, &CancellationToken::none())
+        .unwrap();
+    let identity = debugger.target_identity(target.as_mut()).unwrap();
+    let mut protocol = debugger
+        .prepare(proxy, &identity, &oid, "SELECT it.ggs_dbg(3)")
+        .unwrap();
+    // The routine's stable key, and the key resolving back to it (with its source).
+    let key = protocol.routine_key(&oid).expect("a routine key");
+    assert_eq!(key, "it.ggs_dbg(integer)");
+    let (resolved, prosrc) = s
+        .with_connection(|c| debugger.resolve_key(c, &key))
+        .unwrap()
+        .expect("resolved");
+    assert_eq!(resolved, oid);
+    assert!(prosrc.contains("total := total + i"), "{prosrc}");
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let r = target.query("SELECT it.ggs_dbg(3)", &[]);
+        let _ = done_tx.send(
+            r.map(|(_, rows)| rows[0][0].to_string())
+                .map_err(|e| e.to_string()),
+        );
+    });
+
+    let first = protocol.wait_for_target().expect("first stop");
+    assert_eq!(first.routine_id, oid, "{first:?}");
+    let source = protocol.source(&oid).unwrap();
+    let line_of = |needle: &str| {
+        source
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("{needle} in the source")) as i64
+            + 1
+    };
+    let return_line = line_of("RETURN total");
+    // Lines are those of the source text: the first statement is the FOR loop.
+    assert_eq!(first.line, line_of("FOR i IN"), "{first:?}\n{source}");
+    let stack = protocol.stack().unwrap();
+    assert!(
+        !stack.is_empty() && stack[0].routine_name.contains("ggs_dbg"),
+        "{stack:?}"
+    );
+    assert_eq!(stack[0].line, first.line, "{stack:?}");
+    let step = protocol.step_over().unwrap();
+    assert_eq!(step.line, line_of("total := total + i"), "{step:?}");
+    let vars = protocol.variables().unwrap();
+    let names: Vec<&str> = vars.iter().map(|v| v.name.as_str()).collect();
+    assert!(names.contains(&"total") && names.contains(&"n"), "{vars:?}");
+    let n = vars.iter().find(|v| v.name == "n").unwrap();
+    assert_eq!(n.value.as_deref(), Some("3"), "{n:?}");
+
+    protocol.set_breakpoint(&oid, return_line).unwrap();
+    let at = protocol.resume().unwrap();
+    assert_eq!(at.line, return_line, "stopped at {at:?}, source:\n{source}");
+    let vars = protocol.variables().unwrap();
+    let total = vars.iter().find(|v| v.name == "total").unwrap();
+    assert_eq!(total.value.as_deref(), Some("6"), "{vars:?}");
+    protocol.drop_breakpoint(&oid, return_line).unwrap();
+
+    // Let the call finish: the proxy's continue returns (or fails) when the target ends.
+    std::thread::spawn(move || {
+        let _ = protocol.resume();
+        drop(protocol);
+    });
+    let result = done_rx
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the target call ended");
+    assert_eq!(result.as_deref(), Ok("6"));
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn routine_keys_survive_drop_and_recreate() {
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    let create = "CREATE FUNCTION it.ggs_key(a integer, b text) RETURNS integer LANGUAGE plpgsql \
+                  AS $$ BEGIN RETURN a; END; $$";
+    exec_raw(&s, "DROP FUNCTION IF EXISTS it.ggs_key(integer, text)");
+    exec_raw(&s, create);
+    let debugger = provider().debugger().expect("a debugger");
+    let key = "it.ggs_key(integer, text)";
+    let first = s
+        .with_connection(|c| debugger.resolve_key(c, key))
+        .unwrap()
+        .expect("resolved")
+        .0;
+    exec_raw(&s, "DROP FUNCTION it.ggs_key(integer, text)");
+    assert_eq!(
+        s.with_connection(|c| debugger.resolve_key(c, key)).unwrap(),
+        None,
+        "a dropped routine resolves to nothing"
+    );
+    exec_raw(&s, create);
+    let second = s
+        .with_connection(|c| debugger.resolve_key(c, key))
+        .unwrap()
+        .expect("resolved again");
+    assert_ne!(first, second.0, "a new oid");
+    assert!(second.1.contains("RETURN a"));
+    // Keys saved before (bare oids) still resolve.
+    assert_eq!(
+        s.with_connection(|c| debugger.resolve_key(c, &second.0))
+            .unwrap()
+            .map(|r| r.0),
+        Some(second.0.clone())
+    );
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn concurrent_change_is_a_conflict() {
+    use gogosql_abstractions::{GgsError, RowChange, RowChangeKind, Value};
+    use gogosql_data::writer::{WriteOptions, apply_with};
+    use std::collections::BTreeMap;
+
+    let s = session();
+    let other = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.occ");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.occ (id integer PRIMARY KEY, name varchar(50), qty integer, doc jsonb)",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO it.occ VALUES (1, 'one', NULL, '{\"a\": 1}'), (2, 'two', 2, NULL)",
+    );
+    let detect = WriteOptions {
+        detect_concurrent_changes: true,
+    };
+    let sql = "SELECT id, name, qty, doc FROM it.occ ORDER BY id";
+    let rs = result_set(&s, sql);
+    assert!(rs.identity.is_editable(), "{:?}", rs.identity);
+    let update = |row: usize, name: &str| RowChange {
+        kind: RowChangeKind::Update,
+        original_values: Some(rs.rows.rows[row].clone()),
+        changed_values: BTreeMap::from([(1, Value::Text(name.into()))]),
+        original_is_complete: true,
+    };
+
+    // Unchanged since read (a NULL qty and a jsonb doc included): the checked update matches.
+    let applied = apply_with(&s, &rs, &[update(0, "uno")], detect).expect("unchanged row");
+    assert_eq!(applied.affected_rows, 1);
+    assert!(
+        applied.statements[0].contains("\"qty\" IS NULL") && !applied.statements[0].contains("doc"),
+        "{:?}",
+        applied.statements
+    );
+
+    // Someone else changes row 2: the checked update is a conflict and nothing is written.
+    exec_raw(&other, "UPDATE it.occ SET qty = 20 WHERE id = 2");
+    let error = apply_with(&s, &rs, &[update(1, "due")], detect).unwrap_err();
+    match &error {
+        GgsError::Detailed(d) => assert_eq!(d.message_key, "Grid_ConcurrentChange"),
+        other => panic!("not a conflict: {other:?}"),
+    }
+    assert_eq!(
+        rows(&s, "SELECT name, qty FROM it.occ WHERE id = 2"),
+        vec![vec![Some("two".to_string()), Some("20".to_string())]]
+    );
+
+    // A delete of a row changed since: a conflict too.
+    let delete = RowChange {
+        kind: RowChangeKind::Delete,
+        original_values: Some(rs.rows.rows[1].clone()),
+        changed_values: BTreeMap::new(),
+        original_is_complete: true,
+    };
+    assert!(apply_with(&s, &rs, &[delete], detect).is_err());
+    assert_eq!(rows(&s, "SELECT id FROM it.occ WHERE id = 2").len(), 1);
+
+    // Without detection the key alone finds the row and the other change is overwritten.
+    let applied = gogosql_data::writer::apply(&s, &rs, &[update(1, "due")]).expect("by key");
+    assert_eq!(applied.affected_rows, 1);
+    assert_eq!(
+        rows(&s, "SELECT name FROM it.occ WHERE id = 2"),
+        vec![vec![Some("due".to_string())]]
+    );
+}
+
+/// MCP: procedures are refused in every mode unless allowed; a function that writes fails inside
+/// the read-only transaction reads run in.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn mcp_procedures_and_read_only_functions() {
+    use gogosql_abstractions::{McpMode, McpPowers};
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.mcp_t");
+    exec_raw(&s, "CREATE TABLE it.mcp_t (id integer)");
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE FUNCTION it.mcp_writer() RETURNS integer LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO it.mcp_t VALUES (1); RETURN 1; END $$",
+    );
+    exec_raw(
+        &s,
+        "CREATE OR REPLACE PROCEDURE it.mcp_proc() LANGUAGE plpgsql AS \
+         $$ BEGIN INSERT INTO it.mcp_t VALUES (2); END $$",
+    );
+    let grant = |mode: McpMode, procedures: bool| McpGrant {
+        powers: mode.preset(),
+        allow_procedures: procedures,
+    };
+    let go = |sql: &str, g: McpGrant| {
+        run_checked(&s, sql, g, 100, &CancellationToken::new(), |p| {
+            format!("{p:?}")
+        })
+    };
+    let count = || rows(&s, "SELECT count(*) FROM it.mcp_t")[0][0].clone();
+
+    for mode in [
+        McpMode::ReadOnly,
+        McpMode::ReadWrite,
+        McpMode::Administrator,
+    ] {
+        for sql in [
+            "CALL it.mcp_proc()",
+            "DO $$ BEGIN DELETE FROM it.mcp_t; END $$",
+        ] {
+            let e = go(sql, grant(mode, false)).expect_err(sql);
+            assert!(e.contains("procedures"), "{mode:?} {sql}: {e}");
+        }
+    }
+    assert_eq!(count(), Some("0".into()));
+
+    // Read-only: calling a user function needs "execute functions".
+    let e = go("SELECT it.mcp_writer()", grant(McpMode::ReadOnly, false)).unwrap_err();
+    assert!(e.contains("ExecuteFunctions"), "{e}");
+    // Read-write grants it, but a read runs in a READ ONLY transaction: the insert fails.
+    let e = go("SELECT it.mcp_writer()", grant(McpMode::ReadWrite, false)).unwrap_err();
+    assert!(e.to_lowercase().contains("read-only"), "{e}");
+    assert_eq!(count(), Some("0".into()));
+    // Reads still work, and the session is usable after the rollback.
+    assert!(go("SELECT 1", grant(McpMode::ReadOnly, false)).is_ok());
+    // A plain write with the power runs (and is not wrapped).
+    go(
+        "INSERT INTO it.mcp_t VALUES (5)",
+        grant(McpMode::ReadWrite, false),
+    )
+    .unwrap();
+    assert_eq!(count(), Some("1".into()));
+    // With the option on, a procedure runs.
+    go(
+        "CALL it.mcp_proc()",
+        McpGrant {
+            powers: McpPowers::ALL,
+            allow_procedures: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(count(), Some("2".into()));
+    exec_raw(&s, "DROP TABLE it.mcp_t");
+    exec_raw(&s, "DROP FUNCTION it.mcp_writer()");
+    exec_raw(&s, "DROP PROCEDURE it.mcp_proc()");
+}
+
+/// MCP: locking reads need only row locking (Read-write yes, Read-only no), run in a rolled-back
+/// transaction; ALTER TABLE … DROP COLUMN needs ALTER and DROP.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn mcp_row_locking_and_alter_drop() {
+    use gogosql_abstractions::{McpMode, McpPower};
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(&s, "DROP TABLE IF EXISTS it.mcp_l");
+    exec_raw(
+        &s,
+        "CREATE TABLE it.mcp_l (id integer primary key, c integer)",
+    );
+    exec_raw(&s, "INSERT INTO it.mcp_l VALUES (1, 1)");
+    let g = |mode: McpMode| McpGrant {
+        powers: mode.preset(),
+        allow_procedures: false,
+    };
+    let go = |sql: &str, g: McpGrant| {
+        run_checked(&s, sql, g, 100, &CancellationToken::new(), |p| {
+            format!("{p:?}")
+        })
+    };
+    for sql in [
+        "SELECT * FROM it.mcp_l FOR UPDATE",
+        "SELECT * FROM it.mcp_l FOR SHARE",
+    ] {
+        let e = go(sql, g(McpMode::ReadOnly)).unwrap_err();
+        assert!(e.contains("RowLocking"), "{e}");
+        let out = go(sql, g(McpMode::ReadWrite)).unwrap();
+        assert!(!out.is_empty());
+    }
+    assert!(!s.has_pending_transaction());
+    let mut no_drop = McpMode::ReadWrite.preset();
+    no_drop.set(McpPower::Drop, false);
+    let e = go(
+        "ALTER TABLE it.mcp_l DROP COLUMN c",
+        McpGrant {
+            powers: no_drop,
+            allow_procedures: false,
+        },
+    )
+    .unwrap_err();
+    assert!(e.contains("Drop"), "{e}");
+    go("ALTER TABLE it.mcp_l DROP COLUMN c", g(McpMode::ReadWrite)).unwrap();
+    exec_raw(&s, "DROP TABLE it.mcp_l");
+}
+
+fn job_log(s: &Session) {
+    exec_raw(s, "CREATE SCHEMA IF NOT EXISTS it");
+    exec_raw(s, "CREATE TABLE IF NOT EXISTS it.job_log (n integer)");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn job_pg_cron_lifecycle() {
+    let s = session();
+    exec_raw(&s, "CREATE EXTENSION IF NOT EXISTS pg_cron");
+    job_log(&s);
+    let mut failures = Failures::default();
+    job_scenario(
+        &s,
+        &JobCase {
+            flavour: gogosql_data::jobs::JobFlavour::PgCron,
+            database: "postgres",
+            body: "INSERT INTO it.job_log VALUES (1)",
+            count_sql: "SELECT count(*) FROM it.job_log",
+        },
+        &mut failures,
+    );
+    failures.assert_none("PostgreSQL pg_cron");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn job_pgagent_lifecycle() {
+    let s = session();
+    exec_raw(&s, "CREATE EXTENSION IF NOT EXISTS pgagent");
+    job_log(&s);
+    let mut failures = Failures::default();
+    job_scenario(
+        &s,
+        &JobCase {
+            flavour: gogosql_data::jobs::JobFlavour::PgAgent,
+            database: "postgres",
+            body: "INSERT INTO it.job_log VALUES (1)",
+            count_sql: "SELECT count(*) FROM it.job_log",
+        },
+        &mut failures,
+    );
+    failures.assert_none("PostgreSQL pgAgent");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn admin_monitor_overview() {
+    let s = session();
+    let mut failures = Failures::default();
+    monitor_overview(
+        &s,
+        "SELECT count(*) FROM pg_catalog.pg_class",
+        &mut failures,
+    );
+    failures.assert_none("PostgreSQL monitor");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn privilege_columns_grant_revoke() {
+    let s = session();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    table(&s, "colpriv");
+    try_raw(&s, "DROP OWNED BY it_colpriv");
+    try_raw(&s, "DROP ROLE IF EXISTS it_colpriv");
+    run(
+        &s,
+        &admin
+            .create_user(d.as_ref(), "it_colpriv", "Secret_2026")
+            .unwrap(),
+    );
+    let mut failures = Failures::default();
+    column_privilege_scenario(
+        &s,
+        Some("it"),
+        "colpriv",
+        "it.colpriv",
+        "it_colpriv",
+        ["name", "qty"],
+        &mut failures,
+    );
+    try_raw(&s, "DROP OWNED BY it_colpriv");
+    try_raw(&s, &admin.drop_user(d.as_ref(), "it_colpriv").unwrap());
+    failures.assert_none("PostgreSQL column privileges");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn admin_server_properties_views() {
+    let s = session();
+    table(&s, "props");
+    let mut failures = Failures::default();
+    server_properties(&s, &mut failures);
+    failures.assert_none("PostgreSQL server properties");
+}

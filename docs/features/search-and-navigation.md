@@ -1,0 +1,73 @@
+# Search and navigation
+
+Ways to find things and move around quickly: one search box for everything, text search in
+table data and in object definitions, bookmarks, tab and panel shortcuts, and the local history
+of `.sql` files.
+
+## Open anything
+
+One fuzzy search over everything you can open.
+
+- **Where:** View > Open anything… (Ctrl+P).
+- **How:** type part of a name; results are labelled Tab, Command, Connection, Saved query,
+  bookmark or object. Open tabs, application commands, bookmarks, saved connections and saved
+  queries (the `.sql` files of the saved queries folder, shown by their path in it plus their
+  `-- keyword:` when they have one) match at once; the objects of every open connection are
+  searched on the servers in the background ("Searching the servers…"). Enter opens the
+  selected entry; a saved query opens in a new editor on the active connection.
+
+## Search in data
+
+Looks for a text in every text-like column of many tables at once.
+
+- **Where:** Database > Search in data… (Ctrl+Alt+F); also in Open anything.
+- **How:** **Text to find**, optional **Schema (all)** and **Tables containing…** filters,
+  **Match case**, then **Search**. The search runs as a cancellable task; each table with
+  matches shows how many rows match, and opening it shows the table filtered to those rows.
+- **Notes:** needs an open connection; it runs one `LIKE` query per table, so large databases
+  take time.
+
+## Search in definitions
+
+Looks for a text in the source of views, routines and triggers.
+
+- **Where:** Database > Search in definitions…; also in Open anything.
+- **How:** same filters as Search in data; a result opens the object's definition.
+- **Engines:** engines that expose view, routine and trigger definitions.
+
+## Bookmarks
+
+Keeps database objects and lines of `.sql` scripts for quick return.
+
+- **Where:** View > Toggle bookmark (Ctrl+F2) on the caret line; **Add bookmark** in the
+  object explorer's context menu of any object; View > Bookmarks for the panel; bookmarks also
+  appear in Open anything.
+- **How:** the panel lists bookmarks with a filter ("Filter bookmarks…") and a remove button,
+  each with the connection it belongs to; opening a script bookmark opens the file at that
+  line; opening an object bookmark selects its connection in the explorer, opens a table or
+  view's data and shows the object's properties. When the connection is not open it is opened
+  first ("Connecting… open the bookmark again once connected.").
+- **Notes:** a script must be saved to a file first; the same object is bookmarked only once
+  ("This object is already bookmarked").
+
+## Tabs and panels from the keyboard
+
+- **Where / How:**
+  | Action | Shortcut |
+  |---|---|
+  | Reopen closed tab (File menu) | Ctrl+Shift+T |
+  | Go to tab 1…9 | Alt+1 … Alt+9 |
+  | Next panel (View menu) | Ctrl+F7 |
+- **Notes:** the last 30 closed tabs are kept, with their state, and reopen in reverse order.
+
+## Local history
+
+Revisions of a `.sql` file, kept every time it is saved and while it is edited.
+
+- **Where:** File > Local history (Ctrl+Alt+H), for the editor in front; also in Open anything.
+- **How:** pick a revision to see it beside the current text with the lines added and removed;
+  **Copy** or **Restore into editor**. Restoring can be undone and leaves the file untouched
+  until you save. A revision is also kept while you edit, once the text has been left alone
+  for 20 seconds after a change (written in the background; a text equal to the newest
+  revision is not kept twice). The newest 50 revisions per file are kept in the app data.
+- **Notes:** only for scripts saved to a file.

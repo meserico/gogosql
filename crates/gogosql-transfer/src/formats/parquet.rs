@@ -1,0 +1,871 @@
+//! Apache Parquet, the columnar format analytics tools expect.
+//!
+//! A Parquet schema fixes each column's physical type before the first row group, and the right
+//! type depends on every value (a decimal's scale, a stray text in an integer column), so rows are
+//! spooled to a temporary file as they arrive and written out in row groups of
+//! [`ROW_GROUP_ROWS`] at the end: memory holds one row group, never the whole result. Unlike the
+//! text formats Parquet keeps real types, which is the reason to use it: a number read back is a
+//! number.
+
+use crate::format::*;
+use crate::formats::ods::read_all;
+use crate::spool::RowSpool;
+use crate::text::{decimal_scale, format_value, parse_decimal};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
+use gogosql_abstractions::{
+    CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, GgsResult, Value,
+    ValueKind,
+};
+use parquet::basic::{ConvertedType, LogicalType, Repetition, TimeUnit, Type as PhysicalType};
+use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
+use parquet::column::writer::ColumnWriter;
+use parquet::data_type::{ByteArray, DataType, FixedLenByteArray};
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::types::{ColumnDescriptor, Type};
+use std::io::Write;
+use std::sync::Arc;
+
+/// The decimal places a decimal column gets when none of its values says otherwise.
+const DEFAULT_DECIMAL_SCALE: usize = 10;
+/// The most decimal places a decimal value keeps (28, a 96-bit decimal's limit).
+const MAX_DECIMAL_SCALE: usize = 28;
+const DECIMAL_PRECISION: i32 = 38;
+/// Rows per row group: large enough for good compression, small enough to hold in memory.
+const ROW_GROUP_ROWS: usize = 65_536;
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ParquetDataFormat;
+
+impl DataFormat for ParquetDataFormat {
+    fn id(&self) -> FormatId {
+        FormatId("parquet".into())
+    }
+    fn display_name_key(&self) -> &'static str {
+        "Format_Parquet"
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &[".parquet"]
+    }
+    fn can_read(&self) -> bool {
+        true
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn create_options(&self) -> FormatOptions {
+        FormatOptions::default()
+    }
+    fn open_source(
+        &self,
+        input: Input,
+        _options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn DataSource>> {
+        Ok(Box::new(ParquetSource {
+            input: Some(input),
+            rows: None,
+            schema: None,
+        }))
+    }
+    fn create_sink(
+        &self,
+        output: Output,
+        _options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn DataSink>> {
+        Ok(Box::new(ParquetSink {
+            output: Some(output),
+            schema: DataSchema::default(),
+            spool: None,
+            scales: Vec::new(),
+        }))
+    }
+}
+
+fn parquet_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
+    invalid_operation(format!("The Parquet file could not be processed: {error}"))
+}
+
+// ---- storage plans -------------------------------------------------------------------------------
+
+/// How one column is stored. Every mapping widens rather than narrows: a float is stored as a
+/// double, an unsigned integer as a 64-bit one, because reading a value back has to be lossless
+/// and no engine reports its types precisely enough to justify the risk.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Storage {
+    Boolean,
+    Int64,
+    Double,
+    /// Money is the usual reason a column is decimal, so precision is preserved instead of being
+    /// traded for the convenience of a floating-point type. The scale is the one the data needs.
+    Decimal {
+        scale: usize,
+    },
+    /// `utc` marks instants (a zoned source column), written as adjusted to UTC.
+    Timestamp {
+        utc: bool,
+    },
+    Binary,
+    Text,
+}
+
+/// Picks the storage for a column's kind.
+fn storage_for(kind: ValueKind, decimal_scale: usize) -> Storage {
+    match kind {
+        ValueKind::Bool => Storage::Boolean,
+        ValueKind::Int | ValueKind::UInt => Storage::Int64,
+        ValueKind::Float => Storage::Double,
+        ValueKind::Decimal => Storage::Decimal {
+            scale: decimal_scale,
+        },
+        ValueKind::Date | ValueKind::DateTime => Storage::Timestamp { utc: false },
+        ValueKind::DateTimeTz => Storage::Timestamp { utc: true },
+        ValueKind::Bytes => Storage::Binary,
+        ValueKind::Text | ValueKind::Time | ValueKind::Uuid | ValueKind::Interval => Storage::Text,
+    }
+}
+
+fn to_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(b) => Some(*b),
+        Value::Int(i) => Some(*i != 0),
+        Value::UInt(u) => Some(*u != 0),
+        Value::Float(f) => Some(*f != 0.0),
+        Value::Decimal(d) => d.parse::<f64>().ok().map(|f| f != 0.0),
+        Value::Text(t) => match t.trim().to_ascii_lowercase().as_str() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn to_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Int(i) => Some(*i),
+        Value::UInt(u) => i64::try_from(*u).ok(),
+        // A fraction rounds to the nearest even number.
+        Value::Float(f) if f.is_finite() && f.abs() < 9.2e18 => Some(f.round_ties_even() as i64),
+        Value::Decimal(d) => d
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.abs() < 9.2e18)
+            .map(|f| f.round_ties_even() as i64),
+        Value::Text(t) => crate::text::parse_long(t),
+        _ => None,
+    }
+}
+
+fn to_f64(value: &Value) -> Option<f64> {
+    match value {
+        Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+        Value::Int(i) => Some(*i as f64),
+        Value::UInt(u) => Some(*u as f64),
+        Value::Float(f) => Some(*f),
+        Value::Decimal(d) => d.parse().ok(),
+        Value::Text(t) => t.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// The unscaled value of a decimal at `scale`, when it fits 38 digits.
+fn to_unscaled(value: &Value, scale: usize) -> Option<i128> {
+    let text = match value {
+        Value::Bool(b) => i32::from(*b).to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Float(f) if f.is_finite() => crate::text::format_double(*f),
+        Value::Decimal(d) => d.clone(),
+        Value::Text(t) => t.clone(),
+        _ => return None,
+    };
+    let plain = parse_decimal(&text)?;
+    let negative = plain.starts_with('-');
+    let digits = plain.trim_start_matches('-');
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    if fraction.len() > scale {
+        // More places than the column keeps would be silently cut.
+        if fraction[scale..].bytes().any(|b| b != b'0') {
+            return None;
+        }
+    }
+    let mut padded: String = fraction.chars().take(scale).collect();
+    while padded.len() < scale {
+        padded.push('0');
+    }
+    let unscaled: i128 = format!("{whole}{padded}").parse().ok()?;
+    if unscaled.unsigned_abs() >= 10u128.pow(DECIMAL_PRECISION as u32) {
+        return None;
+    }
+    Some(if negative { -unscaled } else { unscaled })
+}
+
+fn to_timestamp(value: &Value) -> Option<NaiveDateTime> {
+    match value {
+        Value::Date(d) => Some(d.and_time(NaiveTime::MIN)),
+        Value::DateTime(dt) => Some(*dt),
+        // A file has no zones; the instant is stored in UTC.
+        Value::DateTimeTz(dt) => Some(dt.naive_utc()),
+        Value::Text(t) => crate::inference::parse_datetime_loose(t),
+        _ => None,
+    }
+}
+
+fn accepts(storage: Storage, value: &Value) -> bool {
+    match storage {
+        Storage::Boolean => to_bool(value).is_some(),
+        Storage::Int64 => to_i64(value).is_some(),
+        Storage::Double => to_f64(value).is_some(),
+        Storage::Decimal { scale } => to_unscaled(value, scale).is_some(),
+        Storage::Timestamp { .. } => to_timestamp(value).is_some(),
+        Storage::Binary => matches!(value, Value::Bytes(_)),
+        Storage::Text => true,
+    }
+}
+
+fn schema_field(name: &str, storage: Storage) -> parquet::errors::Result<Type> {
+    let builder = match storage {
+        Storage::Boolean => Type::primitive_type_builder(name, PhysicalType::BOOLEAN),
+        Storage::Int64 => Type::primitive_type_builder(name, PhysicalType::INT64),
+        Storage::Double => Type::primitive_type_builder(name, PhysicalType::DOUBLE),
+        Storage::Decimal { scale } => {
+            Type::primitive_type_builder(name, PhysicalType::FIXED_LEN_BYTE_ARRAY)
+                .with_length(16)
+                .with_logical_type(Some(LogicalType::Decimal {
+                    scale: scale as i32,
+                    precision: DECIMAL_PRECISION,
+                }))
+                .with_converted_type(ConvertedType::DECIMAL)
+                .with_precision(DECIMAL_PRECISION)
+                .with_scale(scale as i32)
+        }
+        Storage::Timestamp { utc } => Type::primitive_type_builder(name, PhysicalType::INT64)
+            .with_logical_type(Some(LogicalType::Timestamp {
+                is_adjusted_to_u_t_c: utc,
+                unit: TimeUnit::MICROS(Default::default()),
+            })),
+        Storage::Binary => Type::primitive_type_builder(name, PhysicalType::BYTE_ARRAY),
+        Storage::Text => Type::primitive_type_builder(name, PhysicalType::BYTE_ARRAY)
+            .with_logical_type(Some(LogicalType::String))
+            .with_converted_type(ConvertedType::UTF8),
+    };
+    builder.with_repetition(Repetition::OPTIONAL).build()
+}
+
+// ---- writing -------------------------------------------------------------------------------------
+
+struct ParquetSink {
+    output: Option<Output>,
+    schema: DataSchema,
+    /// The rows so far, on disk.
+    spool: Option<RowSpool>,
+    /// The most decimal places each column's decimal values have had so far.
+    scales: Vec<Option<usize>>,
+}
+
+fn spool_error(error: std::io::Error) -> gogosql_abstractions::GgsError {
+    invalid_operation(format!(
+        "The rows could not be buffered for Parquet: {error}"
+    ))
+}
+
+impl ParquetSink {
+    /// Chooses each column's storage once every row is known, which the file format needs anyway:
+    /// a decimal column gets the scale its values have, and a column holding a value its type
+    /// cannot take — text in an INTEGER column, as SQLite allows — is stored as text rather than
+    /// having that value silently written as missing.
+    fn plan(&mut self) -> GgsResult<Vec<Storage>> {
+        let mut plan: Vec<Storage> = self
+            .schema
+            .columns
+            .iter()
+            .zip(&self.scales)
+            .map(|(column, scale)| {
+                let scale = scale
+                    .unwrap_or(DEFAULT_DECIMAL_SCALE)
+                    .min(MAX_DECIMAL_SCALE);
+                storage_for(column.kind, scale)
+            })
+            .collect();
+        let Some(spool) = self.spool.as_mut() else {
+            return Ok(plan);
+        };
+        for row in spool.read().map_err(spool_error)? {
+            let row = row.map_err(spool_error)?;
+            for (storage, value) in plan.iter_mut().zip(&row) {
+                if !value.is_null() && !accepts(*storage, value) {
+                    *storage = Storage::Text;
+                }
+            }
+        }
+        Ok(plan)
+    }
+
+    fn write_file(&mut self, plan: &[Storage], output: &mut Output) -> GgsResult<()> {
+        let fields = self
+            .schema
+            .columns
+            .iter()
+            .zip(plan)
+            .map(|(c, s)| schema_field(&c.name, *s).map(Arc::new))
+            .collect::<parquet::errors::Result<Vec<_>>>()
+            .map_err(parquet_error)?;
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()
+                .map_err(parquet_error)?,
+        );
+        let properties = Arc::new(
+            WriterProperties::builder()
+                .set_compression(parquet::basic::Compression::SNAPPY)
+                .build(),
+        );
+        let mut writer =
+            SerializedFileWriter::new(output, schema, properties).map_err(parquet_error)?;
+        let mut rows = match self.spool.as_mut() {
+            Some(spool) => Some(spool.read().map_err(spool_error)?),
+            None => None,
+        };
+        let mut group_rows: Vec<DataRow> = Vec::with_capacity(ROW_GROUP_ROWS.min(1024));
+        let mut wrote_group = false;
+        loop {
+            group_rows.clear();
+            if let Some(rows) = rows.as_mut() {
+                for row in rows.by_ref().take(ROW_GROUP_ROWS) {
+                    group_rows.push(row.map_err(spool_error)?);
+                }
+            }
+            // An empty result still gets its one (empty) row group, as before.
+            if group_rows.is_empty() && wrote_group {
+                break;
+            }
+            write_row_group(&mut writer, plan, &group_rows).map_err(parquet_error)?;
+            wrote_group = true;
+            if group_rows.len() < ROW_GROUP_ROWS {
+                break;
+            }
+        }
+        writer.close().map_err(parquet_error)?;
+        Ok(())
+    }
+}
+
+/// Writes one row group, column by column as Parquet requires.
+fn write_row_group<W: Write + Send>(
+    writer: &mut SerializedFileWriter<W>,
+    plan: &[Storage],
+    rows: &[DataRow],
+) -> parquet::errors::Result<()> {
+    let mut group = writer.next_row_group()?;
+    let mut index = 0;
+    // Parquet requires the columns of a row group in schema order.
+    while let Some(mut column) = group.next_column()? {
+        let storage = plan[index];
+        let values: Vec<Option<&Value>> = rows
+            .iter()
+            .map(|r| r.get(index).filter(|v| !v.is_null()))
+            .collect();
+        let defs: Vec<i16> = values.iter().map(|v| i16::from(v.is_some())).collect();
+        match (column.untyped(), storage) {
+            (ColumnWriter::BoolColumnWriter(w), Storage::Boolean) => {
+                let data: Vec<bool> = values.iter().flatten().filter_map(|v| to_bool(v)).collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            (ColumnWriter::Int64ColumnWriter(w), Storage::Int64) => {
+                let data: Vec<i64> = values.iter().flatten().filter_map(|v| to_i64(v)).collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            (ColumnWriter::Int64ColumnWriter(w), Storage::Timestamp { .. }) => {
+                let data: Vec<i64> = values
+                    .iter()
+                    .flatten()
+                    .filter_map(|v| to_timestamp(v))
+                    .map(|t| t.and_utc().timestamp_micros())
+                    .collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            (ColumnWriter::DoubleColumnWriter(w), Storage::Double) => {
+                let data: Vec<f64> = values.iter().flatten().filter_map(|v| to_f64(v)).collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            (ColumnWriter::FixedLenByteArrayColumnWriter(w), Storage::Decimal { scale }) => {
+                let data: Vec<FixedLenByteArray> = values
+                    .iter()
+                    .flatten()
+                    .filter_map(|v| to_unscaled(v, scale))
+                    .map(|u| FixedLenByteArray::from(u.to_be_bytes().to_vec()))
+                    .collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            (ColumnWriter::ByteArrayColumnWriter(w), Storage::Binary) => {
+                let data: Vec<ByteArray> = values
+                    .iter()
+                    .flatten()
+                    .filter_map(|v| {
+                        if let Value::Bytes(b) = v {
+                            Some(ByteArray::from(b.clone()))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            (ColumnWriter::ByteArrayColumnWriter(w), Storage::Text) => {
+                let data: Vec<ByteArray> = values
+                    .iter()
+                    .flatten()
+                    .map(|v| ByteArray::from(format_value(v).into_bytes()))
+                    .collect();
+                w.write_batch(&data, Some(&defs), None)?;
+            }
+            _ => {
+                return Err(parquet::errors::ParquetError::General(
+                    "The column plan does not match its writer.".into(),
+                ));
+            }
+        }
+        column.close()?;
+        index += 1;
+    }
+    group.close()?;
+    Ok(())
+}
+
+impl DataSink for ParquetSink {
+    fn start(&mut self, schema: &DataSchema, _cancel: &CancellationToken) -> GgsResult<()> {
+        self.schema = schema.clone();
+        self.scales = vec![None; schema.columns.len()];
+        Ok(())
+    }
+
+    fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
+        check(cancel)?;
+        if self.spool.is_none() {
+            self.spool = Some(RowSpool::new().map_err(spool_error)?);
+        }
+        let spool = self.spool.as_mut().expect("created above");
+        for row in rows {
+            for (scale, value) in self.scales.iter_mut().zip(row) {
+                if let Value::Decimal(d) = value {
+                    let s = decimal_scale(d);
+                    *scale = Some(scale.map_or(s, |m| m.max(s)));
+                }
+            }
+            spool.push(row).map_err(spool_error)?;
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, cancel: &CancellationToken) -> GgsResult<()> {
+        check(cancel)?;
+        if self.schema.columns.is_empty() {
+            // Written as nothing, the export reported success over an empty file no tool can
+            // open; a Parquet file has to have at least one column.
+            return Err(invalid_operation(
+                "A Parquet file needs at least one column.",
+            ));
+        }
+        let plan = self.plan()?;
+        let mut output = self
+            .output
+            .take()
+            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+        self.write_file(&plan, &mut output)?;
+        self.spool = None;
+        output.flush().map_err(io_error)
+    }
+}
+
+// ---- reading -------------------------------------------------------------------------------------
+
+struct ParquetSource {
+    input: Option<Input>,
+    rows: Option<std::vec::IntoIter<DataRow>>,
+    schema: Option<DataSchema>,
+}
+
+/// What a column of a file holds, from its physical and logical types.
+fn kind_of(column: &ColumnDescriptor) -> ValueKind {
+    let logical = column.logical_type();
+    let converted = column.converted_type();
+    if converted == ConvertedType::DECIMAL || matches!(logical, Some(LogicalType::Decimal { .. })) {
+        return ValueKind::Decimal;
+    }
+    match column.physical_type() {
+        PhysicalType::BOOLEAN => ValueKind::Bool,
+        PhysicalType::INT32 => match (converted, &logical) {
+            (ConvertedType::DATE, _) | (_, Some(LogicalType::Date)) => ValueKind::Date,
+            (ConvertedType::TIME_MILLIS, _) | (_, Some(LogicalType::Time { .. })) => {
+                ValueKind::Time
+            }
+            _ => ValueKind::Int,
+        },
+        PhysicalType::INT64 => match (converted, &logical) {
+            (ConvertedType::TIMESTAMP_MILLIS | ConvertedType::TIMESTAMP_MICROS, _)
+            | (_, Some(LogicalType::Timestamp { .. })) => ValueKind::DateTime,
+            (ConvertedType::TIME_MICROS, _) | (_, Some(LogicalType::Time { .. })) => {
+                ValueKind::Time
+            }
+            (ConvertedType::UINT_64, _)
+            | (
+                _,
+                Some(LogicalType::Integer {
+                    is_signed: false,
+                    bit_width: 64,
+                }),
+            ) => ValueKind::UInt,
+            _ => ValueKind::Int,
+        },
+        PhysicalType::INT96 => ValueKind::DateTime,
+        PhysicalType::FLOAT | PhysicalType::DOUBLE => ValueKind::Float,
+        PhysicalType::BYTE_ARRAY => match (converted, &logical) {
+            (ConvertedType::UTF8 | ConvertedType::ENUM | ConvertedType::JSON, _)
+            | (_, Some(LogicalType::String | LogicalType::Enum | LogicalType::Json)) => {
+                ValueKind::Text
+            }
+            _ => ValueKind::Bytes,
+        },
+        PhysicalType::FIXED_LEN_BYTE_ARRAY => match &logical {
+            Some(LogicalType::Uuid) if column.type_length() == 16 => ValueKind::Uuid,
+            Some(LogicalType::Float16) => ValueKind::Float,
+            _ => ValueKind::Bytes,
+        },
+    }
+}
+
+/// An unscaled big-endian two's complement integer, written with its decimal point.
+fn decimal_text(bytes: &[u8], scale: i32) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 16 {
+        return None;
+    }
+    let fill = if bytes[0] & 0x80 != 0 { 0xFF } else { 0x00 };
+    let mut wide = [fill; 16];
+    wide[16 - bytes.len()..].copy_from_slice(bytes);
+    let value = i128::from_be_bytes(wide);
+    Some(scaled_text(value, scale))
+}
+
+fn scaled_text(value: i128, scale: i32) -> String {
+    let negative = value < 0;
+    let digits = value.unsigned_abs().to_string();
+    let scale = scale.max(0) as usize;
+    let text = if scale == 0 {
+        digits
+    } else {
+        let padded = format!("{digits:0>width$}", width = scale + 1);
+        let (whole, fraction) = padded.split_at(padded.len() - scale);
+        format!("{whole}.{fraction}")
+    };
+    if negative { format!("-{text}") } else { text }
+}
+
+fn time_unit_divisor(column: &ColumnDescriptor, default_micros: bool) -> i64 {
+    match column.logical_type() {
+        Some(LogicalType::Timestamp { unit, .. } | LogicalType::Time { unit, .. }) => match unit {
+            TimeUnit::MILLIS(_) => 1_000,
+            TimeUnit::MICROS(_) => 1,
+            TimeUnit::NANOS(_) => -1_000,
+        },
+        _ => {
+            if default_micros {
+                1
+            } else {
+                1_000
+            }
+        }
+    }
+}
+
+/// Converts a count of `unit` since an origin into microseconds (a negative unit divides).
+fn to_micros(value: i64, unit: i64) -> i64 {
+    if unit < 0 {
+        value / -unit
+    } else {
+        value.saturating_mul(unit)
+    }
+}
+
+fn time_of_day(micros: i64) -> Value {
+    let secs = micros.div_euclid(1_000_000);
+    let nanos = (micros.rem_euclid(1_000_000) * 1000) as u32;
+    NaiveTime::from_num_seconds_from_midnight_opt(secs as u32, nanos)
+        .map(Value::Time)
+        .unwrap_or(Value::Int(micros))
+}
+
+fn timestamp(micros: i64) -> Value {
+    DateTime::from_timestamp_micros(micros)
+        .map(|t| Value::DateTime(t.naive_utc()))
+        .unwrap_or(Value::Int(micros))
+}
+
+fn present<T>(defs: &[i16], max_def: i16, values: Vec<T>, rows: usize) -> Vec<Option<T>> {
+    if max_def == 0 {
+        return values.into_iter().map(Some).collect();
+    }
+    let mut values = values.into_iter();
+    defs.iter()
+        .take(rows)
+        .map(|d| if *d == max_def { values.next() } else { None })
+        .collect()
+}
+
+fn read_typed<T: DataType>(
+    reader: &mut ColumnReaderImpl<T>,
+    rows: usize,
+    max_def: i16,
+) -> parquet::errors::Result<Vec<Option<T::T>>> {
+    let mut defs: Vec<i16> = Vec::new();
+    let mut values: Vec<T::T> = Vec::new();
+    let mut total = 0;
+    while total < rows {
+        let (records, _, _) =
+            reader.read_records(rows - total, Some(&mut defs), None, &mut values)?;
+        if records == 0 {
+            break;
+        }
+        total += records;
+    }
+    Ok(present(&defs, max_def, values, total))
+}
+
+/// Reads one column of a row group as values.
+fn read_column(
+    reader: ColumnReader,
+    column: &ColumnDescriptor,
+    rows: usize,
+) -> parquet::errors::Result<Vec<Value>> {
+    let max_def = column.max_def_level();
+    let kind = kind_of(column);
+    let scale = column.type_scale();
+    let or_null = |v: Option<Value>| v.unwrap_or(Value::Null);
+    Ok(match reader {
+        ColumnReader::BoolColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            .map(|v| or_null(v.map(Value::Bool)))
+            .collect(),
+        ColumnReader::Int32ColumnReader(mut r) => {
+            let unsigned = matches!(
+                column.converted_type(),
+                ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32
+            ) || matches!(
+                column.logical_type(),
+                Some(LogicalType::Integer {
+                    is_signed: false,
+                    ..
+                })
+            );
+            read_typed(&mut r, rows, max_def)?
+                .into_iter()
+                .map(|v| {
+                    or_null(v.map(|n| {
+                        match kind {
+                            ValueKind::Decimal => Value::Decimal(scaled_text(i128::from(n), scale)),
+                            ValueKind::Date => NaiveDate::from_ymd_opt(1970, 1, 1)
+                                .and_then(|e| {
+                                    e.checked_add_signed(chrono::Duration::days(i64::from(n)))
+                                })
+                                .map(Value::Date)
+                                .unwrap_or(Value::Int(i64::from(n))),
+                            ValueKind::Time => time_of_day(to_micros(
+                                i64::from(n),
+                                time_unit_divisor(column, false),
+                            )),
+                            _ if unsigned => Value::Int(i64::from(n as u32)),
+                            _ => Value::Int(i64::from(n)),
+                        }
+                    }))
+                })
+                .collect()
+        }
+        ColumnReader::Int64ColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            .map(|v| {
+                or_null(v.map(|n| match kind {
+                    ValueKind::Decimal => Value::Decimal(scaled_text(i128::from(n), scale)),
+                    ValueKind::DateTime => {
+                        let unit = if column.converted_type() == ConvertedType::TIMESTAMP_MILLIS {
+                            1_000
+                        } else {
+                            time_unit_divisor(column, true)
+                        };
+                        timestamp(to_micros(n, unit))
+                    }
+                    ValueKind::Time => time_of_day(to_micros(n, time_unit_divisor(column, true))),
+                    ValueKind::UInt => Value::UInt(n as u64),
+                    _ => Value::Int(n),
+                }))
+            })
+            .collect(),
+        ColumnReader::Int96ColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            .map(|v| or_null(v.map(|n| timestamp(n.to_micros()))))
+            .collect(),
+        ColumnReader::FloatColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            // Widened through its shortest spelling, so 0.1f reads back as 0.1 and not
+            // 0.10000000149011612.
+            .map(|v| {
+                or_null(v.map(|f| Value::Float(f.to_string().parse().unwrap_or(f64::from(f)))))
+            })
+            .collect(),
+        ColumnReader::DoubleColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            .map(|v| or_null(v.map(Value::Float)))
+            .collect(),
+        ColumnReader::ByteArrayColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            .map(|v| {
+                or_null(v.map(|b| {
+                    match kind {
+                        ValueKind::Text => {
+                            Value::Text(String::from_utf8_lossy(b.data()).into_owned())
+                        }
+                        ValueKind::Decimal => decimal_text(b.data(), scale)
+                            .map(Value::Decimal)
+                            .unwrap_or(Value::Bytes(b.data().to_vec())),
+                        _ => Value::Bytes(b.data().to_vec()),
+                    }
+                }))
+            })
+            .collect(),
+        ColumnReader::FixedLenByteArrayColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+            .into_iter()
+            .map(|v| {
+                or_null(v.map(|b| {
+                    let data = b.data();
+                    match kind {
+                        ValueKind::Decimal => decimal_text(data, scale)
+                            .map(Value::Decimal)
+                            .unwrap_or(Value::Bytes(data.to_vec())),
+                        ValueKind::Uuid => uuid::Uuid::from_slice(data)
+                            .map(Value::Uuid)
+                            .unwrap_or(Value::Bytes(data.to_vec())),
+                        ValueKind::Float if data.len() == 2 => {
+                            Value::Float(half_to_f64(u16::from_le_bytes([data[0], data[1]])))
+                        }
+                        _ => Value::Bytes(data.to_vec()),
+                    }
+                }))
+            })
+            .collect(),
+    })
+}
+
+/// IEEE 754 half precision to double.
+fn half_to_f64(bits: u16) -> f64 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1F);
+    let fraction = f64::from(bits & 0x3FF);
+    sign * match exponent {
+        0 => fraction * 2f64.powi(-24),
+        31 => {
+            if fraction == 0.0 {
+                f64::INFINITY
+            } else {
+                f64::NAN
+            }
+        }
+        e => (1.0 + fraction / 1024.0) * 2f64.powi(e - 15),
+    }
+}
+
+impl ParquetSource {
+    fn load(&mut self) -> GgsResult<()> {
+        if self.rows.is_some() {
+            return Ok(());
+        }
+        let input = self
+            .input
+            .take()
+            .ok_or_else(|| invalid_operation("The file was already read."))?;
+        let bytes = bytes::Bytes::from(read_all(input)?);
+        let reader = SerializedFileReader::new(bytes).map_err(parquet_error)?;
+        let descriptor = reader.metadata().file_metadata().schema_descr_ptr();
+        let columns: Vec<Arc<ColumnDescriptor>> = descriptor.columns().to_vec();
+        if columns.iter().any(|c| c.max_rep_level() > 0) {
+            return Err(invalid_operation(
+                "Parquet files with repeated (list) columns cannot be imported.",
+            ));
+        }
+        let schema = DataSchema {
+            columns: columns
+                .iter()
+                .map(|c| DataColumn {
+                    name: c.path().string(),
+                    kind: kind_of(c),
+                    is_nullable: c.max_def_level() > 0,
+                })
+                .collect(),
+        };
+
+        let mut rows: Vec<DataRow> = Vec::new();
+        for group in 0..reader.num_row_groups() {
+            let group_reader = reader.get_row_group(group).map_err(parquet_error)?;
+            let count = usize::try_from(group_reader.metadata().num_rows()).unwrap_or(0);
+            // The file stores columns; the pipeline moves rows, so the group is transposed.
+            let mut read: Vec<Vec<Value>> = Vec::with_capacity(columns.len());
+            for (index, column) in columns.iter().enumerate() {
+                let column_reader = group_reader
+                    .get_column_reader(index)
+                    .map_err(parquet_error)?;
+                read.push(read_column(column_reader, column, count).map_err(parquet_error)?);
+            }
+            for row in 0..count {
+                rows.push(
+                    read.iter_mut()
+                        .map(|c| c.get_mut(row).map(std::mem::take).unwrap_or(Value::Null))
+                        .collect(),
+                );
+            }
+        }
+        self.schema = Some(schema);
+        self.rows = Some(rows.into_iter());
+        Ok(())
+    }
+}
+
+impl DataSource for ParquetSource {
+    fn read_schema(&mut self, _cancel: &CancellationToken) -> GgsResult<DataSchema> {
+        self.load()?;
+        Ok(self.schema.clone().unwrap_or_default())
+    }
+
+    fn read_batch(
+        &mut self,
+        batch_size: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<DataRow>>> {
+        self.load()?;
+        next_slice(
+            self.rows.as_mut().expect("loaded"),
+            batch_size.max(1),
+            cancel,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimals_scale_and_unscale() {
+        assert_eq!(to_unscaled(&Value::Decimal("12.5".into()), 2), Some(1250));
+        assert_eq!(to_unscaled(&Value::Decimal("-3.25".into()), 2), Some(-325));
+        assert_eq!(to_unscaled(&Value::Decimal("1.234".into()), 2), None);
+        assert_eq!(to_unscaled(&Value::Text("abc".into()), 2), None);
+        assert_eq!(scaled_text(1250, 2), "12.50");
+        assert_eq!(scaled_text(-5, 2), "-0.05");
+        assert_eq!(
+            decimal_text(&(-325i128).to_be_bytes(), 2).as_deref(),
+            Some("-3.25")
+        );
+    }
+}

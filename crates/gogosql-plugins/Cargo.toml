@@ -1,0 +1,16 @@
+[package]
+name = "gogosql-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+# A pure-Rust WebAssembly interpreter: no JIT, small build, fuel metering for time limits.
+# Portable (loop) dispatch: tail-call dispatch can overflow the stack in builds without it.
+wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }
+
+[dev-dependencies]
+wat = "1"
+tempfile.workspace = true

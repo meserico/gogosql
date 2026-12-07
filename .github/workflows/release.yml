@@ -1,0 +1,217 @@
+# Builds and publishes a GitHub release when a version tag (v1.2.3) is pushed.
+# It never runs on ordinary commits. Run it by hand (Actions > Release > Run workflow) to build
+# the packages without publishing a release.
+#
+# DuckDB is not compiled from source here: the official prebuilt libduckdb is downloaded and
+# shipped next to the executable, which takes most of the build time and memory away.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Must match the DuckDB release the duckdb crate in Cargo.lock wraps (1.20001 -> v2.0.1).
+  DUCKDB_VERSION: v2.0.1
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        shell: bash
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+      - name: Download libduckdb
+        shell: bash
+        run: |
+          mkdir -p duckdb
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-windows-amd64.tar.gz" | tar -xz -C duckdb
+          ls duckdb
+          # link.exe reads only Windows paths, not Git Bash's /d/a/... form.
+          dir="$(cygpath -w "$PWD/duckdb")"
+          echo "DUCKDB_LIB_DIR=$dir" >> "$GITHUB_ENV"
+          echo "DUCKDB_INCLUDE_DIR=$dir" >> "$GITHUB_ENV"
+      - name: Build
+        run: cargo build --release --locked -p gogosql-app
+      - name: Installer
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
+          & $iscc.FullName "/DVersion=$env:VERSION" "/DDuckDbDll=$env:GITHUB_WORKSPACE\duckdb\duckdb.dll" installer\windows\gogosql.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: artifacts/installer/*.exe
+
+  linux:
+    # One AppImage per architecture, each built natively. Ubuntu 22.04 has the oldest supported
+    # glibc, so the binary runs on more distributions.
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            duckdb: linux-amd64
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            duckdb: linux-arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends unixodbc-dev libssl-dev libxkbcommon-dev libgtk-3-dev file
+      - name: Version
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+      - name: Download libduckdb
+        run: |
+          mkdir -p duckdb
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-${{ matrix.duckdb }}.tar.gz" | tar -xz -C duckdb
+          echo "DUCKDB_LIB_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
+          echo "DUCKDB_INCLUDE_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          # Find libduckdb.so in the AppImage's usr/lib.
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,$ORIGIN/../lib"
+        run: cargo build --release --locked -p gogosql-app
+      - name: AppImage
+        run: python3 installer/linux/build-appimage.py "$VERSION" target/release/gogosql duckdb/libduckdb.so artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: artifacts/*.AppImage
+
+  macos:
+    # One dmg per architecture. Both are built on the Apple Silicon runner; the Intel one is
+    # cross-compiled and linked against DuckDB's Intel library.
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+            duckdb: osx-arm64
+          - arch: x64
+            target: x86_64-apple-darwin
+            duckdb: osx-amd64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
+      - name: Download libduckdb
+        run: |
+          mkdir -p duckdb
+          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-${{ matrix.duckdb }}.tar.gz" | tar -xz -C duckdb
+          echo "DUCKDB_LIB_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
+          echo "DUCKDB_INCLUDE_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
+      - name: Build
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-rpath,@executable_path/../Frameworks"
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          cargo build --release --locked -p gogosql-app --target ${{ matrix.target }}
+          cp target/${{ matrix.target }}/release/gogosql gogosql
+      - name: App bundle
+        run: |
+          app="GoGoSql.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
+          cp gogosql "$app/Contents/MacOS/"
+          cp duckdb/libduckdb.dylib "$app/Contents/Frameworks/"
+          sed "s/@VERSION@/${VERSION}/g" installer/macos/Info.plist > "$app/Contents/Info.plist"
+          # The executable must load libduckdb through the bundle's Frameworks folder.
+          old=$(otool -L "$app/Contents/MacOS/gogosql" | awk '/libduckdb/ {print $1}')
+          if [ -n "$old" ] && [ "$old" != "@rpath/libduckdb.dylib" ]; then
+            install_name_tool -change "$old" @rpath/libduckdb.dylib "$app/Contents/MacOS/gogosql"
+          fi
+          install_name_tool -id @rpath/libduckdb.dylib "$app/Contents/Frameworks/libduckdb.dylib"
+          # The ready-made icon, every size up to 1024 px for Retina displays.
+          cp assets/icon/gogosql.icns "$app/Contents/Resources/gogosql.icns"
+      - name: Sign
+        env:
+          CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/build.keychain-db"
+          keychain_password=$(uuidgen)
+          # The secret may be pasted on one line or wrapped: drop line breaks and spaces first.
+          printf %s "$CERTIFICATE_P12" | tr -d ' \r\n' | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          # The signing identity and the team id come from the certificate itself
+          # ("Developer ID Application: Name (TEAMID)"), so neither needs a secret.
+          SIGNING_IDENTITY=$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n 's/.*"\(Developer ID Application: .*\)"$/\1/p' | head -n 1)
+          if [ -z "$SIGNING_IDENTITY" ]; then
+            echo "::error::No 'Developer ID Application' certificate in APPLE_CERTIFICATE_P12"
+            exit 1
+          fi
+          TEAM_ID=$(printf %s "$SIGNING_IDENTITY" | sed -n 's/.*(\([A-Z0-9]\{10\}\))$/\1/p')
+          echo "SIGNING_IDENTITY=$SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          echo "APPLE_TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
+          echo "Signing as: $SIGNING_IDENTITY"
+          codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" \
+            GoGoSql.app/Contents/Frameworks/libduckdb.dylib
+          codesign --force --timestamp --options runtime --sign "$SIGNING_IDENTITY" \
+            --entitlements installer/macos/entitlements.plist GoGoSql.app
+          codesign --verify --strict --verbose=2 GoGoSql.app
+      - name: DMG
+        run: |
+          mkdir -p dmg artifacts
+          cp -R GoGoSql.app dmg/
+          ln -s /Applications dmg/Applications
+          dmg="artifacts/GoGoSql-${VERSION}-macos-${{ matrix.arch }}.dmg"
+          hdiutil create -volname GoGoSql -srcfolder dmg -ov -format UDZO "$dmg"
+          codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$dmg"
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
+      - name: Notarize
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_GOGOSQL_PASSWORD }}
+        run: |
+          xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait --timeout 30m
+          xcrun stapler staple "$DMG"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: artifacts/*.dmg
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

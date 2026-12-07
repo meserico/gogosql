@@ -1,0 +1,76 @@
+# Execution plans and performance
+
+See how the engine runs a statement, find the operators that cost the most, compare a plan with
+an earlier one and measure each run from the client. On SQL Server, Query Store shows regressed
+and expensive queries and lets you force a plan.
+
+## Explain and explain analyze
+
+Show the plan the engine would use, or run the statement and show what really happened.
+
+- **Where:** Query > Explain query (Ctrl+L); Query > Explain analyze (runs the statement); editor
+  header menu > Explain options.
+- **How:**
+  - Explain shows the estimated plan; the statement is not run.
+  - Explain analyze runs the statement and shows actual rows, time and loops.
+  - Explain options: BUFFERS, VERBOSE, SETTINGS, WAL (remembered).
+- **Engines:** plans on PostgreSQL, SQL Server, MySQL/MariaDB, Oracle, SQLite and DuckDB; explain
+  analyze on all of them except SQLite. Explain options apply where the engine has them.
+- **Notes:** explain analyze really executes the statement, including its writes.
+
+## Plan views
+
+The plan opens in a Plan tab of the results area with several views.
+
+- **How:**
+
+  | View | Shows |
+  |---|---|
+  | Table | exclusive and inclusive time or cost, estimated vs actual rows, loops |
+  | Tree | the operator tree |
+  | Diagram | operator boxes joined from the root down, the costliest in warmer colours |
+  | Flame graph | top operations, width by time (or by cost when the plan was not run) |
+  | Text | the engine's own plan text |
+
+- In the Table view rows are shaded by their share of time, and estimate errors are flagged at
+  10×, 100× and 1000×.
+- The header shows planning and execution time when the engine reports them.
+- In the Diagram view "Highlight heaviest path" (on by default) outlines in red the root-to-leaf
+  chain whose operators cost the most: own time when the plan was run, own cost otherwise.
+  "Export SVG…" saves the diagram as it is shown (palette and highlighted path included) to an
+  SVG file; hovering a box in the file shows the operator and its detail.
+
+## Copy and open the native plan
+
+- **Where:** Plan tab menu.
+- **How:** "Copy plan text"; "Copy the engine's plan (JSON/XML)"; "Open the engine's plan in an
+  editor".
+
+## Pin and compare plans
+
+- **Where:** Plan tab > Pin for comparison; a later plan > Compare with.
+- **How:** pin a plan, change the query or indexes, explain again and compare the two side by
+  side. "Forget pinned plans" clears them.
+
+## Client statistics
+
+Measures of each run taken by the client.
+
+- **Where:** Query > Client statistics.
+- **How:** total time, server time, statements, result sets, rows read and affected, round trips,
+  bytes received (approx.) and errors for the last runs side by side, with their average.
+
+## Query Store
+
+SQL Server's Query Store in its own tab.
+
+- **Where:** Database > Query Store.
+- **How:**
+  - Views: Regressed queries, Top resource consumers, Forced plans, over the "Last hours".
+  - Metric: Duration, CPU, Logical reads or Executions.
+  - Pick a query to see "Plans of query N" with their runtime statistics; "Show plan" opens it in
+    the plan views.
+  - "Force plan" / "Unforce plan" after confirmation.
+- **Engines:** SQL Server with Query Store enabled.
+- **Notes:** forcing is refused on read-only connections; on a Production connection you must
+  confirm "I understand that … is a Production connection".

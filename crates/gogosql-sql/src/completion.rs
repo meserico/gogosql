@@ -1,0 +1,368 @@
+//! Completion scope (the session-backed provider lives in gogosql-data).
+//!
+//! Reads, from the text alone, what is being typed at the caret and which tables the statement
+//! around it reads, so completion can offer the columns of `o` after `o.` without asking the
+//! engine to parse a statement that is, by definition, still unfinished.
+
+use crate::lex::prev_char;
+use crate::tokenizer::{Token, TokenKind, tokenize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompletionItemKind {
+    Keyword,
+    Table,
+    Column,
+    Alias,
+    Schema,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionItem {
+    pub text: String,
+    pub kind: CompletionItemKind,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionContext {
+    pub prefix: String,
+    pub qualifier: Option<String>,
+    /// Byte offset where the replaced text starts.
+    pub replace_from: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompletionSource {
+    pub name: String,
+    pub schema_name: Option<String>,
+    pub alias: String,
+}
+
+const SOURCE_INTRODUCERS: &[&str] = &["FROM", "JOIN", "UPDATE", "INTO", "TABLE"];
+
+const STOP_WORDS: &[&str] = &[
+    "WHERE",
+    "GROUP",
+    "ORDER",
+    "HAVING",
+    "LIMIT",
+    "SET",
+    "VALUES",
+    "ON",
+    "SELECT",
+    "UNION",
+    "EXCEPT",
+    "INTERSECT",
+    "RETURNING",
+    "USING",
+    "WHEN",
+    "AND",
+    "OR",
+    "OFFSET",
+    "FETCH",
+    "WINDOW",
+    "LEFT",
+    "RIGHT",
+    "INNER",
+    "FULL",
+    "CROSS",
+    "OUTER",
+    "JOIN",
+];
+
+/// Clamps a caret into the text and back onto a character boundary.
+fn clamp_caret(text: &str, caret: usize) -> usize {
+    let mut caret = caret.min(text.len());
+    while !text.is_char_boundary(caret) {
+        caret -= 1;
+    }
+    caret
+}
+
+/// What is being typed at `caret` (byte offset).
+pub fn describe(text: &str, caret: usize) -> CompletionContext {
+    let caret = clamp_caret(text, caret);
+
+    let mut start = caret;
+    while start > 0 && is_name_char(prev_char(text, start)) {
+        start -= prev_char(text, start).len_utf8();
+    }
+    let prefix = text[start..caret].to_string();
+    let mut qualifier = None;
+
+    if start > 0 && text.as_bytes()[start - 1] == b'.' {
+        let qualifier_end = start - 1;
+        let before = if qualifier_end > 0 {
+            text.as_bytes()[qualifier_end - 1]
+        } else {
+            0
+        };
+        if matches!(before, b'"' | b']' | b'`') {
+            // A quoted qualifier — "o". or [o]. — is read back to its opening quote.
+            let open = if before == b']' { '[' } else { before as char };
+            if let Some(open_index) = text[..qualifier_end - 1].rfind(open) {
+                qualifier = Some(text[open_index + 1..qualifier_end - 1].to_string());
+            }
+        } else {
+            let mut qualifier_start = qualifier_end;
+            while qualifier_start > 0 && is_name_char(prev_char(text, qualifier_start)) {
+                qualifier_start -= prev_char(text, qualifier_start).len_utf8();
+            }
+            qualifier = Some(text[qualifier_start..qualifier_end].to_string());
+        }
+    }
+
+    CompletionContext {
+        prefix,
+        qualifier,
+        replace_from: start,
+    }
+}
+
+/// The tables the statement around `caret` reads, with their aliases.
+pub fn read_sources(text: &str, caret: usize) -> Vec<CompletionSource> {
+    let statement = statement_around(text, clamp_caret(text, caret));
+    let words: Vec<Token<'_>> = tokenize(statement, None)
+        .into_iter()
+        .filter(|t| match t.kind {
+            TokenKind::Word | TokenKind::QuotedIdentifier => true,
+            TokenKind::Punctuation => matches!(t.text, "," | "(" | ")" | "."),
+            _ => false,
+        })
+        .collect();
+
+    let mut sources = Vec::new();
+    let mut index = 0;
+    while index < words.len() {
+        if words[index].kind != TokenKind::Word
+            || !SOURCE_INTRODUCERS
+                .iter()
+                .any(|w| w.eq_ignore_ascii_case(words[index].text))
+        {
+            index += 1;
+            continue;
+        }
+        index += 1;
+
+        // A comma-separated list after FROM is several sources, so the reader keeps going until
+        // it meets a word that can only belong to the next clause.
+        while index < words.len() {
+            let Some(source) = read(&words, &mut index) else {
+                break;
+            };
+            sources.push(source);
+            if index < words.len() && words[index].text == "," {
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        // The word that stopped the list may itself introduce a source (JOIN), so it is looked
+        // at again rather than skipped.
+    }
+    sources
+}
+
+fn read(words: &[Token<'_>], index: &mut usize) -> Option<CompletionSource> {
+    let first = words.get(*index)?;
+    if first.kind == TokenKind::Punctuation {
+        return None;
+    }
+    let mut name = unquote(first.text).to_string();
+    if is_stop_word(&name) {
+        return None;
+    }
+    *index += 1;
+
+    let mut schema = None;
+
+    // A quoted qualified name — "public"."orders", [dbo].[t] — arrives as name, dot, name; read
+    // as two sources it gave the table as an alias and lost the real one.
+    while *index + 1 < words.len()
+        && words[*index].text == "."
+        && matches!(
+            words[*index + 1].kind,
+            TokenKind::Word | TokenKind::QuotedIdentifier
+        )
+    {
+        schema = Some(std::mem::replace(
+            &mut name,
+            unquote(words[*index + 1].text).to_string(),
+        ));
+        *index += 2;
+    }
+
+    // A dotted name arrives as one token, because a name may legally contain the dot.
+    if name.contains('.') {
+        let parts: Vec<&str> = name.split('.').collect();
+        schema = Some(parts[parts.len() - 2].to_string());
+        name = parts[parts.len() - 1].to_string();
+    }
+
+    let mut alias = name.clone();
+    if words
+        .get(*index)
+        .is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("AS"))
+    {
+        *index += 1;
+    }
+    if let Some(t) = words.get(*index)
+        && matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
+        && !is_stop_word(unquote(t.text))
+    {
+        alias = unquote(t.text).to_string();
+        *index += 1;
+    }
+
+    Some(CompletionSource {
+        name,
+        schema_name: schema,
+        alias,
+    })
+}
+
+fn is_stop_word(word: &str) -> bool {
+    STOP_WORDS.iter().any(|w| w.eq_ignore_ascii_case(word))
+}
+
+fn unquote(name: &str) -> &str {
+    if name.len() >= 2 && matches!(name.as_bytes()[0], b'"' | b'`' | b'[') {
+        // The closing quote is ASCII, so the slice stays on a boundary; an unterminated quote
+        // loses its last character.
+        let end = name.len() - prev_char(name, name.len()).len_utf8();
+        &name[1..end.max(1)]
+    } else {
+        name
+    }
+}
+
+fn is_name_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '#')
+}
+
+fn statement_around(text: &str, caret: usize) -> &str {
+    // Searched backwards from caret - 1 inclusive.
+    // Only a semicolon outside strings, quoted names and comments ends a statement.
+    let mut start = 0;
+    let mut end = text.len();
+    for token in tokenize(text, None) {
+        if token.kind == TokenKind::Punctuation && token.text == ";" {
+            if token.start < caret {
+                start = token.start + 1;
+            } else {
+                end = token.start;
+                break;
+            }
+        }
+    }
+    &text[start.min(end)..end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_semicolon_in_a_string_does_not_end_the_statement() {
+        let text = "SELECT ';' AS x FROM peo";
+        assert_eq!(statement_around(text, text.len()), text);
+    }
+
+    #[test]
+    fn what_is_already_typed_is_what_gets_replaced() {
+        let context = describe("SELECT * FROM peo", 17);
+        assert_eq!(context.prefix, "peo");
+        assert_eq!(context.replace_from, 14);
+        assert_eq!(context.qualifier, None);
+    }
+
+    #[test]
+    fn a_qualifier_is_read_before_the_dot() {
+        let context = describe("SELECT p.na FROM people p", 11);
+        assert_eq!(context.prefix, "na");
+        assert_eq!(context.qualifier.as_deref(), Some("p"));
+        assert_eq!(context.replace_from, 9);
+
+        let context = describe("SELECT \"o\".", 11);
+        assert_eq!(context.prefix, "");
+        assert_eq!(context.qualifier.as_deref(), Some("o"));
+
+        let context = describe("SELECT [my t].x", 15);
+        assert_eq!(context.qualifier.as_deref(), Some("my t"));
+        assert_eq!(context.prefix, "x");
+    }
+
+    #[test]
+    fn a_caret_past_the_end_or_inside_a_character_is_clamped() {
+        let context = describe("SELECT é", 100);
+        assert_eq!(context.prefix, "é");
+        let context = describe("SELECT é", 8);
+        assert_eq!(context.prefix, "");
+    }
+
+    #[test]
+    fn the_scope_reader_ignores_words_that_only_look_like_sources() {
+        let sources = read_sources("SELECT * FROM people WHERE city = 'x'", 37);
+        assert_eq!(
+            sources,
+            [CompletionSource {
+                name: "people".into(),
+                schema_name: None,
+                alias: "people".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn a_schema_qualified_source_keeps_both_parts() {
+        let sources = read_sources("SELECT * FROM main.people p", 27);
+        assert_eq!(
+            sources,
+            [CompletionSource {
+                name: "people".into(),
+                schema_name: Some("main".into()),
+                alias: "p".into()
+            }]
+        );
+        let sources = read_sources("SELECT * FROM \"public\".\"orders\" AS o", 10);
+        assert_eq!(
+            sources,
+            [CompletionSource {
+                name: "orders".into(),
+                schema_name: Some("public".into()),
+                alias: "o".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn several_sources_in_one_from_clause_are_all_read() {
+        let sources = read_sources("SELECT * FROM people a, pets b WHERE 1 = 1", 42);
+        let names: Vec<_> = sources.iter().map(|s| s.name.as_str()).collect();
+        let aliases: Vec<_> = sources.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(names, ["people", "pets"]);
+        assert_eq!(aliases, ["a", "b"]);
+    }
+
+    #[test]
+    fn each_side_of_a_join_is_read() {
+        let sources = read_sources(
+            "SELECT a. FROM people a JOIN pets b ON a.id = b.owner_id",
+            9,
+        );
+        let aliases: Vec<_> = sources.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["a", "b"]);
+        let sources = read_sources("SELECT * FROM people a LEFT JOIN pets b ON 1 = 1", 0);
+        assert_eq!(sources.len(), 2);
+    }
+
+    #[test]
+    fn only_the_statement_around_the_caret_decides_the_scope() {
+        let text = "SELECT * FROM pets; SELECT  FROM people";
+        let sources = read_sources(text, 27);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].name, "people");
+        let sources = read_sources(text, 5);
+        assert_eq!(sources[0].name, "pets");
+    }
+}

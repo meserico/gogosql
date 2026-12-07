@@ -1,0 +1,46 @@
+# gogosql-ui — architecture
+
+The user interface is an eframe/egui application. `gogosql-app` only calls `gogosql_ui::run()`.
+
+## Layout of the crate
+
+| Module | What it holds |
+| --- | --- |
+| `app.rs` | `GoGoSqlApp`: window layout (title bar, dock, status bar, overlays, toasts), global shortcuts, background polling, and **the** `AppCommand` dispatcher. |
+| `commands.rs` | `AppCommand` (**Command** pattern): every user action as a value, including the phase-2 variants. |
+| `state.rs` | `AppState` (**Facade**): services (sessions, tasks, notifications, error reporter, stores, settings) and the command queue. Every view receives `&mut AppState` and nothing else. |
+| `docking.rs` | egui_dock integration: `Tab` (tool or document), default layout (left 24 %, bottom 26 %), `ShellTabViewer`. |
+| `documents/` | `Document` trait (**State** pattern) and its implementations: `welcome`, `sql_editor`, `data_editor`. |
+| `editor/` | The SQL text editor widget: `code_editor` (TextEdit + gutter + find/replace + go to line + async completion), `highlight` (colouring from `gogosql_sql::tokenizer`), `text_ops` (pure, tested), `snippets`. |
+| `results/` | Results area: `ResultsPane` (tabs, pinning), `grid` (virtualised editable grid), `cards` (affected rows / schema change / messages / error), `plan`, `value_viewer`, `copy` (TSV/CSV/JSON/Markdown/INSERT). |
+| `tools/` | Dock tools: explorer, connections, properties, task center / notifications / messages (`activity`), query history. |
+| `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait; confirmation, connection editor, preferences, about, SQL preview. |
+| `shell/` | Window chrome: title bar + menus, status bar, toasts, resize handles. |
+| `phase2.rs` | Entry points of every phase-2 feature (currently an information toast). |
+| `stores.rs` | **Adapter** over `gogosql_persistence`. |
+| `theme.rs`, `fonts.rs`, `icons.rs`, `widgets.rs` | Look: palette (light/dark), Inter + Cascadia Mono, Phosphor icons, shared widgets (`AccentButton`, `IconButton`, cards, toolbars, badges). |
+| `motion.rs` | Animation durations, easing and the "Reduce motion" switch; every animated widget goes through it. |
+| `gestures.rs`, `i18n.rs`, `tasks.rs`, `file_dialogs.rs` | Shortcuts, localization helpers, `Pending<T>` over `TaskHandle<T>`, non-blocking native file dialogs. |
+
+## Rules the code keeps
+
+* **Nothing blocks the UI thread.** Every catalogue read, query, connect, commit, script and apply
+  runs on `BackgroundTaskService` (`AppState::spawn`) and is polled once per frame through
+  `Pending<T>`. The services' wakers call `request_repaint`. Completion is the one exception: it
+  runs on a plain thread so it does not flood the Task Center.
+* **Views never act on each other.** They queue an `AppCommand`; `app.rs` dispatches the queue at
+  the end of the frame. Confirmations carry the commands to run on "yes".
+* **Every visible string goes through `gogosql_localization`** (`i18n::t`, `tf`). New keys are added
+  to all five resource files.
+* **Closing a document always goes through `AppCommand::CloseDocument`**, so the unsaved-work
+  question is asked in one place; Quit counts every document with unsaved work.
+
+## Adding a phase-2 feature
+
+1. Write the document (`impl Document`) under `documents/` or the dialog (`impl Overlay`) under
+   `overlays/`.
+2. Replace the body of the matching function in `phase2.rs` so it returns
+   `Phase2Outcome::Document(..)`, `Phase2Outcome::Overlay(..)` or `Phase2Outcome::Editor(..)`.
+   The command, its menu entries and its context-menu entries already exist.
+3. If the feature needs new menu entries, add an `AppCommand` variant, a `name()` arm, a dispatch
+   arm in `app.rs`, and the entry in `shell/titlebar.rs` or the explorer's context menu.

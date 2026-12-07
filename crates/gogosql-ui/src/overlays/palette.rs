@@ -1,0 +1,444 @@
+//! Open Anything (Ctrl+P): one fuzzy search over the open
+//! tabs, the application's commands, bookmarks, saved connections, saved queries (listed from
+//! disk in the background) and — searched on the servers in the background — the objects of
+//! every open connection.
+
+use super::{Overlay, OverlayResult};
+use crate::commands::{AppCommand, EditorRequest};
+use crate::docking::ToolKind;
+use crate::documents::DocumentId;
+use crate::i18n::t;
+use crate::state::AppState;
+use crate::tasks::Pending;
+use crate::theme::Palette as Colors;
+use crate::workspace::{WorkbenchCommand as W, wb};
+use egui::{RichText, Ui};
+use egui_phosphor::regular as ph;
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, MetadataNode};
+use gogosql_data::Session;
+use std::sync::Arc;
+
+#[derive(Clone)]
+enum Target {
+    Document(DocumentId),
+    Command(fn() -> AppCommand),
+    Bookmark(gogosql_persistence::Bookmark),
+    Connection(gogosql_abstractions::ConnectionDescriptor),
+    Object(Arc<Session>, MetadataNode),
+    Plugin(String, gogosql_plugins::Entry),
+    SavedQuery(std::path::PathBuf),
+}
+
+#[derive(Clone)]
+struct Entry {
+    icon: &'static str,
+    text: String,
+    detail: String,
+    target: Target,
+}
+
+/// Subsequence match, contiguous runs and word starts score higher; `None` when it does not match.
+pub fn fuzzy_score(needle: &str, haystack: &str) -> Option<i64> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let hay: Vec<char> = haystack.to_lowercase().chars().collect();
+    let mut score = 0i64;
+    let mut position = 0usize;
+    let mut previous: Option<usize> = None;
+    for c in needle.to_lowercase().chars().filter(|c| !c.is_whitespace()) {
+        let found = (position..hay.len()).find(|&i| hay[i] == c)?;
+        score += 10;
+        if previous.is_some_and(|p| p + 1 == found) {
+            score += 15;
+        }
+        if found == 0 || !hay[found - 1].is_alphanumeric() {
+            score += 8;
+        }
+        score -= (found - position) as i64;
+        previous = Some(found);
+        position = found + 1;
+    }
+    Some(score - hay.len() as i64 / 8)
+}
+
+type CommandEntry = (&'static str, &'static str, fn() -> AppCommand);
+
+fn commands() -> Vec<CommandEntry> {
+    vec![
+        (ph::FILE_PLUS, "Menu_File_NewQuery", || {
+            AppCommand::NewQuery(EditorRequest::default())
+        }),
+        (ph::FOLDER_OPEN, "Menu_File_Open", || AppCommand::OpenFile),
+        (ph::PLUS_CIRCLE, "Menu_Database_NewConnection", || {
+            AppCommand::NewConnection
+        }),
+        (ph::GEAR, "Menu_Tools_Preferences", || {
+            AppCommand::ShowPreferences
+        }),
+        (ph::SQUARES_FOUR, "Menu_View_ResetLayout", || {
+            AppCommand::ResetLayout
+        }),
+        (ph::TREE_VIEW, "Menu_View_ObjectExplorer", || {
+            AppCommand::ShowTool(ToolKind::Explorer)
+        }),
+        (ph::DATABASE, "Menu_View_Connections", || {
+            AppCommand::ShowTool(ToolKind::Connections)
+        }),
+        (
+            ph::CLOCK_COUNTER_CLOCKWISE,
+            "Menu_View_QueryHistory",
+            || AppCommand::ShowTool(ToolKind::QueryHistory),
+        ),
+        (ph::BOOKMARK_SIMPLE, "Panel_Bookmarks", || {
+            AppCommand::ShowTool(ToolKind::Bookmarks)
+        }),
+        (ph::HOURGLASS, "Menu_View_TaskCenter", || {
+            AppCommand::ShowTool(ToolKind::TaskCenter)
+        }),
+        (
+            ph::ARROW_COUNTER_CLOCKWISE,
+            "Workbench_ReopenClosedTab",
+            || wb(W::ReopenClosedTab),
+        ),
+        (ph::MAGNIFYING_GLASS, "Workbench_SearchData", || {
+            wb(W::SearchData)
+        }),
+        (ph::CODE, "Workbench_SearchSource", || wb(W::SearchSource)),
+        (ph::CLOCK_COUNTER_CLOCKWISE, "LocalHistory_Title", || {
+            wb(W::LocalHistory)
+        }),
+        (ph::STACK, "WorkSession_Manage", || wb(W::ShowWorkSessions)),
+        (ph::UPLOAD_SIMPLE, "Connections_Export", || {
+            wb(W::ExportConnections)
+        }),
+        (ph::DOWNLOAD_SIMPLE, "Connections_Import", || {
+            wb(W::ImportConnections)
+        }),
+        (ph::EYE_SLASH, "Privacy_Toggle", || wb(W::TogglePrivacy)),
+        (ph::LOCK_KEY, "Lock_Now", || wb(W::Lock)),
+        (ph::SPARKLE, "Assistant_Title", || wb(W::ShowAssistant)),
+        (ph::PLUGS, "Menu_Database_Disconnect", || {
+            AppCommand::DisconnectActive
+        }),
+        (ph::ARROWS_CLOCKWISE, "Menu_Database_Refresh", || {
+            AppCommand::RefreshExplorer
+        }),
+        (ph::MAGIC_WAND, "Menu_Query_Format", || AppCommand::Format),
+        (ph::TREE_STRUCTURE, "Menu_Query_Explain", || {
+            AppCommand::Explain
+        }),
+    ]
+}
+
+/// An object search running on one session.
+type ObjectSearch = (
+    Arc<Session>,
+    Pending<Option<Vec<gogosql_data::session::FoundNode>>>,
+);
+
+pub struct Palette {
+    query: String,
+    fixed: Vec<Entry>,
+    objects: Vec<Entry>,
+    searching: Vec<ObjectSearch>,
+    searched_for: String,
+    typed_at: f64,
+    selected: usize,
+    focus: bool,
+    /// Saved queries, listed from disk on a background thread.
+    saved: Option<std::sync::mpsc::Receiver<Vec<(String, std::path::PathBuf)>>>,
+}
+
+/// The saved queries under `dir` as `(name shown, path)`: the path relative to the folder,
+/// without the extension, plus the `-- keyword:` of the query when it has one.
+pub fn saved_query_entries(dir: &std::path::Path) -> Vec<(String, std::path::PathBuf)> {
+    crate::documents::sql_editor::list_sql_files(dir)
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(dir).unwrap_or(&path).with_extension("");
+            let mut name = relative.to_string_lossy().replace('\\', "/");
+            if let Some(keyword) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| crate::workbench::shared::keyword_of(&text))
+            {
+                name.push_str(&format!(" ({keyword})"));
+            }
+            (name, path)
+        })
+        .collect()
+}
+
+impl Palette {
+    pub fn new(state: &AppState, documents: Vec<(DocumentId, String)>) -> Self {
+        let mut fixed = Vec::new();
+        for (id, title) in documents {
+            fixed.push(Entry {
+                icon: ph::FILE_SQL,
+                text: title,
+                detail: t("Palette_Tab"),
+                target: Target::Document(id),
+            });
+        }
+        for (icon, key, make) in commands() {
+            fixed.push(Entry {
+                icon,
+                text: t(key),
+                detail: t("Palette_Command"),
+                target: Target::Command(make),
+            });
+        }
+        for o in crate::workspace::plugins::offers(state) {
+            fixed.push(Entry {
+                icon: ph::PUZZLE_PIECE,
+                text: o.title,
+                detail: o.plugin_name,
+                target: Target::Plugin(o.plugin, o.entry),
+            });
+        }
+        for b in state.stores.bookmarks.load() {
+            fixed.push(Entry {
+                icon: ph::BOOKMARK_SIMPLE,
+                text: b.label.clone(),
+                detail: b.connection_name.clone(),
+                target: Target::Bookmark(b),
+            });
+        }
+        for d in &state.saved_connections {
+            fixed.push(Entry {
+                icon: ph::PLUGS_CONNECTED,
+                text: crate::workspace::connection_name(d),
+                detail: t("Palette_Connection"),
+                target: Target::Connection(d.clone()),
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = crate::workbench::shared::saved_queries_dir(state.paths.user_data_dir());
+        std::thread::spawn(move || {
+            let _ = tx.send(saved_query_entries(&dir));
+        });
+        Self {
+            saved: Some(rx),
+            query: String::new(),
+            fixed,
+            objects: Vec::new(),
+            searching: Vec::new(),
+            searched_for: String::new(),
+            typed_at: 0.0,
+            selected: 0,
+            focus: true,
+        }
+    }
+
+    fn start_search(&mut self, state: &AppState) {
+        for (_, p) in self.searching.drain(..) {
+            p.cancel();
+        }
+        self.objects.clear();
+        let text = self.query.trim().to_string();
+        self.searched_for = text.clone();
+        if text.chars().count() < 2 {
+            return;
+        }
+        for session in state.sessions().into_iter().filter(|s| s.is_open()) {
+            let worker = session.clone();
+            let needle = text.clone();
+            let task = BackgroundTaskDescriptor::new("Palette_Searching")
+                .category(BackgroundTaskCategory::Metadata)
+                .owner(session.id().to_string())
+                .args(&[&crate::workspace::connection_name(session.descriptor())]);
+            let pending = state.spawn(task, move |_, _| worker.find_objects(&needle, 40));
+            self.searching.push((session, pending));
+        }
+    }
+
+    fn poll(&mut self) {
+        if let Some(rx) = &self.saved {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.saved = None;
+                    self.fixed
+                        .extend(found.into_iter().map(|(name, path)| Entry {
+                            icon: ph::FLOPPY_DISK,
+                            text: name,
+                            detail: t("Palette_SavedQuery"),
+                            target: Target::SavedQuery(path),
+                        }));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.saved = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let mut done = Vec::new();
+        for (index, (session, pending)) in self.searching.iter().enumerate() {
+            if let Some(outcome) = pending.poll() {
+                done.push(index);
+                if let Ok(Some(found)) = outcome {
+                    for (node, _) in found {
+                        self.objects.push(Entry {
+                            icon: crate::icons::DATABASE,
+                            text: node.qualified_name.clone().unwrap_or(node.name.clone()),
+                            detail: crate::workspace::connection_name(session.descriptor()),
+                            target: Target::Object(session.clone(), node),
+                        });
+                    }
+                }
+            }
+        }
+        for index in done.into_iter().rev() {
+            self.searching.remove(index);
+        }
+    }
+
+    fn matches(&self) -> Vec<Entry> {
+        let q = self.query.trim();
+        let mut scored: Vec<(i64, &Entry)> = self
+            .fixed
+            .iter()
+            .chain(self.objects.iter())
+            .filter_map(|e| fuzzy_score(q, &e.text).map(|s| (s, e)))
+            .collect();
+        scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+        scored
+            .into_iter()
+            .take(60)
+            .map(|(_, e)| e.clone())
+            .collect()
+    }
+
+    fn choose(entry: Entry, state: &mut AppState) {
+        match entry.target {
+            Target::Document(id) => state.send(wb(W::FocusDocument(id))),
+            Target::Command(make) => state.send(make()),
+            Target::Bookmark(b) => state.send(wb(W::OpenBookmark(b))),
+            Target::Connection(d) => state.send(AppCommand::Connect(d)),
+            Target::Plugin(plugin, entry) => state.send(wb(W::RunPlugin { plugin, entry })),
+            Target::SavedQuery(path) => state.send(AppCommand::Studio(
+                crate::workbench::StudioCommand::OpenSavedQuery(path),
+            )),
+            Target::Object(session, node) => {
+                state.explorer_session = Some(session.id());
+                if node.is_relation() {
+                    state.send(AppCommand::OpenDataEditor {
+                        session: session.clone(),
+                        node: node.clone(),
+                    });
+                }
+                state.send(AppCommand::ShowProperties { session, node });
+            }
+        }
+    }
+}
+
+impl Overlay for Palette {
+    fn width(&self) -> f32 {
+        600.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        let p = Colors::of(ui.ctx());
+        self.poll();
+        let now = ui.input(|i| i.time);
+        let response = crate::workspace::keyboard::named(
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text(t("Palette_Placeholder"))
+                    .desired_width(f32::INFINITY)
+                    .font(egui::TextStyle::Heading)
+                    .margin(egui::Margin::symmetric(10, 8)),
+            ),
+            &crate::i18n::t("Palette_Placeholder"),
+        );
+        if std::mem::take(&mut self.focus) {
+            response.request_focus();
+        }
+        if response.changed() {
+            self.typed_at = now;
+            self.selected = 0;
+        }
+        // The servers are asked once the typing pauses.
+        if self.query.trim() != self.searched_for && now - self.typed_at > 0.35 {
+            self.start_search(state);
+        }
+        if !self.searching.is_empty()
+            || self.saved.is_some()
+            || self.query.trim() != self.searched_for
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        let entries = self.matches();
+        let (down, up, enter) = ui.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+            )
+        });
+        if down {
+            self.selected = (self.selected + 1).min(entries.len().saturating_sub(1));
+        }
+        if up {
+            self.selected = self.selected.saturating_sub(1);
+        }
+        let mut result = OverlayResult::Keep;
+        if enter && let Some(entry) = entries.get(self.selected).cloned() {
+            Self::choose(entry, state);
+            return OverlayResult::Close;
+        }
+        ui.add_space(6.0);
+        if !self.searching.is_empty() {
+            ui.horizontal(|ui| {
+                crate::widgets::indeterminate_bar(ui, 80.0, 3.0);
+                ui.label(
+                    RichText::new(t("Palette_SearchingObjects"))
+                        .size(11.5)
+                        .color(p.muted),
+                );
+            });
+        }
+        egui::ScrollArea::vertical()
+            .max_height(420.0)
+            .show(ui, |ui| {
+                for (index, entry) in entries.iter().enumerate() {
+                    let selected = index == self.selected;
+                    let r = crate::widgets::list_row(ui, selected, 30.0, |ui| {
+                        ui.label(RichText::new(entry.icon).color(p.accent));
+                        ui.label(&entry.text);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(&entry.detail).size(11.5).color(p.muted));
+                        });
+                    });
+                    if selected && (down || up) {
+                        r.scroll_to_me(None);
+                    }
+                    if r.clicked() {
+                        Self::choose(entry.clone(), state);
+                        result = OverlayResult::Close;
+                    }
+                }
+                if entries.is_empty() {
+                    ui.label(RichText::new(t("Palette_NoMatch")).color(p.muted));
+                }
+            });
+        result
+    }
+
+    fn cancel(&mut self, _state: &mut AppState) -> bool {
+        for (_, p) in self.searching.drain(..) {
+            p.cancel();
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy_score;
+
+    #[test]
+    fn fuzzy_prefers_contiguous_matches() {
+        assert!(fuzzy_score("cust", "customers") > fuzzy_score("cust", "c_u_s_t"));
+        assert!(fuzzy_score("xyz", "customers").is_none());
+    }
+}

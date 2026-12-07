@@ -1,0 +1,325 @@
+//! **Command** pattern (GoF): every action the user can take, as a value. Menus, toolbars,
+//! context menus, shortcuts and overlays never act directly; they queue an [`AppCommand`] on the
+//! [`crate::state::AppState`], and the shell dispatches the queue once per frame in one place
+//! (`app.rs`). This keeps each view free of the dock and of every other view, and gives
+//! confirmations a natural way to carry "what to do if the user says yes".
+//!
+//! The phase-2 variants (designers, wizards, diagram, monitor, server properties) are already
+//! here; they are routed to [`crate::phase2`], whose functions phase 2 replaces.
+
+use crate::docking::ToolKind;
+use gogosql_abstractions::{ConnectionDescriptor, ExportSource, MetadataNode, ScriptKind};
+use gogosql_data::Session;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+/// How much of the editor's text a run covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecuteScope {
+    /// The selection when there is one, else the whole script (F5).
+    Default,
+    /// Only the selection; nothing happens without one.
+    Selection,
+    /// The statement under the caret (Ctrl+Enter).
+    CurrentStatement,
+    /// The whole script, whatever is selected (Ctrl+Shift+Enter).
+    Script,
+}
+
+/// What a scope of the ER diagram covers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ErScope {
+    /// Every table of a schema (or of the database when the engine has no schemas).
+    Schema(Option<String>),
+    /// Just these tables.
+    Tables(Vec<MetadataNode>),
+}
+
+/// Editing actions the Edit menu sends to the editor in front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    Replace,
+    GoToLine,
+    ToggleComment,
+    UpperCase,
+    LowerCase,
+    Complete,
+}
+
+/// A request to open a SQL editor.
+#[derive(Clone, Default)]
+pub struct EditorRequest {
+    pub session: Option<Arc<Session>>,
+    pub sql: Option<String>,
+    pub title: Option<String>,
+    /// Run the text as soon as the editor opens (row previews only: everything else is a change
+    /// the user must read first).
+    pub run: bool,
+    pub path: Option<PathBuf>,
+}
+
+impl EditorRequest {
+    /// The command that opens (and, with `run`, runs) the request. A run against a production
+    /// connection is asked about first: the text runs only after the user says yes, as every
+    /// change to production is.
+    pub fn into_command(self) -> AppCommand {
+        let production = self.session.as_ref().is_some_and(|s| {
+            s.descriptor().environment == gogosql_abstractions::ConnectionEnvironment::Production
+        });
+        if !(self.run && production) {
+            return AppCommand::NewQuery(self);
+        }
+        let name = self
+            .session
+            .as_ref()
+            .map(|s| crate::workspace::connection_name(s.descriptor()))
+            .unwrap_or_default();
+        let review = EditorRequest {
+            run: false,
+            ..self.clone()
+        };
+        let confirmation = crate::overlays::confirmation::Confirmation::new(
+            crate::i18n::t("Execution_ProductionTitle"),
+            crate::i18n::tf("Execution_ProductionMessage", &[&name]),
+            crate::i18n::t("Execution_RunAnyway"),
+            vec![AppCommand::NewQuery(self)],
+        )
+        .alternative(
+            crate::i18n::t("Execution_OpenWithoutRunning"),
+            vec![AppCommand::NewQuery(review)],
+        );
+        AppCommand::ShowConfirmation(Box::new(confirmation))
+    }
+}
+
+/// Every action of the application.
+pub enum AppCommand {
+    // ---- files and documents ---------------------------------------------------------------
+    NewQuery(EditorRequest),
+    OpenFile,
+    SaveActive,
+    SaveActiveAs,
+    /// Closes a document; `force` skips the unsaved-work question.
+    CloseDocument {
+        id: crate::documents::DocumentId,
+        force: bool,
+    },
+    /// Saves an editor and then closes it.
+    SaveAndCloseDocument(crate::documents::DocumentId),
+    Quit,
+    /// Quits without asking again (the user already said yes).
+    ForceQuit,
+
+    // ---- connections -----------------------------------------------------------------------
+    NewConnection,
+    EditConnection(uuid::Uuid),
+    DuplicateConnection(uuid::Uuid),
+    /// Asks, then forgets a saved connection.
+    DeleteConnection(uuid::Uuid),
+    DeleteConnectionConfirmed(uuid::Uuid),
+    /// Opens a session for a saved descriptor.
+    Connect(ConnectionDescriptor),
+    /// A session finished opening (from the connection editor or a saved entry).
+    Connected {
+        session: Arc<Session>,
+        open_editor: bool,
+    },
+    Disconnect(uuid::Uuid),
+    DisconnectActive,
+    ReloadSavedConnections,
+
+    // ---- explorer and objects --------------------------------------------------------------
+    RefreshExplorer,
+    /// Drops cached catalogue below a node (or everything) and reloads what is shown.
+    InvalidateExplorer {
+        session_id: uuid::Uuid,
+    },
+    ShowProperties {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    Script {
+        session: Arc<Session>,
+        node: MetadataNode,
+        kind: ScriptKind,
+    },
+    OpenDataEditor {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    SelectExplorerSession(uuid::Uuid),
+
+    // ---- editor ------------------------------------------------------------------------------
+    Execute(ExecuteScope),
+    /// Runs without asking about unapplied grid edits (the user already said to discard them).
+    ExecuteForced(ExecuteScope),
+    CancelExecution,
+    Explain,
+    Format,
+    Editor(EditorAction),
+    InsertSnippet(String),
+    OpenHistoryEntry {
+        sql: String,
+        connection_id: Option<uuid::Uuid>,
+    },
+    ClearHistory,
+
+    // ---- shell -------------------------------------------------------------------------------
+    ShowTool(ToolKind),
+    ResetLayout,
+    ShowPreferences,
+    ShowAbout,
+    OpenLogFolder,
+    SetCulture(String),
+    ShowConfirmation(Box<crate::overlays::confirmation::Confirmation>),
+    ShowOverlay(Box<dyn crate::overlays::Overlay>),
+    /// Hands an action back to a document (see [`crate::documents::Document::on_action`]).
+    DocumentAction {
+        id: crate::documents::DocumentId,
+        action: &'static str,
+    },
+    CloseOverlay,
+    ClearNotifications,
+    CancelAllTasks,
+    CopyToClipboard(String),
+
+    // ---- phase 2 (routed to crate::phase2) ---------------------------------------------------
+    OpenTableDesigner {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    NewTable {
+        session: Arc<Session>,
+        schema: Option<String>,
+    },
+    OpenViewEditor {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    NewView {
+        session: Arc<Session>,
+        schema: Option<String>,
+    },
+    OpenRoutineEditor {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    NewRoutine {
+        session: Arc<Session>,
+        schema: Option<String>,
+    },
+    /// Opens an existing trigger in the trigger editor.
+    OpenTriggerEditor {
+        session: Arc<Session>,
+        node: MetadataNode,
+    },
+    OpenQueryBuilder {
+        session: Arc<Session>,
+        node: Option<MetadataNode>,
+    },
+    OpenErDiagram {
+        session: Arc<Session>,
+        scope: ErScope,
+    },
+    ExportWizard {
+        session: Option<Arc<Session>>,
+        sources: Vec<ExportSource>,
+    },
+    ImportWizard {
+        session: Option<Arc<Session>>,
+        target: Option<MetadataNode>,
+    },
+    ExportHistory,
+    ImportHistory,
+    GenerateScripts {
+        session: Arc<Session>,
+        scope: Option<MetadataNode>,
+    },
+    ActivityMonitor(Arc<Session>),
+    ServerProperties(Arc<Session>),
+
+    // ---- connections, safety, work sessions, search, lock, assistant (crate::workspace) ----
+    Workbench(crate::workspace::WorkbenchCommand),
+
+    // ---- SQL editor, grid, charts, reports, dashboards (crate::workbench) ----
+    Studio(crate::workbench::StudioCommand),
+}
+
+impl AppCommand {
+    /// A short name for logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::NewQuery(_) => "NewQuery",
+            Self::OpenFile => "OpenFile",
+            Self::SaveActive => "SaveActive",
+            Self::SaveActiveAs => "SaveActiveAs",
+            Self::CloseDocument { .. } => "CloseDocument",
+            Self::SaveAndCloseDocument(_) => "SaveAndCloseDocument",
+            Self::Quit => "Quit",
+            Self::ForceQuit => "ForceQuit",
+            Self::NewConnection => "NewConnection",
+            Self::EditConnection(_) => "EditConnection",
+            Self::DuplicateConnection(_) => "DuplicateConnection",
+            Self::DeleteConnection(_) => "DeleteConnection",
+            Self::DeleteConnectionConfirmed(_) => "DeleteConnectionConfirmed",
+            Self::Connect(_) => "Connect",
+            Self::Connected { .. } => "Connected",
+            Self::Disconnect(_) => "Disconnect",
+            Self::DisconnectActive => "DisconnectActive",
+            Self::ReloadSavedConnections => "ReloadSavedConnections",
+            Self::RefreshExplorer => "RefreshExplorer",
+            Self::InvalidateExplorer { .. } => "InvalidateExplorer",
+            Self::ShowProperties { .. } => "ShowProperties",
+            Self::Script { .. } => "Script",
+            Self::OpenDataEditor { .. } => "OpenDataEditor",
+            Self::SelectExplorerSession(_) => "SelectExplorerSession",
+            Self::Execute(_) => "Execute",
+            Self::ExecuteForced(_) => "ExecuteForced",
+            Self::CancelExecution => "CancelExecution",
+            Self::Explain => "Explain",
+            Self::Format => "Format",
+            Self::Editor(_) => "Editor",
+            Self::InsertSnippet(_) => "InsertSnippet",
+            Self::OpenHistoryEntry { .. } => "OpenHistoryEntry",
+            Self::ClearHistory => "ClearHistory",
+            Self::ShowTool(_) => "ShowTool",
+            Self::ResetLayout => "ResetLayout",
+            Self::ShowPreferences => "ShowPreferences",
+            Self::ShowAbout => "ShowAbout",
+            Self::OpenLogFolder => "OpenLogFolder",
+            Self::SetCulture(_) => "SetCulture",
+            Self::ShowConfirmation(_) => "ShowConfirmation",
+            Self::ShowOverlay(_) => "ShowOverlay",
+            Self::CloseOverlay => "CloseOverlay",
+            Self::DocumentAction { .. } => "DocumentAction",
+            Self::ClearNotifications => "ClearNotifications",
+            Self::CancelAllTasks => "CancelAllTasks",
+            Self::CopyToClipboard(_) => "CopyToClipboard",
+            Self::OpenTableDesigner { .. } => "OpenTableDesigner",
+            Self::NewTable { .. } => "NewTable",
+            Self::OpenViewEditor { .. } => "OpenViewEditor",
+            Self::NewView { .. } => "NewView",
+            Self::OpenRoutineEditor { .. } => "OpenRoutineEditor",
+            Self::NewRoutine { .. } => "NewRoutine",
+            Self::OpenTriggerEditor { .. } => "OpenTriggerEditor",
+            Self::OpenQueryBuilder { .. } => "OpenQueryBuilder",
+            Self::OpenErDiagram { .. } => "OpenErDiagram",
+            Self::ExportWizard { .. } => "ExportWizard",
+            Self::ImportWizard { .. } => "ImportWizard",
+            Self::ExportHistory => "ExportHistory",
+            Self::ImportHistory => "ImportHistory",
+            Self::GenerateScripts { .. } => "GenerateScripts",
+            Self::ActivityMonitor(_) => "ActivityMonitor",
+            Self::ServerProperties(_) => "ServerProperties",
+            Self::Workbench(c) => c.name(),
+            Self::Studio(c) => c.name(),
+        }
+    }
+}

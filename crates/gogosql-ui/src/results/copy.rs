@@ -1,0 +1,318 @@
+//! "Copy as…" for grid rows: TSV (what spreadsheets paste), CSV, JSON, a Markdown table and SQL
+//! INSERT statements. `gogosql-transfer` was still a stub when the grid was written, so the
+//! clipboard formats live here; they are small, pure and tested, and the export wizard (phase 2)
+//! uses the transfer formats for files.
+
+use gogosql_abstractions::{ResultColumn, Value};
+use gogosql_sql::Dialect;
+
+/// The clipboard formats of the grid's context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFormat {
+    Tsv,
+    Csv,
+    Json,
+    Markdown,
+    SqlInsert,
+}
+
+impl CopyFormat {
+    pub const ALL: [CopyFormat; 5] = [
+        Self::Tsv,
+        Self::Csv,
+        Self::Json,
+        Self::Markdown,
+        Self::SqlInsert,
+    ];
+
+    /// The id `gogosql_transfer::copy_rows_as` knows the format by.
+    pub fn transfer_id(self) -> &'static str {
+        match self {
+            Self::Tsv => "tsv",
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+            Self::SqlInsert => "sql",
+        }
+    }
+
+    /// The localization key of the menu entry.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Tsv => "Grid_CopyAsTsv",
+            Self::Csv => "Format_Csv",
+            Self::Json => "Format_Json",
+            Self::Markdown => "Format_Markdown",
+            Self::SqlInsert => "Format_SqlInsert",
+        }
+    }
+}
+
+/// How a value reads in a cell and in text formats (NULL is handled by the caller).
+pub fn display(value: &Value) -> String {
+    match value {
+        Value::Bytes(b) => {
+            format!(
+                "0x{}",
+                gogosql_sql::dialect::hex_upper(&b[..b.len().min(64)])
+            ) + if b.len() > 64 { "…" } else { "" }
+        }
+        other => other.to_invariant_string().unwrap_or_default(),
+    }
+}
+
+/// The full text of a value, for copying and the value viewer (binary in full hex).
+pub fn full_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::Bytes(b) => Some(format!("0x{}", gogosql_sql::dialect::hex_upper(b))),
+        other => other.to_invariant_string(),
+    }
+}
+
+fn csv_field(text: &str, separator: char) -> String {
+    if text.contains(separator) || text.contains('"') || text.contains('\n') || text.contains('\r')
+    {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_string()
+    }
+}
+
+fn json_value(value: &Value) -> serde_json::Value {
+    match value {
+        Value::Null => serde_json::Value::Null,
+        Value::Bool(b) => serde_json::Value::Bool(*b),
+        Value::Int(i) => serde_json::Value::from(*i),
+        Value::UInt(u) => serde_json::Value::from(*u),
+        Value::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        other => serde_json::Value::String(full_text(other).unwrap_or_default()),
+    }
+}
+
+/// Writes `rows` (with `columns`) in `format`. `table` names the INSERT target; `dialect`
+/// quotes identifiers and writes literals for the SQL format (ANSI quoting without one).
+pub fn format_rows(
+    format: CopyFormat,
+    columns: &[&ResultColumn],
+    rows: &[Vec<&Value>],
+    include_header: bool,
+    table: &str,
+    dialect: Option<&dyn Dialect>,
+) -> String {
+    let mut out = String::new();
+    match format {
+        CopyFormat::Tsv | CopyFormat::Csv => {
+            let sep = if format == CopyFormat::Tsv { '\t' } else { ',' };
+            let field = |s: &str| {
+                if format == CopyFormat::Tsv {
+                    s.replace(['\t', '\n', '\r'], " ")
+                } else {
+                    csv_field(s, sep)
+                }
+            };
+            if include_header {
+                out.push_str(
+                    &columns
+                        .iter()
+                        .map(|c| field(&c.name))
+                        .collect::<Vec<_>>()
+                        .join(&sep.to_string()),
+                );
+                out.push('\n');
+            }
+            for row in rows {
+                let line: Vec<String> = row
+                    .iter()
+                    .map(|v| field(&full_text(v).unwrap_or_default()))
+                    .collect();
+                out.push_str(&line.join(&sep.to_string()));
+                out.push('\n');
+            }
+            if out.ends_with('\n') && !include_header && rows.len() == 1 && row_is_single_cell(rows)
+            {
+                out.pop();
+            }
+        }
+        CopyFormat::Json => {
+            let array: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    let mut object = serde_json::Map::new();
+                    for (c, v) in columns.iter().zip(row) {
+                        object.insert(c.name.clone(), json_value(v));
+                    }
+                    serde_json::Value::Object(object)
+                })
+                .collect();
+            out = serde_json::to_string_pretty(&array).unwrap_or_default();
+        }
+        CopyFormat::Markdown => {
+            let cell = |s: &str| s.replace('|', "\\|").replace(['\n', '\r'], " ");
+            out.push_str(&format!(
+                "| {} |\n",
+                columns
+                    .iter()
+                    .map(|c| cell(&c.name))
+                    .collect::<Vec<_>>()
+                    .join(" | ")
+            ));
+            out.push_str(&format!(
+                "|{}|\n",
+                columns
+                    .iter()
+                    .map(|c| if c.kind.is_numeric() {
+                        " ---: "
+                    } else {
+                        " --- "
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            ));
+            for row in rows {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|v| cell(&full_text(v).unwrap_or_else(|| "NULL".into())))
+                    .collect();
+                out.push_str(&format!("| {} |\n", cells.join(" | ")));
+            }
+        }
+        CopyFormat::SqlInsert => {
+            let quote = |name: &str| match dialect {
+                Some(d) => d.quote_identifier(name),
+                None => format!("\"{}\"", name.replace('"', "\"\"")),
+            };
+            let target = if table.is_empty() {
+                "table_name".to_string()
+            } else {
+                table.to_string()
+            };
+            let names = columns
+                .iter()
+                .map(|c| quote(&c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            for row in rows {
+                let values: Vec<String> = row
+                    .iter()
+                    .map(|v| match dialect {
+                        Some(d) => d.format_literal(v),
+                        None => ansi_literal(v),
+                    })
+                    .collect();
+                out.push_str(&format!(
+                    "INSERT INTO {target} ({names}) VALUES ({});\n",
+                    values.join(", ")
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn row_is_single_cell(rows: &[Vec<&Value>]) -> bool {
+    rows.first().is_some_and(|r| r.len() == 1)
+}
+
+fn ansi_literal(value: &Value) -> String {
+    match value {
+        Value::Null => "NULL".into(),
+        Value::Bool(b) => {
+            if *b {
+                "TRUE".into()
+            } else {
+                "FALSE".into()
+            }
+        }
+        // NaN and infinities have no numeric literal: written as the quoted words engines accept.
+        Value::Float(f) if f.is_nan() => "'NaN'".into(),
+        Value::Float(f) if f.is_infinite() => {
+            if *f > 0.0 {
+                "'Infinity'".into()
+            } else {
+                "'-Infinity'".into()
+            }
+        }
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(_) => value.to_string(),
+        other => format!(
+            "'{}'",
+            full_text(other).unwrap_or_default().replace('\'', "''")
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::ValueKind;
+
+    #[test]
+    fn non_finite_floats_are_quoted_for_sql() {
+        assert_eq!(ansi_literal(&Value::Float(f64::NAN)), "'NaN'");
+        assert_eq!(
+            ansi_literal(&Value::Float(f64::NEG_INFINITY)),
+            "'-Infinity'"
+        );
+        assert_eq!(ansi_literal(&Value::Float(1.5)), "1.5");
+    }
+
+    fn col(name: &str, kind: ValueKind) -> ResultColumn {
+        ResultColumn {
+            ordinal: 0,
+            name: name.into(),
+            engine_type_name: String::new(),
+            kind,
+            hidden: false,
+        }
+    }
+
+    #[test]
+    fn writes_every_format() {
+        let a = col("id", ValueKind::Int);
+        let b = col("name", ValueKind::Text);
+        let cols = vec![&a, &b];
+        let v1 = Value::Int(1);
+        let v2 = Value::Text("a,\"b\"".into());
+        let null = Value::Null;
+        let rows = vec![vec![&v1, &v2], vec![&v1, &null]];
+        assert_eq!(
+            format_rows(CopyFormat::Tsv, &cols, &rows, true, "", None),
+            "id\tname\n1\ta,\"b\"\n1\t\n"
+        );
+        assert_eq!(
+            format_rows(CopyFormat::Csv, &cols, &rows, false, "", None),
+            "1,\"a,\"\"b\"\"\"\n1,\n"
+        );
+        assert!(
+            format_rows(CopyFormat::Json, &cols, &rows, true, "", None).contains("\"name\": null")
+        );
+        assert!(
+            format_rows(CopyFormat::Markdown, &cols, &rows, true, "", None)
+                .starts_with("| id | name |\n| ---: | --- |")
+        );
+        assert_eq!(
+            format_rows(CopyFormat::SqlInsert, &cols, &rows[..1], true, "t", None),
+            "INSERT INTO t (\"id\", \"name\") VALUES (1, 'a,\"b\"');\n"
+        );
+    }
+
+    #[test]
+    fn single_cell_tsv_has_no_trailing_newline() {
+        let a = col("id", ValueKind::Int);
+        let v = Value::Int(7);
+        assert_eq!(
+            format_rows(CopyFormat::Tsv, &[&a], &[vec![&v]], false, "", None),
+            "7"
+        );
+    }
+
+    #[test]
+    fn binary_is_hex() {
+        assert_eq!(
+            full_text(&Value::Bytes(vec![0xAB, 0x01])),
+            Some("0xAB01".into())
+        );
+    }
+}

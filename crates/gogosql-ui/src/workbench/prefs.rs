@@ -1,0 +1,420 @@
+//! The workbench's own preferences, kept beside the user settings in `workbench.json`: run
+//! options (stop on error, commit every N), the formatter's options, user templates, remembered
+//! variable values, saved grid filters, user reports and column formats.
+//!
+//! **Singleton** (GoF): one process-wide copy, loaded on first use and written back whenever a
+//! view changes it; a file that fails to load leaves the defaults, as every preference does.
+
+use crate::i18n::t;
+use crate::overlays::{Overlay, OverlayResult};
+use crate::state::AppState;
+use crate::theme::{self, Palette};
+use crate::widgets::{self, AccentButton};
+use egui::{RichText, Ui};
+use gogosql_sql::formatter::{CommaStyle, FormatOptions, KeywordCase};
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+/// A user template or macro.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UserTemplate {
+    pub name: String,
+    /// Typed in the editor and followed by Tab, it expands into the body.
+    pub trigger: String,
+    /// `${cursor}`, `${name}` / `${name:default}` tab stops, `$SELECTION$`.
+    pub body: String,
+    /// A shortcut such as `Ctrl+Alt+1` (a macro).
+    pub shortcut: String,
+}
+
+/// A remembered value of a script variable.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RememberedValue {
+    pub text: String,
+    /// `text`, `number`, `raw`, `null`.
+    pub kind: String,
+}
+
+/// One condition of a saved grid filter.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedCondition {
+    pub column: String,
+    pub operator: String,
+    pub value: String,
+    pub value2: String,
+}
+
+/// A grid filter saved for a table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SavedFilter {
+    pub name: String,
+    pub any: bool,
+    pub conditions: Vec<SavedCondition>,
+}
+
+/// A user report: a query with parameters, shown as a grid, chart or value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+pub struct UserReport {
+    pub name: String,
+    pub folder: String,
+    pub sql: String,
+    /// `grid`, `chart`, `value`.
+    pub view: String,
+    /// A chart directive body (`bar x=a y=b`) when the view is a chart.
+    pub chart: String,
+}
+
+/// Everything in `workbench.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Prefs {
+    pub stop_on_error: bool,
+    pub commit_every: usize,
+    /// `upper`, `lower`, `preserve`.
+    pub keyword_case: String,
+    pub indent: usize,
+    /// `inline`, `trailing`, `leading`.
+    pub commas: String,
+    pub templates: Vec<UserTemplate>,
+    pub variables: BTreeMap<String, RememberedValue>,
+    /// Saved filters per lower-cased qualified table name.
+    pub filters: BTreeMap<String, Vec<SavedFilter>>,
+    pub reports: Vec<UserReport>,
+    /// The parameter values last given to each report, by report name.
+    pub report_params: BTreeMap<String, BTreeMap<String, RememberedValue>>,
+    /// Virtual keys per lower-cased qualified table: the columns that identify a row.
+    pub virtual_keys: BTreeMap<String, Vec<String>>,
+    /// FK description columns per lower-cased referenced table.
+    pub description_columns: BTreeMap<String, String>,
+    pub explain_buffers: bool,
+    pub explain_verbose: bool,
+    pub explain_settings: bool,
+    pub explain_wal: bool,
+    /// Draw geometries over a tile map (fetches tiles from `map_tile_url`); off by default.
+    pub map_tiles: bool,
+    /// An XYZ tile URL template with `{z}`, `{x}`, `{y}` (and optionally `{s}`).
+    pub map_tile_url: String,
+    pub map_attribution: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            stop_on_error: true,
+            commit_every: 0,
+            keyword_case: "upper".into(),
+            indent: 4,
+            commas: "inline".into(),
+            templates: default_templates(),
+            variables: BTreeMap::new(),
+            filters: BTreeMap::new(),
+            reports: Vec::new(),
+            report_params: BTreeMap::new(),
+            virtual_keys: BTreeMap::new(),
+            description_columns: BTreeMap::new(),
+            explain_buffers: true,
+            explain_verbose: false,
+            explain_settings: false,
+            explain_wal: false,
+            map_tiles: false,
+            map_tile_url: crate::results::map_tiles::DEFAULT_TILE_URL.into(),
+            map_attribution: crate::results::map_tiles::DEFAULT_ATTRIBUTION.into(),
+        }
+    }
+}
+
+fn default_templates() -> Vec<UserTemplate> {
+    vec![
+        UserTemplate {
+            name: "Select from table".into(),
+            trigger: "sel".into(),
+            body: "SELECT ${columns:*}\nFROM ${table}\nWHERE ${cursor};".into(),
+            shortcut: String::new(),
+        },
+        UserTemplate {
+            name: "Count rows".into(),
+            trigger: "cnt".into(),
+            body: "SELECT COUNT(*) FROM ${table};${cursor}".into(),
+            shortcut: String::new(),
+        },
+        UserTemplate {
+            name: "Wrap in count".into(),
+            trigger: String::new(),
+            body: "SELECT COUNT(*) FROM (\n$SELECTION$\n) t".into(),
+            shortcut: "Ctrl+Alt+1".into(),
+        },
+    ]
+}
+
+impl Prefs {
+    pub fn format_options(&self) -> FormatOptions {
+        FormatOptions {
+            keyword_case: match self.keyword_case.as_str() {
+                "lower" => KeywordCase::Lower,
+                "preserve" => KeywordCase::Preserve,
+                _ => KeywordCase::Upper,
+            },
+            indent: self.indent.clamp(1, 12),
+            commas: match self.commas.as_str() {
+                "trailing" => CommaStyle::Trailing,
+                "leading" => CommaStyle::Leading,
+                _ => CommaStyle::Inline,
+            },
+        }
+    }
+}
+
+struct Store {
+    path: Option<PathBuf>,
+    prefs: Prefs,
+}
+
+static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
+
+fn store() -> &'static Mutex<Store> {
+    STORE.get_or_init(|| {
+        Mutex::new(Store {
+            path: None,
+            prefs: Prefs::default(),
+        })
+    })
+}
+
+/// Points the store at the profile folder and loads it (once, from the shell's start).
+pub fn init(user_data_dir: &std::path::Path) {
+    let path = user_data_dir.join("workbench.json");
+    let prefs = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Prefs>(&text).ok())
+        .unwrap_or_default();
+    let mut s = store().lock();
+    s.path = Some(path);
+    s.prefs = prefs;
+}
+
+/// Makes sure the store was loaded from `state`'s profile.
+pub fn ensure(state: &AppState) {
+    if store().lock().path.is_none() {
+        init(state.paths.user_data_dir());
+    }
+}
+
+/// The preferences, locked for reading or changing; call [`save`] after a change.
+pub fn get() -> MappedMutexGuard<'static, Prefs> {
+    // Only the field is handed out; the path stays private to the store.
+    MutexGuard::map(store().lock(), |s| &mut s.prefs)
+}
+
+/// Writes the preferences back.
+pub fn save() {
+    let s = store().lock();
+    let Some(path) = s.path.clone() else {
+        return;
+    };
+    match serde_json::to_string_pretty(&s.prefs) {
+        Ok(text) => {
+            if let Err(error) = std::fs::write(&path, text) {
+                tracing::warn!("workbench preferences could not be written: {error}");
+            }
+        }
+        Err(error) => tracing::warn!("workbench preferences could not be written: {error}"),
+    }
+}
+
+/// Changes the preferences and writes them back.
+pub fn update(change: impl FnOnce(&mut Prefs)) {
+    {
+        let mut s = store().lock();
+        change(&mut s.prefs);
+    }
+    save();
+}
+
+/// A copy of the preferences.
+pub fn snapshot() -> Prefs {
+    store().lock().prefs.clone()
+}
+
+// ---- run options ---------------------------------------------------------------------------
+
+/// Query → Run options: stop on error or go on, and commit every N statements.
+#[derive(Default)]
+pub struct RunOptionsOverlay {
+    loaded: Option<Prefs>,
+}
+
+impl Overlay for RunOptionsOverlay {
+    fn width(&self) -> f32 {
+        440.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
+        ensure(state);
+        let p = Palette::of(ui.ctx());
+        let prefs = self.loaded.get_or_insert_with(snapshot);
+        ui.label(
+            RichText::new(t("RunOptions_Title"))
+                .size(18.0)
+                .family(theme::semibold_family()),
+        );
+        ui.add_space(10.0);
+        widgets::checkbox(ui, &mut prefs.stop_on_error, t("RunOptions_StopOnError"));
+        widgets::hint(ui, t("RunOptions_StopOnErrorTip"));
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(t("RunOptions_CommitEvery"));
+            ui.add(egui::DragValue::new(&mut prefs.commit_every).range(0..=100_000));
+        });
+        ui.label(
+            RichText::new(t("RunOptions_CommitEveryTip"))
+                .size(12.0)
+                .color(p.muted),
+        );
+        ui.add_space(14.0);
+        let mut result = OverlayResult::Keep;
+        ui.horizontal(|ui| {
+            if ui.add(AccentButton::new(t("Common_Save"))).clicked() {
+                let chosen = prefs.clone();
+                update(|p| {
+                    p.stop_on_error = chosen.stop_on_error;
+                    p.commit_every = chosen.commit_every;
+                });
+                result = OverlayResult::Close;
+            }
+            if ui.button(t("Common_Cancel")).clicked() {
+                result = OverlayResult::Close;
+            }
+        });
+        result
+    }
+}
+
+// ---- formatter options -----------------------------------------------------------------------
+
+const SAMPLE: &str = "select o.id, c.name, sum(o.total) as total from orders o inner join customers c on c.id = o.customer_id where o.status = 'paid' and o.total > 10 group by o.id, c.name order by total desc;";
+
+/// Preferences → Formatting with a before/after preview.
+pub struct FormatterOverlay {
+    prefs: Prefs,
+    sample: String,
+    dialect: Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
+}
+
+impl FormatterOverlay {
+    pub fn new(state: &AppState) -> Self {
+        ensure(state);
+        let dialect = super::active_session(state)
+            .map(|s| s.dialect())
+            .or_else(|| state.registry.providers().first().map(|p| p.dialect()));
+        Self {
+            prefs: snapshot(),
+            sample: SAMPLE.to_string(),
+            dialect,
+        }
+    }
+}
+
+impl Overlay for FormatterOverlay {
+    fn width(&self) -> f32 {
+        820.0
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _state: &mut AppState) -> OverlayResult {
+        let p = Palette::of(ui.ctx());
+        ui.label(
+            RichText::new(t("Formatter_Title"))
+                .size(18.0)
+                .family(theme::semibold_family()),
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.label(t("Formatter_KeywordCase"));
+            for (value, key) in [
+                ("upper", "Formatter_Upper"),
+                ("lower", "Formatter_Lower"),
+                ("preserve", "Formatter_Preserve"),
+            ] {
+                if widgets::radio(ui, self.prefs.keyword_case == value, t(key)).clicked() {
+                    self.prefs.keyword_case = value.into();
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(t("Formatter_Indent"));
+            ui.add(egui::DragValue::new(&mut self.prefs.indent).range(1..=12));
+        });
+        ui.horizontal(|ui| {
+            ui.label(t("Formatter_Commas"));
+            for (value, key) in [
+                ("inline", "Formatter_CommasInline"),
+                ("trailing", "Formatter_CommasTrailing"),
+                ("leading", "Formatter_CommasLeading"),
+            ] {
+                if widgets::radio(ui, self.prefs.commas == value, t(key)).clicked() {
+                    self.prefs.commas = value.into();
+                }
+            }
+        });
+        ui.add_space(8.0);
+        let after = match &self.dialect {
+            Some(d) => gogosql_sql::formatter::format_with(
+                &self.sample,
+                d.as_ref(),
+                &self.prefs.format_options(),
+            ),
+            None => self.sample.clone(),
+        };
+        ui.columns(2, |cols| {
+            cols[0].label(RichText::new(t("Formatter_Before")).color(p.muted));
+            egui::ScrollArea::vertical()
+                .id_salt("fmt_before")
+                .max_height(300.0)
+                .show(&mut cols[0], |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.sample)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(14),
+                    );
+                });
+            cols[1].label(RichText::new(t("Formatter_After")).color(p.muted));
+            let mut shown: &str = &after;
+            egui::ScrollArea::vertical()
+                .id_salt("fmt_after")
+                .max_height(300.0)
+                .show(&mut cols[1], |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut shown)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(14),
+                    );
+                });
+        });
+        ui.add_space(12.0);
+        let mut result = OverlayResult::Keep;
+        ui.horizontal(|ui| {
+            if ui.add(AccentButton::new(t("Common_Save"))).clicked() {
+                let chosen = self.prefs.clone();
+                update(|p| {
+                    p.keyword_case = chosen.keyword_case;
+                    p.indent = chosen.indent;
+                    p.commas = chosen.commas;
+                });
+                result = OverlayResult::Close;
+            }
+            if ui.button(t("Common_Cancel")).clicked() {
+                result = OverlayResult::Close;
+            }
+        });
+        result
+    }
+}

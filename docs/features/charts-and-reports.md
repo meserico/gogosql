@@ -1,0 +1,84 @@
+# Charts, reports and dashboards
+
+Turn query results into pictures and keep the queries you look at often one click away: a chart
+beside any result grid, built-in health reports for each engine, your own reports, and
+dashboards of tiles that refresh on their own.
+
+## Charts from results
+
+Any result can be drawn as a chart.
+
+- **Where:** "Chart" button in the grid bar (beside Grid and Record view).
+- **How:**
+  - Kinds: Lines, Bars (grouped or Stacked), Area, Pie, Scatter.
+  - Choose the X column and one or more numeric series.
+  - Zoom and pan on the X axis; Reset zoom.
+  - Export as PNG or Export as SVG.
+- **Notes:** at least one numeric series is needed.
+
+## Chart directive in a script
+
+A comment above a statement makes its result open as a chart on every run.
+
+- **How:** `-- chart: bar x=month y=total,count stacked` (kinds: `line`, `bar`, `area`, `pie`,
+  `scatter`). In the chart view, "Save in script" writes the comment for you.
+- **Notes:** the directive is a comment: the engine never sees it.
+
+## Reports
+
+Ready-made health reports for the connected engine and your own saved reports, shown as a table,
+a chart or one value.
+
+- **Where:** Database > Reports.
+- **How:**
+  - Built-in reports are grouped in folders (Storage, Indexes, Performance, Activity,
+    Maintenance, Query Store), for example: database sizes, largest tables, unused indexes,
+    missing indexes, cache hit ratio, long-running queries, blocking, waits, index fragmentation,
+    tables needing vacuum, top statements.
+  - "My reports": New report / Edit report with Name, Folder, the SQL, and "Show as" Table,
+    Chart (with a chart directive) or One value.
+  - Parameters: a report's SQL can hold `:name`, `?`, `&name` or `${name}`. Running it opens
+    "Parameters of <report>", one row per parameter with its value and its kind (Text, Number,
+    Raw SQL, NULL); Run replaces them and runs the report. The values are remembered per report
+    and fill the window the next time.
+  - "Export the report's result…" opens the export wizard on the SQL that ran (parameters
+    replaced), to every export format of the wizard (CSV, Excel, JSON, XML, Parquet…). The
+    grid's own Export button does the same, and "Load more" reads more rows.
+- **Engines:** built-in reports for PostgreSQL, SQL Server, MySQL/MariaDB, Oracle, SQLite and
+  DuckDB; the set differs per engine. "Top statements" on PostgreSQL needs pg_stat_statements.
+
+## Dashboards and monitors
+
+A canvas of tiles, each running a query and showing a chart, a small table or one value.
+
+- **Where:** Database > New dashboard; saved dashboards reopen from the Reports page.
+- **How:**
+  - Add tile / Edit tile / Remove tile; each tile has a title, SQL, a view, a Connection (its own
+    or the dashboard's) and can be Full width.
+  - Refresh: By hand or every N seconds; Pause / Resume.
+  - A single-value tile keeps its recent values and draws them as a sparkline, which makes it a
+    live monitor.
+  - Variables: "Add variable" puts a drop-down above the tiles. Each has a Name, "Written as"
+    (Text, Number, Raw SQL) and its Choices, either a "Fixed list (one per line)" or "From a
+    query (first column)" run on the dashboard's connection. Tiles use it in their SQL as
+    `${name}` or `:name`; choosing another value runs again every tile that names it. A tile
+    whose variable has no value says "Choose a value for <name>". The pencil and the cross beside
+    a drop-down edit or remove the variable; the choice made is saved with the dashboard.
+- **Notes:** dashboards are saved as JSON files in the profile's `dashboards` folder.
+
+## Monitors across connections
+
+One query run on several connections at once, the results side by side with what differs
+highlighted.
+
+- **Where:** Database > New monitor.
+- **How:**
+  - "Connections (N)" lists the open connections; tick the ones to compare. The first is the
+    baseline ("Baseline: the others are compared with this one").
+  - Type the query in "Query run on every connection" and press "Run on every connection" (or
+    Ctrl+Enter); "Every" refreshes it on its own (By hand, 2 s … 5 min), with Pause / Resume.
+  - Each connection gets a column with its rows. Cells, rows and columns that differ from the
+    baseline are highlighted, and the header says "Same as the baseline" or "N differences"
+    (with the baseline's rows missing). Columns are matched by name; rows by position, or by
+    their first column with "Match rows by first column".
+- **Notes:** up to 1000 rows are read per connection.

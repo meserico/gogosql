@@ -1,0 +1,109 @@
+//! A Markdown table, for pasting results into a document or a pull request.
+//!
+//! Write-only on purpose. Markdown has no escape that survives a round trip: a value containing a
+//! pipe has to be rewritten to keep the table readable, and reading it back would silently hand
+//! back something different from what went in. This format exists to be read by people.
+
+use crate::format::*;
+use crate::text::{NEW_LINE, format_value};
+use gogosql_abstractions::{
+    CancellationToken, DataRow, DataSchema, FormatId, FormatOptions, GgsResult, Value,
+};
+use std::io::{BufWriter, Write};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MarkdownDataFormat;
+
+impl DataFormat for MarkdownDataFormat {
+    fn id(&self) -> FormatId {
+        FormatId("markdown".into())
+    }
+    fn display_name_key(&self) -> &'static str {
+        "Format_Markdown"
+    }
+    fn extensions(&self) -> &'static [&'static str] {
+        &[".md"]
+    }
+    fn can_read(&self) -> bool {
+        false
+    }
+    fn can_write(&self) -> bool {
+        true
+    }
+    fn create_options(&self) -> FormatOptions {
+        FormatOptions::default()
+    }
+    fn open_source(
+        &self,
+        _input: Input,
+        _options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn DataSource>> {
+        Err(not_supported(
+            "A Markdown table is written for people to read.",
+        ))
+    }
+    fn create_sink(
+        &self,
+        output: Output,
+        _options: &FormatOptions,
+        _context: &TransferContext,
+    ) -> GgsResult<Box<dyn DataSink>> {
+        Ok(Box::new(MarkdownSink {
+            writer: BufWriter::new(output),
+            columns: 0,
+        }))
+    }
+}
+
+struct MarkdownSink {
+    writer: BufWriter<Output>,
+    columns: usize,
+}
+
+/// Makes a value safe to put in a table cell. A pipe would end the cell and a newline would end
+/// the row, so both are rewritten rather than left to break the table.
+fn escape(value: &str) -> String {
+    value
+        .replace('|', "\\|")
+        .replace("\r\n", " ")
+        .replace(['\n', '\r'], " ")
+}
+
+impl DataSink for MarkdownSink {
+    fn start(&mut self, schema: &DataSchema, _cancel: &CancellationToken) -> GgsResult<()> {
+        self.columns = schema.columns.len();
+        let names: Vec<String> = schema.columns.iter().map(|c| escape(&c.name)).collect();
+        // Numeric columns are right-aligned, which is how a reader expects to see them.
+        let alignment: Vec<&str> = schema
+            .columns
+            .iter()
+            .map(|c| if c.kind.is_numeric() { "---:" } else { "---" })
+            .collect();
+        let text = format!(
+            "| {} |{NEW_LINE}| {} |{NEW_LINE}",
+            names.join(" | "),
+            alignment.join(" | ")
+        );
+        self.writer.write_all(text.as_bytes()).map_err(io_error)
+    }
+
+    fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
+        for row in rows {
+            check(cancel)?;
+            let cells: Vec<String> = (0..self.columns)
+                .map(|i| match row.get(i) {
+                    None | Some(Value::Null) => String::new(),
+                    Some(v) => escape(&format_value(v)),
+                })
+                .collect();
+            let line = format!("| {} |{NEW_LINE}", cells.join(" | "));
+            self.writer.write_all(line.as_bytes()).map_err(io_error)?;
+        }
+        Ok(())
+    }
+
+    fn complete(&mut self, _cancel: &CancellationToken) -> GgsResult<()> {
+        self.writer.flush().map_err(io_error)
+    }
+}

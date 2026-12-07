@@ -1,0 +1,251 @@
+//! A SELECT described as data: the query builder edits this, one writer per dialect turns it
+//! into text, so quoting rules live in exactly one place.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum JoinKind {
+    #[default]
+    Inner,
+    Left,
+    Right,
+    Full,
+    /// Spelled out rather than implied: an unconnected table multiplies the result.
+    Cross,
+    /// A pseudo-join: keeps the rows that have a match, written as `WHERE EXISTS (...)`.
+    Exists,
+    /// A pseudo-join: keeps the rows that have no match, written as `WHERE NOT EXISTS (...)`.
+    NotExists,
+}
+
+impl JoinKind {
+    pub const OFFERED: [Self; 6] = [
+        Self::Inner,
+        Self::Left,
+        Self::Right,
+        Self::Full,
+        Self::Exists,
+        Self::NotExists,
+    ];
+    /// Whether the join only filters the rows (EXISTS / NOT EXISTS) and adds no columns.
+    pub fn is_semi(self) -> bool {
+        matches!(self, Self::Exists | Self::NotExists)
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Inner => "Enum_JoinKind_Inner",
+            Self::Left => "Enum_JoinKind_Left",
+            Self::Right => "Enum_JoinKind_Right",
+            Self::Full => "Enum_JoinKind_Full",
+            Self::Cross => "Enum_JoinKind_Cross",
+            Self::Exists => "Enum_JoinKind_Exists",
+            Self::NotExists => "Enum_JoinKind_NotExists",
+        }
+    }
+    /// The same join seen from the other side.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+            other => other,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FilterOperator {
+    #[default]
+    Equals,
+    NotEquals,
+    LessThan,
+    LessOrEqual,
+    GreaterThan,
+    GreaterOrEqual,
+    Contains,
+    StartsWith,
+    EndsWith,
+    IsNull,
+    IsNotNull,
+    In,
+}
+
+impl FilterOperator {
+    pub const ALL: [Self; 12] = [
+        Self::Equals,
+        Self::NotEquals,
+        Self::LessThan,
+        Self::LessOrEqual,
+        Self::GreaterThan,
+        Self::GreaterOrEqual,
+        Self::Contains,
+        Self::StartsWith,
+        Self::EndsWith,
+        Self::IsNull,
+        Self::IsNotNull,
+        Self::In,
+    ];
+    pub fn needs_value(self) -> bool {
+        !matches!(self, Self::IsNull | Self::IsNotNull)
+    }
+    pub fn key(self) -> String {
+        format!("Enum_FilterOperator_{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum QueryValueKind {
+    /// Escaped by the dialect.
+    #[default]
+    Text,
+    /// Written as typed once it reads as a number; otherwise it becomes text, never raw SQL.
+    Number,
+    /// SQL the user explicitly marked as their own.
+    Expression,
+}
+
+impl QueryValueKind {
+    pub const ALL: [Self; 3] = [Self::Text, Self::Number, Self::Expression];
+    pub fn key(self) -> String {
+        format!("Enum_QueryValueKind_{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AggregateFunction {
+    #[default]
+    None,
+    Count,
+    CountDistinct,
+    Sum,
+    Average,
+    Minimum,
+    Maximum,
+}
+
+impl AggregateFunction {
+    pub const ALL: [Self; 7] = [
+        Self::None,
+        Self::Count,
+        Self::CountDistinct,
+        Self::Sum,
+        Self::Average,
+        Self::Minimum,
+        Self::Maximum,
+    ];
+    pub fn key(self) -> String {
+        format!("Enum_AggregateFunction_{self:?}")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySource {
+    pub name: String,
+    pub schema_name: Option<String>,
+    pub alias: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryJoinCondition {
+    pub left_alias: String,
+    pub left_column: String,
+    pub right_column: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryJoin {
+    pub kind: JoinKind,
+    pub source: QuerySource,
+    pub left_alias: String,
+    pub left_column: String,
+    pub right_column: String,
+    /// More column pairs the join also has to match.
+    pub more_conditions: Vec<QueryJoinCondition>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryProjection {
+    pub alias: String,
+    pub column: String,
+    pub aggregate: AggregateFunction,
+    pub output_alias: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryFilter {
+    pub alias: String,
+    pub column: String,
+    pub operator: FilterOperator,
+    pub value: Option<String>,
+    pub value_kind: QueryValueKind,
+    /// Joined to the previous condition with OR instead of AND.
+    pub is_or: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuerySort {
+    pub alias: String,
+    pub column: String,
+    pub descending: bool,
+}
+
+/// A condition on an aggregate, written in HAVING.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryHaving {
+    pub aggregate: AggregateFunction,
+    /// The column the aggregate reads; `alias`/`column` may be empty for `COUNT(*)`.
+    pub filter: QueryFilter,
+}
+
+/// How a further SELECT is combined with the one before it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SetOperator {
+    #[default]
+    Union,
+    UnionAll,
+    Intersect,
+    Except,
+}
+
+impl SetOperator {
+    pub const ALL: [Self; 4] = [Self::Union, Self::UnionAll, Self::Intersect, Self::Except];
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Union => "UNION",
+            Self::UnionAll => "UNION ALL",
+            Self::Intersect => "INTERSECT",
+            Self::Except => "EXCEPT",
+        }
+    }
+}
+
+/// A SELECT appended to another with UNION / INTERSECT / EXCEPT.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryUnion {
+    pub operator: SetOperator,
+    pub query: SelectQuery,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SelectQuery {
+    pub from: Option<QuerySource>,
+    pub joins: Vec<QueryJoin>,
+    /// Empty means every column.
+    pub projections: Vec<QueryProjection>,
+    pub filters: Vec<QueryFilter>,
+    pub sorts: Vec<QuerySort>,
+    pub is_distinct: bool,
+    pub row_limit: Option<u32>,
+    /// Conditions on aggregates (HAVING).
+    pub having: Vec<QueryHaving>,
+    /// Further SELECTs combined with this one; the sorts and the row limit apply to the whole.
+    pub unions: Vec<QueryUnion>,
+}
+
+/// Where an engine expects a row limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowLimitPlacement {
+    /// `LIMIT n`: SQLite, PostgreSQL, MySQL, DuckDB.
+    TrailingLimit,
+    /// `FETCH FIRST n ROWS ONLY`: Oracle.
+    TrailingFetchFirst,
+    /// `TOP (n)`: SQL Server.
+    LeadingTop,
+}

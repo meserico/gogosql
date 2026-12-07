@@ -1,0 +1,74 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gogosql-abstractions",
+    "crates/gogosql-core",
+    "crates/gogosql-sql",
+    "crates/gogosql-data",
+    "crates/gogosql-providers",
+    "crates/gogosql-transfer",
+    "crates/gogosql-tunnel",
+    "crates/gogosql-persistence",
+    "crates/gogosql-localization",
+    "crates/gogosql-plugins",
+    "crates/gogosql-ui",
+    "crates/gogosql-app",
+    "crates/gogosql-it",
+    "crates/providers/*",
+]
+exclude = ["crates/vendor"]
+
+[workspace.package]
+version = "0.5.0"
+edition = "2024"
+license = "LicenseRef-proprietary"
+
+[workspace.dependencies]
+gogosql-abstractions = { path = "crates/gogosql-abstractions" }
+gogosql-core = { path = "crates/gogosql-core" }
+gogosql-sql = { path = "crates/gogosql-sql" }
+gogosql-data = { path = "crates/gogosql-data" }
+gogosql-providers = { path = "crates/gogosql-providers" }
+gogosql-transfer = { path = "crates/gogosql-transfer" }
+gogosql-tunnel = { path = "crates/gogosql-tunnel" }
+gogosql-persistence = { path = "crates/gogosql-persistence" }
+gogosql-localization = { path = "crates/gogosql-localization" }
+gogosql-ui = { path = "crates/gogosql-ui" }
+gogosql-plugins = { path = "crates/gogosql-plugins" }
+
+gogosql-provider-sqlite = { path = "crates/providers/sqlite" }
+gogosql-provider-postgresql = { path = "crates/providers/postgresql" }
+gogosql-provider-sqlserver = { path = "crates/providers/sqlserver" }
+gogosql-provider-mysql = { path = "crates/providers/mysql" }
+gogosql-provider-oracle = { path = "crates/providers/oracle" }
+gogosql-provider-duckdb = { path = "crates/providers/duckdb" }
+gogosql-provider-odbc = { path = "crates/providers/odbc" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+bitflags = { version = "2", features = ["serde"] }
+regex = "1"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+directories = "6"
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+# Vendored tiberius with client-certificate and certificate-check support: see
+# crates/vendor/tiberius/README.md.
+[patch.crates-io]
+tiberius = { path = "crates/vendor/tiberius" }
+# egui_dock with named splitters: see crates/vendor/egui_dock/README.md.
+egui_dock = { path = "crates/vendor/egui_dock" }

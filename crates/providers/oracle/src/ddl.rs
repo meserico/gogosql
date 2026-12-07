@@ -1,0 +1,265 @@
+//! DDL for Oracle, which wraps a column change in parentheses,
+//! omits the `COLUMN` keyword when adding, and carries comments in their own statement.
+
+use gogosql_abstractions::{ColumnDefinition, DdlLimitation, TableDefinition};
+use gogosql_sql::{DdlGenerator, Dialect};
+
+/// Types offered by the designer's type box.
+pub const COLUMN_TYPES: &[&str] = &[
+    "VARCHAR2(255)",
+    "VARCHAR2(4000)",
+    "CLOB",
+    "CHAR(1)",
+    "NUMBER(10)",
+    "NUMBER(19)",
+    "NUMBER(18, 2)",
+    "NUMBER(38, 10)",
+    "BINARY_FLOAT",
+    "BINARY_DOUBLE",
+    "DATE",
+    "TIMESTAMP",
+    "TIMESTAMP WITH TIME ZONE",
+    "BLOB",
+    "RAW(16)",
+];
+
+/// Template Method hooks for Oracle; everything not overridden is the standard generator.
+#[derive(Debug, Default)]
+pub struct OracleDdlGenerator;
+
+fn is_blank(value: Option<&str>) -> bool {
+    value.is_none_or(|v| v.trim().is_empty())
+}
+
+impl DdlGenerator for OracleDdlGenerator {
+    fn column_types(&self) -> &[&'static str] {
+        COLUMN_TYPES
+    }
+
+    /// Oracle has no ON UPDATE clause on a foreign key: the change is refused while a row points
+    /// at the key, and writing the clause is a syntax error rather than a no-op.
+    fn supports_on_update(&self) -> bool {
+        false
+    }
+
+    fn append_add_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        if !column.is_nullable && is_blank(column.default_expression.as_deref()) {
+            limitations.push(DdlLimitation::new(
+                "Ddl_NotNullColumnNeedsDefault",
+                &[&column.name],
+            ));
+        }
+        statements.push(format!(
+            "ALTER TABLE {} ADD ({});",
+            self.qualified_name(dialect, table),
+            self.column_clause(dialect, column)
+        ));
+    }
+
+    fn append_alter_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        before: &ColumnDefinition,
+        after: &ColumnDefinition,
+    ) {
+        // Only what changed is restated. Oracle rejects a MODIFY that repeats the nullability the
+        // column already has (ORA-01442, ORA-01451), so restating the whole column would fail on
+        // any change to a NOT NULL column that leaves it NOT NULL.
+        let mut parts: Vec<String> = Vec::new();
+        if !before.type_name.eq_ignore_ascii_case(&after.type_name) {
+            parts.push(after.type_name.clone());
+        }
+        if before.default_expression != after.default_expression {
+            parts.push(match after.default_expression.as_deref() {
+                Some(d) if !d.trim().is_empty() => format!("DEFAULT {d}"),
+                _ => "DEFAULT NULL".to_string(),
+            });
+        }
+        if before.is_nullable != after.is_nullable {
+            parts.push(
+                if after.is_nullable {
+                    "NULL"
+                } else {
+                    "NOT NULL"
+                }
+                .to_string(),
+            );
+        }
+        if !parts.is_empty() {
+            statements.push(format!(
+                "ALTER TABLE {} MODIFY ({} {});",
+                self.qualified_name(dialect, table),
+                dialect.quote_identifier(&after.name),
+                parts.join(" ")
+            ));
+        }
+    }
+
+    fn append_comments(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+    ) {
+        for column in table
+            .columns
+            .iter()
+            .filter(|c| !is_blank(c.comment.as_deref()))
+        {
+            statements.push(format!(
+                "COMMENT ON COLUMN {}.{} IS {};",
+                self.qualified_name(dialect, table),
+                dialect.quote_identifier(&column.name),
+                dialect.escape_literal(column.comment.as_deref().unwrap_or_default())
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dialect::OracleDialect;
+    use gogosql_abstractions::{
+        ColumnDefinition, ColumnIdentity, ForeignKeyAction, ForeignKeyDefinition, TableDefinition,
+    };
+    use gogosql_sql::Dialect;
+
+    fn sample() -> TableDefinition {
+        let mut id = ColumnDefinition::new("id", "NUMBER(10)");
+        id.is_primary_key = true;
+        id.key_ordinal = Some(0);
+        id.is_nullable = false;
+        id.original_name = Some("id".into());
+        let mut name = ColumnDefinition::new("name", "VARCHAR2(100)");
+        name.is_nullable = false;
+        name.original_name = Some("name".into());
+        TableDefinition {
+            name: "person".into(),
+            schema_name: None,
+            columns: vec![id, name],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn creates_a_table_with_its_columns_and_key() {
+        let d = OracleDialect::instance();
+        let script = d.ddl().generate_create(d.as_ref(), &sample());
+        let statement = &script.statements[0];
+        assert!(statement.starts_with("CREATE TABLE"));
+        assert!(statement.contains("\"id\"") && statement.contains("\"name\""));
+        assert!(statement.contains("PRIMARY KEY") && statement.contains("NOT NULL"));
+    }
+
+    #[test]
+    fn wraps_a_column_change_in_parentheses() {
+        let d = OracleDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].type_name = "CLOB".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(script.statements.len(), 1);
+        // Only the type changed, so only the type is restated: repeating NOT NULL on a column
+        // that already has it is ORA-01442, and the whole change would fail.
+        assert!(script.statements[0].contains("MODIFY (\"name\" CLOB)"));
+        assert!(!script.statements[0].contains("NOT NULL"));
+    }
+
+    #[test]
+    fn restates_only_the_nullability_when_that_is_all_that_changed() {
+        let d = OracleDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].is_nullable = true;
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(script.statements.len(), 1);
+        assert!(script.statements[0].ends_with("MODIFY (\"name\" NULL);"));
+    }
+
+    #[test]
+    fn adds_a_column_in_parentheses() {
+        let d = OracleDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified
+            .columns
+            .push(ColumnDefinition::new("note", "NUMBER(10)"));
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            vec!["ALTER TABLE \"person\" ADD (\"note\" NUMBER(10));".to_string()]
+        );
+    }
+
+    #[test]
+    fn renaming_a_column_keeps_it() {
+        let d = OracleDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns[1].name = "full_name".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(
+            script.statements,
+            vec!["ALTER TABLE \"person\" RENAME COLUMN \"name\" TO \"full_name\";".to_string()]
+        );
+    }
+
+    #[test]
+    fn numbers_with_the_standard_identity() {
+        let d = OracleDialect::instance();
+        let mut table = sample();
+        table.columns[0].identity = Some(ColumnIdentity::default());
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(
+            script
+                .to_script()
+                .contains("GENERATED BY DEFAULT AS IDENTITY")
+        );
+        assert!(script.limitations.is_empty());
+    }
+
+    #[test]
+    fn is_not_offered_an_on_update_it_does_not_have() {
+        let d = OracleDialect::instance();
+        let mut table = sample();
+        table.foreign_keys.push(ForeignKeyDefinition {
+            name: "fk_person_parent".into(),
+            original_name: None,
+            columns: vec!["id".into()],
+            referenced_schema: None,
+            referenced_table: "parent".into(),
+            referenced_columns: vec!["id".into()],
+            on_delete: ForeignKeyAction::Cascade,
+            on_update: ForeignKeyAction::Cascade,
+        });
+        let script = d.ddl().generate_create(d.as_ref(), &table).to_script();
+        assert!(script.contains("ON DELETE CASCADE"), "{script}");
+        assert!(!script.contains("ON UPDATE"), "{script}");
+    }
+
+    #[test]
+    fn comments_go_in_their_own_statement() {
+        let d = OracleDialect::instance();
+        let mut table = sample();
+        table.columns[1].comment = Some("it's the name".into());
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(
+            script
+                .statements
+                .iter()
+                .any(|s| s == "COMMENT ON COLUMN \"person\".\"name\" IS 'it''s the name';")
+        );
+        assert!(script.limitations.is_empty());
+    }
+}

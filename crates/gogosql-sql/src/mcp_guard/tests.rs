@@ -1,0 +1,671 @@
+use super::*;
+use gogosql_abstractions::{McpMode, RoutineBodyRule};
+
+fn options(engine: McpEngine) -> SplitterOptions {
+    let ansi = SplitterOptions::ansi();
+    match engine {
+        McpEngine::PostgreSql => SplitterOptions {
+            supports_dollar_quoting: true,
+            supports_escape_string_prefix: true,
+            supports_nested_block_comments: true,
+            routine_bodies: RoutineBodyRule::BeginEnd,
+            ..ansi
+        },
+        McpEngine::SqlServer => SplitterOptions {
+            supports_bracket_identifiers: true,
+            supports_nested_block_comments: true,
+            batch_separator_word: Some("GO"),
+            routine_bodies: RoutineBodyRule::UntilBatchSeparator,
+            ..ansi
+        },
+        McpEngine::MySql => SplitterOptions {
+            supports_backtick_identifiers: true,
+            supports_backslash_escapes: true,
+            supports_hash_line_comments: true,
+            routine_bodies: RoutineBodyRule::BeginEnd,
+            supports_delimiter_directive: true,
+            ..ansi
+        },
+        McpEngine::Oracle => SplitterOptions {
+            batch_separator_word: Some("/"),
+            routine_bodies: RoutineBodyRule::UntilBatchSeparator,
+            supports_plsql_blocks: true,
+            ..ansi
+        },
+        McpEngine::Sqlite => SplitterOptions {
+            supports_bracket_identifiers: true,
+            supports_backtick_identifiers: true,
+            routine_bodies: RoutineBodyRule::BeginEnd,
+            ..ansi
+        },
+        McpEngine::DuckDb => SplitterOptions {
+            supports_dollar_quoting: true,
+            ..ansi
+        },
+        _ => ansi,
+    }
+}
+
+fn req(engine: McpEngine, sql: &str) -> Requirement {
+    classify(sql, engine, &options(engine))
+}
+
+fn check(engine: McpEngine, mode: McpMode, sql: &str) -> Result<(), Refusal> {
+    req(engine, sql).check(mode.preset(), false, engine)
+}
+
+fn ok(engine: McpEngine, mode: McpMode, sql: &str) {
+    assert_eq!(
+        check(engine, mode, sql),
+        Ok(()),
+        "{engine:?} {mode:?}: {sql}"
+    );
+}
+
+fn refused(engine: McpEngine, mode: McpMode, sql: &str) -> Refusal {
+    check(engine, mode, sql).expect_err(sql)
+}
+
+fn needs(engine: McpEngine, sql: &str, power: P) {
+    assert!(
+        req(engine, sql).powers.has(power),
+        "{sql} should need {power:?}"
+    );
+}
+
+fn lacks(engine: McpEngine, sql: &str, power: P) {
+    assert!(
+        !req(engine, sql).powers.has(power),
+        "{sql} should not need {power:?}"
+    );
+}
+
+use McpEngine::*;
+use McpMode::*;
+
+const ALL_ENGINES: [McpEngine; 7] = [PostgreSql, SqlServer, MySql, Oracle, Sqlite, DuckDb, Odbc];
+
+#[test]
+fn builtins_are_sorted() {
+    assert!(BUILTINS.windows(2).all(|w| w[0] < w[1]));
+}
+
+#[test]
+fn reads_pass_read_only_everywhere() {
+    for e in ALL_ENGINES {
+        ok(
+            e,
+            ReadOnly,
+            "SELECT a, COUNT(*) FROM t WHERE b IN (1, 2) GROUP BY a",
+        );
+        ok(e, ReadOnly, "WITH x AS (SELECT 1 AS a) SELECT * FROM x");
+        ok(e, ReadOnly, "SELECT * FROM t -- DELETE FROM t\n");
+        ok(e, ReadOnly, "SELECT 'DROP TABLE t; DELETE FROM t' AS s");
+        ok(e, ReadOnly, "/* UPDATE t SET a = 1 */ SELECT 1");
+        ok(
+            e,
+            ReadOnly,
+            "SELECT CAST(a AS DECIMAL(10, 2)), COALESCE(b, 0) FROM t",
+        );
+        ok(
+            e,
+            ReadOnly,
+            "SELECT ROW_NUMBER() OVER (PARTITION BY a ORDER BY b) FROM t",
+        );
+    }
+    ok(PostgreSql, ReadOnly, "SELECT a::numeric(10,2) FROM t");
+    ok(
+        PostgreSql,
+        ReadOnly,
+        "WITH x(a, b) AS (SELECT 1, 2) SELECT * FROM x",
+    );
+    ok(
+        SqlServer,
+        ReadOnly,
+        "SELECT CONVERT(VARCHAR(10), GETDATE()) FROM [dbo].[t]",
+    );
+    ok(MySql, ReadOnly, "SHOW TABLES");
+    ok(MySql, ReadOnly, "SELECT a INTO @v FROM t");
+    ok(Sqlite, ReadOnly, "PRAGMA table_info(t)");
+    ok(DuckDb, ReadOnly, "FROM t");
+    ok(DuckDb, ReadOnly, "EXPLAIN SELECT 1");
+}
+
+#[test]
+fn every_write_is_refused_read_only_and_names_the_power() {
+    let cases: &[(&str, P)] = &[
+        ("INSERT INTO t (a) VALUES (1)", P::Insert),
+        ("UPDATE t SET a = 1", P::Update),
+        ("DELETE FROM t", P::Delete),
+        (
+            "MERGE INTO t USING s ON (t.a = s.a) WHEN MATCHED THEN UPDATE SET b = 1",
+            P::Merge,
+        ),
+        ("TRUNCATE TABLE t", P::Truncate),
+        ("CREATE TABLE t (a INT)", P::Create),
+        ("ALTER TABLE t ADD b INT", P::Alter),
+        ("DROP TABLE t", P::Drop),
+        ("GRANT SELECT ON t TO u", P::Security),
+        ("REVOKE SELECT ON t FROM u", P::Security),
+    ];
+    for e in ALL_ENGINES {
+        for (sql, power) in cases {
+            match refused(e, ReadOnly, sql) {
+                Refusal::Missing(m) => assert!(m.contains(power), "{e:?} {sql}: {m:?}"),
+                other => panic!("{e:?} {sql}: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn read_write_allows_data_and_ddl_but_not_admin() {
+    for e in ALL_ENGINES {
+        ok(e, ReadWrite, "INSERT INTO t (a) VALUES (1)");
+        ok(e, ReadWrite, "UPDATE t SET a = 1 WHERE b = 2");
+        ok(
+            e,
+            ReadWrite,
+            "CREATE TABLE t (a INT PRIMARY KEY, b INT REFERENCES u (id) ON DELETE CASCADE)",
+        );
+        ok(e, ReadWrite, "DROP TABLE t");
+        assert!(matches!(
+            refused(e, ReadWrite, "GRANT SELECT ON t TO u"),
+            Refusal::Missing(_)
+        ));
+    }
+    ok(PostgreSql, ReadWrite, "BEGIN");
+    ok(PostgreSql, ReadWrite, "COMMIT");
+    refused(PostgreSql, ReadWrite, "VACUUM t");
+    refused(PostgreSql, ReadWrite, "DROP DATABASE d");
+    refused(SqlServer, ReadWrite, "BACKUP DATABASE d TO DISK = 'x'");
+}
+
+#[test]
+fn hidden_writes_are_found() {
+    // A data-modifying CTE.
+    needs(
+        PostgreSql,
+        "WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d",
+        P::Delete,
+    );
+    // SELECT INTO creates a table.
+    needs(PostgreSql, "SELECT * INTO t2 FROM t", P::Create);
+    needs(SqlServer, "SELECT * INTO #tmp FROM t", P::Create);
+    needs(DuckDb, "SELECT * INTO t2 FROM t", P::Insert);
+    // A T-SQL batch without semicolons.
+    needs(SqlServer, "SELECT 1 DELETE FROM t", P::Delete);
+    needs(SqlServer, "IF 1 = 1 DROP TABLE t", P::Drop);
+    // Several statements.
+    needs(MySql, "SELECT 1; UPDATE t SET a = 1", P::Update);
+    // EXPLAIN ANALYZE runs the statement.
+    needs(PostgreSql, "EXPLAIN ANALYZE DELETE FROM t", P::Delete);
+    // Locking reads need row locking, not UPDATE.
+    needs(PostgreSql, "SELECT * FROM t FOR UPDATE", P::RowLocking);
+    // Upserts.
+    needs(
+        PostgreSql,
+        "INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET b = 1",
+        P::Merge,
+    );
+    needs(
+        MySql,
+        "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE b = 1",
+        P::Merge,
+    );
+    needs(MySql, "REPLACE INTO t VALUES (1)", P::Delete);
+    // Files.
+    needs(MySql, "SELECT * FROM t INTO OUTFILE '/tmp/x'", P::Files);
+    needs(PostgreSql, "SELECT pg_read_file('/etc/passwd')", P::Files);
+    needs(DuckDb, "SELECT * FROM read_csv('x.csv')", P::Files);
+    // Sequences.
+    needs(PostgreSql, "SELECT nextval('s')", P::Update);
+    // FK actions are not deletes.
+    lacks(
+        PostgreSql,
+        "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u (id) ON DELETE CASCADE",
+        P::Delete,
+    );
+}
+
+#[test]
+fn literals_comments_and_quoted_names_are_not_keywords() {
+    lacks(
+        PostgreSql,
+        r#"SELECT "delete", 'drop' FROM "update""#,
+        P::Delete,
+    );
+    lacks(SqlServer, "SELECT [drop] FROM [delete]", P::Drop);
+    lacks(MySql, "SELECT `delete` FROM t # DROP TABLE t\n", P::Drop);
+    lacks(PostgreSql, "SELECT $$ DROP TABLE t $$", P::Drop);
+    lacks(Oracle, "SELECT q'[x]' FROM dual", P::Drop);
+}
+
+#[test]
+fn procedures_are_refused_in_every_mode() {
+    let cases: &[(McpEngine, &str)] = &[
+        (SqlServer, "EXEC dbo.do_things"),
+        (SqlServer, "EXECUTE do_things @a = 1"),
+        (SqlServer, "EXEC @rc = dbo.do_things"),
+        (SqlServer, "SELECT 1 EXEC dbo.p"),
+        (PostgreSql, "CALL do_things()"),
+        (PostgreSql, "DO $$ BEGIN DELETE FROM t; END $$"),
+        (MySql, "CALL do_things(1)"),
+        (DuckDb, "CALL do_things()"),
+        (Oracle, "CALL do_things()"),
+        (Oracle, "EXEC do_things"),
+        (Oracle, "BEGIN do_things; END;"),
+        (Oracle, "DECLARE x NUMBER; BEGIN x := 1; END;"),
+        (Odbc, "{call do_things(?)}"),
+        (Odbc, "CALL do_things"),
+        (Odbc, "EXEC do_things"),
+    ];
+    for (e, sql) in cases {
+        for mode in [ReadOnly, ReadWrite, Administrator] {
+            assert_eq!(
+                check(*e, mode, sql),
+                Err(Refusal::Procedure),
+                "{e:?} {mode:?} {sql}"
+            );
+        }
+        let r = req(*e, sql);
+        assert!(r.procedure, "{sql}");
+        assert_eq!(
+            r.check(McpPowers::ALL, true, *e),
+            Ok(()),
+            "{sql} with the option on"
+        );
+        assert!(matches!(
+            r.check(ReadOnly.preset(), true, *e),
+            Err(Refusal::Missing(_))
+        ));
+    }
+}
+
+#[test]
+fn dynamic_sql_needs_every_general_power_and_the_option() {
+    let cases: &[(McpEngine, &str)] = &[
+        (SqlServer, "EXEC sp_executesql N'DELETE FROM t'"),
+        (SqlServer, "EXEC ('DROP TABLE t')"),
+        (SqlServer, "EXECUTE 'DROP TABLE t'"),
+        (PostgreSql, "PREPARE p AS DELETE FROM t"),
+        (PostgreSql, "EXECUTE p"),
+        (PostgreSql, "SELECT dblink_exec('x', 'DELETE FROM t')"),
+        (Oracle, "BEGIN EXECUTE IMMEDIATE 'DROP TABLE t'; END;"),
+        (MySql, "PREPARE s FROM 'DROP TABLE t'"),
+    ];
+    for (e, sql) in cases {
+        let r = req(*e, sql);
+        assert!(r.dynamic, "{sql}");
+        assert!(r.powers.contains(McpPowers::GENERAL), "{sql}");
+        assert_eq!(r.check(McpPowers::ALL, false, *e), Err(Refusal::Procedure));
+        let mut most = McpPowers::GENERAL;
+        most.set(P::Files, false);
+        assert!(matches!(r.check(most, true, *e), Err(Refusal::Missing(_))));
+    }
+}
+
+#[test]
+fn read_only_system_procedures_pass() {
+    ok(SqlServer, ReadOnly, "EXEC sp_help 't'");
+    ok(SqlServer, ReadOnly, "EXEC sp_who2");
+    ok(SqlServer, ReadOnly, "sp_configure");
+    assert_eq!(
+        check(
+            SqlServer,
+            Administrator,
+            "EXEC sp_configure 'xp_cmdshell', 1"
+        ),
+        Err(Refusal::Procedure)
+    );
+    let r = req(SqlServer, "EXEC sp_configure 'show advanced options', 1");
+    assert!(r.powers.has(P::MsSpConfigure));
+    let r = req(SqlServer, "EXEC master..xp_cmdshell 'dir'");
+    assert!(r.powers.has(P::MsXpCmdshell) && r.procedure);
+}
+
+#[test]
+fn functions_need_the_function_power() {
+    let r = req(PostgreSql, "SELECT my_schema.my_func(1), upper(a) FROM t");
+    assert!(r.powers.has(P::ExecuteFunctions));
+    assert_eq!(r.functions, vec!["MY_SCHEMA.MY_FUNC".to_string()]);
+    assert!(matches!(
+        r.check(ReadOnly.preset(), false, PostgreSql),
+        Err(Refusal::Missing(m)) if m == vec![P::ExecuteFunctions]
+    ));
+    assert_eq!(r.check(ReadWrite.preset(), false, PostgreSql), Ok(()));
+    assert!(
+        r.is_read(),
+        "a function call alone runs in a read-only transaction"
+    );
+    lacks(
+        PostgreSql,
+        "SELECT count(*), max(a) FROM t",
+        P::ExecuteFunctions,
+    );
+    lacks(
+        PostgreSql,
+        "INSERT INTO s.t(a, b) VALUES (1, 2)",
+        P::ExecuteFunctions,
+    );
+    lacks(
+        PostgreSql,
+        "CREATE VIEW v AS SELECT f(a) FROM t",
+        P::ExecuteFunctions,
+    );
+    needs(Oracle, "SELECT pkg.f(1) FROM dual", P::ExecuteFunctions);
+}
+
+#[test]
+fn creating_routines_does_not_run_them() {
+    let r = req(
+        PostgreSql,
+        "CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN DELETE FROM t; RETURN 1; END $$",
+    );
+    assert!(!r.procedure && !r.dynamic);
+    assert!(r.powers.has(P::Create) && r.powers.has(P::Alter) && !r.powers.has(P::Delete));
+    let r = req(
+        Oracle,
+        "CREATE OR REPLACE PROCEDURE p AS BEGIN EXECUTE IMMEDIATE 'DROP TABLE t'; END;",
+    );
+    assert!(!r.procedure && !r.dynamic, "{r:?}");
+    let r = req(SqlServer, "CREATE PROCEDURE p AS BEGIN DELETE FROM t END");
+    assert!(!r.procedure && !r.powers.has(P::Delete));
+    let r = req(
+        MySql,
+        "CREATE TRIGGER tr AFTER INSERT ON t FOR EACH ROW BEGIN DELETE FROM u; END",
+    );
+    assert!(!r.powers.has(P::Delete));
+    needs(PostgreSql, "CREATE USER bob", P::Security);
+    needs(
+        SqlServer,
+        "CREATE LOGIN bob WITH PASSWORD = 'x'",
+        P::Security,
+    );
+    needs(PostgreSql, "CREATE EXTENSION plpython3u", P::ServerConfig);
+}
+
+#[test]
+fn engine_specific_powers() {
+    needs(PostgreSql, "DROP DATABASE d", P::PgDropDatabase);
+    needs(PostgreSql, "DROP DATABASE IF EXISTS d", P::PgDropDatabase);
+    needs(
+        PostgreSql,
+        "ALTER SYSTEM SET work_mem = '1GB'",
+        P::PgAlterSystem,
+    );
+    needs(
+        PostgreSql,
+        "SELECT pg_terminate_backend(123)",
+        P::PgTerminateBackend,
+    );
+    needs(PostgreSql, "COPY t TO PROGRAM 'rm -rf /'", P::PgCopyProgram);
+    needs(PostgreSql, "COPY t FROM '/tmp/x.csv'", P::Files);
+    lacks(PostgreSql, "COPY t TO STDOUT", P::Files);
+    needs(SqlServer, "DROP DATABASE d", P::MsDropDatabase);
+    needs(SqlServer, "SHUTDOWN WITH NOWAIT", P::MsShutdown);
+    needs(SqlServer, "DBCC FREEPROCCACHE", P::MsDbccWrite);
+    lacks(SqlServer, "DBCC CHECKDB", P::MsDbccWrite);
+    needs(SqlServer, "DBCC CHECKDB", P::Maintenance);
+    needs(
+        SqlServer,
+        "RESTORE DATABASE d FROM DISK = 'x'",
+        P::MsBackupRestore,
+    );
+    needs(SqlServer, "KILL 52", P::Sessions);
+    needs(SqlServer, "RECONFIGURE", P::MsSpConfigure);
+    needs(SqlServer, "BULK INSERT t FROM 'c:\\x.csv'", P::Files);
+    needs(MySql, "DROP DATABASE d", P::MyDropDatabase);
+    needs(MySql, "DROP SCHEMA d", P::MyDropDatabase);
+    needs(MySql, "SET GLOBAL max_connections = 10", P::MySetGlobal);
+    needs(MySql, "SET @@GLOBAL.max_connections = 10", P::MySetGlobal);
+    needs(MySql, "LOAD DATA INFILE 'x' INTO TABLE t", P::MyLoadData);
+    needs(MySql, "FLUSH PRIVILEGES", P::MyFlush);
+    needs(MySql, "KILL 12", P::MyKill);
+    needs(MySql, "OPTIMIZE TABLE t", P::Maintenance);
+    needs(Oracle, "DROP USER bob CASCADE", P::OraDropUserCascade);
+    lacks(Oracle, "DROP USER bob", P::OraDropUserCascade);
+    needs(Oracle, "PURGE RECYCLEBIN", P::OraPurge);
+    needs(Oracle, "FLASHBACK TABLE t TO BEFORE DROP", P::OraFlashback);
+    needs(Oracle, "ALTER SYSTEM KILL SESSION '1,2'", P::OraAlterSystem);
+    needs(Oracle, "ALTER SYSTEM KILL SESSION '1,2'", P::Sessions);
+    needs(Oracle, "SHUTDOWN IMMEDIATE", P::OraShutdown);
+    needs(Sqlite, "ATTACH DATABASE 'x.db' AS x", P::LiteAttach);
+    needs(Sqlite, "VACUUM INTO 'x.db'", P::LiteVacuumInto);
+    needs(Sqlite, "VACUUM", P::Maintenance);
+    needs(Sqlite, "PRAGMA journal_mode = WAL", P::LitePragmaWrite);
+    needs(Sqlite, "PRAGMA foreign_keys(1)", P::LitePragmaWrite);
+    needs(Sqlite, "PRAGMA foreign_keys", P::ReadMetadata);
+    needs(DuckDb, "ATTACH 'x.duckdb' AS x", P::DuckAttach);
+    needs(
+        DuckDb,
+        "COPY t TO 'x.parquet' (FORMAT PARQUET)",
+        P::DuckCopyTo,
+    );
+    needs(DuckDb, "INSTALL httpfs", P::DuckExtensions);
+    needs(DuckDb, "LOAD httpfs", P::DuckExtensions);
+    needs(DuckDb, "FORCE INSTALL httpfs", P::DuckExtensions);
+    needs(DuckDb, "EXPORT DATABASE 'dir'", P::DuckFileWrite);
+    // Engine powers are only in Administrator.
+    refused(PostgreSql, ReadWrite, "ALTER SYSTEM SET work_mem = '1GB'");
+    ok(
+        PostgreSql,
+        Administrator,
+        "ALTER SYSTEM SET work_mem = '1GB'",
+    );
+}
+
+#[test]
+fn transactions_and_session_settings() {
+    needs(PostgreSql, "SET TRANSACTION READ WRITE", P::Transactions);
+    needs(
+        PostgreSql,
+        "SET default_transaction_read_only = off",
+        P::Transactions,
+    );
+    needs(
+        PostgreSql,
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        P::Transactions,
+    );
+    needs(PostgreSql, "RESET ALL", P::Transactions);
+    needs(MySql, "SET autocommit = 1", P::Transactions);
+    needs(PostgreSql, "SET ROLE admin", P::Security);
+    ok(PostgreSql, ReadOnly, "SET search_path = public");
+    ok(SqlServer, ReadOnly, "SET NOCOUNT ON");
+    needs(SqlServer, "SET IDENTITY_INSERT t ON", P::Insert);
+    needs(SqlServer, "BEGIN TRANSACTION", P::Transactions);
+    lacks(SqlServer, "BEGIN SELECT 1 END", P::Transactions);
+    needs(PostgreSql, "BEGIN", P::Transactions);
+    needs(Oracle, "COMMIT", P::Transactions);
+    needs(MySql, "LOCK TABLES t WRITE", P::Transactions);
+}
+
+#[test]
+fn unknown_statements_fail_closed() {
+    // T-SQL runs a procedure named alone at the start of a batch.
+    assert_eq!(
+        check(SqlServer, Administrator, "FROBNICATE everything"),
+        Err(Refusal::Procedure)
+    );
+    for e in ALL_ENGINES
+        .into_iter()
+        .filter(|e| !matches!(e, SqlServer | Odbc))
+    {
+        assert!(
+            matches!(
+                check(e, Administrator, "FROBNICATE everything"),
+                Err(Refusal::Unrecognised(w)) if w == "FROBNICATE"
+            ),
+            "{e:?}: {:?}",
+            check(e, Administrator, "FROBNICATE everything")
+        );
+    }
+    // ODBC: only the generic power lets an unknown statement through.
+    assert!(matches!(
+        check(Odbc, ReadWrite, "FROBNICATE x"),
+        Err(Refusal::Unrecognised(_))
+    ));
+    let r = req(Odbc, "FROBNICATE everything");
+    let mut p = McpPowers::EMPTY;
+    p.set(P::OdbcGeneric, true);
+    assert_eq!(r.check(p, false, Odbc), Ok(()));
+    assert!(r.check(p, false, PostgreSql).is_err());
+    assert!(matches!(
+        check(PostgreSql, Administrator, "; ;"),
+        Ok(()) | Err(_)
+    ));
+}
+
+#[test]
+fn read_detection_for_read_only_transactions() {
+    assert!(req(PostgreSql, "SELECT 1").is_read());
+    assert!(!req(PostgreSql, "DELETE FROM t").is_read());
+    assert!(!req(PostgreSql, "CALL p()").is_read());
+    assert!(!req(PostgreSql, "BEGIN").is_read());
+}
+
+#[test]
+fn locking_reads_need_row_locking_only() {
+    let cases: &[(McpEngine, &str)] = &[
+        (PostgreSql, "SELECT * FROM t FOR UPDATE"),
+        (PostgreSql, "SELECT * FROM t FOR NO KEY UPDATE"),
+        (PostgreSql, "SELECT * FROM t FOR SHARE"),
+        (PostgreSql, "SELECT * FROM t FOR KEY SHARE SKIP LOCKED"),
+        (MySql, "SELECT * FROM t WHERE id = 1 FOR UPDATE"),
+        (MySql, "SELECT * FROM t LOCK IN SHARE MODE"),
+        (Oracle, "SELECT * FROM t FOR UPDATE NOWAIT"),
+        (
+            SqlServer,
+            "SELECT * FROM t WITH (UPDLOCK, ROWLOCK) WHERE id = 1",
+        ),
+        (SqlServer, "SELECT * FROM t WITH (XLOCK)"),
+    ];
+    for (e, sql) in cases {
+        let r = req(*e, sql);
+        assert!(r.row_lock, "{e:?} {sql}");
+        for p in [P::Update, P::Merge, P::Insert, P::Delete] {
+            assert!(!r.powers.has(p), "{e:?} {sql} should not need {p:?}");
+        }
+        assert!(!r.writes(), "{sql}");
+        assert!(
+            !r.is_read(),
+            "{sql}: no read-only transaction around a locking read"
+        );
+        ok(*e, ReadWrite, sql);
+        ok(*e, Administrator, sql);
+        assert_eq!(
+            refused(*e, ReadOnly, sql),
+            Refusal::Missing(vec![P::RowLocking]),
+            "{e:?} {sql}"
+        );
+    }
+    // Upserts still need MERGE, plain reads take no lock.
+    needs(
+        MySql,
+        "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE b = 1",
+        P::Merge,
+    );
+    assert!(!req(PostgreSql, "SELECT 'FOR UPDATE' FROM t").row_lock);
+    assert!(!req(PostgreSql, "SELECT share FROM t").row_lock);
+}
+
+#[test]
+fn alter_table_drops_need_alter_and_drop() {
+    for sql in [
+        "ALTER TABLE t DROP COLUMN c",
+        "ALTER TABLE t DROP CONSTRAINT t_pk",
+        "ALTER TABLE t DROP c",
+    ] {
+        needs(PostgreSql, sql, P::Alter);
+        needs(PostgreSql, sql, P::Drop);
+    }
+    needs(MySql, "ALTER TABLE t DROP INDEX i", P::Drop);
+    needs(SqlServer, "ALTER TABLE t DROP CONSTRAINT df_x", P::Drop);
+    for sql in [
+        "ALTER TABLE t ALTER COLUMN c DROP DEFAULT",
+        "ALTER TABLE t ALTER COLUMN c DROP NOT NULL",
+        "ALTER TABLE t ADD COLUMN c int",
+    ] {
+        needs(PostgreSql, sql, P::Alter);
+        lacks(PostgreSql, sql, P::Drop);
+    }
+    // Read-write holds both; a custom mode without DROP refuses the drop only.
+    ok(PostgreSql, ReadWrite, "ALTER TABLE t DROP COLUMN c");
+    let mut p = ReadWrite.preset();
+    p.set(P::Drop, false);
+    let r = req(PostgreSql, "ALTER TABLE t DROP COLUMN c");
+    assert_eq!(
+        r.check(p, false, PostgreSql),
+        Err(Refusal::Missing(vec![P::Drop]))
+    );
+    assert_eq!(
+        req(PostgreSql, "ALTER TABLE t ADD COLUMN c int").check(p, false, PostgreSql),
+        Ok(())
+    );
+}
+
+#[test]
+fn sql_server_bare_names_are_resolved_with_the_catalog() {
+    // Before the lookup a bare name counts as a procedure call.
+    let r = req(SqlServer, "dbo.do_things 1, 2");
+    assert!(r.procedure);
+    assert_eq!(r.bare_calls, vec!["dbo.do_things".to_string()]);
+    // A procedure (P, X, PC): stays a procedure, refused without the option in every mode.
+    let mut proc_ = r.clone();
+    proc_.resolve_bare_calls(|_| Some(true));
+    assert_eq!(proc_.unrecognised, None);
+    for mode in [ReadOnly, ReadWrite, Administrator] {
+        assert_eq!(
+            proc_.check(mode.preset(), false, SqlServer),
+            Err(Refusal::Procedure)
+        );
+    }
+    assert_eq!(proc_.check(McpPowers::ALL, true, SqlServer), Ok(()));
+    // Not a procedure (or nothing at all): an unrecognised statement, refused even with the option.
+    let mut unknown = req(SqlServer, "FROBNICATE everything");
+    unknown.resolve_bare_calls(|_| Some(false));
+    assert_eq!(
+        unknown.check(McpPowers::ALL, true, SqlServer),
+        Err(Refusal::Unrecognised("FROBNICATE".into()))
+    );
+    // A failed lookup fails closed.
+    let mut failed = req(SqlServer, "dbo.p");
+    failed.resolve_bare_calls(|_| None);
+    assert!(matches!(
+        failed.check(McpPowers::ALL, true, SqlServer),
+        Err(Refusal::Unrecognised(_))
+    ));
+    // EXEC and known read-only system procedures are not bare calls.
+    assert!(req(SqlServer, "EXEC dbo.p").bare_calls.is_empty());
+    assert!(req(SqlServer, "sp_help 't'").bare_calls.is_empty());
+    assert!(req(SqlServer, "SELECT 1").bare_calls.is_empty());
+}
+
+#[test]
+fn procedures_need_the_option_in_every_mode_including_administrator() {
+    for (e, sql) in [
+        (SqlServer, "EXEC dbo.p"),
+        (PostgreSql, "CALL p()"),
+        (MySql, "CALL p()"),
+        (Oracle, "BEGIN p; END;"),
+        (DuckDb, "CALL p()"),
+        (Odbc, "{call p}"),
+    ] {
+        let r = req(e, sql);
+        for powers in [
+            ReadOnly.preset(),
+            ReadWrite.preset(),
+            Administrator.preset(),
+            McpPowers::ALL,
+        ] {
+            assert_eq!(r.check(powers, false, e), Err(Refusal::Procedure), "{sql}");
+        }
+        // The option alone is not enough without the powers the call needs.
+        assert!(matches!(
+            r.check(ReadOnly.preset(), true, e),
+            Err(Refusal::Missing(_))
+        ));
+        assert_eq!(r.check(Administrator.preset(), true, e), Ok(()), "{sql}");
+    }
+}

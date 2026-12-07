@@ -1,0 +1,614 @@
+//! Tunnels in front of a database connection: an SSH local forward (password, key with
+//! passphrase, agent, `~/.ssh/config`, one jump host, keep-alive, known-hosts check) and/or a
+//! SOCKS5 proxy. **Proxy** pattern (GoF): the engine's driver connects to `127.0.0.1:<port>` as
+//! if it were the server, and this crate carries the bytes to the real one.
+//!
+//! Each tunnel owns one thread running a small tokio runtime, so the synchronous drivers and the
+//! rest of the application never see async code. Dropping the [`Tunnel`] closes it.
+
+mod socks;
+mod ssh_config;
+
+use gogosql_abstractions::connection_options::{ProxyOptions, SshAuth, SshOptions};
+use russh::client;
+use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::{TcpListener, TcpStream};
+
+pub use ssh_config::{HostConfig, lookup as lookup_ssh_config};
+
+/// Everything a tunnel needs.
+#[derive(Debug, Clone)]
+pub struct TunnelConfig {
+    pub ssh: Option<SshOptions>,
+    pub proxy: Option<ProxyOptions>,
+    /// The database server, as the SSH server (or the proxy) sees it.
+    pub target_host: String,
+    pub target_port: u16,
+}
+
+/// An open tunnel; the driver connects to `127.0.0.1:local_port`.
+pub struct Tunnel {
+    local_port: u16,
+    alive: Arc<AtomicBool>,
+    shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Tunnel {
+    pub fn local_port(&self) -> u16 {
+        self.local_port
+    }
+    /// False once the SSH connection under the tunnel has dropped.
+    pub fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(());
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Opens a tunnel and waits until it accepts connections (or fails, with a readable reason).
+pub fn open(config: TunnelConfig) -> Result<Tunnel, String> {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u16, String>>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let alive = Arc::new(AtomicBool::new(true));
+    let flag = alive.clone();
+    let thread = std::thread::Builder::new()
+        .name("gogosql-tunnel".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("The tunnel could not start: {e}")));
+                    return;
+                }
+            };
+            runtime.block_on(run(config, ready_tx, shutdown_rx, flag));
+        })
+        .map_err(|e| format!("The tunnel could not start: {e}"))?;
+    match ready_rx.recv_timeout(CONNECT_TIMEOUT + Duration::from_secs(5)) {
+        Ok(Ok(port)) => Ok(Tunnel {
+            local_port: port,
+            alive,
+            shutdown: Some(shutdown_tx),
+            thread: Some(thread),
+        }),
+        Ok(Err(reason)) => {
+            let _ = thread.join();
+            Err(reason)
+        }
+        Err(_) => {
+            let _ = shutdown_tx.send(());
+            Err("The tunnel did not open in time.".into())
+        }
+    }
+}
+
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+/// A TCP connection to `host:port`, through the proxy when there is one.
+async fn dial(proxy: Option<&ProxyOptions>, host: &str, port: u16) -> Result<TcpStream, String> {
+    let connect = async {
+        match proxy {
+            Some(p) => socks::connect(p, host, port).await,
+            None => TcpStream::connect((host, port))
+                .await
+                .map_err(|e| format!("{host}:{port}: {e}")),
+        }
+    };
+    tokio::time::timeout(CONNECT_TIMEOUT, connect)
+        .await
+        .map_err(|_| format!("{host}:{port}: the connection timed out"))?
+}
+
+async fn run(
+    config: TunnelConfig,
+    ready: std::sync::mpsc::Sender<Result<u16, String>>,
+    shutdown: tokio::sync::oneshot::Receiver<()>,
+    alive: Arc<AtomicBool>,
+) {
+    let listener = match TcpListener::bind(("127.0.0.1", 0)).await {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = ready.send(Err(format!("No local port for the tunnel: {e}")));
+            return;
+        }
+    };
+    let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+
+    match &config.ssh {
+        Some(ssh) => {
+            let sessions =
+                match tokio::time::timeout(CONNECT_TIMEOUT, open_ssh(ssh, config.proxy.as_ref()))
+                    .await
+                {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        let _ = ready.send(Err(e));
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = ready.send(Err("The SSH connection timed out.".into()));
+                        return;
+                    }
+                };
+            let _ = ready.send(Ok(port));
+            let handle = sessions.main.clone();
+            let target_host = config.target_host.clone();
+            let target_port = config.target_port;
+            let serve = async move {
+                loop {
+                    let Ok((mut socket, peer)) = listener.accept().await else {
+                        break;
+                    };
+                    let handle = handle.clone();
+                    let host = target_host.clone();
+                    tokio::spawn(async move {
+                        match handle
+                            .channel_open_direct_tcpip(
+                                host,
+                                u32::from(target_port),
+                                "127.0.0.1",
+                                u32::from(peer.port()),
+                            )
+                            .await
+                        {
+                            Ok(channel) => {
+                                let mut stream = channel.into_stream();
+                                let _ =
+                                    tokio::io::copy_bidirectional(&mut socket, &mut stream).await;
+                            }
+                            Err(e) => {
+                                tracing::warn!(target: "gogosql_tunnel", "The SSH server refused the forward: {e}")
+                            }
+                        }
+                    });
+                }
+            };
+            let watch = {
+                let handle = sessions.main.clone();
+                async move {
+                    while !handle.is_closed() {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = serve => {}
+                _ = shutdown => {}
+                _ = watch => { tracing::warn!(target: "gogosql_tunnel", "The SSH connection closed."); }
+            }
+            alive.store(false, Ordering::SeqCst);
+            let _ = sessions
+                .main
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await;
+            if let Some(jump) = sessions.jump {
+                let _ = jump
+                    .disconnect(russh::Disconnect::ByApplication, "", "en")
+                    .await;
+            }
+        }
+        None => {
+            let Some(proxy) = config.proxy.clone() else {
+                let _ = ready.send(Err("A tunnel needs SSH or a proxy.".into()));
+                return;
+            };
+            // The proxy is checked once now, so a wrong address fails the connect clearly.
+            if let Err(e) = dial(Some(&proxy), &config.target_host, config.target_port).await {
+                let _ = ready.send(Err(e));
+                return;
+            }
+            let _ = ready.send(Ok(port));
+            let serve = async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let proxy = proxy.clone();
+                    let host = config.target_host.clone();
+                    let target_port = config.target_port;
+                    tokio::spawn(async move {
+                        if let Ok(mut remote) = dial(Some(&proxy), &host, target_port).await {
+                            let _ = tokio::io::copy_bidirectional(&mut socket, &mut remote).await;
+                        }
+                    });
+                }
+            };
+            tokio::select! {
+                _ = serve => {}
+                _ = shutdown => {}
+            }
+            alive.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+struct Sessions {
+    main: Arc<client::Handle<HostKeyCheck>>,
+    jump: Option<Arc<client::Handle<HostKeyCheck>>>,
+}
+
+/// Checks the server's key against `~/.ssh/known_hosts`: a known key passes, a changed key is
+/// refused, an unknown one is remembered (trust on first use) only when the policy allows it.
+struct HostKeyCheck {
+    host: String,
+    port: u16,
+    accept_new: bool,
+    refusal: Arc<Mutex<Option<String>>>,
+}
+
+impl client::Handler for HostKeyCheck {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        server_public_key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let key = match server_public_key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
+            PublicKeyOrCertificate::Certificate(cert) => {
+                russh::keys::PublicKey::new(cert.public_key().clone(), "")
+            }
+        };
+        let fingerprint = key.fingerprint(Default::default()).to_string();
+        match russh::keys::check_known_hosts(&self.host, self.port, &key) {
+            Ok(true) => Ok(true),
+            Ok(false) if self.accept_new => {
+                if let Err(e) =
+                    russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &key)
+                {
+                    tracing::warn!(target: "gogosql_tunnel", "known_hosts could not be updated: {e}");
+                }
+                tracing::info!(target: "gogosql_tunnel", "New SSH host {} remembered ({fingerprint}).", self.host);
+                Ok(true)
+            }
+            Ok(false) => {
+                *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "The SSH host {} is not in known_hosts (key {fingerprint}); the connection's policy refuses unknown hosts.",
+                    self.host
+                ));
+                Ok(false)
+            }
+            Err(russh::keys::Error::KeyChanged { line }) => {
+                *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                    "WARNING: the SSH host key of {} has CHANGED (known_hosts line {line}; now {fingerprint}). This may be an attack; the connection was refused.",
+                    self.host
+                ));
+                Ok(false)
+            }
+            // No known_hosts file at all: the first host is like any unknown one.
+            Err(_) if self.accept_new => {
+                let _ = russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &key);
+                Ok(true)
+            }
+            Err(e) => {
+                *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("known_hosts could not be read: {e}"));
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// One SSH endpoint after `~/.ssh/config` is applied.
+#[derive(Debug, Clone)]
+struct Hop {
+    host: String,
+    port: u16,
+    user: String,
+    identity_files: Vec<PathBuf>,
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+fn expand(path: &str) -> PathBuf {
+    match path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        Some(rest) => home().map(|h| h.join(rest)).unwrap_or_else(|| path.into()),
+        None => PathBuf::from(path),
+    }
+}
+
+fn resolve(host: &str, port: u16, user: &str, use_config: bool) -> (Hop, Option<String>) {
+    let mut hop = Hop {
+        host: host.to_string(),
+        port,
+        user: user.to_string(),
+        identity_files: Vec::new(),
+    };
+    let mut jump = None;
+    if use_config && let Some(found) = ssh_config::lookup(host) {
+        if let Some(h) = found.host_name {
+            hop.host = h;
+        }
+        if port == 22
+            && let Some(p) = found.port
+        {
+            hop.port = p;
+        }
+        if hop.user.is_empty()
+            && let Some(u) = found.user
+        {
+            hop.user = u;
+        }
+        hop.identity_files = found.identity_files.iter().map(|f| expand(f)).collect();
+        jump = found.proxy_jump;
+    }
+    if hop.user.is_empty() {
+        hop.user = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_default();
+    }
+    (hop, jump)
+}
+
+/// `[user@]host[:port]`.
+fn parse_jump(text: &str) -> (String, String, u16) {
+    let text = text.split(',').next().unwrap_or("").trim();
+    let (user, rest) = match text.rsplit_once('@') {
+        Some((u, r)) => (u.to_string(), r),
+        None => (String::new(), text),
+    };
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap_or(22)),
+        _ => (rest.to_string(), 22),
+    };
+    (user, host, port)
+}
+
+fn ssh_config(keep_alive: u64) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        keepalive_interval: (keep_alive > 0).then(|| Duration::from_secs(keep_alive)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..Default::default()
+    })
+}
+
+async fn handshake<S: Stream + 'static>(
+    stream: S,
+    hop: &Hop,
+    options: &SshOptions,
+) -> Result<client::Handle<HostKeyCheck>, String> {
+    let refusal = Arc::new(Mutex::new(None));
+    let handler = HostKeyCheck {
+        host: hop.host.clone(),
+        port: hop.port,
+        accept_new: options.accept_new_host_keys,
+        refusal: refusal.clone(),
+    };
+    let mut handle =
+        client::connect_stream(ssh_config(options.keep_alive_seconds), stream, handler)
+            .await
+            .map_err(|e| {
+                refusal
+                    .lock()
+                    .ok()
+                    .and_then(|r| r.clone())
+                    .unwrap_or_else(|| format!("SSH to {}:{} failed: {e}", hop.host, hop.port))
+            })?;
+    authenticate(&mut handle, hop, options).await?;
+    Ok(handle)
+}
+
+async fn authenticate(
+    handle: &mut client::Handle<HostKeyCheck>,
+    hop: &Hop,
+    options: &SshOptions,
+) -> Result<(), String> {
+    let user = hop.user.clone();
+    let failed = |what: &str| format!("SSH authentication of {user}@{} failed ({what}).", hop.host);
+    match options.auth {
+        SshAuth::Password => {
+            let ok = handle
+                .authenticate_password(user.clone(), options.password.clone())
+                .await
+                .map_err(|e| e.to_string())?
+                .success();
+            if ok {
+                return Ok(());
+            }
+            // Servers that only offer keyboard-interactive still ask for the same password.
+            if let Ok(client::KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. }) = handle
+                .authenticate_keyboard_interactive_start(user.clone(), None::<String>)
+                .await
+            {
+                let answers = prompts.iter().map(|_| options.password.clone()).collect();
+                if let Ok(client::KeyboardInteractiveAuthResponse::Success) = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                {
+                    return Ok(());
+                }
+            }
+            Err(failed("password"))
+        }
+        SshAuth::Key => {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if !options.key_file.is_empty() {
+                candidates.push(expand(&options.key_file));
+            }
+            candidates.extend(hop.identity_files.iter().cloned());
+            if candidates.is_empty()
+                && let Some(h) = home()
+            {
+                for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+                    candidates.push(h.join(".ssh").join(name));
+                }
+            }
+            let hash = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let mut last = String::from("no key file");
+            for path in candidates.iter().filter(|p| p.exists()) {
+                let passphrase =
+                    (!options.key_passphrase.is_empty()).then_some(options.key_passphrase.as_str());
+                let key = match russh::keys::load_secret_key(path, passphrase) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        last = format!("{}: {e}", path.display());
+                        continue;
+                    }
+                };
+                let ok = handle
+                    .authenticate_publickey(
+                        user.clone(),
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .success();
+                if ok {
+                    return Ok(());
+                }
+                last = format!("{} was refused", path.display());
+            }
+            Err(failed(&last))
+        }
+        SshAuth::Agent => agent_auth(handle, &user)
+            .await
+            .and_then(|ok| {
+                ok.then_some(())
+                    .ok_or_else(|| "no identity was accepted".into())
+            })
+            .map_err(|e| failed(&e)),
+    }
+}
+
+#[cfg(unix)]
+async fn agent_auth(handle: &mut client::Handle<HostKeyCheck>, user: &str) -> Result<bool, String> {
+    let agent = russh::keys::agent::client::AgentClient::connect_env()
+        .await
+        .map_err(|e| format!("no SSH agent: {e}"))?;
+    agent_try(handle, user, agent).await
+}
+
+#[cfg(windows)]
+async fn agent_auth(handle: &mut client::Handle<HostKeyCheck>, user: &str) -> Result<bool, String> {
+    // The OpenSSH agent of Windows first, then Pageant.
+    if let Ok(agent) =
+        russh::keys::agent::client::AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent")
+            .await
+        && agent_try(handle, user, agent).await?
+    {
+        return Ok(true);
+    }
+    let agent = russh::keys::agent::client::AgentClient::connect_pageant()
+        .await
+        .map_err(|e| format!("no SSH agent: {e}"))?;
+    agent_try(handle, user, agent).await
+}
+
+async fn agent_try<R>(
+    handle: &mut client::Handle<HostKeyCheck>,
+    user: &str,
+    mut agent: russh::keys::agent::client::AgentClient<R>,
+) -> Result<bool, String>
+where
+    R: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let identities = agent
+        .request_identities()
+        .await
+        .map_err(|e| format!("the agent did not answer: {e}"))?;
+    let hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for identity in identities {
+        let key = identity.public_key().into_owned();
+        if let Ok(result) = handle
+            .authenticate_publickey_with(user.to_string(), key, hash, &mut agent)
+            .await
+            && result.success()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn open_ssh(options: &SshOptions, proxy: Option<&ProxyOptions>) -> Result<Sessions, String> {
+    let (hop, config_jump) = resolve(
+        &options.host,
+        options.port,
+        &options.user,
+        options.use_config,
+    );
+    let jump_text = if options.jump_host.is_empty() {
+        config_jump.filter(|j| !j.eq_ignore_ascii_case("none"))
+    } else {
+        Some(options.jump_host.clone())
+    };
+    match jump_text {
+        None => {
+            let stream = dial(proxy, &hop.host, hop.port).await?;
+            let main = handshake(stream, &hop, options).await?;
+            Ok(Sessions {
+                main: Arc::new(main),
+                jump: None,
+            })
+        }
+        Some(jump) => {
+            let (user, host, port) = parse_jump(&jump);
+            let (mut jump_hop, _) = resolve(&host, port, &user, options.use_config);
+            if jump_hop.user.is_empty() {
+                jump_hop.user = hop.user.clone();
+            }
+            let stream = dial(proxy, &jump_hop.host, jump_hop.port).await?;
+            let jump_session = handshake(stream, &jump_hop, options).await?;
+            let channel = jump_session
+                .channel_open_direct_tcpip(hop.host.clone(), u32::from(hop.port), "127.0.0.1", 0)
+                .await
+                .map_err(|e| format!("The jump host could not reach {}: {e}", hop.host))?;
+            let main = handshake(channel.into_stream(), &hop, options).await?;
+            Ok(Sessions {
+                main: Arc::new(main),
+                jump: Some(Arc::new(jump_session)),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn jump_hosts_parse() {
+        assert_eq!(
+            super::parse_jump("me@bastion:2222"),
+            ("me".into(), "bastion".into(), 2222)
+        );
+        assert_eq!(
+            super::parse_jump("bastion"),
+            ("".into(), "bastion".into(), 22)
+        );
+    }
+}

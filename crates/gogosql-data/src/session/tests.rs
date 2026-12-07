@@ -1,0 +1,822 @@
+//! Session tests over the in-memory fake driver.
+use gogosql_abstractions::Value;
+
+use super::*;
+use crate::testing::{FakeProvider, descriptor, people_rows};
+use gogosql_abstractions::{
+    ExecutionOptions, MetadataNodeKind, NullTaskContext, ResultEditability,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+fn statement(index: usize, text: &str, kind: StatementKind) -> StatementInfo {
+    StatementInfo {
+        index,
+        text: text.into(),
+        start_offset: index * 100,
+        length: text.len(),
+        start_line: 1,
+        kind,
+    }
+}
+
+fn request(statements: Vec<StatementInfo>) -> ExecutionRequest {
+    ExecutionRequest {
+        statements,
+        options: ExecutionOptions::default(),
+    }
+}
+
+fn open(provider: &Arc<FakeProvider>, read_only: bool) -> Session {
+    let s = Session::new(provider.clone(), descriptor(read_only));
+    s.open(&CancellationToken::none()).unwrap();
+    s
+}
+
+fn exec(session: &Session, req: &ExecutionRequest) {
+    run(session, req).0.unwrap();
+}
+
+fn run(session: &Session, req: &ExecutionRequest) -> (GgsResult<()>, Vec<StatementResult>) {
+    let mut results = Vec::new();
+    let outcome = session.execute(
+        req,
+        &NullTaskContext,
+        &CancellationToken::none(),
+        &mut |r| results.push(r),
+    );
+    (outcome, results)
+}
+
+#[test]
+fn open_reads_the_server_and_moves_through_the_states() {
+    let provider = FakeProvider::new();
+    let s = Session::new(provider.clone(), descriptor(false));
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let seen = states.clone();
+    s.subscribe_state(Box::new(move |_, now| seen.lock().push(now)));
+    assert_eq!(s.state(), SessionState::Disconnected);
+    s.open(&CancellationToken::none()).unwrap();
+    assert_eq!(s.server_info().unwrap().product_name, "Fake");
+    s.close();
+    assert_eq!(
+        *states.lock(),
+        vec![
+            SessionState::Connecting,
+            SessionState::Open,
+            SessionState::Disconnected
+        ]
+    );
+    // The session stays usable for a later open.
+    s.open(&CancellationToken::none()).unwrap();
+    assert!(s.is_open());
+}
+
+#[test]
+fn a_failed_open_leaves_the_session_broken() {
+    let provider = FakeProvider::new();
+    provider.fail_connect.store(true, Ordering::SeqCst);
+    let s = Session::new(provider.clone(), descriptor(false));
+    assert!(s.open(&CancellationToken::none()).is_err());
+    assert_eq!(s.state(), SessionState::Broken);
+    assert!(s.with_connection(|_| Ok(())).is_err());
+}
+
+#[test]
+fn results_are_mapped_per_statement() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let (outcome, results) = run(
+        &s,
+        &request(vec![
+            statement(0, "SELECT id, name FROM people", StatementKind::Query),
+            statement(
+                1,
+                "UPDATE people SET name = 'x'",
+                StatementKind::DataModification,
+            ),
+            statement(2, "CREATE TABLE t (x INT)", StatementKind::SchemaChange),
+        ]),
+    );
+    outcome.unwrap();
+    assert_eq!(results.len(), 3);
+    let StatementResult::ResultSet(rs) = &results[0] else {
+        panic!("expected rows")
+    };
+    assert_eq!(rs.columns.len(), 2);
+    assert_eq!(rs.rows.rows.len(), 1);
+    assert_eq!(rs.identity.reason, ResultEditability::Editable);
+    assert!(matches!(
+        results[1],
+        StatementResult::AffectedRows {
+            affected_rows: 1,
+            ..
+        }
+    ));
+    assert!(matches!(results[2], StatementResult::SchemaChange { .. }));
+}
+
+#[test]
+fn messages_follow_the_outcome() {
+    let provider = FakeProvider::new();
+    provider
+        .server
+        .respond(|_, _| Ok((vec![DriverResult::Affected(-1)], vec!["hello".into()])));
+    let s = open(&provider, false);
+    let (_, results) = run(
+        &s,
+        &request(vec![statement(0, "PRINT 'hello'", StatementKind::Other)]),
+    );
+    assert!(matches!(
+        results[0],
+        StatementResult::AffectedRows {
+            affected_rows: 0,
+            ..
+        }
+    ));
+    let StatementResult::Messages { messages, .. } = &results[1] else {
+        panic!("expected messages")
+    };
+    assert_eq!(messages, &vec!["hello".to_string()]);
+}
+
+#[test]
+fn a_failure_is_translated_and_stops_the_batch() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let (outcome, results) = run(
+        &s,
+        &request(vec![
+            statement(0, "SELECT 1", StatementKind::Query),
+            statement(1, "SELECT FAIL", StatementKind::Query),
+            statement(2, "SELECT 3", StatementKind::Query),
+        ]),
+    );
+    outcome.unwrap();
+    assert_eq!(results.len(), 2);
+    let StatementResult::Error { error, .. } = &results[1] else {
+        panic!("expected an error")
+    };
+    assert_eq!(error.message_key, "Error_DatabaseFailure");
+    assert_eq!(error.code.as_deref(), Some("GGS-DB-0001"));
+    assert_eq!(error.statement_text.as_deref(), Some("SELECT FAIL"));
+    // The engine's position (2) inside the statement, made absolute (statement starts at 100).
+    assert_eq!(error.statement_offset, Some(102));
+}
+
+#[test]
+fn without_stop_on_error_the_batch_goes_on() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let mut req = request(vec![
+        statement(0, "SELECT FAIL", StatementKind::Query),
+        statement(1, "SELECT 3", StatementKind::Query),
+    ]);
+    req.options.stop_on_error = false;
+    let (_, results) = run(&s, &req);
+    assert_eq!(results.len(), 2);
+    assert!(results[0].is_error());
+    assert!(!results[1].is_error());
+}
+
+#[test]
+fn a_read_only_connection_refuses_writes_before_the_engine_sees_them() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, true);
+    for sql in [
+        "DELETE FROM t",
+        "UPDATE t SET v = 'b'",
+        "INSERT INTO t VALUES (2, 'b')",
+        "DROP TABLE t",
+    ] {
+        let kind = gogosql_sql::classifier::classify(sql, None);
+        let (_, results) = run(&s, &request(vec![statement(0, sql, kind)]));
+        let StatementResult::Error { error, elapsed, .. } = &results[0] else {
+            panic!("{sql} was not refused")
+        };
+        assert_eq!(error.message_key, "Error_ReadOnlyConnection");
+        assert_eq!(error.code.as_deref(), Some("GGS-RO-0001"));
+        assert_eq!(
+            error.remediation_keys,
+            vec!["Remediation_UseWritableConnection".to_string()]
+        );
+        assert_eq!(*elapsed, Duration::ZERO);
+    }
+    assert!(provider.server.log().is_empty());
+
+    let (_, results) = run(
+        &s,
+        &request(vec![statement(0, "SELECT * FROM t", StatementKind::Query)]),
+    );
+    let StatementResult::ResultSet(rs) = &results[0] else {
+        panic!("a query must run")
+    };
+    assert_eq!(rs.identity.reason, ResultEditability::ReadOnlyConnection);
+}
+
+#[test]
+fn the_gate_serialises_commands_from_several_threads() {
+    let provider = FakeProvider::new();
+    let running = Arc::new(AtomicUsize::new(0));
+    let overlap = Arc::new(AtomicUsize::new(0));
+    {
+        let (running, overlap) = (running.clone(), overlap.clone());
+        provider.server.respond(move |_, _| {
+            if running.fetch_add(1, Ordering::SeqCst) > 0 {
+                overlap.fetch_add(1, Ordering::SeqCst);
+            }
+            thread::sleep(Duration::from_millis(5));
+            running.fetch_sub(1, Ordering::SeqCst);
+            Ok((vec![DriverResult::Affected(1)], vec![]))
+        });
+    }
+    let s = Arc::new(open(&provider, false));
+    let handles: Vec<_> = (0..4)
+        .map(|i| {
+            let s = s.clone();
+            thread::spawn(move || {
+                for _ in 0..5 {
+                    if i % 2 == 0 {
+                        let (outcome, _) = run(
+                            &s,
+                            &request(vec![statement(
+                                0,
+                                "UPDATE x SET y = 1",
+                                StatementKind::DataModification,
+                            )]),
+                        );
+                        outcome.unwrap();
+                    } else {
+                        s.with_connection(|c| c.execute("UPDATE z SET y = 1", &[]))
+                            .unwrap();
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(overlap.load(Ordering::SeqCst), 0);
+    assert_eq!(provider.server.log().len(), 20);
+}
+
+#[test]
+fn cancelling_interrupts_the_driver_and_ends_with_cancelled() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let cancel = CancellationToken::new();
+    {
+        let cancel = cancel.clone();
+        provider.server.respond(move |_, _| {
+            // The user presses Stop while the statement runs.
+            cancel.cancel();
+            Err(GgsError::database(
+                "canceling statement due to user request",
+            ))
+        });
+    }
+    let mut results = Vec::new();
+    let outcome = s.execute(
+        &request(vec![statement(
+            0,
+            "SELECT pg_sleep(10)",
+            StatementKind::Query,
+        )]),
+        &NullTaskContext,
+        &cancel,
+        &mut |r| results.push(r),
+    );
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert!(results.is_empty());
+    assert_eq!(provider.server.cancelled.load(Ordering::SeqCst), 1);
+    assert!(s.is_open());
+}
+
+#[test]
+fn a_dead_connection_breaks_the_session() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    provider.server.alive.store(false, Ordering::SeqCst);
+    let (_, results) = run(&s, &{
+        let mut r = request(vec![
+            statement(0, "SELECT 1", StatementKind::Query),
+            statement(1, "SELECT 2", StatementKind::Query),
+        ]);
+        r.options.stop_on_error = false;
+        r
+    });
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error());
+    assert_eq!(s.state(), SessionState::Broken);
+}
+
+#[test]
+fn a_lost_connection_is_reopened_on_the_next_use() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    provider.server.alive.store(false, Ordering::SeqCst);
+    let _ = run(
+        &s,
+        &request(vec![statement(0, "SELECT 1", StatementKind::Query)]),
+    );
+    assert_eq!(s.state(), SessionState::Broken);
+    provider.server.alive.store(true, Ordering::SeqCst);
+    let connects = provider.server.connects.load(Ordering::SeqCst);
+    exec(
+        &s,
+        &request(vec![statement(0, "SELECT 2", StatementKind::Query)]),
+    );
+    assert_eq!(s.state(), SessionState::Open);
+    assert_eq!(
+        provider.server.connects.load(Ordering::SeqCst),
+        connects + 1
+    );
+    assert!(s.take_reconnected());
+    assert!(!s.take_reconnected());
+}
+
+#[test]
+fn a_lost_transaction_is_reported_once_before_reopening() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    s.set_auto_commit(false).unwrap();
+    exec(
+        &s,
+        &request(vec![statement(
+            0,
+            "UPDATE t SET a = 1",
+            StatementKind::DataModification,
+        )]),
+    );
+    assert!(s.has_pending_transaction());
+    provider.server.alive.store(false, Ordering::SeqCst);
+    let _ = run(
+        &s,
+        &request(vec![statement(0, "SELECT 1", StatementKind::Query)]),
+    );
+    assert_eq!(s.state(), SessionState::Broken);
+    provider.server.alive.store(true, Ordering::SeqCst);
+    let (outcome, _) = run(
+        &s,
+        &request(vec![statement(0, "SELECT 2", StatementKind::Query)]),
+    );
+    let error = outcome.unwrap_err();
+    assert!(error.is_connection_lost(), "{error:?}");
+    assert_eq!(s.state(), SessionState::Broken);
+    exec(
+        &s,
+        &request(vec![statement(0, "SELECT 3", StatementKind::Query)]),
+    );
+    assert_eq!(s.state(), SessionState::Open);
+}
+
+#[test]
+fn max_rows_and_truncation_reach_the_result() {
+    let provider = FakeProvider::new();
+    provider.server.respond(|_, _| {
+        Ok((
+            vec![people_rows(vec![vec![Value::Int(1), Value::Null]], true)],
+            vec![],
+        ))
+    });
+    let s = open(&provider, false);
+    let mut req = request(vec![statement(
+        0,
+        "SELECT * FROM people",
+        StatementKind::Query,
+    )]);
+    req.options.max_rows = 1;
+    req.options.command_timeout_seconds = 7;
+    let (_, results) = run(&s, &req);
+    let StatementResult::ResultSet(rs) = &results[0] else {
+        panic!()
+    };
+    assert!(rs.rows.is_truncated);
+    let options = provider.server.last_options.lock().clone().unwrap();
+    assert_eq!(options.max_rows, 1);
+    assert_eq!(options.timeout_seconds, 7);
+    assert!(!options.in_transaction);
+}
+
+#[test]
+fn inside_an_explicit_transaction_the_driver_is_told_so() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let (_, _) = run(
+        &s,
+        &request(vec![
+            statement(0, "BEGIN", StatementKind::TransactionControl),
+            statement(1, "SELECT * FROM people", StatementKind::Query),
+        ]),
+    );
+    assert!(
+        provider
+            .server
+            .last_options
+            .lock()
+            .clone()
+            .unwrap()
+            .in_transaction
+    );
+    assert!(s.has_pending_transaction());
+    exec(
+        &s,
+        &request(vec![statement(
+            0,
+            "COMMIT",
+            StatementKind::TransactionControl,
+        )]),
+    );
+    assert!(!s.has_pending_transaction());
+}
+
+#[test]
+fn manual_commit_begins_before_the_first_write_and_leaves_it_open() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    assert!(s.auto_commit());
+    s.set_auto_commit(false).unwrap();
+    assert!(!s.auto_commit());
+
+    exec(
+        &s,
+        &request(vec![statement(0, "SELECT 1", StatementKind::Query)]),
+    );
+    assert!(!s.has_pending_transaction());
+
+    exec(
+        &s,
+        &request(vec![
+            statement(
+                0,
+                "UPDATE people SET name = 'a'",
+                StatementKind::DataModification,
+            ),
+            statement(
+                1,
+                "UPDATE people SET name = 'b'",
+                StatementKind::DataModification,
+            ),
+        ]),
+    );
+    assert!(s.has_pending_transaction());
+    let log = provider.server.log();
+    assert_eq!(log.iter().filter(|l| *l == "BEGIN").count(), 1);
+    assert_eq!(log[1], "BEGIN");
+
+    s.rollback().unwrap();
+    assert!(!s.has_pending_transaction());
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("ROLLBACK")
+    );
+
+    exec(
+        &s,
+        &request(vec![statement(
+            0,
+            "DELETE FROM people",
+            StatementKind::DataModification,
+        )]),
+    );
+    s.set_auto_commit(true).unwrap();
+    // Turning auto-commit back on commits what was pending.
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("COMMIT")
+    );
+    assert!(!s.has_pending_transaction());
+}
+
+#[test]
+fn closing_with_a_pending_transaction_rolls_it_back() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    s.set_auto_commit(false).unwrap();
+    exec(
+        &s,
+        &request(vec![statement(
+            0,
+            "DELETE FROM people",
+            StatementKind::DataModification,
+        )]),
+    );
+    s.close();
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("ROLLBACK")
+    );
+}
+
+#[test]
+fn manual_commit_is_refused_without_transactions() {
+    let provider = Arc::new(FakeProvider {
+        server: crate::testing::FakeServer::new(),
+        catalog: FakeProvider::new().catalog.clone(),
+        capabilities: ProviderCapabilities::empty(),
+        fail_connect: Default::default(),
+    });
+    let s = open(&provider, false);
+    assert!(s.set_auto_commit(false).is_err());
+}
+
+#[test]
+fn metadata_is_cached_and_invalidated_by_subtree() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let loads = || provider.catalog.loads.load(Ordering::SeqCst);
+
+    let roots = s.roots().unwrap();
+    let schema = &roots[0];
+    let folders = s.children(schema).unwrap();
+    let tables = s.children(&folders[0]).unwrap();
+    assert_eq!(tables.len(), 2);
+    assert_eq!(loads(), 3);
+
+    s.roots().unwrap();
+    s.children(schema).unwrap();
+    s.children(&folders[0]).unwrap();
+    assert_eq!(loads(), 3);
+
+    // Invalidating the schema drops the schema's children and every descendant's.
+    s.invalidate(Some(schema));
+    s.roots().unwrap();
+    assert_eq!(loads(), 3);
+    s.children(&folders[0]).unwrap();
+    assert_eq!(loads(), 4);
+    s.children(schema).unwrap();
+    assert_eq!(loads(), 5);
+
+    // A sibling whose id merely starts with the same text is not a descendant.
+    let mut sibling = schema.clone();
+    sibling.id = "schema:mai".into();
+    s.invalidate(Some(&sibling));
+    s.children(schema).unwrap();
+    assert_eq!(loads(), 5);
+
+    s.invalidate(None);
+    s.roots().unwrap();
+    assert_eq!(loads(), 6);
+}
+
+#[test]
+fn scripts_follow_the_dialect() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let mut node = MetadataNode::new(
+        "schema:main/tables/people",
+        "people",
+        MetadataNodeKind::Table,
+    );
+    node.qualified_name = Some("\"main\".\"people\"".into());
+    assert_eq!(
+        s.script(&node, ScriptKind::Drop).unwrap().unwrap(),
+        "DROP TABLE \"main\".\"people\";"
+    );
+    assert_eq!(
+        s.script(&node, ScriptKind::SelectRows).unwrap().unwrap(),
+        "SELECT *\nFROM \"main\".\"people\"\nLIMIT 200;"
+    );
+    assert!(
+        s.script(&node, ScriptKind::Create)
+            .unwrap()
+            .unwrap()
+            .starts_with("CREATE TABLE")
+    );
+    let column = MetadataNode::new("x/col:a", "a", MetadataNodeKind::Column);
+    assert!(!s.can_script(&column, ScriptKind::Drop));
+    assert_eq!(s.script(&column, ScriptKind::Drop).unwrap(), None);
+    assert!(!s.can_explain());
+    assert!(s.explain("SELECT 1").is_err());
+}
+
+#[test]
+fn activity_and_kill() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let (columns, rows) = s.activity().unwrap().unwrap();
+    assert_eq!(columns.len(), 2);
+    assert_eq!(rows.len(), 1);
+    s.kill_session("42").unwrap();
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("KILL 42")
+    );
+
+    let read_only = open(&provider, true);
+    assert!(read_only.kill_session("42").is_err());
+}
+
+#[test]
+fn a_private_connection_is_a_new_connection() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let _private = s
+        .open_private_connection(&CancellationToken::none())
+        .unwrap();
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn result_sets_read_before_a_failure_are_kept() {
+    let provider = FakeProvider::new();
+    provider
+        .server
+        .partial_then_fail
+        .store(true, Ordering::SeqCst);
+    let s = open(&provider, false);
+    let (outcome, results) = run(
+        &s,
+        &request(vec![statement(
+            0,
+            "SELECT 1; SELECT 1/0",
+            StatementKind::Query,
+        )]),
+    );
+    outcome.unwrap();
+    assert_eq!(results.len(), 3);
+    assert!(matches!(results[0], StatementResult::ResultSet(_)));
+    assert!(
+        matches!(&results[1], StatementResult::Messages { messages, .. } if messages == &vec!["partial".to_string()])
+    );
+    let StatementResult::Error { error, .. } = &results[2] else {
+        panic!("the error comes last")
+    };
+    assert_eq!(
+        error.message_arguments,
+        vec!["division by zero".to_string()]
+    );
+}
+
+#[test]
+fn transaction_effects_follow_the_statement() {
+    use super::{TxEffect, transaction_effect as fx};
+    assert_eq!(
+        fx("SET", "", "", "SET\tautocommit\n=\t0"),
+        Some(TxEffect::Implicit(true))
+    );
+    assert_eq!(
+        fx("SET", "", "", "SET IMPLICIT_TRANSACTIONS\nON"),
+        Some(TxEffect::Implicit(true))
+    );
+    assert_eq!(fx("ABORT", "", "", "ABORT"), Some(TxEffect::End));
+    assert_eq!(fx("ROLLBACK", "TO", "SAVEPOINT", ""), None);
+    assert_eq!(fx("ROLLBACK", "TRAN", "SP1", ""), None);
+    assert_eq!(fx("ROLLBACK", "WORK", "TO", ""), None);
+    assert_eq!(fx("ROLLBACK", "WORK", "AND", ""), Some(TxEffect::End));
+    assert_eq!(fx("ROLLBACK", "", "", ""), Some(TxEffect::End));
+    assert_eq!(fx("BEGIN", "DEFERRED", "", ""), Some(TxEffect::Begin));
+    assert_eq!(fx("BEGIN", "TRY", "", ""), None);
+    assert_eq!(fx("BEGIN", "NULL", "END", ""), None);
+}
+
+#[test]
+fn a_listener_may_subscribe_from_its_callback() {
+    let provider = FakeProvider::new();
+    let session = Arc::new(Session::new(provider, descriptor(false)));
+    let inner = Arc::downgrade(&session);
+    session.subscribe_state(Box::new(move |_, _| {
+        if let Some(s) = inner.upgrade() {
+            s.subscribe_state(Box::new(|_, _| {}));
+        }
+    }));
+    session.open(&CancellationToken::none()).unwrap();
+}
+
+#[test]
+fn reopening_rolls_back_the_old_connection() {
+    let provider = FakeProvider::new();
+    let session = open(&provider, false);
+    exec(
+        &session,
+        &request(vec![statement(
+            0,
+            "BEGIN",
+            StatementKind::TransactionControl,
+        )]),
+    );
+    assert!(session.has_pending_transaction());
+    session.set_state(SessionState::Broken);
+    session.open(&CancellationToken::none()).unwrap();
+    assert!(!session.has_pending_transaction());
+}
+
+#[test]
+fn found_objects_are_located_in_the_tree_with_their_ancestors() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let found = s.find_objects("et", 50).expect("find").expect("supported");
+    assert_eq!(
+        found.len(),
+        1,
+        "an object in a schema the tree hides is left out"
+    );
+    let (node, path) = &found[0];
+    assert_eq!(node.id, "schema:main/tables/pets");
+    assert_eq!(
+        path,
+        &vec!["schema:main".to_string(), "schema:main/tables".to_string()]
+    );
+    assert!(
+        s.find_objects("zzz", 50)
+            .expect("find")
+            .expect("supported")
+            .is_empty()
+    );
+}
+
+#[test]
+fn only_plain_queries_are_read_through_a_cursor() {
+    let dialect = crate::testing::TestDialect;
+    let q = |text: &str| statement(0, text, StatementKind::Query);
+    assert!(cursor_eligible(&q("SELECT * FROM t"), &dialect));
+    assert!(cursor_eligible(
+        &q("with x as (select 1) select * from x"),
+        &dialect
+    ));
+    assert!(cursor_eligible(&q("SELECT 'insert into' AS s"), &dialect));
+    assert!(!cursor_eligible(&q("SELECT * INTO t2 FROM t"), &dialect));
+    assert!(!cursor_eligible(
+        &q("WITH d AS (DELETE FROM t RETURNING *) SELECT * FROM d"),
+        &dialect
+    ));
+    assert!(!cursor_eligible(&q("SHOW search_path"), &dialect));
+    assert!(!cursor_eligible(
+        &statement(0, "SELECT 1", StatementKind::Other),
+        &dialect
+    ));
+}
+
+#[test]
+fn an_engine_without_cursors_reads_the_plain_way() {
+    // The fake dialect has no cursor: a capped run keeps no cursor and the rows come as before.
+    let provider = FakeProvider::new();
+    provider.server.respond(|_, _| {
+        Ok((
+            vec![people_rows(vec![vec![Value::Int(1), Value::Null]], true)],
+            vec![],
+        ))
+    });
+    let session = open(&provider, false);
+    let mut req = request(vec![statement(
+        0,
+        "SELECT * FROM people",
+        StatementKind::Query,
+    )]);
+    req.options.keep_cursor = true;
+    req.options.max_rows = 1;
+    let (outcome, results) = run(&session, &req);
+    outcome.unwrap();
+    let set = results
+        .iter()
+        .find_map(|r| match r {
+            StatementResult::ResultSet(rs) => Some(rs),
+            _ => None,
+        })
+        .unwrap();
+    assert!(set.rows.cursor.is_none());
+    assert!(!session.has_cursor(1));
+    assert!(
+        session
+            .fetch_cursor(1, 10, &CancellationToken::none())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn a_job_node_carries_its_job_back() {
+    let folder = MetadataNode::folder(
+        crate::jobs::JOBS_FOLDER_ID,
+        crate::jobs::JOBS_FOLDER_KEY,
+        None,
+    );
+    let job = crate::jobs::Job {
+        name: "nightly".into(),
+        enabled: true,
+        schedule: "*/5 * * * *".into(),
+        description: String::new(),
+        body: "SELECT 1".into(),
+    };
+    let node = super::job_node(&folder, crate::jobs::JobFlavour::PgCron, job.clone());
+    assert_eq!(node.kind, MetadataNodeKind::Job);
+    assert_eq!(node.annotation.as_deref(), Some("*/5 * * * *"));
+    assert_eq!(
+        super::job_of(&node),
+        Some((crate::jobs::JobFlavour::PgCron, job))
+    );
+}
+
+#[test]
+fn engines_without_a_scheduler_have_no_jobs_folder() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    assert!(s.job_flavours().is_empty());
+    assert!(
+        !s.roots()
+            .unwrap()
+            .iter()
+            .any(|n| n.id == crate::jobs::JOBS_FOLDER_ID)
+    );
+}

@@ -1,0 +1,93 @@
+# Local database servers for trying GoGoSql by hand, one per engine it supports over the network.
+# Started, seeded and removed by scripts/dev-databases.py (podman or docker); the ports are bound to 127.0.0.1 only,
+# so none of these throwaway servers is reachable from the rest of the network.
+name: gogosql-dev
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: gogosql-dev-postgres
+    environment:
+      POSTGRES_DB: shop
+      POSTGRES_USER: gogosql
+      POSTGRES_PASSWORD: GoGoSql2026
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      # Over TCP, so the temporary server the image runs its init scripts on does not count.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U gogosql -d shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+
+  mysql:
+    image: mysql:8.4
+    container_name: gogosql-dev-mysql
+    # With binary logging on, MySQL lets only a SUPER user create functions unless told otherwise;
+    # the sample database creates one as its ordinary owner.
+    command: ["--log-bin-trust-function-creators=1"]
+    environment:
+      MYSQL_DATABASE: shop
+      MYSQL_USER: gogosql
+      MYSQL_PASSWORD: GoGoSql2026
+      MYSQL_ROOT_PASSWORD: GoGoSql2026
+    ports:
+      - "127.0.0.1:3306:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 2s
+      timeout: 3s
+      retries: 90
+
+  mariadb:
+    image: mariadb:11.4
+    container_name: gogosql-dev-mariadb
+    environment:
+      MARIADB_DATABASE: shop
+      MARIADB_USER: gogosql
+      MARIADB_PASSWORD: GoGoSql2026
+      MARIADB_ROOT_PASSWORD: GoGoSql2026
+    ports:
+      - "127.0.0.1:3307:3306"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 2s
+      timeout: 3s
+      retries: 90
+
+  sqlserver:
+    image: mcr.microsoft.com/mssql/server:2022-CU14-ubuntu-22.04
+    container_name: gogosql-dev-sqlserver
+    # There is no ARM build; on Apple silicon the container engine runs this one under emulation.
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: GoGoSql2026
+    ports:
+      - "127.0.0.1:1433:1433"
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          /opt/mssql-tools18/bin/sqlcmd -C -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1" -b -o /dev/null
+          || /opt/mssql-tools/bin/sqlcmd -S localhost -U sa -P "$$MSSQL_SA_PASSWORD" -Q "SELECT 1" -b -o /dev/null
+      interval: 3s
+      timeout: 5s
+      retries: 60
+      start_period: 10s
+
+  oracle:
+    image: gvenzl/oracle-free:23-slim-faststart
+    container_name: gogosql-dev-oracle
+    environment:
+      ORACLE_PASSWORD: GoGoSql2026
+      APP_USER: gogosql
+      APP_USER_PASSWORD: GoGoSql2026
+    ports:
+      - "127.0.0.1:1521:1521"
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s

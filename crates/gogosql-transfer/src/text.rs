@@ -1,0 +1,479 @@
+//! Text rules shared by the formats: how a value is written into a text file, what XML can hold,
+//! how sheets are named.
+
+use chrono::{NaiveDateTime, NaiveTime, Timelike};
+use gogosql_abstractions::{Interval, Value, base64_lite};
+use std::collections::HashSet;
+
+/// The platform's own line break, so the files read naturally on each system.
+pub const NEW_LINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+/// Formats a value for a text file. The invariant spelling is
+/// deliberate: a file whose numbers and dates depend on the machine that produced it cannot be read
+/// back reliably anywhere else. Dates use the round-trip `O` shape, seven fractional digits.
+pub fn format_value(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::UInt(u) => u.to_string(),
+        Value::Float(f) => format_double(*f),
+        Value::Decimal(d) => d.clone(),
+        Value::Text(s) => s.clone(),
+        Value::Bytes(b) => base64_lite::encode(b),
+        Value::Date(d) => d.format("%Y-%m-%d").to_string(),
+        Value::Time(t) => format_time_round_trip(t),
+        Value::DateTime(dt) => format_datetime_round_trip(dt),
+        Value::DateTimeTz(dt) => {
+            format!(
+                "{}{}",
+                format_datetime_round_trip(&dt.naive_local()),
+                dt.format("%:z")
+            )
+        }
+        Value::Uuid(u) => u.to_string(),
+        Value::Interval(iv) => format_interval_text(iv),
+    }
+}
+
+/// `yyyy-MM-ddTHH:mm:ss.fffffff`, the round-trip shape for a date and time of no particular zone.
+pub fn format_datetime_round_trip(value: &NaiveDateTime) -> String {
+    format!(
+        "{}T{}",
+        value.format("%Y-%m-%d"),
+        format_time_round_trip(&value.time())
+    )
+}
+
+/// `HH:mm:ss.fffffff`, the round-trip shape for a time of day.
+pub fn format_time_round_trip(value: &NaiveTime) -> String {
+    let ticks = value.nanosecond() % 1_000_000_000 / 100;
+    format!("{}.{ticks:07}", value.format("%H:%M:%S"))
+}
+
+/// An interval as text: a fixed duration in the constant `[-][d.]hh:mm:ss` format, one with months in
+/// PostgreSQL-style words (`1 year 2 months 3 days 04:05:06`), which [`parse_interval`] reads back.
+pub fn format_interval_text(value: &Interval) -> String {
+    match value.as_duration_micros() {
+        Some(us) => format_time_span(us),
+        None => value.to_words(),
+    }
+}
+
+/// Reads what [`format_interval_text`] writes (and a bare number of days), keeping a day part
+/// apart from the time, so PostgreSQL and DuckDB intervals survive an export and import.
+pub fn parse_interval(text: &str) -> Option<Interval> {
+    Interval::parse(text).or_else(|| parse_time_span(text).map(Interval::from_micros))
+}
+
+/// `[-][d.]hh:mm:ss[.fffffff]`, the constant format of a duration.
+pub fn format_time_span(micros: i64) -> String {
+    let negative = micros < 0;
+    let total = micros.unsigned_abs();
+    let ticks = (total % 1_000_000) * 10;
+    let secs = total / 1_000_000;
+    let (d, h, m, s) = (
+        secs / 86_400,
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60,
+    );
+    let mut out = String::new();
+    if negative {
+        out.push('-');
+    }
+    if d > 0 {
+        out.push_str(&format!("{d}."));
+    }
+    out.push_str(&format!("{h:02}:{m:02}:{s:02}"));
+    if ticks > 0 {
+        out.push_str(&format!(".{ticks:07}"));
+    }
+    out
+}
+
+/// Writes a double as the shortest text that reads back equal, switching to
+/// `E` notation from 1E-05 down and from 1E+15 up.
+pub fn format_double(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 {
+            "Infinity".into()
+        } else {
+            "-Infinity".into()
+        };
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0".into()
+        } else {
+            "0".into()
+        };
+    }
+    // Rust's `{:e}` gives the shortest round-trip digits: "1.2345e-5".
+    let sci = format!("{value:e}");
+    let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    if (-4..15).contains(&exponent) {
+        // Rust's plain formatting is also shortest round-trip and never uses an exponent.
+        return format!("{value}");
+    }
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}E{sign}{:02}", exponent.abs())
+}
+
+/// Removes the characters XML 1.0 cannot represent.
+///
+/// XML 1.0 cannot hold most control characters at all, escaped or not. A single NUL in a text
+/// column used to fail a whole XML or OpenDocument export; such characters are dropped instead,
+/// which is the only thing XML allows.
+pub fn xml_sanitize(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.chars().all(is_xml_char) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(value.chars().filter(|c| is_xml_char(*c)).collect())
+    }
+}
+
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..)
+}
+
+/// Escapes text content with line breaks entitized: a CR is
+/// written as an entity, because written raw the reader's line-ending normalization turns every
+/// `\r\n` in the data into `\n`.
+pub fn xml_escape_text(value: &str, out: &mut String) {
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#xD;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// Escapes an attribute value: quotes, and every line break and tab, which attribute-value
+/// normalization would otherwise turn into spaces.
+pub fn xml_escape_attribute(value: &str, out: &mut String) {
+    for c in value.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#xD;"),
+            '\n' => out.push_str("&#xA;"),
+            '\t' => out.push_str("&#x9;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+/// Characters a spreadsheet refuses in a sheet name.
+const REFUSED_IN_SHEET_NAMES: &str = "[]:*?/\\";
+
+/// Gives a table a sheet name no other sheet of the file has.
+///
+/// Spreadsheets refuse a few characters in a sheet name, and Excel a name longer than 31
+/// characters or differing from another only by case: a workbook breaking those rules does not
+/// open at all. Two tables called the same in different schemas get a number. `taken` holds the
+/// names already given, lower-cased; `max_length` of zero means no limit.
+pub fn unique_sheet_name(name: &str, taken: &mut HashSet<String>, max_length: usize) -> String {
+    let replaced: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || REFUSED_IN_SHEET_NAMES.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let mut cleaned = replaced.trim().trim_matches('\'').to_string();
+    if cleaned.is_empty() {
+        cleaned = "Sheet".into();
+    }
+
+    let mut candidate = cut(&cleaned, max_length);
+    let mut suffix = 2;
+    while !taken.insert(candidate.to_lowercase()) {
+        let tail = format!(" ({suffix})");
+        let room = if max_length > 0 {
+            max_length.saturating_sub(tail.chars().count())
+        } else {
+            0
+        };
+        candidate = cut(&cleaned, room) + &tail;
+        suffix += 1;
+    }
+    candidate
+}
+
+fn cut(text: &str, max_length: usize) -> String {
+    if max_length > 0 && text.chars().count() > max_length {
+        text.chars()
+            .take(max_length)
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Turns a column name into a legal XML element name.
+pub fn to_element_name(name: &str) -> String {
+    if name.is_empty() {
+        return "column".into();
+    }
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // An XML name may not start with a digit, a dot or a hyphen.
+    let first = out.chars().next().unwrap_or('_');
+    if !first.is_alphabetic() && first != '_' {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Reads a decimal number in the invariant culture (`NumberStyles.Float`: optional sign, digits,
+/// optional fraction, optional exponent, surrounding spaces) and returns its plain spelling, or
+/// `None` when it is not one or does not fit a 96-bit decimal (28 to 29 significant digits).
+pub fn parse_decimal(text: &str) -> Option<String> {
+    let t = text.trim();
+    let (negative, body) = match t.as_bytes().first()? {
+        b'-' => (true, &t[1..]),
+        b'+' => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(i) => (&body[..i], body[i + 1..].parse::<i32>().ok()?),
+        None => (body, 0),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (mantissa, ""),
+    };
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    if !whole.bytes().all(|b| b.is_ascii_digit()) || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Shift the decimal point by the exponent over the digit string.
+    let digits: String = format!("{whole}{fraction}");
+    let mut point = whole.len() as i64 + i64::from(exponent);
+    // Bound the shift before padding with zeros: a huge exponent must not allocate gigabytes.
+    // Out of range it can only be zero (all digits zero) or not fit a decimal.
+    let limit = digits.len() as i64 + 30;
+    if point > limit || point < -30 {
+        if digits.bytes().all(|b| b == b'0') {
+            point = point.clamp(0, digits.len() as i64);
+        } else {
+            return None;
+        }
+    }
+    let mut digits = digits;
+    if point < 0 {
+        digits = "0".repeat((-point) as usize) + &digits;
+        point = 0;
+    }
+    let point = point as usize;
+    if point > digits.len() {
+        digits.push_str(&"0".repeat(point - digits.len()));
+    }
+    let (int_part, frac_part) = digits.split_at(point);
+    let int_part = int_part.trim_start_matches('0');
+    let int_part = if int_part.is_empty() { "0" } else { int_part };
+    // A decimal holds at most 28 fractional digits and 29 significant ones.
+    let significant = format!("{int_part}{frac_part}")
+        .trim_start_matches('0')
+        .len();
+    if frac_part.len() > 28 || significant > 29 || int_part.len() > 29 {
+        return None;
+    }
+    let mut out = String::new();
+    if negative && (int_part != "0" || frac_part.bytes().any(|b| b != b'0')) {
+        out.push('-');
+    }
+    out.push_str(int_part);
+    if !frac_part.is_empty() {
+        out.push('.');
+        out.push_str(frac_part);
+    }
+    Some(out)
+}
+
+/// The number of digits after the decimal point of a decimal's spelling.
+pub fn decimal_scale(text: &str) -> usize {
+    text.split_once('.').map(|(_, f)| f.len()).unwrap_or(0)
+}
+
+/// Reads a signed 64-bit integer, surrounding spaces and a sign allowed.
+pub fn parse_long(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let t = t.strip_prefix('+').unwrap_or(t);
+    t.parse::<i64>().ok()
+}
+
+/// Reads a duration in its constant shape `[-][d.]hh:mm[:ss[.fffffff]]` into microseconds.
+pub fn parse_time_span(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let (days, clock) = match t.split_once(':') {
+        Some((first, _)) if first.contains('.') => {
+            let (d, rest) = t.split_once('.')?;
+            (d.parse::<i64>().ok()?, rest)
+        }
+        Some(_) => (0, t),
+        None => {
+            // A bare number is a number of days.
+            return t
+                .parse::<i64>()
+                .ok()?
+                .checked_mul(86_400_000_000)
+                .map(|d| if negative { -d } else { d });
+        }
+    };
+    let parts: Vec<&str> = clock.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 {
+        return None;
+    }
+    let h: i64 = parts[0].parse().ok()?;
+    let m: i64 = parts[1].parse().ok()?;
+    let (s, frac) = match parts.get(2) {
+        Some(sec) => match sec.split_once('.') {
+            Some((s, f)) => (s.parse::<i64>().ok()?, f),
+            None => (sec.parse::<i64>().ok()?, ""),
+        },
+        None => (0, ""),
+    };
+    if h > 23 || m > 59 || s > 59 || frac.len() > 7 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let micros_frac = if frac.is_empty() {
+        0
+    } else {
+        format!("{frac:0<7}")[..6].parse::<i64>().ok()?
+    };
+    let total = days
+        .checked_mul(24)?
+        .checked_add(h)?
+        .checked_mul(60)?
+        .checked_add(m)?
+        .checked_mul(60)?
+        .checked_add(s)?
+        .checked_mul(1_000_000)?
+        .checked_add(micros_frac)?;
+    Some(if negative { -total } else { total })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn huge_exponents_and_spans_do_not_blow_up() {
+        assert_eq!(parse_decimal("1e2147483647"), None);
+        assert_eq!(parse_decimal("1e-2147483648"), None);
+        assert_eq!(parse_decimal("0e999999999"), Some("0".into()));
+        assert_eq!(parse_decimal("1.5e2"), Some("150".into()));
+        assert_eq!(parse_time_span("9223372036854775807"), None);
+        assert_eq!(parse_time_span("99999999999999.23:59:59"), None);
+        assert_eq!(parse_time_span("1.00:00:01"), Some(86_401_000_000));
+    }
+
+    #[test]
+    fn doubles_are_written_in_their_shortest_round_trip_form() {
+        assert_eq!(format_double(12.5), "12.5");
+        assert_eq!(format_double(1.0), "1");
+        assert_eq!(format_double(1e21), "1E+21");
+        assert_eq!(format_double(1e15), "1E+15");
+        assert_eq!(format_double(123456789012345.0), "123456789012345");
+        assert_eq!(format_double(0.0001), "0.0001");
+        assert_eq!(format_double(0.00001), "1E-05");
+        assert_eq!(format_double(f64::NAN), "NaN");
+    }
+
+    #[test]
+    fn decimals_parse_in_the_invariant_culture() {
+        assert_eq!(parse_decimal("1.50").as_deref(), Some("1.50"));
+        assert_eq!(parse_decimal("1e3").as_deref(), Some("1000"));
+        assert_eq!(parse_decimal("-0.25").as_deref(), Some("-0.25"));
+        assert_eq!(parse_decimal("1.5e-2").as_deref(), Some("0.015"));
+        assert_eq!(parse_decimal("1,5"), None);
+        assert_eq!(parse_decimal("abc"), None);
+        assert_eq!(parse_decimal("."), None);
+    }
+
+    #[test]
+    fn intervals_with_months_round_trip_as_text() {
+        for iv in [
+            Interval::new(14, -3, 5_000_001),
+            Interval::new(0, 2, 3_600_000_000),
+            Interval::new(-1, 0, 0),
+            Interval::from_micros(-90_000_000),
+        ] {
+            assert_eq!(parse_interval(&format_interval_text(&iv)), Some(iv));
+        }
+        assert_eq!(
+            parse_interval("3"),
+            Some(Interval::from_micros(3 * 86_400_000_000))
+        );
+    }
+
+    #[test]
+    fn time_spans_round_trip() {
+        for micros in [0, 1, 3_600_000_000, -86_400_000_001, 90_061_500_000] {
+            assert_eq!(parse_time_span(&format_time_span(micros)), Some(micros));
+        }
+    }
+
+    #[test]
+    fn xml_drops_what_it_cannot_hold() {
+        assert_eq!(xml_sanitize("ab\0c"), "abc");
+        assert_eq!(xml_sanitize("a\tb\r\n"), "a\tb\r\n");
+        assert_eq!(xml_sanitize("emoji \u{1F600}"), "emoji \u{1F600}");
+    }
+
+    #[test]
+    fn element_names_are_legal() {
+        assert_eq!(to_element_name("order total"), "order_total");
+        assert_eq!(to_element_name("2024"), "_2024");
+        assert_eq!(to_element_name(""), "column");
+        assert_eq!(to_element_name("name"), "name");
+    }
+
+    #[test]
+    fn sheet_names_are_valid_and_unique() {
+        let mut taken = HashSet::new();
+        assert_eq!(unique_sheet_name("a/b", &mut taken, 31), "a_b");
+        assert_eq!(unique_sheet_name("A/B", &mut taken, 31), "A_B (2)");
+        assert_eq!(unique_sheet_name("'quoted'", &mut taken, 31), "quoted");
+        assert_eq!(unique_sheet_name("   ", &mut taken, 31), "Sheet");
+        let long = "x".repeat(40);
+        let first = unique_sheet_name(&long, &mut taken, 31);
+        assert_eq!(first.len(), 31);
+        let second = unique_sheet_name(&long, &mut taken, 31);
+        assert_eq!(second, format!("{} (2)", "x".repeat(27)));
+        assert_eq!(second.len(), 31);
+        // Without a limit nothing is cut.
+        let mut open = HashSet::new();
+        assert_eq!(unique_sheet_name(&long, &mut open, 0), long);
+    }
+}
