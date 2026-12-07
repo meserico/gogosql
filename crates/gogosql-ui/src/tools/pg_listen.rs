@@ -141,10 +141,13 @@ impl PgListenTool {
             ui.label(RichText::new(t("PgListen_Closed")).color(p.danger));
         }
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.channel)
-                    .hint_text(t("PgListen_Channel"))
-                    .desired_width(160.0),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.channel)
+                        .hint_text(t("PgListen_Channel"))
+                        .desired_width(160.0),
+                ),
+                &t("PgListen_Channel"),
             );
             let name = self.channel.trim().to_string();
             if widgets::button_enabled(
@@ -157,10 +160,13 @@ impl PgListenTool {
             {
                 listener.listen(&name);
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.payload)
-                    .hint_text(t("PgListen_Payload"))
-                    .desired_width(160.0),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.payload)
+                        .hint_text(t("PgListen_Payload"))
+                        .desired_width(160.0),
+                ),
+                &t("PgListen_Payload"),
             );
             if widgets::button_enabled(
                 ui,
@@ -189,10 +195,13 @@ impl PgListenTool {
             }
         });
         ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(t("PgListen_Filter"))
-                    .desired_width(200.0),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text(t("PgListen_Filter"))
+                        .desired_width(200.0),
+                ),
+                &t("PgListen_Filter"),
             );
             let needle = self.filter.to_lowercase();
             let shown: Vec<&PgNotification> = notifications

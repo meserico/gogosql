@@ -2,6 +2,7 @@
 //! query builder. It is the inverse of [`crate::query_writer`] for what the builder can express:
 //! anything else is reported as a fragment that was not loaded, never guessed at.
 
+use crate::lex::unquote_identifier as unquote;
 use crate::query_writer::normalize_number;
 use crate::tokenizer::{TokenKind, tokenize};
 use gogosql_abstractions::{
@@ -50,25 +51,6 @@ fn join_text(tokens: &[Tok]) -> String {
     out
 }
 
-fn unquote(text: &str) -> String {
-    let bytes = text.as_bytes();
-    if text.len() >= 2 {
-        let (first, last) = (bytes[0], bytes[text.len() - 1]);
-        if (first == b'"' && last == b'"')
-            || (first == b'`' && last == b'`')
-            || (first == b'[' && last == b']')
-        {
-            let inner = &text[1..text.len() - 1];
-            return match first {
-                b'"' => inner.replace("\"\"", "\""),
-                b'`' => inner.replace("``", "`"),
-                _ => inner.replace("]]", "]"),
-            };
-        }
-    }
-    text.to_string()
-}
-
 fn unquote_literal(text: &str) -> Option<String> {
     let start = text.find('\'')?;
     let prefix = &text[..start];
@@ -114,7 +96,7 @@ fn read_name(tokens: &[Tok]) -> Option<(Vec<String>, usize)> {
                     parts.push(piece.to_string());
                 }
             }
-            TokenKind::QuotedIdentifier => parts.push(unquote(&t.text)),
+            TokenKind::QuotedIdentifier => parts.push(unquote(&t.text).into_owned()),
             TokenKind::Punctuation if t.text == "*" => parts.push("*".to_string()),
             _ => return None,
         }
@@ -359,7 +341,7 @@ impl Reader {
             && (t.kind == TokenKind::QuotedIdentifier
                 || (t.kind == TokenKind::Word && !is_reserved(&t.text)))
         {
-            alias = unquote(&t.text);
+            alias = unquote(&t.text).into_owned();
             used += 1;
         }
         Some((
@@ -832,7 +814,7 @@ impl Reader {
             };
             // A sort by an output alias or by position maps back to its projection.
             let by_projection = if body.len() == 1 {
-                let name = unquote(&body[0].text);
+                let name = unquote(&body[0].text).into_owned();
                 body[0]
                     .text
                     .parse::<usize>()
@@ -904,7 +886,10 @@ fn read_value(tokens: &[Tok]) -> Option<(String, QueryValueKind)> {
 fn split_output_alias(item: &[Tok]) -> (&[Tok], Option<String>) {
     let n = item.len();
     if n >= 3 && item[n - 2].is("AS") {
-        return (&item[..n - 2], Some(unquote(&item[n - 1].text)));
+        return (
+            &item[..n - 2],
+            Some(unquote(&item[n - 1].text).into_owned()),
+        );
     }
     if n >= 2 {
         let last = &item[n - 1];
@@ -914,7 +899,7 @@ fn split_output_alias(item: &[Tok]) -> (&[Tok], Option<String>) {
                 && !is_reserved(&last.text)
                 && !last.text.contains('.'));
         if is_name && !before.punct(".") && !before.text.ends_with('.') {
-            return (&item[..n - 1], Some(unquote(&last.text)));
+            return (&item[..n - 1], Some(unquote(&last.text).into_owned()));
         }
     }
     (item, None)

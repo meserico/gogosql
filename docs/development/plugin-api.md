@@ -129,7 +129,8 @@ A plugin cannot draw: it describes a dialog and GoGoSql draws it with its own wi
 (`text` and `choice` as strings, `checkbox` as booleans). Buttons call back into the plugin this way:
 it acts on the answer (queries, computes) and calls `ui_show` again with new content, a table of
 results for instance, until a button means "done". Closing the window answers `-2`. A dialog without
-buttons gets an OK button; tables show at most 1 000 rows; a description is at most 1 MiB.
+buttons gets an OK button (id `ok`, with an empty label the application shows as its own
+localized "OK"; any button with an empty label shows its id); tables show at most 1 000 rows; a description is at most 1 MiB.
 
 ### Placement: modal window or docked panel
 
@@ -159,11 +160,14 @@ for either.
 
 ## Run limits
 
-Every run gets a fresh instance (no state survives between runs) on a background thread:
+Every run gets a fresh instance (no state survives between runs) on a background thread. The
+compiled module is kept (the last 8 modules, recognised by their bytes), so a run or an export
+compiles it once:
 
 - **fuel**: 2 000 000 000 units (about one per instruction); an endless loop stops with an error,
 - **time**: 10 s of wall-clock time, checked at every host call and at the end,
-- **memory**: 64 MiB of linear memory,
+- **memory**: 64 MiB of linear memory, one memory, at most 4 tables of at most 100 000
+  entries each (a table is allocated whole when the module starts),
 - **output**: 32 MiB of inserted text and export output **per call**.
 
 In a streaming export each call (begin, every batch, end) gets the full fuel, time and output

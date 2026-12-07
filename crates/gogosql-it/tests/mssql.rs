@@ -80,6 +80,42 @@ fn cursor_load_more() {
     );
 }
 
+/// A timed-out command drops the wire; the reconnect lands in the database chosen with USE, not
+/// the login's, and the next command says the session settings were reset.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn cursor_reconnect_keeps_database() {
+    session().close();
+    let s = open(provider(), &parameters("master"));
+    let none = gogosql_abstractions::CancellationToken::none();
+    let quick = gogosql_data::CommandOptions::default();
+    let result = s.with_connection(|c| {
+        c.run("USE it", &[], &quick, &none)?;
+        let slow = gogosql_data::CommandOptions {
+            timeout_seconds: 1,
+            ..Default::default()
+        };
+        let timed_out = c.run("WAITFOR DELAY '00:00:10'", &[], &slow, &none);
+        assert!(timed_out.is_err(), "the timeout did not fire");
+        c.run("SELECT DB_NAME()", &[], &quick, &none)
+    });
+    let (results, messages) = result.expect("query after the timeout");
+    let Some(gogosql_data::DriverResult::Rows { rows, .. }) = results.first() else {
+        panic!("no rows: {results:?}");
+    };
+    assert_eq!(rows[0][0].to_invariant_string().as_deref(), Some("it"));
+    assert!(
+        messages.iter().any(|m| m.contains("session settings")),
+        "{messages:?}"
+    );
+}
+
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn explain_plan_within_stop() {
+    scenario_explain(&session(), "SELECT 1");
+}
+
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
 fn connect_and_query() {
@@ -147,6 +183,38 @@ fn data_editor_apply() {
         &t,
         10,
     );
+}
+
+/// A result read from another database (`other.dbo.t`) is written back there: the engine names
+/// the catalogue, and a same-named table of the current database is never touched.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn grid_edit_in_another_database() {
+    use gogosql_abstractions::{RowChange, RowChangeKind, Value};
+    let s = session();
+    exec_raw(&s, "IF DB_ID('it_other') IS NULL CREATE DATABASE it_other");
+    for db in ["it", "it_other"] {
+        exec_raw(&s, &format!("DROP TABLE IF EXISTS {db}.dbo.xdb"));
+        exec_raw(
+            &s,
+            &format!("CREATE TABLE {db}.dbo.xdb (id int PRIMARY KEY, name nvarchar(20))"),
+        );
+        exec_raw(&s, &format!("INSERT INTO {db}.dbo.xdb VALUES (1, N'{db}')"));
+    }
+    let rs = result_set(&s, "SELECT id, name FROM it_other.dbo.xdb");
+    assert!(rs.identity.is_editable(), "{:?}", rs.identity);
+    assert_eq!(rs.identity.catalog_name.as_deref(), Some("it_other"));
+    let change = RowChange {
+        kind: RowChangeKind::Update,
+        original_values: Some(rs.rows.rows[0].clone()),
+        changed_values: std::collections::BTreeMap::from([(1, Value::Text("edited".into()))]),
+        original_is_complete: true,
+    };
+    gogosql_data::writer::apply(&s, &rs, &[change]).expect("apply");
+    let other = rows(&s, "SELECT name FROM it_other.dbo.xdb WHERE id = 1");
+    let local = rows(&s, "SELECT name FROM it.dbo.xdb WHERE id = 1");
+    assert_eq!(other[0][0].as_deref(), Some("edited"));
+    assert_eq!(local[0][0].as_deref(), Some("it"));
 }
 
 #[test]

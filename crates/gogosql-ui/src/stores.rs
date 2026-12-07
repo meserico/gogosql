@@ -56,6 +56,22 @@ impl HistoryItem {
     }
 }
 
+/// A shareable handle on the query history that searches it off the UI thread.
+#[derive(Clone)]
+pub struct HistorySearch(Arc<gogosql_persistence::QueryHistoryStore>);
+
+impl HistorySearch {
+    /// The newest entries whose text, connection or error contains `filter`, at most `limit`.
+    pub fn run(&self, filter: &str, limit: usize) -> GgsResult<Vec<HistoryItem>> {
+        Ok(self
+            .0
+            .search(filter, limit)?
+            .into_iter()
+            .map(HistoryItem::from_entry)
+            .collect())
+    }
+}
+
 /// The application's stores.
 pub struct Stores {
     persistence: Persistence,
@@ -63,13 +79,58 @@ pub struct Stores {
     pub work: Arc<gogosql_persistence::WorkSessionStore>,
     pub bookmarks: Arc<gogosql_persistence::BookmarkStore>,
     pub local_history: Arc<gogosql_persistence::LocalHistoryStore>,
-    /// History entries go to disk on one background thread, in order, off the UI thread.
-    history_writer:
-        std::sync::Mutex<Option<std::sync::mpsc::Sender<gogosql_persistence::QueryHistoryEntry>>>,
-    /// How many entries the writer has written; views re-read the history when it moves.
+    /// History entries, history clears, local-history revisions and work sessions go to disk
+    /// on one background thread, in the order they were sent, off the UI thread.
+    writer: std::sync::Mutex<Option<std::sync::mpsc::Sender<StoreWrite>>>,
+    /// How many history changes the writer has made; views re-read the history when it moves.
     history_written: Arc<std::sync::atomic::AtomicU64>,
-    /// The writer thread, joined at shutdown so no entry is lost.
-    history_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The writer thread, joined at shutdown so no write is lost.
+    writer_thread: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// **Command** (GoF): one write for the background writer. Sent through a single channel, so a
+/// clear can never be overtaken by entries queued before it.
+enum StoreWrite {
+    History(QueryHistoryEntry),
+    ClearHistory,
+    DeleteHistory(uuid::Uuid),
+    LocalHistory {
+        path: std::path::PathBuf,
+        text: String,
+    },
+    WorkSessions(Box<gogosql_persistence::WorkSessions>),
+}
+
+/// The stores the writer thread writes to.
+struct WriterTargets {
+    queries: Arc<gogosql_persistence::QueryHistoryStore>,
+    local_history: Arc<gogosql_persistence::LocalHistoryStore>,
+    work: Arc<gogosql_persistence::WorkSessionStore>,
+    history_written: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl WriterTargets {
+    fn apply(&self, write: StoreWrite) {
+        let (result, what, history) = match write {
+            StoreWrite::History(entry) => (self.queries.add(entry), "query history", true),
+            StoreWrite::ClearHistory => (self.queries.clear(), "query history", true),
+            StoreWrite::DeleteHistory(id) => (self.queries.delete(id), "query history", true),
+            StoreWrite::LocalHistory { path, text } => {
+                (self.local_history.add(&path, &text), "local history", false)
+            }
+            StoreWrite::WorkSessions(sessions) => {
+                (self.work.save(&sessions), "work sessions", false)
+            }
+        };
+        if let Err(error) = result {
+            // Background bookkeeping: worth a log line, not an interruption.
+            tracing::warn!(target: "gogosql_ui", "The {what} could not be written: {error}");
+        }
+        if history {
+            self.history_written
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl Stores {
@@ -110,9 +171,9 @@ impl Stores {
             bookmarks: Arc::new(gogosql_persistence::BookmarkStore::new(&scratch)),
             local_history: Arc::new(gogosql_persistence::LocalHistoryStore::new(&scratch)),
             persistence,
-            history_writer: std::sync::Mutex::new(None),
+            writer: std::sync::Mutex::new(None),
             history_written: Arc::default(),
-            history_thread: std::sync::Mutex::new(None),
+            writer_thread: std::sync::Mutex::new(None),
         }
     }
 
@@ -122,45 +183,74 @@ impl Stores {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    fn history_sender(
-        &self,
-    ) -> Option<std::sync::mpsc::Sender<gogosql_persistence::QueryHistoryEntry>> {
-        let mut writer = self.history_writer.lock().ok()?;
-        if writer.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<gogosql_persistence::QueryHistoryEntry>();
-            let store = self.persistence.queries.clone();
-            let written = self.history_written.clone();
-            let handle = std::thread::Builder::new()
-                .name("gogosql-history".into())
-                .spawn(move || {
-                    for entry in rx {
-                        if let Err(error) = store.add(entry) {
-                            tracing::warn!(target: "gogosql_ui", "The query history could not be written: {error}");
-                        }
-                        written.fetch_add(1, std::sync::atomic::Ordering::Release);
-                    }
-                })
-                .ok()?;
-            if let Ok(mut thread) = self.history_thread.lock() {
-                *thread = Some(handle);
-            }
-            *writer = Some(tx);
+    fn targets(&self) -> WriterTargets {
+        WriterTargets {
+            queries: self.persistence.queries.clone(),
+            local_history: self.local_history.clone(),
+            work: self.work.clone(),
+            history_written: self.history_written.clone(),
         }
-        writer.clone()
     }
 
-    /// Called once at shutdown: lets the writer finish the queued entries, then writes any
-    /// deferred history to disk.
-    pub fn shutdown(&self) {
-        if let Ok(mut writer) = self.history_writer.lock() {
+    /// Hands a write to the background writer (started on first use); written here when no
+    /// writer thread can run, rather than lost.
+    fn write(&self, write: StoreWrite) {
+        let sender = self.writer.lock().ok().and_then(|mut writer| {
+            if writer.is_none() {
+                let (tx, rx) = std::sync::mpsc::channel::<StoreWrite>();
+                let targets = self.targets();
+                let handle = std::thread::Builder::new()
+                    .name("gogosql-store-writer".into())
+                    .spawn(move || {
+                        for write in rx {
+                            targets.apply(write);
+                        }
+                    })
+                    .ok()?;
+                if let Ok(mut thread) = self.writer_thread.lock() {
+                    *thread = Some(handle);
+                }
+                *writer = Some(tx);
+            }
+            writer.clone()
+        });
+        let write = match sender {
+            Some(sender) => match sender.send(write) {
+                Ok(()) => return,
+                Err(std::sync::mpsc::SendError(write)) => write,
+            },
+            None => write,
+        };
+        self.targets().apply(write);
+    }
+
+    /// Waits until every queued write is on disk (the writer starts again on the next write).
+    pub fn flush_writes(&self) {
+        if let Ok(mut writer) = self.writer.lock() {
             writer.take();
         }
-        if let Some(handle) = self.history_thread.lock().ok().and_then(|mut t| t.take()) {
+        if let Some(handle) = self.writer_thread.lock().ok().and_then(|mut t| t.take()) {
             let _ = handle.join();
         }
+    }
+
+    /// Called once at shutdown: lets the writer finish the queued writes, then writes any
+    /// deferred history to disk.
+    pub fn shutdown(&self) {
+        self.flush_writes();
         if let Err(error) = self.persistence.queries.flush() {
             tracing::warn!(target: "gogosql_ui", "The query history could not be written: {error}");
         }
+    }
+
+    /// Records a revision of a script in its local history, in the background.
+    pub fn add_local_history(&self, path: std::path::PathBuf, text: String) {
+        self.write(StoreWrite::LocalHistory { path, text });
+    }
+
+    /// Writes the work sessions in the background (after any write queued before).
+    pub fn save_work_sessions(&self, sessions: gogosql_persistence::WorkSessions) {
+        self.write(StoreWrite::WorkSessions(Box::new(sessions)));
     }
 
     /// The settings in force, without a reporter (headless modes).
@@ -213,42 +303,24 @@ impl Stores {
         {
             return;
         }
-        let entry = item.to_entry();
-        let entry = match self.history_sender() {
-            Some(sender) => match sender.send(entry) {
-                Ok(()) => return,
-                Err(std::sync::mpsc::SendError(entry)) => entry,
-            },
-            None => entry,
-        };
-        // No writer thread: written here rather than lost.
-        if let Err(error) = self.persistence.queries.add(entry) {
-            // History is a convenience: losing one entry is worth a log line, not an interruption.
-            tracing::warn!(target: "gogosql_ui", "The query history could not be written: {error}");
-        }
+        self.write(StoreWrite::History(item.to_entry()));
     }
 
-    /// The newest entries whose text, connection or error contains `filter`, at most `limit`.
-    pub fn search_history(&self, filter: &str, limit: usize) -> Vec<HistoryItem> {
-        match self.persistence.queries.search(filter) {
-            Ok(entries) => entries
-                .into_iter()
-                .take(limit)
-                .map(HistoryItem::from_entry)
-                .collect(),
-            Err(error) => {
-                tracing::warn!(target: "gogosql_ui", "The query history could not be read: {error}");
-                Vec::new()
-            }
-        }
+    /// A handle that searches the query history, for a background task.
+    pub fn history_search(&self) -> HistorySearch {
+        HistorySearch(self.persistence.queries.clone())
     }
 
-    pub fn delete_history(&self, id: uuid::Uuid) -> GgsResult<()> {
-        self.persistence.queries.delete(id)
+    /// Deletes one history entry through the background writer, in order with the runs queued
+    /// before it; views re-read the history when [`Self::history_written`] moves.
+    pub fn delete_history(&self, id: uuid::Uuid) {
+        self.write(StoreWrite::DeleteHistory(id));
     }
 
-    pub fn clear_history(&self) -> GgsResult<()> {
-        self.persistence.queries.clear()
+    /// Empties the query history through the background writer, after every entry queued
+    /// before it, so a statement just run cannot reappear after the clear.
+    pub fn clear_history(&self) {
+        self.write(StoreWrite::ClearHistory);
     }
 
     /// The export history store (re-run from the Export history dialog).

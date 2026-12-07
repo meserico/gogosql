@@ -172,15 +172,24 @@ impl Overlay for TemplatesOverlay {
                         .spacing([8.0, 6.0])
                         .show(ui, |ui| {
                             ui.label(t("Templates_Name"));
-                            ui.text_edit_singleline(&mut template.name);
+                            crate::widgets::name_field(
+                                ui.text_edit_singleline(&mut template.name),
+                                &t("Templates_Name"),
+                            );
                             ui.end_row();
                             ui.label(t("Templates_Trigger"));
-                            ui.text_edit_singleline(&mut template.trigger);
+                            crate::widgets::name_field(
+                                ui.text_edit_singleline(&mut template.trigger),
+                                &t("Templates_Trigger"),
+                            );
                             ui.end_row();
                             ui.label(t("Templates_Shortcut"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut template.shortcut)
-                                    .hint_text("Ctrl+Alt+1"),
+                            crate::widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut template.shortcut)
+                                        .hint_text("Ctrl+Alt+1"),
+                                ),
+                                &t("Templates_Shortcut"),
                             );
                             ui.end_row();
                         });
@@ -190,11 +199,14 @@ impl Overlay for TemplatesOverlay {
                         widgets::field_error(ui, t("Templates_BadShortcut"));
                     }
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::TextEdit::multiline(&mut template.body)
-                            .code_editor()
-                            .desired_rows(12)
-                            .desired_width(f32::INFINITY),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(&mut template.body)
+                                .code_editor()
+                                .desired_rows(12)
+                                .desired_width(f32::INFINITY),
+                        ),
+                        &t("A11y_SqlText"),
                     );
                     let preview = expand(&template.body, "<selection>");
                     ui.label(
@@ -203,11 +215,14 @@ impl Overlay for TemplatesOverlay {
                             .size(12.0),
                     );
                     let mut shown: &str = &preview.text;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut shown)
-                            .code_editor()
-                            .desired_rows(4)
-                            .desired_width(f32::INFINITY),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(&mut shown)
+                                .code_editor()
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        ),
+                        &t("A11y_Preview"),
                     );
                 } else {
                     widgets::placeholder(ui, t("Templates_None"));

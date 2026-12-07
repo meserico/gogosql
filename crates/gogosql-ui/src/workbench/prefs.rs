@@ -271,7 +271,10 @@ impl Overlay for RunOptionsOverlay {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(t("RunOptions_CommitEvery"));
-            ui.add(egui::DragValue::new(&mut prefs.commit_every).range(0..=100_000));
+            crate::widgets::name_field(
+                ui.add(egui::DragValue::new(&mut prefs.commit_every).range(0..=100_000)),
+                &t("RunOptions_CommitEvery"),
+            );
         });
         ui.label(
             RichText::new(t("RunOptions_CommitEveryTip"))
@@ -349,7 +352,10 @@ impl Overlay for FormatterOverlay {
         });
         ui.horizontal(|ui| {
             ui.label(t("Formatter_Indent"));
-            ui.add(egui::DragValue::new(&mut self.prefs.indent).range(1..=12));
+            crate::widgets::name_field(
+                ui.add(egui::DragValue::new(&mut self.prefs.indent).range(1..=12)),
+                &t("Formatter_Indent"),
+            );
         });
         ui.horizontal(|ui| {
             ui.label(t("Formatter_Commas"));
@@ -378,11 +384,14 @@ impl Overlay for FormatterOverlay {
                 .id_salt("fmt_before")
                 .max_height(300.0)
                 .show(&mut cols[0], |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.sample)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(14),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.sample)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(14),
+                        ),
+                        &t("A11y_SqlText"),
                     );
                 });
             cols[1].label(RichText::new(t("Formatter_After")).color(p.muted));
@@ -391,11 +400,14 @@ impl Overlay for FormatterOverlay {
                 .id_salt("fmt_after")
                 .max_height(300.0)
                 .show(&mut cols[1], |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut shown)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(14),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(&mut shown)
+                                .code_editor()
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(14),
+                        ),
+                        &t("A11y_Preview"),
                     );
                 });
         });

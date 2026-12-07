@@ -28,5 +28,5 @@ pub mod view_statement;
 mod test_support;
 
 pub use ddl::{AlterPhase, AnsiDdlGenerator, DdlGenerator};
-pub use dialect::{Dialect, format_time_of_day};
+pub use dialect::{Dialect, format_time_of_day, standard_literal, unicode_literal};
 pub use tokenizer::{Token, TokenKind};

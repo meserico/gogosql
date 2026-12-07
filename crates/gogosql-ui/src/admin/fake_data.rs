@@ -12,12 +12,13 @@ use crate::theme;
 use crate::widgets::AccentButton;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnDefinition, GgsError, MetadataNode,
-    TableDefinition, Value,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, CancellationToken, ColumnDefinition,
+    ForeignKeyDefinition, GgsError, GgsResult, MetadataNode, TableDefinition, Value,
 };
 use gogosql_data::Session;
+use gogosql_data::driver::{CommandOptions, DriverResult};
+use gogosql_sql::Dialect;
 use gogosql_transfer::db_copy::{TypeFamily, family_of};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 const FIRST: &[&str] = &[
@@ -198,15 +199,65 @@ fn value_for(column: &ColumnDefinition, row: usize, rng: &mut Rng) -> Value {
     }
 }
 
-/// The INSERT statements for `count` rows. `fk_values` holds, per column, the values its
-/// referenced table holds.
+/// The most parent keys read for one foreign key: enough variety, bounded memory.
+const PARENT_KEYS: usize = 5000;
+
+/// The key tuples a foreign key may point at: one `SELECT DISTINCT` over all of its referenced
+/// columns, so a composite key always gets a pair (or triple) the parent table really holds.
+/// The read stops after [`PARENT_KEYS`] rows on the driver side.
+fn parent_tuples(session: &Session, fk: &ForeignKeyDefinition) -> GgsResult<ParentKeys> {
+    let d = session.dialect();
+    let columns = fk
+        .referenced_columns
+        .iter()
+        .map(|c| d.quote_identifier(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!(
+        "SELECT DISTINCT {columns} FROM {}",
+        d.qualified_name(fk.referenced_schema.as_deref(), &fk.referenced_table)
+    );
+    let options = CommandOptions {
+        max_rows: PARENT_KEYS,
+        ..CommandOptions::default()
+    };
+    let results = session.with_connection(|c| {
+        c.run(&sql, &[], &options, &CancellationToken::none())
+            .map(|(r, _)| r)
+    })?;
+    let tuples = results
+        .into_iter()
+        .find_map(|r| match r {
+            DriverResult::Rows { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .unwrap_or_default()
+        .into_iter()
+        .take(PARENT_KEYS)
+        .filter(|r| r.len() == fk.columns.len())
+        .collect();
+    Ok(ParentKeys {
+        columns: fk.columns.clone(),
+        tuples,
+    })
+}
+
+/// The rows of a parent table one foreign key can reference.
+struct ParentKeys {
+    /// The child columns, in the order of each tuple.
+    columns: Vec<String>,
+    tuples: Vec<Vec<Value>>,
+}
+
+/// The INSERT statements for `count` rows. Each foreign key in `parents` fills all of its
+/// columns from one tuple its referenced table holds.
 fn generate(
-    session: &Session,
+    dialect: &dyn Dialect,
     def: &TableDefinition,
     count: usize,
-    fk_values: &HashMap<String, Vec<Value>>,
+    parents: &[ParentKeys],
 ) -> Vec<String> {
-    let d = session.dialect();
+    let d = dialect;
     let mut rng = Rng::new();
     let cols: Vec<&ColumnDefinition> = def
         .columns
@@ -219,17 +270,32 @@ fn generate(
         .map(|c| d.quote_identifier(&c.name))
         .collect::<Vec<_>>()
         .join(", ");
+    // Per column: which foreign key (index into `parents`) and which place in its tuple.
+    let sources: Vec<Option<(usize, usize)>> = cols
+        .iter()
+        .map(|c| {
+            parents.iter().enumerate().find_map(|(k, p)| {
+                (!p.tuples.is_empty())
+                    .then(|| p.columns.iter().position(|n| *n == c.name).map(|i| (k, i)))
+                    .flatten()
+            })
+        })
+        .collect();
+    let mut picked = vec![0usize; parents.len()];
     (0..count)
         .map(|row| {
+            for (k, p) in parents.iter().enumerate() {
+                if !p.tuples.is_empty() {
+                    picked[k] = rng.below(p.tuples.len() as u64) as usize;
+                }
+            }
             let values = cols
                 .iter()
-                .map(|c| {
-                    let v = match fk_values.get(&c.name) {
-                        Some(vals) if !vals.is_empty() => rng.pick(vals).clone(),
-                        _ if c.is_nullable && rng.below(20) == 0 => Value::Null,
-                        _ => value_for(c, row, &mut rng),
-                    };
-                    d.format_literal(&v)
+                .zip(&sources)
+                .map(|(c, source)| match source {
+                    Some((k, i)) => d.format_literal(&parents[*k].tuples[picked[*k]][*i]),
+                    None if c.is_nullable && rng.below(20) == 0 => "NULL".to_string(),
+                    None => d.format_literal(&value_for(c, row, &mut rng)),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -288,7 +354,10 @@ impl Overlay for FakeData {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(t("Admin_FakeRows"));
-            ui.add(egui::DragValue::new(&mut self.count).range(1..=100_000));
+            crate::widgets::name_field(
+                ui.add(egui::DragValue::new(&mut self.count).range(1..=100_000)),
+                &t("Admin_FakeRows"),
+            );
         });
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(crate::theme::Palette::of(ui.ctx()).danger));
@@ -312,28 +381,12 @@ impl Overlay for FakeData {
                         let def = s.table_definition(&n)?.ok_or_else(|| {
                             GgsError::other("The table definition could not be read.")
                         })?;
-                        let d = s.dialect();
-                        let mut fk_values = HashMap::new();
-                        for fk in &def.foreign_keys {
-                            for (col, ref_col) in fk.columns.iter().zip(&fk.referenced_columns) {
-                                let sql = format!(
-                                    "SELECT DISTINCT {} FROM {}",
-                                    d.quote_identifier(ref_col),
-                                    d.qualified_name(
-                                        fk.referenced_schema.as_deref(),
-                                        &fk.referenced_table
-                                    )
-                                );
-                                let (_, rows) = s.with_connection(|c| c.query(&sql, &[]))?;
-                                let vals: Vec<Value> = rows
-                                    .into_iter()
-                                    .filter_map(|r| r.into_iter().next())
-                                    .take(5000)
-                                    .collect();
-                                fk_values.insert(col.clone(), vals);
-                            }
-                        }
-                        Ok(generate(&s, &def, count, &fk_values))
+                        let parents = def
+                            .foreign_keys
+                            .iter()
+                            .map(|fk| parent_tuples(&s, fk))
+                            .collect::<GgsResult<Vec<_>>>()?;
+                        Ok(generate(s.dialect().as_ref(), &def, count, &parents))
                     }));
                 }
                 if ui.button(t("Common_Cancel")).clicked() {
@@ -345,5 +398,36 @@ impl Overlay for FakeData {
             ui.spinner();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_composite_foreign_key_takes_whole_parent_tuples() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let def = TableDefinition {
+            name: "child".into(),
+            columns: vec![
+                ColumnDefinition::new("b", "integer"),
+                ColumnDefinition::new("a", "integer"),
+            ],
+            ..TableDefinition::default()
+        };
+        let parents = [ParentKeys {
+            columns: vec!["a".into(), "b".into()],
+            tuples: vec![
+                vec![Value::Int(1), Value::Int(10)],
+                vec![Value::Int(2), Value::Int(20)],
+            ],
+        }];
+        for sql in generate(dialect.as_ref(), &def, 200, &parents) {
+            assert!(
+                sql.ends_with("VALUES (10, 1)") || sql.ends_with("VALUES (20, 2)"),
+                "{sql}"
+            );
+        }
     }
 }

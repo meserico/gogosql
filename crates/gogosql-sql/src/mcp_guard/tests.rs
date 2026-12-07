@@ -471,6 +471,29 @@ fn transactions_and_session_settings() {
     needs(PostgreSql, "RESET ALL", P::Transactions);
     needs(MySql, "SET autocommit = 1", P::Transactions);
     needs(PostgreSql, "SET ROLE admin", P::Security);
+    needs(PostgreSql, "SET SESSION ROLE admin", P::Security);
+    needs(PostgreSql, "SET LOCAL ROLE admin", P::Security);
+    needs(PostgreSql, "SET SESSION AUTHORIZATION admin", P::Security);
+    needs(MySql, "SET PASSWORD FOR 'app'@'%' = 'x'", P::Security);
+    needs(MySql, "SET DEFAULT ROLE ALL TO u", P::Security);
+    needs(
+        PostgreSql,
+        "SET \"default_transaction_read_only\" = off",
+        P::Transactions,
+    );
+    needs(
+        MySql,
+        "SET @@SESSION.transaction_read_only = 0",
+        P::Transactions,
+    );
+    needs(MySql, "SET @@transaction_read_only = 0", P::Transactions);
+    needs(
+        MySql,
+        "SET SESSION transaction_read_only = 0",
+        P::Transactions,
+    );
+    refused(PostgreSql, ReadOnly, "SET LOCAL ROLE admin");
+    refused(MySql, ReadOnly, "SET PASSWORD FOR 'app'@'%' = 'x'");
     ok(PostgreSql, ReadOnly, "SET search_path = public");
     ok(SqlServer, ReadOnly, "SET NOCOUNT ON");
     needs(SqlServer, "SET IDENTITY_INSERT t ON", P::Insert);

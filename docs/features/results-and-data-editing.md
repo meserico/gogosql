@@ -31,7 +31,8 @@ Read more of a result than the row limit allowed.
   - Oracle: the statement's result set stays open and is fetched further.
   - SQLite: the prepared statement stays open and is stepped further.
   - DuckDB: the query runs in streaming mode and its chunks are read as asked.
-  - MySQL and MariaDB: the rows the server is still sending are read as asked.
+  - MySQL and MariaDB: the rows the server is still sending are read as asked. A query that
+    fails is reported with its error and is not run a second time.
   - ODBC: the statement's cursor stays open and is fetched further.
 - **Closing:** the cursor closes when its result tab or editor closes, when anything else runs
   on the connection (another statement, a write from the grid, a script), and when a
@@ -41,6 +42,10 @@ Read more of a result than the row limit allowed.
   stopped on the MySQL server rather than sent to the end); on ODBC only reads that reach the
   driver do, so opening the Tables and Views folders keeps the cursor. The ODBC behaviour is
   checked live through the PostgreSQL ODBC driver.
+- **Limits:** the command timeout and Stop cover opening the result (the server's execution,
+  sorts and aggregates included) as well as each read. On the engines that keep the result in
+  the client library (Oracle, SQLite, DuckDB, ODBC), a statement that fails
+  while it is opened reports its error at once and is never run a second time.
 - **Notes:** when the result was not read through a cursor (several statements, a procedure
   call, a write) or the cursor was closed meanwhile, the statement runs again with a larger
   limit and the Messages panel says so ("This result was not read through a cursor…" or "The
@@ -84,7 +89,12 @@ Filter rows by conditions on columns.
     (top 30 of the column).
   - "Save filter" keeps a named filter per table; "Saved filters" reapplies it.
 - **Notes:** in the results grid filters apply to the rows already read; in the data editor "Use
-  the column filter as WHERE (read on the server)".
+  the column filter as WHERE (read on the server)". Text tests (LIKE, contains, starts with, ends
+  with) ignore case in the grid, and the WHERE clause written from them compares
+  `LOWER(column) LIKE LOWER(…)`, so the server returns the same rows. Contains, starts with and
+  ends with match their text literally: `%`, `_` (and `[` on SQL Server) are escaped with
+  `ESCAPE '!'`; LIKE keeps them as wildcards. Every value is written as one quoted literal of the
+  connection's engine.
 
 ## Grouping
 
@@ -122,7 +132,11 @@ A cell in full, for what the grid cannot show.
 - **Where:** cell context menu > View value.
 - **How:** views Text, JSON (pretty-printed), Tree (JSON with "Search keys and values"), XML
   (formatted), Hex, Image (PNG, JPEG, GIF, WebP, BMP) and Geometry.
-- "Load from file…" and "Save value to file…" for BLOBs and long text.
+- "Load from file…" and "Save value to file…" for BLOBs and long text. Both run in the
+  background (they show in the Task Center); a file larger than 256 MB is refused with the error
+  `GGS-GRID-0003`, and a value is saved through a temporary file renamed into place.
+- Images are decoded in the background, up to 8192 pixels per side; a larger or damaged image
+  shows "The image cannot be shown: it is damaged or larger than 8192 pixels per side."
 - Geometry draws WKT shapes (POINT, LINESTRING, POLYGON, MULTI- forms and GEOMETRYCOLLECTION,
   with SRID) and binary geometries: WKB and EWKB (PostGIS `geometry` and `geography`, as hex text
   or bytes, with Z/M coordinates and SRID; DuckDB spatial WKB), the SQL Server `geometry` and
@@ -131,7 +145,8 @@ A cell in full, for what the grid cannot show.
   format recognised and the SRID are shown above the drawing. Optional "Map background" draws map
   tiles behind longitude/latitude shapes.
 - **Notes:** map tiles are off by default; nothing is downloaded until you turn them on and give
-  a tile URL.
+  a tile URL. The last 256 tiles are kept in memory; a tile that failed to download is tried
+  again after 30 seconds.
 
 ## Editing data
 
@@ -148,7 +163,10 @@ Results of a single table edit in place; changes are held as pending until appli
 - **Notes:** a row changed or deleted by someone else since it was read is not overwritten. The
   grid says why a result is read-only (computed columns, several tables, no key, read-only
   connection, or a driver that did not report which table the rows came from). On ODBC a result
-  is editable when the driver names each column's base table and column. Running again with
+  is editable when the driver names each column's base table and column. When the engine names
+  the table's database (SQL Server, and ODBC for a database other than the current one), edits
+  are written to `database.schema.table`, never to a same-named table of the current database.
+  Running again with
   unapplied changes asks "Discard and run".
 
 ## Choosing a key and editing join results

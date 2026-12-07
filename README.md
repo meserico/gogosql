@@ -61,18 +61,28 @@ The DuckDB C++ code is large: keep `CARGO_BUILD_JOBS=4` on machines with little 
 cargo test --workspace                 # unit and headless UI tests
 python gogosql-cmd.py it                      # only the areas your changes touch
 python gogosql-cmd.py it --plan               # what that would run, starting nothing
+python gogosql-cmd.py it oracle odbc          # only some engines: postgres mssql mysql oracle odbc
 python scripts/integration-tests.py           # everything, against real servers in containers
 python scripts/integration-tests.py postgres  # or only some engines: postgres mssql mysql oracle odbc
 python scripts/integration-tests.py --area cursor --area admin   # or only some areas
 ```
 
 The integration tests are grouped by area: connect, cursor, metadata, data_edit, ddl, admin,
-transfer, debugger, mcp, schema_compare. `--changed [BASE]` (what `gogosql-cmd.py it` uses)
-reads the files changed since BASE (default: the last commit; uncommitted and new files
+transfer, debugger, mcp, schema_compare, data_compare, plan. The live interface tests of
+`crates/gogosql-ui/tests/` (`it_schema_compare.rs`, `it_data_compare.rs`) run per engine too; their
+SQLite and DuckDB cases need no server and run with `cargo test`. `--changed [BASE]` (what
+`gogosql-cmd.py it` uses) reads the files changed since BASE (default: the last commit; uncommitted and new files
 included) and starts only the engines and runs only the tests those changes can affect: a
 provider file selects its engine, a data-layer file the areas it serves, a shared file
 everything, and a change no live test can notice (interface, translations, documents) starts no
-server. The map from files and test names to areas is in `scripts/it_areas.py`.
+server. The map from files and test names to areas is in `scripts/it_areas.py`, and
+`scripts/test_it_areas.py` tests it (`python -m unittest discover scripts`, also run by
+`gogosql-cmd.py check`): every live test must belong to an area and to an engine.
+
+Each engine runs its own test file of `crates/gogosql-it/tests/` plus its tests in the shared
+files: `prerequisites.rs` (the setup checks and one-click fixes of the administration views,
+area `connect`) runs `prerequisite_postgresql_*` on the PostgreSQL container and
+`prerequisite_oracle_*` on the Oracle one.
 
 The integration tests use podman, or docker when podman is missing (`CONTAINER_ENGINE` picks
 one). The Oracle tests need Instant Client: it is downloaded once on Linux and Windows; on macOS
@@ -111,6 +121,7 @@ or docker when podman is missing (`CONTAINER_ENGINE` picks one).
 ```bash
 python gogosql-cmd.py check        # fmt, clippy and tests, as before a release
 python gogosql-cmd.py bump patch   # or minor / major; --push commits, tags and pushes
+python gogosql-cmd.py ci-env linux-amd64   # what the release workflow runs before building
 python gogosql-cmd.py package      # the package for this system
 python gogosql-cmd.py screenshots  # regenerate docs/screenshots (or a few: ... screenshots er 05-find)
 ```
@@ -119,6 +130,18 @@ The screenshots come from `scripts/screenshots.py` (also usable on its own; `--l
 it builds the app with the `demo` feature, opens a sample SQLite database and lets each scripted
 scenario photograph its own window, in a throwaway profile. It needs a desktop session; on Linux
 a virtual display works too (`DISPLAY=:99` with Xvfb running).
+
+`bump --push` (and the menu's **Release through the CI**) lists the changes to tracked files and
+asks before committing them with the version; untracked files are never added. It refuses a
+version whose tag already exists, since pushing an old tag again starts no release.
+
+Packaging downloads the prebuilt `libduckdb` matching `Cargo.lock` into `target/duckdb/` and, on
+Linux, a pinned `appimagetool`; both are checked against the SHA-256 kept in the scripts
+(`DuckDb.SHA256` in `gogosql-cmd.py`, `TOOL_SHA256` in `installer/linux/build-appimage.py`), so
+updating the `duckdb` crate needs the new release's digests there. The AppImage ships unixODBC:
+building it needs `libodbc.so.2` and `libltdl.so.7` installed (`unixodbc-dev` on Debian/Ubuntu,
+`unixODBC-devel` on Fedora). A pre-release version (`1.2.0-rc.1`) keeps its suffix in file names;
+the Windows version resource and the macOS bundle version get `1.2.0`.
 
 Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and publishes:
 
@@ -132,6 +155,11 @@ The application id is `com.meserico.gogosql` (macOS bundle, Linux desktop entry 
 The macOS signing needs four organization secrets: `APPLE_CERTIFICATE_P12` (base64),
 `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID` and `APPLE_GOGOSQL_PASSWORD` (an app-specific
 password); the signing identity and team id are read from the certificate.
+
+Each build job runs `gogosql-cmd.py ci-env <platform>` first: it takes the version from
+`Cargo.toml` and fails when the pushed tag names another one, and fetches the verified
+`libduckdb`. The workflow's actions are pinned to commit SHAs, and only the job that publishes
+the release may write to the repository.
 
 It never runs on ordinary commits.
 

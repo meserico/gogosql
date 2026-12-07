@@ -305,7 +305,11 @@ pub fn relation_node(
     name: &str,
     kind: MetadataNodeKind,
 ) -> MetadataNode {
-    let mut node = MetadataNode::new(format!("{}/{owner}.{name}", parent.id), name, kind);
+    let mut node = MetadataNode::new(
+        MetadataNode::child_id(&parent.id, &format!("{owner}.{name}")),
+        name,
+        kind,
+    );
     node.parent_id = Some(parent.id.clone());
     node.schema_name = (!owner.is_empty()).then(|| owner.to_string());
     node.qualified_name = Some(qualify(dialect, owner, name));
@@ -317,7 +321,7 @@ pub fn relation_node(
 /// A column node under its table.
 pub fn column_node(parent: &MetadataNode, column: &OdbcColumn) -> MetadataNode {
     let mut node = MetadataNode::new(
-        format!("{}/col:{}", parent.id, column.name),
+        MetadataNode::child_id(&parent.id, &format!("col:{}", column.name)),
         &column.name,
         MetadataNodeKind::Column,
     );

@@ -253,9 +253,9 @@ impl PlanView {
                 std::thread::spawn(move || {
                     let shown = path.display().to_string();
                     let _ = tx.send(
-                        std::fs::write(&path, svg)
+                        gogosql_persistence::write_atomic(&path, svg.as_bytes())
                             .map(|_| shown)
-                            .map_err(|e| e.to_string()),
+                            .map_err(super::file_io::io_error_text),
                     );
                     ctx.request_repaint();
                 });

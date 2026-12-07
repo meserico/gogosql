@@ -1,10 +1,18 @@
 //! Guard: every drop-down built with `ComboBox::from_id_salt` has no accessible name of its own,
 //! so each one must be named right where it is built: through `widgets::name_combo`, a
-//! `labelled_by` on its response, or an explicit `widget_info`.
+//! `labelled_by` on its response, or an explicit `widget_info`. Text fields and number fields
+//! (`TextEdit`, `DragValue`) get the same check in the folders listed in [`FIELD_SCOPE`].
 
 use std::path::{Path, PathBuf};
 
-const MARKERS: [&str; 3] = ["name_combo(", "labelled_by(", "widget_info("];
+const MARKERS: [&str; 6] = [
+    "name_combo(",
+    "labelled_by(",
+    "widget_info(",
+    "name_field(",
+    "named(",
+    "accessible_name(",
+];
 const NEEDLE: &str = "ComboBox::from_id_salt(";
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -38,35 +46,81 @@ fn statement_end(src: &[u8], from: usize) -> usize {
     src.len()
 }
 
-#[test]
-fn every_combo_box_has_an_accessible_name() {
+/// Where every widget built with `needle` must be named, as `(file, line)` entries.
+fn unnamed(needles: &[&str], scope: &[&str]) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    rust_files(&root, &mut files);
+    for part in scope {
+        let path = root.join(part);
+        if path.is_dir() {
+            rust_files(&path, &mut files);
+        } else {
+            files.push(path);
+        }
+    }
     let mut unnamed = Vec::new();
     for file in files {
         let src = std::fs::read_to_string(&file).expect("readable source");
         let bytes = src.as_bytes();
-        for (at, _) in src.match_indices(NEEDLE) {
-            let end = statement_end(bytes, at + NEEDLE.len() - 1);
-            // The statement itself, plus the line that follows it (`name_combo(&r.response, ..)`
-            // right after a `let r = ComboBox..` binding).
-            let tail_end = src[end..]
-                .match_indices('\n')
-                .nth(1)
-                .map_or(src.len(), |(i, _)| end + i);
-            let span = &src[at..tail_end];
-            if !MARKERS.iter().any(|m| span.contains(m)) {
-                let line = src[..at].lines().count();
-                unnamed.push(format!(
-                    "{}:{line}",
-                    file.strip_prefix(&root).unwrap_or(&file).display()
-                ));
+        for needle in needles {
+            for (at, _) in src.match_indices(needle) {
+                let end = statement_end(bytes, at + needle.len() - 1);
+                // The statement itself, plus the line that follows it (`name_combo(&r.response,
+                // ..)` right after a `let r = ComboBox..` binding).
+                let tail_end = src[end..]
+                    .match_indices('\n')
+                    .nth(1)
+                    .map_or(src.len(), |(i, _)| end + i);
+                // From four lines before (a field wrapped in `named(ui.add(..))`).
+                let start = src[..at].rmatch_indices('\n').nth(4).map_or(0, |(i, _)| i);
+                let span = &src[start..tail_end];
+                if !MARKERS.iter().any(|m| span.contains(m)) {
+                    let line = src[..at].lines().count();
+                    unnamed.push(format!(
+                        "{}:{line}",
+                        file.strip_prefix(&root).unwrap_or(&file).display()
+                    ));
+                }
             }
         }
     }
+    unnamed
+}
+
+#[test]
+fn every_combo_box_has_an_accessible_name() {
+    let unnamed = unnamed(&[NEEDLE], &[""]);
     assert!(
         unnamed.is_empty(),
         "ComboBox without an accessible name (use widgets::name_combo): {unnamed:#?}"
+    );
+}
+
+/// The folders whose text and number fields are checked.
+const FIELD_SCOPE: [&str; 7] = [
+    "tools",
+    "overlays",
+    "admin",
+    "workbench",
+    "workspace",
+    "widgets.rs",
+    "accordion.rs",
+];
+
+#[test]
+fn every_text_and_number_field_has_an_accessible_name() {
+    let unnamed = unnamed(
+        &[
+            "text_edit_singleline(",
+            "text_edit_multiline(",
+            "TextEdit::singleline(",
+            "TextEdit::multiline(",
+            "DragValue::new(",
+        ],
+        &FIELD_SCOPE,
+    );
+    assert!(
+        unnamed.is_empty(),
+        "Field without an accessible name (use labelled_by or widgets::name_field): {unnamed:#?}"
     );
 }

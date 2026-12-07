@@ -9,6 +9,7 @@ Linux package, so this runs on Linux; elsewhere it stops with a message saying s
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import shutil
@@ -21,16 +22,27 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LINUX_DIR = ROOT / "installer" / "linux"
 APP_ID = "com.meserico.gogosql"
+# A tagged appimagetool release, checked against its SHA-256 before it runs. To move to a newer
+# one, take the digests from `gh api repos/AppImage/appimagetool/releases/tags/<tag>`.
+TOOL_VERSION = "1.9.1"
 TOOL_URL = (
-    "https://github.com/AppImage/appimagetool/releases/download/continuous/"
+    "https://github.com/AppImage/appimagetool/releases/download/{version}/"
     "appimagetool-{arch}.AppImage"
 )
+TOOL_SHA256 = {
+    "x86_64": "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0",
+    "aarch64": "f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158",
+}
 
 # How `ldconfig -p` names each architecture, to pick the right copy of a shared library.
 LDCONFIG_ARCH = {"x86_64": "x86-64", "aarch64": "AArch64"}
 
-# unixODBC is not installed everywhere: ship it, so the app starts without it.
-BUNDLED_LIBRARIES = ("libodbc.so.2", "libltdl.so.7")
+# unixODBC is not installed everywhere: ship it, so the app starts without it. The executable
+# links libodbc.so.2, so the AppImage cannot be built without these (library -> package to install).
+BUNDLED_LIBRARIES = {
+    "libodbc.so.2": "unixODBC (unixodbc-dev on Debian and Ubuntu, unixODBC-devel on Fedora)",
+    "libltdl.so.7": "libltdl (libltdl7 on Debian and Ubuntu, libtool-ltdl on Fedora)",
+}
 
 # The launcher inside the AppImage: it runs on the user's Linux, so it stays a POSIX shell script.
 APP_RUN = """#!/bin/sh
@@ -53,9 +65,10 @@ def install(source: Path, target: Path, mode: int) -> None:
 
 def system_library(name: str, ld_arch: str) -> Path | None:
     """The real file of a shared library of this architecture, as the loader cache knows it."""
+    ldconfig = shutil.which("ldconfig") or "/sbin/ldconfig"
     try:
         listing = subprocess.run(
-            ["ldconfig", "-p"], capture_output=True, text=True, check=True
+            [ldconfig, "-p"], capture_output=True, text=True, check=True
         ).stdout
     except (OSError, subprocess.CalledProcessError):
         return None
@@ -64,6 +77,19 @@ def system_library(name: str, ld_arch: str) -> Path | None:
         if fields and fields[0] == name and ld_arch in line:
             return Path(fields[-1]).resolve()
     return None
+
+
+def fetch_tool(arch: str, tool: Path) -> None:
+    """Downloads the pinned appimagetool and stops unless its SHA-256 is the expected one."""
+    url = TOOL_URL.format(version=TOOL_VERSION, arch=arch)
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(url) as response, open(tool, "wb") as out:
+        for block in iter(lambda: response.read(1 << 20), b""):
+            digest.update(block)
+            out.write(block)
+    if digest.hexdigest() != TOOL_SHA256[arch]:
+        fail(f"{url}: checksum {digest.hexdigest()} does not match {TOOL_SHA256[arch]}")
+    tool.chmod(0o755)
 
 
 def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
@@ -75,10 +101,11 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
         app = Path(work) / "AppDir"
         install(binary, app / "usr" / "bin" / "gogosql", 0o755)
         install(duckdb, app / "usr" / "lib" / "libduckdb.so", 0o644)
-        for name in BUNDLED_LIBRARIES:
+        for name, package in BUNDLED_LIBRARIES.items():
             found = system_library(name, ld_arch)
-            if found:
-                install(found, app / "usr" / "lib" / name, 0o644)
+            if found is None:
+                fail(f"{name} ({arch}) is not installed: install {package}")
+            install(found, app / "usr" / "lib" / name, 0o644)
         # Named after the app id, which is also the window's on Wayland: the desktop links the
         # running window to this entry, and so to its icon.
         desktop = LINUX_DIR / f"{APP_ID}.desktop"
@@ -99,8 +126,7 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
         app_run.chmod(0o755)
 
         tool = Path(work) / "appimagetool"
-        urllib.request.urlretrieve(TOOL_URL.format(arch=arch), tool)
-        tool.chmod(0o755)
+        fetch_tool(arch, tool)
         out.mkdir(parents=True, exist_ok=True)
         image = out / f"GoGoSql-{version}-{arch}.AppImage"
         env = {**os.environ, "ARCH": arch, "APPIMAGE_EXTRACT_AND_RUN": "1"}

@@ -87,8 +87,11 @@ impl SqlServerCatalog {
             .iter()
             .map(|row| {
                 let name = col(row, 0);
-                let mut node =
-                    MetadataNode::new(format!("{}/{name}", parent.id), name.clone(), kind);
+                let mut node = MetadataNode::new(
+                    MetadataNode::child_id(&parent.id, &name),
+                    name.clone(),
+                    kind,
+                );
                 node.parent_id = Some(parent.id.clone());
                 node.schema_name = Some(schema.clone());
                 node.qualified_name = Some(qualify(dialect, &schema, &name));
@@ -118,8 +121,11 @@ impl SqlServerCatalog {
                 } else {
                     MetadataNodeKind::Function
                 };
-                let mut node =
-                    MetadataNode::new(format!("{}/{name}", parent.id), name.clone(), kind);
+                let mut node = MetadataNode::new(
+                    MetadataNode::child_id(&parent.id, &name),
+                    name.clone(),
+                    kind,
+                );
                 node.parent_id = Some(parent.id.clone());
                 node.schema_name = Some(schema.clone());
                 node.qualified_name = Some(qualify(dialect, &schema, &name));
@@ -148,7 +154,7 @@ impl SqlServerCatalog {
             .map(|row| {
                 let (name, table) = (col(row, 0), col(row, 1));
                 let mut node = MetadataNode::new(
-                    format!("{}/{name}", parent.id),
+                    MetadataNode::child_id(&parent.id, &name),
                     name.clone(),
                     MetadataNodeKind::Trigger,
                 );
@@ -178,7 +184,7 @@ impl SqlServerCatalog {
             .map(|row| {
                 let name = col(row, 0);
                 let mut node = MetadataNode::new(
-                    format!("{}/{name}", parent.id),
+                    MetadataNode::child_id(&parent.id, &name),
                     name.clone(),
                     MetadataNodeKind::Sequence,
                 );
@@ -644,7 +650,7 @@ impl CatalogReader for SqlServerCatalog {
                     .into_iter()
                     .map(|(name, type_name, nullable, _)| {
                         let mut c = MetadataNode::new(
-                            format!("{}/col:{name}", node.id),
+                            MetadataNode::child_id(&node.id, &format!("col:{name}")),
                             name,
                             MetadataNodeKind::Column,
                         );

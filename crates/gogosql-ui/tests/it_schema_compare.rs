@@ -95,7 +95,7 @@ fn compare_apply_recompare(s: &Session, check: impl Fn(&[Row])) {
 
 #[test]
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
-fn postgres_compare_apply_recompare() {
+fn postgres_schema_compare_apply_recompare() {
     use gogosql_provider_postgresql as pg;
     let s = open(
         Arc::new(pg::PostgreSqlProvider::new()),
@@ -244,7 +244,7 @@ fn postgres_compare_apply_recompare() {
 
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
-fn sqlserver_compare_apply_recompare() {
+fn sqlserver_schema_compare_apply_recompare() {
     let parameters = |database: &str| {
         vec![
             ("Host", env("GOGOSQL_IT_MSSQL_HOST", "127.0.0.1")),

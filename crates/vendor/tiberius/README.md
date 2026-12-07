@@ -29,6 +29,9 @@ else; every other file is unchanged.
 to (tests, examples, CI files, docker files), and `deprecated` warnings are allowed so the
 untouched upstream code builds quietly as a path dependency.
 
+`src/tds/codec/token/token_env_change.rs`: the `Database` change is printed as `from '<old>'
+to '<new>'`; upstream swapped the two, and the SQL Server driver reads the new database from it.
+
 The native-tls / OpenSSL backend is not patched (GoGoSql builds tiberius with `rustls` only).
 
 ## Upgrading

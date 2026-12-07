@@ -401,11 +401,14 @@ fn approvals_ui(ctx: &egui::Context, shared: &Shared) {
                         .max_height(240.0)
                         .show(ui, |ui| {
                             let mut sql = a.sql.clone();
-                            ui.add(
-                                egui::TextEdit::multiline(&mut sql)
-                                    .code_editor()
-                                    .interactive(false)
-                                    .desired_width(480.0),
+                            crate::widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut sql)
+                                        .code_editor()
+                                        .interactive(false)
+                                        .desired_width(480.0),
+                                ),
+                                &t("A11y_SqlText"),
                             );
                         });
                     ui.horizontal(|ui| {

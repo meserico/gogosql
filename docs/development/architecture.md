@@ -37,15 +37,15 @@ comment where it is used. Where they are used today:
 |---|---|
 | Abstract Factory | one `DatabaseProvider` per engine (`gogosql-data`) |
 | Template Method | object editors, wizards, the history store |
-| Adapter | engine drivers, the secret store, the interface's stores |
+| Adapter | engine drivers, the secret store, the interface's stores, the seekable import file as the Parquet reader's chunk source |
 | Strategy | export formats, query parameters, ER layouts |
 | Builder | the query builder, charts |
 | Observer / Mediator | the event bus (`gogosql-core`), sessions, settings |
-| Command | every user action is an `AppCommand`; SQL applied from admin tools |
-| State | open documents, sessions |
+| Command | every user action is an `AppCommand`; SQL applied from admin tools; the writes queued to the stores' background writer (`StoreWrite`) |
+| State | open documents, sessions, the quit in progress (`QuitState`) |
 | Chain of Responsibility | translating driver errors into `GgsError` |
-| Decorator | connection setup (startup SQL, keep-alive) |
-| Proxy | the guarded MCP executor, plugin panels, SSH tunnels |
+| Decorator | connection setup (startup SQL, keep-alive), the command limits (timeout and Stop) around every driver call (`gogosql_data::cancel::guarded` and `CancelWatch`, shared by PostgreSQL, MySQL, SQLite and DuckDB; Oracle bounds its calls the same way with its call timeout), the import source that replays its type sample |
+| Proxy | the guarded MCP executor, plugin panels, SSH tunnels, the MySQL session that owns the connection and its open cursor, the ODBC statement handle published for Stop, the plugin host's compiled-module cache |
 | Memento | the dock layout, document snapshots, undo of grid edits |
 | Facade | `AppState`, the persistence crate |
 | Singleton | localization, fonts, preferences |

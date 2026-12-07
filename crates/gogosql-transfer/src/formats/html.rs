@@ -9,9 +9,8 @@ use gogosql_abstractions::{
 };
 use std::io::{BufWriter, Write};
 
-/// The HTML table format. Its colours come from the caller (see [`ExportColors`]); the
-/// default is the neutral black-on-white fallback.
-#[derive(Debug, Default, Clone)]
+/// The HTML table format. Its colours always come from the caller (see [`ExportColors`]).
+#[derive(Debug, Clone)]
 pub struct HtmlDataFormat {
     colors: ExportColors,
 }
@@ -165,6 +164,5 @@ mod tests {
         for c in ["#010203", "#040506", "#070809", "#0a0b0c", "#0d0e0f"] {
             assert!(style.contains(c), "{c} missing from {style}");
         }
-        assert!(HtmlDataFormat::default().style().contains("#ffffff"));
     }
 }

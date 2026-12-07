@@ -433,7 +433,10 @@ fn identity_of_sqlite_results() {
 
     let editable = identity_of(&mut conn, "SELECT id, name FROM people", false);
     assert!(editable.is_editable());
-    assert_eq!(editable.qualified_name.as_deref(), Some("\"people\""));
+    assert_eq!(
+        editable.qualified_name.as_deref(),
+        Some("\"main\".\"people\"")
+    );
     assert!(editable.key_ordinals.contains(&0));
     assert!(editable.writable_ordinals.contains(&1));
 
@@ -791,6 +794,7 @@ fn explain(
         conn,
         SqliteDialect::instance().as_ref(),
         sql,
+        gogosql_data::PlanLimits::new(&gogosql_abstractions::CancellationToken::none(), 0),
     )
 }
 
@@ -883,22 +887,46 @@ mod ddl_tests {
         }
     }
 
+    /// Runs a script's statements in order on a fresh in-memory database prepared by `setup`.
+    fn apply(setup: &str, script: &gogosql_abstractions::DdlScript) -> SqliteConnection {
+        let mut conn = SqliteConnection::open_in_memory().unwrap();
+        run(&mut conn, setup);
+        for statement in &script.statements {
+            run(&mut conn, statement);
+        }
+        conn
+    }
+
     #[test]
-    fn sqlite_refuses_to_change_a_column_because_the_engine_cannot() {
+    fn sqlite_rebuilds_the_table_to_change_a_column() {
         let dialect = SqliteDialect::instance();
         let original = sample(dialect.as_ref());
         let mut modified = original.clone();
         modified.columns[1].type_name = "INTEGER".into();
+        modified.columns[1].is_nullable = false;
         let script = dialect
             .ddl()
             .generate_alter(dialect.as_ref(), &original, &modified);
-        assert!(!script.has_statements());
-        assert!(
-            script
-                .limitations
-                .iter()
-                .any(|l| l.message_key == "Ddl_SqliteColumnChangeUnsupported")
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        let sql = script.to_script();
+        assert!(sql.contains("person__ggs_rebuild"), "{sql}");
+        let create = dialect
+            .ddl()
+            .generate_create(dialect.as_ref(), &original)
+            .to_script();
+        let mut conn = apply(
+            &format!("{create}\nINSERT INTO person VALUES (1, '42');"),
+            &script,
         );
+        let results = run(&mut conn, "SELECT name, typeof(name) FROM person");
+        let (_, rows, _) = rows_of(&results[0]);
+        assert_eq!(rows[0][0], Value::Int(42));
+        assert_eq!(rows[0][1], Value::Text("integer".into()));
+        let results = run(
+            &mut conn,
+            "SELECT \"notnull\" FROM pragma_table_info('person') WHERE name = 'name'",
+        );
+        assert_eq!(rows_of(&results[0]).1[0][0], Value::Int(1));
     }
 
     #[test]
@@ -937,7 +965,7 @@ mod ddl_tests {
     }
 
     #[test]
-    fn sqlite_reports_a_foreign_key_change_once() {
+    fn sqlite_rebuilds_the_table_to_add_a_foreign_key() {
         let dialect = SqliteDialect::instance();
         let original = sample(dialect.as_ref());
         let mut modified = original.clone();
@@ -956,13 +984,25 @@ mod ddl_tests {
         let script = dialect
             .ddl()
             .generate_alter(dialect.as_ref(), &original, &modified);
-        assert!(!script.has_statements());
-        let found: Vec<_> = script
-            .limitations
-            .iter()
-            .filter(|l| l.message_key == "Ddl_SqliteForeignKeyChangeUnsupported")
-            .collect();
-        assert_eq!(found.len(), 1);
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        let create = dialect
+            .ddl()
+            .generate_create(dialect.as_ref(), &original)
+            .to_script();
+        let mut conn = apply(
+            &format!(
+                "CREATE TABLE boss (id INTEGER PRIMARY KEY); INSERT INTO boss VALUES (1);\n\
+                 {create}\nINSERT INTO person VALUES (1, 'one');"
+            ),
+            &script,
+        );
+        let results = run(
+            &mut conn,
+            "SELECT \"table\" FROM pragma_foreign_key_list('person')",
+        );
+        assert_eq!(rows_of(&results[0]).1[0][0], Value::Text("boss".into()));
+        let results = run(&mut conn, "SELECT name FROM person");
+        assert_eq!(rows_of(&results[0]).1[0][0], Value::Text("one".into()));
     }
 
     #[test]

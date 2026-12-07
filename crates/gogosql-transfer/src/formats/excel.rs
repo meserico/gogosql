@@ -1,7 +1,6 @@
 //! Excel workbooks: read with calamine, written with rust_xlsxwriter.
 
 use crate::format::*;
-use crate::formats::ods::read_all;
 use crate::text::{format_interval_text, unique_sheet_name};
 use calamine::{Data, Reader};
 use chrono::{NaiveDate, NaiveTime};
@@ -56,13 +55,15 @@ impl DataFormat for ExcelDataFormat {
         &self,
         input: Input,
         options: &FormatOptions,
-        _context: &TransferContext,
+        context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
         Ok(Box::new(ExcelSource {
             input: Some(input),
+            row_limit: context.row_limit,
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             sheet_name: options.text(SHEET_NAME_SETTING, ""),
-            rows: None,
+            sheet: None,
+            next_row: 0,
             schema: None,
         }))
     }
@@ -88,9 +89,14 @@ impl DataFormat for ExcelDataFormat {
 
 struct ExcelSource {
     input: Option<Input>,
+    /// At most this many data rows are wanted (a preview); `None` reads the whole sheet.
+    row_limit: Option<usize>,
     has_header: bool,
     sheet_name: String,
-    rows: Option<std::vec::IntoIter<DataRow>>,
+    /// The chosen sheet's cells, read once; rows are converted from it a batch at a time.
+    sheet: Option<calamine::Range<Data>>,
+    /// The next row of `sheet` to hand over, relative to its first row.
+    next_row: usize,
     schema: Option<DataSchema>,
 }
 
@@ -136,17 +142,43 @@ fn cell_value(data: &Data) -> Value {
     }
 }
 
+/// The first `rows` rows of a sheet, read cell by cell and stopped there: a preview of a huge
+/// sheet never parses the rest of it.
+fn first_rows<RS: std::io::Read + std::io::Seek>(
+    workbook: &mut calamine::Xlsx<RS>,
+    sheet: &str,
+    rows: usize,
+) -> GgsResult<calamine::Range<Data>> {
+    let mut reader = workbook
+        .worksheet_cells_reader(sheet)
+        .map_err(excel_error)?;
+    let mut cells = Vec::new();
+    let mut first_row = None;
+    while let Some(cell) = reader.next_cell().map_err(excel_error)? {
+        let (row, column) = cell.get_position();
+        let first = *first_row.get_or_insert(row);
+        if (row - first) as usize >= rows {
+            break;
+        }
+        cells.push(calamine::Cell::new(
+            (row, column),
+            Data::from(cell.get_value().clone()),
+        ));
+    }
+    Ok(calamine::Range::from_sparse(cells))
+}
+
 impl ExcelSource {
     fn load(&mut self) -> GgsResult<()> {
-        if self.rows.is_some() {
+        if self.sheet.is_some() {
             return Ok(());
         }
         let input = self
             .input
             .take()
             .ok_or_else(|| invalid_operation("The file was already read."))?;
-        let bytes = read_all(input)?;
-        let mut workbook = calamine::Xlsx::new(std::io::Cursor::new(bytes)).map_err(excel_error)?;
+        // The archive is read in place: its parts are found by seeking, never copied whole.
+        let mut workbook = calamine::Xlsx::new(input).map_err(excel_error)?;
         let names = workbook.sheet_names();
 
         // The sheet name setting defaults to the name this application writes, which a workbook
@@ -162,10 +194,18 @@ impl ExcelSource {
 
         let Some(chosen) = chosen else {
             self.schema = Some(DataSchema::default());
-            self.rows = Some(Vec::new().into_iter());
+            self.sheet = Some(calamine::Range::default());
             return Ok(());
         };
-        let range = workbook.worksheet_range(&chosen).map_err(excel_error)?;
+        let range = match self.row_limit {
+            // The header row comes on top of the rows asked for.
+            Some(limit) => first_rows(
+                &mut workbook,
+                &chosen,
+                limit.saturating_add(usize::from(self.has_header)),
+            )?,
+            None => workbook.worksheet_range(&chosen).map_err(excel_error)?,
+        };
         let first_column = range.start().map(|(_, c)| c).unwrap_or(0);
         let (_, width) = range.get_size();
         let mut rows = range.rows();
@@ -199,13 +239,8 @@ impl ExcelSource {
                 .collect()
         };
 
-        let data: Vec<DataRow> = rows
-            .map(|r| {
-                (0..names.len())
-                    .map(|i| r.get(i).map(cell_value).unwrap_or(Value::Null))
-                    .collect()
-            })
-            .collect();
+        // The rows after the header, if there is one.
+        self.next_row = usize::from(self.has_header && range.height() > 0);
         self.schema = Some(DataSchema {
             columns: names
                 .into_iter()
@@ -216,7 +251,7 @@ impl ExcelSource {
                 })
                 .collect(),
         });
-        self.rows = Some(data.into_iter());
+        self.sheet = Some(range);
         Ok(())
     }
 }
@@ -233,11 +268,22 @@ impl DataSource for ExcelSource {
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
         self.load()?;
-        next_slice(
-            self.rows.as_mut().expect("loaded"),
-            batch_size.max(1),
-            cancel,
-        )
+        let width = self.schema.as_ref().map_or(0, |s| s.columns.len());
+        let sheet = self.sheet.as_ref().expect("loaded");
+        let end = sheet
+            .height()
+            .min(self.next_row.saturating_add(batch_size.max(1)));
+        let mut batch = Vec::with_capacity(end.saturating_sub(self.next_row));
+        for row in self.next_row..end {
+            check(cancel)?;
+            batch.push(
+                (0..width)
+                    .map(|i| sheet.get((row, i)).map(cell_value).unwrap_or(Value::Null))
+                    .collect(),
+            );
+        }
+        self.next_row = end;
+        Ok(if batch.is_empty() { None } else { Some(batch) })
     }
 }
 

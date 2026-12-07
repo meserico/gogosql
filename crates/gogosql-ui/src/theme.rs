@@ -443,6 +443,16 @@ impl Palette {
         }
     }
 
+    /// Text and glyphs on the title bar's gradient (title, caption buttons, menu headers).
+    pub fn title_bar_fg(&self) -> Color32 {
+        Color32::WHITE
+    }
+
+    /// Text on a `danger` fill (the unread notifications badge).
+    pub fn on_danger(&self) -> Color32 {
+        Color32::WHITE
+    }
+
     /// Hover and pressed fill of the controls on the title bar's gradient.
     pub fn title_bar_hover(&self) -> Color32 {
         Color32::from_white_alpha(0x2E)

@@ -206,8 +206,10 @@ impl SqlEditorDocument {
     }
 
     /// The text was written to `path`.
-    pub fn mark_saved(&mut self, path: PathBuf) {
-        self.saved_text = self.editor.text().to_string();
+    /// The file at `path` now holds `text` (written in the background: what the user typed
+    /// meanwhile stays unsaved).
+    pub fn mark_saved(&mut self, path: PathBuf, text: String) {
+        self.saved_text = text;
         self.title = TitleSource::File(path.clone());
         self.path = Some(path);
     }
@@ -332,7 +334,13 @@ impl SqlEditorDocument {
             return;
         };
         // The connection's safety rules (confirmations, blocks, UPDATE/DELETE without WHERE).
-        if !crate::workspace::safety::approve(state, &session, &statements, scope) {
+        if !crate::workspace::safety::approve(
+            state,
+            &session,
+            &statements,
+            scope,
+            AppCommand::ExecuteForced(scope),
+        ) {
             return;
         }
         self.begin_run();
@@ -419,16 +427,29 @@ impl SqlEditorDocument {
             );
             return;
         };
+        let options = self.studio.explain_options.take().unwrap_or_default();
+        // EXPLAIN ANALYZE runs the statement for real: it meets the same safety rules
+        // (blocks, confirmations) as running it, and a confirmation explains it again.
+        if options.analyze
+            && !crate::workspace::safety::approve(
+                state,
+                &session,
+                std::slice::from_ref(&statement),
+                scope,
+                crate::workbench::op(crate::workbench::EditorOp::ExplainWith(options)),
+            )
+        {
+            return;
+        }
         let sql = statement.text.clone();
         let worker = session.clone();
         let descriptor = BackgroundTaskDescriptor::new("Plan_Task")
             .category(BackgroundTaskCategory::Query)
             .owner(session.id().to_string())
             .args(&[&crate::workspace::connection_name(session.descriptor())]);
-        let options = self.studio.explain_options.take();
-        let pending = state.spawn(descriptor, move |_, _| match options {
-            Some(options) => worker.explain_with(&sql, options),
-            None => worker.explain(&sql),
+        let timeout = crate::workspace::safety::timeout_seconds(state);
+        let pending = state.spawn(descriptor, move |_, cancel| {
+            worker.explain_with(&sql, options, cancel, timeout)
         });
         self.explain = Some((pending, statement.text));
     }
@@ -569,8 +590,9 @@ impl SqlEditorDocument {
                 PaneEvent::Grid { tab, event } => self.handle_grid_event(tab, event, state),
                 PaneEvent::SaveChart {
                     statement_offset,
+                    statement,
                     directive,
-                } => self.save_chart(statement_offset, &directive),
+                } => self.save_chart(statement_offset, &statement, &directive),
                 PaneEvent::OpenSql(sql) => {
                     state.send(AppCommand::NewQuery(crate::commands::EditorRequest {
                         session: self.session.clone(),
@@ -629,12 +651,17 @@ impl SqlEditorDocument {
             }
             GridEvent::LoadMore(limit) => self.load_more(tab, limit, session, state),
             GridEvent::SaveChart(directive) => {
-                let offset = self
+                let (offset, statement) = self
                     .results
                     .grid_mut(tab)
-                    .map(|g| g.result.statement.start_offset)
-                    .unwrap_or(0);
-                self.save_chart(offset, &directive);
+                    .map(|g| {
+                        (
+                            g.result.statement.start_offset,
+                            g.result.statement.text.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                self.save_chart(offset, &statement, &directive);
             }
             GridEvent::OpenSql(sql) => {
                 state.send(AppCommand::NewQuery(crate::commands::EditorRequest {

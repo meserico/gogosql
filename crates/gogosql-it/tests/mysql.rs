@@ -60,6 +60,12 @@ fn node(s: &Session, name: &str) -> MetadataNode {
 
 #[test]
 #[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn explain_plan_within_stop() {
+    scenario_explain(&session(), "SELECT 1");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
 fn connect_and_query() {
     let s = session();
     let info = s.server_info().expect("server info");
@@ -385,6 +391,54 @@ fn cursor_load_more() {
 
 #[test]
 #[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn cursor_open_contract() {
+    use gogosql_abstractions::CancellationToken;
+    use gogosql_data::{CommandOptions, DriverResult};
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS it.cursor_runs");
+    exec_raw(&s, "CREATE TABLE it.cursor_runs (n int)");
+    let options = CommandOptions {
+        max_rows: 10,
+        ..CommandOptions::default()
+    };
+    let none = CancellationToken::none();
+    // A statement that fails once sent is the statement's error, not "no cursor".
+    let failed = s.with_connection(|c| {
+        Ok(c.open_row_cursor("SELECT * FROM it.no_such_table", &options, &none))
+    });
+    let error = failed.unwrap().expect_err("a failed query is an error");
+    assert!(error.to_string().contains("no_such_table"), "{error}");
+    // A statement that ran without a result set answers Affected, and ran exactly once.
+    let ran = s
+        .with_connection(|c| {
+            c.open_row_cursor("INSERT INTO it.cursor_runs VALUES (1)", &options, &none)
+        })
+        .unwrap();
+    assert!(matches!(ran, Some(DriverResult::Affected(_))), "{ran:?}");
+    assert_eq!(
+        rows(&s, "SELECT COUNT(*) FROM it.cursor_runs"),
+        vec![vec![Some("1".to_string())]]
+    );
+    // Ruled out before running (several statements): nothing ran.
+    let skipped = s
+        .with_connection(|c| {
+            c.open_row_cursor(
+                "INSERT INTO it.cursor_runs VALUES (2); SELECT 1",
+                &options,
+                &none,
+            )
+        })
+        .unwrap();
+    assert!(skipped.is_none());
+    assert_eq!(
+        rows(&s, "SELECT COUNT(*) FROM it.cursor_runs"),
+        vec![vec![Some("1".to_string())]]
+    );
+    exec_raw(&s, "DROP TABLE it.cursor_runs");
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
 fn job_mysql_events_lifecycle() {
     let s = session();
     exec_raw(&s, "CREATE TABLE IF NOT EXISTS it.job_log (n int)");
@@ -451,4 +505,41 @@ fn admin_server_properties_views() {
     let mut failures = Failures::default();
     server_properties(&s, &mut failures);
     failures.assert_none("MySQL server properties");
+}
+
+/// `SET autocommit = 0` keeps the user's UPDATE in an implicit transaction: an MCP read, which
+/// would begin its own (and so commit the user's work), is refused until the user ends it.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn mcp_read_waits_for_an_implicit_transaction() {
+    use gogosql_abstractions::{CancellationToken, McpMode};
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let s = session();
+    let t = table(&s, "mcp_implicit");
+    let read = |s: &Session| {
+        run_checked(
+            s,
+            &format!("SELECT name FROM {t} WHERE id = 1"),
+            McpGrant {
+                powers: McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    run(
+        &s,
+        &format!("SET autocommit = 0; UPDATE {t} SET name = 'pending' WHERE id = 1"),
+    );
+    assert!(s.in_transaction());
+    let refused = read(&s).unwrap_err();
+    assert!(refused.contains("transaction is open"), "{refused}");
+    run(&s, "ROLLBACK");
+    run(&s, "SET autocommit = 1");
+    assert!(!s.in_transaction());
+    read(&s).expect("a read once the transaction is over");
+    let names = rows(&s, &format!("SELECT name FROM {t} WHERE id = 1"));
+    assert_ne!(names[0][0].as_deref(), Some("pending"));
 }

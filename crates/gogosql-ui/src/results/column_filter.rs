@@ -116,20 +116,58 @@ pub struct ColumnFilter {
     pub any: bool,
 }
 
-fn parse_like(value: &str, pattern: &str) -> bool {
-    // SQL LIKE: % any run, _ one character; case-insensitive as most collations are.
-    fn go(v: &[char], p: &[char]) -> bool {
-        match p.first() {
-            None => v.is_empty(),
-            Some('%') => (0..=v.len()).any(|i| go(&v[i..], &p[1..])),
-            Some('_') => !v.is_empty() && go(&v[1..], &p[1..]),
-            Some(c) => v.first().is_some_and(|x| x == c) && go(&v[1..], &p[1..]),
+/// SQL LIKE on an already lowercased value and pattern: `%` any run, `_` one character.
+/// Greedy with a single backtrack point, so it runs in O(value × pattern) whatever the
+/// pattern, with no allocation.
+fn like_match(value: &str, pattern: &[char]) -> bool {
+    let (mut vi, mut pi) = (0usize, 0usize);
+    // The pattern position after the last `%` and the value position it was tried at.
+    let mut star: Option<(usize, usize)> = None;
+    while let Some(c) = value[vi..].chars().next() {
+        match pattern.get(pi) {
+            Some('%') => {
+                star = Some((pi + 1, vi));
+                pi += 1;
+                continue;
+            }
+            Some('_') => {
+                vi += c.len_utf8();
+                pi += 1;
+                continue;
+            }
+            Some(&x) if x == c => {
+                vi += c.len_utf8();
+                pi += 1;
+                continue;
+            }
+            _ => {}
         }
+        let Some((sp, sv)) = star else {
+            return false;
+        };
+        let skipped = value[sv..].chars().next().map_or(1, char::len_utf8);
+        star = Some((sp, sv + skipped));
+        pi = sp;
+        vi = sv + skipped;
     }
-    let v: Vec<char> = value.to_lowercase().chars().collect();
-    let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    go(&v, &p)
+    pattern[pi..].iter().all(|&c| c == '%')
 }
+
+/// Escapes the LIKE wildcards of a literal text (`wildcards`, the engine's) with [`LIKE_ESCAPE`].
+fn escape_like(text: &str, wildcards: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in text.chars() {
+        if c == LIKE_ESCAPE || wildcards.contains(c) {
+            out.push(LIKE_ESCAPE);
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The escape character of the LIKE patterns written for contains / starts / ends with. Not a
+/// backslash, which some engines also treat as a string escape.
+const LIKE_ESCAPE: char = '!';
 
 /// The value a typed text means for comparison with `cell`.
 fn typed(text: &str, cell: &Value) -> Value {
@@ -165,11 +203,43 @@ fn list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// What a condition needs at every row, worked out once when the filter is applied: the
+/// lowercased text, the LIKE pattern as characters, the IN list.
+enum Prepared {
+    None,
+    Lower(String),
+    Like(Vec<char>),
+    List(Vec<String>),
+}
+
 impl Condition {
-    /// Whether a cell passes.
+    fn prepare(&self) -> Prepared {
+        match self.operator {
+            Operator::Like => Prepared::Like(self.value.to_lowercase().chars().collect()),
+            Operator::Contains | Operator::StartsWith | Operator::EndsWith => {
+                Prepared::Lower(self.value.to_lowercase())
+            }
+            Operator::In | Operator::NotIn => Prepared::List(list(&self.value)),
+            _ => Prepared::None,
+        }
+    }
+
+    /// Whether a cell passes. Text tests ignore case, as the SQL written from them does.
     pub fn matches(&self, cell: &Value) -> bool {
+        self.matches_prepared(&self.prepare(), cell)
+    }
+
+    fn matches_prepared(&self, prepared: &Prepared, cell: &Value) -> bool {
         use std::cmp::Ordering::*;
         let text = || full_text(cell).unwrap_or_default().to_lowercase();
+        let lower = || match prepared {
+            Prepared::Lower(s) => s.as_str(),
+            _ => "",
+        };
+        let in_list = || match prepared {
+            Prepared::List(items) => items.iter().any(|v| cmp(cell, v) == Equal),
+            _ => false,
+        };
         match self.operator {
             Operator::IsNull => cell.is_null(),
             Operator::IsNotNull => !cell.is_null(),
@@ -180,37 +250,46 @@ impl Condition {
             Operator::Le => cmp(cell, &self.value) != Greater,
             Operator::Gt => cmp(cell, &self.value) == Greater,
             Operator::Ge => cmp(cell, &self.value) != Less,
-            Operator::In => list(&self.value).iter().any(|v| cmp(cell, v) == Equal),
-            Operator::NotIn => !list(&self.value).iter().any(|v| cmp(cell, v) == Equal),
+            Operator::In => in_list(),
+            Operator::NotIn => !in_list(),
             Operator::Between => {
                 cmp(cell, &self.value) != Less && cmp(cell, &self.value2) != Greater
             }
-            Operator::Like => parse_like(&text(), &self.value),
-            Operator::Contains => text().contains(&self.value.to_lowercase()),
-            Operator::StartsWith => text().starts_with(&self.value.to_lowercase()),
-            Operator::EndsWith => text().ends_with(&self.value.to_lowercase()),
+            Operator::Like => match prepared {
+                Prepared::Like(p) => like_match(&text(), p),
+                _ => false,
+            },
+            Operator::Contains => text().contains(lower()),
+            Operator::StartsWith => text().starts_with(lower()),
+            Operator::EndsWith => text().ends_with(lower()),
         }
     }
 
-    /// The condition as SQL on `column` (already quoted).
+    /// The condition as SQL on `column` (already quoted). Every text literal goes through one
+    /// quoting rule (the dialect's when given); the text tests compare `LOWER` of both sides,
+    /// so the server returns the rows the grid's case-insensitive test kept.
     pub fn sql(&self, column: &str, numeric: bool, dialect: Option<&dyn Dialect>) -> String {
+        let quote = |v: &str| match dialect {
+            Some(d) => d.escape_literal(v),
+            None => format!("'{}'", v.replace('\'', "''")),
+        };
         let lit = |v: &str| {
             if numeric && v.trim().parse::<f64>().is_ok() {
                 v.trim().to_string()
             } else {
-                let escaped = match dialect {
-                    Some(d) => d.escape_literal(v),
-                    None => v.replace('\'', "''"),
-                };
-                format!("'{escaped}'")
+                quote(v)
             }
         };
-        let like = |pattern: String| {
-            let escaped = match dialect {
-                Some(d) => d.escape_literal(&pattern),
-                None => pattern.replace('\'', "''"),
-            };
-            format!("{column} LIKE '{escaped}'")
+        let like = |pattern: &str| format!("LOWER({column}) LIKE LOWER({})", quote(pattern));
+        let like_text = |prefix: &str, suffix: &str| {
+            format!(
+                "LOWER({column}) LIKE LOWER({}) ESCAPE {}",
+                quote(&format!(
+                    "{prefix}{}{suffix}",
+                    escape_like(&self.value, dialect.map_or("%_", |d| d.like_wildcards()))
+                )),
+                quote(LIKE_ESCAPE.encode_utf8(&mut [0; 4]))
+            )
         };
         match self.operator {
             Operator::Eq => format!("{column} = {}", lit(&self.value)),
@@ -233,12 +312,33 @@ impl Condition {
                 lit(&self.value),
                 lit(&self.value2)
             ),
-            Operator::Like => like(self.value.clone()),
-            Operator::Contains => like(format!("%{}%", self.value)),
-            Operator::StartsWith => like(format!("{}%", self.value)),
-            Operator::EndsWith => like(format!("%{}", self.value)),
+            Operator::Like => like(&self.value),
+            Operator::Contains => like_text("%", "%"),
+            Operator::StartsWith => like_text("", "%"),
+            Operator::EndsWith => like_text("%", ""),
             Operator::IsNull => format!("{column} IS NULL"),
             Operator::IsNotNull => format!("{column} IS NOT NULL"),
+        }
+    }
+}
+
+/// A filter ready to test many rows: each enabled condition with what it needs prepared once.
+pub struct CompiledFilter<'a> {
+    any: bool,
+    conditions: Vec<(&'a Condition, Prepared)>,
+}
+
+impl CompiledFilter<'_> {
+    /// Whether a row passes; `row` borrows the cell of a column.
+    pub fn matches<'v>(&self, row: impl Fn(usize) -> &'v Value) -> bool {
+        if self.conditions.is_empty() {
+            return true;
+        }
+        let test = |(c, p): &(&Condition, Prepared)| c.matches_prepared(p, row(c.column));
+        if self.any {
+            self.conditions.iter().any(test)
+        } else {
+            self.conditions.iter().all(test)
         }
     }
 }
@@ -248,17 +348,16 @@ impl ColumnFilter {
         self.conditions.iter().any(|c| c.enabled)
     }
 
-    /// Whether a row passes.
-    pub fn matches(&self, row: impl Fn(usize) -> Value) -> bool {
-        let active: Vec<&Condition> = self.conditions.iter().filter(|c| c.enabled).collect();
-        if active.is_empty() {
-            return true;
-        }
-        let test = |c: &&Condition| c.matches(&row(c.column));
-        if self.any {
-            active.iter().any(test)
-        } else {
-            active.iter().all(test)
+    /// The filter prepared for testing rows (call once per pass over the rows).
+    pub fn compile(&self) -> CompiledFilter<'_> {
+        CompiledFilter {
+            any: self.any,
+            conditions: self
+                .conditions
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| (c, c.prepare()))
+                .collect(),
         }
     }
 
@@ -354,7 +453,77 @@ mod tests {
         );
         assert_eq!(
             cond(Operator::Contains, "o'k").sql("a", false, None),
-            "a LIKE '%o''k%'"
+            "LOWER(a) LIKE LOWER('%o''k%') ESCAPE '!'"
         );
+    }
+
+    #[test]
+    fn dialect_literals_are_quoted_once() {
+        let dialects: Vec<_> = gogosql_providers::all()
+            .iter()
+            .map(|p| p.dialect())
+            .collect();
+        let d = dialects
+            .iter()
+            .find(|d| d.escape_literal("abc") == "'abc'")
+            .expect("a plain dialect");
+        assert_eq!(
+            cond(Operator::Eq, "abc").sql("\"n\"", false, Some(d.as_ref())),
+            "\"n\" = 'abc'"
+        );
+        assert_eq!(
+            cond(Operator::Eq, "x' OR 1=1 --").sql("n", false, Some(d.as_ref())),
+            "n = 'x'' OR 1=1 --'"
+        );
+        assert_eq!(
+            cond(Operator::Like, "a%").sql("n", false, Some(d.as_ref())),
+            "LOWER(n) LIKE LOWER('a%')"
+        );
+        // An engine with a prefix and an extra wildcard: both kept, the bracket escaped.
+        let prefixed = dialects
+            .iter()
+            .find(|d| d.like_wildcards().contains('['))
+            .expect("an engine with bracket wildcards");
+        let lit = prefixed.escape_literal("[x");
+        assert_eq!(
+            cond(Operator::StartsWith, "[x").sql("n", false, Some(prefixed.as_ref())),
+            format!(
+                "LOWER(n) LIKE LOWER({}) ESCAPE {}",
+                prefixed.escape_literal("![x%"),
+                prefixed.escape_literal("!")
+            )
+        );
+        assert!(lit.ends_with("'[x'"));
+    }
+
+    #[test]
+    fn text_tests_escape_wildcards() {
+        assert_eq!(
+            cond(Operator::Contains, "50%_!").sql("n", false, None),
+            "LOWER(n) LIKE LOWER('%50!%!_!!%') ESCAPE '!'"
+        );
+        assert!(!cond(Operator::Contains, "a_b").matches(&Value::Text("axb".into())));
+    }
+
+    #[test]
+    fn like_is_linear_and_handles_wildcards() {
+        assert!(like_match("abc", &['%', 'b', '_']));
+        assert!(like_match("aé", &['_', 'é']));
+        assert!(!like_match("abc", &['a', 'b']));
+        assert!(like_match("", &['%', '%']));
+        let value = "a".repeat(5000);
+        let pattern: Vec<char> = "%a%a%a%a%a%a%a%b".chars().collect();
+        assert!(!like_match(&value, &pattern));
+    }
+
+    #[test]
+    fn compiled_filter_joins_conditions() {
+        let mut f = ColumnFilter::default();
+        f.conditions.push(cond(Operator::Gt, "2"));
+        f.conditions.push(cond(Operator::Lt, "1"));
+        let row = [Value::Int(3)];
+        assert!(!f.compile().matches(|c| &row[c]));
+        f.any = true;
+        assert!(f.compile().matches(|c| &row[c]));
     }
 }

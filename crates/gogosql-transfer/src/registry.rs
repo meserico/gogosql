@@ -28,7 +28,8 @@ impl FormatRegistry {
         Self { formats: unique }
     }
 
-    /// Every format this application ships.
+    /// Every format that needs no colours: all those this application ships but the HTML page,
+    /// which paints with the palette [`Self::with_colors`] is given.
     pub fn with_defaults() -> Self {
         Self::new(default_formats())
     }
@@ -100,7 +101,7 @@ impl Default for FormatRegistry {
     }
 }
 
-/// The formats, in registration order.
+/// The formats that need no colours, in registration order.
 pub fn default_formats() -> Vec<Arc<dyn DataFormat>> {
     vec![
         Arc::new(CsvDataFormat),
@@ -111,7 +112,6 @@ pub fn default_formats() -> Vec<Arc<dyn DataFormat>> {
         Arc::new(ParquetDataFormat),
         Arc::new(FixedWidthDataFormat),
         Arc::new(MarkdownDataFormat),
-        Arc::new(crate::formats::HtmlDataFormat::default()),
         Arc::new(SqlInsertDataFormat),
     ]
 }
@@ -122,7 +122,15 @@ mod tests {
 
     #[test]
     fn formats_are_ordered_by_their_display_key() {
-        let registry = FormatRegistry::with_defaults();
+        // The palette's values do not matter here; the application's theme supplies the real one.
+        let palette = crate::colors::ExportColors {
+            text: "text".into(),
+            page: "page".into(),
+            header: "header".into(),
+            border: "border".into(),
+            muted: "muted".into(),
+        };
+        let registry = FormatRegistry::with_colors(palette);
         let ids: Vec<String> = registry.formats().iter().map(|f| f.id().0).collect();
         assert_eq!(
             ids,
@@ -132,6 +140,10 @@ mod tests {
         );
         assert_eq!(registry.readable().len(), 7);
         assert_eq!(registry.writable().len(), 10);
+        // Without a palette there is no format that paints.
+        let plain = FormatRegistry::with_defaults();
+        assert!(plain.find("html").is_none());
+        assert_eq!(plain.writable().len(), 9);
     }
 
     #[test]

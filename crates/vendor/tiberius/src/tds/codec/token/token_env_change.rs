@@ -63,6 +63,7 @@ impl fmt::Display for EnvChangeTy {
 
 #[derive(Debug)]
 pub enum TokenEnvChange {
+    /// The new database, then the old one (the order they arrive in).
     Database(String, String),
     PacketSize(u32, u32),
     SqlCollation {
@@ -84,7 +85,8 @@ pub enum TokenEnvChange {
 impl fmt::Display for TokenEnvChange {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Database(ref old, ref new) => {
+            // GoGoSql patch: the fields are (new, old); upstream printed them swapped.
+            Self::Database(ref new, ref old) => {
                 write!(f, "Database change from '{}' to '{}'", old, new)
             }
             Self::PacketSize(old, new) => {

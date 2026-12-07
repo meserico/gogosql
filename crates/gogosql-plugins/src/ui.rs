@@ -91,6 +91,10 @@ pub enum Item {
     Separator,
 }
 
+/// The id of the button a dialog without buttons is given. Its label is left empty for the host to
+/// show a localized "OK".
+pub const DEFAULT_BUTTON_ID: &str = "ok";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Button {
@@ -124,9 +128,10 @@ impl Dialog {
             }
         }
         if dialog.buttons.is_empty() {
+            // No label: the host shows its own localized "OK" for it.
             dialog.buttons.push(Button {
-                id: "ok".into(),
-                label: "OK".into(),
+                id: DEFAULT_BUTTON_ID.into(),
+                label: String::new(),
             });
         }
         Ok(dialog)

@@ -8,7 +8,7 @@
 //! [`Session`].
 
 use crate::{CommandOptions, DriverConnection, DriverResult, Session};
-use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, McpPower, McpPowers};
+use gogosql_abstractions::{CancellationToken, GgsResult, McpPower, McpPowers};
 use gogosql_sql::mcp_guard::{McpEngine, Refusal, Requirement};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -141,15 +141,14 @@ pub fn run(
     };
     // ODBC: the driver's read-only access mode, where it has one.
     let odbc_read_only = read && engine == McpEngine::Odbc;
-    if wrapper.is_some() && session.has_pending_transaction() {
-        return Err(GgsError::other(
-            "A transaction is open on this connection in GoGoSql; finish it before MCP reads, which run in a read-only transaction.",
-        ));
+    let in_transaction = session.in_transaction();
+    if wrapper.is_some() && in_transaction {
+        return Err(crate::errors::mcp_transaction_open());
     }
     let options = CommandOptions {
         max_rows,
         timeout_seconds: 120,
-        in_transaction: session.has_pending_transaction() || wrapper.is_some(),
+        in_transaction: in_transaction || wrapper.is_some(),
         ..CommandOptions::default()
     };
     let statements = session.dialect().split(sql);
@@ -213,9 +212,7 @@ fn refuse_autonomous(conn: &mut dyn DriverConnection, functions: &[String]) -> G
     let (_, rows) = conn.query(&sql, &[])?;
     if let Some(row) = rows.first() {
         let name = row.first().map(ToString::to_string).unwrap_or_default();
-        return Err(GgsError::other(format!(
-            "Refused: {name} declares PRAGMA AUTONOMOUS_TRANSACTION, so it can write outside the read-only transaction MCP reads run in (needs \"Allow executing write procedures\" and write powers)."
-        )));
+        return Err(crate::errors::mcp_autonomous_transaction(&name));
     }
     Ok(())
 }

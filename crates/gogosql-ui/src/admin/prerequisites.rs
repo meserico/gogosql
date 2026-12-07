@@ -191,12 +191,15 @@ impl Overlay for PrerequisitesDialog {
                                 })
                                 .show(ui, |ui| {
                                     let mut text = manual.as_str();
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut text)
-                                            .id_salt(("prereq_manual", i))
-                                            .code_editor()
-                                            .desired_rows(1)
-                                            .desired_width(f32::INFINITY),
+                                    crate::widgets::name_field(
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut text)
+                                                .id_salt(("prereq_manual", i))
+                                                .code_editor()
+                                                .desired_rows(1)
+                                                .desired_width(f32::INFINITY),
+                                        ),
+                                        &t("A11y_Preview"),
                                     );
                                 });
                         }

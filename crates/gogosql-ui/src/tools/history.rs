@@ -9,19 +9,31 @@ use crate::state::AppState;
 use crate::stores::HistoryItem;
 use crate::theme::Palette;
 use crate::widgets::{self, IconButton};
-use egui::{Align, Layout, RichText, Ui};
+use egui::{RichText, Ui};
 
 pub const SHOWN: usize = 500;
+
+/// What a list was read for: the history version, the writer's count and the search text.
+type LoadKey = (u64, u64, String);
 
 #[derive(Default)]
 pub struct HistoryTool {
     search: String,
     items: Vec<HistoryItem>,
-    loaded_for: Option<(u64, u64, String)>,
+    loaded_for: Option<LoadKey>,
     /// When the search text last changed: the file is searched once typing pauses.
     typed_at: Option<std::time::Instant>,
     selected: Option<uuid::Uuid>,
+    /// Per item: its first line and its meta line, built when the list is read (or privacy
+    /// mode flips), never per frame.
+    lines: Vec<(String, String)>,
+    lines_private: Option<bool>,
+    /// The search running on a background task, and the key it answers.
+    searching: Option<(crate::tasks::Pending<Vec<HistoryItem>>, LoadKey)>,
 }
+
+/// The height of one row of the list.
+const ROW_HEIGHT: f32 = 40.0;
 
 impl HistoryTool {
     pub fn reload(&mut self) {
@@ -42,10 +54,37 @@ impl HistoryTool {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if settled && self.loaded_for.as_ref() != Some(&key) {
+        if settled
+            && self.loaded_for.as_ref() != Some(&key)
+            && self.searching.as_ref().is_none_or(|(_, k)| *k != key)
+        {
             self.typed_at = None;
-            self.items = state.stores.search_history(&self.search, SHOWN);
-            self.loaded_for = Some(key);
+            if let Some((old, _)) = self.searching.take() {
+                old.cancel();
+            }
+            let search = state.stores.history_search();
+            let filter = self.search.clone();
+            let descriptor =
+                gogosql_abstractions::BackgroundTaskDescriptor::new("Task_ReadingFile");
+            let pending = state.spawn(descriptor, move |_, _| search.run(&filter, SHOWN));
+            self.searching = Some((pending, key));
+        }
+        if let Some(result) = self.searching.as_ref().and_then(|(p, _)| p.poll()) {
+            let key = self.searching.take().map(|(_, k)| k);
+            // A failure was reported by the task service; the list is left as it was.
+            if let Ok(items) = result {
+                self.items = items;
+                self.lines_private = None;
+            }
+            self.loaded_for = key;
+        } else if self.searching.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        let private = crate::workspace::privacy(state);
+        if self.lines_private != Some(private) {
+            self.lines = self.items.iter().map(|i| row_text(state, i)).collect();
+            self.lines_private = Some(private);
         }
         widgets::toolbar(ui, |ui| {
             if widgets::search_field(
@@ -85,98 +124,77 @@ impl HistoryTool {
         }
         let mut open: Option<HistoryItem> = None;
         let mut delete: Option<uuid::Uuid> = None;
+        let spacing = ui.spacing().item_spacing.y;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(6, 4))
-                    .show(ui, |ui| {
-                        for item in &self.items {
-                            let selected = self.selected == Some(item.id);
-                            let first_line: String = item
-                                .sql
-                                .lines()
-                                .map(str::trim)
-                                .find(|l| !l.is_empty())
-                                .unwrap_or("")
-                                .chars()
-                                .take(160)
-                                .collect();
-                            let response = widgets::list_row(ui, selected, 40.0, |ui| {
-                                let (icon, color) = if item.succeeded {
-                                    (icons::SUCCESS, p.success)
-                                } else {
-                                    (icons::ERROR, p.danger)
-                                };
-                                ui.label(RichText::new(icon).color(color));
-                                ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 1.0;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(&first_line).monospace().size(12.5),
-                                        )
-                                        .truncate(),
-                                    );
-                                    let mut meta = format!(
-                                        "{} · {} · {}",
-                                        item.executed_at.format("%Y-%m-%d %H:%M:%S"),
-                                        crate::workspace::private_text(
-                                            state,
-                                            &item.connection_name
-                                        ),
-                                        format_elapsed(item.duration)
-                                    );
-                                    if let Some(rows) = item.rows {
-                                        meta.push_str(&format!(
-                                            " · {}",
-                                            tf("Results_RowCount", &[&rows])
-                                        ));
-                                    }
-                                    ui.label(RichText::new(meta).size(11.0).color(p.muted));
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |_ui| {});
-                            });
-                            let response = response.on_hover_text(
-                                item.error
-                                    .clone()
-                                    .unwrap_or_else(|| item.sql.chars().take(1200).collect()),
+            .show_rows(ui, ROW_HEIGHT + spacing, self.items.len(), |ui, range| {
+                for index in range {
+                    let item = &self.items[index];
+                    let (first_line, meta) = &self.lines[index];
+                    let selected = self.selected == Some(item.id);
+                    let response = widgets::list_row(ui, selected, ROW_HEIGHT, |ui| {
+                        let (icon, color) = if item.succeeded {
+                            (icons::SUCCESS, p.success)
+                        } else {
+                            (icons::ERROR, p.danger)
+                        };
+                        ui.label(RichText::new(icon).color(color));
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(first_line.as_str()).monospace().size(12.5),
+                                )
+                                .truncate(),
                             );
-                            if response.clicked() {
-                                self.selected = Some(item.id);
-                            }
-                            if response.double_clicked() {
-                                open = Some(item.clone());
-                            }
-                            response.context_menu(|ui| {
-                                if ui
-                                    .button(format!(
-                                        "{}  {}",
-                                        icons::NEW_QUERY,
-                                        t("Query_OpenInEditor")
-                                    ))
-                                    .clicked()
-                                {
-                                    open = Some(item.clone());
-                                    ui.close();
-                                }
-                                if ui
-                                    .button(format!("{}  {}", icons::COPY, t("Menu_Edit_Copy")))
-                                    .clicked()
-                                {
-                                    ui.ctx().copy_text(item.sql.clone());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui
-                                    .button(format!("{}  {}", icons::DELETE, t("History_Delete")))
-                                    .clicked()
-                                {
-                                    delete = Some(item.id);
-                                    ui.close();
-                                }
-                            });
+                            ui.label(RichText::new(meta.as_str()).size(11.0).color(p.muted));
+                        });
+                    });
+                    // The tooltip text is cut only when it shows.
+                    let response = response.on_hover_ui(|ui| match &item.error {
+                        Some(error) => {
+                            ui.label(error.as_str());
+                        }
+                        None => {
+                            let end = item
+                                .sql
+                                .char_indices()
+                                .nth(1200)
+                                .map_or(item.sql.len(), |(i, _)| i);
+                            ui.label(&item.sql[..end]);
                         }
                     });
+                    if response.clicked() {
+                        self.selected = Some(item.id);
+                    }
+                    if response.double_clicked() {
+                        open = Some(item.clone());
+                    }
+                    response.context_menu(|ui| {
+                        if ui
+                            .button(format!("{}  {}", icons::NEW_QUERY, t("Query_OpenInEditor")))
+                            .clicked()
+                        {
+                            open = Some(item.clone());
+                            ui.close();
+                        }
+                        if ui
+                            .button(format!("{}  {}", icons::COPY, t("Menu_Edit_Copy")))
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(item.sql.clone());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(format!("{}  {}", icons::DELETE, t("History_Delete")))
+                            .clicked()
+                        {
+                            delete = Some(item.id);
+                            ui.close();
+                        }
+                    });
+                }
             });
         if let Some(item) = open {
             state.send(AppCommand::OpenHistoryEntry {
@@ -185,10 +203,32 @@ impl HistoryTool {
             });
         }
         if let Some(id) = delete {
-            if let Err(error) = state.stores.delete_history(id) {
-                state.report(&error, "Error_IoFailure");
-            }
-            self.reload();
+            // Written in the background; the list re-reads once the writer has deleted it.
+            state.stores.delete_history(id);
         }
     }
+}
+
+/// The first line (up to 160 characters) and the meta line of a history row.
+fn row_text(state: &AppState, item: &HistoryItem) -> (String, String) {
+    let first_line: String = item
+        .sql
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("")
+        .chars()
+        .take(160)
+        .collect();
+    let mut meta = format!(
+        "{} · {} · {}",
+        item.executed_at.format("%Y-%m-%d %H:%M:%S"),
+        crate::workspace::private_text(state, &item.connection_name),
+        format_elapsed(item.duration)
+    );
+    if let Some(rows) = item.rows {
+        meta.push_str(" · ");
+        meta.push_str(&tf("Results_RowCount", &[&rows]));
+    }
+    (first_line, meta)
 }

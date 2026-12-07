@@ -11,3 +11,8 @@ logs/
 TestResults/
 target/
 __pycache__/
+
+# Local secrets and settings: never committed.
+.env
+.env.*
+.claude/settings.local.json

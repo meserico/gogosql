@@ -54,11 +54,14 @@ impl Overlay for SqlPreview {
                     .max_height(420.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut shown)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .frame(egui::Frame::NONE),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::multiline(&mut shown)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .frame(egui::Frame::NONE),
+                            ),
+                            &self.title,
                         );
                     });
             });

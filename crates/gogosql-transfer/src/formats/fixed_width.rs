@@ -11,6 +11,9 @@ use std::io::{BufRead, BufReader, BufWriter, Write};
 pub const WIDTHS_SETTING: &str = "Widths";
 pub const HAS_HEADER_SETTING: &str = "HasHeader";
 const MINIMUM_WIDTH: usize = 1;
+/// The widest a column may be: a typed width of a billion would pad every line with a gigabyte
+/// of spaces.
+pub const MAXIMUM_WIDTH: usize = 65_535;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FixedWidthDataFormat;
@@ -81,7 +84,7 @@ pub fn parse_widths(options: &FormatOptions) -> Vec<usize> {
         .filter(|p| !p.is_empty())
         .map(|p| {
             p.parse::<i64>()
-                .map(|w| w.max(MINIMUM_WIDTH as i64) as usize)
+                .map(|w| w.clamp(MINIMUM_WIDTH as i64, MAXIMUM_WIDTH as i64) as usize)
                 .unwrap_or(MINIMUM_WIDTH)
         })
         .collect()
@@ -343,5 +346,20 @@ impl DataSink for FixedWidthSink {
             writer.write_all(line.as_bytes()).map_err(io_error)?;
         }
         writer.flush().map_err(io_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn declared_widths_are_kept_within_bounds() {
+        let mut options = FixedWidthDataFormat.create_options();
+        options.set(WIDTHS_SETTING, "0, 12, 1000000000, x");
+        assert_eq!(
+            parse_widths(&options),
+            [MINIMUM_WIDTH, 12, MAXIMUM_WIDTH, MINIMUM_WIDTH]
+        );
     }
 }

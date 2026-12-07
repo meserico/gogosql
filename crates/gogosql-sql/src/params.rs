@@ -64,7 +64,8 @@ impl ParameterValue {
             ParameterKind::Raw => Ok(self.text.clone()),
             ParameterKind::Number => {
                 let t = self.text.trim();
-                if t.parse::<f64>().is_ok() {
+                // `inf`, `NaN` and `infinity` parse as floats but an engine reads them as names.
+                if t.parse::<f64>().is_ok_and(f64::is_finite) {
                     Ok(t.to_string())
                 } else {
                     Err(t.to_string())
@@ -284,5 +285,17 @@ mod tests {
             kind: ParameterKind::Number,
         };
         assert!(n.render(&esc).is_err());
+        for word in ["inf", "NaN", "infinity", "-inf"] {
+            let n = ParameterValue {
+                text: word.into(),
+                kind: ParameterKind::Number,
+            };
+            assert!(n.render(&esc).is_err(), "{word}");
+        }
+        let n = ParameterValue {
+            text: " -1.5e3 ".into(),
+            kind: ParameterKind::Number,
+        };
+        assert_eq!(n.render(&esc).unwrap(), "-1.5e3");
     }
 }

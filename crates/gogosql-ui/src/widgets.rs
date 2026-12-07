@@ -493,11 +493,14 @@ pub fn progress_bar(ui: &mut Ui, width: f32, height: f32, fraction: f32) -> Resp
 
 /// A single-line text field with a placeholder, filling the width given.
 pub fn search_field(ui: &mut Ui, text: &mut String, placeholder: &str, width: f32) -> Response {
-    ui.add(
-        egui::TextEdit::singleline(text)
-            .hint_text(format!("{}  {placeholder}", crate::icons::SEARCH))
-            .desired_width(width)
-            .margin(Margin::symmetric(8, 5)),
+    crate::widgets::name_field(
+        ui.add(
+            egui::TextEdit::singleline(text)
+                .hint_text(format!("{}  {placeholder}", crate::icons::SEARCH))
+                .desired_width(width)
+                .margin(Margin::symmetric(8, 5)),
+        ),
+        placeholder,
     )
 }
 
@@ -646,6 +649,15 @@ pub fn name_combo(response: &egui::Response, name: &str) {
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, response.enabled(), name));
 }
 
+/// Gives a text or number field the accessible name of the label drawn beside it (a placeholder
+/// is not read reliably). The name is copied only while a screen reader is listening.
+pub fn name_field(response: egui::Response, name: &str) -> egui::Response {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_label(name));
+    response
+}
+
 /// A drop-down over a list of choices, each shown through `text`; returns whether it changed.
 /// `name` is its accessible name.
 pub fn combo<T: PartialEq + Clone>(
@@ -687,10 +699,13 @@ pub fn editable_combo(
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let r = ui.add(
-            egui::TextEdit::singleline(text)
-                .desired_width((width - 22.0).max(40.0))
-                .margin(Margin::symmetric(6, 3)),
+        let r = crate::widgets::name_field(
+            ui.add(
+                egui::TextEdit::singleline(text)
+                    .desired_width((width - 22.0).max(40.0))
+                    .margin(Margin::symmetric(6, 3)),
+            ),
+            name,
         );
         changed |= r.changed();
         // The text box carries the same name as the list beside it, for screen readers.

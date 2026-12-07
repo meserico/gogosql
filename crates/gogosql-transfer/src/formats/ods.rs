@@ -15,7 +15,7 @@ use gogosql_abstractions::{
 };
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashSet;
-use std::io::{BufReader, Read, Seek, Write};
+use std::io::{BufReader, Seek, Write};
 
 pub const SHEET_NAME_SETTING: &str = "SheetName";
 pub const HAS_HEADER_SETTING: &str = "HasHeader";
@@ -65,10 +65,11 @@ impl DataFormat for OpenDocumentSpreadsheetFormat {
         &self,
         input: Input,
         options: &FormatOptions,
-        _context: &TransferContext,
+        context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
         Ok(Box::new(OdsSource {
             input: Some(input),
+            row_limit: context.row_limit,
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             sheet_name: options.text(SHEET_NAME_SETTING, ""),
             rows: None,
@@ -114,6 +115,8 @@ fn unique_names(names: Vec<String>) -> Vec<String> {
 
 struct OdsSource {
     input: Option<Input>,
+    /// At most this many data rows are wanted (a preview); `None` reads the whole sheet.
+    row_limit: Option<usize>,
     has_header: bool,
     sheet_name: String,
     rows: Option<std::vec::IntoIter<Vec<String>>>,
@@ -161,19 +164,20 @@ fn typed_value(start: &BytesStart<'_>) -> GgsResult<Option<String>> {
     })
 }
 
-/// Reads the rows of the first sheet of `content.xml`.
-/// Reads the rows of the sheet named `sheet`, or of the first sheet when `sheet` is `None`.
-/// Returns `None` when no sheet has that name.
+/// Reads the rows of the sheet named `sheet`, or of the first sheet when `sheet` is `None`,
+/// stopping after `max_rows` rows (the rest of the file is not parsed). Returns `None` when no
+/// sheet has that name.
 fn read_rows(
     xml: impl std::io::BufRead,
     sheet: Option<&str>,
+    max_rows: usize,
 ) -> GgsResult<Option<Vec<Vec<String>>>> {
+    let max_rows = max_rows.min(MAXIMUM_ROWS);
     let mut reader = quick_xml::Reader::from_reader(xml);
     let mut buf = Vec::new();
     let mut result: Vec<Vec<String>> = Vec::new();
 
     let mut in_table = false;
-    let mut table_done = false;
     let mut row: Option<(Vec<String>, usize)> = None;
     // The cell being read: its typed value, repeat count, paragraphs, and the paragraph depth.
     let mut cell: Option<(Option<String>, usize, Vec<String>)> = None;
@@ -192,9 +196,7 @@ fn read_rows(
                 let empty = matches!(event, Event::Empty(_));
                 let local = start.local_name();
                 let name = local.as_ref();
-                if table_done {
-                    // Only one sheet is read.
-                } else if skip_depth > 0 {
+                if skip_depth > 0 {
                     if name == b"table" && !empty {
                         skip_depth += 1;
                     }
@@ -243,7 +245,16 @@ fn read_rows(
                         repeat_count(attribute(start, "number-rows-repeated")?, MAXIMUM_ROWS);
                     row = Some((Vec::new(), repeated));
                     if empty {
-                        finish_row(row.take(), &mut result, &mut pending_empty, &mut cells_read)?;
+                        finish_row(
+                            row.take(),
+                            &mut result,
+                            &mut pending_empty,
+                            &mut cells_read,
+                            max_rows,
+                        )?;
+                        if result.len() >= max_rows {
+                            return Ok(Some(result));
+                        }
                     }
                 } else if (name == b"table-cell" || name == b"covered-table-cell") && row.is_some()
                 {
@@ -270,7 +281,7 @@ fn read_rows(
                     buf.clear();
                     continue;
                 }
-                if !in_table || table_done {
+                if !in_table {
                     buf.clear();
                     continue;
                 }
@@ -287,9 +298,19 @@ fn read_rows(
                         cell_depth -= 1;
                     }
                 } else if name == b"table-row" {
-                    finish_row(row.take(), &mut result, &mut pending_empty, &mut cells_read)?;
+                    finish_row(
+                        row.take(),
+                        &mut result,
+                        &mut pending_empty,
+                        &mut cells_read,
+                        max_rows,
+                    )?;
+                    if result.len() >= max_rows {
+                        return Ok(Some(result));
+                    }
                 } else if name == b"table" {
-                    table_done = true;
+                    // Only one sheet is read: nothing after it matters.
+                    break;
                 }
             }
             Event::Text(ref text) if paragraph_depth > 0 => {
@@ -345,6 +366,7 @@ fn finish_row(
     result: &mut Vec<Vec<String>>,
     pending_empty: &mut usize,
     cells_read: &mut usize,
+    max_rows: usize,
 ) -> GgsResult<()> {
     let Some((mut cells, repeated)) = row else {
         return Ok(());
@@ -356,20 +378,20 @@ fn finish_row(
         // Empty rows repeated a million times are how a sheet pads itself to the bottom, so they
         // are held back. Only the ones followed by data are rows of data — a row whose values are
         // all missing — and those are kept.
-        *pending_empty = (*pending_empty + repeated).min(MAXIMUM_ROWS);
+        *pending_empty = (*pending_empty + repeated).min(max_rows);
         return Ok(());
     }
     // Repeat counts multiply: a small file can describe billions of cells. Refuse past a budget.
     let expanded = cells
         .len()
-        .saturating_mul(repeated.min(MAXIMUM_ROWS.saturating_sub(result.len())));
+        .saturating_mul(repeated.min(max_rows.saturating_sub(result.len())));
     *cells_read = cells_read.saturating_add(expanded);
     if *cells_read > MAXIMUM_CELLS {
         return Err(invalid_operation(format!(
             "The sheet expands to more than {MAXIMUM_CELLS} cells through repeated rows and cells; it is not read."
         )));
     }
-    while *pending_empty > 0 && result.len() < MAXIMUM_ROWS {
+    while *pending_empty > 0 && result.len() < max_rows {
         result.push(Vec::new());
         *pending_empty -= 1;
     }
@@ -377,7 +399,7 @@ fn finish_row(
     // Identical consecutive rows are stored once with a repeat count, just like cells. Reading
     // only one of them silently drops the rest of an imported table.
     for _ in 0..repeated {
-        if result.len() >= MAXIMUM_ROWS {
+        if result.len() >= max_rows {
             break;
         }
         result.push(cells.clone());
@@ -395,9 +417,13 @@ impl OdsSource {
             .take()
             .ok_or_else(|| invalid_operation("The file was already read."))?;
         let mut archive = zip::ZipArchive::new(input).map_err(ods_error)?;
+        // The header row comes on top of the rows asked for.
+        let max_rows = self.row_limit.map_or(MAXIMUM_ROWS, |n| {
+            n.saturating_add(usize::from(self.has_header))
+        });
         let mut read = |sheet: Option<&str>| -> GgsResult<Option<Vec<Vec<String>>>> {
             match archive.by_name("content.xml") {
-                Ok(entry) => read_rows(BufReader::new(entry), sheet),
+                Ok(entry) => read_rows(BufReader::new(entry), sheet, max_rows),
                 Err(zip::result::ZipError::FileNotFound) => Ok(Some(Vec::new())),
                 Err(e) => Err(ods_error(e)),
             }
@@ -461,10 +487,11 @@ impl DataSource for OdsSource {
         let mut batch = Vec::new();
         for source in rows.by_ref() {
             check(cancel)?;
+            let mut cells = source.into_iter();
             batch.push(
                 (0..width)
-                    .map(|i| match source.get(i) {
-                        Some(cell) if !cell.is_empty() => Value::Text(cell.clone()),
+                    .map(|_| match cells.next() {
+                        Some(cell) if !cell.is_empty() => Value::Text(cell),
                         _ => Value::Null,
                     })
                     .collect(),
@@ -756,12 +783,6 @@ impl MultiTableDataSink for OdsSink {
 }
 
 /// Reads a whole stream; used where a library needs the bytes at hand.
-pub(crate) fn read_all(mut input: Input) -> GgsResult<Vec<u8>> {
-    let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes).map_err(io_error)?;
-    Ok(bytes)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -774,20 +795,32 @@ mod tests {
     #[test]
     fn the_named_sheet_is_read() {
         assert_eq!(
-            read_rows(DOC.as_bytes(), Some("Second")).unwrap(),
+            read_rows(DOC.as_bytes(), Some("Second"), MAXIMUM_ROWS).unwrap(),
             Some(vec![vec!["b".to_string()]])
         );
         assert_eq!(
-            read_rows(DOC.as_bytes(), None).unwrap(),
+            read_rows(DOC.as_bytes(), None, MAXIMUM_ROWS).unwrap(),
             Some(vec![vec!["a".to_string()]])
         );
-        assert_eq!(read_rows(DOC.as_bytes(), Some("Missing")).unwrap(), None);
+        assert_eq!(
+            read_rows(DOC.as_bytes(), Some("Missing"), MAXIMUM_ROWS).unwrap(),
+            None
+        );
+        // A row limit stops the read early.
+        let many = DOC.replace(
+            "<table:table-row><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row>",
+            &"<table:table-row><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row>".repeat(50),
+        );
+        assert_eq!(
+            read_rows(many.as_bytes(), None, 3).unwrap().unwrap().len(),
+            3
+        );
     }
 
     #[test]
     fn repeat_inflation_is_refused() {
         let doc = r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row table:number-rows-repeated="1000000"><table:table-cell table:number-columns-repeated="1000"><text:p>x</text:p></table:table-cell></table:table-row></table:table></r>"#;
-        assert!(read_rows(doc.as_bytes(), None).is_err());
+        assert!(read_rows(doc.as_bytes(), None, MAXIMUM_ROWS).is_err());
     }
 
     #[test]

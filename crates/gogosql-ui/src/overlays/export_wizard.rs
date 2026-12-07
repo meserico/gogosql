@@ -132,20 +132,7 @@ impl Default for ExportModel {
     }
 }
 
-/// Expands the file-name template variables of a destination:
-/// `{table}`, `{connection}`, `{date}` (yyyy-mm-dd), `{time}` (hhmmss) and `{timestamp}`.
-pub fn expand_destination(template: &str, table: &str, connection: &str) -> String {
-    if !template.contains('{') {
-        return template.to_string();
-    }
-    let now = chrono::Local::now();
-    template
-        .replace("{table}", &sanitize_file_name(table))
-        .replace("{connection}", &sanitize_file_name(connection))
-        .replace("{date}", &now.format("%Y-%m-%d").to_string())
-        .replace("{time}", &now.format("%H%M%S").to_string())
-        .replace("{timestamp}", &now.format("%Y%m%d-%H%M%S").to_string())
-}
+pub use gogosql_transfer::saved::{expand_destination, sanitize_file_name};
 
 impl ExportModel {
     pub fn is_script(&self) -> bool {
@@ -472,25 +459,6 @@ impl ExportModel {
     }
 }
 
-/// A name fit for a file: no quoting characters around it, nothing a file system refuses.
-pub fn sanitize_file_name(name: &str) -> String {
-    let trimmed = name.trim_matches(|c| matches!(c, '"' | '[' | ']' | '`' | ' '));
-    trimmed
-        .chars()
-        .map(|c| {
-            if matches!(
-                c,
-                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '.'
-            ) || c.is_control()
-            {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
 /// The user's home folder, where paths are proposed.
 pub fn home_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
@@ -786,8 +754,11 @@ impl ExportWizard {
             .first()
             .map(|o| o.display_name())
             .unwrap_or_else(|| "export".into());
-        let destination =
-            expand_destination(model.destination.trim(), &first_name, &connection_name);
+        let destination = expand_destination(
+            model.destination.trim(),
+            Some(&first_name),
+            &connection_name,
+        );
         if model.is_script() {
             let mut request = ExportScriptRequest::new(
                 model
@@ -835,7 +806,8 @@ impl ExportWizard {
             }));
         } else {
             let count = sources.len();
-            let mut request = ExportBatchRequest::new(sources, format, model.destination.trim());
+            let folder = expand_destination(&model.destination, None, &connection_name);
+            let mut request = ExportBatchRequest::new(sources, format, folder.as_str());
             request.options = model.options.clone();
             request.layout = model.layout;
             request.existing_files = if model.skip_existing_files {
@@ -994,12 +966,15 @@ impl ExportWizard {
         }
 
         if !self.model.exports_objects {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.model.query)
-                    .code_editor()
-                    .desired_rows(8)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("SELECT …"),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.model.query)
+                        .code_editor()
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("SELECT …"),
+                ),
+                &t("A11y_SqlText"),
             );
             widgets::hint(ui, t("Hint_Export_Query"));
             if errors.contains(&"Validation_QueryRequired") {
@@ -1226,9 +1201,12 @@ impl ExportWizard {
             path_error.as_deref(),
             |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model.destination)
-                            .desired_width(480.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model.destination)
+                                .desired_width(480.0),
+                        ),
+                        &t(self.model.destination_label_key()),
                     );
                     if ui
                         .add_enabled(
@@ -1257,7 +1235,12 @@ impl ExportWizard {
                 .contains(&"Validation_WholeNumber")
                 .then(|| t("Validation_WholeNumber"));
             widgets::field(ui, t("Wizard_Export_MaxRows"), error.as_deref(), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.model.max_rows).desired_width(120.0));
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.model.max_rows).desired_width(120.0),
+                    ),
+                    &t("Wizard_Export_MaxRows"),
+                );
                 widgets::hint(
                     ui,
                     t(if self.model.is_single() {

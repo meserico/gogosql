@@ -80,26 +80,66 @@ pub fn mcp_settings_ui(ui: &mut egui::Ui, state: &AppState, mcp: &mut McpSetting
     ui.add_space(6.0);
     crate::widgets::section_header(ui, t("Mcp_Listener"));
     ui.horizontal(|ui| {
-        ui.label(t("Mcp_Port"));
-        ui.add(egui::DragValue::new(&mut mcp.port).range(1024..=65535));
+        let label = ui.label(t("Mcp_Port"));
+        ui.add(egui::DragValue::new(&mut mcp.port).range(1024..=65535))
+            .labelled_by(label.id);
     });
     ui.checkbox(&mut mcp.allow_remote, t("Mcp_AllowRemote"));
     ui.horizontal(|ui| {
-        ui.label(t("Mcp_MaxRows"));
-        ui.add(egui::DragValue::new(&mut mcp.max_rows).range(1..=100_000));
+        let label = ui.label(t("Mcp_MaxRows"));
+        ui.add(egui::DragValue::new(&mut mcp.max_rows).range(1..=100_000))
+            .labelled_by(label.id);
     });
     ui.horizontal(|ui| {
-        ui.label(t("Mcp_AllowedConnections"));
-        let mut text = mcp.allowed_connections.join(", ");
-        if ui.text_edit_singleline(&mut text).changed() {
-            mcp.allowed_connections = text
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-        }
+        let label = ui.label(t("Mcp_AllowedConnectionsPick"));
+        allowed_connections_ui(ui, state, mcp).labelled_by(label.id);
     });
     status_ui(ui, state, palette.danger);
+}
+
+/// The connections MCP clients may use, picked from the saved ones (none picked allows all).
+/// Entries that match no saved connection (an id, or a connection since deleted) stay listed so
+/// they can be cleared.
+fn allowed_connections_ui(
+    ui: &mut egui::Ui,
+    state: &AppState,
+    mcp: &mut McpSettings,
+) -> egui::Response {
+    let list = &mut mcp.allowed_connections;
+    let caption = match list.len() {
+        0 => t("Mcp_AllowedConnectionsAll"),
+        1 => list[0].clone(),
+        n => crate::i18n::tf("Mcp_AllowedConnectionsCount", &[&n]),
+    };
+    ui.menu_button(caption, |ui| {
+        let orphans: Vec<String> = list
+            .iter()
+            .filter(|a| {
+                !state
+                    .saved_connections
+                    .iter()
+                    .any(|c| c.display_name.eq_ignore_ascii_case(a))
+            })
+            .cloned()
+            .collect();
+        let mut toggle = |ui: &mut egui::Ui, name: &str| {
+            let mut on = list.iter().any(|a| a.eq_ignore_ascii_case(name));
+            if ui.checkbox(&mut on, name).changed() {
+                if on {
+                    list.push(name.to_string());
+                } else {
+                    list.retain(|a| !a.eq_ignore_ascii_case(name));
+                }
+            }
+        };
+        for c in &state.saved_connections {
+            toggle(ui, &c.display_name);
+        }
+        for name in &orphans {
+            toggle(ui, name);
+        }
+    })
+    .response
 }
 
 /// The general powers in a grid, then one collapsible group per engine. Presets show their

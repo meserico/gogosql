@@ -18,10 +18,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import unittest
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import it_areas  # noqa: E402  (scripts/it_areas.py: the engines the integration tests know)
+
 CARGO_TOML = ROOT / "Cargo.toml"
 CARGO_LOCK = ROOT / "Cargo.lock"
 ISS = ROOT / "installer" / "windows" / "gogosql.iss"
@@ -130,12 +134,20 @@ class ProjectVersion:
             return f"{major}.{minor + 1}.0"
         return f"{major}.{minor}.{patch + 1}"
 
+    @staticmethod
+    def numeric(version):
+        """The version for metadata fields that take numbers only (Windows version resources,
+        CFBundleShortVersionString): the pre-release suffix of 1.2.0-rc.1 dropped. File names
+        keep the full version."""
+        return version.split("-")[0]
+
     def write(self, version):
         if not re.fullmatch(r"\d+\.\d+\.\d+(-[0-9A-Za-z.]+)?", version):
             self.console.fail(f"invalid version: {version}")
         CARGO_TOML.write_text(self.WORKSPACE.sub(rf"\g<1>{version}\g<3>", CARGO_TOML.read_text(encoding="utf-8"), count=1),
                               encoding="utf-8")
-        ISS.write_text(self.ISS_DEFAULT.sub(rf"\g<1>{version.split('-')[0]}\g<3>", ISS.read_text(encoding="utf-8"), count=1),
+        # The installer script derives its numeric version resource from this itself.
+        ISS.write_text(self.ISS_DEFAULT.sub(rf"\g<1>{version}\g<3>", ISS.read_text(encoding="utf-8"), count=1),
                        encoding="utf-8")
         # Refreshes the workspace crates' versions in Cargo.lock without touching dependencies.
         self.shell.run(["cargo", "update", "--workspace", "--offline"], capture=True)
@@ -144,9 +156,44 @@ class ProjectVersion:
         return [CARGO_TOML, CARGO_LOCK, ISS]
 
 
+def download(url, destination, sha256, console):
+    """Downloads `url` to `destination` and stops when its SHA-256 is not `sha256`."""
+    digest = hashlib.sha256()
+    with urllib.request.urlopen(url) as response, open(destination, "wb") as out:
+        for block in iter(lambda: response.read(1 << 20), b""):
+            digest.update(block)
+            out.write(block)
+    if digest.hexdigest() != sha256:
+        console.fail(f"{url}: checksum {digest.hexdigest()} does not match the expected {sha256}")
+
+
+def safe_extract(tar, destination, console):
+    """Extracts plain files and folders only, never outside `destination`. Uses the "data" filter
+    where Python has it (3.12, and 3.8.17/3.9.17/3.10.12/3.11.4 backports), else checks by hand."""
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(destination, filter="data")
+        return
+    root = Path(destination).resolve()
+    members = tar.getmembers()
+    for member in members:
+        target = (root / member.name).resolve()
+        if not (member.isfile() or member.isdir()) or (target != root and root not in target.parents):
+            console.fail(f"unsafe entry in the archive: {member.name}")
+    tar.extractall(destination, members=members)
+
+
 class DuckDb:
     """The official prebuilt libduckdb matching the duckdb crate in Cargo.lock."""
     URL = "https://github.com/duckdb/duckdb/releases/download/{version}/duckdb-shared-libs-{platform}.tar.gz"
+    # (release, platform) -> SHA-256 of the archive. Updating the duckdb crate needs a new row per
+    # platform: `gh api repos/duckdb/duckdb/releases/tags/<version>` lists each asset's digest.
+    SHA256 = {
+        ("v2.0.1", "linux-amd64"): "e25502612fed533a243b61f23a2a574daad030e7e88906222a5f0ab30d06769e",
+        ("v2.0.1", "linux-arm64"): "811e8b4d0226f5e531f583aadc798070ffb33b350e3823be563a2ebeb2c68593",
+        ("v2.0.1", "osx-amd64"): "e12f174ef01575590ec6e27a5d475308680a9e15292691623d9848c0fc5a9ba8",
+        ("v2.0.1", "osx-arm64"): "d71e4800350f1135bc3f80a2e5cbcc01e199ca03759edf5a376db308b514b341",
+        ("v2.0.1", "windows-amd64"): "d51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce",
+    }
 
     def __init__(self, console):
         self.console = console
@@ -159,16 +206,27 @@ class DuckDb:
         return "v{}.{}.{}".format(*(int(part) for part in match.groups()))
 
     def fetch(self, platform_name):
+        """The folder holding libduckdb for `platform_name`, downloaded once and verified against
+        SHA256 below. The archive is unpacked into a temporary sibling folder that is renamed into
+        place only when complete, so an interrupted download never leaves a half-filled cache."""
         version = self.version()
+        expected = self.SHA256.get((version, platform_name))
+        if expected is None:
+            self.console.fail(f"no checksum for libduckdb {version} ({platform_name}): add it to DuckDb.SHA256 "
+                              "(the 'digest' of the asset on the DuckDB release page)")
         target = DUCKDB_CACHE / version / platform_name
-        if not any(target.glob("*duckdb.*")):
-            self.console.step(f"Downloading libduckdb {version} ({platform_name})")
-            target.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory() as temporary:
-                archive = Path(temporary) / "duckdb.tar.gz"
-                urllib.request.urlretrieve(self.URL.format(version=version, platform=platform_name), archive)
-                with tarfile.open(archive) as tar:
-                    tar.extractall(target, filter="data")
+        if target.is_dir():
+            return target
+        self.console.step(f"Downloading libduckdb {version} ({platform_name})")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
+            archive = Path(temporary) / "duckdb.tar.gz"
+            download(self.URL.format(version=version, platform=platform_name), archive, expected, self.console)
+            staging = Path(temporary) / "files"
+            staging.mkdir()
+            with tarfile.open(archive) as tar:
+                safe_extract(tar, staging, self.console)
+            staging.rename(target)
         return target
 
     @staticmethod
@@ -187,6 +245,10 @@ class Cargo:
     def check(self):
         self.shell.require("cargo")
         env = {"CARGO_BUILD_JOBS": BUILD_JOBS}
+        self.console.step("Script tests")
+        suite = unittest.defaultTestLoader.discover(str(ROOT / "scripts"), pattern="test_*.py")
+        if not unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful():
+            self.console.fail("the script tests failed")
         self.console.step("Formatting")
         self.shell.run(["cargo", "fmt", "--all", "--check"])
         self.console.step("Clippy")
@@ -215,7 +277,6 @@ class LinuxPackager:
         duckdb_platform = {"x86_64": "linux-amd64", "aarch64": "linux-arm64"}.get(arch)
         if sys.platform != "linux" or duckdb_platform is None:
             self.console.fail("the AppImage is built on Linux x86_64 or aarch64 (or by the CI)")
-        self.shell.require("curl")
         library = self.duckdb.fetch(duckdb_platform)
         self.console.step("Release build (Linux)")
         binary = self.cargo.release(self.duckdb.environment(library, "-C link-arg=-Wl,-rpath,$ORIGIN/../lib"))
@@ -290,7 +351,7 @@ class MacPackager:
             name = line.strip().split(" ")[0]
             if "libduckdb" in name and name != "@rpath/libduckdb.dylib":
                 self.shell.run(["install_name_tool", "-change", name, "@rpath/libduckdb.dylib", executable])
-        info = (MAC_DIR / "Info.plist").read_text(encoding="utf-8").replace("@VERSION@", version.split("-")[0])
+        info = (MAC_DIR / "Info.plist").read_text(encoding="utf-8").replace("@VERSION@", ProjectVersion.numeric(version))
         (contents / "Info.plist").write_text(info, encoding="utf-8")
         # The ready-made icon, every size up to 1024 px for Retina displays.
         shutil.copy(ICON_ICNS, contents / "Resources" / "gogosql.icns")
@@ -379,14 +440,40 @@ class Git:
         if branch != RELEASE_BRANCH:
             self.console.fail(f"releases are made from '{RELEASE_BRANCH}', but the current branch is '{branch}'")
 
-    def commit_and_tag(self, version, files, push=None, everything=False):
-        self.require_release_branch()
-        self.shell.run(["git", "add", "--all"] if everything else ["git", "add", *files])
-        if not self.shell.succeeds(["git", "diff", "--cached", "--quiet"]):
-            self.shell.run(["git", "commit", "-m", f"Version {version}"])
-        tag = f"v{version}"
+    def tag_commit(self, tag):
+        """The commit `tag` points at, None when the tag does not exist."""
         if not self.shell.succeeds(["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"]):
+            return None
+        return self.shell.run(["git", "rev-parse", f"{tag}^{{commit}}"], capture=True).strip()
+
+    def require_new_tag(self, version):
+        """Stops when v`version` already exists: pushing it again would start no release."""
+        tag = f"v{version}"
+        if self.tag_commit(tag) is not None:
+            self.console.fail(f"tag {tag} already exists (an earlier release): choose a new version")
+
+    def commit_and_tag(self, version, files, push=None, tracked=False):
+        """Commits the version files (with `tracked`, every change to a tracked file as well,
+        after showing them; untracked files are never added) and tags the commit."""
+        self.require_release_branch()
+        tag = f"v{version}"
+        existing = self.tag_commit(tag)
+        if tracked:
+            self.console.step("Changes to commit")
+            self.shell.run(["git", "status", "--short", "--untracked-files=no"])
+            if not self.console.confirm(f"Commit these changes as 'Version {version}'?", False):
+                self.console.fail("cancelled")
+            self.shell.run(["git", "add", "--update"])
+        self.shell.run(["git", "add", *files])
+        if not self.shell.succeeds(["git", "diff", "--cached", "--quiet"]):
+            if existing is not None:
+                self.console.fail(f"tag {tag} already exists on another commit: choose a new version")
+            self.shell.run(["git", "commit", "-m", f"Version {version}"])
+        head = self.shell.run(["git", "rev-parse", "HEAD"], capture=True).strip()
+        if existing is None:
             self.shell.run(["git", "tag", "-a", tag, "-m", f"{APP_NAME} {version}"])
+        elif existing != head:
+            self.console.fail(f"tag {tag} already exists on another commit ({existing[:10]}): choose a new version")
         if push if push is not None else self.console.confirm("Push the commit and the tag? (starts the release CI)", False):
             self.shell.run(["git", "push", "origin", RELEASE_BRANCH])
             self.shell.run(["git", "push", "origin", tag])
@@ -488,7 +575,8 @@ class GoGoSqlCommand:
         bump.add_argument("--set", dest="explicit", help="set an explicit version, e.g. 1.2.0")
         bump.add_argument("--git", action="store_true", help="commit and tag the new version")
         bump.add_argument("--push", action="store_true",
-                          help="commit every pending change with the new version, tag it and push both (starts the release CI)")
+                          help="commit the changes to tracked files (shown first) with the new version, tag it and push both "
+                               "(starts the release CI); untracked files are never added")
         commands.add_parser("check", help="cargo fmt, clippy and tests, as before a release")
         commands.add_parser("linux", help="AppImage for this machine (on Linux x86_64 or aarch64)")
         mac = commands.add_parser("mac", help="signed dmgs for Apple Silicon and Intel (on macOS)")
@@ -502,10 +590,15 @@ class GoGoSqlCommand:
         release.add_argument("--draft", action="store_true")
         release.add_argument("--prerelease", action="store_true")
         release.add_argument("--force", action="store_true", help="answer yes to every confirmation")
+        ci_env = commands.add_parser("ci-env", help="for the release workflow: check the tag against the version, "
+                                     "fetch the verified libduckdb and export VERSION, NUMERIC_VERSION and DUCKDB_* "
+                                     "to $GITHUB_ENV")
+        ci_env.add_argument("duckdb_platform", choices=sorted({p for _, p in DuckDb.SHA256}),
+                            help="the libduckdb build to fetch")
         ci = commands.add_parser("ci", help="follow the latest release CI run, or start one by hand")
         ci.add_argument("--start", action="store_true", help="build the packages on GitHub without publishing")
         it = commands.add_parser("it", help="integration tests against real servers, only for the areas the changes touch")
-        it.add_argument("engines", nargs="*", choices=["postgres", "mssql", "mysql", "oracle"],
+        it.add_argument("engines", nargs="*", choices=it_areas.ENGINES,
                         help="limit to these engines")
         it.add_argument("--since", help="also count the changes since this commit or branch (default: uncommitted only)")
         it.add_argument("--area", action="append", default=[], help="limit to an area (repeatable)")
@@ -524,7 +617,7 @@ class GoGoSqlCommand:
         if arguments.command is None:
             return self.menu()
         self.console.automatic = getattr(arguments, "force", False)
-        return getattr(self, f"command_{arguments.command}")(arguments)
+        return getattr(self, f"command_{arguments.command.replace('-', '_')}")(arguments)
 
     def menu(self):
         print(f"{APP_NAME} — version {self.version.current()}")
@@ -561,11 +654,12 @@ class GoGoSqlCommand:
     def apply_version(self, target, tag, push=False):
         if push:
             self.git.require_release_branch()
+            self.git.require_new_tag(target)
         if target != self.version.current():
             self.version.write(target)
         self.console.step(f"Version {target}")
         if push:
-            self.git.commit_and_tag(target, self.version.files(), push=True, everything=True)
+            self.git.commit_and_tag(target, self.version.files(), push=True, tracked=True)
         elif tag:
             self.git.commit_and_tag(target, self.version.files())
 
@@ -639,6 +733,24 @@ class GoGoSqlCommand:
         if arguments.list:
             options.append("--list")
         self.screenshots(options)
+
+    def command_ci_env(self, arguments):
+        """One owner for what the release workflow needs: the version comes from Cargo.toml, the
+        DuckDB release from Cargo.lock (with its checksum), and a tag build stops when the tag
+        does not name the version in Cargo.toml."""
+        version = self.version.current()
+        if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("GITHUB_REF_NAME") != f"v{version}":
+            self.console.fail(f"tag {os.environ.get('GITHUB_REF_NAME')} does not match the version in Cargo.toml "
+                              f"(v{version}): bump the version, then tag")
+        library = self.duckdb.fetch(arguments.duckdb_platform).resolve()
+        lines = [f"VERSION={version}", f"NUMERIC_VERSION={ProjectVersion.numeric(version)}",
+                 f"DUCKDB_LIB_DIR={library}", f"DUCKDB_INCLUDE_DIR={library}"]
+        target = os.environ.get("GITHUB_ENV")
+        if target:
+            with open(target, "a", encoding="utf-8") as out:
+                out.write("".join(line + "\n" for line in lines))
+        for line in lines:
+            self.console.info(line)
 
     def command_ci(self, arguments):
         if arguments.start:

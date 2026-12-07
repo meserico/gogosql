@@ -6,6 +6,7 @@
 //! objects the same script creates, the engines' own dictionary views) is left out, so a name is
 //! only ever flagged when it really is missing.
 
+use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::{Token, TokenKind, tokenize};
 use gogosql_abstractions::SplitterOptions;
 
@@ -167,15 +168,6 @@ fn is(word: &Token<'_>, keyword: &str) -> bool {
 
 fn is_name(t: &Token<'_>) -> bool {
     matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
-}
-
-fn unquote(name: &str) -> &str {
-    let bytes = name.as_bytes();
-    if name.len() >= 2 && matches!(bytes[0], b'"' | b'`' | b'[') {
-        &name[1..name.len() - 1]
-    } else {
-        name
-    }
 }
 
 /// Whether a name may belong to the engine itself rather than to the user's catalogue.
@@ -536,6 +528,13 @@ mod tests {
         let r = statement_references("SELECT s.t.c, x.f(1), p.name FROM people p", 0, None);
         let cols: Vec<_> = r.columns.iter().map(|c| c.column.as_str()).collect();
         assert_eq!(cols, vec!["name"]);
+    }
+
+    #[test]
+    fn unterminated_multibyte_quoted_names_do_not_panic() {
+        let r = statement_references("SELECT * FROM \"città", 0, None);
+        assert!(r.tables.iter().any(|t| t.name == "città"));
+        statement_references("SELECT * FROM [perché", 0, None);
     }
 
     #[test]

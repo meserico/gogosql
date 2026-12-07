@@ -12,12 +12,7 @@ use gogosql_abstractions::{GgsError, MetadataNode, NotificationSeverity, TableDe
 use gogosql_data::Session;
 use std::sync::Arc;
 
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use gogosql_transfer::formats::html::escape_html as esc;
 
 fn anchor(t: &TableDefinition) -> String {
     format!("t-{}-{}", t.schema_name.as_deref().unwrap_or(""), t.name)

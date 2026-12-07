@@ -16,7 +16,12 @@ Show the plan the engine would use, or run the statement and show what really ha
   - Explain options: BUFFERS, VERBOSE, SETTINGS, WAL (remembered).
 - **Engines:** plans on PostgreSQL, SQL Server, MySQL/MariaDB, Oracle, SQLite and DuckDB; explain
   analyze on all of them except SQLite. Explain options apply where the engine has them.
-- **Notes:** explain analyze really executes the statement, including its writes.
+- **Notes:** explain analyze really executes the statement, including its writes, so it meets the
+  connection's safety rules as running it does: blocks, the confirmation of writes (whose "Run
+  anyway" explains it again) and, on a read-only connection, the refusal of anything not known to
+  only read (`GGS-RO-0001`), on every engine. Cancel
+  Execution (Shift+F5) stops an explain, and the **Statement timeout** of Preferences bounds it as
+  it bounds a query.
 
 ## Plan views
 

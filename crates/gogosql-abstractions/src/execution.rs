@@ -122,6 +122,9 @@ pub struct ResultIdentity {
     pub reason: ResultEditability,
     /// Quoted, qualified table.
     pub qualified_name: Option<String>,
+    /// The catalogue (database) the engine named for the table, when it named one: the table is
+    /// written back under it, never under a same-named table of the current database.
+    pub catalog_name: Option<String>,
     pub schema_name: Option<String>,
     pub table_name: Option<String>,
     pub key_ordinals: Vec<usize>,
@@ -137,6 +140,7 @@ pub struct ResultIdentity {
 /// The table column a result column came from.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ColumnSource {
+    pub catalog: Option<String>,
     pub schema: Option<String>,
     pub table: String,
     pub column: String,
@@ -145,7 +149,67 @@ pub struct ColumnSource {
     pub writable: bool,
 }
 
+/// One source table of a result: catalogue, schema and name as the engine reported them.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Hash)]
+pub struct SourceTable {
+    pub catalog: Option<String>,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+impl SourceTable {
+    /// The key a remembered virtual key is stored under (`catalog.schema.table`, lower case;
+    /// `schema.table` when there is no catalogue, as keys were stored before).
+    pub fn key(&self) -> String {
+        let base = format!(
+            "{}.{}",
+            self.schema.as_deref().unwrap_or_default(),
+            self.table
+        );
+        match &self.catalog {
+            Some(c) => format!("{c}.{base}"),
+            None => base,
+        }
+        .to_lowercase()
+    }
+
+    /// `catalog.schema.table`, unquoted, for display.
+    pub fn display_name(&self) -> String {
+        [
+            self.catalog.as_deref(),
+            self.schema.as_deref(),
+            Some(self.table.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join(".")
+    }
+}
+
+impl ColumnSource {
+    pub fn source_table(&self) -> SourceTable {
+        SourceTable {
+            catalog: self.catalog.clone(),
+            schema: self.schema.clone(),
+            table: self.table.clone(),
+        }
+    }
+    pub fn belongs_to(&self, table: &SourceTable) -> bool {
+        self.catalog == table.catalog && self.schema == table.schema && self.table == table.table
+    }
+}
+
 impl ResultIdentity {
+    /// The single table an editable (or keyless) result comes from.
+    pub fn source_table(&self) -> Option<SourceTable> {
+        self.table_name.as_ref().map(|t| SourceTable {
+            catalog: self.catalog_name.clone(),
+            schema: self.schema_name.clone(),
+            table: t.clone(),
+        })
+    }
     pub fn not_editable(reason: ResultEditability) -> Self {
         Self {
             reason,

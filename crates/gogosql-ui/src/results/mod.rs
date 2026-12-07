@@ -7,6 +7,7 @@ pub mod chart;
 pub mod column_filter;
 pub mod compare;
 pub mod copy;
+pub mod file_io;
 pub mod geometry;
 pub mod grid;
 pub mod grid_tools;
@@ -142,9 +143,11 @@ pub enum PaneEvent {
         event: GridEvent,
     },
     Card(cards::CardEvent),
-    /// Write a `-- chart:` comment above the statement at this byte offset.
+    /// Write a `-- chart:` comment above the statement that ran at this byte offset (found
+    /// again by its text when the script was edited since).
     SaveChart {
         statement_offset: usize,
+        statement: String,
         directive: String,
     },
     /// Open a SQL editor with this text (plan or result helpers).
@@ -603,6 +606,7 @@ impl ResultsPane {
                     match event {
                         GridEvent::SaveChart(directive) => events.push(PaneEvent::SaveChart {
                             statement_offset: g.result.statement.start_offset,
+                            statement: g.result.statement.text.clone(),
                             directive,
                         }),
                         GridEvent::OpenSql(sql) => events.push(PaneEvent::OpenSql(sql)),

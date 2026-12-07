@@ -10,7 +10,8 @@ use gogosql_abstractions::{
     CancellationToken, ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult, Value,
 };
 use gogosql_data::{
-    CommandOptions, DriverConnection, DriverResult, PlanReader, PlanStep, build_plan_tree,
+    CommandOptions, DriverConnection, DriverResult, PlanLimits, PlanReader, PlanStep,
+    build_plan_tree,
 };
 use gogosql_sql::Dialect;
 
@@ -78,51 +79,58 @@ impl PlanReader for OraclePlanReader {
         conn: &mut dyn DriverConnection,
         _dialect: &dyn Dialect,
         sql: &str,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
         }
-        let none = CancellationToken::none();
-        let options = CommandOptions::default();
+        let cancel = limits.cancel;
+        let options = limits.options();
         let id = self.statement_id.replace('\'', "''");
         conn.run(
             &format!("EXPLAIN PLAN SET STATEMENT_ID = '{id}' FOR {statement}"),
             &[],
             &options,
-            &none,
+            cancel,
         )?;
-        let (formatted, _) = conn.run(
+        let formatted = conn.run(
             &format!("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY('PLAN_TABLE', '{id}', 'TYPICAL'))"),
             &[],
             &options,
-            &none,
-        )?;
+            cancel,
+        );
         // The tree is a bonus over the text: a plan table without these columns (a very old one)
         // still gives the text.
-        let tree_rows = conn
-            .run(
-                &format!(
-                    "SELECT id, parent_id, operation, options, object_owner, object_name, cardinality, cost \
-                     FROM plan_table WHERE statement_id = '{id}' \
-                     AND plan_id = (SELECT MAX(plan_id) FROM plan_table WHERE statement_id = '{id}') ORDER BY id"
-                ),
-                &[],
-                &options,
-                &none,
-            )
-            .map(|(r, _)| rows_of(r))
-            .unwrap_or_default();
-        // Removing the rows keeps the plan table from growing with every explain. A failure here
-        // loses nothing the user asked for.
+        let tree_rows = match &formatted {
+            Ok(_) => conn
+                .run(
+                    &format!(
+                        "SELECT id, parent_id, operation, options, object_owner, object_name, cardinality, cost \
+                         FROM plan_table WHERE statement_id = '{id}' \
+                         AND plan_id = (SELECT MAX(plan_id) FROM plan_table WHERE statement_id = '{id}') ORDER BY id"
+                    ),
+                    &[],
+                    &options,
+                    cancel,
+                )
+                .map(|(r, _)| rows_of(r))
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+        // Removing the rows keeps the plan table from growing with every explain, on every path
+        // once EXPLAIN PLAN wrote them: after a failed or stopped DISPLAY as well. A failure here
+        // loses nothing the user asked for. It runs even after Stop: the rows are this reader's
+        // own, not the user's statement.
         if let Err(error) = conn.run(
             &format!("DELETE FROM plan_table WHERE statement_id = '{id}'"),
             &[],
-            &options,
-            &none,
+            &CommandOptions::default(),
+            &CancellationToken::none(),
         ) {
             tracing::debug!("plan rows were not removed: {error}");
         }
+        let (formatted, _) = formatted?;
 
         let text = rows_of(formatted)
             .iter()
@@ -148,30 +156,31 @@ impl PlanReader for OraclePlanReader {
         dialect: &dyn Dialect,
         sql: &str,
         options: gogosql_abstractions::PlanOptions,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
         if !options.analyze {
-            return self.explain(conn, dialect, sql);
+            return self.explain(conn, dialect, sql, limits);
         }
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
         }
-        let none = CancellationToken::none();
-        let opts = CommandOptions::default();
+        let cancel = limits.cancel;
+        let opts = limits.options();
         conn.run(
             "ALTER SESSION SET statistics_level = ALL",
             &[],
             &opts,
-            &none,
+            cancel,
         )?;
-        let ran = conn.run(statement, &[], &opts, &none);
+        let ran = conn.run(statement, &[], &opts, cancel);
         // The cursor just run, told before anything else runs in the session.
         let cursor = conn
             .run(
                 "SELECT prev_sql_id, prev_child_number FROM v$session WHERE sid = SYS_CONTEXT('USERENV', 'SID')",
                 &[],
                 &opts,
-                &none,
+                cancel,
             )
             .ok()
             .and_then(|(r, _)| rows_of(r).into_iter().next())
@@ -184,13 +193,13 @@ impl PlanReader for OraclePlanReader {
                 ),
                 &[],
                 &opts,
-                &none,
+                cancel,
             ),
             None => conn.run(
                 "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY_CURSOR(NULL, NULL, 'ALLSTATS LAST'))",
                 &[],
                 &opts,
-                &none,
+                cancel,
             ),
         };
         let tree_rows = cursor
@@ -205,17 +214,18 @@ impl PlanReader for OraclePlanReader {
                     ),
                     &[],
                     &opts,
-                    &none,
+                    cancel,
                 )
                 .ok()
             })
             .map(|(r, _)| rows_of(r))
             .unwrap_or_default();
+        // Restored even after Stop: the setting is this reader's, not the user's statement.
         if let Err(error) = conn.run(
             "ALTER SESSION SET statistics_level = TYPICAL",
             &[],
-            &opts,
-            &none,
+            &CommandOptions::default(),
+            &CancellationToken::none(),
         ) {
             tracing::debug!("statistics_level was not restored: {error}");
         }

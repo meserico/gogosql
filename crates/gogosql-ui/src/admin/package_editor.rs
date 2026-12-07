@@ -201,7 +201,10 @@ impl Overlay for PackageEditor {
         );
         ui.horizontal(|ui| {
             ui.label(t("Package_Name"));
-            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0));
+            crate::widgets::name_field(
+                ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0)),
+                &t("Package_Name"),
+            );
             if ui
                 .add_enabled(
                     self.loading.is_none(),
@@ -243,11 +246,14 @@ impl Overlay for PackageEditor {
                     .id_salt(format!("package_{title}"))
                     .max_height(420.0)
                     .show(col, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(text)
-                                .code_editor()
-                                .desired_rows(24)
-                                .desired_width(f32::INFINITY),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::multiline(text)
+                                    .code_editor()
+                                    .desired_rows(24)
+                                    .desired_width(f32::INFINITY),
+                            ),
+                            &title,
                         );
                     });
             }

@@ -62,7 +62,7 @@ Every run starts fresh, on a background thread, so the interface never waits for
 - **Work:** about two billion instructions; an endless loop stops with an error.
 - **Time:** 10 seconds of running time. Waiting for a query or for you to answer a dialog does
   not count.
-- **Memory:** 64 MiB.
+- **Memory:** 64 MiB, one linear memory, tables of at most 100 000 entries.
 - **Output:** 32 MiB of inserted text or export output per call.
 - **Notifications:** at most 10 per run.
 - **Dialogs:** tables show at most 1 000 rows.

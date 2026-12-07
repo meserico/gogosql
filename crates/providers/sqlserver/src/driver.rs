@@ -61,6 +61,9 @@ pub struct SqlServerConnection {
     transaction_open: bool,
     /// The wire was dropped while a transaction was open: the server rolled it back.
     transaction_lost: bool,
+    /// The wire was dropped after a cancel or a timeout: the next command reports that the
+    /// session's SET options and temporary tables are gone.
+    session_reset: bool,
 }
 
 impl SqlServerConnection {
@@ -83,6 +86,7 @@ impl SqlServerConnection {
             statements_not_executed: false,
             transaction_open: false,
             transaction_lost: false,
+            session_reset: false,
         };
         connection.connect(cancel)?;
         Ok(connection)
@@ -134,6 +138,8 @@ impl SqlServerConnection {
         if self.transaction_open {
             self.transaction_open = false;
             self.transaction_lost = true;
+        } else if self.client.is_some() {
+            self.session_reset = true;
         }
         self.client = None;
         if let Some(socket) = self.socket.lock().take() {
@@ -149,7 +155,8 @@ impl SqlServerConnection {
         options: &CommandOptions,
         cancel: &CancellationToken,
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
-        let (results, messages, failure) = self.execute_partial(sql, params, options, cancel)?;
+        let (results, messages, failure) =
+            self.execute_partial(sql, params, options, cancel, None)?;
         match failure {
             Some(error) => Err(error),
             None => Ok((results, messages)),
@@ -159,12 +166,15 @@ impl SqlServerConnection {
     /// Runs `sql` and returns what was read before any error together with the error, so a batch
     /// whose second statement fails still shows the first statement's result. The outer `Err` is
     /// for failures before anything could be read (no connection, cancelled up front, timeout).
+    /// With a `sink`, the first result set's rows go to it batch by batch as they arrive
+    /// instead of being kept.
     fn execute_partial(
         &mut self,
         sql: &str,
         params: &[Parameter],
         options: &CommandOptions,
         cancel: &CancellationToken,
+        mut sink: Option<&mut StreamSink<'_>>,
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
         cancel.check()?;
         if std::mem::take(&mut self.transaction_lost) {
@@ -174,6 +184,7 @@ impl SqlServerConnection {
             self.transaction_open = true;
         }
         self.ensure_connected(cancel)?;
+        let reset_notice = std::mem::take(&mut self.session_reset).then(session_reset_notice);
         let (text, binds) = rewrite_parameters(sql, params);
 
         // Cancelling shuts the socket down from whichever thread cancels.
@@ -202,7 +213,7 @@ impl SqlServerConnection {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             tracing::dispatcher::with_default(&self.dispatch, || {
                 runtime.block_on(async {
-                    let work = collect(client, &text, binds, max_rows, &tap);
+                    let work = collect(client, &text, binds, max_rows, &tap, sink.as_deref_mut());
                     match timeout {
                         Some(limit) => tokio::time::timeout(limit, work).await.ok(),
                         None => Some(work.await),
@@ -230,9 +241,17 @@ impl SqlServerConnection {
         // Context changes are read first, so a transaction begun by this very batch is known to
         // be lost when the batch is cut off below.
         let events = self.tap.take();
+        let mut database_unknown = false;
         for event in &events {
             match event {
-                TapEvent::Context(ContextChange::Database) => self.describe_cache.clear(),
+                TapEvent::Context(ContextChange::Database(name)) => {
+                    self.describe_cache.clear();
+                    // A reconnect after Stop or a timeout must land in the same database.
+                    match name {
+                        Some(name) => self.config.database(name),
+                        None => database_unknown = true,
+                    }
+                }
                 TapEvent::Context(ContextChange::TransactionBegun) => self.transaction_open = true,
                 TapEvent::Context(ContextChange::TransactionEnded) => self.transaction_open = false,
                 _ => {}
@@ -242,13 +261,7 @@ impl SqlServerConnection {
         let (sets, failure) = match outcome {
             None => {
                 self.drop_client();
-                return Err(GgsError::Database {
-                    message: "Execution Timeout Expired. The timeout period elapsed prior to completion of the operation."
-                        .into(),
-                    sql_state: None,
-                    engine_code: Some("-2".into()),
-                    position: None,
-                });
+                return Err(gogosql_data::cancel::timeout_error(options.timeout_seconds));
             }
             Some((sets, Some(error))) => {
                 let failure = if self.cancelled.load(Ordering::SeqCst) || cancel.is_cancelled() {
@@ -267,9 +280,37 @@ impl SqlServerConnection {
             }
             Some((sets, None)) => (sets, None),
         };
+        // The sink refused a batch (a write failed, or Stop between batches): the rest of the
+        // result was left on the wire, which is reopened on the next command.
+        if sink.is_some_and(|sink| sink.failure.is_some()) {
+            self.drop_client();
+        }
 
-        let (outcomes, messages) = interpret(&events);
+        if database_unknown {
+            self.refresh_database();
+        }
+        let (outcomes, mut messages) = interpret(&events);
+        if let Some(notice) = reset_notice {
+            messages.insert(0, notice);
+        }
         Ok((assemble(sets, &outcomes), messages, failure))
+    }
+
+    /// Asks the server for the current database when its ENVCHANGE text was ambiguous, and keeps
+    /// it for reconnecting. Nothing is learnt when the wire is already gone.
+    fn refresh_database(&mut self) {
+        if self.client.is_none() {
+            return;
+        }
+        if let Ok((_, rows)) = self.query("SELECT DB_NAME()", &[])
+            && let Some(name) = rows
+                .into_iter()
+                .next()
+                .and_then(|row| row.into_iter().next())
+                .and_then(|value| value.to_invariant_string())
+        {
+            self.config.database(name);
+        }
     }
 
     /// `run` with the partial results kept: the statement's own results, described where the
@@ -283,7 +324,7 @@ impl SqlServerConnection {
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
         let mode_change = plan_mode_change(sql);
         let (mut results, messages, failure) =
-            self.execute_partial(sql, params, options, cancel)?;
+            self.execute_partial(sql, params, options, cancel, None)?;
         if let Some(on) = mode_change
             && failure.is_none()
         {
@@ -459,12 +500,39 @@ async fn wait_for(cancel: &CancellationToken) {
     }
 }
 
+/// Where [`DriverConnection::stream_rows`] sends the first result set's rows while they are read.
+struct StreamSink<'a> {
+    batcher: gogosql_data::RowBatcher<'a>,
+    /// The streamed result's columns, once its metadata arrived.
+    columns: Option<Vec<DriverColumn>>,
+    /// Index of the streamed set among the collected ones.
+    set: Option<usize>,
+    /// Why the sink stopped taking rows.
+    failure: Option<GgsError>,
+    cancel: &'a CancellationToken,
+}
+
+/// The [`DriverColumn`]s of a result set's metadata.
+fn driver_columns(columns: &[Column]) -> Vec<DriverColumn> {
+    columns
+        .iter()
+        .map(|c| {
+            DriverColumn::new(
+                c.name(),
+                values::type_name(c.column_type()),
+                values::value_kind(c.column_type()),
+            )
+        })
+        .collect()
+}
+
 async fn collect(
     client: &mut TdsClient,
     sql: &str,
     binds: Vec<values::Bound>,
     max_rows: usize,
     tap: &TapLog,
+    mut sink: Option<&mut StreamSink<'_>>,
 ) -> (Vec<CollectedSet>, Option<tiberius::error::Error>) {
     // Without parameters the text goes as a plain batch: wrapped in sp_executesql, a temporary
     // table created by the statement would vanish when it returned.
@@ -492,6 +560,12 @@ async fn collect(
         };
         match item {
             QueryItem::Metadata(meta) => {
+                if let Some(sink) = sink.as_deref_mut()
+                    && sink.columns.is_none()
+                {
+                    sink.columns = Some(driver_columns(meta.columns()));
+                    sink.set = Some(sets.len());
+                }
                 tap.push(TapEvent::ResultStart(sets.len()));
                 sets.push(CollectedSet {
                     columns: meta.columns().to_vec(),
@@ -500,10 +574,37 @@ async fn collect(
                 });
             }
             QueryItem::Row(row) => {
-                let Some(set) = sets.last_mut() else { continue };
+                if sets.is_empty() {
+                    continue;
+                }
                 // The rest of the result is still read, because the wire has to be drained before
                 // the next command, but it is not converted or kept. Nothing is cancelled, so a
                 // transaction the user has open (`CommandOptions::in_transaction`) is never at risk.
+                let index = sets.len() - 1;
+                let set = &mut sets[index];
+                if let Some(sink) = sink.as_deref_mut()
+                    && sink.set == Some(index)
+                {
+                    // Streamed: counted, converted and handed over, never kept.
+                    if max_rows > 0 && sink.batcher.rows_seen() >= max_rows {
+                        set.truncated = true;
+                        continue;
+                    }
+                    let value = row
+                        .cells()
+                        .map(|(column, data)| values::to_value(column.column_type(), data))
+                        .collect();
+                    let columns = sink.columns.as_deref().unwrap_or_default();
+                    let handed = sink
+                        .cancel
+                        .check()
+                        .and_then(|()| sink.batcher.push(columns, value));
+                    if let Err(error) = handed {
+                        sink.failure = Some(error);
+                        return (sets, None);
+                    }
+                    continue;
+                }
                 if max_rows > 0 && set.rows.len() >= max_rows {
                     set.truncated = true;
                     continue;
@@ -525,17 +626,7 @@ fn assemble(sets: Vec<CollectedSet>, outcomes: &[Outcome]) -> Vec<DriverResult> 
     let mut sets: Vec<Option<CollectedSet>> = sets.into_iter().map(Some).collect();
     let mut results = Vec::new();
     let to_rows = |set: CollectedSet| DriverResult::Rows {
-        columns: set
-            .columns
-            .iter()
-            .map(|c| {
-                DriverColumn::new(
-                    c.name(),
-                    values::type_name(c.column_type()),
-                    values::value_kind(c.column_type()),
-                )
-            })
-            .collect(),
+        columns: driver_columns(&set.columns),
         rows: set.rows,
         truncated: set.truncated,
         describes_source: false,
@@ -777,6 +868,34 @@ impl DriverConnection for SqlServerConnection {
         failure.map_or(Ok(()), Err)
     }
 
+    /// Streams the first result set: its rows are handed over batch by batch while they come
+    /// off the wire, so an export never holds the whole table.
+    fn stream_rows(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        batch_size: usize,
+        cancel: &CancellationToken,
+        on_batch: &mut gogosql_data::RowBatchSink<'_>,
+    ) -> GgsResult<()> {
+        cancel.check()?;
+        let mut sink = StreamSink {
+            batcher: gogosql_data::RowBatcher::new(batch_size, on_batch),
+            columns: None,
+            set: None,
+            failure: None,
+            cancel,
+        };
+        let (_, _, failure) =
+            self.execute_partial(sql, params, options, cancel, Some(&mut sink))?;
+        if let Some(error) = sink.failure.take().or(failure) {
+            return Err(error);
+        }
+        let columns = sink.columns.take().unwrap_or_default();
+        sink.batcher.finish(&columns)
+    }
+
     fn server_info(&mut self) -> GgsResult<ServerInfo> {
         let (_, rows) = self.query(
             "SELECT CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)), DB_NAME()",
@@ -922,6 +1041,13 @@ fn transaction_lost_error() -> GgsError {
         engine_code: Some("-2".into()),
         position: None,
     }
+}
+
+/// What the first command after a dropped connection reports when no transaction was open.
+fn session_reset_notice() -> String {
+    "The connection was reset after a cancelled or timed-out command. The current database was kept, \
+     but session settings (SET options) and temporary tables were lost."
+        .into()
 }
 
 /// A detail for a failure that happens before the engine is reached.

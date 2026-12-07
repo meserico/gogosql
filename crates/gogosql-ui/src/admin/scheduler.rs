@@ -277,7 +277,7 @@ fn start(state: &AppState, task: &ScheduledTask) -> GgsResult<Pending<String>> {
                     clean: false,
                 };
                 let plan = admin
-                    .backup(session.0.descriptor(), &options)
+                    .backup(&session.0.connected_descriptor(), &options)
                     .ok_or_else(|| GgsError::other("This engine has no backup GoGoSql can run."))?;
                 let log = Arc::new(Mutex::new(Vec::new()));
                 match plan {
@@ -675,7 +675,10 @@ impl Overlay for ScheduleEditor {
         );
         ui.add_space(6.0);
         widgets::field(ui, t("Schedule_Name"), None, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(360.0));
+            crate::widgets::name_field(
+                ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(360.0)),
+                &t("Schedule_Name"),
+            );
         });
         ui.checkbox(&mut self.enabled, t("Schedule_Enabled"));
         widgets::field(ui, t("Schedule_Action"), None, |ui| {
@@ -723,10 +726,16 @@ impl Overlay for ScheduleEditor {
         match self.kind {
             ActionKind::Backup => {
                 widgets::field(ui, t("Schedule_Database"), None, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.database).desired_width(300.0));
+                    crate::widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut self.database).desired_width(300.0)),
+                        &t("Schedule_Database"),
+                    );
                 });
                 widgets::field(ui, t("Schedule_Folder"), None, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(420.0));
+                    crate::widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(420.0)),
+                        &t("Schedule_Folder"),
+                    );
                 });
                 ui.checkbox(&mut self.compressed, t("Admin_BackupCompressed"));
                 ui.checkbox(&mut self.schema_only, t("Admin_BackupSchemaOnly"));
@@ -758,17 +767,23 @@ impl Overlay for ScheduleEditor {
             }
             ActionKind::Script => {
                 widgets::field(ui, t("Schedule_ScriptPath"), None, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.script_path)
-                            .hint_text(t("Schedule_ScriptPathHint"))
-                            .desired_width(420.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.script_path)
+                                .hint_text(t("Schedule_ScriptPathHint"))
+                                .desired_width(420.0),
+                        ),
+                        &t("Schedule_ScriptPath"),
                     );
                 });
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.sql)
-                        .code_editor()
-                        .desired_rows(6)
-                        .desired_width(f32::INFINITY),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.sql)
+                            .code_editor()
+                            .desired_rows(6)
+                            .desired_width(f32::INFINITY),
+                    ),
+                    &t("A11y_SqlText"),
                 );
             }
         }
@@ -780,10 +795,13 @@ impl Overlay for ScheduleEditor {
             });
         });
         widgets::field(ui, t("Schedule_Start"), None, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.start)
-                    .hint_text("YYYY-MM-DD HH:MM")
-                    .desired_width(160.0),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.start)
+                        .hint_text("YYYY-MM-DD HH:MM")
+                        .desired_width(160.0),
+                ),
+                &t("Schedule_Start"),
             );
         });
         widgets::hint(ui, t("Schedule_Hint"));

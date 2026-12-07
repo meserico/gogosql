@@ -7,9 +7,9 @@
 //! switched into a plan mode runs nobody else's statement until it is switched back.
 
 use crate::driver::{CommandOptions, DriverConnection, DriverResult};
-use crate::provider::PlanReader;
+use crate::provider::{PlanLimits, PlanReader};
 use gogosql_abstractions::{
-    CancellationToken, ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult, PlanOptions, Value,
+    CancellationToken, ExecutionPlan, ExecutionPlanNode, GgsResult, PlanOptions, Value,
 };
 use gogosql_sql::Dialect;
 use std::collections::{HashMap, HashSet};
@@ -76,8 +76,9 @@ impl<T: StatementPlanReader> PlanReader for T {
         conn: &mut dyn DriverConnection,
         dialect: &dyn Dialect,
         sql: &str,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
-        let (columns, rows) = run_plan_statements(self, conn, dialect, sql)?;
+        let (columns, rows) = run_plan_statements(self, conn, dialect, sql, limits)?;
         Ok(self.build(&columns, &rows))
     }
 
@@ -87,8 +88,9 @@ impl<T: StatementPlanReader> PlanReader for T {
         dialect: &dyn Dialect,
         sql: &str,
         options: PlanOptions,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
-        let (columns, rows) = run_plan_statements_with(self, conn, dialect, sql, options)?;
+        let (columns, rows) = run_plan_statements_with(self, conn, dialect, sql, options, limits)?;
         let mut plan = self.build(&columns, &rows);
         if options.analyze && self.supports_analyze() {
             plan.is_estimated = false;
@@ -107,8 +109,9 @@ pub fn run_plan_statements<R: StatementPlanReader + ?Sized>(
     conn: &mut dyn DriverConnection,
     dialect: &dyn Dialect,
     sql: &str,
+    limits: PlanLimits<'_>,
 ) -> GgsResult<(Vec<String>, Vec<Vec<Value>>)> {
-    run_plan_statements_with(reader, conn, dialect, sql, PlanOptions::default())
+    run_plan_statements_with(reader, conn, dialect, sql, PlanOptions::default(), limits)
 }
 
 /// [`run_plan_statements`] with explain options.
@@ -118,10 +121,11 @@ pub fn run_plan_statements_with<R: StatementPlanReader + ?Sized>(
     dialect: &dyn Dialect,
     sql: &str,
     options: PlanOptions,
+    limits: PlanLimits<'_>,
 ) -> GgsResult<(Vec<String>, Vec<Vec<Value>>)> {
     let trimmed = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
     if trimmed.trim().is_empty() {
-        return Err(GgsError::other("There is no statement to explain."));
+        return Err(crate::errors::nothing_to_explain());
     }
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Value>> = Vec::new();
@@ -133,12 +137,7 @@ pub fn run_plan_statements_with<R: StatementPlanReader + ?Sized>(
         .rposition(|s| s.returns_rows)
         .map_or(statements.len(), |i| i + 1);
     for (index, statement) in statements.iter().enumerate() {
-        let (results, _) = match conn.run(
-            &statement.sql,
-            &[],
-            &CommandOptions::default(),
-            &CancellationToken::none(),
-        ) {
+        let (results, _) = match limits.run(conn, &statement.sql) {
             Ok(answer) => answer,
             Err(error) => {
                 for cleanup in statements.iter().skip(cleanup_from.max(index + 1)) {
@@ -276,9 +275,38 @@ mod tests {
             &mut conn,
             &crate::testing::TestDialect,
             "SELECT FAIL",
+            PlanLimits::new(&CancellationToken::none(), 0),
         );
         assert!(outcome.is_err());
         assert_eq!(server.log(), vec!["PLAN ON", "SELECT FAIL", "PLAN OFF"]);
+    }
+
+    #[test]
+    fn stop_ends_the_plan_and_still_switches_the_mode_off() {
+        let server = crate::testing::FakeServer::new();
+        let mut conn = crate::testing::FakeConnection {
+            server: server.clone(),
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let outcome = run_plan_statements(
+            &Switching,
+            &mut conn,
+            &crate::testing::TestDialect,
+            "SELECT 1",
+            PlanLimits::new(&cancel, 30),
+        );
+        assert!(
+            matches!(outcome, Err(gogosql_abstractions::GgsError::Cancelled)),
+            "{outcome:?}"
+        );
+        assert_eq!(server.log(), vec!["PLAN OFF"]);
+    }
+
+    #[test]
+    fn plan_statements_carry_the_command_timeout() {
+        let cancel = CancellationToken::none();
+        assert_eq!(PlanLimits::new(&cancel, 42).options().timeout_seconds, 42);
     }
 
     #[test]

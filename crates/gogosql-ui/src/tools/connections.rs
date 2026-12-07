@@ -241,7 +241,10 @@ impl ConnectionsTool {
                                         .renaming
                                         .get_or_insert_with(|| (folder.clone(), folder.clone()));
                                     ui.label(t("Connections_RenameFolder"));
-                                    ui.text_edit_singleline(&mut editing.1);
+                                    crate::widgets::name_field(
+                                        ui.text_edit_singleline(&mut editing.1),
+                                        &t("Connections_RenameFolder"),
+                                    );
                                     if ui.button(t("Common_Ok")).clicked() {
                                         if let Some((from, to)) = self.renaming.take() {
                                             state.send(wb(W::RenameFolder { from, to }));
@@ -432,7 +435,10 @@ pub(crate) fn connection_menu(
             ui.close();
         }
         ui.menu_button(t("Connection_MoveToFolder"), |ui| {
-            ui.text_edit_singleline(folder_edit);
+            crate::widgets::name_field(
+                ui.text_edit_singleline(folder_edit),
+                &t("Connection_MoveToFolder"),
+            );
             if ui.button(t("Common_Ok")).clicked() {
                 state.send(wb(W::MoveConnection {
                     id: descriptor.id,

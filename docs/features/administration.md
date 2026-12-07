@@ -84,8 +84,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 | SQLite | VACUUM INTO | sqlite3 |
 | DuckDB | EXPORT DATABASE | IMPORT DATABASE |
 
-- **Notes:** the password travels in the tool's environment, never on its command line. Oracle and
-  generic ODBC connections have no backup here.
+- **Notes:** the password travels in the tool's environment, never on its command line. The tool
+  connects as the session did: through its SSH tunnel or proxy, with the password its password
+  command gave. Oracle and generic ODBC connections have no backup here.
 
 ## Users and roles
 
@@ -101,7 +102,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   holds which privilege on which columns of it (Refresh reads it again); choosing a user or
   role that holds some pre-ticks those privileges and columns, and each row's Revoke button
   previews the `REVOKE` of that privilege on those columns (on Oracle, from the whole table).
-  The statements are previewed, then run.
+  The statements are previewed, then run. Passwords and names are written as literals the way
+  the connection's dialect writes them (on MySQL a backslash is escaped unless the session runs
+  with `NO_BACKSLASH_ESCAPES`), so no character can end the literal early. A password Oracle
+  cannot take (one with a double quote) is never changed to fit: no statement is built for it, Preview SQL stays disabled and the form says why.
 - **Engines:** PostgreSQL, MySQL, SQL Server, Oracle, and generic ODBC (table privileges only).
   Column privileges on PostgreSQL, MySQL and SQL Server (which grants INSERT only on the whole
   table); Oracle grants INSERT, UPDATE and
@@ -173,7 +177,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 | Engine | Scheduler | Notes |
 |---|---|---|
 | SQL Server | SQL Server Agent (`msdb` jobs) | one T-SQL step in the current database; intervals only |
-| PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only; pg_cron: no description, needs a schedule, a rename schedules the job again, Run now runs its command in this session |
+| PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only; pg_cron: no description, needs a schedule, a rename schedules the job again, Run now runs its command in this session; a job scheduled without a name is listed under its id and is enabled, changed and dropped by it |
 | MySQL, MariaDB | events | needs a schedule; Run now runs a single-statement body in this session (a `BEGIN … END` body only runs inside the event) |
 | Oracle | `DBMS_SCHEDULER` | a statement is wrapped in a PL/SQL block; a job without a schedule is kept disabled and runs with Run now; a rename drops and recreates the job |
 | SQLite, DuckDB | — | no Jobs folder |

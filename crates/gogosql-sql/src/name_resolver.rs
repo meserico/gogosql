@@ -210,9 +210,7 @@ impl<'a> Tok<'a> {
     fn name(&self) -> Option<&'a str> {
         match self.kind {
             TokenKind::Word => Some(self.text),
-            TokenKind::QuotedIdentifier if self.text.len() >= 2 => {
-                Some(&self.text[1..self.text.len() - 1])
-            }
+            TokenKind::QuotedIdentifier => Some(crate::lex::identifier_body(self.text)),
             _ => None,
         }
     }
@@ -245,6 +243,7 @@ fn collect(
                 if t.text.starts_with('$')
                     && let Some(tag) = t.text[1..].find('$').map(|i| i + 2)
                     && t.text.len() >= 2 * tag
+                    && t.text.ends_with(&t.text[..tag])
                 {
                     let body = &t.text[tag..t.text.len() - tag];
                     collect(body, base + t.start + tag, options, schema, out);
@@ -616,6 +615,13 @@ mod tests {
         for list in [RESERVED, OBJECT_KINDS, SOURCE_STARTS] {
             assert!(list.windows(2).all(|w| w[0] < w[1]), "{list:?}");
         }
+    }
+
+    #[test]
+    fn unterminated_quotes_and_dollar_bodies_do_not_panic() {
+        assert!(schema_references("SELECT * FROM a.\"città", None, "a").len() == 1);
+        assert!(schema_references("SELECT $$èa", None, "a").is_empty());
+        assert!(schema_references("SELECT $x$a.t", None, "a").is_empty());
     }
 
     #[test]

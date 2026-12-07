@@ -184,13 +184,17 @@ impl TableConstraintDefinition {
 /// condition go.
 pub fn strip_check(text: &str) -> String {
     let mut s = text.trim();
-    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("CHECK") {
+    // `get` keeps every slice on a character boundary: catalogue text may be any language.
+    if s.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("CHECK"))
+        && !s[5..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+    {
         s = s[5..].trim_start();
     }
     // A trailing NOT VALID / NO INHERIT (PostgreSQL) is not part of the condition.
     for suffix in [" NOT VALID", " NO INHERIT"] {
-        if s.len() > suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-            s = s[..s.len() - suffix.len()].trim_end();
+        let cut = s.len().saturating_sub(suffix.len());
+        if cut > 0 && s.get(cut..).is_some_and(|t| t.eq_ignore_ascii_case(suffix)) {
+            s = s[..cut].trim_end();
         }
     }
     while s.starts_with('(') && s.ends_with(')') && encloses(s) {
@@ -320,5 +324,15 @@ mod tests {
         assert_eq!(strip_check("check (x in ('(', ')'))"), "x in ('(', ')')");
         assert_eq!(strip_check("CHECK (a > 0) NOT VALID"), "a > 0");
         assert_eq!(strip_check("a <> 1"), "a <> 1");
+        assert_eq!(strip_check("checksum > 0"), "checksum > 0");
+    }
+
+    #[test]
+    fn non_ascii_conditions_do_not_panic() {
+        assert_eq!(strip_check("città IS NOT NULL"), "città IS NOT NULL");
+        assert_eq!(strip_check("città"), "città");
+        assert_eq!(strip_check("nome <> 'perché'"), "nome <> 'perché'");
+        assert_eq!(strip_check("(x <> 'àèìòù')"), "x <> 'àèìòù'");
+        assert_eq!(strip_check("CHECK (n <> 'è') NOT VALID"), "n <> 'è'");
     }
 }

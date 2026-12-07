@@ -3,6 +3,7 @@
 use crate::params;
 use crate::value::{PgParam, Raw, decode, kind_of, simple_text, type_name};
 use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, ServerInfo, Value};
+use gogosql_data::cancel::{CancelWatch, timeout_error};
 use gogosql_data::{
     CancelHandle, ColumnOrigin, CommandOptions, DriverColumn, DriverConnection, DriverResult,
     Parameter,
@@ -14,7 +15,6 @@ use postgres::{Client, SimpleQueryMessage, Statement};
 use postgres_native_tls::MakeTlsConnector;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Where the columns of one relation come from, read once per relation oid.
@@ -584,75 +584,6 @@ impl DriverConnection for PgConnection {
 
     fn is_alive(&mut self) -> bool {
         !self.client.is_closed() && self.client.is_valid(Duration::from_secs(5)).is_ok()
-    }
-}
-
-/// Cancels the running command when the token is cancelled or the timeout elapses, and stops
-/// doing so as soon as the command is over. A cancel is sent only while `active` is held and
-/// true, and [`CancelWatch::finish`] clears it under the same lock: once `finish` returns, no
-/// cancel for this command is still on its way to hit the next one.
-struct CancelWatch {
-    registration: u64,
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    timed_out: Arc<AtomicBool>,
-    active: Arc<Mutex<bool>>,
-}
-
-impl CancelWatch {
-    fn start(
-        cancel: &CancellationToken,
-        timeout_seconds: u32,
-        interrupt: impl Fn() + Send + Sync + Clone + 'static,
-    ) -> Self {
-        let active = Arc::new(Mutex::new(true));
-        let interrupt = {
-            let active = active.clone();
-            move || {
-                let guard = active.lock();
-                if *guard {
-                    interrupt();
-                }
-            }
-        };
-        let registration = cancel.on_cancel(interrupt.clone());
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let stop = if timeout_seconds > 0 {
-            let (tx, rx) = std::sync::mpsc::channel::<()>();
-            let flag = timed_out.clone();
-            std::thread::spawn(move || {
-                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(u64::from(timeout_seconds)))
-                {
-                    flag.store(true, Ordering::SeqCst);
-                    interrupt();
-                }
-            });
-            Some(tx)
-        } else {
-            None
-        };
-        Self {
-            registration,
-            stop,
-            timed_out,
-            active,
-        }
-    }
-
-    fn finish(mut self, cancel: &CancellationToken) -> bool {
-        *self.active.lock() = false;
-        cancel.unregister(self.registration);
-        drop(self.stop.take());
-        self.timed_out.load(Ordering::SeqCst)
-    }
-}
-
-fn timeout_error(seconds: u32) -> GgsError {
-    GgsError::Database {
-        message: format!("The command did not finish within {seconds} seconds and was cancelled."),
-        sql_state: Some("57014".into()),
-        engine_code: Some("57014".into()),
-        position: None,
     }
 }
 

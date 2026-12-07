@@ -82,6 +82,12 @@ pub trait Document {
         None
     }
 
+    /// The routine debugger behind this document, when it is one; the debugger's commands
+    /// ([`crate::commands::AppCommand::Debugger`]) act on it.
+    fn as_debugger(&mut self) -> Option<&mut routine_debugger::RoutineDebuggerDocument> {
+        None
+    }
+
     /// Whether this is the welcome page (reset-layout reopens it only when nothing else is open).
     fn is_welcome(&self) -> bool {
         false

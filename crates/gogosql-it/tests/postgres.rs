@@ -74,6 +74,12 @@ fn node(s: &Session, name: &str) -> gogosql_abstractions::MetadataNode {
 
 #[test]
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn explain_plan_within_stop() {
+    scenario_explain(&session(), "SELECT 1");
+}
+
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
 fn connect_and_query() {
     let _ = IGNORE;
     let s = session();

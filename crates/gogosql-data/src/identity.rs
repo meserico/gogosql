@@ -31,6 +31,7 @@ pub fn resolve(
     let mut origins: Vec<Option<gogosql_abstractions::ColumnSource>> = vec![None; columns.len()];
     let mut written_columns: HashSet<String> = HashSet::new();
     let mut expressions = false;
+    let mut catalog_name: Option<String> = None;
     let mut schema_name: Option<String> = None;
     let mut table_name: Option<String> = None;
 
@@ -49,6 +50,7 @@ pub fn resolve(
 
         base_names[ordinal] = Some(origin.column.clone());
         origins[ordinal] = Some(gogosql_abstractions::ColumnSource {
+            catalog: origin.catalog.clone().filter(|c| !c.is_empty()),
             schema: origin.schema.clone().filter(|s| !s.is_empty()),
             table: origin.table.clone(),
             column: origin.column.clone(),
@@ -72,6 +74,9 @@ pub fn resolve(
         }
         if schema_name.is_none() {
             schema_name = origin.schema.clone();
+        }
+        if catalog_name.is_none() {
+            catalog_name = origin.catalog.clone().filter(|c| !c.is_empty());
         }
 
         if origin.is_key || origin.is_auto_increment {
@@ -111,6 +116,7 @@ pub fn resolve(
         // Not editable, but still one table: its foreign keys can be followed all the same.
         return ResultIdentity {
             reason: ResultEditability::NoKey,
+            catalog_name,
             schema_name,
             table_name,
             base_column_names: base_names,
@@ -122,7 +128,15 @@ pub fn resolve(
     let table = table_name.unwrap_or_default();
     ResultIdentity {
         reason: ResultEditability::Editable,
-        qualified_name: Some(dialect.qualified_name(schema_name.as_deref(), &table)),
+        // The catalogue the engine reported qualifies the name: a result read from
+        // `archive.dbo.orders` is written back there, not into `dbo.orders` of the current
+        // database.
+        qualified_name: Some(dialect.qualified_name_in(
+            catalog_name.as_deref(),
+            schema_name.as_deref(),
+            &table,
+        )),
+        catalog_name,
         schema_name,
         table_name: Some(table),
         key_ordinals: keys,
@@ -256,5 +270,24 @@ mod tests {
         let id = resolve_plain(&[a]);
         assert_eq!(id.qualified_name.as_deref(), Some("\"main\".\"t\""));
         assert_eq!(id.schema_name.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn a_catalogue_the_engine_reported_qualifies_the_written_table() {
+        let mut a = col("id", "orders", "id", true);
+        let origin = a.origin.as_mut().unwrap();
+        origin.catalog = Some("archive".into());
+        origin.schema = Some("dbo".into());
+        let id = resolve_plain(&[a]);
+        assert!(id.is_editable());
+        assert_eq!(
+            id.qualified_name.as_deref(),
+            Some("\"archive\".\"dbo\".\"orders\"")
+        );
+        assert_eq!(id.catalog_name.as_deref(), Some("archive"));
+        assert_eq!(
+            id.origins[0].as_ref().and_then(|o| o.catalog.as_deref()),
+            Some("archive")
+        );
     }
 }

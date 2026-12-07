@@ -220,24 +220,17 @@ impl TransferData {
                 let log2 = log.clone();
                 let ctx2 = ctx.clone();
                 let name = map.target_name.clone();
-                let n = db_copy::copy_table(
-                    &source,
-                    &target,
-                    map,
-                    &options,
-                    &|| cancel.is_cancelled(),
-                    &mut |w| {
-                        let mut l = log2.lock();
-                        let line = format!("   {name}: {w}");
-                        if l.last()
-                            .is_some_and(|x| x.starts_with(&format!("   {name}: ")))
-                        {
-                            l.pop();
-                        }
-                        l.push(line);
-                        ctx2.request_repaint();
-                    },
-                );
+                let n = db_copy::copy_table(&source, &target, map, &options, cancel, &mut |w| {
+                    let mut l = log2.lock();
+                    let line = format!("   {name}: {w}");
+                    if l.last()
+                        .is_some_and(|x| x.starts_with(&format!("   {name}: ")))
+                    {
+                        l.pop();
+                    }
+                    l.push(line);
+                    ctx2.request_repaint();
+                });
                 match n {
                     Ok(n) => {
                         total += n;
@@ -466,11 +459,14 @@ impl Overlay for TransferData {
                 let ddl = db_copy::prepare_statements(target, m, self.options.mode).join(";\n");
                 if !ddl.is_empty() {
                     let mut shown: &str = &ddl;
-                    ui.add(
-                        egui::TextEdit::multiline(&mut shown)
-                            .code_editor()
-                            .desired_rows(3)
-                            .desired_width(f32::INFINITY),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(&mut shown)
+                                .code_editor()
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        ),
+                        &t("A11y_Preview"),
                     );
                 }
             }

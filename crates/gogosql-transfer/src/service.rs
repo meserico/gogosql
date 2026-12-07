@@ -21,6 +21,7 @@ use gogosql_abstractions::{
     InferredColumnType, MetadataNode, MetadataNodeKind, RejectedRow, ScriptKind, TableDefinition,
     TaskContext, TaskProgress, Value, ValueKind,
 };
+use gogosql_data::admin::ObjectAdmin;
 use gogosql_data::{CommandOptions, DriverColumn, DriverConnection, DriverResult};
 use gogosql_sql::Dialect;
 use std::collections::HashMap;
@@ -509,7 +510,11 @@ impl TransferService {
         row_count: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<(DataSchema, Vec<DataRow>)> {
-        let mut source = open_source(path, format, options, &TransferContext::none())?;
+        let context = TransferContext {
+            row_limit: Some(row_count.max(1)),
+            ..TransferContext::none()
+        };
+        let mut source = open_source(path, format, options, &context)?;
         let schema = source.read_schema(cancel)?;
         let mut rows = Vec::new();
         for batch in Batches::of(source.as_mut(), row_count.max(1), cancel) {
@@ -540,7 +545,7 @@ impl TransferService {
         let schema = source.read_schema(cancel)?;
         let mappings = resolve_mappings(request, &schema);
         let columns = if request.target_columns.is_empty() {
-            infer_columns(request, &schema, &context, cancel)?
+            infer_columns(request, &schema, source.as_mut(), cancel)?.0
         } else {
             request.target_columns.clone()
         };
@@ -597,7 +602,14 @@ impl TransferService {
         let target = &request.target_qualified_name;
         if request.create_target_if_missing && !target_exists(conn.as_mut(), target, cancel)? {
             let columns = if request.target_columns.is_empty() {
-                infer_columns(request, &schema, &transfer_context, cancel)?
+                let (columns, sample) = infer_columns(request, &schema, source.as_mut(), cancel)?;
+                if !sample.is_empty() {
+                    source = Box::new(Replayed {
+                        read: sample.into_iter(),
+                        rest: source,
+                    });
+                }
+                columns
             } else {
                 request.target_columns.clone()
             };
@@ -621,15 +633,9 @@ impl TransferService {
                 )?,
             }
         }
-        for statement in &request.before_statements {
-            execute(conn.as_mut(), statement, &[], cancel)?;
-        }
-
-        // Read once the table is certainly there, created or not, and before the transaction: the
-        // types decide how each text value from the file is bound.
-        let target_types = read_column_types(conn.as_mut(), target, cancel)?;
-
-        // The driver says whether its engine takes savepoints, and which statements set one.
+        // Everything that can be refused in advance is checked before any "before" statement runs:
+        // those may change the database for good (triggers or constraints switched off), and once
+        // one has run the "after" statements must run whatever happens.
         let skip_rows = request.error_policy == ImportErrorPolicy::SkipRow;
         let has_savepoints = conn.supports_savepoints();
         let use_transaction = !skip_rows || has_savepoints;
@@ -642,16 +648,6 @@ impl TransferService {
                  have. Choose to stop at the first error, or append instead of replacing.",
             ));
         }
-
-        if use_transaction {
-            conn.begin()?;
-        }
-        let mut inserted = 0u64;
-        let mut row_number = 0u64;
-        let mut rejected = Vec::new();
-        let mut rejected_values: Vec<(u64, String, DataRow)> = Vec::new();
-        let keep_rejected = request.rejected_rows_file.is_some();
-
         let insert_sql = if request.upsert_keys.is_empty() {
             insert_statement(dialect.as_ref(), target, &mappings)
         } else {
@@ -671,7 +667,25 @@ impl TransferService {
                 GgsError::other("This engine has no upsert, or the key columns are not mapped.")
             })?
         };
+
+        let mut inserted = 0u64;
+        let mut row_number = 0u64;
+        let mut rejected = Vec::new();
+        let mut rejected_values: Vec<(u64, String, DataRow)> = Vec::new();
+        let keep_rejected = request.rejected_rows_file.is_some();
+        let mut began = false;
+        // From here on every exit goes through `outcome`, so the "after" statements always run.
         let outcome = (|| -> GgsResult<()> {
+            for statement in &request.before_statements {
+                execute(conn.as_mut(), statement, &[], cancel)?;
+            }
+            // Read once the table is certainly there, created or not, and before the transaction:
+            // the types decide how each text value from the file is bound.
+            let target_types = read_column_types(conn.as_mut(), target, cancel)?;
+            if use_transaction {
+                conn.begin()?;
+                began = true;
+            }
             if request.conflict_policy == ImportConflictPolicy::ReplaceAll {
                 execute(conn.as_mut(), &format!("DELETE FROM {target}"), &[], cancel)?;
             }
@@ -682,7 +696,7 @@ impl TransferService {
                     if skip_with_savepoints {
                         conn.savepoint(ROW_SAVEPOINT)?;
                     }
-                    let kept = (keep_rejected && skip_rows).then(|| row.clone());
+                    let kept = (keep_rejected && skip_rows).then(|| mapped_values(&mappings, &row));
                     match insert_row(
                         conn.as_mut(),
                         dialect.as_ref(),
@@ -735,7 +749,7 @@ impl TransferService {
             Ok(())
         })();
 
-        if outcome.is_err() && use_transaction {
+        if outcome.is_err() && began {
             // A rollback fails when the connection is already gone or the commit itself was
             // what failed. The engine then discards the transaction on its own, and the error
             // worth reporting is the one that caused all this.
@@ -837,6 +851,11 @@ fn transfer_context_for(endpoint: &dyn TransferEndpoint, source: &ExportSource) 
             ExportSource::Table { display_name, .. } => Some(display_name.clone()),
             ExportSource::Query { .. } => None,
         },
+        source_qualified_name: match source {
+            ExportSource::Table { qualified_name, .. } => Some(qualified_name.clone()),
+            ExportSource::Query { .. } => None,
+        },
+        row_limit: None,
     }
 }
 
@@ -1150,6 +1169,10 @@ pub fn file_names_for(sources: &[ExportSource], format: &dyn DataFormat) -> Vec<
             if stem.is_empty() {
                 stem = "export".into();
             }
+            if let Some(at) = reserved_device_name_end(&stem) {
+                // After the device part, which is what Windows looks at.
+                stem.insert(at, '_');
+            }
             let mut name = format!("{stem}{extension}");
             let mut suffix = 2;
             while !taken.insert(name.to_lowercase()) {
@@ -1159,6 +1182,23 @@ pub fn file_names_for(sources: &[ExportSource], format: &dyn DataFormat) -> Vec<
             name
         })
         .collect()
+}
+
+/// Where the device part of `stem` ends when Windows reserves it for a device (`CON`, `NUL`,
+/// `COM1`…), `None` otherwise. The part before the first dot counts, case ignored: `con.orders` is
+/// refused as well.
+fn reserved_device_name_end(stem: &str) -> Option<usize> {
+    let base = stem.split('.').next().unwrap_or_default();
+    let upper = base.trim_end().to_ascii_uppercase();
+    let reserved = match upper.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
+        _ => {
+            upper.len() == 4
+                && matches!(&upper.as_bytes()[..3], b"COM" | b"LPT")
+                && matches!(upper.as_bytes()[3], b'1'..=b'9')
+        }
+    };
+    reserved.then_some(base.trim_end().len())
 }
 
 fn item(
@@ -1476,16 +1516,17 @@ fn is_row_error(error: &GgsError) -> bool {
     }
 }
 
-/// Reads a sample of the file and works out what each column holds. The sample is read through a
-/// second reader over the same file, so inference never consumes rows the import needs.
+/// Reads a sample of the file and works out what each column holds. The sample comes from the
+/// import's own source, and the rows read are handed back for the import to replay first, so the
+/// file is parsed once.
 fn infer_columns(
     request: &ImportRequest,
     schema: &DataSchema,
-    context: &TransferContext,
+    source: &mut dyn DataSource,
     cancel: &CancellationToken,
-) -> GgsResult<Vec<InferredColumn>> {
+) -> GgsResult<(Vec<InferredColumn>, Vec<DataRow>)> {
     if request.type_sample_size == 0 {
-        return Ok(schema
+        let columns = schema
             .columns
             .iter()
             .map(|c| InferredColumn {
@@ -1494,26 +1535,52 @@ fn infer_columns(
                 is_nullable: true,
                 type_name: None,
             })
-            .collect());
+            .collect();
+        return Ok((columns, Vec::new()));
     }
-    let mut source = open_source(
-        &request.source_path,
-        request.format.as_ref(),
-        &request.options,
-        context,
-    )?;
-    source.read_schema(cancel)?;
     let mut rows = Vec::new();
-    for batch in Batches::of(source.as_mut(), request.type_sample_size, cancel) {
+    for batch in Batches::of(source, request.type_sample_size, cancel) {
         rows.extend(batch?);
         if rows.len() >= request.type_sample_size {
             break;
         }
     }
-    Ok(infer(schema, &rows))
+    Ok((infer(schema, &rows), rows))
 }
 
-/// The rows an import skipped, as CSV: row number, reason, then the file's values.
+/// A source whose first rows were already read (a type sample): they come out again before the
+/// rest. **Decorator** (GoF) over a [`DataSource`].
+struct Replayed {
+    read: std::vec::IntoIter<DataRow>,
+    rest: Box<dyn DataSource>,
+}
+
+impl DataSource for Replayed {
+    fn read_schema(&mut self, cancel: &CancellationToken) -> GgsResult<DataSchema> {
+        self.rest.read_schema(cancel)
+    }
+
+    fn read_batch(
+        &mut self,
+        batch_size: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<DataRow>>> {
+        match crate::format::next_slice(&mut self.read, batch_size.max(1), cancel)? {
+            Some(rows) => Ok(Some(rows)),
+            None => self.rest.read_batch(batch_size, cancel),
+        }
+    }
+}
+
+/// The values of `row` that the mappings use, one per mapping and in mapping order: the rejected
+/// rows file's header lists exactly these columns.
+fn mapped_values(mappings: &[ColumnMapping], row: &DataRow) -> DataRow {
+    mappings
+        .iter()
+        .map(|m| row.get(m.source_index).cloned().unwrap_or(Value::Null))
+        .collect()
+}
+
 fn write_rejected_rows(
     path: &std::path::Path,
     mappings: &[ColumnMapping],
@@ -1580,6 +1647,9 @@ pub fn create_table_statement(
     )
 }
 
+/// Creates the missing target with exactly the statement [`create_table_statement`] previews.
+/// A plain CREATE TABLE, after asking whether the table is there: IF NOT EXISTS is not SQL that
+/// SQL Server or Oracle accept.
 fn create_target(
     conn: &mut dyn DriverConnection,
     dialect: &dyn Dialect,
@@ -1588,40 +1658,8 @@ fn create_target(
     inferred: &[InferredColumn],
     cancel: &CancellationToken,
 ) -> GgsResult<()> {
-    let declarations: Vec<String> = mappings
-        .iter()
-        .map(|mapping| {
-            // A column the sample said nothing about falls back to text, which accepts anything.
-            let found = inferred
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(&mapping.source_column));
-            let type_name = match found {
-                Some(c) if c.type_name.as_deref().is_some_and(|t| !t.trim().is_empty()) => c
-                    .type_name
-                    .as_deref()
-                    .unwrap_or_default()
-                    .trim()
-                    .to_string(),
-                Some(c) => dialect.column_type_name(c.kind),
-                None => dialect.column_type_name(InferredColumnType::Text),
-            };
-            format!(
-                "{} {type_name}",
-                dialect.quote_identifier(&mapping.target_column)
-            )
-        })
-        .collect();
-    // A plain CREATE TABLE, after asking whether the table is there: IF NOT EXISTS is not SQL that
-    // SQL Server or Oracle accept, and on those engines every such import used to fail.
-    execute(
-        conn,
-        &format!(
-            "CREATE TABLE {qualified_name} ({})",
-            declarations.join(", ")
-        ),
-        &[],
-        cancel,
-    )
+    let statement = create_table_statement(dialect, qualified_name, mappings, inferred);
+    execute(conn, &statement, &[], cancel).map(|_| ())
 }
 
 /// The kind and engine type of each target column, by lower-cased name; empty when the driver
@@ -2090,11 +2128,14 @@ fn write_script(
         // a second handle that shares its position; the script goes on after it.
         let format = SqlInsertDataFormat;
         let output = Box::new(data_file);
-        let mut sink = format.create_multi_table_sink(
+        let mut sink = crate::formats::sql_insert::SqlInsertSink::new(
             output,
             &format.create_options(),
-            &TransferContext::with_dialect(dialect.clone()),
-        )?;
+            dialect.clone(),
+            None,
+            true,
+        );
+        let admin = gogosql_data::admin::for_provider(&dialect.provider_id());
         let count = plan.tables.len();
         for (position, table) in plan.tables.iter().enumerate() {
             let node = &objects[table.index];
@@ -2121,6 +2162,16 @@ fn write_script(
                 ),
                 _ => dialect.quote_identifier(&node.name),
             };
+            // A table created with an identity column takes the script's explicit key values only
+            // once the engine is asked to.
+            let identity = table
+                .definition
+                .as_ref()
+                .filter(|d| d.columns.iter().any(|c| c.identity.is_some()))
+                .and_then(|_| admin.identity_insert(dialect.as_ref(), &target));
+            if let Some(identity) = &identity {
+                sink.statement(&identity.on)?;
+            }
             let shared = std::cell::RefCell::new(&mut sink);
             // The table's own column names (not made unique): the statements insert into those
             // columns.
@@ -2131,14 +2182,24 @@ fn write_script(
                 request.batch_size,
                 false,
                 cancel,
-                &mut |schema| shared.borrow_mut().begin_table(&target, schema, cancel),
-                &mut |b| shared.borrow_mut().write(b, cancel),
+                &mut |schema| {
+                    MultiTableDataSink::begin_table(
+                        &mut **shared.borrow_mut(),
+                        &target,
+                        schema,
+                        cancel,
+                    )
+                },
+                &mut |b| MultiTableDataSink::write(&mut **shared.borrow_mut(), b, cancel),
                 &mut |_| {},
             )?;
-            sink.end_table(cancel)?;
+            MultiTableDataSink::end_table(&mut sink, cancel)?;
+            if let Some(identity) = &identity {
+                sink.statement(&identity.off)?;
+            }
             plan.rows.insert(table.index, written);
         }
-        sink.complete(cancel)?;
+        MultiTableDataSink::complete(&mut sink, cancel)?;
         drop(sink);
         // SQL Server wants a view or a routine to start a batch of its own.
         if !terminator.is_empty() {
@@ -2202,6 +2263,32 @@ mod tests {
     }
 
     #[test]
+    fn rejected_rows_keep_only_the_mapped_columns_in_mapping_order() {
+        let mappings = vec![
+            ColumnMapping {
+                source_column: "c".into(),
+                target_column: "x".into(),
+                source_index: 2,
+            },
+            ColumnMapping {
+                source_column: "a".into(),
+                target_column: "y".into(),
+                source_index: 0,
+            },
+        ];
+        let row = vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)];
+        let kept = mapped_values(&mappings, &row);
+        assert_eq!(kept, vec![Value::Int(3), Value::Int(1)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rejected.csv");
+        write_rejected_rows(&path, &mappings, &[(7, "bad".into(), kept)]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "row_number,reason,c,a\n7,bad,3,1\n"
+        );
+    }
+
+    #[test]
     fn file_names_are_valid_and_unique() {
         let sources = vec![
             ExportSource::Table {
@@ -2220,6 +2307,18 @@ mod tests {
                 sql: "x".into(),
                 display_name: " .. ".into(),
             },
+            ExportSource::Query {
+                sql: "x".into(),
+                display_name: "con".into(),
+            },
+            ExportSource::Query {
+                sql: "x".into(),
+                display_name: "Com1.data".into(),
+            },
+            ExportSource::Query {
+                sql: "x".into(),
+                display_name: "console".into(),
+            },
         ];
         let names = file_names_for(&sources, &crate::formats::CsvDataFormat);
         assert_eq!(
@@ -2228,7 +2327,10 @@ mod tests {
                 "dbo.orders.csv",
                 "DBO.ORDERS_2.csv",
                 "a_b_c.csv",
-                "export.csv"
+                "export.csv",
+                "con_.csv",
+                "Com1_.data.csv",
+                "console.csv"
             ]
         );
     }

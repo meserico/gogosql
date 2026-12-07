@@ -14,8 +14,8 @@ use crate::theme::Palette;
 use crate::widgets::{self, IconButton};
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, GgsError, GgsResult, MetadataNode,
-    MetadataNodeKind, ScriptKind,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, CancellationToken, GgsError, GgsResult,
+    MetadataNode, MetadataNodeKind, ScriptKind,
 };
 use gogosql_data::Session;
 use gogosql_data::admin::Engine;
@@ -160,7 +160,7 @@ fn copy_to(
     sessions: &[Arc<Session>],
     cart: &Cart,
     target: &Session,
-    cancelled: &dyn Fn() -> bool,
+    cancel: &CancellationToken,
 ) -> GgsResult<String> {
     if target.descriptor().is_read_only {
         return Err(GgsError::other("The target connection is read-only."));
@@ -195,7 +195,7 @@ fn copy_to(
                     target,
                     &map,
                     &options,
-                    cancelled,
+                    cancel,
                     &mut |_| {},
                 )?;
                 log.push(format!("✓ {}: {rows} row(s)", item.node.name));
@@ -293,15 +293,12 @@ impl CartTool {
         &mut self,
         state: &AppState,
         title: &str,
-        work: impl FnOnce(&dyn Fn() -> bool) -> GgsResult<String> + Send + 'static,
+        work: impl FnOnce(&CancellationToken) -> GgsResult<String> + Send + 'static,
     ) {
         let descriptor = BackgroundTaskDescriptor::new(title).category(BackgroundTaskCategory::Ddl);
         self.log.clear();
         self.script = None;
-        self.working = Some(state.spawn(descriptor, move |_, cancel| {
-            let c = cancel.clone();
-            work(&move || c.is_cancelled())
-        }));
+        self.working = Some(state.spawn(descriptor, move |_, cancel| work(cancel)));
     }
 
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
@@ -430,8 +427,8 @@ impl CartTool {
                 && let Some(target) = target.clone()
             {
                 let (s, c) = (sessions.clone(), cart.clone());
-                self.start(state, "Cart_CopyTo", move |cancelled| {
-                    copy_to(&s, &c, &target, cancelled)
+                self.start(state, "Cart_CopyTo", move |cancel| {
+                    copy_to(&s, &c, &target, cancel)
                 });
             }
             if ui
@@ -488,11 +485,14 @@ impl CartTool {
                                 ui.checkbox(&mut item.include_ddl, "DDL");
                                 if item.node.is_relation() {
                                     ui.checkbox(&mut item.include_data, t("Cart_Data"));
-                                    ui.add_enabled(
-                                        item.include_data,
-                                        egui::TextEdit::singleline(&mut item.filter)
-                                            .hint_text(t("Cart_FilterHint"))
-                                            .desired_width(220.0),
+                                    crate::widgets::name_field(
+                                        ui.add_enabled(
+                                            item.include_data,
+                                            egui::TextEdit::singleline(&mut item.filter)
+                                                .hint_text(t("Cart_FilterHint"))
+                                                .desired_width(220.0),
+                                        ),
+                                        &t("Cart_FilterHint"),
                                     );
                                 }
                             });
@@ -505,12 +505,15 @@ impl CartTool {
                             (t("Cart_PreScript"), &mut cart.pre_script),
                             (t("Cart_PostScript"), &mut cart.post_script),
                         ] {
-                            ui.label(RichText::new(label).color(p.muted));
-                            ui.add(
-                                egui::TextEdit::multiline(text)
-                                    .code_editor()
-                                    .desired_rows(3)
-                                    .desired_width(f32::INFINITY),
+                            ui.label(RichText::new(label.as_str()).color(p.muted));
+                            crate::widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::multiline(text)
+                                        .code_editor()
+                                        .desired_rows(3)
+                                        .desired_width(f32::INFINITY),
+                                ),
+                                &label,
                             );
                         }
                         if !self.log.is_empty() {

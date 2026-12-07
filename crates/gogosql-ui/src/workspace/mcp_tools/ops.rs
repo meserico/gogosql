@@ -55,7 +55,9 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
             let sql = c.arg("sql");
             mcp_exec::check(&s, &sql, c.grant())
                 .map_err(|r| mcp_exec::refusal_text(&r, power_name))?;
-            let plan = s.explain(&sql).map_err(|e| e.to_string())?;
+            let plan = s
+                .explain(&sql, &gogosql_abstractions::CancellationToken::new(), 0)
+                .map_err(|e| e.to_string())?;
             Ok(json!({"text": plan.text, "native": plan.native, "estimated": plan.is_estimated}))
         }
         "classify_sql" => classify(c),
@@ -89,12 +91,11 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
             let limit = c.int("limit").unwrap_or(50).min(1000);
             let entries = lib
                 .history
-                .search(&c.arg("filter"))
+                .search(&c.arg("filter"), limit)
                 .map_err(|e| e.to_string())?;
             Ok(Json::Array(
                 entries
                     .into_iter()
-                    .take(limit)
                     .map(|e| serde_json::to_value(e).unwrap_or_default())
                     .collect(),
             ))
@@ -898,17 +899,18 @@ fn data_compare(c: &Ctx) -> Result<Json, String> {
     )
     .map_err(|e| e.to_string())?;
     let flag_or = |k: &str, default: bool| c.args[k].as_bool().unwrap_or(default);
-    let mut script: Vec<&String> = Vec::new();
-    if flag_or("deletes", false) {
-        script.extend(&out.deletes);
-    }
-    if flag_or("updates", true) {
-        script.extend(&out.updates);
-    }
-    if flag_or("inserts", true) {
-        script.extend(&out.inserts);
-    }
-    let cap = c.max_rows();
+    let kinds = (
+        flag_or("inserts", true),
+        flag_or("updates", true),
+        flag_or("deletes", false),
+    );
+    // The script is spooled to disk; only its first statements are kept in memory and shown.
+    let statements = out.statement_count(kinds.0, kinds.1, kinds.2);
+    let shown: Vec<&str> = out
+        .preview(kinds.0, kinds.1, kinds.2)
+        .into_iter()
+        .take(c.max_rows())
+        .collect();
     let sample = |kind: char| -> Vec<&String> {
         out.samples
             .iter()
@@ -918,13 +920,13 @@ fn data_compare(c: &Ctx) -> Result<Json, String> {
     };
     Ok(json!({
         "identical": out.same,
-        "toInsert": out.inserts.len(),
-        "toUpdate": out.updates.len(),
-        "toDelete": out.deletes.len(),
+        "toInsert": out.inserts.count,
+        "toUpdate": out.updates.count,
+        "toDelete": out.deletes.count,
         "samples": {"insert": sample('+'), "update": sample('~'), "delete": sample('-')},
-        "syncScript": script.iter().take(cap).collect::<Vec<_>>(),
-        "syncScriptStatements": script.len(),
-        "syncScriptTruncated": script.len() > cap,
+        "syncScriptTruncated": statements > shown.len(),
+        "syncScript": shown,
+        "syncScriptStatements": statements,
     }))
 }
 
@@ -1052,8 +1054,15 @@ fn transfer(c: &Ctx) -> Result<Json, String> {
         source_filter: filter,
         ..CopyOptions::default()
     };
-    let rows = db_copy::copy_table(&a, &b, &map, &options, &|| false, &mut |_| {})
-        .map_err(|e| e.to_string())?;
+    let rows = db_copy::copy_table(
+        &a,
+        &b,
+        &map,
+        &options,
+        &gogosql_abstractions::CancellationToken::none(),
+        &mut |_| {},
+    )
+    .map_err(|e| e.to_string())?;
     Ok(json!({"applied": true, "rows": rows, "target": target_name}))
 }
 
@@ -1114,9 +1123,9 @@ fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
     };
     let a = admin::for_provider(&s.provider().id());
     let plan = if restore {
-        a.restore(s.descriptor(), &options)
+        a.restore(&s.connected_descriptor(), &options)
     } else {
-        a.backup(s.descriptor(), &options)
+        a.backup(&s.connected_descriptor(), &options)
     }
     .ok_or("This engine has no backup here.")?;
     let shown = match &plan {
@@ -1193,12 +1202,7 @@ fn er_diagram(c: &Ctx) -> Result<Json, String> {
     Ok(json!({"svg": er_svg(&defs), "tables": defs.len()}))
 }
 
-fn xml(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use gogosql_transfer::formats::html::escape_html as xml;
 
 /// A plain SVG: tables in a grid, a line per foreign key.
 pub(super) fn er_svg(defs: &[TableDefinition]) -> String {

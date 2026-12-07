@@ -82,7 +82,7 @@ pub fn show(
         Align2::CENTER_CENTER,
         title,
         FontId::new(13.0, theme::semibold_family()),
-        Color32::WHITE,
+        Palette::of(ui.ctx()).title_bar_fg(),
     );
 
     let mut content = ui.new_child(
@@ -155,8 +155,9 @@ fn caption_button(ui: &mut Ui, icon: &str, tooltip: &str, close: bool) -> egui::
         Align2::CENTER_CENTER,
         icon,
         FontId::proportional(15.0),
-        Color32::WHITE,
+        p.title_bar_fg(),
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
     response.on_hover_text(tooltip)
 }
 
@@ -172,9 +173,10 @@ fn item(ui: &mut Ui, text: &str, shortcut: Option<&KeyboardShortcut>, enabled: b
 fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
     // Only the menu's own headers turn white; the drop-downs keep the theme's colours (popups
     // are drawn with the global style, not this scope's).
-    let hover = Palette::of(ui.ctx()).title_bar_hover();
+    let palette = Palette::of(ui.ctx());
+    let hover = palette.title_bar_hover();
     let visuals = &mut ui.style_mut().visuals;
-    visuals.override_text_color = Some(Color32::WHITE);
+    visuals.override_text_color = Some(palette.title_bar_fg());
     for w in [
         &mut visuals.widgets.inactive,
         &mut visuals.widgets.noninteractive,

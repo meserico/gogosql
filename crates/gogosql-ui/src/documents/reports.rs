@@ -839,15 +839,17 @@ impl Document for ReportsDocument {
                 }
                 Some(Shown::Grid(grid)) => {
                     if let Some(chart_state) = &mut self.chart {
-                        let (columns, rows) = gogosql_abstractions::project_shown(
-                            &grid.result.columns,
-                            &grid.result.rows.rows,
-                        );
+                        // A new run drops the chart state, so the projection is made once.
                         egui::Panel::top(Id::unique(("report_chart", self.id)))
                             .resizable(true)
                             .default_size(300.0)
                             .show(ui, |ui| {
-                                chart::show(ui, chart_state, &columns, &rows);
+                                chart::show_projected(ui, chart_state, 0, || {
+                                    gogosql_abstractions::project_shown(
+                                        &grid.result.columns,
+                                        &grid.result.rows.rows,
+                                    )
+                                });
                             });
                     }
                     for event in grid.show(ui, state) {

@@ -8,6 +8,9 @@ use gogosql_abstractions::{CancellationToken, GgsResult, ServerInfo, Value, Valu
 /// the engine said nothing (an expression, or a driver that cannot describe its results).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ColumnOrigin {
+    /// The catalogue (database) of the table, when the engine names one. A driver leaves it out
+    /// when it is the connection's current catalogue and qualifying with it is not portable;
+    /// when set, edits are written to `catalog.schema.table`.
     pub catalog: Option<String>,
     pub schema: Option<String>,
     pub table: String,
@@ -187,7 +190,12 @@ pub trait DriverConnection: Send {
     /// [`DriverResult::Rows`]; `truncated` there means the cursor stays open and
     /// [`DriverConnection::fetch_row_cursor`] reads on. `Ok(None)` (the default) when the driver
     /// has no such cursor or the statement is not a plain query: nothing ran, and the caller runs
-    /// it the ordinary way. A connection holds one cursor at a time; opening one closes the last.
+    /// it the ordinary way. That is decided before execution (prepare or describe refused, not a
+    /// query, a locking read); once the statement has been sent, its failure is returned as `Err`
+    /// and reported as the statement's error, never run a second time; a statement that ran and
+    /// returned no result set answers [`DriverResult::Affected`], also never run again. The command timeout and
+    /// the cancellation token cover the execution as well as the reading. A connection holds one
+    /// cursor at a time; opening one closes the last.
     fn open_row_cursor(
         &mut self,
         _sql: &str,
@@ -331,6 +339,8 @@ pub struct RowBatcher<'a> {
     pub batch_size: usize,
     pub handed: bool,
     pub on_batch: &'a mut RowBatchSink<'a>,
+    /// Rows pushed so far.
+    seen: usize,
 }
 
 impl<'a> RowBatcher<'a> {
@@ -341,12 +351,19 @@ impl<'a> RowBatcher<'a> {
             batch_size,
             handed: false,
             on_batch,
+            seen: 0,
         }
+    }
+
+    /// How many rows were pushed so far, handed over or not.
+    pub fn rows_seen(&self) -> usize {
+        self.seen
     }
 
     /// Adds a row; hands the batch over once it is full.
     pub fn push(&mut self, columns: &[DriverColumn], row: Vec<Value>) -> GgsResult<()> {
         self.batch.push(row);
+        self.seen += 1;
         if self.batch.len() >= self.batch_size {
             self.flush(columns)?;
         }

@@ -3,6 +3,7 @@
 //! Used to tell an edit of a routine's body from a rename: a body whose header names another
 //! routine creates that one, and the old one has to be dropped.
 
+use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::TokenKind;
 use regex::Regex;
 use std::sync::LazyLock;
@@ -38,18 +39,6 @@ pub fn try_read_name(body: &str) -> Option<(Option<String>, String)> {
         .map(|m| unquote(slice(m)).to_string());
     let name = unquote(captures.name("name").map_or("", slice)).to_string();
     Some((schema, name))
-}
-
-fn unquote(identifier: &str) -> &str {
-    let quoted = identifier.len() >= 2
-        && ((identifier.starts_with('`') && identifier.ends_with('`'))
-            || (identifier.starts_with('"') && identifier.ends_with('"'))
-            || (identifier.starts_with('[') && identifier.ends_with(']')));
-    if quoted {
-        &identifier[1..identifier.len() - 1]
-    } else {
-        identifier
-    }
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@
 use gogosql_abstractions::{
     ConnectionDescriptor, MetadataNode, MetadataNodeKind, ProviderId, TableDefinition,
 };
-use gogosql_sql::Dialect;
+use gogosql_sql::{Dialect, standard_literal};
 use std::path::{Path, PathBuf};
 
 /// Privileges narrowed to columns, as `GRANT`/`REVOKE` take them: `SELECT (a, b)`; the
@@ -411,15 +411,23 @@ pub trait ObjectAdmin: Send + Sync {
         let bare = !v.is_empty()
             && v.chars()
                 .all(|c| c.is_ascii_alphanumeric() || "_.-".contains(c));
-        let literal = if bare { v.to_string() } else { lit(v) };
-        Some(match self.engine() {
+        let engine = self.engine();
+        let literal = if bare {
+            v.to_string()
+        } else {
+            engine_literal(engine, v)
+        };
+        Some(match engine {
             Engine::PostgreSql => format!(
                 "ALTER SYSTEM SET {name} = {};\nSELECT pg_reload_conf()",
-                lit(v)
+                standard_literal(v)
             ),
             Engine::MySql => format!("SET GLOBAL {name} = {literal}"),
             Engine::SqlServer => {
-                format!("EXEC sp_configure {}, {literal};\nRECONFIGURE", lit(name))
+                format!(
+                    "EXEC sp_configure {}, {literal};\nRECONFIGURE",
+                    standard_literal(name)
+                )
             }
             Engine::Oracle => format!("ALTER SYSTEM SET {name} = {literal} SCOPE = BOTH"),
             Engine::Sqlite => format!("PRAGMA {name} = {literal}"),
@@ -458,8 +466,10 @@ pub trait ObjectAdmin: Send + Sync {
     /// privileges. `schema` is the table's schema (MySQL: its database); `None` means the
     /// current one.
     fn column_grants_query(&self, schema: Option<&str>, table: &str) -> Option<String> {
+        let engine = self.engine();
+        let lit = |v: &str| engine_literal(engine, v);
         let t = lit(table);
-        Some(match self.engine() {
+        Some(match engine {
             Engine::PostgreSql => format!(
                 "SELECT c.grantee, c.privilege_type, c.column_name FROM information_schema.column_privileges c WHERE c.table_schema = {} AND c.table_name = {t} AND c.grantee <> c.grantor ORDER BY 1, 3, 2",
                 schema.map_or("current_schema()".to_string(), lit)
@@ -482,6 +492,10 @@ pub trait ObjectAdmin: Send + Sync {
             Engine::Sqlite | Engine::DuckDb | Engine::Generic => return None,
         })
     }
+    /// Why the engine cannot take `password` as typed (a localization key), for the dialog to
+    /// show; `create_user` and `change_password` answer `None` for such a password rather than
+    /// silently change it.
+    fn password_refusal(&self, password: &str) -> Option<&'static str>;
     fn create_user(&self, dialect: &dyn Dialect, name: &str, password: &str) -> Option<String>;
     fn drop_user(&self, dialect: &dyn Dialect, name: &str) -> Option<String>;
     fn create_role(&self, dialect: &dyn Dialect, name: &str) -> Option<String>;
@@ -504,6 +518,10 @@ pub trait ObjectAdmin: Send + Sync {
     fn grant_role(&self, dialect: &dyn Dialect, role: &str, grantee: &str) -> Option<String>;
 
     // ---- backup, restore, terminal ---------------------------------------------------------
+    //
+    // `descriptor` is the one the session connected with ([`crate::session::Session::
+    // connected_descriptor`]): host and port of its tunnel, the password its command gave. The
+    // stored descriptor would send the tool past the tunnel, without the password.
 
     fn backup(
         &self,
@@ -528,6 +546,13 @@ pub trait ObjectAdmin: Send + Sync {
         table: &TableDefinition,
         values: &[String],
     ) -> Option<String>;
+
+    /// What lets explicit values go into an identity column of `table` (already quoted), on
+    /// engines that refuse them otherwise. `None` where an identity column takes explicit values
+    /// as they are.
+    fn identity_insert(&self, _dialect: &dyn Dialect, _table: &str) -> Option<IdentityInsert> {
+        None
+    }
 
     // ---- constraints, import hooks, ALTER templates ------------------------------------------
 
@@ -557,9 +582,9 @@ pub trait ObjectAdmin: Send + Sync {
         let owner = node
             .schema_name
             .as_deref()
-            .map(|s| lit(&s.to_uppercase()))
+            .map(|s| d.escape_literal(s))
             .unwrap_or_else(|| "USER".into());
-        let raw = lit(&node.name.to_uppercase());
+        let raw = d.escape_literal(&node.name);
         let v = |a: &[String], b: &[String]| Some((a.to_vec(), b.to_vec()));
         match (self.engine(), what) {
             (Engine::PostgreSql, RelaxKind::Constraints) => v(
@@ -594,10 +619,10 @@ pub trait ObjectAdmin: Send + Sync {
             ),
             (Engine::SqlServer, RelaxKind::Indexes) => {
                 // Only non-clustered indexes: a disabled clustered index makes the table unreadable.
-                let object = lit(&qualified_text(node));
+                let object = gogosql_sql::unicode_literal(d, &qualified_text(node));
                 v(
                     &[format!(
-                        "DECLARE @s nvarchar(max) = N''; SELECT @s = @s + N'ALTER INDEX ' + QUOTENAME(i.name) + N' ON {} DISABLE; ' FROM sys.indexes i WHERE i.object_id = OBJECT_ID(N{object}) AND i.type = 2 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0; EXEC sp_executesql @s",
+                        "DECLARE @s nvarchar(max) = N''; SELECT @s = @s + N'ALTER INDEX ' + QUOTENAME(i.name) + N' ON {} DISABLE; ' FROM sys.indexes i WHERE i.object_id = OBJECT_ID({object}) AND i.type = 2 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0; EXEC sp_executesql @s",
                         t.replace('\'', "''")
                     )],
                     &[format!("ALTER INDEX ALL ON {t} REBUILD")],
@@ -691,10 +716,12 @@ pub trait ObjectAdmin: Send + Sync {
         if self.engine() != Engine::Oracle {
             return None;
         }
-        let owner = schema.map(lit).unwrap_or_else(|| "USER".into());
+        let owner = schema
+            .map(standard_literal)
+            .unwrap_or_else(|| "USER".into());
         Some(format!(
             "SELECT type, text FROM all_source WHERE owner = {owner} AND name = {} AND type IN ('PACKAGE', 'PACKAGE BODY') ORDER BY type, line",
-            lit(name)
+            standard_literal(name)
         ))
     }
 
@@ -703,10 +730,12 @@ pub trait ObjectAdmin: Send + Sync {
         if self.engine() != Engine::Oracle {
             return None;
         }
-        let owner = schema.map(lit).unwrap_or_else(|| "USER".into());
+        let owner = schema
+            .map(standard_literal)
+            .unwrap_or_else(|| "USER".into());
         Some(format!(
             "SELECT type, line, position, text FROM all_errors WHERE owner = {owner} AND name = {} AND type IN ('PACKAGE', 'PACKAGE BODY') ORDER BY type, sequence",
-            lit(name)
+            standard_literal(name)
         ))
     }
 
@@ -785,24 +814,26 @@ pub trait ObjectAdmin: Send + Sync {
     /// the engine has no sequence to edit.
     fn sequence_query(&self, d: &dyn Dialect, node: &MetadataNode) -> Option<String> {
         let schema = node.schema_name.as_deref().filter(|s| !s.is_empty());
-        let name = lit(&node.name);
+        let name = d.escape_literal(&node.name);
         Some(match self.engine() {
             Engine::PostgreSql => format!(
                 "SELECT start_value, increment_by, min_value, max_value, cache_size, cycle, last_value \
                  FROM pg_catalog.pg_sequences WHERE schemaname = {} AND sequencename = {name}",
-                lit(schema.unwrap_or("public"))
+                d.escape_literal(schema.unwrap_or("public"))
             ),
             Engine::SqlServer => format!(
                 "SELECT CAST(start_value AS bigint), CAST(increment AS bigint), \
                  CAST(minimum_value AS bigint), CAST(maximum_value AS bigint), \
                  CASE WHEN is_cached = 0 THEN 1 ELSE cache_size END, is_cycling, \
                  CAST(current_value AS bigint) FROM sys.sequences WHERE object_id = OBJECT_ID({})",
-                lit(&q(d, node))
+                d.escape_literal(&q(d, node))
             ),
             Engine::Oracle => format!(
                 "SELECT NULL, increment_by, min_value, max_value, cache_size, cycle_flag, last_number \
                  FROM all_sequences WHERE sequence_owner = {} AND sequence_name = {name}",
-                schema.map(lit).unwrap_or_else(|| "USER".into())
+                schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "USER".into())
             ),
             // MariaDB: a sequence reads as a one-row table of its settings.
             Engine::MySql => format!(
@@ -957,7 +988,7 @@ fn oracle_text_expression(text: &str) -> String {
             .iter()
             .find(|(_, close)| !chunk.contains(&format!("{close}'")) && !chunk.ends_with(*close))
             .map(|(open, close)| format!("q'{open}{chunk}{close}'"))
-            .unwrap_or_else(|| lit(chunk));
+            .unwrap_or_else(|| standard_literal(chunk));
         pieces.push(quoted);
     }
     if pieces.is_empty() {
@@ -979,11 +1010,13 @@ fn oracle_guarded_trigger(
     let owner = drop
         .and_then(oracle_trigger_target)
         .and_then(|(owner, _)| owner)
-        .map(|o| lit(&o))
+        .map(|o| standard_literal(&o))
         .unwrap_or_else(|| "USER".into());
     let (new_owner, new_name) =
         oracle_trigger_target(create).unwrap_or_else(|| (None, current_name.to_uppercase()));
-    let new_owner = new_owner.map(|o| lit(&o)).unwrap_or_else(|| owner.clone());
+    let new_owner = new_owner
+        .map(|o| standard_literal(&o))
+        .unwrap_or_else(|| owner.clone());
     let restore = if renamed {
         "    EXECUTE IMMEDIATE 'DROP TRIGGER \"' || v_new_owner || '\".\"' || v_new_name || '\"';\n"
             .to_string()
@@ -1021,8 +1054,8 @@ fn oracle_guarded_trigger(
          \x20   RAISE_APPLICATION_ERROR(-20001, 'The trigger does not compile, it was left as it was: ' || v_error);\n\
          \x20 END;\n\
          END;",
-        name = lit(current_name),
-        new_name = lit(&new_name),
+        name = standard_literal(current_name),
+        new_name = standard_literal(&new_name),
         text = oracle_text_expression(create.trim_end()),
     )
 }
@@ -1297,6 +1330,18 @@ impl Default for SequenceSpec {
     }
 }
 
+/// The statements around inserts that carry explicit identity values (see
+/// [`ObjectAdmin::identity_insert`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityInsert {
+    /// A query answering the table's identity column name, no row when it has none.
+    pub probe: String,
+    /// Run before the inserts.
+    pub on: String,
+    /// Run after them, whatever happened.
+    pub off: String,
+}
+
 /// The strategy for one engine family.
 #[derive(Debug, Clone, Copy)]
 pub struct EngineAdmin(pub Engine);
@@ -1308,10 +1353,6 @@ pub fn for_provider(id: &ProviderId) -> EngineAdmin {
 
 fn q(dialect: &dyn Dialect, node: &MetadataNode) -> String {
     crate::scripting::qualified_name(dialect, node)
-}
-
-fn lit(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "''"))
 }
 
 fn qualified_text(node: &MetadataNode) -> String {
@@ -1342,8 +1383,8 @@ impl ObjectAdmin for EngineAdmin {
             (Engine::SqlServer, K::Table | K::View | K::Procedure | K::Function | K::Sequence) => {
                 Some(format!(
                     "EXEC sp_rename {}, {}",
-                    lit(&qualified_text(node)),
-                    lit(new_name)
+                    d.escape_literal(&qualified_text(node)),
+                    d.escape_literal(new_name)
                 ))
             }
             (Engine::MySql, K::Table | K::View) => {
@@ -1502,7 +1543,7 @@ impl ObjectAdmin for EngineAdmin {
             Engine::PostgreSql => Some(format!("REFRESH MATERIALIZED VIEW {}", q(d, node))),
             Engine::Oracle => Some(format!(
                 "BEGIN DBMS_MVIEW.REFRESH({}); END;",
-                lit(&qualified_text(node))
+                d.escape_literal(&qualified_text(node))
             )),
             _ => None,
         }
@@ -1546,30 +1587,35 @@ impl ObjectAdmin for EngineAdmin {
             (Engine::SqlServer, RebuildIndexes) => format!("ALTER INDEX ALL ON {t} REBUILD"),
             (Engine::SqlServer, ReorganizeIndexes) => format!("ALTER INDEX ALL ON {t} REORGANIZE"),
             (Engine::SqlServer, Check) => {
-                format!("DBCC CHECKTABLE ({})", lit(&qualified_text(node)))
+                format!(
+                    "DBCC CHECKTABLE ({})",
+                    d.escape_literal(&qualified_text(node))
+                )
             }
             (Engine::Oracle, Analyze) => format!(
                 "BEGIN DBMS_STATS.GATHER_TABLE_STATS({}, {}); END;",
                 node.schema_name
                     .as_deref()
-                    .map(lit)
+                    .map(|v| d.escape_literal(v))
                     .unwrap_or_else(|| "USER".into()),
-                lit(&node.name)
+                d.escape_literal(&node.name)
             ),
             (Engine::Oracle, Check) => format!("ANALYZE TABLE {t} VALIDATE STRUCTURE"),
             (Engine::Oracle, RebuildIndexes) => format!(
                 "BEGIN FOR i IN (SELECT owner, index_name FROM all_indexes WHERE table_owner = {} AND table_name = {} AND index_type <> 'LOB') LOOP EXECUTE IMMEDIATE 'ALTER INDEX \"' || i.owner || '\".\"' || i.index_name || '\" REBUILD'; END LOOP; END;",
                 node.schema_name
                     .as_deref()
-                    .map(lit)
+                    .map(|v| d.escape_literal(v))
                     .unwrap_or_else(|| "USER".into()),
-                lit(&node.name)
+                d.escape_literal(&node.name)
             ),
             (Engine::Sqlite, Analyze) => format!("ANALYZE {t}"),
             // VACUUM works on the whole database file in SQLite.
             (Engine::Sqlite, Vacuum) => "VACUUM".to_string(),
             (Engine::Sqlite, Reindex) => format!("REINDEX {t}"),
-            (Engine::Sqlite, Check) => format!("PRAGMA integrity_check({})", lit(&node.name)),
+            (Engine::Sqlite, Check) => {
+                format!("PRAGMA integrity_check({})", d.escape_literal(&node.name))
+            }
             (Engine::DuckDb, Analyze) => format!("ANALYZE {t}"),
             (Engine::DuckDb, Vacuum) => format!("VACUUM {t}"),
             _ => return None,
@@ -1638,15 +1684,19 @@ impl ObjectAdmin for EngineAdmin {
     ) -> Option<String> {
         let t = q(d, node);
         match self.0 {
-            Engine::PostgreSql | Engine::Oracle | Engine::DuckDb => {
-                Some(format!("COMMENT ON TABLE {t} IS {}", lit(comment)))
-            }
-            Engine::MySql => Some(format!("ALTER TABLE {t} COMMENT = {}", lit(comment))),
+            Engine::PostgreSql | Engine::Oracle | Engine::DuckDb => Some(format!(
+                "COMMENT ON TABLE {t} IS {}",
+                d.escape_literal(comment)
+            )),
+            Engine::MySql => Some(format!(
+                "ALTER TABLE {t} COMMENT = {}",
+                d.escape_literal(comment)
+            )),
             Engine::SqlServer => Some(format!(
-                "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = N{}, @level0type = N'SCHEMA', @level0name = N{}, @level1type = N'TABLE', @level1name = N{}",
-                lit(comment),
-                lit(node.schema_name.as_deref().unwrap_or("dbo")),
-                lit(&node.name)
+                "EXEC sys.sp_addextendedproperty @name = N'MS_Description', @value = {}, @level0type = N'SCHEMA', @level0name = {}, @level1type = N'TABLE', @level1name = {}",
+                gogosql_sql::unicode_literal(d, comment),
+                gogosql_sql::unicode_literal(d, node.schema_name.as_deref().unwrap_or("dbo")),
+                gogosql_sql::unicode_literal(d, &node.name)
             )),
             _ => None,
         }
@@ -1943,27 +1993,31 @@ impl ObjectAdmin for EngineAdmin {
             return None;
         }
         let schema = node.schema_name.as_deref();
-        let name = lit(&node.name);
+        let name = d.escape_literal(&node.name);
         Some(match self.0 {
             Engine::PostgreSql => format!(
                 "SELECT n_live_tup AS live_rows, n_dead_tup AS dead_rows, pg_size_pretty(pg_total_relation_size(relid)) AS total_size, pg_size_pretty(pg_relation_size(relid)) AS table_size, pg_size_pretty(pg_indexes_size(relid)) AS index_size, seq_scan, idx_scan, last_vacuum, last_autovacuum, last_analyze, last_autoanalyze FROM pg_catalog.pg_stat_all_tables WHERE schemaname = {} AND relname = {name}",
-                lit(schema.unwrap_or("public"))
+                d.escape_literal(schema.unwrap_or("public"))
             ),
             Engine::MySql => format!(
                 "SELECT table_rows AS row_estimate, ROUND(data_length / 1024 / 1024, 2) AS data_mb, ROUND(index_length / 1024 / 1024, 2) AS index_mb, ROUND(data_free / 1024 / 1024, 2) AS free_mb, auto_increment, engine, table_collation, create_time, update_time, check_time FROM information_schema.tables WHERE table_schema = {} AND table_name = {name}",
-                schema.map(lit).unwrap_or_else(|| "DATABASE()".into())
+                schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "DATABASE()".into())
             ),
             Engine::SqlServer => format!(
                 "SELECT SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count END) AS row_count, CAST(SUM(p.reserved_page_count) * 8.0 / 1024 AS decimal(18,2)) AS reserved_mb, CAST(SUM(p.used_page_count) * 8.0 / 1024 AS decimal(18,2)) AS used_mb, (SELECT MAX(STATS_DATE(s.object_id, s.stats_id)) FROM sys.stats s WHERE s.object_id = OBJECT_ID({obj})) AS stats_updated FROM sys.dm_db_partition_stats p WHERE p.object_id = OBJECT_ID({obj})",
-                obj = format!("N{}", lit(&qualified_text(node)))
+                obj = gogosql_sql::unicode_literal(d, &qualified_text(node))
             ),
             Engine::Oracle => format!(
                 "SELECT num_rows, blocks, avg_row_len, last_analyzed, tablespace_name FROM all_tables WHERE owner = {} AND table_name = {name}",
-                schema.map(lit).unwrap_or_else(|| "USER".into())
+                schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "USER".into())
             ),
             Engine::DuckDb => format!(
                 "SELECT estimated_size AS row_estimate, column_count, index_count, has_primary_key FROM duckdb_tables() WHERE schema_name = {} AND table_name = {name}",
-                lit(schema.unwrap_or("main"))
+                d.escape_literal(schema.unwrap_or("main"))
             ),
             Engine::Sqlite | Engine::Generic => {
                 format!("SELECT COUNT(*) AS row_count FROM {}", q(d, node))
@@ -1971,12 +2025,12 @@ impl ObjectAdmin for EngineAdmin {
         })
     }
 
-    fn dependencies_query(&self, _d: &dyn Dialect, node: &MetadataNode) -> Option<String> {
-        let name = lit(&node.name);
+    fn dependencies_query(&self, d: &dyn Dialect, node: &MetadataNode) -> Option<String> {
+        let name = d.escape_literal(&node.name);
         let schema = node.schema_name.as_deref();
         Some(match self.0 {
             Engine::PostgreSql => {
-                let reg = lit(&format!(
+                let reg = d.escape_literal(&format!(
                     "\"{}\".\"{}\"",
                     schema.unwrap_or("public").replace('"', "\"\""),
                     node.name.replace('"', "\"\"")
@@ -1991,7 +2045,9 @@ impl ObjectAdmin for EngineAdmin {
                 )
             }
             Engine::MySql => {
-                let s = schema.map(lit).unwrap_or_else(|| "DATABASE()".into());
+                let s = schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "DATABASE()".into());
                 format!(
                     "SELECT 'dependent' AS direction, CONCAT(table_schema, '.', table_name) AS object_name, CONCAT('foreign key ', constraint_name) AS kind FROM information_schema.key_column_usage WHERE referenced_table_schema = {s} AND referenced_table_name = {name} \
                      UNION SELECT 'dependency', CONCAT(referenced_table_schema, '.', referenced_table_name), CONCAT('foreign key ', constraint_name) FROM information_schema.key_column_usage WHERE table_schema = {s} AND table_name = {name} AND referenced_table_name IS NOT NULL \
@@ -2002,7 +2058,10 @@ impl ObjectAdmin for EngineAdmin {
                 )
             }
             Engine::SqlServer => {
-                let obj = format!("OBJECT_ID(N{})", lit(&qualified_text(node)));
+                let obj = format!(
+                    "OBJECT_ID({})",
+                    gogosql_sql::unicode_literal(d, &qualified_text(node))
+                );
                 format!(
                     // Catalogue names (sysname, the server's collation) and literals or
                     // type_desc (the database's) differ in collation on many servers, which a
@@ -2015,7 +2074,9 @@ impl ObjectAdmin for EngineAdmin {
                 )
             }
             Engine::Oracle => {
-                let s = schema.map(lit).unwrap_or_else(|| "USER".into());
+                let s = schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "USER".into());
                 format!(
                     "SELECT 'dependent' AS direction, owner || '.' || name AS object_name, type AS kind FROM all_dependencies WHERE referenced_owner = {s} AND referenced_name = {name} \
                      UNION SELECT 'dependency', referenced_owner || '.' || referenced_name, referenced_type FROM all_dependencies WHERE owner = {s} AND name = {name} \
@@ -2039,28 +2100,32 @@ impl ObjectAdmin for EngineAdmin {
         })
     }
 
-    fn table_counts_query(&self, _d: &dyn Dialect, schema: Option<&str>) -> Option<String> {
+    fn table_counts_query(&self, d: &dyn Dialect, schema: Option<&str>) -> Option<String> {
         Some(match self.0 {
             Engine::PostgreSql => format!(
                 "SELECT relname AS table_name, n_live_tup AS row_count, pg_size_pretty(pg_total_relation_size(relid)) AS size FROM pg_catalog.pg_stat_user_tables WHERE schemaname = {}",
-                lit(schema.unwrap_or("public"))
+                d.escape_literal(schema.unwrap_or("public"))
             ),
             Engine::MySql => format!(
                 "SELECT table_name, table_rows AS row_count, CONCAT(ROUND((data_length + index_length) / 1024, 0), ' KB') AS size FROM information_schema.tables WHERE table_schema = {}",
-                schema.map(lit).unwrap_or_else(|| "DATABASE()".into())
+                schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "DATABASE()".into())
             ),
             Engine::SqlServer => format!(
                 "SELECT t.name AS table_name, SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count ELSE 0 END) AS row_count, CAST(CAST(SUM(p.reserved_page_count) * 8 AS bigint) AS varchar(20)) + ' KB' AS size FROM sys.dm_db_partition_stats p JOIN sys.tables t ON t.object_id = p.object_id WHERE SCHEMA_NAME(t.schema_id) = {} GROUP BY t.name",
-                lit(schema.unwrap_or("dbo"))
+                d.escape_literal(schema.unwrap_or("dbo"))
             ),
             Engine::Oracle => format!(
                 // SIZE is a reserved word in Oracle (ORA-00923); the explorer reads the columns by position.
                 "SELECT table_name, num_rows AS row_count, NULL AS table_size FROM all_tables WHERE owner = {}",
-                schema.map(lit).unwrap_or_else(|| "USER".into())
+                schema
+                    .map(|v| d.escape_literal(v))
+                    .unwrap_or_else(|| "USER".into())
             ),
             Engine::DuckDb => format!(
                 "SELECT table_name, estimated_size AS row_count, NULL AS size FROM duckdb_tables() WHERE schema_name = {}",
-                lit(schema.unwrap_or("main"))
+                d.escape_literal(schema.unwrap_or("main"))
             ),
             Engine::Sqlite | Engine::Generic => return None,
         })
@@ -2147,19 +2212,26 @@ impl ObjectAdmin for EngineAdmin {
         }
     }
 
+    fn password_refusal(&self, password: &str) -> Option<&'static str> {
+        (self.0 == Engine::Oracle && password.contains('"')).then_some("Admin_OraclePasswordQuote")
+    }
+
     fn create_user(&self, d: &dyn Dialect, name: &str, password: &str) -> Option<String> {
         let n = d.quote_identifier(name.trim());
-        let p = lit(password);
+        let p = d.escape_literal(password);
         Some(match self.0 {
             Engine::PostgreSql => format!("CREATE ROLE {n} LOGIN PASSWORD {p}"),
-            Engine::MySql => format!("CREATE USER {} IDENTIFIED BY {p}", mysql_account(name)),
+            Engine::MySql => format!("CREATE USER {} IDENTIFIED BY {p}", mysql_account(d, name)),
             Engine::SqlServer => {
                 format!("CREATE LOGIN {n} WITH PASSWORD = {p};\nCREATE USER {n} FOR LOGIN {n};")
             }
-            Engine::Oracle => format!(
-                "CREATE USER {n} IDENTIFIED BY \"{}\"",
-                password.replace('"', "")
-            ),
+            Engine::Oracle => {
+                // A password is never altered to fit: one Oracle cannot take is refused.
+                if self.password_refusal(password).is_some() {
+                    return None;
+                }
+                format!("CREATE USER {n} IDENTIFIED BY \"{password}\"")
+            }
             _ => return None,
         })
     }
@@ -2168,7 +2240,7 @@ impl ObjectAdmin for EngineAdmin {
         let n = d.quote_identifier(name);
         Some(match self.0 {
             Engine::PostgreSql => format!("DROP ROLE {n}"),
-            Engine::MySql => format!("DROP USER {}", mysql_account(name)),
+            Engine::MySql => format!("DROP USER {}", mysql_account(d, name)),
             Engine::SqlServer => format!("DROP USER IF EXISTS {n};\nDROP LOGIN {n};"),
             Engine::Oracle => format!("DROP USER {n} CASCADE"),
             _ => return None,
@@ -2179,7 +2251,7 @@ impl ObjectAdmin for EngineAdmin {
         let n = d.quote_identifier(name.trim());
         match self.0 {
             Engine::PostgreSql => Some(format!("CREATE ROLE {n} NOLOGIN")),
-            Engine::MySql => Some(format!("CREATE ROLE {}", lit(name.trim()))),
+            Engine::MySql => Some(format!("CREATE ROLE {}", d.escape_literal(name.trim()))),
             Engine::SqlServer | Engine::Oracle => Some(format!("CREATE ROLE {n}")),
             _ => None,
         }
@@ -2187,15 +2259,17 @@ impl ObjectAdmin for EngineAdmin {
 
     fn change_password(&self, d: &dyn Dialect, name: &str, password: &str) -> Option<String> {
         let n = d.quote_identifier(name);
-        let p = lit(password);
+        let p = d.escape_literal(password);
         Some(match self.0 {
             Engine::PostgreSql => format!("ALTER ROLE {n} PASSWORD {p}"),
-            Engine::MySql => format!("ALTER USER {} IDENTIFIED BY {p}", mysql_account(name)),
+            Engine::MySql => format!("ALTER USER {} IDENTIFIED BY {p}", mysql_account(d, name)),
             Engine::SqlServer => format!("ALTER LOGIN {n} WITH PASSWORD = {p}"),
-            Engine::Oracle => format!(
-                "ALTER USER {n} IDENTIFIED BY \"{}\"",
-                password.replace('"', "")
-            ),
+            Engine::Oracle => {
+                if self.password_refusal(password).is_some() {
+                    return None;
+                }
+                format!("ALTER USER {n} IDENTIFIED BY \"{password}\"")
+            }
             _ => return None,
         })
     }
@@ -2253,7 +2327,7 @@ impl ObjectAdmin for EngineAdmin {
             Engine::PostgreSql | Engine::Oracle => {
                 Some(format!("GRANT {} TO {who}", d.quote_identifier(role)))
             }
-            Engine::MySql => Some(format!("GRANT {} TO {who}", lit(role))),
+            Engine::MySql => Some(format!("GRANT {} TO {who}", d.escape_literal(role))),
             Engine::SqlServer => Some(format!(
                 "ALTER ROLE {} ADD MEMBER {who}",
                 d.quote_identifier(role)
@@ -2313,14 +2387,17 @@ impl ObjectAdmin for EngineAdmin {
                 Some(BackupPlan::Sql(format!(
                     "BACKUP DATABASE [{}] TO DISK = N{} WITH INIT, STATS = 10{}",
                     db.replace(']', "]]"),
-                    lit(&path),
+                    standard_literal(&path),
                     if o.compressed { ", COMPRESSION" } else { "" }
                 )))
             }
-            Engine::Sqlite => Some(BackupPlan::Sql(format!("VACUUM INTO {}", lit(&path)))),
+            Engine::Sqlite => Some(BackupPlan::Sql(format!(
+                "VACUUM INTO {}",
+                standard_literal(&path)
+            ))),
             Engine::DuckDb => Some(BackupPlan::Sql(format!(
                 "EXPORT DATABASE {} (FORMAT {})",
-                lit(&path),
+                standard_literal(&path),
                 if o.compressed { "PARQUET" } else { "CSV" }
             ))),
             // Data Pump writes to a server-side directory object, not a client path.
@@ -2374,11 +2451,14 @@ impl ObjectAdmin for EngineAdmin {
                 Some(BackupPlan::Sql(format!(
                     "RESTORE DATABASE [{}] FROM DISK = N{} WITH {}STATS = 10",
                     db.replace(']', "]]"),
-                    lit(&path),
+                    standard_literal(&path),
                     if o.clean { "REPLACE, " } else { "" }
                 )))
             }
-            Engine::DuckDb => Some(BackupPlan::Sql(format!("IMPORT DATABASE {}", lit(&path)))),
+            Engine::DuckDb => Some(BackupPlan::Sql(format!(
+                "IMPORT DATABASE {}",
+                standard_literal(&path)
+            ))),
             Engine::Sqlite => {
                 // The restore overwrites the open file: done by the sqlite3 shell, which the
                 // dialog runs only after the user has closed the connection.
@@ -2386,7 +2466,7 @@ impl ObjectAdmin for EngineAdmin {
                 Some(BackupPlan::Command(
                     NativeCommand::new("sqlite3")
                         .arg(file)
-                        .arg(format!(".restore {}", lit(&path))),
+                        .arg(format!(".restore {}", standard_literal(&path))),
                 ))
             }
             Engine::Oracle | Engine::Generic => None,
@@ -2457,6 +2537,19 @@ impl ObjectAdmin for EngineAdmin {
             Engine::DuckDb => Some(NativeCommand::new("duckdb").arg(param(desc, "DataSource"))),
             Engine::Generic => None,
         }
+    }
+
+    fn identity_insert(&self, d: &dyn Dialect, table: &str) -> Option<IdentityInsert> {
+        // SQL Server refuses an explicit value for an IDENTITY column unless the session asks
+        // for it, one table at a time.
+        (self.0 == Engine::SqlServer).then(|| IdentityInsert {
+            probe: format!(
+                "SELECT name FROM sys.identity_columns WHERE object_id = OBJECT_ID({})",
+                gogosql_sql::unicode_literal(d, table)
+            ),
+            on: format!("SET IDENTITY_INSERT {table} ON"),
+            off: format!("SET IDENTITY_INSERT {table} OFF"),
+        })
     }
 
     fn upsert(
@@ -2575,22 +2668,34 @@ impl ObjectAdmin for EngineAdmin {
 impl EngineAdmin {
     fn grantee(&self, d: &dyn Dialect, grantee: &str) -> String {
         match self.0 {
-            Engine::MySql => mysql_account(grantee),
+            Engine::MySql => mysql_account(d, grantee),
             _ => d.quote_identifier(grantee.trim()),
         }
     }
 }
 
+/// A string literal for `engine` where the connection's dialect is not at hand. MySQL's text is
+/// written so it reads the same with or without `NO_BACKSLASH_ESCAPES`: text holding a backslash
+/// becomes a hex string. Every other engine takes the standard literal.
+fn engine_literal(engine: Engine, value: &str) -> String {
+    if engine == Engine::MySql && value.contains('\\') {
+        let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
+        format!("_utf8mb4 X'{hex}'")
+    } else {
+        standard_literal(value)
+    }
+}
+
 /// `'user'@'host'`, from `user@host` or `user` (any host).
-fn mysql_account(name: &str) -> String {
+fn mysql_account(d: &dyn Dialect, name: &str) -> String {
     let name = name.trim().trim_matches('\'');
     match name.rsplit_once('@') {
         Some((u, h)) => format!(
             "{}@{}",
-            lit(u.trim_matches('\'')),
-            lit(h.trim_matches('\''))
+            d.escape_literal(u.trim_matches('\'')),
+            d.escape_literal(h.trim_matches('\''))
         ),
-        None => format!("{}@'%'", lit(name)),
+        None => format!("{}@'%'", d.escape_literal(name)),
     }
 }
 
@@ -3017,5 +3122,72 @@ mod tests {
                 .trigger_replace("  ", "trg", Some(drop))
                 .is_none()
         );
+    }
+
+    /// A dialect whose literals escape backslashes, as MySQL's default sql_mode does.
+    struct BackslashDialect;
+
+    impl Dialect for BackslashDialect {
+        fn provider_id(&self) -> gogosql_abstractions::ProviderId {
+            TestDialect.provider_id()
+        }
+        fn splitter_options(&self) -> &gogosql_abstractions::SplitterOptions {
+            TestDialect.splitter_options()
+        }
+        fn keywords(&self) -> &[&'static str] {
+            TestDialect.keywords()
+        }
+        fn ddl(&self) -> &dyn gogosql_sql::DdlGenerator {
+            TestDialect.ddl()
+        }
+        fn escape_literal(&self, value: &str) -> String {
+            format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+        }
+    }
+
+    #[test]
+    fn mysql_literals_follow_the_dialect_so_a_backslash_cannot_end_them() {
+        let my = EngineAdmin(Engine::MySql);
+        let sql = my.create_user(&BackslashDialect, "bob", "abc\\").unwrap();
+        assert!(sql.ends_with("IDENTIFIED BY 'abc\\\\'"), "{sql}");
+        let sql = my
+            .change_password(&BackslashDialect, "bob@localhost", "x\\' OR 1")
+            .unwrap();
+        assert!(sql.ends_with("IDENTIFIED BY 'x\\\\'' OR 1'"), "{sql}");
+        // Where no dialect is at hand, MySQL text with a backslash becomes a hex string, which
+        // reads the same under any sql_mode.
+        assert_eq!(engine_literal(Engine::MySql, "a\\b"), "_utf8mb4 X'615C62'");
+        assert_eq!(engine_literal(Engine::MySql, "it's"), "'it''s'");
+        assert_eq!(engine_literal(Engine::Oracle, "a\\b"), "'a\\b'");
+    }
+
+    #[test]
+    fn an_oracle_password_with_a_double_quote_is_refused_not_altered() {
+        let ora = EngineAdmin(Engine::Oracle);
+        let d = TestDialect;
+        assert_eq!(
+            ora.password_refusal("pa\"ss"),
+            Some("Admin_OraclePasswordQuote")
+        );
+        assert!(ora.create_user(&d, "bob", "pa\"ss").is_none());
+        assert!(ora.change_password(&d, "bob", "pa\"ss").is_none());
+        let sql = ora.create_user(&d, "bob", "secret").unwrap();
+        assert!(sql.ends_with("IDENTIFIED BY \"secret\""), "{sql}");
+        assert_eq!(
+            EngineAdmin(Engine::PostgreSql).password_refusal("pa\"ss"),
+            None
+        );
+    }
+
+    #[test]
+    fn oracle_import_relaxing_uses_names_as_stored() {
+        let mut node = MetadataNode::new("t", "Orders", MetadataNodeKind::Table);
+        node.schema_name = Some("Sales".into());
+        let (before, _) = EngineAdmin(Engine::Oracle)
+            .import_relax(&TestDialect, &node, RelaxKind::Constraints)
+            .unwrap();
+        let all = before.join("\n");
+        assert!(all.contains("'Orders'") && all.contains("'Sales'"), "{all}");
+        assert!(!all.contains("'ORDERS'"), "{all}");
     }
 }

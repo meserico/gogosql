@@ -633,9 +633,13 @@ pub fn dialog_ui(
     let mut pressed = None;
     ui.horizontal(|ui| {
         for b in &dialog.buttons {
-            let label = if b.label.is_empty() { &b.id } else { &b.label };
+            let label = match b.label.as_str() {
+                "" if b.id == gogosql_plugins::ui::DEFAULT_BUTTON_ID => t("Common_Ok"),
+                "" => b.id.clone(),
+                label => label.to_string(),
+            };
             if ui
-                .add_enabled(buttons_enabled, egui::Button::new(label.as_str()))
+                .add_enabled(buttons_enabled, egui::Button::new(label))
                 .clicked()
             {
                 pressed = Some(b.id.clone());
@@ -918,13 +922,15 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
                 if m.has(Permission::Export) {
                     ui.horizontal(|ui| {
                         ui.label(t("Plugins_ExportLimit"));
-                        changed |= ui
-                            .add(
+                        changed |= crate::widgets::name_field(
+                            ui.add(
                                 egui::DragValue::new(&mut p.state.export_limit_mib)
                                     .range(0..=1_048_576)
                                     .suffix(" MiB"),
-                            )
-                            .changed();
+                            ),
+                            &t("Plugins_ExportLimit"),
+                        )
+                        .changed();
                     });
                 }
                 if ui.button(t("Plugins_Remove")).clicked() {

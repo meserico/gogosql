@@ -39,6 +39,8 @@ pub fn bindable() -> Vec<(&'static str, &'static str, KeyboardShortcut)> {
         ),
         ("cancel", "Menu_Query_Cancel", g::CANCEL_EXECUTION),
         ("explain", "Menu_Query_Explain", g::EXPLAIN),
+        ("debugStepInto", "Debugger_StepInto", g::DEBUG_STEP_INTO),
+        ("debugStepOver", "Debugger_StepOver", g::DEBUG_STEP_OVER),
         ("format", "Menu_Query_Format", g::FORMAT),
         ("find", "Menu_Edit_Find", g::FIND),
         ("replace", "Menu_Edit_Replace", g::REPLACE),
@@ -92,6 +94,23 @@ pub fn bindable() -> Vec<(&'static str, &'static str, KeyboardShortcut)> {
         ("assistant", "Assistant_Title", g::ASSISTANT),
         ("localHistory", "LocalHistory_Title", g::LOCAL_HISTORY),
     ];
+    const GO_TO_TAB_IDS: [(&str, &str); 9] = [
+        ("goToTab1", "Workbench_GoToTab1"),
+        ("goToTab2", "Workbench_GoToTab2"),
+        ("goToTab3", "Workbench_GoToTab3"),
+        ("goToTab4", "Workbench_GoToTab4"),
+        ("goToTab5", "Workbench_GoToTab5"),
+        ("goToTab6", "Workbench_GoToTab6"),
+        ("goToTab7", "Workbench_GoToTab7"),
+        ("goToTab8", "Workbench_GoToTab8"),
+        ("goToTab9", "Workbench_GoToTab9"),
+    ];
+    list.extend(
+        GO_TO_TAB_IDS
+            .iter()
+            .zip(g::GO_TO_TAB)
+            .map(|(&(id, label), shortcut)| (id, label, shortcut)),
+    );
     list.sort_by_key(|(id, _, _)| *id);
     list
 }

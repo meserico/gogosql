@@ -48,6 +48,23 @@ pub struct MetadataNode {
 }
 
 impl MetadataNode {
+    /// The id of a child of `parent_id` named `segment`. Ids are paths: a `/` (or `%`) in the
+    /// name is escaped, so `a/b` as one name never shares an id, or a subtree prefix, with
+    /// child `b` of `a`. Every catalogue builds child ids through here.
+    pub fn child_id(parent_id: &str, segment: &str) -> String {
+        let mut id = String::with_capacity(parent_id.len() + segment.len() + 1);
+        id.push_str(parent_id);
+        id.push('/');
+        for c in segment.chars() {
+            match c {
+                '%' => id.push_str("%25"),
+                '/' => id.push_str("%2F"),
+                c => id.push(c),
+            }
+        }
+        id
+    }
+
     pub fn new(id: impl Into<String>, name: impl Into<String>, kind: MetadataNodeKind) -> Self {
         Self {
             id: id.into(),
@@ -162,4 +179,18 @@ impl RoutineDefinition {
 pub struct RoutineArgument {
     pub name: String,
     pub value: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MetadataNode;
+
+    #[test]
+    fn a_slash_in_a_name_never_reads_as_a_path() {
+        let a = MetadataNode::child_id("db/s", "a/b");
+        assert_eq!(a, "db/s/a%2Fb");
+        assert!(!a.starts_with(&format!("{}/", MetadataNode::child_id("db/s", "a"))));
+        // A name that looks escaped stays distinct from the escaped one.
+        assert_ne!(MetadataNode::child_id("db/s", "a%2Fb"), a);
+    }
 }

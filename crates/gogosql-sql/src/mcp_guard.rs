@@ -651,15 +651,40 @@ impl<'a> Statement<'a, '_> {
         }
     }
 
+    /// The name of a setting at token `k`, uppercased, with MySQL's `@@SESSION.`/`@@LOCAL.`/`@@`
+    /// scope prefixes and identifier quotes removed, so `"default_transaction_read_only"` and
+    /// `@@SESSION.transaction_read_only` compare like the bare names.
+    fn setting_name(&self, k: usize) -> String {
+        let Some(t) = self.tokens.get(k) else {
+            return String::new();
+        };
+        let text = match t.kind {
+            TokenKind::Word => t.text,
+            TokenKind::QuotedIdentifier => crate::lex::identifier_body(t.text),
+            _ => return String::new(),
+        };
+        let upper = text.to_ascii_uppercase();
+        let bare = ["@@SESSION.", "@@LOCAL.", "@@"]
+            .iter()
+            .find_map(|p| upper.strip_prefix(p))
+            .unwrap_or(&upper);
+        bare.to_string()
+    }
+
     fn set(&mut self, i: usize) {
-        let first = self.w(i + 1);
-        let authorization = self.w(i + 2) == "AUTHORIZATION";
-        let (engine, words) = (self.engine, self.words);
-        let rest = &words[i + 1..];
+        let first = self.setting_name(i + 1);
+        let second = self.setting_name(i + 2);
+        let names: Vec<String> = (i + 1..self.tokens.len())
+            .map(|k| self.setting_name(k))
+            .collect();
+        let engine = self.engine;
         let r = &mut *self.req;
-        if matches!(first, "GLOBAL" | "PERSIST" | "PERSIST_ONLY")
+        if matches!(first.as_str(), "GLOBAL" | "PERSIST" | "PERSIST_ONLY")
             || first.starts_with("@@GLOBAL")
             || first.starts_with("@@PERSIST")
+            || first.starts_with("GLOBAL.")
+            || first.starts_with("PERSIST")
+            || (first == "RESOURCE" && second == "GROUP")
         {
             r.need(&[P::ServerConfig]);
             if engine == McpEngine::MySql {
@@ -667,11 +692,17 @@ impl<'a> Statement<'a, '_> {
             }
             return;
         }
-        if matches!(first, "ROLE") || (first == "SESSION" && authorization) {
+        // Privilege and account changes: `SET ROLE`, `SET [SESSION|LOCAL] ROLE`,
+        // `SET SESSION AUTHORIZATION`, MySQL's `SET PASSWORD` and `SET DEFAULT ROLE`.
+        let scoped = matches!(first.as_str(), "SESSION" | "LOCAL");
+        if matches!(first.as_str(), "ROLE" | "PASSWORD")
+            || (first == "DEFAULT" && second == "ROLE")
+            || (scoped && matches!(second.as_str(), "ROLE" | "AUTHORIZATION"))
+        {
             r.need(&[P::Security]);
             return;
         }
-        let touches_tx = rest.iter().any(|w| {
+        let touches_tx = names.iter().any(|w| {
             matches!(
                 w.as_str(),
                 "TRANSACTION"

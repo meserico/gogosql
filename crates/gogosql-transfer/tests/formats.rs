@@ -310,6 +310,37 @@ fn the_sql_script_quotes_identifiers_and_escapes_literals_for_its_engine() {
 }
 
 #[test]
+fn the_sql_script_keeps_a_dotted_source_name_whole_and_splits_a_quoted_one() {
+    let format = SqlInsertDataFormat;
+    let cancel = CancellationToken::new();
+    let script = |context: &TransferContext| {
+        let file = TempFile::new(&format);
+        let mut sink = format
+            .create_sink(
+                Box::new(File::create(&file.0).unwrap()),
+                &format.create_options(),
+                context,
+            )
+            .unwrap();
+        sink.start(&schema(), &cancel).unwrap();
+        sink.write(&rows(), &cancel).unwrap();
+        sink.complete(&cancel).unwrap();
+        std::fs::read_to_string(&file.0).unwrap()
+    };
+    let display = TransferContext {
+        source_name: Some("sales.2024".into()),
+        ..context()
+    };
+    assert!(script(&display).contains("INSERT INTO \"sales.2024\" ("));
+    let quoted = TransferContext {
+        source_name: Some("dbo.orders".into()),
+        source_qualified_name: Some("\"dbo\".\"orders\"".into()),
+        ..context()
+    };
+    assert!(script(&quoted).contains("INSERT INTO \"dbo\".\"orders\" ("));
+}
+
+#[test]
 fn the_sql_script_refuses_to_generate_without_a_known_engine() {
     let format = SqlInsertDataFormat;
     let result = format.create_sink(
@@ -814,5 +845,37 @@ fn a_large_export_in_many_batches_stays_correct() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn a_spreadsheet_read_with_a_row_limit_stops_after_those_rows() {
+    let schema = text_schema(&["a"]);
+    let many: Vec<DataRow> = (0..300)
+        .map(|i| vec![Value::Text(format!("r{i}"))])
+        .collect();
+    let formats: [Arc<dyn DataFormat>; 2] = [
+        Arc::new(ExcelDataFormat),
+        Arc::new(OpenDocumentSpreadsheetFormat),
+    ];
+    for format in formats {
+        let file = TempFile::new(format.as_ref());
+        let options = format.create_options();
+        write_with(format.as_ref(), &file.0, &options, &schema, &many);
+        let cancel = CancellationToken::new();
+        let limited = TransferContext {
+            row_limit: Some(5),
+            ..TransferContext::none()
+        };
+        let mut source = format
+            .open_source(Box::new(File::open(&file.0).unwrap()), &options, &limited)
+            .unwrap();
+        assert_eq!(source.read_schema(&cancel).unwrap().columns[0].name, "a");
+        let mut rows = Vec::new();
+        for batch in Batches::of(source.as_mut(), 100, &cancel) {
+            rows.extend(batch.unwrap());
+        }
+        assert_eq!(rows.len(), 5, "{}", format.extensions()[0]);
+        assert_eq!(shown(&rows[4][0]), "r4");
     }
 }

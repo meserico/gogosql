@@ -53,7 +53,13 @@ pub enum StudioCommand {
         filter: String,
     },
     NewDashboard,
+    /// Reads a dashboard file on a background task; [`StudioCommand::DashboardLoaded`] opens it.
     OpenDashboard(PathBuf),
+    /// A dashboard file read and parsed in the background, ready to open.
+    DashboardLoaded {
+        path: PathBuf,
+        spec: Box<crate::documents::dashboard::DashboardSpec>,
+    },
     /// A monitor: one query on several connections side by side, differences highlighted.
     NewMonitor,
     /// Reports: per-engine health reports, SQL Server's Query Store, the user's own.
@@ -80,6 +86,7 @@ impl StudioCommand {
             Self::NewDashboard => "Studio.NewDashboard",
             Self::NewMonitor => "Studio.NewMonitor",
             Self::OpenDashboard(_) => "Studio.OpenDashboard",
+            Self::DashboardLoaded { .. } => "Studio.DashboardLoaded",
             Self::OpenReports => "Studio.OpenReports",
             Self::OpenQueryStore => "Studio.OpenQueryStore",
             Self::DebugRoutine { .. } => "Studio.DebugRoutine",
@@ -209,14 +216,24 @@ pub fn dispatch(
             crate::documents::monitor::MonitorDocument::new(id, active_session(state)),
         )),
         StudioCommand::OpenDashboard(path) => {
-            match crate::documents::dashboard::DashboardDocument::open(id, path) {
-                Ok(doc) => Phase2Outcome::Document(Box::new(doc)),
-                Err(e) => {
-                    state.add_message(t_dashboard(), e, true);
-                    Phase2Outcome::Nothing
-                }
-            }
+            use crate::documents::dashboard::DashboardDocument;
+            let descriptor =
+                gogosql_abstractions::BackgroundTaskDescriptor::new("Task_ReadingFile")
+                    .category(gogosql_abstractions::BackgroundTaskCategory::Import);
+            // A read or parse failure (GGS-DASH-0001) is reported by the task service.
+            let pending = state.spawn(descriptor, move |_, _| {
+                let spec = DashboardDocument::load(&path)?;
+                Ok(StudioCommand::DashboardLoaded {
+                    path,
+                    spec: Box::new(spec),
+                })
+            });
+            state.pending_studio.push(pending);
+            Phase2Outcome::Nothing
         }
+        StudioCommand::DashboardLoaded { path, spec } => Phase2Outcome::Document(Box::new(
+            crate::documents::dashboard::DashboardDocument::from_spec(id, path, *spec),
+        )),
         StudioCommand::OpenReports => {
             let session = active_session(state);
             Phase2Outcome::Document(Box::new(crate::documents::reports::ReportsDocument::new(
@@ -247,6 +264,21 @@ pub fn dispatch(
     }
 }
 
-fn t_dashboard() -> String {
-    crate::i18n::t("Dashboard_Title")
+/// Sends the studio commands whose background preparation (a file read) has finished; called
+/// once per frame by the shell.
+pub fn poll_pending(state: &mut AppState) {
+    if state.pending_studio.is_empty() {
+        return;
+    }
+    let mut pending = std::mem::take(&mut state.pending_studio);
+    pending.retain(|p| match p.poll() {
+        Some(Ok(command)) => {
+            state.send(cmd(command));
+            false
+        }
+        // The task service reported the failure.
+        Some(Err(_)) => false,
+        None => true,
+    });
+    state.pending_studio.append(&mut pending);
 }

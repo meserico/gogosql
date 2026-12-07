@@ -70,9 +70,9 @@ impl BackupDialog {
         let mut o = self.options.clone();
         o.path = PathBuf::from(self.path_text.trim());
         if self.restore {
-            admin.restore(self.session.descriptor(), &o)
+            admin.restore(&self.session.connected_descriptor(), &o)
         } else {
-            admin.backup(self.session.descriptor(), &o)
+            admin.backup(&self.session.connected_descriptor(), &o)
         }
     }
 
@@ -216,16 +216,22 @@ impl Overlay for BackupDialog {
             .spacing([12.0, 6.0])
             .show(ui, |ui| {
                 ui.label(t("Connection_Database"));
-                ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(&mut self.options.database).desired_width(300.0),
+                crate::widgets::name_field(
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(&mut self.options.database).desired_width(300.0),
+                    ),
+                    &t("Connection_Database"),
                 );
                 ui.end_row();
                 ui.label(t("Admin_BackupFile"));
                 ui.horizontal(|ui| {
-                    ui.add_enabled(
-                        !busy,
-                        egui::TextEdit::singleline(&mut self.path_text).desired_width(420.0),
+                    crate::widgets::name_field(
+                        ui.add_enabled(
+                            !busy,
+                            egui::TextEdit::singleline(&mut self.path_text).desired_width(420.0),
+                        ),
+                        &t("Admin_BackupFile"),
                     );
                     if ui
                         .add_enabled(
@@ -306,11 +312,14 @@ impl Overlay for BackupDialog {
             None => t("Admin_ChooseFile"),
         };
         let mut shown: &str = &preview;
-        ui.add(
-            egui::TextEdit::multiline(&mut shown)
-                .code_editor()
-                .desired_rows(2)
-                .desired_width(f32::INFINITY),
+        crate::widgets::name_field(
+            ui.add(
+                egui::TextEdit::multiline(&mut shown)
+                    .code_editor()
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY),
+            ),
+            &t("A11y_Preview"),
         );
         let production = self.session.descriptor().environment == ConnectionEnvironment::Production;
         let read_only = self.session.descriptor().is_read_only;

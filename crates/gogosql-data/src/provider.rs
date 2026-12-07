@@ -219,13 +219,69 @@ pub trait ObjectScripter: Send + Sync {
     ) -> GgsResult<Option<String>>;
 }
 
-/// Asks the engine for its plan; never reads the SQL itself.
+/// The limits a plan request runs under: the user's Stop and the command timeout. A reader
+/// sends every statement through [`PlanLimits::run`] (or [`PlanLimits::query`]), so the driver's
+/// own guard around [`DriverConnection::run`] (a **Decorator** over each server call) bounds
+/// EXPLAIN exactly as it bounds a query.
+#[derive(Clone, Copy)]
+pub struct PlanLimits<'a> {
+    pub cancel: &'a CancellationToken,
+    /// Zero disables the timeout.
+    pub timeout_seconds: u32,
+}
+
+impl<'a> PlanLimits<'a> {
+    pub fn new(cancel: &'a CancellationToken, timeout_seconds: u32) -> Self {
+        Self {
+            cancel,
+            timeout_seconds,
+        }
+    }
+
+    /// The options every plan statement runs with.
+    pub fn options(&self) -> crate::driver::CommandOptions {
+        crate::driver::CommandOptions {
+            timeout_seconds: self.timeout_seconds,
+            ..Default::default()
+        }
+    }
+
+    /// Runs one plan statement within the limits.
+    pub fn run(
+        &self,
+        conn: &mut dyn DriverConnection,
+        sql: &str,
+    ) -> GgsResult<(Vec<crate::driver::DriverResult>, Vec<String>)> {
+        self.cancel.check()?;
+        conn.run(sql, &[], &self.options(), self.cancel)
+    }
+
+    /// The first result set of one plan statement, within the limits.
+    pub fn query(
+        &self,
+        conn: &mut dyn DriverConnection,
+        sql: &str,
+    ) -> GgsResult<(Vec<crate::driver::DriverColumn>, Vec<Vec<Value>>)> {
+        let (results, _) = self.run(conn, sql)?;
+        Ok(results
+            .into_iter()
+            .find_map(|r| match r {
+                crate::driver::DriverResult::Rows { columns, rows, .. } => Some((columns, rows)),
+                crate::driver::DriverResult::Affected(_) => None,
+            })
+            .unwrap_or_default())
+    }
+}
+
+/// Asks the engine for its plan; never reads the SQL itself. Every statement it sends runs
+/// within the given [`PlanLimits`].
 pub trait PlanReader: Send + Sync {
     fn explain(
         &self,
         conn: &mut dyn DriverConnection,
         dialect: &dyn Dialect,
         sql: &str,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan>;
 
     /// The plan with options (EXPLAIN ANALYZE, BUFFERS…); an engine that does not understand
@@ -236,8 +292,9 @@ pub trait PlanReader: Send + Sync {
         dialect: &dyn Dialect,
         sql: &str,
         _options: gogosql_abstractions::PlanOptions,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
-        self.explain(conn, dialect, sql)
+        self.explain(conn, dialect, sql, limits)
     }
 
     /// Whether `explain_with` can run the statement and report the real plan.

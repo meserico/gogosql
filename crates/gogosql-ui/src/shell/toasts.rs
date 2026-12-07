@@ -271,6 +271,13 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
                     Vec2::splat(20.0),
                 );
                 let close = ui.interact(close_rect, id.with("close"), Sense::click());
+                close.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        true,
+                        crate::i18n::t("Common_Close"),
+                    )
+                });
                 let color = if close.hovered() {
                     p.foreground
                 } else {
@@ -284,6 +291,7 @@ pub fn show(ctx: &egui::Context, area: Rect, queue: &mut ToastQueue, state: &mut
                     color,
                 );
                 let card = ui.interact(rect, id.with("card"), Sense::click());
+                card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &title));
                 (
                     card.clicked() && !close.clicked(),
                     close

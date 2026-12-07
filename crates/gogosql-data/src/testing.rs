@@ -336,6 +336,27 @@ pub struct FakeProvider {
     pub catalog: Arc<FakeCatalog>,
     pub capabilities: ProviderCapabilities,
     pub fail_connect: AtomicBool,
+    /// Offers a plan reader whose EXPLAIN ANALYZE runs the statement (logged), as real engines do.
+    pub explains: AtomicBool,
+}
+
+/// A plan reader that runs the statement it explains, like an analyzed plan does.
+struct FakePlanReader;
+
+impl crate::provider::PlanReader for FakePlanReader {
+    fn explain(
+        &self,
+        conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        sql: &str,
+        _limits: crate::provider::PlanLimits<'_>,
+    ) -> GgsResult<gogosql_abstractions::ExecutionPlan> {
+        conn.execute(sql, &[])?;
+        Ok(gogosql_abstractions::ExecutionPlan::default())
+    }
+    fn supports_analyze(&self) -> bool {
+        true
+    }
 }
 
 impl FakeProvider {
@@ -347,6 +368,7 @@ impl FakeProvider {
             }),
             capabilities: ProviderCapabilities::TRANSACTIONS | ProviderCapabilities::CANCEL_QUERY,
             fail_connect: AtomicBool::new(false),
+            explains: AtomicBool::new(false),
         })
     }
 }
@@ -383,6 +405,11 @@ impl DatabaseProvider for FakeProvider {
         Ok(Box::new(FakeConnection {
             server: self.server.clone(),
         }))
+    }
+    fn plan_reader(&self) -> Option<Arc<dyn crate::provider::PlanReader>> {
+        self.explains
+            .load(Ordering::SeqCst)
+            .then(|| Arc::new(FakePlanReader) as Arc<dyn crate::provider::PlanReader>)
     }
     fn catalog(&self) -> Arc<dyn CatalogReader> {
         self.catalog.clone()

@@ -48,6 +48,8 @@ pub struct AppState {
     pub history_version: u64,
     /// Connects the user walked away from; a session that opens anyway is closed by the shell.
     pub abandoned_connects: Vec<Pending<Arc<Session>>>,
+    /// Studio commands prepared in the background (a dashboard file being read), sent when done.
+    pub pending_studio: Vec<Pending<crate::workbench::StudioCommand>>,
     /// Saved connections (descriptor ids) the shell is opening right now.
     pub connects_in_flight: std::collections::HashSet<uuid::Uuid>,
     /// Sessions being closed in the background: no view may pick them again.
@@ -100,6 +102,7 @@ impl AppState {
             sessions_version: 0,
             history_version: 0,
             abandoned_connects: Vec::new(),
+            pending_studio: Vec::new(),
             connects_in_flight: Default::default(),
             closing_sessions: Default::default(),
             transfer: Arc::new(gogosql_transfer::TransferService::new(Arc::new(

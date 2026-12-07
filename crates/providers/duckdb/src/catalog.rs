@@ -8,7 +8,7 @@ use gogosql_data::DriverConnection;
 use gogosql_data::information_schema::{
     InformationSchemaCatalog, InformationSchemaHooks, query_rows, text,
 };
-use gogosql_sql::Dialect;
+use gogosql_sql::{Dialect, TokenKind};
 
 /// Template Method: the hooks where DuckDB's information schema differs from the standard.
 #[derive(Default)]
@@ -343,8 +343,18 @@ pub fn read_sequence_sql(
 /// The columns of `CREATE [UNIQUE] INDEX name ON table (a, "b c" DESC)`; `None` when one of
 /// them is an expression rather than a column.
 pub fn index_columns(sql: &str) -> Option<Vec<IndexColumn>> {
-    let open = sql.find('(')?;
-    let close = sql.rfind(')')?;
+    // The list is the first parenthesis after `ON <table>`; the dialect's tokenizer skips any
+    // `(` inside a quoted index or table name.
+    let dialect = crate::dialect::DuckDbDialect::instance();
+    let tokens = gogosql_sql::tokenizer::tokenize(sql, Some(dialect.splitter_options()));
+    let on = tokens
+        .iter()
+        .position(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("ON"))?;
+    let open = tokens[on..]
+        .iter()
+        .find(|t| t.kind == TokenKind::Punctuation && t.text == "(")?
+        .start;
+    let close = sql.rfind(')').filter(|&close| close > open)?;
     let list = sql.get(open + 1..close)?;
     let mut columns = Vec::new();
     for item in split_top_level(list) {

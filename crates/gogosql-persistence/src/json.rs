@@ -5,28 +5,40 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-/// Writes `bytes` beside `path` and moves the file into place, so an interrupted write can never
-/// leave half a file behind.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
+/// Writes `bytes` to a temporary file beside `path` (flushed to disk) and moves it into place,
+/// so a crash, a full disk or a dropped network share never leaves half a file behind: the
+/// previous file stays whole. The permissions of the file being replaced are kept. The one
+/// atomic write of the application: the stores, the editor's scripts and every exported file
+/// go through it.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let temporary = PathBuf::from(format!(
-        "{}.{}.tmp",
-        path.display(),
-        uuid::Uuid::new_v4().simple()
-    ));
-    if let Err(error) = std::fs::write(&temporary, bytes) {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not a file path"))?;
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(name);
+    temporary_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
+    let temporary = path.with_file_name(temporary_name);
+    let written = std::fs::File::create(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| {
+            if let Ok(meta) = std::fs::metadata(path) {
+                std::fs::set_permissions(&temporary, meta.permissions())?;
+            }
+            // `rename` replaces an existing destination on every platform std supports
+            // (MoveFileEx with MOVEFILE_REPLACE_EXISTING on Windows).
+            std::fs::rename(&temporary, path)
+        });
+    if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error);
     }
-    // `rename` replaces an existing destination on every platform std supports (MoveFileEx with
-    // MOVEFILE_REPLACE_EXISTING on Windows), as `File.Move(..., overwrite: true)` did.
-    if let Err(error) = std::fs::rename(&temporary, path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error);
-    }
-    Ok(())
+    written
 }
 
 /// Moves an unreadable file under a name nothing writes to, so the next save cannot overwrite
@@ -134,6 +146,39 @@ fn rename_keys(value: Value, opaque: &[&str], rename: &dyn Fn(&str) -> String) -
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_atomic_write_replaces_the_file_and_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.sql");
+        std::fs::write(&path, "old text that is longer").unwrap();
+        super::write_atomic(&path, b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_atomic_write_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        // The target is a directory: the rename fails, nothing is lost or left behind.
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside.sql"), "keep").unwrap();
+        assert!(super::write_atomic(&path, b"new").is_err());
+        assert_eq!(
+            std::fs::read_to_string(path.join("inside.sql")).unwrap(),
+            "keep"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn an_atomic_write_creates_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new").join("a.json");
+        super::write_atomic(&path, b"{}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
+    }
+
     use super::*;
     use serde_json::json;
 

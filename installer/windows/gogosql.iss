@@ -21,6 +21,13 @@
 #ifndef Version
   #define Version  "0.5.0"
 #endif
+; Windows version resources take numbers only: a pre-release suffix (1.2.0-rc.1) is dropped
+; there, while the file name and the displayed version keep it.
+#if Pos("-", Version) > 0
+  #define NumericVersion Copy(Version, 1, Pos("-", Version) - 1)
+#else
+  #define NumericVersion Version
+#endif
 
 [Setup]
 ; Same uninstall key name as the earlier NSIS installer, so an upgrade replaces it in
@@ -48,7 +55,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ; A running GoGoSql holds its executable open; ask to close it rather than half-replace it.
 CloseApplications=yes
 RestartApplications=no
-VersionInfoVersion={#Version}
+VersionInfoVersion={#NumericVersion}
 VersionInfoProductName={#Product}
 VersionInfoDescription={#Product} Setup
 ShowLanguageDialog=auto

@@ -428,15 +428,18 @@ impl ConnectionEditor {
                         let mut browse = false;
                         ui.horizontal(|ui| {
                             let width = ui.available_width() - 100.0;
-                            ui.add(
-                                egui::TextEdit::singleline(value)
-                                    .password(
-                                        crate::workspace::prefs::privacy()
-                                            && crate::workspace::PRIVATE_PARAMETERS
-                                                .contains(&parameter.name),
-                                    )
-                                    .desired_width(width)
-                                    .margin(egui::Margin::symmetric(8, 5)),
+                            crate::widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::singleline(value)
+                                        .password(
+                                            crate::workspace::prefs::privacy()
+                                                && crate::workspace::PRIVATE_PARAMETERS
+                                                    .contains(&parameter.name),
+                                        )
+                                        .desired_width(width)
+                                        .margin(egui::Margin::symmetric(8, 5)),
+                                ),
+                                &label,
                             );
                             browse =
                                 widgets::button(ui, Some(icons::OPEN), &t("Connection_Browse"))
@@ -453,22 +456,28 @@ impl ConnectionEditor {
                         }
                     }
                     ConnectionParameterKind::Password => {
-                        ui.add(
-                            egui::TextEdit::singleline(value)
-                                .password(true)
-                                .desired_width(f32::INFINITY)
-                                .margin(egui::Margin::symmetric(8, 5)),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::singleline(value)
+                                    .password(true)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(egui::Margin::symmetric(8, 5)),
+                            ),
+                            &label,
                         );
                     }
                     _ => {
                         // Privacy mode masks where the server is and who logs in.
                         let hidden = crate::workspace::prefs::privacy()
                             && crate::workspace::PRIVATE_PARAMETERS.contains(&parameter.name);
-                        ui.add(
-                            egui::TextEdit::singleline(value)
-                                .password(hidden)
-                                .desired_width(f32::INFINITY)
-                                .margin(egui::Margin::symmetric(8, 5)),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::singleline(value)
+                                    .password(hidden)
+                                    .desired_width(f32::INFINITY)
+                                    .margin(egui::Margin::symmetric(8, 5)),
+                            ),
+                            &label,
                         );
                     }
                 }
@@ -498,12 +507,15 @@ impl ConnectionEditor {
             } else {
                 self.fallback_name(state)
             };
-            ui.add(
-                egui::TextEdit::singleline(&mut self.name)
-                    .password(privacy)
-                    .hint_text(placeholder)
-                    .desired_width(f32::INFINITY)
-                    .margin(egui::Margin::symmetric(8, 5)),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.name)
+                        .password(privacy)
+                        .hint_text(placeholder)
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(8, 5)),
+                ),
+                &t("Connection_Name"),
             );
             widgets::hint(ui, t("Hint_Connection_Name"));
         });

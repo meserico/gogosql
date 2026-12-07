@@ -71,7 +71,9 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - Print… chooses printer, paper, orientation, copies, and either Fit to one page or a scale
     with tiling over several pages.
 - **Notes:** when no print spooler is found the diagram is opened as a PDF to print from the
-  viewer.
+  viewer. Building the PDF, writing the files and sending them to the printer run in the
+  background (they show in the Task Center), so the window stays responsive; a print failure
+  carries the code `GGS-ER-0001`, a file that is not a layout `GGS-ER-0002`.
 
 ## References graph
 

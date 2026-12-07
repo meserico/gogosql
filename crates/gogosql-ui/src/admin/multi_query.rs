@@ -131,11 +131,14 @@ impl Overlay for MultiQuery {
                 );
             });
         }
-        ui.add(
-            egui::TextEdit::multiline(&mut self.sql)
-                .code_editor()
-                .desired_rows(4)
-                .desired_width(f32::INFINITY),
+        crate::widgets::name_field(
+            ui.add(
+                egui::TextEdit::multiline(&mut self.sql)
+                    .code_editor()
+                    .desired_rows(4)
+                    .desired_width(f32::INFINITY),
+            ),
+            &t("A11y_SqlText"),
         );
         ui.horizontal(|ui| {
             let chosen: Vec<Arc<Session>> = sessions

@@ -15,7 +15,7 @@ pub const ENCODING_SETTING: &str = "Encoding";
 /// Prefixes text starting with `=`, `+`, `-` or `@` with `'` so spreadsheets do not run it.
 pub const FORMULA_GUARD_SETTING: &str = "FormulaGuard";
 
-/// The line break CsvHelper writes after every record, whatever the platform (RFC 4180).
+/// The line break written after every record, whatever the platform (RFC 4180).
 const RECORD_END: &str = "\r\n";
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -95,6 +95,18 @@ fn resolve_encoding(options: &FormatOptions) -> Encoding {
 struct Latin1Reader<R> {
     inner: R,
     pending: Option<u8>,
+    /// The raw bytes of one read, kept between reads so none allocates.
+    raw: Vec<u8>,
+}
+
+impl<R> Latin1Reader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            pending: None,
+            raw: Vec::new(),
+        }
+    }
 }
 
 impl<R: Read> Read for Latin1Reader<R> {
@@ -127,9 +139,11 @@ impl<R: Read> Read for Latin1Reader<R> {
             }
             return Ok(1);
         }
-        let mut raw = vec![0u8; room];
-        let n = self.inner.read(&mut raw)?;
-        for &b in &raw[..n] {
+        if self.raw.len() < room {
+            self.raw.resize(room, 0);
+        }
+        let n = self.inner.read(&mut self.raw[..room])?;
+        for &b in &self.raw[..n] {
             if b < 0x80 {
                 buf[written] = b;
                 written += 1;
@@ -201,7 +215,7 @@ impl CsvSource {
                 .take()
                 .ok_or_else(|| invalid_operation("The file was already read."))?;
             let stream: Box<dyn Read + Send> = match self.encoding {
-                // A byte order mark announces UTF-8 whatever was chosen, as StreamReader decides.
+                // A byte order mark announces UTF-8 whatever encoding was chosen.
                 Encoding::Latin1 => {
                     let mut input = input;
                     let mut head = [0u8; 3];
@@ -217,10 +231,7 @@ impl CsvSource {
                         Box::new(input)
                     } else {
                         let rest = std::io::Cursor::new(head[..got].to_vec()).chain(input);
-                        Box::new(Latin1Reader {
-                            inner: rest,
-                            pending: None,
-                        })
+                        Box::new(Latin1Reader::new(rest))
                     }
                 }
                 _ => skip_bom(input).map_err(io_error)?,
@@ -404,7 +415,7 @@ impl CsvSink {
     }
 }
 
-/// Quotes a field the way CsvHelper does by default: when it holds the delimiter, a quote or a
+/// Quotes a field when it holds the delimiter, a quote or a
 /// line break, or starts or ends with a space; quotes inside are doubled.
 pub(crate) fn quote_field(field: &str, delimiter: char, out: &mut String) {
     let needs = field.contains(delimiter)
@@ -463,10 +474,7 @@ mod tests {
 
     #[test]
     fn latin1_reader_works_with_one_byte_buffers() {
-        let mut reader = Latin1Reader {
-            inner: &b"a\xE9b"[..],
-            pending: None,
-        };
+        let mut reader = Latin1Reader::new(&b"a\xE9b"[..]);
         let mut out = Vec::new();
         let mut buf = [0u8; 1];
         loop {

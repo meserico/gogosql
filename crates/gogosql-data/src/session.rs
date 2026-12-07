@@ -148,7 +148,12 @@ fn transaction_effect(first: &str, second: &str, third: &str, text: &str) -> Opt
 pub type FoundNode = (MetadataNode, Vec<String>);
 
 /// A freshly opened connection, with the server's identity and the dialect chosen for it.
-type OpenedConnection = (Box<dyn DriverConnection>, ServerInfo, Arc<dyn Dialect>);
+type OpenedConnection = (
+    Box<dyn DriverConnection>,
+    ServerInfo,
+    Arc<dyn Dialect>,
+    ConnectionDescriptor,
+);
 
 pub struct Session {
     id: uuid::Uuid,
@@ -187,6 +192,9 @@ pub struct Session {
     /// The session began a transaction only to hold cursors (PostgreSQL); it ends when the last
     /// cursor closes.
     cursor_transaction: AtomicBool,
+    /// The descriptor the open connection was made with (password command run, host and port
+    /// of the tunnel): what side programs (backup tools, terminals) must connect with too.
+    connected_as: RwLock<Option<Arc<ConnectionDescriptor>>>,
 }
 
 /// A server-side cursor the session keeps open: **Iterator** (GoF) over the rest of a result,
@@ -236,6 +244,7 @@ impl Session {
             cursors: Mutex::new(Vec::new()),
             next_cursor: AtomicU64::new(1),
             cursor_transaction: AtomicBool::new(false),
+            connected_as: RwLock::new(None),
         }
     }
 
@@ -303,6 +312,7 @@ impl Session {
                 self.provider.as_ref(),
                 &self.descriptor,
                 &self.tunnel,
+                cancel,
             )?;
             let mut conn = self.provider.connect(&effective, cancel)?;
             crate::connection_setup::after_connect(
@@ -319,11 +329,11 @@ impl Session {
             let info = conn.server_info()?;
             // Some engines need to ask the live connection (MySQL's sql_mode) to know their dialect.
             let dialect = self.provider.dialect_for_connection(&info, conn.as_mut());
-            Ok((conn, info, dialect))
+            Ok((conn, info, dialect, effective))
         })();
 
         match opened {
-            Ok((conn, info, dialect)) => {
+            Ok((conn, info, dialect, effective)) => {
                 *self.dialect.write() = dialect;
                 let cancel_handle: Option<SharedCancel> = conn.cancel_handle().map(Arc::from);
                 {
@@ -346,10 +356,10 @@ impl Session {
                 }
                 *self.running_cancel.lock() = cancel_handle;
                 *self.server_info.write() = Some(info);
+                *self.connected_as.write() = Some(Arc::new(effective));
                 self.metadata_cache.lock().clear();
                 *self.completion_cache.lock() = CompletionCache::default();
-                self.transaction.lock().clear_pending();
-                self.transaction.lock().implicit_transactions = false;
+                self.forget_connection_state();
                 self.set_state(SessionState::Open);
                 tracing::info!(session = %self.id, name = %self.descriptor.display_name, "session opened");
                 Ok(())
@@ -379,13 +389,10 @@ impl Session {
             None => self.close_requested.store(true, Ordering::SeqCst),
         }
         *self.running_cancel.lock() = None;
+        *self.connected_as.write() = None;
         self.metadata_cache.lock().clear();
         *self.completion_cache.lock() = CompletionCache::default();
-        {
-            let mut tx = self.transaction.lock();
-            tx.clear_pending();
-            tx.implicit_transactions = false;
-        }
+        self.forget_connection_state();
         self.set_state(SessionState::Disconnected);
         *self.tunnel.lock() = None;
         tracing::info!(session = %self.id, "session closed");
@@ -439,9 +446,7 @@ impl Session {
                 return Ok(gate);
             }
             if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
-                return Err(GgsError::other(
-                    "The connection is busy with another command; try again when it has finished or cancel it.",
-                ));
+                return Err(crate::errors::connection_busy());
             }
         }
     }
@@ -452,7 +457,20 @@ impl Session {
     }
 
     fn not_open() -> GgsError {
-        GgsError::other("The session must be open before anything can run on it.")
+        crate::errors::session_not_open()
+    }
+
+    /// Forgets what lived on the connection that was replaced or dropped: its transactions and
+    /// its server-side cursors (a cursor id of an old connection is no longer "open", and closing
+    /// it must not send CLOSE or COMMIT to the new one). The one place that rule lives.
+    fn forget_connection_state(&self) {
+        {
+            let mut tx = self.transaction.lock();
+            tx.clear_pending();
+            tx.implicit_transactions = false;
+        }
+        self.cursors.lock().clear();
+        self.cursor_transaction.store(false, Ordering::SeqCst);
     }
 
     /// After a failure: a connection that died takes the session to `Broken`.
@@ -464,7 +482,7 @@ impl Session {
             let pending = self.transaction.lock().in_transaction();
             self.lost_transaction.store(pending, Ordering::SeqCst);
             self.reopen_on_use.store(true, Ordering::SeqCst);
-            self.transaction.lock().clear_pending();
+            self.forget_connection_state();
             self.set_state(SessionState::Broken);
             tracing::warn!(session = %self.id, "the connection died; the session is broken");
         }
@@ -484,9 +502,7 @@ impl Session {
         if gogosql_abstractions::connection_options::ReconnectPolicy::of(&self.descriptor)
             == gogosql_abstractions::connection_options::ReconnectPolicy::Never
         {
-            return Err(GgsError::other(
-                "The connection was lost. Its reconnection policy is \"never\": disconnect and connect again.",
-            ));
+            return Err(crate::errors::lost_without_reconnect());
         }
         self.open(cancel)?;
         self.reopen_on_use.store(false, Ordering::SeqCst);
@@ -607,6 +623,17 @@ impl Session {
         Some(cancel.on_cancel(move || handle()))
     }
 
+    /// The descriptor the open connection was made with (password resolved, host and port of the
+    /// tunnel), or the stored one when the session is not open. Backup tools and terminals
+    /// connect with it, so they go through the same tunnel with the same password. Cheap: no
+    /// command runs and no tunnel opens.
+    pub fn connected_descriptor(&self) -> Arc<ConnectionDescriptor> {
+        self.connected_as
+            .read()
+            .clone()
+            .unwrap_or_else(|| Arc::new(self.descriptor.clone()))
+    }
+
     /// The descriptor a new connection of this session would use (password command run, tunnel
     /// in place): for engine-specific side connections such as PostgreSQL's LISTEN.
     pub fn effective_descriptor(&self) -> GgsResult<ConnectionDescriptor> {
@@ -614,6 +641,7 @@ impl Session {
             self.provider.as_ref(),
             &self.descriptor,
             &self.tunnel,
+            &CancellationToken::none(),
         )
     }
 
@@ -626,6 +654,7 @@ impl Session {
             self.provider.as_ref(),
             &self.descriptor,
             &self.tunnel,
+            cancel,
         )?;
         let mut conn = self.provider.connect(&effective, cancel)?;
         crate::connection_setup::after_connect(
@@ -816,12 +845,15 @@ impl Session {
                     && request.options.keep_cursor
                     && request.options.max_rows > 0
                     && cursor_eligible(statement, dialect)
-                    && let Some(set) =
+                    && let Some(opened) =
                         self.open_cursor(conn, dialect, statement, request, started, cancel) =>
             {
-                emit(StatementResult::ResultSet(set));
-                result_set_index += 1;
-                Ok(())
+                opened.map(|set| {
+                    if let Some(set) = set {
+                        emit(StatementResult::ResultSet(set));
+                        result_set_index += 1;
+                    }
+                })
             }
             Ok(()) => {
                 let options = CommandOptions {
@@ -986,12 +1018,19 @@ impl Session {
             .capabilities()
             .contains(ProviderCapabilities::TRANSACTIONAL_DDL);
         let mut tx = self.transaction.lock();
+        let effect = transaction_effect(first, second, third, &statement.text);
+        // `SET autocommit = 0` classifies as a schema change, yet commits nothing: its effect on
+        // the transaction mode is read before the implicit commit of DDL below.
+        if let Some(TxEffect::Implicit(on)) = effect {
+            tx.implicit_transactions = on;
+            return;
+        }
         // Engines without transactional DDL (MySQL, Oracle) commit implicitly around DDL.
         if statement.kind == StatementKind::SchemaChange && !transactional_ddl {
             tx.clear_pending();
             return;
         }
-        if let Some(effect) = transaction_effect(first, second, third, &statement.text) {
+        if let Some(effect) = effect {
             match effect {
                 TxEffect::Begin => tx.explicit_transaction = true,
                 TxEffect::End => tx.clear_pending(),
@@ -1005,7 +1044,10 @@ impl Session {
     /// Runs a query through a server-side cursor: reads `max_rows` rows (and one ahead) and, when
     /// more exist, keeps the cursor open for [`Session::fetch_cursor`]. `None` when the engine has
     /// no cursor or opening it failed: whatever was begun is undone and the statement runs the
-    /// ordinary way (which reports a real error the usual way).
+    /// ordinary way (which reports a real error the usual way). `Some(Err)` when a native cursor
+    /// executed the statement and it failed: that is the statement's error, and running it again
+    /// would only double its cost and its timeout. `Some(Ok(None))` when a native cursor ran the
+    /// statement and it returned no rows.
     fn open_cursor(
         &self,
         conn: &mut dyn DriverConnection,
@@ -1014,7 +1056,7 @@ impl Session {
         request: &ExecutionRequest,
         started: Instant,
         cancel: &CancellationToken,
-    ) -> Option<ResultSet> {
+    ) -> Option<GgsResult<Option<ResultSet>>> {
         let id = self.next_cursor.fetch_add(1, Ordering::SeqCst);
         let name = format!("gg_cursor_{id}");
         let Some(open) = dialect.open_cursor_sql(&name, &statement.text) else {
@@ -1122,7 +1164,7 @@ impl Session {
             }
         }
         let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
-        Some(ResultSet {
+        Some(Ok(Some(ResultSet {
             statement: statement.clone(),
             elapsed: started.elapsed(),
             result_set_index: 0,
@@ -1133,7 +1175,7 @@ impl Session {
                 cursor: more.then_some(id),
             }),
             identity,
-        })
+        })))
     }
 
     /// The driver-side twin of [`Session::open_cursor`] (SQLite, DuckDB, MySQL, Oracle, ODBC):
@@ -1148,7 +1190,7 @@ impl Session {
         request: &ExecutionRequest,
         started: Instant,
         cancel: &CancellationToken,
-    ) -> Option<ResultSet> {
+    ) -> Option<GgsResult<Option<ResultSet>>> {
         let max = request.options.max_rows;
         let options = CommandOptions {
             max_rows: max + 1,
@@ -1163,10 +1205,16 @@ impl Session {
                 truncated,
                 describes_source,
             })) if !columns.is_empty() => Some((columns, rows, truncated, describes_source)),
+            // Executed, and it turned out to return no rows: done, not to be run again.
+            Ok(Some(DriverResult::Affected(_))) => {
+                conn.close_row_cursor();
+                return Some(Ok(None));
+            }
             Ok(_) => None,
+            // The driver ran the statement and it failed: reported as is, never run twice.
             Err(error) => {
-                tracing::debug!(session = %self.id, %error, "opening a native cursor failed; running the statement plainly");
-                None
+                conn.close_row_cursor();
+                return Some(Err(error));
             }
         };
         let Some((columns, mut rows, open, describes_source)) = opened else {
@@ -1187,7 +1235,7 @@ impl Session {
             conn.close_row_cursor();
         }
         let identity = identity::resolve(&columns, describes_source, &self.descriptor, dialect);
-        Some(ResultSet {
+        Some(Ok(Some(ResultSet {
             statement: statement.clone(),
             elapsed: started.elapsed(),
             result_set_index: 0,
@@ -1198,7 +1246,7 @@ impl Session {
                 cursor: more.then_some(id),
             }),
             identity,
-        })
+        })))
     }
 
     /// Whether the cursor is still open (running anything else on the session, ending a
@@ -1415,9 +1463,7 @@ impl Session {
                 .capabilities()
                 .contains(ProviderCapabilities::TRANSACTIONS)
             {
-                return Err(GgsError::other(
-                    "This engine does not support transactions.",
-                ));
+                return Err(crate::errors::no_transactions());
             }
             self.transaction.lock().manual_commit = true;
             return Ok(());
@@ -1433,6 +1479,14 @@ impl Session {
     /// manual-commit mode, or the user's own BEGIN.
     pub fn has_pending_transaction(&self) -> bool {
         self.transaction.lock().pending()
+    }
+
+    /// Whether the engine holds a transaction open on this connection: a pending one, or the
+    /// implicit transaction MySQL `autocommit=0` and SQL Server `IMPLICIT_TRANSACTIONS ON` keep
+    /// after every statement. Work that brackets itself in its own transaction (MCP reads) must
+    /// not run then: beginning one would commit or nest the user's work.
+    pub fn in_transaction(&self) -> bool {
+        self.transaction.lock().in_transaction()
     }
 
     pub fn commit(&self) -> GgsResult<()> {
@@ -1542,10 +1596,10 @@ impl Session {
                         // pending so the user can roll it back.
                         Err(rollback_error) => {
                             tracing::warn!(session = %self.id, %rollback_error, "rolling back to the write savepoint failed");
-                            Err(GgsError::other(format!(
-                                "{work_error} — and rolling back to the savepoint failed, so part of this change may \
-                                 still be in the open transaction: {rollback_error}"
-                            )))
+                            Err(crate::errors::savepoint_rollback_failed(
+                                &work_error,
+                                &rollback_error,
+                            ))
                         }
                     };
                     self.check_alive(&mut gate);
@@ -1603,7 +1657,7 @@ impl Session {
     /// change the server, and where the engine has no such statement.
     pub fn kill_session(&self, session_id: &str) -> GgsResult<()> {
         let Some(sql) = self.provider.kill_session_sql(session_id) else {
-            return Err(GgsError::other("This engine cannot end another session."));
+            return Err(crate::errors::cannot_end_sessions());
         };
         if self.descriptor.is_read_only {
             let statement = StatementInfo {
@@ -1852,25 +1906,39 @@ impl Session {
         self.provider.plan_reader().is_some()
     }
 
-    /// The engine's own plan for `sql`; an engine without plan support says so rather than
-    /// returning an empty plan.
     /// The plan for `sql` with explain options (EXPLAIN ANALYZE, BUFFERS…). An engine that
-    /// cannot honour an option answers with the plain plan.
+    /// cannot honour an option answers with the plain plan; an engine without plan support says
+    /// so rather than returning an empty plan. Stop (`cancel`) and the command timeout bound
+    /// every statement the reader sends, as they bound a query.
     pub fn explain_with(
         &self,
         sql: &str,
         options: gogosql_abstractions::PlanOptions,
+        cancel: &CancellationToken,
+        timeout_seconds: u32,
     ) -> GgsResult<ExecutionPlan> {
         let Some(reader) = self.provider.plan_reader() else {
-            return Err(GgsError::other(
-                "This engine cannot show an execution plan.",
-            ));
+            return Err(crate::errors::no_plan_support());
         };
         if sql.trim().is_empty() {
-            return Err(GgsError::other("There is no statement to explain."));
+            return Err(crate::errors::nothing_to_explain());
         }
         let dialect = self.dialect();
-        self.with_connection(|conn| reader.explain_with(conn, dialect.as_ref(), sql, options))
+        // EXPLAIN ANALYZE runs the statement for real (on SQL Server and Oracle as well, where the
+        // read-only tag is not enforced by the engine): a read-only connection lets through only
+        // what is known to read, as running it would.
+        if options.analyze && self.descriptor.is_read_only {
+            let splitter = dialect.splitter_options();
+            for statement in dialect.split(sql) {
+                if !classifier::is_read_only_safe(&statement.text, statement.kind, Some(splitter)) {
+                    return Err(GgsError::detailed(read_only_refusal(&statement)));
+                }
+            }
+        }
+        let limits = crate::provider::PlanLimits::new(cancel, timeout_seconds);
+        self.with_connection_cancellable(cancel, |conn| {
+            reader.explain_with(conn, dialect.as_ref(), sql, options, limits)
+        })
     }
 
     /// Whether the engine can run a statement and report its real plan.
@@ -1880,17 +1948,14 @@ impl Session {
             .is_some_and(|r| r.supports_analyze())
     }
 
-    pub fn explain(&self, sql: &str) -> GgsResult<ExecutionPlan> {
-        let Some(reader) = self.provider.plan_reader() else {
-            return Err(GgsError::other(
-                "This engine cannot show an execution plan.",
-            ));
-        };
-        if sql.trim().is_empty() {
-            return Err(GgsError::other("There is no statement to explain."));
-        }
-        let dialect = self.dialect();
-        self.with_connection(|conn| reader.explain(conn, dialect.as_ref(), sql))
+    /// The engine's estimated plan for `sql`, within Stop and the command timeout.
+    pub fn explain(
+        &self,
+        sql: &str,
+        cancel: &CancellationToken,
+        timeout_seconds: u32,
+    ) -> GgsResult<ExecutionPlan> {
+        self.explain_with(sql, Default::default(), cancel, timeout_seconds)
     }
 }
 
@@ -1987,7 +2052,7 @@ pub fn job_node(
     job: crate::jobs::Job,
 ) -> MetadataNode {
     let mut node = MetadataNode::new(
-        format!("{}/{}/{}", folder.id, flavour.token(), job.name),
+        MetadataNode::child_id(&format!("{}/{}", folder.id, flavour.token()), &job.name),
         job.name.clone(),
         gogosql_abstractions::MetadataNodeKind::Job,
     );

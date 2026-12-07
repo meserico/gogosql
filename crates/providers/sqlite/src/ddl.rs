@@ -1,12 +1,14 @@
 //! DDL for SQLite, which deliberately implements very little of `ALTER TABLE`.
 //!
-//! Adding, dropping and renaming a column are supported; changing one is not, at any version.
-//! Doing it means creating a new table, copying every row across, dropping the old one and
-//! renaming — a data migration, not a schema tweak. The generator reports that rather than
-//! emitting a statement SQLite would reject or, worse, one that quietly loses rows.
+//! Adding, dropping and renaming a column, and renaming the table, are done with ALTER TABLE.
+//! Anything else (changing a column, a foreign key, a CHECK or UNIQUE constraint) rebuilds the
+//! table: a new table is created, every row copied across, the old one dropped and the new one
+//! renamed, in one transaction.
 
-use gogosql_abstractions::{ColumnDefinition, ColumnIdentity, DdlLimitation, TableDefinition};
-use gogosql_sql::ddl::{AlterPhase, ansi, foreign_keys_match};
+use gogosql_abstractions::{ColumnDefinition, ColumnIdentity, TableDefinition};
+use gogosql_sql::ddl::{
+    ansi, column_sources, columns_match, constraints_differ, foreign_keys_match, identities_differ,
+};
 use gogosql_sql::{DdlGenerator, Dialect};
 
 /// Types offered by the designer: SQLite's own affinities.
@@ -22,7 +24,22 @@ impl DdlGenerator for SqliteDdlGenerator {
         false
     }
 
-    /// A CHECK or UNIQUE change rebuilds the table (create, copy, drop, rename) in a transaction.
+    /// SQLite's ALTER TABLE only adds, drops and renames columns and renames the table: a CHECK,
+    /// UNIQUE or foreign-key change, or a changed column (type, nullability, default, computed
+    /// expression, auto-increment), rebuilds the table.
+    fn needs_rebuild(&self, original: &TableDefinition, modified: &TableDefinition) -> bool {
+        constraints_differ(original, modified)
+            || !foreign_keys_unchanged(original, modified)
+            || column_sources(original, modified)
+                .iter()
+                .zip(&modified.columns)
+                .any(|(before, after)| {
+                    before.is_some_and(|b| !columns_match(b, after) || identities_differ(b, after))
+                })
+    }
+
+    /// The rebuild: create, copy, drop, rename, in one transaction, with foreign keys switched
+    /// off around it and checked before commit.
     fn rebuild_table(
         &self,
         dialect: &dyn Dialect,
@@ -73,49 +90,15 @@ impl DdlGenerator for SqliteDdlGenerator {
     fn identity_clause(&self, _dialect: &dyn Dialect, _identity: &ColumnIdentity) -> String {
         String::new()
     }
+}
 
-    /// SQLite has no ALTER TABLE for a constraint: a foreign key can only be declared when the
-    /// table is created. Reported rather than emitted, since the statement would be refused.
-    fn append_foreign_key_changes(
-        &self,
-        _dialect: &dyn Dialect,
-        _statements: &mut Vec<String>,
-        limitations: &mut Vec<DdlLimitation>,
-        original: &TableDefinition,
-        modified: &TableDefinition,
-        phase: AlterPhase,
-    ) {
-        // The template asks twice; the limitation is reported once.
-        if phase != AlterPhase::BeforeColumns {
-            return;
-        }
-        // Compared one by one: two keys with the same content are the same key.
-        let unchanged = original.foreign_keys.len() == modified.foreign_keys.len()
-            && original
-                .foreign_keys
-                .iter()
-                .zip(&modified.foreign_keys)
-                .all(|(a, b)| foreign_keys_match(a, b));
-        if !unchanged {
-            limitations.push(DdlLimitation::new(
-                "Ddl_SqliteForeignKeyChangeUnsupported",
-                &[],
-            ));
-        }
-    }
-
-    fn append_alter_column(
-        &self,
-        _dialect: &dyn Dialect,
-        _statements: &mut Vec<String>,
-        limitations: &mut Vec<DdlLimitation>,
-        _table: &TableDefinition,
-        _before: &ColumnDefinition,
-        after: &ColumnDefinition,
-    ) {
-        limitations.push(DdlLimitation::new(
-            "Ddl_SqliteColumnChangeUnsupported",
-            &[&after.name],
-        ));
-    }
+/// Whether the design keeps the table's foreign keys, compared one by one: two keys with the same
+/// content are the same key.
+fn foreign_keys_unchanged(original: &TableDefinition, modified: &TableDefinition) -> bool {
+    original.foreign_keys.len() == modified.foreign_keys.len()
+        && original
+            .foreign_keys
+            .iter()
+            .zip(&modified.foreign_keys)
+            .all(|(a, b)| foreign_keys_match(a, b))
 }

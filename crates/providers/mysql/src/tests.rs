@@ -602,3 +602,36 @@ fn live_checked_routine_replace_keeps_the_routine_when_the_body_is_refused() {
     );
     conn.execute("DROP FUNCTION ggs_rust_double", &[]).unwrap();
 }
+
+/// "Load more" interleaved with other work on the connection: each catalogue-style call closes
+/// the open cursor first, and a later fetch finds no cursor instead of reading another
+/// statement's rows.
+#[test]
+#[ignore = "needs a MySQL or MariaDB server (GOGOSQL_TEST_MYSQL_*)"]
+fn live_cursor_interleaved_with_other_calls() {
+    use gogosql_data::{CommandOptions, DriverResult};
+    let mut conn = live();
+    let cancel = CancellationToken::none();
+    let options = CommandOptions {
+        max_rows: 2,
+        timeout_seconds: 30,
+        ..Default::default()
+    };
+    let sql = "SELECT seq FROM (SELECT 1 AS seq UNION ALL SELECT 2 UNION ALL SELECT 3 \
+               UNION ALL SELECT 4 UNION ALL SELECT 5) AS t ORDER BY seq";
+    let opened = conn.open_row_cursor(sql, &options, &cancel).unwrap();
+    assert!(matches!(
+        opened,
+        Some(DriverResult::Rows { ref rows, truncated: true, .. }) if rows.len() == 2
+    ));
+    let more = conn.fetch_row_cursor(1, &cancel).unwrap().expect("rows");
+    assert_eq!(more.len(), 1);
+    // Another command on the connection closes the cursor rather than desyncing the protocol.
+    assert!(conn.server_info().is_ok());
+    assert!(conn.fetch_row_cursor(1, &cancel).unwrap().is_none());
+    assert!(conn.is_alive());
+    // And again, with a fresh cursor and a plain statement in between.
+    conn.open_row_cursor(sql, &options, &cancel).unwrap();
+    assert_eq!(conn.execute("DO 1", &[]).unwrap(), 0);
+    assert!(conn.fetch_row_cursor(1, &cancel).unwrap().is_none());
+}

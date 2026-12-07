@@ -16,6 +16,7 @@ use crate::commands::ErScope;
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
 use crate::i18n::{t, tf};
 use crate::icons;
+use crate::results::file_io;
 use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
 use crate::theme::Palette;
@@ -25,8 +26,8 @@ use egui::{
     Align2, CornerRadius, FontId, Id, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnDefinition, MetadataNode,
-    MetadataNodeKind, Notification, NotificationSeverity, TableDefinition,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnDefinition, ErrorDetail, GgsError,
+    MetadataNode, MetadataNodeKind, Notification, NotificationSeverity, TableDefinition,
 };
 use gogosql_data::Session;
 use std::collections::{HashMap, VecDeque};
@@ -144,20 +145,13 @@ pub fn relations(tables: &[ErTable]) -> Vec<Relation> {
     found
 }
 
-fn saved_notice(state: &AppState, saved: Result<(), String>, path: &std::path::Path) {
-    match saved {
-        Ok(()) => state.notify(
-            Notification::new("Er_ExportedTitle", NotificationSeverity::Success)
-                .message("Er_Exported", &[&path.display()])
-                .dismiss_after(Duration::from_secs(5)),
-        ),
-        Err(error) => {
-            state.report(
-                &gogosql_abstractions::GgsError::other(error),
-                "Er_ExportFailed",
-            );
-        }
-    }
+/// The notice of a diagram file written (a failure is reported by the task service).
+fn saved_notice(state: &AppState, path: &std::path::Path) {
+    state.notify(
+        Notification::new("Er_ExportedTitle", NotificationSeverity::Success)
+            .message("Er_Exported", &[&path.display()])
+            .dismiss_after(Duration::from_secs(5)),
+    );
 }
 
 fn xml_escape(text: &str) -> String {
@@ -523,6 +517,10 @@ pub struct ErDiagramDocument {
     text_dialog: Option<(PendingDialog, crate::admin::er_export::TextFormat)>,
     /// A layout file being saved (`false`) or opened (`true`).
     layout_dialog: Option<(PendingDialog, bool)>,
+    /// Exports and layouts being written in the background.
+    file_writes: Vec<crate::tasks::Pending<std::path::PathBuf>>,
+    /// A layout being read in the background.
+    layout_read: Option<crate::tasks::Pending<crate::admin::er_export::ErLayout>>,
     /// Edit mode: dragging from one box to another proposes a foreign key, kept as a pending
     /// script until applied.
     edit_mode: bool,
@@ -794,6 +792,8 @@ impl ErDiagramDocument {
             depth: 0,
             text_dialog: None,
             layout_dialog: None,
+            file_writes: Vec::new(),
+            layout_read: None,
             edit_mode: false,
             linking: None,
             pending: Vec::new(),
@@ -1138,11 +1138,8 @@ impl ErDiagramDocument {
             self.text_dialog = None;
             if let Some(path) = answer {
                 let text = format.render(&self.tables, &self.relations);
-                saved_notice(
-                    state,
-                    std::fs::write(&path, text).map_err(|e| e.to_string()),
-                    &path,
-                );
+                self.file_writes
+                    .push(file_io::spawn_write(state, path, text.into_bytes()));
             }
         }
         if let Some((dialog, open)) = &self.layout_dialog
@@ -1152,28 +1149,40 @@ impl ErDiagramDocument {
             self.layout_dialog = None;
             if let Some(path) = answer {
                 if open {
-                    match std::fs::read(&path)
-                        .map_err(|e| e.to_string())
-                        .and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string()))
-                    {
-                        Ok(layout) => self.restore_layout(layout),
-                        Err(e) => state.notify_simple(
-                            NotificationSeverity::Error,
-                            "Er_OpenLayout",
-                            Some("Admin_SaveFailed"),
-                            &[e],
-                        ),
-                    }
+                    let descriptor = BackgroundTaskDescriptor::new("Er_OpenLayout")
+                        .category(BackgroundTaskCategory::Import);
+                    self.layout_read = Some(state.spawn(descriptor, move |_, _| {
+                        let bytes = file_io::read_limited(&path, file_io::MAX_LOAD_BYTES)?;
+                        serde_json::from_slice(&bytes).map_err(|e| {
+                            GgsError::detailed(
+                                ErrorDetail::new("Er_LayoutUnreadable")
+                                    .code("GGS-ER-0002")
+                                    .technical(e.to_string()),
+                            )
+                        })
+                    }));
                 } else {
-                    let json = serde_json::to_vec_pretty(&self.layout()).unwrap_or_default();
-                    saved_notice(
-                        state,
-                        std::fs::write(&path, json).map_err(|e| e.to_string()),
-                        &path,
-                    );
+                    let layout = self.layout();
+                    self.file_writes
+                        .push(file_io::spawn_write_with(state, path, move || {
+                            serde_json::to_vec_pretty(&layout)
+                                .map_err(|e| GgsError::other(e.to_string()))
+                        }));
                 }
             }
         }
+        // Failures were reported, with their codes, by the task service.
+        if let Some(Ok(layout)) = crate::tasks::take_finished(&mut self.layout_read) {
+            self.restore_layout(layout);
+        }
+        self.file_writes.retain(|write| match write.poll() {
+            None => true,
+            Some(Ok(path)) => {
+                saved_notice(state, &path);
+                false
+            }
+            Some(Err(_)) => false,
+        });
     }
 
     fn content_bounds(&self) -> Rect {
@@ -1221,11 +1230,8 @@ impl ErDiagramDocument {
                     &self.relations,
                     !matches!(self.scope, ErScope::Schema(Some(_))),
                 );
-                saved_notice(
-                    state,
-                    std::fs::write(&path, svg).map_err(|e| e.to_string()),
-                    &path,
-                );
+                self.file_writes
+                    .push(file_io::spawn_write(state, path, svg.into_bytes()));
             }
         }
         if let Some(dialog) = &self.export_dialog
@@ -1245,14 +1251,11 @@ impl ErDiagramDocument {
             self.export_shot = None;
             if let Some(path) = path {
                 let bytes: Vec<u8> = region.pixels().iter().flat_map(|c| c.to_array()).collect();
-                let saved = image::save_buffer(
-                    &path,
-                    &bytes,
-                    region.resolution()[0] as u32,
-                    region.resolution()[1] as u32,
-                    image::ExtendedColorType::Rgba8,
-                );
-                saved_notice(state, saved.map_err(|e| e.to_string()), &path);
+                let [w, h] = region.resolution();
+                self.file_writes
+                    .push(file_io::spawn_write_with(state, path, move || {
+                        file_io::encode_png(w as u32, h as u32, bytes)
+                    }));
             }
         }
         if self.export_path.is_some()

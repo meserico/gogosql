@@ -50,6 +50,7 @@ pub struct GoGoSqlApp {
     state: AppState,
     dock: DockState<Tab>,
     tools: Tools,
+    tab_titles: docking::TabTitles,
     overlays: OverlayStack,
     toasts: toasts::ToastQueue,
     ids: DocumentIds,
@@ -59,9 +60,18 @@ pub struct GoGoSqlApp {
     connecting: Vec<(uuid::Uuid, Pending<Arc<Session>>)>,
     scripting: Vec<ScriptJob>,
     disconnecting: Vec<(uuid::Uuid, Pending<()>)>,
+    /// Script files being read or written in the background.
+    file_jobs: Vec<FileJob>,
     active_document: Option<DocumentId>,
     known_sessions: HashSet<uuid::Uuid>,
+    /// Last frame's set, reused to build the next one without allocating.
+    session_scratch: HashSet<uuid::Uuid>,
+    /// The localization version the dock's splitter name was set for.
+    splitter_culture: Option<u64>,
     quitting: bool,
+    /// The quit in progress (**State**, GoF): resolving open transactions, then closing the
+    /// connections, both in the background so a dead network never freezes the window.
+    quit: QuitState,
     placement: Option<WindowPlacement>,
     work: work::WorkState,
     /// The explorer layout the Connections panel was last matched to (`None`: not yet), and
@@ -103,6 +113,7 @@ impl GoGoSqlApp {
             state,
             dock,
             tools: Tools::default(),
+            tab_titles: docking::TabTitles::default(),
             overlays: OverlayStack::default(),
             toasts: toasts::ToastQueue::default(),
             ids,
@@ -112,9 +123,13 @@ impl GoGoSqlApp {
             connecting: Vec::new(),
             scripting: Vec::new(),
             disconnecting: Vec::new(),
+            file_jobs: Vec::new(),
             active_document: None,
             known_sessions: HashSet::new(),
+            session_scratch: HashSet::new(),
+            splitter_culture: None,
             quitting: false,
+            quit: QuitState::Running,
             placement,
             work: work::WorkState::default(),
             connections_panel: (None, None),
@@ -255,6 +270,8 @@ impl GoGoSqlApp {
         self.state.ctx.input(|i| i.time)
     }
 
+    /// Writes an editor's text to `path` on a background task (atomically: a failed write
+    /// leaves the previous file whole); the editor is marked saved when the write lands.
     fn write_editor(&mut self, id: DocumentId, path: PathBuf, close_after: bool) {
         let Some(doc) = docking::document_mut(&mut self.dock, id) else {
             return;
@@ -263,16 +280,91 @@ impl GoGoSqlApp {
             return;
         };
         let text = editor.text().to_string();
-        match std::fs::write(&path, &text) {
-            Ok(()) => {
-                editor.mark_saved(path.clone());
-                work::on_saved_file(self, &path, &text);
-                if close_after {
-                    self.close_document(id, true);
-                }
+        let target = path.clone();
+        let task = BackgroundTaskDescriptor::new("File_Saving").args(&[&path.display()]);
+        let pending = self.state.spawn(task, move |_, _| {
+            gogosql_persistence::write_atomic(&target, text.as_bytes())
+                .map_err(gogosql_abstractions::GgsError::from)?;
+            Ok(text)
+        });
+        self.file_jobs.push(FileJob::Save {
+            document: id,
+            path,
+            close_after,
+            pending,
+        });
+    }
+
+    /// Opens a script file in a new editor, read on a background task within the editor's size
+    /// limit; `line` puts the caret at the start of that line (1-based).
+    pub(crate) fn open_script(&mut self, path: PathBuf, line: Option<usize>) {
+        let source = path.clone();
+        let task = BackgroundTaskDescriptor::new("File_Opening").args(&[&path.display()]);
+        let pending = self.state.spawn(task, move |_, _| {
+            crate::script_files::read_script(&source).map_err(gogosql_abstractions::GgsError::from)
+        });
+        self.file_jobs.push(FileJob::Open {
+            path,
+            line,
+            pending,
+        });
+    }
+
+    /// Finishes the script reads and writes that completed (failures were reported by the
+    /// task service).
+    fn poll_file_jobs(&mut self) {
+        let mut done = Vec::new();
+        let mut i = 0;
+        while i < self.file_jobs.len() {
+            if self.file_jobs[i].is_finished() {
+                done.push(self.file_jobs.swap_remove(i));
+            } else {
+                i += 1;
             }
-            Err(error) => {
-                self.state.report(&error.into(), "File_SaveFailed");
+        }
+        for job in done {
+            match job {
+                FileJob::Open {
+                    path,
+                    line,
+                    pending,
+                } => {
+                    if let Some(Ok(text)) = pending.poll() {
+                        self.new_query(EditorRequest {
+                            sql: Some(text),
+                            path: Some(path),
+                            ..Default::default()
+                        });
+                        if let (Some(line), Some(editor)) = (line, self.active_editor()) {
+                            let char_index = editor
+                                .text()
+                                .split_inclusive('\n')
+                                .take(line.saturating_sub(1))
+                                .map(|l| l.chars().count())
+                                .sum();
+                            editor.editor.select(char_index, char_index);
+                        }
+                    }
+                }
+                FileJob::Save {
+                    document,
+                    path,
+                    close_after,
+                    pending,
+                } => {
+                    let Some(Ok(text)) = pending.poll() else {
+                        continue;
+                    };
+                    if let Some(editor) = docking::document_mut(&mut self.dock, document)
+                        .and_then(|d| d.as_sql_editor())
+                    {
+                        editor.mark_saved(path.clone(), text.clone());
+                    }
+                    work::on_saved_file(self, path, text);
+                    if close_after {
+                        self.close_document(document, true);
+                    }
+                }
             }
         }
     }
@@ -405,6 +497,8 @@ impl GoGoSqlApp {
     }
 
     fn poll_background(&mut self) {
+        self.poll_file_jobs();
+        self.poll_quit();
         let mut connected = Vec::new();
         let in_flight = &mut self.state.connects_in_flight;
         self.connecting
@@ -424,6 +518,7 @@ impl GoGoSqlApp {
         for session in connected {
             self.connected(session, true);
         }
+        crate::workbench::poll_pending(&mut self.state);
         let mut abandoned = std::mem::take(&mut self.state.abandoned_connects);
         let mut unwanted = Vec::new();
         abandoned.retain(|pending| match pending.poll() {
@@ -487,16 +582,7 @@ impl GoGoSqlApp {
         for (purpose, answer) in answered {
             let Some(path) = answer else { continue };
             match purpose {
-                DialogPurpose::OpenScript => match read_script(&path) {
-                    Ok(text) => self.new_query(EditorRequest {
-                        sql: Some(text),
-                        path: Some(path),
-                        ..Default::default()
-                    }),
-                    Err(error) => {
-                        self.state.report(&error.into(), "File_OpenFailed");
-                    }
-                },
+                DialogPurpose::OpenScript => self.open_script(path, None),
                 DialogPurpose::SaveScript {
                     document,
                     close_after,
@@ -506,21 +592,35 @@ impl GoGoSqlApp {
         }
 
         // Sessions that closed by themselves (a dropped connection) are let go of everywhere.
-        let current: HashSet<uuid::Uuid> = self
-            .state
-            .sessions()
-            .iter()
-            .filter(|s| s.is_open())
-            .map(|s| s.id())
-            .collect();
-        let gone: Vec<uuid::Uuid> = self.known_sessions.difference(&current).copied().collect();
-        for id in gone {
-            self.session_gone(id);
+        // One look at the sessions per frame, into a set reused from frame to frame.
+        let mut current = std::mem::take(&mut self.session_scratch);
+        current.clear();
+        let mut reconnected = Vec::new();
+        for session in self.state.sessions() {
+            if session.is_open() {
+                current.insert(session.id());
+            }
+            // A session that reopened a lost connection on its own says so, once.
+            if session.take_reconnected() {
+                reconnected.push(session.descriptor().display_name.clone());
+            }
+        }
+        for name in reconnected {
+            self.state.notify_simple(
+                NotificationSeverity::Information,
+                "Session_ReconnectedTitle",
+                Some("Session_Reconnected"),
+                &[name],
+            );
         }
         if current != self.known_sessions {
+            let gone: Vec<uuid::Uuid> = self.known_sessions.difference(&current).copied().collect();
+            for id in gone {
+                self.session_gone(id);
+            }
             self.state.sessions_version += 1;
         }
-        self.known_sessions = current;
+        self.session_scratch = std::mem::replace(&mut self.known_sessions, current);
     }
 
     // ---- shortcuts -------------------------------------------------------------------------------
@@ -529,83 +629,10 @@ impl GoGoSqlApp {
         if self.overlays.is_open() {
             return;
         }
-        use gestures as g;
-        // egui matches shortcuts ignoring extra Shift/Alt, so the more specific ones go first.
-        let table: [(egui::KeyboardShortcut, fn() -> AppCommand); 21] = [
-            (g::EXECUTE_SCRIPT, || {
-                AppCommand::Execute(ExecuteScope::Script)
-            }),
-            (g::EXECUTE_CURRENT, || {
-                AppCommand::Execute(ExecuteScope::CurrentStatement)
-            }),
-            (g::CANCEL_EXECUTION, || AppCommand::CancelExecution),
-            (g::EXECUTE_SELECTION, || {
-                AppCommand::Execute(ExecuteScope::Selection)
-            }),
-            (g::EXECUTE, || AppCommand::Execute(ExecuteScope::Default)),
-            (g::NEW_CONNECTION, || AppCommand::NewConnection),
-            (g::NEW_QUERY, || {
-                AppCommand::NewQuery(EditorRequest::default())
-            }),
-            (g::SAVE_FILE_AS, || AppCommand::SaveActiveAs),
-            (g::SAVE_FILE, || AppCommand::SaveActive),
-            (g::OPEN_FILE, || AppCommand::OpenFile),
-            (g::RESET_LAYOUT, || AppCommand::ResetLayout),
-            (g::FORMAT, || AppCommand::Format),
-            (g::UPPER_CASE, || {
-                AppCommand::Editor(crate::commands::EditorAction::UpperCase)
-            }),
-            (g::LOWER_CASE, || {
-                AppCommand::Editor(crate::commands::EditorAction::LowerCase)
-            }),
-            (g::FIND, || {
-                AppCommand::Editor(crate::commands::EditorAction::Find)
-            }),
-            (g::REPLACE, || {
-                AppCommand::Editor(crate::commands::EditorAction::Replace)
-            }),
-            (g::GO_TO_LINE, || {
-                AppCommand::Editor(crate::commands::EditorAction::GoToLine)
-            }),
-            (g::TOGGLE_COMMENT, || {
-                AppCommand::Editor(crate::commands::EditorAction::ToggleComment)
-            }),
-            (g::COMPLETE, || {
-                AppCommand::Editor(crate::commands::EditorAction::Complete)
-            }),
-            (g::EXPLAIN, || AppCommand::Explain),
-            (g::PREFERENCES, || AppCommand::ShowPreferences),
-        ];
-        for (shortcut, make) in table {
-            let shortcut = gestures::effective(&shortcut);
-            if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
-                self.state.send(make());
-            }
-        }
-        // The workbench's own shortcuts.
-        use crate::workspace::{WorkbenchCommand as W, wb};
-        let more: [(egui::KeyboardShortcut, fn() -> AppCommand); 9] = [
-            (g::OPEN_ANYTHING, || wb(W::OpenAnything)),
-            (g::REOPEN_CLOSED_TAB, || wb(W::ReopenClosedTab)),
-            (g::NEXT_PANEL, || wb(W::NextPanel)),
-            (g::TOGGLE_BOOKMARK, || wb(W::ToggleBookmark)),
-            (g::SEARCH_DATA, || wb(W::SearchData)),
-            (g::SWITCH_WORK_SESSION, || wb(W::ShowWorkSessions)),
-            (g::LOCK, || wb(W::Lock)),
-            (g::ASSISTANT, || wb(W::ShowAssistant)),
-            (g::LOCAL_HISTORY, || wb(W::LocalHistory)),
-        ];
-        for (shortcut, make) in more {
-            let shortcut = gestures::effective(&shortcut);
-            if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
-                self.state.send(make());
-            }
-        }
-        for (index, shortcut) in g::GO_TO_TAB.iter().enumerate() {
-            if ctx.input_mut(|i| i.consume_shortcut(shortcut)) {
-                self.state.send(wb(W::GoToTab(index)));
-            }
-        }
+        let debugger_focused = self
+            .active_doc_mut()
+            .is_some_and(|d| d.as_debugger().is_some());
+        consume_shell_shortcuts(ctx, debugger_focused, |command| self.state.send(command));
     }
 
     // ---- dispatch --------------------------------------------------------------------------------
@@ -658,19 +685,7 @@ impl GoGoSqlApp {
                     self.overlays.push(Box::new(confirmation), now);
                 }
             }
-            AppCommand::ForceQuit => {
-                work::save(self);
-                self.quitting = true;
-                if let Some(p) = self.placement {
-                    self.state.stores.save_window_placement(p);
-                }
-                self.save_layout();
-                for task in self.state.tasks.active() {
-                    self.state.tasks.cancel(task.id);
-                }
-                self.state.connections.disconnect_all();
-                self.state.ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
+            AppCommand::ForceQuit => self.shutdown_sequence(),
             AppCommand::NewConnection => {
                 let editor = crate::overlays::connection_editor::ConnectionEditor::new_connection(
                     &self.state,
@@ -774,6 +789,11 @@ impl GoGoSqlApp {
                     editor.execute(scope, force, &mut self.state);
                 }
             }
+            AppCommand::Debugger(action) => {
+                if let Some(debugger) = self.active_doc_mut().and_then(|d| d.as_debugger()) {
+                    debugger.debug_action(action);
+                }
+            }
             AppCommand::CancelExecution => {
                 if let Some(editor) = self.active_editor() {
                     editor.cancel();
@@ -819,9 +839,7 @@ impl GoGoSqlApp {
                 });
             }
             AppCommand::ClearHistory => {
-                if let Err(error) = self.state.stores.clear_history() {
-                    self.state.report(&error, "Error_IoFailure");
-                }
+                self.state.stores.clear_history();
                 self.state.history_version += 1;
             }
             AppCommand::ShowTool(kind) => docking::show_tool(&mut self.dock, kind),
@@ -972,6 +990,94 @@ impl GoGoSqlApp {
             .map(|s| s.id());
     }
 
+    /// The one way the application quits (File ▸ Exit and closing the window): saves the work
+    /// session, placement and layout, cancels the running tasks and closes every connection in
+    /// the background; the window closes when that is done or [`CLOSE_TIMEOUT`] has passed.
+    fn shutdown_sequence(&mut self) {
+        if self.quitting {
+            return;
+        }
+        work::save(self);
+        // The quit waits for the queued store writes (work sessions above, history, local
+        // history): local disk, unlike the connections below.
+        self.state.stores.flush_writes();
+        self.quitting = true;
+        if let Some(p) = self.placement {
+            self.state.stores.save_window_placement(p);
+        }
+        self.save_layout();
+        for task in self.state.tasks.active() {
+            self.state.tasks.cancel(task.id);
+        }
+        let manager = self.state.connections.clone();
+        let task = BackgroundTaskDescriptor::new("Quit_Closing")
+            .category(BackgroundTaskCategory::Connection)
+            .not_cancellable();
+        let pending = self.state.spawn(task, move |_, _| {
+            manager.disconnect_all();
+            Ok(())
+        });
+        self.quit = QuitState::Closing {
+            pending,
+            deadline: std::time::Instant::now() + CLOSE_TIMEOUT,
+        };
+        self.state.ctx.request_repaint();
+    }
+
+    /// Commits (or rolls back) every open transaction in the background, then quits; a failure
+    /// stops the quit, reported, so the user can look.
+    pub(crate) fn quit_resolving(&mut self, commit: bool) {
+        if !matches!(self.quit, QuitState::Running) {
+            return;
+        }
+        let sessions: Vec<Arc<Session>> = self
+            .state
+            .sessions()
+            .into_iter()
+            .filter(|s| s.has_pending_transaction())
+            .collect();
+        let key = if commit {
+            "Quit_Committing"
+        } else {
+            "Quit_RollingBack"
+        };
+        let task = BackgroundTaskDescriptor::new(key)
+            .category(BackgroundTaskCategory::Connection)
+            .not_cancellable();
+        let pending = self.state.spawn(task, move |_, _| {
+            for s in sessions {
+                if commit { s.commit() } else { s.rollback() }?;
+            }
+            Ok(())
+        });
+        self.quit = QuitState::Resolving(pending);
+    }
+
+    /// Moves the quit forward when its background step finished.
+    fn poll_quit(&mut self) {
+        match &self.quit {
+            QuitState::Running => {}
+            QuitState::Resolving(pending) => match pending.poll() {
+                None => self.state.ctx.request_repaint_after(QUIT_POLL),
+                Some(Ok(())) => {
+                    self.quit = QuitState::Running;
+                    self.shutdown_sequence();
+                }
+                // Reported by the task service; nothing is lost silently.
+                Some(Err(_)) => self.quit = QuitState::Running,
+            },
+            QuitState::Closing { pending, deadline } => {
+                if pending.is_finished() || std::time::Instant::now() >= *deadline {
+                    self.quit = QuitState::Closed;
+                    self.state.ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else {
+                    self.state.ctx.request_repaint_after(QUIT_POLL);
+                }
+            }
+            QuitState::Closed => {}
+        }
+    }
+
     fn record_placement(&mut self, ctx: &egui::Context) {
         let (rect, maximized) = ctx.input(|i| {
             (
@@ -1049,13 +1155,9 @@ impl eframe::App for GoGoSqlApp {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.state.send(AppCommand::Quit);
             } else {
-                work::save(self);
-                self.quitting = true;
-                if let Some(p) = self.placement {
-                    self.state.stores.save_window_placement(p);
-                }
-                self.save_layout();
-                self.state.connections.disconnect_all();
+                // Held open until the connections are closed (see `shutdown_sequence`).
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.shutdown_sequence();
             }
         }
 
@@ -1086,7 +1188,7 @@ impl eframe::App for GoGoSqlApp {
         let menu = titlebar::MenuContext {
             has_editor,
             can_save: has_editor,
-            has_session: self.state.active_session.is_some() || !self.state.sessions().is_empty(),
+            has_session: self.state.active_session.is_some() || !self.known_sessions.is_empty(),
             is_executing,
         };
         titlebar::show(ui, title_rect, &mut self.state, &menu, self.icon.as_ref());
@@ -1103,11 +1205,13 @@ impl eframe::App for GoGoSqlApp {
             let mut viewer = ShellTabViewer {
                 state: &mut self.state,
                 tools: &mut self.tools,
+                titles: &mut self.tab_titles,
             };
             // Named splitters (vendored egui_dock patch); only re-set when the culture changes.
-            let splitter = t("Dock_Splitter");
-            if self.dock.translations.accessibility.splitter != splitter {
-                self.dock.translations.accessibility.splitter = splitter;
+            let culture = gogosql_localization::version();
+            if self.splitter_culture != Some(culture) {
+                self.splitter_culture = Some(culture);
+                self.dock.translations.accessibility.splitter = t("Dock_Splitter");
             }
             DockArea::new(&mut self.dock)
                 .id(egui::Id::unique("gogosql_dock"))
@@ -1129,7 +1233,11 @@ impl eframe::App for GoGoSqlApp {
         // A document capturing its own pixels this frame keeps dialogs and toasts out of it.
         if !crate::shell::take_overlay_suppression(&ctx) {
             self.overlays.show(&ctx, full, &mut self.state);
-            toasts::show(&ctx, middle, &mut self.toasts, &mut self.state);
+            // Notifications wait behind the lock screen: they would show query text,
+            // connection names and results over the cover.
+            if !work::is_locked(self) {
+                toasts::show(&ctx, middle, &mut self.toasts, &mut self.state);
+            }
         } else {
             ctx.request_repaint();
         }
@@ -1142,17 +1250,6 @@ impl eframe::App for GoGoSqlApp {
             }
             for command in commands {
                 self.dispatch(command);
-            }
-        }
-        // A session that reopened a lost connection on its own says so, once.
-        for session in self.state.sessions() {
-            if session.take_reconnected() {
-                self.state.notify_simple(
-                    NotificationSeverity::Information,
-                    "Session_ReconnectedTitle",
-                    Some("Session_Reconnected"),
-                    &[session.descriptor().display_name.clone()],
-                );
             }
         }
         // Commands sent by the last round wait for the next frame, which must come.
@@ -1181,18 +1278,160 @@ impl eframe::App for GoGoSqlApp {
     }
 }
 
-/// The largest script the editor opens: the editor keeps the whole text in memory and lays it
-/// out every frame, so a multi-gigabyte dump would freeze the UI.
-pub const MAX_SCRIPT_BYTES: u64 = 32 * 1024 * 1024;
+/// The debugger's shortcuts, taken before the shell's while a routine debugger is in front:
+/// F5 continues there instead of running a script.
+const DEBUGGER_SHORTCUTS: [ShortcutEntry; 4] = {
+    use crate::commands::DebuggerAction as D;
+    use gestures as g;
+    [
+        (g::DEBUG_STOP, || AppCommand::Debugger(D::Stop)),
+        (g::DEBUG_CONTINUE, || AppCommand::Debugger(D::Continue)),
+        (g::DEBUG_STEP_INTO, || AppCommand::Debugger(D::StepInto)),
+        (g::DEBUG_STEP_OVER, || AppCommand::Debugger(D::StepOver)),
+    ]
+};
 
-/// Reads a script, refusing one too large for the editor.
-fn read_script(path: &std::path::Path) -> std::io::Result<String> {
-    let size = std::fs::metadata(path)?.len();
-    if size > MAX_SCRIPT_BYTES {
-        return Err(std::io::Error::other(tf(
-            "File_TooLarge",
-            &[&(size / (1024 * 1024)), &(MAX_SCRIPT_BYTES / (1024 * 1024))],
-        )));
+/// Consumes the shell's shortcuts pressed this frame (the user's bindings in force) and hands
+/// each command to `send`. The most specific shortcut wins: `Ctrl+Alt+L` locks, it never runs
+/// the `Ctrl+L` command. With a routine debugger in front (`debugger_focused`) its own keys are
+/// taken first.
+pub fn consume_shell_shortcuts(
+    ctx: &egui::Context,
+    debugger_focused: bool,
+    mut send: impl FnMut(AppCommand),
+) {
+    if debugger_focused {
+        consume_table(ctx, DEBUGGER_SHORTCUTS, &mut send);
     }
-    std::fs::read_to_string(path)
+    consume_table(ctx, SHELL_SHORTCUTS, &mut send);
+}
+
+fn consume_table<const N: usize>(
+    ctx: &egui::Context,
+    table: [ShortcutEntry; N],
+    send: &mut impl FnMut(AppCommand),
+) {
+    let mut table = table.map(|(s, make)| (gestures::effective(&s), make));
+    sort_most_specific_first(&mut table);
+    for (shortcut, make) in table {
+        if ctx.input_mut(|i| i.consume_shortcut(&shortcut)) {
+            send(make());
+        }
+    }
+}
+
+/// How long quitting waits for the connections to close before the window goes anyway.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const QUIT_POLL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// **State** (GoF): where a quit stands.
+enum QuitState {
+    Running,
+    /// Committing or rolling back the open transactions.
+    Resolving(Pending<()>),
+    /// Closing the connections; the window closes when done or at the deadline.
+    Closing {
+        pending: Pending<()>,
+        deadline: std::time::Instant,
+    },
+    /// The window was asked to close.
+    Closed,
+}
+
+/// A script file read or written in the background.
+enum FileJob {
+    Open {
+        path: PathBuf,
+        line: Option<usize>,
+        pending: Pending<String>,
+    },
+    /// The task hands back the text it wrote.
+    Save {
+        document: DocumentId,
+        path: PathBuf,
+        close_after: bool,
+        pending: Pending<String>,
+    },
+}
+
+impl FileJob {
+    fn is_finished(&self) -> bool {
+        match self {
+            Self::Open { pending, .. } => pending.is_finished(),
+            Self::Save { pending, .. } => pending.is_finished(),
+        }
+    }
+}
+
+type ShortcutEntry = (egui::KeyboardShortcut, fn() -> AppCommand);
+
+/// Every shortcut the shell handles itself, with the command it sends.
+const SHELL_SHORTCUTS: [ShortcutEntry; 39] = {
+    use crate::commands::EditorAction as E;
+    use crate::workspace::{WorkbenchCommand as W, wb};
+    use gestures as g;
+    [
+        (g::EXECUTE_SCRIPT, || {
+            AppCommand::Execute(ExecuteScope::Script)
+        }),
+        (g::EXECUTE_CURRENT, || {
+            AppCommand::Execute(ExecuteScope::CurrentStatement)
+        }),
+        (g::CANCEL_EXECUTION, || AppCommand::CancelExecution),
+        (g::EXECUTE_SELECTION, || {
+            AppCommand::Execute(ExecuteScope::Selection)
+        }),
+        (g::EXECUTE, || AppCommand::Execute(ExecuteScope::Default)),
+        (g::NEW_CONNECTION, || AppCommand::NewConnection),
+        (g::NEW_QUERY, || {
+            AppCommand::NewQuery(EditorRequest::default())
+        }),
+        (g::SAVE_FILE_AS, || AppCommand::SaveActiveAs),
+        (g::SAVE_FILE, || AppCommand::SaveActive),
+        (g::OPEN_FILE, || AppCommand::OpenFile),
+        (g::RESET_LAYOUT, || AppCommand::ResetLayout),
+        (g::FORMAT, || AppCommand::Format),
+        (g::UPPER_CASE, || AppCommand::Editor(E::UpperCase)),
+        (g::LOWER_CASE, || AppCommand::Editor(E::LowerCase)),
+        (g::FIND, || AppCommand::Editor(E::Find)),
+        (g::REPLACE, || AppCommand::Editor(E::Replace)),
+        (g::GO_TO_LINE, || AppCommand::Editor(E::GoToLine)),
+        (g::TOGGLE_COMMENT, || AppCommand::Editor(E::ToggleComment)),
+        (g::COMPLETE, || AppCommand::Editor(E::Complete)),
+        (g::EXPLAIN, || AppCommand::Explain),
+        (g::PREFERENCES, || AppCommand::ShowPreferences),
+        (g::OPEN_ANYTHING, || wb(W::OpenAnything)),
+        (g::REOPEN_CLOSED_TAB, || wb(W::ReopenClosedTab)),
+        (g::NEXT_PANEL, || wb(W::NextPanel)),
+        (g::TOGGLE_BOOKMARK, || wb(W::ToggleBookmark)),
+        (g::SEARCH_DATA, || wb(W::SearchData)),
+        (g::SWITCH_WORK_SESSION, || wb(W::ShowWorkSessions)),
+        (g::LOCK, || wb(W::Lock)),
+        (g::ASSISTANT, || wb(W::ShowAssistant)),
+        (g::LOCAL_HISTORY, || wb(W::LocalHistory)),
+        (g::GO_TO_TAB[0], || wb(W::GoToTab(0))),
+        (g::GO_TO_TAB[1], || wb(W::GoToTab(1))),
+        (g::GO_TO_TAB[2], || wb(W::GoToTab(2))),
+        (g::GO_TO_TAB[3], || wb(W::GoToTab(3))),
+        (g::GO_TO_TAB[4], || wb(W::GoToTab(4))),
+        (g::GO_TO_TAB[5], || wb(W::GoToTab(5))),
+        (g::GO_TO_TAB[6], || wb(W::GoToTab(6))),
+        (g::GO_TO_TAB[7], || wb(W::GoToTab(7))),
+        (g::GO_TO_TAB[8], || wb(W::GoToTab(8))),
+    ]
+};
+
+/// egui matches a shortcut ignoring extra Shift and Alt, so `Ctrl+F` would also take
+/// `Ctrl+Alt+F`. Shortcuts with more modifiers are therefore tried first; the sort is in place
+/// and allocation-free, keeping the table order among equals.
+fn sort_most_specific_first<T>(table: &mut [(egui::KeyboardShortcut, T)]) {
+    let weight = |m: egui::Modifiers| u8::from(m.alt) + u8::from(m.shift);
+    // Insertion sort: stable, no allocation, 39 entries.
+    for i in 1..table.len() {
+        let mut j = i;
+        while j > 0 && weight(table[j - 1].0.modifiers) < weight(table[j].0.modifiers) {
+            table.swap(j - 1, j);
+            j -= 1;
+        }
+    }
 }

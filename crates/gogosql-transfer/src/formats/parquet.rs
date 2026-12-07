@@ -8,7 +8,6 @@
 //! number.
 
 use crate::format::*;
-use crate::formats::ods::read_all;
 use crate::spool::RowSpool;
 use crate::text::{decimal_scale, format_value, parse_decimal};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime};
@@ -21,11 +20,11 @@ use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::{ByteArray, DataType, FixedLenByteArray};
 use parquet::file::properties::WriterProperties;
-use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::reader::{ChunkReader, FileReader, Length, SerializedFileReader};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{ColumnDescriptor, Type};
-use std::io::Write;
-use std::sync::Arc;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Mutex};
 
 /// The decimal places a decimal column gets when none of its values says otherwise.
 const DEFAULT_DECIMAL_SCALE: usize = 10;
@@ -65,7 +64,9 @@ impl DataFormat for ParquetDataFormat {
     ) -> GgsResult<Box<dyn DataSource>> {
         Ok(Box::new(ParquetSource {
             input: Some(input),
-            rows: None,
+            file: None,
+            rows: Vec::new().into_iter(),
+            next_group: 0,
             schema: None,
         }))
     }
@@ -484,9 +485,79 @@ impl DataSink for ParquetSink {
 
 // ---- reading -------------------------------------------------------------------------------------
 
+/// The input as the Parquet reader wants it: pieces read on demand at any offset, so only the
+/// footer and the row group being read are ever in memory. **Adapter** (GoF) from a seekable
+/// stream to `ChunkReader`.
+struct SeekableChunks {
+    input: Arc<Mutex<Input>>,
+    length: u64,
+}
+
+impl SeekableChunks {
+    fn new(mut input: Input) -> std::io::Result<Self> {
+        let length = input.seek(SeekFrom::End(0))?;
+        Ok(Self {
+            input: Arc::new(Mutex::new(input)),
+            length,
+        })
+    }
+}
+
+impl Length for SeekableChunks {
+    fn len(&self) -> u64 {
+        self.length
+    }
+}
+
+/// A reader from an offset of [`SeekableChunks`], seeking before each read since the readers
+/// share one stream.
+struct ChunkRead {
+    input: Arc<Mutex<Input>>,
+    position: u64,
+}
+
+impl Read for ChunkRead {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        input.seek(SeekFrom::Start(self.position))?;
+        let n = input.read(buf)?;
+        self.position += n as u64;
+        Ok(n)
+    }
+}
+
+impl ChunkReader for SeekableChunks {
+    type T = ChunkRead;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<ChunkRead> {
+        Ok(ChunkRead {
+            input: self.input.clone(),
+            position: start,
+        })
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+        let mut input = self.input.lock().unwrap_or_else(|e| e.into_inner());
+        input
+            .seek(SeekFrom::Start(start))
+            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+        let mut buffer = vec![0u8; length];
+        input
+            .read_exact(&mut buffer)
+            .map_err(|e| parquet::errors::ParquetError::External(Box::new(e)))?;
+        Ok(buffer.into())
+    }
+}
+
 struct ParquetSource {
     input: Option<Input>,
-    rows: Option<std::vec::IntoIter<DataRow>>,
+    file: Option<(
+        SerializedFileReader<SeekableChunks>,
+        Vec<Arc<ColumnDescriptor>>,
+    )>,
+    /// The rows of the row group being read; one group is in memory at a time.
+    rows: std::vec::IntoIter<DataRow>,
+    next_group: usize,
     schema: Option<DataSchema>,
 }
 
@@ -777,16 +848,17 @@ fn half_to_f64(bits: u16) -> f64 {
 }
 
 impl ParquetSource {
+    /// Opens the file and reads its footer; the rows are read later, a row group at a time.
     fn load(&mut self) -> GgsResult<()> {
-        if self.rows.is_some() {
+        if self.file.is_some() {
             return Ok(());
         }
         let input = self
             .input
             .take()
             .ok_or_else(|| invalid_operation("The file was already read."))?;
-        let bytes = bytes::Bytes::from(read_all(input)?);
-        let reader = SerializedFileReader::new(bytes).map_err(parquet_error)?;
+        let chunks = SeekableChunks::new(input).map_err(io_error)?;
+        let reader = SerializedFileReader::new(chunks).map_err(parquet_error)?;
         let descriptor = reader.metadata().file_metadata().schema_descr_ptr();
         let columns: Vec<Arc<ColumnDescriptor>> = descriptor.columns().to_vec();
         if columns.iter().any(|c| c.max_rep_level() > 0) {
@@ -794,7 +866,7 @@ impl ParquetSource {
                 "Parquet files with repeated (list) columns cannot be imported.",
             ));
         }
-        let schema = DataSchema {
+        self.schema = Some(DataSchema {
             columns: columns
                 .iter()
                 .map(|c| DataColumn {
@@ -803,31 +875,43 @@ impl ParquetSource {
                     is_nullable: c.max_def_level() > 0,
                 })
                 .collect(),
-        };
-
-        let mut rows: Vec<DataRow> = Vec::new();
-        for group in 0..reader.num_row_groups() {
-            let group_reader = reader.get_row_group(group).map_err(parquet_error)?;
-            let count = usize::try_from(group_reader.metadata().num_rows()).unwrap_or(0);
-            // The file stores columns; the pipeline moves rows, so the group is transposed.
-            let mut read: Vec<Vec<Value>> = Vec::with_capacity(columns.len());
-            for (index, column) in columns.iter().enumerate() {
-                let column_reader = group_reader
-                    .get_column_reader(index)
-                    .map_err(parquet_error)?;
-                read.push(read_column(column_reader, column, count).map_err(parquet_error)?);
-            }
-            for row in 0..count {
-                rows.push(
-                    read.iter_mut()
-                        .map(|c| c.get_mut(row).map(std::mem::take).unwrap_or(Value::Null))
-                        .collect(),
-                );
-            }
-        }
-        self.schema = Some(schema);
-        self.rows = Some(rows.into_iter());
+        });
+        self.file = Some((reader, columns));
         Ok(())
+    }
+
+    /// Reads the next row group into `rows`; `false` when there is none left.
+    fn next_group(&mut self) -> GgsResult<bool> {
+        let (reader, columns) = self.file.as_ref().expect("loaded");
+        if self.next_group >= reader.num_row_groups() {
+            return Ok(false);
+        }
+        let group_reader = reader
+            .get_row_group(self.next_group)
+            .map_err(parquet_error)?;
+        self.next_group += 1;
+        let count = usize::try_from(group_reader.metadata().num_rows()).unwrap_or(0);
+        // The file stores columns; the pipeline moves rows, so the group is transposed.
+        let mut read: Vec<std::vec::IntoIter<Value>> = Vec::with_capacity(columns.len());
+        for (index, column) in columns.iter().enumerate() {
+            let column_reader = group_reader
+                .get_column_reader(index)
+                .map_err(parquet_error)?;
+            read.push(
+                read_column(column_reader, column, count)
+                    .map_err(parquet_error)?
+                    .into_iter(),
+            );
+        }
+        let rows: Vec<DataRow> = (0..count)
+            .map(|_| {
+                read.iter_mut()
+                    .map(|c| c.next().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        self.rows = rows.into_iter();
+        Ok(true)
     }
 }
 
@@ -843,11 +927,16 @@ impl DataSource for ParquetSource {
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
         self.load()?;
-        next_slice(
-            self.rows.as_mut().expect("loaded"),
-            batch_size.max(1),
-            cancel,
-        )
+        let size = batch_size.max(1);
+        let mut batch: Vec<DataRow> = Vec::with_capacity(size.min(4096));
+        while batch.len() < size {
+            match next_slice(&mut self.rows, size - batch.len(), cancel)? {
+                Some(mut rows) => batch.append(&mut rows),
+                None if self.next_group()? => {}
+                None => break,
+            }
+        }
+        Ok(if batch.is_empty() { None } else { Some(batch) })
     }
 }
 

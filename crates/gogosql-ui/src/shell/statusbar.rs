@@ -10,9 +10,7 @@ use crate::icons;
 use crate::state::AppState;
 use crate::theme::Palette;
 use crate::widgets;
-use egui::{
-    Align, Color32, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2,
-};
+use egui::{Align, CornerRadius, Layout, Rect, RichText, Sense, Stroke, Ui, UiBuilder, Vec2};
 
 /// Draws the status bar across `rect`.
 pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStatus) {
@@ -103,7 +101,7 @@ pub fn show(ui: &mut Ui, rect: Rect, state: &mut AppState, status: &DocumentStat
         let unread = state.notifications.unread_count();
         if unread > 0 {
             let r = indicator(ui, |ui| {
-                widgets::badge(ui, &unread.to_string(), p.danger, Color32::WHITE);
+                widgets::badge(ui, &unread.to_string(), p.danger, p.on_danger());
             })
             .on_hover_text(t("Menu_View_Notifications"));
             if r.clicked() {

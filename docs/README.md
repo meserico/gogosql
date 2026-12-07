@@ -23,6 +23,8 @@ What GoGoSql does today, area by area.
 
 [Roadmap](roadmap.md): what is not done yet, or only in part.
 
+[Code audits](audits/index.md): every audit run on the code, its findings by severity and how each was fixed.
+
 ## Development
 
 | Document | Covers |

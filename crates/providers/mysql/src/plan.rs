@@ -8,7 +8,7 @@
 
 use gogosql_abstractions::{ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult};
 use gogosql_data::plan::render_as_text;
-use gogosql_data::{DriverConnection, PlanReader};
+use gogosql_data::{DriverConnection, PlanLimits, PlanReader};
 use gogosql_sql::Dialect;
 
 #[derive(Default)]
@@ -23,15 +23,16 @@ impl PlanReader for MySqlPlanReader {
         dialect: &dyn Dialect,
         sql: &str,
         options: gogosql_abstractions::PlanOptions,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
         if !options.analyze {
-            return self.explain(conn, dialect, sql);
+            return self.explain(conn, dialect, sql, limits);
         }
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
         }
-        let (columns, rows) = conn.query(&format!("EXPLAIN ANALYZE {statement}"), &[])?;
+        let (columns, rows) = limits.query(conn, &format!("EXPLAIN ANALYZE {statement}"))?;
         let names: Vec<String> = columns.into_iter().map(|c| c.name).collect();
         let mut plan = build_tree_plan(&render_as_text(&names, &rows));
         plan.is_estimated = false;
@@ -47,12 +48,13 @@ impl PlanReader for MySqlPlanReader {
         conn: &mut dyn DriverConnection,
         _dialect: &dyn Dialect,
         sql: &str,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
         }
-        match conn.query(&format!("EXPLAIN FORMAT=TREE {statement}"), &[]) {
+        match limits.query(conn, &format!("EXPLAIN FORMAT=TREE {statement}")) {
             Ok((columns, rows)) => {
                 let names: Vec<String> = columns.into_iter().map(|c| c.name).collect();
                 return Ok(build_tree_plan(&render_as_text(&names, &rows)));
@@ -66,7 +68,7 @@ impl PlanReader for MySqlPlanReader {
                 if is_format_refusal(engine_code.as_deref()) => {}
             Err(error) => return Err(error),
         }
-        let (columns, rows) = conn.query(&format!("EXPLAIN {statement}"), &[])?;
+        let (columns, rows) = limits.query(conn, &format!("EXPLAIN {statement}"))?;
         let names: Vec<String> = columns.into_iter().map(|c| c.name).collect();
         Ok(ExecutionPlan {
             text: render_as_text(&names, &rows),

@@ -7,7 +7,7 @@
     scripts/integration-tests.py --changed --plan    show what would run, start nothing
 
 Areas: the tests are grouped by what they exercise (connect, cursor, metadata, data_edit, ddl,
-admin, transfer, debugger, mcp, schema_compare; see scripts/it_areas.py). With --changed the
+admin, transfer, debugger, mcp, schema_compare, data_compare, plan; see scripts/it_areas.py). With --changed the
 files changed since BASE (default: the last commit), uncommitted and new files included, select
 the engines and areas to test: a provider file selects its engine only, a data-layer file the
 areas it serves, a file shared by everything every area; a change no live test can notice (the
@@ -15,9 +15,11 @@ interface, translations, documents) starts no server at all. Only the engines wi
 run are started.
 
 Engines run two at a time (to spare memory): each pair is started, waited for, tested and
-stopped before the next. The tests are the `#[ignore]`d ones of crates/gogosql-it and those of
-crates/gogosql-ui/tests/it_schema_compare.rs named after the engine, run with `--ignored`;
-they read GOGOSQL_IT_* variables, which this script sets.
+stopped before the next. The tests are the `#[ignore]`d ones of crates/gogosql-it (the engine's
+own file, plus its tests in the shared files such as prerequisites.rs, see
+it_areas.SHARED_TEST_FILES) and those of the live files of crates/gogosql-ui/tests
+(it_schema_compare.rs, it_data_compare.rs, see it_areas.UI_TEST_FILES) named after the engine, run
+with `--ignored`; they read GOGOSQL_IT_* variables, which this script sets.
 
 The `odbc` engine is a PostgreSQL server reached through the PostgreSQL ODBC driver. No driver is
 installed on the host: the test binary is built on the host, then run inside a small runner
@@ -279,15 +281,22 @@ def oracle_client() -> Optional[Path]:
         return None
     cache.mkdir(parents=True, exist_ok=True)
     log("downloading Oracle Instant Client (basic lite)")
-    archive = cache / "ic.zip"
+    # Unpacked into a temporary folder and moved into the cache only when complete, so an
+    # interrupted download never leaves a half-extracted client behind.
     try:
-        urllib.request.urlretrieve(url, archive)
-        extract(archive, cache)
+        with tempfile.TemporaryDirectory(dir=cache) as temporary:
+            archive = Path(temporary) / "ic.zip"
+            staging = Path(temporary) / "files"
+            urllib.request.urlretrieve(url, archive)
+            extract(archive, staging)
+            unpacked = find_client(staging)
+            if unpacked is None:
+                log("the Oracle Instant Client archive holds no instantclient_* folder")
+                return None
+            unpacked.rename(cache / unpacked.name)
     except (OSError, zipfile.BadZipFile) as err:
         log(f"Oracle Instant Client download failed: {err}")
         return None
-    finally:
-        archive.unlink(missing_ok=True)
     return find_client(cache)
 
 
@@ -299,19 +308,29 @@ def library_env(client: Path) -> Dict[str, str]:
     return env
 
 
-def ui_filter(engine: str) -> str:
-    """The prefix of the engine's tests in it_schema_compare.rs."""
-    return "sqlserver_" if engine == "mssql" else f"{engine}_"
-
-
 def it_test_file(engine: str) -> Path:
     return ROOT / "crates" / "gogosql-it" / "tests" / f"{engine}.rs"
 
 
-def planned_tests(engine: str, areas: Optional[Set[str]]) -> List[str]:
-    """The live tests of gogosql-it to run for `engine`; all of them when `areas` is None."""
-    names = it_areas.test_names(it_test_file(engine))
-    return names if areas is None else it_areas.tests_for(names, areas)
+def engine_tests(engine: str) -> Dict[str, List[str]]:
+    """Every live test of gogosql-it for `engine`, by test target: its own file, then its tests
+    in the shared files (the odbc tests run in a container from one binary: their file only)."""
+    found = {engine: it_areas.test_names(it_test_file(engine))}
+    if engine != "odbc":
+        for stem, engines in it_areas.SHARED_TEST_FILES.items():
+            prefix = engines.get(engine)
+            if prefix:
+                found[stem] = [n for n in it_areas.test_names(it_test_file(stem)) if n.startswith(prefix)]
+    return {target: names for target, names in found.items() if names}
+
+
+def planned_tests(engine: str, areas: Optional[Set[str]]) -> Dict[str, List[str]]:
+    """The live tests of gogosql-it to run for `engine`, by test target; all of them when
+    `areas` is None."""
+    tests = engine_tests(engine)
+    if areas is not None:
+        tests = {target: it_areas.tests_for(names, areas) for target, names in tests.items()}
+    return {target: names for target, names in tests.items() if names}
 
 
 def test_binary(test: str) -> Optional[str]:
@@ -347,12 +366,13 @@ def odbc_tests(args: List[str]) -> bool:
                 ODBC_RUNNER_IMAGE, binary, *args], quiet=False)
 
 
-def runs_schema_compare(engine: str, areas: Optional[Set[str]]) -> bool:
-    return engine in ("postgres", "mssql") and (areas is None or "schema_compare" in areas)
+def ui_tests(engine: str, areas: Optional[Set[str]]) -> Dict[str, List[str]]:
+    """The live interface tests to run for `engine` (none through the ODBC runner container)."""
+    return {} if engine == "odbc" else it_areas.ui_tests(engine, areas)
 
 
 def test_engine(engine: str, areas: Optional[Set[str]] = None) -> bool:
-    """Runs the engine's ignored tests of gogosql-it and it_schema_compare, limited to `areas`."""
+    """Runs the engine's ignored tests of gogosql-it and of the interface, limited to `areas`."""
     env = None
     if engine == "oracle":
         client = oracle_client()
@@ -361,17 +381,17 @@ def test_engine(engine: str, areas: Optional[Set[str]] = None) -> bool:
             return False
         env = library_env(client)
     ok = True
-    names = planned_tests(engine, areas)
-    if names:
-        # Exact names: a filter is a substring, and one test name can contain another.
-        filters = [] if areas is None else ["--exact", *names]
+    for target, names in planned_tests(engine, areas).items():
+        # Exact names: a filter is a substring, and one test name can contain another (and a
+        # shared file also holds other engines' tests).
+        filters = [] if areas is None and target == engine else ["--exact", *names]
         args = ["--ignored", "--test-threads=1", *filters]
-        ok = odbc_tests(args) if engine == "odbc" else \
-            run(CARGO + ["test", "-p", "gogosql-it", "--test", engine, "--", *args],
-                quiet=False, env=env)
-    if runs_schema_compare(engine, areas):
-        ok = run(CARGO + ["test", "-p", "gogosql-ui", "--test", "it_schema_compare", "--",
-                          "--ignored", "--test-threads=1", ui_filter(engine)],
+        ok = (odbc_tests(args) if engine == "odbc" else
+              run(CARGO + ["test", "-p", "gogosql-it", "--test", target, "--", *args],
+                  quiet=False, env=env)) and ok
+    for target, names in ui_tests(engine, areas).items():
+        ok = run(CARGO + ["test", "-p", "gogosql-ui", "--test", target, "--",
+                          "--ignored", "--test-threads=1", "--exact", *names],
                  quiet=False, env=env) and ok
     return ok
 
@@ -447,16 +467,33 @@ def parse(argv: List[str]):
         plan = {e: set(areas) for e in (engines or DEFAULT_ENGINES)}
     if plan is not None:
         engines = [e for e in ALL_ENGINES if e in plan
-                   and (planned_tests(e, plan[e]) or runs_schema_compare(e, plan[e]))]
+                   and (planned_tests(e, plan[e]) or ui_tests(e, plan[e]))]
     return engines or ([] if plan is not None else list(DEFAULT_ENGINES)), plan, dry
 
 
 def warn_unmapped() -> None:
-    """A live test whose name no area matches always runs: say so, so it gets an area."""
-    for engine in ALL_ENGINES:
-        for name in it_areas.test_names(it_test_file(engine)):
+    """A live test whose name no area matches always runs, and one in no engine's plan never
+    runs: say so, so it gets an area or an engine."""
+    known = set(ALL_ENGINES) | set(it_areas.SHARED_TEST_FILES)
+    for path in sorted(it_test_file("x").parent.glob("*.rs")):
+        names = it_areas.test_names(path)
+        if path.stem not in known:
+            if names:
+                log(f"{path.name}: live tests no engine runs (see SHARED_TEST_FILES in scripts/it_areas.py)")
+            continue
+        prefixes = tuple(it_areas.SHARED_TEST_FILES.get(path.stem, {}).values())
+        for name in names:
             if it_areas.area_of(name) is None:
-                log(f"{engine}: test {name} belongs to no area (see scripts/it_areas.py)")
+                log(f"{path.name}: test {name} belongs to no area (see scripts/it_areas.py)")
+            if prefixes and not name.startswith(prefixes):
+                log(f"{path.name}: test {name} names no engine, so it never runs")
+    engine_prefixes = tuple(it_areas.UI_ENGINE_PREFIX.values())
+    for stem, area in it_areas.UI_TEST_FILES.items():
+        for name in it_areas.test_names(it_areas.ui_test_file(stem)):
+            if it_areas.area_of(name) != area:
+                log(f"{stem}.rs: test {name} is not of area {area} (see scripts/it_areas.py)")
+            if not name.startswith(engine_prefixes):
+                log(f"{stem}.rs: test {name} names no engine, so it never runs")
 
 
 def main(argv: List[str]) -> int:
@@ -468,9 +505,10 @@ def main(argv: List[str]) -> int:
     warn_unmapped()
     if plan is not None:
         for engine in engines:
-            tests = planned_tests(engine, plan[engine])
-            if runs_schema_compare(engine, plan[engine]):
-                tests = tests + [f"it_schema_compare::{ui_filter(engine)}*"]
+            tests = [f"{target}::{n}" if target != engine else n
+                     for target, names in planned_tests(engine, plan[engine]).items() for n in names]
+            tests += [f"{target}::{n}" for target, names in ui_tests(engine, plan[engine]).items()
+                      for n in names]
             log(f"{engine} [{', '.join(sorted(plan[engine]))}]: {', '.join(tests)}")
         if not engines:
             log("nothing to run: the changes touch no area a live test covers")
@@ -478,13 +516,20 @@ def main(argv: List[str]) -> int:
     if dry:
         return 0
     os.environ["GOGOSQL_IT_MSSQL_PASSWORD"] = MSSQL_PASSWORD
+    # The prerequisite tests reuse the engine containers.
+    os.environ["GOGOSQL_IT_PREREQ_PG_PORT"] = "55432"
+    os.environ["GOGOSQL_IT_PREREQ_ORACLE_PORT"] = "51521"
     result: Dict[str, str] = {}
     try:
         # Build the tests first, while no container uses memory.
         if not run(CARGO + ["test", "-p", "gogosql-it", "--no-run"], quiet=False):
             return 1
-        if not run(CARGO + ["test", "-p", "gogosql-ui", "--test", "it_schema_compare",
-                            "--no-run"], quiet=False):
+        # The interface crate is the heaviest to build: only when one of its live tests runs.
+        targets = sorted({t for e in engines
+                          for t in ui_tests(e, None if plan is None else plan[e])})
+        if targets and not run(CARGO + ["test", "-p", "gogosql-ui", "--no-run",
+                                        *[a for t in targets for a in ("--test", t)]],
+                               quiet=False):
             return 1
         for i in range(0, len(engines), 2):
             run_pair(engines[i:i + 2], result, plan)

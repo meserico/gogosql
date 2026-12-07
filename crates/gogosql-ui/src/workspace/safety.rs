@@ -103,12 +103,14 @@ pub fn approve_next_run(ctx: &egui::Context) {
 }
 
 /// Checks a run against the connection's rules. Returns `false` when the run must not start now:
-/// it was refused (with a notification) or a confirmation was queued that runs it again.
+/// it was refused (with a notification) or a confirmation was queued that sends `rerun` (the
+/// same run again: an execution, or an EXPLAIN ANALYZE, which runs the statement too).
 pub fn approve(
     state: &mut AppState,
     session: &Arc<Session>,
     statements: &[StatementInfo],
     scope: ExecuteScope,
+    rerun: AppCommand,
 ) -> bool {
     let bypass = state
         .ctx
@@ -193,7 +195,7 @@ pub fn approve(
         t("Execution_RunAnyway"),
         vec![
             crate::workspace::wb(crate::workspace::WorkbenchCommand::ApproveNextRun(scope)),
-            AppCommand::ExecuteForced(scope),
+            rerun,
         ],
     );
     state.send(AppCommand::ShowConfirmation(Box::new(confirmation)));

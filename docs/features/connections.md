@@ -41,9 +41,11 @@ A connection can be filled from a URL and copied back as one.
 - **How:** accepted schemes: `postgres://` (`postgresql`, `pg`), `mysql://` (`mariadb`),
   `sqlserver://` (`mssql`), `oracle://host:1521/service`, `sqlite:///path/file.db`,
   `duckdb:///path`. The SSH form puts the tunnel first:
-  `postgres+ssh://sshuser@sshhost:22/user:pass@dbhost:5432/db`. PostgreSQL TLS parameters
-  (`sslmode`, `sslrootcert`, `sslcert`, `sslkey`) are read too.
-- **Notes:** Copy URL never includes the password.
+  `postgres+ssh://sshuser@sshhost:22/user:pass@dbhost:5432/db`. TLS parameters (`sslmode`,
+  `sslrootcert`, `sslcert`, `sslkey`) are read, and Copy URL writes them back.
+- **Notes:** Copy URL never includes the password. An IPv6 host is written in brackets
+  (`[::1]`), and a SQLite or DuckDB path is percent-encoded where needed, so a copied URL reads
+  back to the same settings.
 
 ## SSH tunnel
 
@@ -53,10 +55,15 @@ Reaches a database server through an SSH host.
 - **How:**
   - **Host**, **Port**, **User**; authentication by **Password**, **Key file** (with **Key
     passphrase**) or **SSH agent**.
-  - **Read ~/.ssh/config** takes host, user, key and port from your SSH configuration.
-  - **Jump host** goes through an intermediate host.
+  - **Read ~/.ssh/config** takes host, user, key and port from your SSH configuration; a
+    **Port** typed in the connection, 22 included, wins over the configuration's.
+  - **Jump host** goes through an intermediate host (`[user@]host[:port]`; an IPv6 host in
+    brackets, `[::1]:2222`).
   - **SSH keep-alive (s)** keeps idle tunnels open.
-  - **Refuse unknown host keys** refuses hosts not already in the known hosts.
+  - **Refuse unknown host keys** refuses hosts not already in the known hosts. Without it a new
+    host is remembered on first use, but only when the known hosts file is missing or readable:
+    one that cannot be read or parsed refuses the connection with the reason, and a changed key
+    is always refused.
 - **Engines:** network engines (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle).
 - **Notes:** a SQL Server named instance (`host\instance`) cannot be tunnelled; use `host,port`.
 
@@ -88,7 +95,10 @@ Where the password comes from.
   - **Saved in the keychain**: stored in the system's secure store.
   - **Ask every time**: asked at each connect; used for that connection only, never saved.
   - **From a command**: the **Password command** runs in the shell and the first line it prints
-    is used (handy for short-lived cloud tokens).
+    is used (handy for short-lived cloud tokens). It gets no input (a command that prompts fails
+    at once), Cancel stops it, and one still running after 120 seconds is stopped with an error
+    (`GGS-CONN-0002`), so a reconnect or the keep-alive never hangs on it. Backups, restores and
+    the native terminal use the password it gave and the connection's tunnel.
 - **Notes:** Preferences > General > **Remember passwords** decides whether passwords are kept at
   all.
 
@@ -99,7 +109,9 @@ Options applied to every new connection to the server.
 - **Where:** Session tab.
 - **How:**
   - **Default schema**: made current after connecting (`SET search_path` on PostgreSQL, `USE`
-    on MySQL, SQL Server and DuckDB, `ALTER SESSION SET CURRENT_SCHEMA` on Oracle).
+    on MySQL and DuckDB, `ALTER SESSION SET CURRENT_SCHEMA` on Oracle). SQL Server has no
+    session default schema, so there the field is labelled **Default database** and names the
+    database `USE`d after connecting.
   - **SQL run after connecting**: any statements, run in order after connecting.
   - **Keep-alive (s)**: pings the idle connection at that interval.
   - **When the connection drops**: Never reconnect, Reconnect, or Reconnect and retry the
@@ -114,7 +126,10 @@ Moves saved connections between machines.
 - **Where:** Database > Export connections / Import connections; the Connections panel menu.
 - **How:** tick the connections to export; **Include passwords** and **Encrypt with a
   passphrase** (at least 6 characters, AES-256-GCM) are optional. The file is JSON. Imported
-  connections are added as new ones; type the passphrase if the file is encrypted.
+  connections are added as new ones; type the passphrase if the file is encrypted. A file that
+  cannot be read gives a coded error (`GGS-IMP-0001` not an encrypted export, `GGS-IMP-0002`
+  wrong passphrase or damaged file, `GGS-IMP-0003` passphrase needed, `GGS-IMP-0004` not a
+  connection export).
 - **Notes:** passwords are left out by default; without encryption they are readable by anyone
   with the file.
 
@@ -156,7 +171,10 @@ Keeps secrets out of the query history and hides connection details on screen.
 - **How:**
   - **Don't keep statements with passwords in the history** leaves out whole statements such
     as `CREATE/ALTER USER … PASSWORD`, `CREATE LOGIN … PASSWORD`, `IDENTIFIED BY`,
-    `SET PASSWORD`, `sp_password`, `sp_addlogin`. Other passwords are masked anyway.
+    `SET PASSWORD`, `sp_password`, `sp_addlogin`. Other passwords are masked anyway: a
+    literal after `PASSWORD`, `PWD` or `SECRET` (also written `N'…'`, `E'…'` or with a
+    character set prefix), and `Pwd=` / `Password=` values inside a connection string written
+    as a literal.
   - **Privacy mode** replaces connection names everywhere they are shown (explorer, connection
     lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks)
     with `•••••` followed by a four-character tag from the connection's id, so connections stay

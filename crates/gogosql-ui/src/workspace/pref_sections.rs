@@ -215,16 +215,22 @@ pub fn section_ui(
                 ui.add(egui::Slider::new(&mut ext.ui_scale, 0.75..=2.0).step_by(0.05));
             });
             f.row(ui, &t("Settings_EditorFontFile"), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut ext.editor_font_file)
-                        .hint_text("MyFont.ttf")
-                        .desired_width(260.0),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ext.editor_font_file)
+                            .hint_text("MyFont.ttf")
+                            .desired_width(260.0),
+                    ),
+                    &t("Settings_EditorFontFile"),
                 );
             });
         }),
         Section::Editor => card(ui, None, |ui| {
             f.row(ui, &t("Settings_TabWidth"), |ui| {
-                ui.add(egui::DragValue::new(&mut ext.tab_width).range(1..=16));
+                crate::widgets::name_field(
+                    ui.add(egui::DragValue::new(&mut ext.tab_width).range(1..=16)),
+                    &t("Settings_TabWidth"),
+                );
             });
             f.check(ui, &mut ext.insert_spaces, &t("Settings_InsertSpaces"));
             f.check(ui, &mut ext.word_wrap, &t("Settings_WordWrap"));
@@ -237,17 +243,23 @@ pub fn section_ui(
         }),
         Section::Results => card(ui, None, |ui| {
             f.row(ui, &t("Settings_DateFormat"), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut ext.date_format)
-                        .hint_text("%Y-%m-%d %H:%M:%S")
-                        .desired_width(200.0),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ext.date_format)
+                            .hint_text("%Y-%m-%d %H:%M:%S")
+                            .desired_width(200.0),
+                    ),
+                    &t("Settings_DateFormat"),
                 );
             });
             f.row(ui, &t("Settings_NullText"), |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut ext.null_text)
-                        .hint_text("NULL")
-                        .desired_width(120.0),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut ext.null_text)
+                            .hint_text("NULL")
+                            .desired_width(120.0),
+                    ),
+                    &t("Settings_NullText"),
                 );
             });
             f.check(
@@ -260,10 +272,13 @@ pub fn section_ui(
         }),
         Section::Execution => card(ui, None, |ui| {
             f.row(ui, &t("Settings_StatementTimeout"), |ui| {
-                ui.add(
-                    egui::DragValue::new(&mut ext.statement_timeout_seconds)
-                        .range(0..=86_400)
-                        .suffix(" s"),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::DragValue::new(&mut ext.statement_timeout_seconds)
+                            .range(0..=86_400)
+                            .suffix(" s"),
+                    ),
+                    &t("Settings_StatementTimeout"),
                 );
             });
             f.check(
@@ -314,10 +329,13 @@ pub fn section_ui(
                             ui.end_row();
                         });
                     f.row(ui, &t("Settings_IdleTransaction"), |ui| {
-                        ui.add(
-                            egui::DragValue::new(&mut r.idle_transaction_seconds)
-                                .range(0..=86_400)
-                                .suffix(" s"),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::DragValue::new(&mut r.idle_transaction_seconds)
+                                    .range(0..=86_400)
+                                    .suffix(" s"),
+                            ),
+                            &t("Settings_IdleTransaction"),
                         );
                     });
                 });
@@ -411,10 +429,13 @@ fn editor(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
 fn results(ui: &mut Ui, edited: &mut UserSettings, f: &mut Filter) {
     card(ui, None, |ui| {
         f.row(ui, &t("Settings_RowLimit"), |ui| {
-            ui.add(
-                egui::DragValue::new(&mut edited.result_row_limit)
-                    .range(1..=1_000_000)
-                    .speed(50.0),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::DragValue::new(&mut edited.result_row_limit)
+                        .range(1..=1_000_000)
+                        .speed(50.0),
+                ),
+                &t("Settings_RowLimit"),
             );
         });
         crate::widgets::hint(ui, t("Info_Settings_RowLimit"));
@@ -503,11 +524,14 @@ fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut
     card(ui, Some(&t("Settings_Lock")), |ui| {
         f.frame(ui, &t("Settings_Lock"), |ui| {
             ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut view.pin)
-                        .password(true)
-                        .hint_text(t("Lock_Pin"))
-                        .desired_width(120.0),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut view.pin)
+                            .password(true)
+                            .hint_text(t("Lock_Pin"))
+                            .desired_width(120.0),
+                    ),
+                    &t("Settings_Lock"),
                 );
                 if ui
                     .add_enabled(view.pin.len() >= 4, egui::Button::new(t("Settings_SetPin")))
@@ -523,17 +547,23 @@ fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut
             });
         });
         f.row(ui, &t("Settings_LockAfter"), |ui| {
-            ui.add(
-                egui::DragValue::new(&mut ext.lock_after_minutes)
-                    .range(0..=1440)
-                    .suffix(" min"),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::DragValue::new(&mut ext.lock_after_minutes)
+                        .range(0..=1440)
+                        .suffix(" min"),
+                ),
+                &t("Settings_LockAfter"),
             );
         });
         f.row(ui, &t("Settings_DisconnectAfter"), |ui| {
-            ui.add(
-                egui::DragValue::new(&mut ext.disconnect_after_minutes)
-                    .range(0..=1440)
-                    .suffix(" min"),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::DragValue::new(&mut ext.disconnect_after_minutes)
+                        .range(0..=1440)
+                        .suffix(" min"),
+                ),
+                &t("Settings_DisconnectAfter"),
             );
         });
     });
@@ -562,13 +592,19 @@ fn assistant(
             }
         });
         f.row(ui, &t("Settings_AiUrl"), |ui| {
-            ui.add(egui::TextEdit::singleline(&mut ai.base_url).desired_width(260.0));
+            crate::widgets::name_field(
+                ui.add(egui::TextEdit::singleline(&mut ai.base_url).desired_width(260.0)),
+                &t("Settings_AiUrl"),
+            );
         });
         f.row(ui, &t("Settings_AiModel"), |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut ai.model)
-                    .hint_text(super::ai::default_model(ai.provider))
-                    .desired_width(200.0),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut ai.model)
+                        .hint_text(super::ai::default_model(ai.provider))
+                        .desired_width(200.0),
+                ),
+                &t("Settings_AiModel"),
             );
         });
         let key = view.api_key.get_or_insert_with(|| {
@@ -578,13 +614,15 @@ fn assistant(
                 .unwrap_or_default()
         });
         f.row(ui, &t("Settings_AiKey"), |ui| {
-            if ui
-                .add(
+            if crate::widgets::name_field(
+                ui.add(
                     egui::TextEdit::singleline(key)
                         .password(true)
                         .desired_width(260.0),
-                )
-                .lost_focus()
+                ),
+                &t("Settings_AiKey"),
+            )
+            .lost_focus()
             {
                 let _ = state.stores.set_app_secret(super::ai::KEY_SECRET, key);
             }

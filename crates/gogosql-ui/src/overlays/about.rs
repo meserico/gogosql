@@ -49,7 +49,7 @@ impl Overlay for About {
                     ui.label(env!("CARGO_PKG_VERSION"));
                     ui.end_row();
                     ui.label(RichText::new(t("About_Runtime")).color(p.muted));
-                    ui.label("Rust · egui 0.38");
+                    ui.label(concat!("Rust · egui ", env!("GOGOSQL_EGUI_VERSION")));
                     ui.end_row();
                     ui.label(RichText::new(t("About_System")).color(p.muted));
                     ui.label(format!(

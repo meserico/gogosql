@@ -11,21 +11,41 @@ use gogosql_abstractions::{
 };
 use gogosql_data::Session;
 
-fn sanitize(name: &str) -> String {
-    name.chars()
-        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+/// A name made safe for a file: quotes around it dropped, and the characters Windows refuses in a
+/// file name (and the dot, so `dbo.orders` never looks like an extension) replaced with `_`.
+pub fn sanitize_file_name(name: &str) -> String {
+    name.trim_matches(|c| matches!(c, '"' | '[' | ']' | '`' | ' '))
+        .chars()
+        .map(|c| {
+            if matches!(
+                c,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '.'
+            ) || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
-/// `{table}`, `{connection}`, `{date}`, `{time}` and `{timestamp}` in a destination.
-pub fn expand_destination(template: &str, table: &str, connection: &str) -> String {
+/// Expands `{table}`, `{connection}`, `{date}` (yyyy-mm-dd), `{time}` (hhmmss) and `{timestamp}`
+/// in a destination. `table` is `None` for an export of several objects, whose destination is a
+/// folder or an archive holding a file per object: `{table}` then expands to nothing. The one
+/// place both the wizard and saved or scheduled exports expand a destination.
+pub fn expand_destination(template: &str, table: Option<&str>, connection: &str) -> String {
+    let template = template.trim();
     if !template.contains('{') {
         return template.to_string();
     }
     let now = chrono::Local::now();
     template
-        .replace("{table}", &sanitize(table))
-        .replace("{connection}", &sanitize(connection))
+        .replace(
+            "{table}",
+            &table.map(sanitize_file_name).unwrap_or_default(),
+        )
+        .replace("{connection}", &sanitize_file_name(connection))
         .replace("{date}", &now.format("%Y-%m-%d").to_string())
         .replace("{time}", &now.format("%H%M%S").to_string())
         .replace("{timestamp}", &now.format("%Y%m%d-%H%M%S").to_string())
@@ -57,7 +77,7 @@ pub fn run_saved_export(
         .first()
         .map(|o| o.name.clone())
         .unwrap_or_else(|| "export".into());
-    let destination = expand_destination(&entry.destination_path, &first, &connection);
+    let destination = expand_destination(&entry.destination_path, Some(&first), &connection);
     if entry.content != ExportContent::Data {
         let objects = entry
             .objects
@@ -116,7 +136,8 @@ pub fn run_saved_export(
             result.destination_path.display()
         ));
     }
-    let mut request = ExportBatchRequest::new(sources, format, entry.destination_path.trim());
+    let folder = expand_destination(&entry.destination_path, None, &connection);
+    let mut request = ExportBatchRequest::new(sources, format, folder.as_str());
     request.options = options;
     request.layout = entry.layout;
     request.existing_files = if entry.skip_existing_files {
@@ -138,4 +159,25 @@ pub fn run_saved_export(
         result.destination_path.display(),
         result.failed_count()
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destinations_expand_for_one_object_and_for_several() {
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert_eq!(
+            expand_destination(" /backup/{date}/{table}.csv ", Some("dbo.orders"), "prod"),
+            format!("/backup/{date}/dbo_orders.csv")
+        );
+        assert_eq!(
+            expand_destination("/backup/{connection}-{date}{table}", None, "a/b"),
+            format!("/backup/a_b-{date}")
+        );
+        assert_eq!(expand_destination("/plain", None, "x"), "/plain");
+        assert_eq!(sanitize_file_name("[dbo.orders]"), "dbo_orders");
+        assert_eq!(sanitize_file_name("a/b:c"), "a_b_c");
+    }
 }

@@ -15,6 +15,7 @@ egui_dock, with an interface in English, Italian, Spanish, French and German.
 | [docs/development/architecture.md](docs/development/architecture.md) | Crates, design patterns, code rules |
 | [docs/development/plugin-api.md](docs/development/plugin-api.md) | Plugin manifest, ABI, limits |
 | [docs/roadmap.md](docs/roadmap.md) | Gaps still being built (empty when all is done) |
+| [docs/audits/index.md](docs/audits/index.md) | Code audits: one file per audit with findings and fixes |
 | [crates/gogosql-ui/ARCHITECTURE.md](crates/gogosql-ui/ARCHITECTURE.md) | Map of the interface crate |
 
 ## Talking to the user
@@ -137,6 +138,14 @@ cargo test --workspace                       # unit and headless interface tests
   `crates/gogosql-ui/src/app/demo.rs` and an entry in the script's `SHOTS` list. Run it on a
   virtual display (Xvfb) so no window opens on the user's desktop, and look at the pictures
   before keeping them.
+
+## Code audits
+
+- Every audit gets its own file in `docs/audits/` (findings graded ALTA/MEDIA/BASSA, then a
+  Resolution section saying how each was fixed), linked from `docs/audits/index.md`.
+- Audits run by area, at most three at a time; every finding is fixed, low ones included; new
+  audit cycles follow while any audit still finds MEDIA or ALTA. Commit and push at the end of
+  each cycle.
 
 ## Working with subagents
 

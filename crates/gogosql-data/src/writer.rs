@@ -152,9 +152,7 @@ pub fn apply_with(
 ) -> GgsResult<RowChangeResult> {
     require(result)?;
     if session.descriptor().is_read_only {
-        return Err(GgsError::other(
-            "This connection is read-only; its rows cannot be changed.",
-        ));
+        return Err(crate::errors::grid_read_only());
     }
     if changes.is_empty() {
         return Ok(RowChangeResult {
@@ -200,9 +198,10 @@ pub fn apply_with(
             // moved under us, and committing the rest would be worse than stopping.
             // -1 is a driver saying it does not know the count: not evidence of a moved row.
             if change.kind != RowChangeKind::Insert && rows != 1 && rows != -1 {
-                return Err(GgsError::other(format!(
-                    "A change was expected to affect one row but affected {rows}."
-                )));
+                return Err(crate::errors::grid_row_count(
+                    rows,
+                    statements.last().map_or("", String::as_str),
+                ));
             }
             affected += rows.max(0) as u64;
         }
@@ -221,9 +220,7 @@ fn require(result: &ResultSet) -> GgsResult<()> {
             .as_deref()
             .is_none_or(str::is_empty)
     {
-        return Err(GgsError::other(
-            "This result set cannot be edited; the engine did not report a table and a key.",
-        ));
+        return Err(crate::errors::grid_not_editable());
     }
     Ok(())
 }
@@ -269,9 +266,7 @@ fn build_update(
             && !identity.key_ordinals.contains(&ordinal)
         {
             let name = result.columns.get(ordinal).map_or("?", |c| c.name.as_str());
-            return Err(GgsError::other(format!(
-                "The column '{name}' cannot be written to."
-            )));
+            return Err(crate::errors::grid_column_not_writable(name));
         }
         let name = format!("v{}", parameters.len());
         assignments.push(format!(
@@ -283,9 +278,7 @@ fn build_update(
     }
 
     if assignments.is_empty() {
-        return Err(GgsError::other(
-            "An update needs at least one changed column.",
-        ));
+        return Err(crate::errors::grid_update_needs_column());
     }
 
     let condition = build_where(dialect, result, change, options, &mut parameters, write)?;
@@ -323,7 +316,7 @@ fn build_insert(
     }
 
     if columns.is_empty() {
-        return Err(GgsError::other("An insert needs at least one value."));
+        return Err(crate::errors::grid_insert_needs_value());
     }
 
     Ok(BuiltCommand {
@@ -360,9 +353,10 @@ fn build_where(
     parameters: &mut Vec<BoundValue>,
     write: &dyn Fn(&str, &Value) -> String,
 ) -> GgsResult<String> {
-    let original = change.original_values.as_ref().ok_or_else(|| {
-        GgsError::other("A change to an existing row needs the row it started from.")
-    })?;
+    let original = change
+        .original_values
+        .as_ref()
+        .ok_or_else(crate::errors::grid_needs_original_row)?;
 
     let identity = &result.identity;
     let mut checked: Vec<usize> = identity.key_ordinals.clone();
@@ -407,7 +401,7 @@ fn build_where(
     }
 
     if clauses.is_empty() {
-        return Err(GgsError::other("A change to an existing row needs a key."));
+        return Err(crate::errors::grid_needs_key());
     }
     Ok(clauses.join(" AND "))
 }
@@ -418,13 +412,11 @@ fn quote(dialect: &dyn Dialect, result: &ResultSet, ordinal: usize) -> GgsResult
     let column = result
         .columns
         .get(ordinal)
-        .ok_or_else(|| GgsError::other(format!("The result has no column {ordinal}.")))?;
-    let name = result.identity.base_column_name(ordinal).ok_or_else(|| {
-        GgsError::other(format!(
-            "The engine did not say which table column '{}' is.",
-            column.name
-        ))
-    })?;
+        .ok_or_else(|| crate::errors::grid_no_such_column(ordinal))?;
+    let name = result
+        .identity
+        .base_column_name(ordinal)
+        .ok_or_else(|| crate::errors::grid_unknown_base_column(&column.name))?;
     Ok(dialect.quote_identifier(name))
 }
 

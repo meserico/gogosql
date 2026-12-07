@@ -555,7 +555,12 @@ fn live_catalogue_and_scripts() {
     let plan = provider
         .plan_reader()
         .unwrap()
-        .explain(conn.as_mut(), d.as_ref(), "SELECT * FROM ggs_rust_view;")
+        .explain(
+            conn.as_mut(),
+            d.as_ref(),
+            "SELECT * FROM ggs_rust_view;",
+            gogosql_data::PlanLimits::new(&gogosql_abstractions::CancellationToken::none(), 0),
+        )
         .unwrap();
     assert!(plan.has_tree());
     conn.execute("DROP VIEW ggs_rust_view", &[]).unwrap();

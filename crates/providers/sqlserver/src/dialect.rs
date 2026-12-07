@@ -178,13 +178,23 @@ impl Dialect for SqlServerDialect {
     ///
     /// A body that already replaces itself (`CREATE OR ALTER`, `ALTER`) is left as written: turning
     /// its CREATE into ALTER would give `ALTER OR ALTER`, which does not parse.
+    ///
+    /// Leading whitespace and comments (a scripted routine's header) are kept as written and
+    /// skipped before the keyword is read.
     fn write_routine_replace_in_place(&self, _routine: &RoutineDefinition, body: &str) -> String {
-        let trimmed = body.trim_start();
-        if starts_with_ci(trimmed, "CREATE OR ALTER") || starts_with_ci(trimmed, "ALTER") {
+        let Some(start) = gogosql_sql::tokenizer::tokenize(body, Some(&self.options))
+            .into_iter()
+            .find(gogosql_sql::Token::is_significant)
+            .map(|t| t.start)
+        else {
+            return body.to_string();
+        };
+        let (header, statement) = body.split_at(start);
+        if starts_with_ci(statement, "CREATE OR ALTER") || starts_with_ci(statement, "ALTER") {
             return body.to_string();
         }
-        if starts_with_ci(trimmed, "CREATE") {
-            return format!("ALTER{}", &trimmed["CREATE".len()..]);
+        if starts_with_ci(statement, "CREATE") {
+            return format!("{header}ALTER{}", &statement["CREATE".len()..]);
         }
         body.to_string()
     }
@@ -439,6 +449,22 @@ mod tests {
         assert!(
             same.starts_with("ALTER PROCEDURE") && !same.contains("DROP"),
             "{same}"
+        );
+    }
+
+    #[test]
+    fn a_commented_header_is_kept_and_the_create_still_becomes_alter() {
+        let d = SqlServerDialect::instance();
+        let body = "-- author: ops\n/* changed /* nested */ 2026 */\n  CREATE PROCEDURE dbo.count_orders AS SELECT 1;";
+        let script = d.write_routine_replace(&routine("count_orders", false), body);
+        assert_eq!(
+            script,
+            "-- author: ops\n/* changed /* nested */ 2026 */\n  ALTER PROCEDURE dbo.count_orders AS SELECT 1;"
+        );
+        let header_only = "-- CREATE PROCEDURE in a comment only";
+        assert_eq!(
+            d.write_routine_replace_in_place(&routine("count_orders", false), header_only),
+            header_only
         );
     }
 

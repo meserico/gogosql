@@ -1,31 +1,86 @@
 //! An optional slippy-map background for the geometry viewer (OpenStreetMap-style XYZ tiles).
 //!
 //! Off by default: nothing goes on the network until the user turns it on in the viewer's map
-//! settings (kept in `workbench.json`). Tiles are fetched on short-lived threads, decoded with
-//! the PNG/JPEG decoders the image crate is built with, and cached for the process; the
-//! attribution the tile server asks for is always drawn over the map.
+//! settings (kept in `workbench.json`). Tiles are fetched on short-lived threads through one
+//! shared HTTP agent (connections are reused), decoded with the bounded image decoder, and kept
+//! in a least-recently-used cache of [`MAX_TILES`] textures; a tile that failed is tried again
+//! after [`RETRY_AFTER`]. The attribution the tile server asks for is always drawn over the map.
 
 use egui::{Pos2, Rect, TextureHandle, Ui};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_TILE_URL: &str = "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
 pub const DEFAULT_ATTRIBUTION: &str = "© OpenStreetMap contributors";
 const TILE: f64 = 256.0;
 const MAX_IN_FLIGHT: usize = 6;
 
+/// The most tile textures kept (each about 256 KiB of GPU memory).
+pub const MAX_TILES: usize = 256;
+/// How long a failed tile stays blank before it is fetched again.
+pub const RETRY_AFTER: Duration = Duration::from_secs(30);
+
 enum Slot {
     Loading,
     Decoded(egui::ColorImage),
     Ready(TextureHandle),
-    Failed,
+    Failed(Instant),
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Slot>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// **Proxy** (GoF): a bounded, least-recently-used cache in front of the tile server.
+#[derive(Default)]
+struct TileCache {
+    tiles: HashMap<String, (Slot, u64)>,
+    /// Bumped on every use; an entry's stamp says when it was last used.
+    clock: u64,
+}
+
+impl TileCache {
+    fn loading(&self) -> usize {
+        self.tiles
+            .values()
+            .filter(|(s, _)| matches!(s, Slot::Loading))
+            .count()
+    }
+
+    /// Stores a slot, dropping the least recently used tiles (never one still loading) beyond
+    /// [`MAX_TILES`].
+    fn put(&mut self, url: String, slot: Slot) {
+        self.clock += 1;
+        self.tiles.insert(url, (slot, self.clock));
+        while self.tiles.len() > MAX_TILES {
+            let oldest = self
+                .tiles
+                .iter()
+                .filter(|(_, (s, _))| !matches!(s, Slot::Loading))
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(url, _)| url.clone());
+            match oldest {
+                Some(url) => {
+                    self.tiles.remove(&url);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+fn cache() -> &'static Mutex<TileCache> {
+    static CACHE: OnceLock<Mutex<TileCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(TileCache::default()))
+}
+
+/// The one HTTP agent every tile fetch shares.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(15)))
+            .build()
+            .into()
+    })
 }
 
 /// Whether every coordinate can be longitude / latitude (WGS 84) within Web Mercator's range.
@@ -121,43 +176,49 @@ impl MapView {
     }
 }
 
-/// The tile's texture once fetched; starts the fetch the first time.
+/// The tile's texture once fetched; starts the fetch the first time (and again once a failure
+/// has expired).
 fn tile(ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
-    let mut map = cache().lock();
-    match map.get_mut(url) {
-        Some(Slot::Ready(t)) => return Some(t.clone()),
-        Some(slot @ Slot::Decoded(_)) => {
-            let Slot::Decoded(image) = std::mem::replace(slot, Slot::Failed) else {
-                unreachable!()
+    let mut tiles = cache().lock();
+    tiles.clock += 1;
+    let now = tiles.clock;
+    match tiles.tiles.get_mut(url) {
+        Some((Slot::Ready(t), used)) => {
+            *used = now;
+            return Some(t.clone());
+        }
+        Some((slot @ Slot::Decoded(_), used)) => {
+            *used = now;
+            let Slot::Decoded(image) = std::mem::replace(slot, Slot::Loading) else {
+                return None;
             };
             let texture = ctx.load_texture(format!("map_tile:{url}"), image, Default::default());
             *slot = Slot::Ready(texture.clone());
             return Some(texture);
         }
+        Some((Slot::Failed(at), _)) if at.elapsed() >= RETRY_AFTER => {}
         Some(_) => return None,
         None => {}
     }
-    if map.values().filter(|s| matches!(s, Slot::Loading)).count() >= MAX_IN_FLIGHT {
+    if tiles.loading() >= MAX_IN_FLIGHT {
         ctx.request_repaint_after(Duration::from_millis(200));
         return None;
     }
-    map.insert(url.to_string(), Slot::Loading);
+    tiles.put(url.to_string(), Slot::Loading);
     let url = url.to_string();
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let slot = fetch(&url).map(Slot::Decoded).unwrap_or(Slot::Failed);
-        cache().lock().insert(url, slot);
+        let slot = fetch(&url)
+            .map(Slot::Decoded)
+            .unwrap_or_else(|| Slot::Failed(Instant::now()));
+        cache().lock().put(url, slot);
         ctx.request_repaint();
     });
     None
 }
 
 fn fetch(url: &str) -> Option<egui::ColorImage> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(15)))
-        .build()
-        .into();
-    let mut response = agent
+    let mut response = agent()
         .get(url)
         .header("User-Agent", concat!("GoGoSql/", env!("CARGO_PKG_VERSION")))
         .call()
@@ -169,9 +230,7 @@ fn fetch(url: &str) -> Option<egui::ColorImage> {
         .limit(4 * 1024 * 1024)
         .read_to_vec()
         .ok()?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+    super::file_io::decode_image(&bytes)
 }
 
 #[cfg(test)]
@@ -188,5 +247,18 @@ mod tests {
         );
         assert!(looks_geographic(&[vec![(12.5, 41.9)]]));
         assert!(!looks_geographic(&[vec![(500000.0, 4600000.0)]]));
+    }
+
+    #[test]
+    fn cache_is_bounded_and_keeps_recent_and_loading_tiles() {
+        let mut cache = TileCache::default();
+        cache.put("loading".into(), Slot::Loading);
+        for i in 0..MAX_TILES + 10 {
+            cache.put(format!("t{i}"), Slot::Failed(Instant::now()));
+        }
+        assert_eq!(cache.tiles.len(), MAX_TILES);
+        assert!(cache.tiles.contains_key("loading"));
+        assert!(cache.tiles.contains_key(&format!("t{}", MAX_TILES + 9)));
+        assert!(!cache.tiles.contains_key("t0"));
     }
 }

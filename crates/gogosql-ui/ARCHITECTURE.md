@@ -17,7 +17,8 @@ The user interface is an eframe/egui application. `gogosql-app` only calls `gogo
 | `overlays/` | In-window dialogs: `OverlayStack` + `Overlay` trait; confirmation, connection editor, preferences, about, SQL preview. |
 | `shell/` | Window chrome: title bar + menus, status bar, toasts, resize handles. |
 | `phase2.rs` | Entry points of every phase-2 feature (currently an information toast). |
-| `stores.rs` | **Adapter** over `gogosql_persistence`. |
+| `stores.rs` | **Adapter** over `gogosql_persistence`, with one background writer thread for the query history, local history and work sessions. |
+| `script_files.rs` | Reading scripts within the editor's size limit and writing them atomically (both called from background tasks). |
 | `theme.rs`, `fonts.rs`, `icons.rs`, `widgets.rs` | Look: palette (light/dark), Inter + Cascadia Mono, Phosphor icons, shared widgets (`AccentButton`, `IconButton`, cards, toolbars, badges). |
 | `motion.rs` | Animation durations, easing and the "Reduce motion" switch; every animated widget goes through it. |
 | `gestures.rs`, `i18n.rs`, `tasks.rs`, `file_dialogs.rs` | Shortcuts, localization helpers, `Pending<T>` over `TaskHandle<T>`, non-blocking native file dialogs. |

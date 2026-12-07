@@ -356,10 +356,17 @@ pub fn read_packet(stream: &mut impl Read) -> GgsResult<Packet> {
         .map_err(|e| GgsError::other(format!("JDWP: connection lost ({e})")))?;
     let len = u32::from_be_bytes(head[0..4].try_into().unwrap()) as usize;
     let id = u32::from_be_bytes(head[4..8].try_into().unwrap());
-    let mut rest = vec![0u8; len.checked_sub(9).ok_or_else(short)?];
+    let body = len.checked_sub(9).ok_or_else(short)?;
+    // The length comes from the wire: memory grows only with the bytes actually received, so a
+    // garbage length from a wrong port cannot allocate gigabytes up front.
+    let mut rest = Vec::with_capacity(body.min(64 * 1024));
     stream
-        .read_exact(&mut rest)
+        .take(body as u64)
+        .read_to_end(&mut rest)
         .map_err(|e| GgsError::other(format!("JDWP: connection lost ({e})")))?;
+    if rest.len() != body {
+        return Err(GgsError::other("JDWP: connection lost (truncated packet)"));
+    }
     Ok(Packet {
         id,
         flags: head[8],
@@ -419,17 +426,17 @@ impl<S: Read + Write> Client<S> {
         loop {
             let packet = read_packet(&mut self.stream)?;
             if packet.is_reply() && packet.id == id {
-                let code = u16::from_be_bytes([
-                    *packet.rest.first().unwrap_or(&0),
-                    *packet.rest.get(1).unwrap_or(&0),
-                ]);
+                let (code, data) = match packet.rest.split_first_chunk::<2>() {
+                    Some((code, data)) => (u16::from_be_bytes(*code), data),
+                    None => return Err(short()),
+                };
                 if code != 0 {
                     return Err(GgsError::other(format!(
                         "JDWP error {code} ({})",
                         error_name(code)
                     )));
                 }
-                return Ok(packet.rest[2..].to_vec());
+                return Ok(data.to_vec());
             }
             if !packet.is_reply() {
                 self.events.push_back(packet.rest);
@@ -705,6 +712,42 @@ mod tests {
         reference: 4,
         frame: 8,
     };
+
+    /// Replays canned bytes and swallows writes.
+    struct Replay(std::io::Cursor<Vec<u8>>);
+    impl Read for Replay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for Replay {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reply_without_error_code_is_an_error_not_a_panic() {
+        // A 9-byte reply to command id 1: header only, no error code.
+        let reply = vec![0, 0, 0, 9, 0, 0, 0, 1, 0x80];
+        let mut client = Client {
+            stream: Replay(std::io::Cursor::new(reply)),
+            next_id: 1,
+            sizes: SIZES,
+            events: VecDeque::new(),
+        };
+        assert!(client.command(1, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn oversized_length_does_not_allocate_up_front() {
+        // Claims ~4 GiB but sends three bytes: an error, with no huge allocation.
+        let mut data: &[u8] = &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 1, 0x80, 1, 2, 3];
+        assert!(read_packet(&mut data).is_err());
+    }
 
     #[test]
     fn commands_are_framed() {

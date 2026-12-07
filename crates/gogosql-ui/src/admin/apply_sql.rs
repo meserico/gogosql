@@ -421,9 +421,12 @@ impl Overlay for ApplySql {
         if let Some((label, value, build)) = &mut self.input {
             ui.horizontal(|ui| {
                 ui.label(label.as_str());
-                let r = ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(value).desired_width(320.0),
+                let r = crate::widgets::name_field(
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::singleline(value).desired_width(320.0),
+                    ),
+                    label.as_str(),
                 );
                 if r.changed() {
                     self.sql = build(value).unwrap_or_default();
@@ -442,13 +445,16 @@ impl Overlay for ApplySql {
                     .max_height(260.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.add_enabled(
-                            !busy,
-                            egui::TextEdit::multiline(&mut self.sql)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(6)
-                                .frame(egui::Frame::NONE),
+                        crate::widgets::name_field(
+                            ui.add_enabled(
+                                !busy,
+                                egui::TextEdit::multiline(&mut self.sql)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(6)
+                                    .frame(egui::Frame::NONE),
+                            ),
+                            &t("A11y_SqlText"),
                         );
                     });
             });

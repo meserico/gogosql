@@ -12,7 +12,10 @@ use crate::state::AppState;
 use crate::theme::PRINT as P;
 use crate::widgets;
 use egui::{Pos2, Rect, pos2, vec2};
-use gogosql_abstractions::{Notification, NotificationSeverity};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ErrorDetail, GgsError, Notification,
+    NotificationSeverity,
+};
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -826,6 +829,33 @@ pub struct PrintPanel {
     copies: u32,
     /// The characters no font found can draw, worked out when the window first shows.
     missing: Option<Vec<char>>,
+    /// The PDF being built, written and spooled in the background.
+    job: Option<crate::tasks::Pending<JobDone>>,
+}
+
+/// What a finished print or export job did.
+enum JobDone {
+    Exported(PathBuf),
+    Printed(PrintRoute, PathBuf),
+}
+
+/// What a print or export job needs, copied so it can run off the interface thread.
+struct JobInput {
+    tables: Vec<ErTable>,
+    relations: Vec<Relation>,
+    show_schema: bool,
+    settings: PrintSettings,
+}
+
+impl JobInput {
+    fn pdf(&self) -> Vec<u8> {
+        to_pdf(
+            &self.tables,
+            &self.relations,
+            self.show_schema,
+            &self.settings,
+        )
+    }
 }
 
 impl PrintPanel {
@@ -846,10 +876,20 @@ impl PrintPanel {
             printer: String::new(),
             copies: 1,
             missing: None,
+            job: None,
         }
     }
 
-    /// Draws the window; `false` once it is done.
+    fn job_input(&self, tables: &[ErTable], relations: &[Relation], show_schema: bool) -> JobInput {
+        JobInput {
+            tables: tables.to_vec(),
+            relations: relations.to_vec(),
+            show_schema,
+            settings: self.settings,
+        }
+    }
+
+    /// Draws the window; `false` once it is done (after its print or export job finished).
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -868,18 +908,39 @@ impl PrintPanel {
             let Some(path) = answer else {
                 return true;
             };
-            let pdf = to_pdf(tables, relations, show_schema, &self.settings);
-            match std::fs::write(&path, pdf) {
-                Ok(()) => {
-                    state.notify(
-                        Notification::new("Er_ExportedTitle", NotificationSeverity::Success)
-                            .message("Er_Exported", &[&path.display()])
-                            .dismiss_after(Duration::from_secs(5)),
-                    );
-                }
-                Err(e) => {
-                    state.report(&gogosql_abstractions::GgsError::from(e), "Er_ExportFailed");
-                }
+            let input = self.job_input(tables, relations, show_schema);
+            let descriptor = BackgroundTaskDescriptor::new("Er_ExportPdf")
+                .category(BackgroundTaskCategory::Export);
+            self.job = Some(state.spawn(descriptor, move |_, _| {
+                gogosql_persistence::write_atomic(&path, &input.pdf())?;
+                Ok(JobDone::Exported(path))
+            }));
+            return true;
+        }
+        if let Some(job) = &self.job {
+            let Some(outcome) = job.poll() else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return true;
+            };
+            self.job = None;
+            // A failure was reported, with its code, by the task service.
+            match outcome {
+                Ok(JobDone::Exported(path)) => state.notify(
+                    Notification::new("Er_ExportedTitle", NotificationSeverity::Success)
+                        .message("Er_Exported", &[&path.display()])
+                        .dismiss_after(Duration::from_secs(5)),
+                ),
+                Ok(JobDone::Printed(PrintRoute::Spooled(by), _)) => state.notify(
+                    Notification::new("Er_PrintedTitle", NotificationSeverity::Success)
+                        .message("Er_Printed", &[&by])
+                        .dismiss_after(Duration::from_secs(5)),
+                ),
+                Ok(JobDone::Printed(PrintRoute::Opened, path)) => state.notify(
+                    Notification::new("Er_PrintedTitle", NotificationSeverity::Information)
+                        .message("Er_PrintOpened", &[&path.display()])
+                        .dismiss_after(Duration::from_secs(8)),
+                ),
+                Err(_) => {}
             }
             return false;
         }
@@ -1034,34 +1095,24 @@ impl PrintPanel {
             });
         if go {
             if self.print {
-                let pdf = to_pdf(tables, relations, show_schema, &self.settings);
+                let input = self.job_input(tables, relations, show_schema);
                 let path = print_path(file_stem);
-                let done = std::fs::write(&path, pdf)
-                    .map_err(|e| e.to_string())
-                    .and_then(|()| {
-                        let printer = Some(self.printer.as_str()).filter(|p| !p.is_empty());
-                        print_file(&path, printer, self.copies)
-                    });
-                match done {
-                    Ok(PrintRoute::Spooled(by)) => {
-                        state.notify(
-                            Notification::new("Er_PrintedTitle", NotificationSeverity::Success)
-                                .message("Er_Printed", &[&by])
-                                .dismiss_after(Duration::from_secs(5)),
-                        );
-                    }
-                    Ok(PrintRoute::Opened) => {
-                        state.notify(
-                            Notification::new("Er_PrintedTitle", NotificationSeverity::Information)
-                                .message("Er_PrintOpened", &[&path.display()])
-                                .dismiss_after(Duration::from_secs(8)),
-                        );
-                    }
-                    Err(e) => {
-                        state.report(&gogosql_abstractions::GgsError::other(e), "Er_PrintFailed");
-                    }
-                }
-                return false;
+                let printer = Some(self.printer.clone()).filter(|p| !p.is_empty());
+                let copies = self.copies;
+                let descriptor = BackgroundTaskDescriptor::new("Er_PrintGo")
+                    .category(BackgroundTaskCategory::Export);
+                self.job = Some(state.spawn(descriptor, move |_, _| {
+                    gogosql_persistence::write_atomic(&path, &input.pdf())?;
+                    let route = print_file(&path, printer.as_deref(), copies).map_err(|e| {
+                        GgsError::detailed(
+                            ErrorDetail::new("Er_PrintFailed")
+                                .code("GGS-ER-0001")
+                                .technical(e),
+                        )
+                    })?;
+                    Ok(JobDone::Printed(route, path))
+                }));
+                return true;
             }
             self.save_dialog = Some(file_dialogs::save_file(
                 ctx,

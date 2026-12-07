@@ -100,6 +100,12 @@ fn the_choices_change_the_plan_and_export_writes_the_pdf() {
     h.get_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| l.ends_with("Export PDF…")))
         .click();
     settle(&mut h);
+    // The PDF is built and written by a background task: the dialog closes when it lands.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while h.state().open && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.run_steps(1);
+    }
     assert!(
         !h.state().open,
         "the dialog closes once the file is written"

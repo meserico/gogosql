@@ -14,7 +14,8 @@ use gogosql_abstractions::{
     GgsResult, Value, ValueKind,
 };
 use quick_xml::events::Event;
-use std::io::{BufReader, BufWriter, Write};
+use std::collections::HashMap;
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 
 pub const ROOT_ELEMENT_SETTING: &str = "RootElement";
 pub const ROW_ELEMENT_SETTING: &str = "RowElement";
@@ -60,6 +61,7 @@ impl DataFormat for XmlDataFormat {
             input: Some(input),
             records: None,
             schema: None,
+            index: HashMap::new(),
         }))
     }
     fn create_sink(
@@ -89,12 +91,92 @@ impl DataFormat for XmlDataFormat {
     }
 }
 
-type Record = Vec<(String, Option<String>)>;
-
 struct XmlSource {
     input: Option<Input>,
-    records: Option<std::vec::IntoIter<Record>>,
+    records: Option<XmlRecords>,
     schema: Option<DataSchema>,
+    /// Each column's position, by name.
+    index: HashMap<String, usize>,
+}
+
+/// A pull reader over the row elements of a file, one at a time. **Iterator** (GoF) over the
+/// records, each handed over cell by cell.
+struct XmlRecords {
+    reader: quick_xml::Reader<BufReader<Input>>,
+    buf: Vec<u8>,
+    depth: usize,
+}
+
+impl XmlRecords {
+    fn new(input: BufReader<Input>) -> Self {
+        Self {
+            reader: quick_xml::Reader::from_reader(input),
+            buf: Vec::new(),
+            depth: 0,
+        }
+    }
+
+    /// Reads the next row element, handing each cell (its name and value, `None` when missing)
+    /// to `on_cell`; `false` at the end of the file.
+    ///
+    /// Depth 1 is the root, 2 a row, 3 a cell; text below a cell is its value. Whitespace is
+    /// kept: a value of spaces or a lone line break is a value. The indentation between elements
+    /// is not, and is never read.
+    fn next_record(&mut self, mut on_cell: impl FnMut(String, Option<String>)) -> GgsResult<bool> {
+        let mut cell: Option<(String, String)> = None;
+        let mut in_record = false;
+        loop {
+            self.buf.clear();
+            let event = self
+                .reader
+                .read_event_into(&mut self.buf)
+                .map_err(xml_error)?;
+            match event {
+                Event::Start(start) => {
+                    self.depth += 1;
+                    match self.depth {
+                        2 => in_record = true,
+                        3 if in_record => cell = Some((cell_name(&start)?, String::new())),
+                        _ => {}
+                    }
+                }
+                Event::Empty(start) => match self.depth + 1 {
+                    2 => return Ok(true),
+                    // A self-closed cell is a missing value.
+                    3 if in_record => on_cell(cell_name(&start)?, None),
+                    _ => {}
+                },
+                Event::End(_) => {
+                    if self.depth == 3
+                        && let Some((name, value)) = cell.take()
+                    {
+                        on_cell(name, Some(value));
+                    }
+                    self.depth = self.depth.saturating_sub(1);
+                    if self.depth == 1 && in_record {
+                        return Ok(true);
+                    }
+                }
+                Event::Text(text) if self.depth >= 3 => {
+                    if let Some((_, value)) = cell.as_mut() {
+                        value.push_str(&text.xml10_content().map_err(xml_error)?);
+                    }
+                }
+                Event::CData(data) if self.depth >= 3 => {
+                    if let Some((_, value)) = cell.as_mut() {
+                        value.push_str(&data.decode().map_err(xml_error)?);
+                    }
+                }
+                Event::GeneralRef(reference) if self.depth >= 3 => {
+                    if let Some((_, value)) = cell.as_mut() {
+                        value.push_str(&resolve_reference(&reference)?);
+                    }
+                }
+                Event::Eof => return Ok(in_record),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn xml_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
@@ -119,7 +201,9 @@ pub(crate) fn resolve_reference(reference: &quick_xml::events::BytesRef<'_>) -> 
 }
 
 impl XmlSource {
-    fn load(&mut self) -> GgsResult<()> {
+    /// Reads the file once for its columns (first appearance across every row), then rewinds it
+    /// for the rows: neither pass holds more than one row.
+    fn load(&mut self, cancel: &CancellationToken) -> GgsResult<()> {
         if self.records.is_some() {
             return Ok(());
         }
@@ -127,69 +211,19 @@ impl XmlSource {
             .input
             .take()
             .ok_or_else(|| invalid_operation("The file was already read."))?;
-        let mut reader = quick_xml::Reader::from_reader(BufReader::new(input));
-        let mut buf = Vec::new();
-        let mut records: Vec<Record> = Vec::new();
         let mut names: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-
-        // Depth 1 is the root, 2 a row, 3 a cell; text below a cell is its value. Whitespace is
-        // kept: a value of spaces or a lone line break is a value. The indentation between
-        // elements is not, and is never read.
-        let mut depth = 0usize;
-        let mut cell: Option<(String, String)> = None;
-        loop {
-            let event = reader.read_event_into(&mut buf).map_err(xml_error)?;
-            match event {
-                Event::Start(start) => {
-                    depth += 1;
-                    match depth {
-                        2 => records.push(Vec::new()),
-                        3 => {
-                            let name = cell_name(&start)?;
-                            cell = Some((name, String::new()));
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Empty(start) => match depth + 1 {
-                    2 => records.push(Vec::new()),
-                    // A self-closed cell is a missing value.
-                    3 => {
-                        let name = cell_name(&start)?;
-                        add_cell(records.last_mut(), &mut names, &mut seen, name, None);
-                    }
-                    _ => {}
-                },
-                Event::End(_) => {
-                    if depth == 3
-                        && let Some((name, value)) = cell.take()
-                    {
-                        add_cell(records.last_mut(), &mut names, &mut seen, name, Some(value));
-                    }
-                    depth = depth.saturating_sub(1);
-                }
-                Event::Text(text) if depth >= 3 => {
-                    if let Some((_, value)) = cell.as_mut() {
-                        value.push_str(&text.xml10_content().map_err(xml_error)?);
-                    }
-                }
-                Event::CData(data) if depth >= 3 => {
-                    if let Some((_, value)) = cell.as_mut() {
-                        value.push_str(&data.decode().map_err(xml_error)?);
-                    }
-                }
-                Event::GeneralRef(reference) if depth >= 3 => {
-                    if let Some((_, value)) = cell.as_mut() {
-                        value.push_str(&resolve_reference(&reference)?);
-                    }
-                }
-                Event::Eof => break,
-                _ => {}
+        let mut records = XmlRecords::new(BufReader::with_capacity(1 << 16, input));
+        let index = &mut self.index;
+        while records.next_record(|name, _| {
+            if !index.contains_key(&name) {
+                index.insert(name.clone(), names.len());
+                names.push(name);
             }
-            buf.clear();
+        })? {
+            check(cancel)?;
         }
-
+        let mut input = records.reader.into_inner();
+        input.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.schema = Some(DataSchema {
             columns: names
                 .into_iter()
@@ -200,7 +234,7 @@ impl XmlSource {
                 })
                 .collect(),
         });
-        self.records = Some(records.into_iter());
+        self.records = Some(XmlRecords::new(input));
         Ok(())
     }
 }
@@ -220,29 +254,9 @@ fn cell_name(start: &quick_xml::events::BytesStart<'_>) -> GgsResult<String> {
     Ok(String::from_utf8_lossy(start.local_name().as_ref()).into_owned())
 }
 
-fn add_cell(
-    record: Option<&mut Record>,
-    names: &mut Vec<String>,
-    seen: &mut std::collections::HashSet<String>,
-    name: String,
-    value: Option<String>,
-) {
-    let Some(record) = record else {
-        return;
-    };
-    if seen.insert(name.clone()) {
-        names.push(name.clone());
-    }
-    if let Some(slot) = record.iter_mut().find(|(n, _)| *n == name) {
-        slot.1 = value;
-    } else {
-        record.push((name, value));
-    }
-}
-
 impl DataSource for XmlSource {
-    fn read_schema(&mut self, _cancel: &CancellationToken) -> GgsResult<DataSchema> {
-        self.load()?;
+    fn read_schema(&mut self, cancel: &CancellationToken) -> GgsResult<DataSchema> {
+        self.load(cancel)?;
         Ok(self.schema.clone().unwrap_or_default())
     }
 
@@ -251,26 +265,24 @@ impl DataSource for XmlSource {
         batch_size: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
-        self.load()?;
-        let schema = self.schema.clone().unwrap_or_default();
+        self.load(cancel)?;
+        let width = self.index.len();
+        let index = &self.index;
         let records = self.records.as_mut().expect("loaded");
         let mut rows = Vec::new();
-        for record in records.by_ref() {
+        loop {
             check(cancel)?;
-            rows.push(
-                schema
-                    .columns
-                    .iter()
-                    .map(|c| {
-                        record
-                            .iter()
-                            .find(|(n, _)| *n == c.name)
-                            .and_then(|(_, v)| v.clone())
-                            .map(Value::Text)
-                            .unwrap_or(Value::Null)
-                    })
-                    .collect(),
-            );
+            let mut row = vec![Value::Null; width];
+            // A later cell of the same name wins.
+            let more = records.next_record(|name, value| {
+                if let Some(&at) = index.get(&name) {
+                    row[at] = value.map_or(Value::Null, Value::Text);
+                }
+            })?;
+            if !more {
+                break;
+            }
+            rows.push(row);
             if rows.len() >= batch_size.max(1) {
                 break;
             }

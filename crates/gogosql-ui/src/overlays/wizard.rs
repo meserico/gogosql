@@ -183,8 +183,12 @@ pub fn format_settings(
                 ui.vertical(|ui| {
                     match setting.kind {
                         FormatSettingKind::Text => {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut setting.value).desired_width(260.0),
+                            crate::widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut setting.value)
+                                        .desired_width(260.0),
+                                ),
+                                &t(setting.display_name_key),
                             );
                         }
                         FormatSettingKind::Boolean => {

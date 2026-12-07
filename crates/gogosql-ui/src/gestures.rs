@@ -46,6 +46,13 @@ pub const LOWER_CASE: KeyboardShortcut =
 pub const COMPLETE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::CTRL, Key::Space);
 pub const PREFERENCES: KeyboardShortcut = KeyboardShortcut::new(COMMAND, Key::Comma);
 pub const CANCEL_EXECUTION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::SHIFT, Key::F5);
+/// The routine debugger, routed to the debugger document in front only. Step Into and Step Over
+/// have keys of their own; Continue and Stop share Execute's and Cancel's (F5, Shift+F5), so
+/// rebinding those moves them too: in a debugger the keys mean what running means there.
+pub const DEBUG_STEP_INTO: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F11);
+pub const DEBUG_STEP_OVER: KeyboardShortcut = KeyboardShortcut::new(Modifiers::NONE, Key::F10);
+pub const DEBUG_CONTINUE: KeyboardShortcut = EXECUTE;
+pub const DEBUG_STOP: KeyboardShortcut = CANCEL_EXECUTION;
 /// Open anything: objects, commands, bookmarks, recent files.
 pub const OPEN_ANYTHING: KeyboardShortcut = KeyboardShortcut::new(COMMAND, Key::P);
 pub const REOPEN_CLOSED_TAB: KeyboardShortcut =

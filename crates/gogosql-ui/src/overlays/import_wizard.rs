@@ -170,21 +170,6 @@ pub fn is_type_name(text: &str) -> bool {
     }
 }
 
-/// A name part without the quotes the user may have typed around it.
-pub fn unquote(part: &str) -> &str {
-    let b = part.as_bytes();
-    if b.len() >= 2
-        && matches!(
-            (b[0], b[b.len() - 1]),
-            (b'"', b'"') | (b'[', b']') | (b'`', b'`')
-        )
-    {
-        &part[1..part.len() - 1]
-    } else {
-        part
-    }
-}
-
 /// The parts of a dotted name, unquoted: a dot inside `"…"`, `[…]` or `` `…` `` is part of
 /// the name, and a doubled closing quote inside quotes stands for one.
 pub fn split_name(typed: &str) -> Vec<String> {
@@ -1211,9 +1196,11 @@ impl ImportWizard {
             |ui| {
                 ui.horizontal(|ui| {
                     let mut text = self.model.source_path.clone();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut text).desired_width(480.0))
-                        .changed()
+                    if crate::widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut text).desired_width(480.0)),
+                        &t("Wizard_Import_SourceFile"),
+                    )
+                    .changed()
                     {
                         typed = Some(text);
                     }
@@ -1423,8 +1410,12 @@ impl ImportWizard {
         ui.add_space(4.0);
         if self.model.is_new_table {
             widgets::field(ui, t("Wizard_Import_TargetTable"), None, |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.model.new_table_name).desired_width(320.0),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.model.new_table_name)
+                            .desired_width(320.0),
+                    ),
+                    &t("Wizard_Import_TargetTable"),
                 );
                 widgets::hint(ui, t("Hint_Import_NewTable"));
             });
@@ -1464,10 +1455,13 @@ impl ImportWizard {
             });
             if self.model.conflict_policy == ImportConflictPolicy::Insert {
                 widgets::field(ui, t("Wizard_Import_UpsertKeys"), None, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model.upsert_keys)
-                            .hint_text(t("Wizard_Import_UpsertHint"))
-                            .desired_width(300.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model.upsert_keys)
+                                .hint_text(t("Wizard_Import_UpsertHint"))
+                                .desired_width(300.0),
+                        ),
+                        &t("Wizard_Import_UpsertKeys"),
                     );
                 });
             }
@@ -1486,10 +1480,13 @@ impl ImportWizard {
             let mut browse = false;
             widgets::field(ui, t("Wizard_Import_RejectedFile"), None, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.model.rejected_file)
-                            .hint_text(t("Wizard_Import_RejectedHint"))
-                            .desired_width(300.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.model.rejected_file)
+                                .hint_text(t("Wizard_Import_RejectedHint"))
+                                .desired_width(300.0),
+                        ),
+                        &t("Wizard_Import_RejectedFile"),
                     );
                     browse = ui.button(t("Connection_Browse")).clicked();
                 });
@@ -1625,9 +1622,14 @@ impl ImportWizard {
                                             |c| c.clone(),
                                         );
                                     } else {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut mapping.target_column)
+                                        crate::widgets::name_field(
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut mapping.target_column,
+                                                )
                                                 .desired_width(200.0),
+                                            ),
+                                            &t("A11y_TargetColumn"),
                                         );
                                     }
                                     let duplicate = duplicates.iter().any(|d| {
@@ -1754,11 +1756,14 @@ impl ImportWizard {
                     .id_salt("import_ddl")
                     .max_height(180.0)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(sql)
-                                .code_editor()
-                                .desired_rows(6)
-                                .desired_width(f32::INFINITY),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::multiline(sql)
+                                    .code_editor()
+                                    .desired_rows(6)
+                                    .desired_width(f32::INFINITY),
+                            ),
+                            &t("A11y_Preview"),
                         );
                     });
                 widgets::hint(ui, t("Wizard_Import_DdlHint"));
@@ -2063,8 +2068,6 @@ mod tests {
             qualify_target(quote, "sales.[orders]"),
             "\"sales\".\"orders\""
         );
-        assert_eq!(unquote("`x`"), "x");
-        assert_eq!(unquote("\"x"), "\"x");
         assert_eq!(qualify_target(quote, "s.\"a.b\""), "\"s\".\"a.b\"");
         assert_eq!(
             split_name("[x.y].\"q\"\"r\""),

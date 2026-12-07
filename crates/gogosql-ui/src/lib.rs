@@ -18,6 +18,7 @@ pub mod motion;
 pub mod overlays;
 pub mod phase2;
 pub mod results;
+pub mod script_files;
 pub mod shell;
 pub mod state;
 pub mod stores;
@@ -32,19 +33,24 @@ use gogosql_core::AppPaths;
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/gogosql-256.png");
 
-/// Decodes the application icon: unmultiplied RGBA, width, height.
-pub fn icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
-    let image = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
-    let (w, h) = (image.width(), image.height());
-    Some((image.into_raw(), w, h))
+/// The application icon, decoded once for the whole run (the window icon and the title bar
+/// share it): unmultiplied RGBA, width, height.
+pub fn icon_rgba() -> Option<&'static (Vec<u8>, u32, u32)> {
+    static ICON: std::sync::OnceLock<Option<(Vec<u8>, u32, u32)>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let image = image::load_from_memory(ICON_PNG).ok()?.to_rgba8();
+        let (w, h) = (image.width(), image.height());
+        Some((image.into_raw(), w, h))
+    })
+    .as_ref()
 }
 
 /// The application icon as an egui image, for the title bar.
 pub fn icon_image() -> Option<egui::ColorImage> {
     let (rgba, w, h) = icon_rgba()?;
     Some(egui::ColorImage::from_rgba_unmultiplied(
-        [w as usize, h as usize],
-        &rgba,
+        [*w as usize, *h as usize],
+        rgba,
     ))
 }
 
@@ -90,9 +96,9 @@ pub fn run() -> eframe::Result<()> {
     }
     if let Some((rgba, width, height)) = icon_rgba() {
         viewport = viewport.with_icon(egui::IconData {
-            rgba,
-            width,
-            height,
+            rgba: rgba.clone(),
+            width: *width,
+            height: *height,
         });
     }
 

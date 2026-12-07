@@ -53,8 +53,11 @@ impl SqliteCatalogReader {
             .iter()
             .map(|row| {
                 let name = text_at(row, 0);
-                let mut node =
-                    MetadataNode::new(format!("{}/{name}", parent.id), name.clone(), kind);
+                let mut node = MetadataNode::new(
+                    MetadataNode::child_id(&parent.id, &name),
+                    name.clone(),
+                    kind,
+                );
                 node.parent_id = Some(parent.id.clone());
                 node.qualified_name = Some(dialect.quote_identifier(&name));
                 node.has_children =
@@ -83,7 +86,7 @@ impl SqliteCatalogReader {
             .map(|row| {
                 let name = text_at(row, 1);
                 let mut node = MetadataNode::new(
-                    format!("{}/col:{name}", parent.id),
+                    MetadataNode::child_id(&parent.id, &format!("col:{name}")),
                     name.clone(),
                     MetadataNodeKind::Column,
                 );

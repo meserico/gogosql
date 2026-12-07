@@ -33,10 +33,11 @@ pub enum TapEvent {
 }
 
 /// The ENVCHANGE tokens the driver acts on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextChange {
-    /// The current database changed (USE, or a procedure that ran one).
-    Database,
+    /// The current database changed (USE, or a procedure that ran one), to the named one when
+    /// the token's text says it unambiguously.
+    Database(Option<String>),
     /// The outermost transaction began.
     TransactionBegun,
     /// The outermost transaction committed, rolled back or was defected.
@@ -91,11 +92,24 @@ const ENV_CHANGE_PREFIXES: &[&str] = &[
     "Ignored env change",
 ];
 
+/// The new database of a `Database change from '<old>' to '<new>'` text; `None` when a name
+/// itself contains `' to '`, so the split would be a guess.
+pub fn new_database(text: &str) -> Option<String> {
+    let names = text
+        .strip_prefix("Database change from '")?
+        .strip_suffix('\'')?;
+    let mut parts = names.split("' to '");
+    let (_old, new) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && !new.is_empty()).then(|| new.to_string())
+}
+
 /// Classifies one event text. Public for the tests.
 pub fn classify(level: Level, text: &str) -> Option<TapEvent> {
     if level == Level::INFO {
         if text.starts_with("Database change from") {
-            return Some(TapEvent::Context(ContextChange::Database));
+            return Some(TapEvent::Context(ContextChange::Database(new_database(
+                text,
+            ))));
         }
         if text.starts_with("Begin transaction") {
             return Some(TapEvent::Context(ContextChange::TransactionBegun));
@@ -238,8 +252,13 @@ mod tests {
         );
         assert_eq!(
             classify(Level::INFO, "Database change from 'a' to 'b'"),
-            Some(TapEvent::Context(ContextChange::Database))
+            Some(TapEvent::Context(ContextChange::Database(Some("b".into()))))
         );
+        assert_eq!(
+            new_database("Database change from 'master' to 'My Sales'"),
+            Some("My Sales".into())
+        );
+        assert_eq!(new_database("Database change from 'a' to 'b' to 'c'"), None);
         assert_eq!(
             classify(Level::INFO, "Begin transaction"),
             Some(TapEvent::Context(ContextChange::TransactionBegun))

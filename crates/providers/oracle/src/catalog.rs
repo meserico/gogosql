@@ -139,7 +139,7 @@ impl OracleCatalog {
             .map(|row| {
                 let (name, object_type) = (col(row, 0), col(row, 1));
                 let mut node = MetadataNode::new(
-                    format!("{}/{name}", parent.id),
+                    MetadataNode::child_id(&parent.id, &name),
                     name.clone(),
                     map_kind(&object_type, kind),
                 );
@@ -621,7 +621,7 @@ impl CatalogReader for OracleCatalog {
                     .into_iter()
                     .map(|(name, type_name, nullable, _)| {
                         let mut c = MetadataNode::new(
-                            format!("{}/col:{name}", node.id),
+                            MetadataNode::child_id(&node.id, &format!("col:{name}")),
                             name,
                             MetadataNodeKind::Column,
                         );

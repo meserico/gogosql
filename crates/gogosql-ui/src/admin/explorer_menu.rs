@@ -1091,14 +1091,14 @@ pub fn container_menu(
                 super::multi_query::MultiQuery::new(Some(session.clone())),
             )));
         }
-        let term = admin.terminal(session.descriptor()).is_some();
+        let term = admin.terminal(&session.connected_descriptor()).is_some();
         if entry(
             ui,
             icons::PROCEDURE,
             &t("Admin_OpenTerminal"),
             term,
             &unsupported(),
-        ) && let Some(cmd) = admin.terminal(session.descriptor())
+        ) && let Some(cmd) = admin.terminal(&session.connected_descriptor())
         {
             out.extend(super::terminal::open_command(cmd));
         }
@@ -1119,7 +1119,9 @@ pub fn container_menu(
                 compressed: false,
                 clean: false,
             };
-            let can_backup = admin.backup(session.descriptor(), &probe).is_some();
+            let can_backup = admin
+                .backup(&session.connected_descriptor(), &probe)
+                .is_some();
             if entry(
                 ui,
                 icons::SAVE,
@@ -1131,7 +1133,9 @@ pub fn container_menu(
                     super::backup::BackupDialog::new(session.clone(), database.clone(), false),
                 )));
             }
-            let can_restore = admin.restore(session.descriptor(), &probe).is_some();
+            let can_restore = admin
+                .restore(&session.connected_descriptor(), &probe)
+                .is_some();
             if entry(
                 ui,
                 icons::UNDO,

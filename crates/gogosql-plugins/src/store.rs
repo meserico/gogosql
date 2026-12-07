@@ -22,7 +22,7 @@ pub struct PluginState {
 impl PluginState {
     /// The export size limit in bytes, `None` for none.
     pub fn export_limit(&self) -> Option<u64> {
-        (self.export_limit_mib > 0).then(|| self.export_limit_mib * 1024 * 1024)
+        (self.export_limit_mib > 0).then(|| self.export_limit_mib.saturating_mul(1024 * 1024))
     }
 }
 

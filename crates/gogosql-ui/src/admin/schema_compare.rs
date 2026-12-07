@@ -23,6 +23,7 @@ use crate::overlays::{Overlay, OverlayResult};
 use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
+use crate::tools::name_pattern::NamePattern;
 use crate::widgets::AccentButton;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
@@ -104,19 +105,6 @@ impl Default for CompareOptions {
     }
 }
 
-/// `*` and `?` wildcards, case ignored.
-fn wildcard(pattern: &[char], text: &[char]) -> bool {
-    match (pattern.first(), text.first()) {
-        (None, None) => true,
-        (Some('*'), _) => {
-            wildcard(&pattern[1..], text) || (!text.is_empty() && wildcard(pattern, &text[1..]))
-        }
-        (Some('?'), Some(_)) => wildcard(&pattern[1..], &text[1..]),
-        (Some(p), Some(t)) => p == t && wildcard(&pattern[1..], &text[1..]),
-        _ => false,
-    }
-}
-
 /// The text without `--` and `/* */` comments; quoted text is kept as it is.
 fn strip_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -186,15 +174,9 @@ fn is_permission(statement: &str) -> bool {
 impl CompareOptions {
     /// Whether an object called `name` is left out.
     pub fn excludes(&self, name: &str) -> bool {
-        let text: Vec<char> = name.to_lowercase().chars().collect();
-        self.exclude
-            .split([',', ';'])
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .any(|p| {
-                let pattern: Vec<char> = p.to_lowercase().chars().collect();
-                wildcard(&pattern, &text)
-            })
+        NamePattern::list(&self.exclude, NamePattern::new)
+            .iter()
+            .any(|p| p.matches(name))
     }
 
     /// A definition as compared: without the schema it was written in, and without what the
@@ -1563,10 +1545,13 @@ impl Overlay for SchemaCompare {
                     .max_height(140.0)
                     .show(ui, |ui| {
                         let mut shown: &str = &script;
-                        ui.add(
-                            egui::TextEdit::multiline(&mut shown)
-                                .code_editor()
-                                .desired_width(f32::INFINITY),
+                        crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::multiline(&mut shown)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY),
+                            ),
+                            &t("A11y_Preview"),
                         );
                     });
             }

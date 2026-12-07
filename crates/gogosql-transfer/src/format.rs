@@ -31,6 +31,13 @@ pub struct TransferContext {
     /// The name of the object the rows come from, unquoted, for a format that names it in what it
     /// writes; `None` when the rows come from a query or from a file.
     pub source_name: Option<String>,
+    /// The same object's name as its engine quotes it, schema included (`"dbo"."orders"`), for a
+    /// format that writes it back as SQL. `None` when only the display name is known: that one is
+    /// then taken as a single identifier, since a dot in it may belong to the table's own name.
+    pub source_qualified_name: Option<String>,
+    /// At most this many rows will be read (the import preview): a reader that would otherwise
+    /// load a whole sheet before handing out the first row stops after them. `None` reads all.
+    pub row_limit: Option<usize>,
 }
 
 impl TransferContext {
@@ -42,7 +49,7 @@ impl TransferContext {
     pub fn with_dialect(dialect: Arc<dyn Dialect>) -> Self {
         Self {
             dialect: Some(dialect),
-            source_name: None,
+            ..Self::default()
         }
     }
 }
@@ -52,6 +59,8 @@ impl std::fmt::Debug for TransferContext {
         f.debug_struct("TransferContext")
             .field("dialect", &self.dialect.as_ref().map(|d| d.provider_id()))
             .field("source_name", &self.source_name)
+            .field("source_qualified_name", &self.source_qualified_name)
+            .field("row_limit", &self.row_limit)
             .finish()
     }
 }

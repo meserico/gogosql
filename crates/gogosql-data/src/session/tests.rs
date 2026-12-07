@@ -516,6 +516,7 @@ fn manual_commit_is_refused_without_transactions() {
         catalog: FakeProvider::new().catalog.clone(),
         capabilities: ProviderCapabilities::empty(),
         fail_connect: Default::default(),
+        explains: Default::default(),
     });
     let s = open(&provider, false);
     assert!(s.set_auto_commit(false).is_err());
@@ -588,7 +589,10 @@ fn scripts_follow_the_dialect() {
     assert!(!s.can_script(&column, ScriptKind::Drop));
     assert_eq!(s.script(&column, ScriptKind::Drop).unwrap(), None);
     assert!(!s.can_explain());
-    assert!(s.explain("SELECT 1").is_err());
+    assert!(
+        s.explain("SELECT 1", &CancellationToken::none(), 0)
+            .is_err()
+    );
 }
 
 #[test]
@@ -819,4 +823,90 @@ fn engines_without_a_scheduler_have_no_jobs_folder() {
             .iter()
             .any(|n| n.id == crate::jobs::JOBS_FOLDER_ID)
     );
+}
+
+#[test]
+fn explain_analyze_on_a_read_only_connection_refuses_writes() {
+    let provider = FakeProvider::new();
+    provider.explains.store(true, Ordering::SeqCst);
+    let s = open(&provider, true);
+    let analyze = gogosql_abstractions::PlanOptions {
+        analyze: true,
+        ..Default::default()
+    };
+    let error = s
+        .explain_with("DELETE FROM orders", analyze, &CancellationToken::none(), 0)
+        .unwrap_err();
+    assert!(matches!(&error, GgsError::Detailed(d) if d.code.as_deref() == Some("GGS-RO-0001")));
+    assert!(!provider.server.log().iter().any(|l| l.contains("DELETE")));
+    // A query may still be analyzed.
+    assert!(
+        s.explain_with("SELECT 1", analyze, &CancellationToken::none(), 0)
+            .is_ok()
+    );
+}
+
+#[test]
+fn an_implicit_transaction_counts_as_open_for_work_that_brackets_itself() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    exec(
+        &s,
+        &request(vec![
+            // Classified as the classifier does (SET is a schema change), on an engine without
+            // transactional DDL, as MySQL is.
+            statement(0, "SET autocommit = 0", StatementKind::SchemaChange),
+            statement(
+                1,
+                "UPDATE people SET name = 'x'",
+                StatementKind::DataModification,
+            ),
+        ]),
+    );
+    // Nothing for the user to commit through GoGoSql's own tracking, yet the engine holds the
+    // UPDATE in a transaction: an MCP read must not begin (and so commit) another one.
+    assert!(!s.has_pending_transaction());
+    assert!(s.in_transaction());
+    s.close();
+    assert!(!s.in_transaction());
+}
+
+#[test]
+fn cursors_of_a_dropped_connection_are_forgotten() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let keep_one = |s: &Session| {
+        s.cursors.lock().push(OpenCursor {
+            id: 7,
+            handle: "c7".into(),
+            native: false,
+            ahead: Vec::new(),
+        });
+        s.cursor_transaction.store(true, Ordering::SeqCst);
+    };
+    keep_one(&s);
+    assert!(s.has_cursor(7));
+    s.close();
+    assert!(!s.has_cursor(7));
+    assert!(!s.cursor_transaction.load(Ordering::SeqCst));
+    // Reopening over a live connection forgets them too, and nothing is sent to close them.
+    s.open(&CancellationToken::none()).unwrap();
+    keep_one(&s);
+    s.set_state(SessionState::Broken);
+    s.open(&CancellationToken::none()).unwrap();
+    assert!(!s.has_cursor(7));
+    assert!(!provider.server.log().iter().any(|l| l.contains("CLOSE")));
+}
+
+#[test]
+fn the_connected_descriptor_is_the_one_the_driver_used() {
+    let provider = FakeProvider::new();
+    let s = Session::new(provider.clone(), descriptor(false));
+    assert_eq!(
+        s.connected_descriptor().display_name,
+        s.descriptor().display_name
+    );
+    s.open(&CancellationToken::none()).unwrap();
+    assert_eq!(*s.connected_descriptor(), s.effective_descriptor().unwrap());
+    s.close();
 }

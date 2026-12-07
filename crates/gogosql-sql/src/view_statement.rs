@@ -88,16 +88,7 @@ pub fn write(parts: &ViewStatementParts, qualified_name: &str) -> String {
 
 /// Removes one pair of identifier quotes (`"x"`, `` `x` ``, `[x]`), after trimming.
 pub fn unquote(name: &str) -> String {
-    let trimmed = name.trim();
-    let quoted = trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('`') && trimmed.ends_with('`'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']')));
-    if quoted {
-        trimmed[1..trimmed.len() - 1].to_string()
-    } else {
-        trimmed.to_string()
-    }
+    crate::lex::unquote_identifier(name.trim()).into_owned()
 }
 
 fn strip_replace_words(modifiers: &str) -> &str {

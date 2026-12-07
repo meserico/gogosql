@@ -91,7 +91,15 @@ Unsaved scripts are never lost, and modified tabs are marked.
   - Scripts never saved to a file are kept in the app data and come back next time; you decide
     later whether to save them.
   - On quit, GoGoSql only asks about what cannot come back live: an open transaction, with
-    **Commit and quit** or **Roll back and quit**.
+    **Commit and quit** or **Roll back and quit**. The commit or rollback runs in the
+    background; if it fails the quit stops and the error is shown.
+  - Quitting (File > Exit or closing the window) saves the work session and closes the
+    connections in the background; the window closes when they are closed, or after 5 seconds
+    when a server does not answer.
+  - Scripts are opened and saved in the background ("Opening …", "Saving …" in the task
+    list). A save writes a temporary file beside the script and then replaces it, so a full
+    disk or a dropped network share never leaves a truncated script. Scripts larger than 32 MB
+    are not opened in the editor, whether from File > Open, a bookmark or Open anything.
   - Closing a single modified tab asks first ("Unsaved changes").
 - **Notes:** a data editor's restored pending edits are dropped, with a message, when their row
   or column no longer exists.

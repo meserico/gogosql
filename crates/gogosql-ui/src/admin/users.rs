@@ -94,22 +94,9 @@ pub struct UsersAndRoles {
     objects_editing: bool,
 }
 
-/// Splits `a.b."c.d"` into its parts with the quotes (`"…"`, `` `…` ``, `[…]`) removed.
-fn split_qualified(name: &str) -> Vec<String> {
-    let mut parts = vec![String::new()];
-    let mut close = None;
-    for ch in name.trim().chars() {
-        match (close, ch) {
-            (Some(c), _) if ch == c => close = None,
-            (Some(_), _) => parts.last_mut().expect("one part").push(ch),
-            (None, '"' | '`') => close = Some(ch),
-            (None, '[') => close = Some(']'),
-            (None, '.') => parts.push(String::new()),
-            (None, _) => parts.last_mut().expect("one part").push(ch),
-        }
-    }
-    parts.iter().map(|p| p.trim().to_string()).collect()
-}
+/// Splits `a.b."c.d"` into its parts with the quotes removed: the import wizard's reader, the
+/// one place that owns the rule (a doubled closing quote inside quotes stands for one).
+use crate::overlays::import_wizard::split_name as split_qualified;
 
 impl UsersAndRoles {
     pub fn new(session: Arc<Session>) -> Self {
@@ -325,8 +312,21 @@ impl UsersAndRoles {
         }
     }
 
-    /// Why the chosen columns cannot be used, if they cannot.
-    fn column_problem(&self) -> Option<&'static str> {
+    /// Why the statement cannot be built, as a localization key: a password the engine refuses,
+    /// or columns that cannot be used. One place owns the rule, so the preview button and the
+    /// warning shown under the form always agree.
+    fn problem(&self) -> Option<&'static str> {
+        if matches!(
+            self.action,
+            Action::CreateUser | Action::ChangePassword | Action::CopyUser
+        ) && let Some(refusal) = self
+            .session
+            .provider()
+            .admin()
+            .password_refusal(&self.password)
+        {
+            return Some(refusal);
+        }
         if !matches!(self.action, Action::Grant | Action::Revoke)
             || self.chosen_columns().is_empty()
         {
@@ -384,7 +384,7 @@ impl UsersAndRoles {
         if name.is_empty() {
             return None;
         }
-        if self.column_problem().is_some() {
+        if self.problem().is_some() {
             return None;
         }
         let privileges: Vec<String> = self.privileges.iter().cloned().collect();
@@ -616,10 +616,10 @@ impl Overlay for UsersAndRoles {
                         });
                     });
             }
-            if let Some(problem) = self.column_problem() {
-                ui.label(RichText::new(t(problem)).color(p.warning));
-            }
             self.grants_ui(ui, state, p);
+        }
+        if let Some(problem) = self.problem() {
+            ui.label(RichText::new(t(problem)).color(p.warning));
         }
         ui.add_space(12.0);
         let sql = self.sql();
@@ -644,5 +644,17 @@ impl Overlay for UsersAndRoles {
             },
         );
         result
+    }
+}
+
+#[cfg(test)]
+mod split_tests {
+    use super::split_qualified;
+
+    #[test]
+    fn keeps_doubled_quotes_inside_a_quoted_part() {
+        assert_eq!(split_qualified(r#"s."a""b""#), ["s", r#"a"b"#]);
+        assert_eq!(split_qualified("[x]]y].`p``q`"), ["x]y", "p`q"]);
+        assert_eq!(split_qualified(r#"a."c.d""#), ["a", "c.d"]);
     }
 }

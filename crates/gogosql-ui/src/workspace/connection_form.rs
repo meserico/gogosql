@@ -35,14 +35,16 @@ fn text(ui: &mut Ui, v: &mut Values, k: &str, label: &str, password: bool, hint:
     ui.horizontal(|ui| {
         field_label(ui, label);
         let mut s = get(v, k).to_string();
-        if ui
-            .add(
+        if crate::widgets::name_field(
+            ui.add(
                 egui::TextEdit::singleline(&mut s)
                     .password(password)
                     .hint_text(hint)
                     .desired_width(f32::INFINITY),
-            )
-            .changed()
+            ),
+            label,
+        )
+        .changed()
         {
             v.insert(k.to_string(), s);
         }
@@ -237,10 +239,13 @@ pub fn tab(
                     [LABEL_WIDTH, 20.0],
                     egui::Label::new(t("ConnectionForm_Url")),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(url_paste)
-                        .hint_text("postgres://user@host:5432/db")
-                        .desired_width(260.0),
+                crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(url_paste)
+                            .hint_text("postgres://user@host:5432/db")
+                            .desired_width(260.0),
+                    ),
+                    &t("ConnectionForm_Url"),
                 );
                 if ui.button(t("ConnectionForm_UrlApply")).clicked() {
                     parsed = super::url::parse(url_paste);
@@ -420,20 +425,27 @@ pub fn tab(
                 ui,
                 v,
                 o::DEFAULT_SCHEMA,
-                &t("ConnectionForm_DefaultSchema"),
+                // SQL Server has no session default schema: the option is the database `USE`d.
+                &t(if provider == Some("sqlserver") {
+                    "ConnectionForm_DefaultDatabase"
+                } else {
+                    "ConnectionForm_DefaultSchema"
+                }),
                 false,
                 "",
             );
             ui.label(t("ConnectionForm_StartupSql"));
             let mut sql = get(v, o::STARTUP_SQL).to_string();
-            if ui
-                .add(
+            if crate::widgets::name_field(
+                ui.add(
                     egui::TextEdit::multiline(&mut sql)
                         .code_editor()
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
-                )
-                .changed()
+                ),
+                &t("ConnectionForm_StartupSql"),
+            )
+            .changed()
             {
                 v.insert(o::STARTUP_SQL.into(), sql);
             }

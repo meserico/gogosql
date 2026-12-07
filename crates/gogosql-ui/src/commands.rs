@@ -53,6 +53,15 @@ pub enum EditorAction {
     Complete,
 }
 
+/// What the routine debugger in front is asked to do (its toolbar and its shortcuts).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebuggerAction {
+    StepInto,
+    StepOver,
+    Continue,
+    Stop,
+}
+
 /// A request to open a SQL editor.
 #[derive(Clone, Default)]
 pub struct EditorRequest {
@@ -170,6 +179,8 @@ pub enum AppCommand {
         connection_id: Option<uuid::Uuid>,
     },
     ClearHistory,
+    /// Sent to the routine debugger in front; nothing happens when another document is.
+    Debugger(DebuggerAction),
 
     // ---- shell -------------------------------------------------------------------------------
     ShowTool(ToolKind),
@@ -289,6 +300,10 @@ impl AppCommand {
             Self::InsertSnippet(_) => "InsertSnippet",
             Self::OpenHistoryEntry { .. } => "OpenHistoryEntry",
             Self::ClearHistory => "ClearHistory",
+            Self::Debugger(DebuggerAction::StepInto) => "DebuggerStepInto",
+            Self::Debugger(DebuggerAction::StepOver) => "DebuggerStepOver",
+            Self::Debugger(DebuggerAction::Continue) => "DebuggerContinue",
+            Self::Debugger(DebuggerAction::Stop) => "DebuggerStop",
             Self::ShowTool(_) => "ShowTool",
             Self::ResetLayout => "ResetLayout",
             Self::ShowPreferences => "ShowPreferences",

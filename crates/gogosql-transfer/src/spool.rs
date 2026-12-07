@@ -6,18 +6,24 @@
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gogosql_abstractions::{DataRow, Interval, Value};
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 
-/// Rows written to an anonymous temporary file, deleted when it is dropped.
+/// Rows written to a temporary file, deleted when it is dropped. The writer and every reader open
+/// the file on their own, so each keeps its own position: reading never moves where the next row
+/// is written, and two readers never disturb each other.
 pub struct RowSpool {
+    file: tempfile::NamedTempFile,
     writer: BufWriter<File>,
     rows: usize,
 }
 
 impl RowSpool {
     pub fn new() -> io::Result<Self> {
+        let file = tempfile::NamedTempFile::new()?;
+        let writer = BufWriter::new(file.reopen()?);
         Ok(Self {
-            writer: BufWriter::new(tempfile::tempfile()?),
+            file,
+            writer,
             rows: 0,
         })
     }
@@ -34,10 +40,8 @@ impl RowSpool {
     /// Reads every row back from the start; may be called more than once.
     pub fn read(&mut self) -> io::Result<SpoolReader> {
         self.writer.flush()?;
-        let mut file = self.writer.get_ref().try_clone()?;
-        file.seek(SeekFrom::Start(0))?;
         Ok(SpoolReader {
-            reader: BufReader::new(file),
+            reader: BufReader::new(self.file.reopen()?),
             remaining: self.rows,
         })
     }
@@ -266,5 +270,17 @@ mod tests {
             assert_eq!(back[0][5..], row[5..]);
             assert!(back[1].is_empty());
         }
+    }
+
+    #[test]
+    fn rows_pushed_after_a_read_are_appended_and_readers_are_independent() {
+        let mut spool = RowSpool::new().unwrap();
+        spool.push(&[Value::Int(1)]).unwrap();
+        let mut early = spool.read().unwrap();
+        assert_eq!(early.next().unwrap().unwrap(), vec![Value::Int(1)]);
+        spool.push(&[Value::Int(2)]).unwrap();
+        let all: Vec<DataRow> = spool.read().unwrap().map(Result::unwrap).collect();
+        assert_eq!(all, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        assert!(early.next().is_none());
     }
 }

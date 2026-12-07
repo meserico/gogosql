@@ -70,14 +70,21 @@ pub fn copy_rows_as(
     {
         let mut sink = format.create_sink(Box::new(buffer.clone()), &options, context)?;
         sink.start(&schema, &cancel)?;
-        let batch: Vec<Vec<Value>> = rows
-            .iter()
-            .map(|r| {
-                (0..width)
-                    .map(|i| r.get(i).cloned().unwrap_or(Value::Null))
-                    .collect()
-            })
-            .collect();
+        // The rows go as they are when each has one value per column; only a selection with
+        // ragged rows is copied, to pad or cut each to the header's width.
+        let batch: std::borrow::Cow<'_, [Vec<Value>]> = if rows.iter().all(|r| r.len() == width) {
+            std::borrow::Cow::Borrowed(rows)
+        } else {
+            std::borrow::Cow::Owned(
+                rows.iter()
+                    .map(|r| {
+                        (0..width)
+                            .map(|i| r.get(i).cloned().unwrap_or(Value::Null))
+                            .collect()
+                    })
+                    .collect(),
+            )
+        };
         sink.write(&batch, &cancel)?;
         sink.complete(&cancel)?;
     }

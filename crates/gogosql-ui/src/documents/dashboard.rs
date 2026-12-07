@@ -151,6 +151,8 @@ pub struct DashboardDocument {
     variables: Vec<VariableState>,
     /// The variable being edited: (index, spec, the fixed values one per line).
     editing_variable: Option<(Option<usize>, VariableSpec, String)>,
+    /// The file being written in the background, with the spec it holds.
+    saving: Option<(Pending<PathBuf>, DashboardSpec)>,
 }
 
 impl DashboardDocument {
@@ -182,23 +184,38 @@ impl DashboardDocument {
             paused: false,
             variables,
             editing_variable: None,
+            saving: None,
         }
     }
 
-    pub fn open(id: DocumentId, path: PathBuf) -> Result<Self, String> {
-        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-        let spec: DashboardSpec = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        let mut doc = Self::new(id, Some(spec));
-        doc.path = Some(path);
-        Ok(doc)
+    /// Opens a saved dashboard (a small JSON file, read with the size cap of every load).
+    /// Reads and parses a dashboard file; run on a background task (see
+    /// `workbench::StudioCommand::OpenDashboard`).
+    pub fn load(path: &std::path::Path) -> gogosql_abstractions::GgsResult<DashboardSpec> {
+        use crate::results::file_io;
+        let bytes = file_io::read_limited(path, file_io::MAX_LOAD_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            gogosql_abstractions::GgsError::detailed(
+                gogosql_abstractions::ErrorDetail::new("Dashboard_Unreadable")
+                    .code("GGS-DASH-0001")
+                    .technical(e.to_string()),
+            )
+        })
     }
 
-    fn save(&mut self, state: &AppState) -> Result<(), String> {
+    /// A dashboard read from `path` (by [`Self::load`]).
+    pub fn from_spec(id: DocumentId, path: PathBuf, spec: DashboardSpec) -> Self {
+        let mut doc = Self::new(id, Some(spec));
+        doc.path = Some(path);
+        doc
+    }
+
+    /// Starts writing the dashboard in the background; it counts as saved once written (a
+    /// failure is reported, with its code, by the task service).
+    fn save(&mut self, state: &AppState) {
         let path = match &self.path {
             Some(p) => p.clone(),
             None => {
-                let dir = dashboards_dir(state.paths.user_data_dir());
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let name: String = self
                     .spec
                     .name
@@ -211,14 +228,31 @@ impl DashboardDocument {
                         }
                     })
                     .collect();
-                dir.join(format!("{name}.json"))
+                dashboards_dir(state.paths.user_data_dir()).join(format!("{name}.json"))
             }
         };
-        let text = serde_json::to_string_pretty(&self.spec).map_err(|e| e.to_string())?;
-        std::fs::write(&path, text).map_err(|e| e.to_string())?;
-        self.path = Some(path);
-        self.saved = self.spec.clone();
-        Ok(())
+        let spec = self.spec.clone();
+        let written = spec.clone();
+        let job = crate::results::file_io::spawn_write_with(state, path, move || {
+            serde_json::to_vec_pretty(&written)
+                .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))
+        });
+        self.saving = Some((job, spec));
+    }
+
+    fn poll_save(&mut self) {
+        let Some((job, _)) = &self.saving else {
+            return;
+        };
+        let Some(outcome) = job.poll() else {
+            return;
+        };
+        if let Some((_, spec)) = self.saving.take()
+            && let Ok(path) = outcome
+        {
+            self.path = Some(path);
+            self.saved = spec;
+        }
     }
 
     fn session_for(&self, tile: &TileSpec, state: &AppState) -> Option<Arc<Session>> {
@@ -589,7 +623,12 @@ impl DashboardDocument {
                                 .result
                                 .as_ref()
                                 .is_some_and(|r| r.columns.len() == set.columns.len());
-                        if !same {
+                        if same {
+                            // New rows for the same chart: lay it out again.
+                            if let Some(chart) = &mut tile.chart {
+                                chart.invalidate();
+                            }
+                        } else {
                             tile.chart = Some(match ChartDirective::parse(&spec.chart) {
                                 Some(d) => {
                                     ChartState::from_directive(&d, &set.columns, &set.rows.rows)
@@ -729,16 +768,13 @@ impl DashboardDocument {
                             .get_or_insert_with(|| ChartState::guess(&set.columns, &set.rows.rows));
                         let size = ui.available_size();
                         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        let scene = chart::layout(
-                            state_chart,
+                        let scene = state_chart.scene(
                             &set.columns,
                             &set.rows.rows,
                             size,
-                            p.foreground,
-                            p.muted,
-                            p.border,
+                            [p.foreground, p.muted, p.border],
                         );
-                        chart::paint(&ui.painter_at(rect), rect.min, &scene);
+                        chart::paint(&ui.painter_at(rect), rect.min, scene);
                     }
                     _ => {
                         egui::ScrollArea::both()
@@ -1005,12 +1041,12 @@ impl Document for DashboardDocument {
                 }
             }
             widgets::toolbar_separator(ui);
+            self.poll_save();
             if ui
-                .add(IconButton::new(icons::SAVE, t("Common_Save")))
+                .add(IconButton::new(icons::SAVE, t("Common_Save")).enabled(self.saving.is_none()))
                 .clicked()
-                && let Err(e) = self.save(state)
             {
-                state.add_message(self.spec.name.clone(), e, true);
+                self.save(state);
             }
         });
         self.variables_bar(ui, state);

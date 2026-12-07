@@ -248,7 +248,7 @@ pub fn to_element_name(name: &str) -> String {
     out
 }
 
-/// Reads a decimal number in the invariant culture (`NumberStyles.Float`: optional sign, digits,
+/// Reads a decimal number in the invariant culture (optional sign, digits,
 /// optional fraction, optional exponent, surrounding spaces) and returns its plain spelling, or
 /// `None` when it is not one or does not fit a 96-bit decimal (28 to 29 significant digits).
 pub fn parse_decimal(text: &str) -> Option<String> {

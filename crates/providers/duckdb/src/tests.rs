@@ -241,6 +241,13 @@ fn values_convert_by_logical_type() {
 }
 
 #[test]
+fn struct_keys_are_quoted_like_strings() {
+    let mut conn = open();
+    let (_, rows) = conn.query("SELECT {'it''s': 'a''b'}", &[]).unwrap();
+    assert_eq!(rows[0][0], Value::Text("{'it''s': 'a''b'}".into()));
+}
+
+#[test]
 fn parameters_bind_by_name() {
     let mut conn = open();
     let date = chrono::NaiveDate::from_ymd_opt(2020, 1, 2).unwrap();
@@ -594,6 +601,7 @@ fn the_plan_is_the_engines_text() {
             &mut conn,
             DuckDbDialect::instance().as_ref(),
             "SELECT * FROM measurements;",
+            gogosql_data::PlanLimits::new(&gogosql_abstractions::CancellationToken::none(), 0),
         )
         .unwrap();
     assert!(!plan.text.is_empty());
@@ -603,7 +611,8 @@ fn the_plan_is_the_engines_text() {
             .explain(
                 &mut conn,
                 DuckDbDialect::instance().as_ref(),
-                "SELECT * FROM nothing"
+                "SELECT * FROM nothing",
+                gogosql_data::PlanLimits::new(&gogosql_abstractions::CancellationToken::none(), 0),
             )
             .is_err()
     );
@@ -1377,6 +1386,11 @@ fn index_columns_come_from_the_statement() {
         Some(vec!["a".to_string(), "b c-".to_string()])
     );
     assert_eq!(cols("CREATE UNIQUE INDEX ix ON t (lower(a));"), None);
+    // A `(` inside a quoted index or table name is not the column list.
+    assert_eq!(
+        cols("CREATE INDEX \"ix(a\" ON \"t(1\" (b DESC);"),
+        Some(vec!["b-".to_string()])
+    );
 }
 
 // ---- "Load more" through a native cursor -------------------------------------------------------
@@ -1485,4 +1499,58 @@ fn a_write_is_never_run_through_a_cursor() {
     assert!(session.fetch_cursor(cursor, 5, &none).unwrap().is_none());
     let count = first_set(&session, "SELECT COUNT(*) FROM w", 10);
     assert_eq!(count.rows.rows[0][0], Value::Int(1));
+}
+
+/// The errors a cursor run reports, with the request's command timeout.
+fn cursor_errors(session: &gogosql_data::Session, sql: &str, timeout: u32) -> Vec<String> {
+    let request = gogosql_abstractions::ExecutionRequest {
+        statements: session.dialect().split(sql),
+        options: gogosql_abstractions::ExecutionOptions {
+            max_rows: 10,
+            keep_cursor: true,
+            command_timeout_seconds: timeout,
+            ..Default::default()
+        },
+    };
+    let mut errors = Vec::new();
+    let _ = session.execute(
+        &request,
+        &gogosql_abstractions::NullTaskContext,
+        &CancellationToken::none(),
+        &mut |r| {
+            if let gogosql_abstractions::StatementResult::Error { error, .. } = r {
+                errors.push(format!("{error:?}"));
+            }
+        },
+    );
+    errors
+}
+
+#[test]
+fn a_query_failing_in_a_cursor_runs_once() {
+    let session = cursor_session();
+    run_only(&session, "CREATE SEQUENCE runs");
+    let errors = cursor_errors(
+        &session,
+        "SELECT CASE WHEN nextval('runs') > 0 THEN error('boom') END",
+        0,
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("boom"), "{errors:?}");
+    let count = first_set(&session, "SELECT currval('runs')", 10);
+    assert_eq!(count.rows.rows[0][0], Value::Int(1));
+}
+
+#[test]
+fn the_command_timeout_bounds_opening_a_cursor() {
+    let session = cursor_session();
+    let started = std::time::Instant::now();
+    let errors = cursor_errors(
+        &session,
+        "SELECT count(*) FROM range(1000000000000) a(x) GROUP BY x % 7",
+        1,
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("1 seconds"), "{errors:?}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
 }

@@ -61,9 +61,10 @@ impl DatabaseProvider for WithSessions {
     }
 }
 
-/// **Decorator** (GoF): SQLite speaking PostgreSQL's administration strategy, with an attached
-/// `information_schema.column_privileges` so the real catalogue query reads column grants.
-struct WithColumnGrants(Arc<dyn DatabaseProvider>);
+/// **Decorator** (GoF): SQLite speaking another engine's administration strategy (PostgreSQL's,
+/// with an attached `information_schema.column_privileges` so the real catalogue query reads
+/// column grants; or Oracle's, for its password rules).
+struct WithColumnGrants(Arc<dyn DatabaseProvider>, &'static str);
 
 impl DatabaseProvider for WithColumnGrants {
     fn id(&self) -> ProviderId {
@@ -98,9 +99,7 @@ impl DatabaseProvider for WithColumnGrants {
         self.0.scripter()
     }
     fn admin(&self) -> Arc<dyn gogosql_data::admin::ObjectAdmin> {
-        Arc::new(gogosql_data::admin::for_provider(&ProviderId::new(
-            "postgresql",
-        )))
+        Arc::new(gogosql_data::admin::for_provider(&ProviderId::new(self.1)))
     }
 }
 
@@ -109,7 +108,7 @@ fn grants_session(dir: &std::path::Path) -> Arc<Session> {
         .get_required(&ProviderId::new("sqlite"))
         .unwrap();
     let s = Arc::new(Session::new(
-        Arc::new(WithColumnGrants(sqlite)),
+        Arc::new(WithColumnGrants(sqlite, "postgresql")),
         descriptor(dir),
     ));
     s.open(&CancellationToken::none()).unwrap();
@@ -390,4 +389,45 @@ fn the_grant_wizard_lists_pre_ticks_and_revokes_existing_column_grants() {
     h.get_by_label("Revoke UPDATE from bob").click();
     h.run_steps(2);
     assert!(h.state().0.as_ref().unwrap().0.has_commands());
+}
+
+#[test]
+fn the_user_wizard_says_why_an_oracle_password_is_refused() {
+    use egui::accesskit::Role;
+    let mut h = harness(
+        |dir| {
+            let sqlite = gogosql_providers::registry()
+                .get_required(&ProviderId::new("sqlite"))
+                .unwrap();
+            let s = Arc::new(Session::new(
+                Arc::new(WithColumnGrants(sqlite, "oracle")),
+                descriptor(dir),
+            ));
+            s.open(&CancellationToken::none()).unwrap();
+            gogosql_ui::admin::users::UsersAndRoles::new(s)
+        },
+        |dialog, ui, app| {
+            dialog.ui(ui, app);
+        },
+    );
+    h.run_steps(3);
+    let enabled =
+        |h: &Harness<'_, _>| !h.get_by_label("Preview SQL").accesskit_node().is_disabled();
+    for (label, text) in [("User or role", "bob"), ("Password", "ok")] {
+        h.get_by_role_and_label(Role::TextInput, label).click();
+        h.run_steps(1);
+        h.get_by_role_and_label(Role::TextInput, label)
+            .type_text(text);
+        h.run_steps(2);
+    }
+    assert!(enabled(&h));
+    assert!(h.query_by_label_contains("double quote").is_none());
+    h.get_by_role_and_label(Role::TextInput, "Password")
+        .type_text("\"x");
+    h.run_steps(2);
+    assert!(
+        h.query_by_label_contains("Oracle passwords cannot contain")
+            .is_some()
+    );
+    assert!(!enabled(&h));
 }

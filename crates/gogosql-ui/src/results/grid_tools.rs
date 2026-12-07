@@ -194,7 +194,7 @@ pub struct Memento {
 /// "Choose key…": the table to edit and the columns that identify its rows.
 #[derive(Debug, Clone, Default)]
 pub struct ChooseKey {
-    pub tables: Vec<(Option<String>, String)>,
+    pub tables: Vec<gogosql_abstractions::SourceTable>,
     pub table: usize,
     pub keys: HashSet<usize>,
     pub remember: bool,
@@ -262,6 +262,12 @@ pub struct GridTools {
     pub choose_key: Option<ChooseKey>,
     pub advanced_copy: Option<DelimitedOptions>,
     file_dialog: Option<(PendingDialog, usize, usize, bool)>,
+    /// "Load from file" reading in the background: the bytes go to (row, column).
+    file_load: Option<(Pending<Vec<u8>>, usize, usize)>,
+    /// "Save to file" writing in the background.
+    file_save: Option<Pending<std::path::PathBuf>>,
+    /// The WHERE preview of the column filter, formatted again only when the filter changes.
+    where_preview: Option<(ColumnFilter, String)>,
     referencing: Option<Pending<Vec<(MetadataNode, ForeignKeyDefinition)>>>,
     referencing_found: Option<(Vec<(MetadataNode, ForeignKeyDefinition)>, usize)>,
     /// Rows the next "load more" asks for.
@@ -723,12 +729,22 @@ impl ResultGrid {
                         });
                     }
                 });
-                let sql = self.tools.filter.where_sql(&columns, dialect.as_deref());
-                if !sql.is_empty() {
+                let fresh = self
+                    .tools
+                    .where_preview
+                    .as_ref()
+                    .is_some_and(|(f, _)| *f == self.tools.filter);
+                if !fresh {
+                    let sql = self.tools.filter.where_sql(&columns, dialect.as_deref());
+                    self.tools.where_preview = Some((self.tools.filter.clone(), sql));
+                }
+                if let Some((_, sql)) = &self.tools.where_preview
+                    && !sql.is_empty()
+                {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
                         ui.add(
-                            egui::Label::new(RichText::new(&sql).monospace().size(12.0))
+                            egui::Label::new(RichText::new(sql).monospace().size(12.0))
                                 .selectable(true)
                                 .truncate(),
                         );
@@ -1780,29 +1796,42 @@ impl ResultGrid {
             self.tools.file_dialog = None;
             if let Some(path) = answer {
                 if load {
-                    match std::fs::read(&path) {
-                        Ok(bytes) => {
-                            let value = if self.result.columns[c].kind == ValueKind::Bytes {
-                                Value::Bytes(bytes)
-                            } else {
-                                Value::Text(String::from_utf8_lossy(&bytes).into_owned())
-                            };
-                            self.checkpoint();
-                            self.set_value(row, c, value);
-                        }
-                        Err(e) => self.tools.message = Some(e.to_string()),
-                    }
+                    let reading =
+                        super::file_io::spawn_read(state, path, super::file_io::MAX_LOAD_BYTES);
+                    self.tools.file_load = Some((reading, row, c));
                 } else {
+                    // The write runs on a task, which needs its own copy of the cell.
                     let bytes = match self.value(row, c) {
                         Value::Bytes(b) => b.clone(),
                         v => full_text(v).unwrap_or_default().into_bytes(),
                     };
-                    self.tools.message = Some(match std::fs::write(&path, bytes) {
-                        Ok(()) => tf("Chart_Saved", &[&path.display()]),
-                        Err(e) => e.to_string(),
-                    });
+                    self.tools.file_save = Some(super::file_io::spawn_write(state, path, bytes));
                 }
             }
+        }
+        if let Some((reading, row, c)) = &self.tools.file_load
+            && let Some(outcome) = reading.poll()
+        {
+            let (row, c) = (*row, *c);
+            self.tools.file_load = None;
+            // A failure was already reported, with its code, by the task service.
+            if let Ok(bytes) = outcome
+                && row < self.total_rows()
+                && c < self.result.columns.len()
+            {
+                let value = if self.result.columns[c].kind == ValueKind::Bytes {
+                    Value::Bytes(bytes)
+                } else {
+                    Value::Text(String::from_utf8_lossy(&bytes).into_owned())
+                };
+                self.checkpoint();
+                self.set_value(row, c, value);
+            }
+        }
+        if let Some(outcome) = crate::tasks::take_finished(&mut self.tools.file_save)
+            && let Ok(path) = outcome
+        {
+            self.tools.message = Some(tf("Grid_FileSaved", &[&path.display()]));
         }
         if !self.tools.descriptions_requested && !self.references.is_empty() {
             self.tools.descriptions_requested = true;
@@ -1845,6 +1874,8 @@ impl ResultGrid {
         !self.tools.descriptions_read.is_empty()
             || self.tools.referencing.is_some()
             || self.tools.file_dialog.is_some()
+            || self.tools.file_load.is_some()
+            || self.tools.file_save.is_some()
     }
 
     /// Reads, for a single-column foreign key, the text of the referenced row (the first text
@@ -2043,17 +2074,16 @@ impl ResultGrid {
     // ---- choose key ------------------------------------------------------------------------------
 
     fn open_choose_key(&mut self) {
-        let mut tables: Vec<(Option<String>, String)> = Vec::new();
+        let mut tables: Vec<gogosql_abstractions::SourceTable> = Vec::new();
         for o in self.result.identity.origins.iter().flatten() {
-            let t = (o.schema.clone(), o.table.clone());
-            if !tables.contains(&t) {
-                tables.push(t);
+            if !tables.iter().any(|t| o.belongs_to(t)) {
+                tables.push(o.source_table());
             }
         }
         if tables.is_empty()
-            && let Some(name) = self.result.identity.table_name.clone()
+            && let Some(table) = self.result.identity.source_table()
         {
-            tables.push((self.result.identity.schema_name.clone(), name));
+            tables.push(table);
         }
         if tables.is_empty() {
             self.tools.message = Some(t("Grid_NoSourceTable"));
@@ -2067,7 +2097,7 @@ impl ResultGrid {
             .enumerate()
             .filter(|(_, o)| {
                 o.as_ref()
-                    .is_some_and(|o| o.is_key && (o.schema.clone(), o.table.clone()) == tables[0])
+                    .is_some_and(|o| o.is_key && o.belongs_to(&tables[0]))
             })
             .map(|(i, _)| i)
             .collect();
@@ -2080,17 +2110,14 @@ impl ResultGrid {
     }
 
     /// Which result columns belong to a table (by the engine's origins).
-    fn columns_of_table(&self, table: &(Option<String>, String)) -> Vec<usize> {
+    fn columns_of_table(&self, table: &gogosql_abstractions::SourceTable) -> Vec<usize> {
         let identity = &self.result.identity;
         if identity.origins.iter().any(|o| o.is_some()) {
             identity
                 .origins
                 .iter()
                 .enumerate()
-                .filter(|(_, o)| {
-                    o.as_ref()
-                        .is_some_and(|o| (o.schema.clone(), o.table.clone()) == *table)
-                })
+                .filter(|(_, o)| o.as_ref().is_some_and(|o| o.belongs_to(table)))
                 .map(|(i, _)| i)
                 .collect()
         } else {
@@ -2103,7 +2130,7 @@ impl ResultGrid {
     /// Applies a chosen key: the result becomes editable on that table only.
     pub fn apply_virtual_key(
         &mut self,
-        table: &(Option<String>, String),
+        table: &gogosql_abstractions::SourceTable,
         keys: &[usize],
         dialect: Option<&dyn gogosql_sql::Dialect>,
     ) {
@@ -2134,14 +2161,19 @@ impl ResultGrid {
             })
             .collect();
         let qualified = match dialect {
-            Some(d) => d.qualified_name(table.0.as_deref(), &table.1),
-            None => table.1.clone(),
+            Some(d) => d.qualified_name_in(
+                table.catalog.as_deref(),
+                table.schema.as_deref(),
+                &table.table,
+            ),
+            None => table.table.clone(),
         };
         self.result.identity = ResultIdentity {
             reason: ResultEditability::Editable,
             qualified_name: Some(qualified),
-            schema_name: table.0.clone(),
-            table_name: Some(table.1.clone()),
+            catalog_name: table.catalog.clone(),
+            schema_name: table.schema.clone(),
+            table_name: Some(table.table.clone()),
             key_ordinals: keys.to_vec(),
             writable_ordinals: writable,
             base_column_names: base,
@@ -2173,13 +2205,10 @@ impl ResultGrid {
                 );
                 if choice.tables.len() > 1 {
                     let named = egui::ComboBox::from_id_salt(self.id.with("ck_table"))
-                        .selected_text(choice.tables[choice.table].1.clone())
+                        .selected_text(choice.tables[choice.table].table.clone())
                         .show_ui(ui, |ui| {
-                            for (i, (s, n)) in choice.tables.iter().enumerate() {
-                                let label = match s {
-                                    Some(s) => format!("{s}.{n}"),
-                                    None => n.clone(),
-                                };
+                            for (i, table) in choice.tables.iter().enumerate() {
+                                let label = table.display_name();
                                 if ui.selectable_label(choice.table == i, label).clicked() {
                                     choice.table = i;
                                     choice.keys.clear();
@@ -2221,8 +2250,7 @@ impl ResultGrid {
                     .iter()
                     .map(|k| self.result.columns[*k].name.clone())
                     .collect();
-                let key =
-                    format!("{}.{}", table.0.clone().unwrap_or_default(), table.1).to_lowercase();
+                let key = table.key();
                 prefs::update(|p| {
                     p.virtual_keys.insert(key, names);
                 });
@@ -2238,11 +2266,10 @@ impl ResultGrid {
         if self.result.identity.reason != ResultEditability::NoKey {
             return;
         }
-        let Some(name) = self.result.identity.table_name.clone() else {
+        let Some(table) = self.result.identity.source_table() else {
             return;
         };
-        let schema = self.result.identity.schema_name.clone();
-        let key = format!("{}.{}", schema.clone().unwrap_or_default(), name).to_lowercase();
+        let key = table.key();
         let Some(columns) = prefs::snapshot().virtual_keys.get(&key).cloned() else {
             return;
         };
@@ -2256,7 +2283,7 @@ impl ResultGrid {
             })
             .collect();
         if keys.len() == columns.len() && !keys.is_empty() {
-            self.apply_virtual_key(&(schema, name), &keys, dialect);
+            self.apply_virtual_key(&table, &keys, dialect);
         }
     }
 
@@ -2394,27 +2421,35 @@ impl ResultGrid {
 
     /// Whether a row passes the column filter (and the grouping's "only duplicates" has no say:
     /// it only narrows the panel).
-    pub fn passes_filter(&self, row: usize) -> bool {
-        self.tools.filter.matches(|c| self.value(row, c).clone())
+    pub fn passes_filter(&self, row: usize, filter: &super::column_filter::CompiledFilter) -> bool {
+        filter.matches(|c| self.value(row, c))
     }
 
     /// The window of the chart and the record view live in the grid's area.
     pub fn show_chart_view(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
-        // Charted as the user sees the rows: pending edits in, internal columns out.
-        let shown = self.result.shown_ordinals();
-        let rows: Vec<Vec<Value>> = self
-            .view
-            .iter()
-            .map(|r| shown.iter().map(|&c| self.value(*r, c).clone()).collect())
-            .collect();
-        let columns = gogosql_abstractions::project_shown(&self.result.columns, &[]).0;
-        let state = self
-            .tools
-            .chart
-            .get_or_insert_with(|| ChartState::guess(&columns, &rows));
-        if let Some(super::chart::ChartEvent::SaveToScript(directive)) =
-            super::chart::show(ui, state, &columns, &rows)
-        {
+        // Charted as the user sees the rows: pending edits in, internal columns out. The rows
+        // are projected again only when the view was rebuilt.
+        let chart = self.tools.chart.take();
+        let project = || {
+            let shown = self.result.shown_ordinals();
+            let rows: Vec<Vec<Value>> = self
+                .view
+                .iter()
+                .map(|r| shown.iter().map(|&c| self.value(*r, c).clone()).collect())
+                .collect();
+            let columns = gogosql_abstractions::project_shown(&self.result.columns, &[]).0;
+            (columns, rows)
+        };
+        let mut state = match chart {
+            Some(state) => state,
+            None => {
+                let (columns, rows) = project();
+                ChartState::guess(&columns, &rows)
+            }
+        };
+        let event = super::chart::show_projected(ui, &mut state, self.view_generation, project);
+        self.tools.chart = Some(state);
+        if let Some(super::chart::ChartEvent::SaveToScript(directive)) = event {
             events.push(GridEvent::SaveChart(directive));
         }
     }

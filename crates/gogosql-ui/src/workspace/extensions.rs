@@ -434,27 +434,39 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                 .num_columns(2)
                 .show(ui, |ui| {
                     ui.label(t("Tools_Name"));
-                    ui.add(egui::TextEdit::singleline(&mut tool.name).desired_width(260.0));
+                    crate::widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut tool.name).desired_width(260.0)),
+                        &t("Tools_Name"),
+                    );
                     ui.end_row();
                     ui.label(t("Tools_Program"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut tool.program)
-                            .hint_text("psql")
-                            .desired_width(260.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tool.program)
+                                .hint_text("psql")
+                                .desired_width(260.0),
+                        ),
+                        &t("Tools_Program"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Arguments"));
-                    ui.add(
-                        egui::TextEdit::multiline(&mut tool.arguments)
-                            .hint_text("-h\n${host}\n-d\n${database}")
-                            .desired_rows(3)
-                            .desired_width(260.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(&mut tool.arguments)
+                                .hint_text("-h\n${host}\n-d\n${database}")
+                                .desired_rows(3)
+                                .desired_width(260.0),
+                        ),
+                        &t("Tools_Arguments"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Directory"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut tool.working_directory)
-                            .desired_width(260.0),
+                    crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut tool.working_directory)
+                                .desired_width(260.0),
+                        ),
+                        &t("Tools_Directory"),
                     );
                     ui.end_row();
                     ui.label(t("Tools_Output"));

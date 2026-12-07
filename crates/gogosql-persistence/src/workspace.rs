@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gogosql_abstractions::{ConnectionDescriptor, GgsError, GgsResult};
+use gogosql_abstractions::{ConnectionDescriptor, ErrorDetail, GgsError, GgsResult};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -264,7 +264,7 @@ pub fn decrypt_bytes(data: &[u8], passphrase: &str) -> GgsResult<Vec<u8>> {
     let body = data
         .strip_prefix(b"GGSENC1")
         .filter(|b| b.len() > 28)
-        .ok_or_else(|| GgsError::other("The file is not an encrypted GoGoSql export."))?;
+        .ok_or_else(|| export_error(ExportError::NotEncrypted, None))?;
     let (salt, rest) = body.split_at(16);
     let (nonce, sealed) = rest.split_at(12);
     let key = derive_key(passphrase, salt);
@@ -272,7 +272,32 @@ pub fn decrypt_bytes(data: &[u8], passphrase: &str) -> GgsResult<Vec<u8>> {
         aes_gcm::Aes256Gcm::new_from_slice(&key).map_err(|e| GgsError::other(e.to_string()))?;
     cipher
         .decrypt(aes_gcm::Nonce::from_slice(nonce), sealed)
-        .map_err(|_| GgsError::other("Wrong passphrase, or the file is damaged."))
+        .map_err(|_| export_error(ExportError::WrongPassphrase, None))
+}
+
+/// Why an export file could not be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportError {
+    NotEncrypted,
+    WrongPassphrase,
+    NeedsPassphrase,
+    Invalid,
+}
+
+/// The localized, coded error for an export file that could not be read; `reason` is the
+/// parser's message, shown in the text and kept as the technical detail.
+fn export_error(kind: ExportError, reason: Option<String>) -> GgsError {
+    let (key, code) = match kind {
+        ExportError::NotEncrypted => ("Error_ConnectionExportNotEncrypted", "GGS-IMP-0001"),
+        ExportError::WrongPassphrase => ("Error_ConnectionExportWrongPassphrase", "GGS-IMP-0002"),
+        ExportError::NeedsPassphrase => ("Error_ConnectionExportNeedsPassphrase", "GGS-IMP-0003"),
+        ExportError::Invalid => ("Error_ConnectionExportInvalid", "GGS-IMP-0004"),
+    };
+    let mut detail = ErrorDetail::new(key).code(code);
+    if let Some(reason) = reason {
+        detail = detail.arg(&reason).technical(reason);
+    }
+    GgsError::detailed(detail)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -321,13 +346,13 @@ pub fn import_connections(
     let plain = if data.starts_with(b"GGSENC1") {
         let p = passphrase
             .filter(|p| !p.is_empty())
-            .ok_or_else(|| GgsError::other("The file is encrypted: a passphrase is needed."))?;
+            .ok_or_else(|| export_error(ExportError::NeedsPassphrase, None))?;
         decrypt_bytes(data, p)?
     } else {
         data.to_vec()
     };
     let export: ConnectionExport = serde_json::from_slice(&plain)
-        .map_err(|e| GgsError::other(format!("Not a connection export: {e}")))?;
+        .map_err(|e| export_error(ExportError::Invalid, Some(e.to_string())))?;
     Ok(export
         .connections
         .into_iter()
@@ -356,11 +381,19 @@ fn hash_with(salt: &str, secret: &str) -> String {
     out.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Whether `secret` matches a [`salted_hash`]. The hashes are compared in constant time. The PIN
+/// is a convenience lock for an unattended window, not protection: a short PIN taken from a
+/// copied settings file falls to a brute-force search however slow each try is.
 pub fn verify_salted_hash(stored: &str, secret: &str) -> bool {
     match stored.split_once('$') {
-        Some((salt, hash)) => hash_with(salt, secret) == hash,
+        Some((salt, hash)) => constant_time_eq(hash_with(salt, secret).as_bytes(), hash.as_bytes()),
         None => false,
     }
+}
+
+/// Compares every byte whatever the first difference, so the time taken tells nothing.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]
@@ -372,6 +405,42 @@ mod tests {
         let sealed = encrypt_bytes(b"hello", "pw").unwrap();
         assert_eq!(decrypt_bytes(&sealed, "pw").unwrap(), b"hello");
         assert!(decrypt_bytes(&sealed, "nope").is_err());
+    }
+
+    #[test]
+    fn import_errors_are_coded_and_localized() {
+        let code = |e: GgsError| match e {
+            GgsError::Detailed(d) => (d.message_key.clone(), d.code.clone().unwrap_or_default()),
+            other => panic!("not detailed: {other:?}"),
+        };
+        let sealed = encrypt_bytes(b"{}", "pw").unwrap();
+        assert_eq!(
+            code(import_connections(&sealed, None).unwrap_err()),
+            (
+                "Error_ConnectionExportNeedsPassphrase".into(),
+                "GGS-IMP-0003".into()
+            )
+        );
+        assert_eq!(
+            code(import_connections(&sealed, Some("bad")).unwrap_err()),
+            (
+                "Error_ConnectionExportWrongPassphrase".into(),
+                "GGS-IMP-0002".into()
+            )
+        );
+        assert_eq!(
+            code(decrypt_bytes(b"plain", "pw").unwrap_err()),
+            (
+                "Error_ConnectionExportNotEncrypted".into(),
+                "GGS-IMP-0001".into()
+            )
+        );
+        assert_eq!(
+            code(import_connections(b"nope", None).unwrap_err()).1,
+            "GGS-IMP-0004"
+        );
+        assert!(!constant_time_eq(b"ab", b"abc"));
+        assert!(constant_time_eq(b"ab", b"ab"));
     }
 
     #[test]

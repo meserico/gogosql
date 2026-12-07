@@ -163,7 +163,10 @@ pub fn xml(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
 
 /// `(1, 2, 3)` or `('a', 'b')`: the values of the selection as an IN list.
 pub fn in_list(values: &[&Value], dialect: Option<&dyn Dialect>) -> String {
-    let mut seen: Vec<String> = Vec::new();
+    // Insertion order kept; duplicates found by hash, so a large selection stays linear.
+    let mut seen: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(values.len());
+    let mut out = String::from("(");
     for v in values {
         let literal = match dialect {
             Some(d) => d.format_literal(v),
@@ -176,10 +179,15 @@ pub fn in_list(values: &[&Value], dialect: Option<&dyn Dialect>) -> String {
             },
         };
         if !seen.contains(&literal) {
-            seen.push(literal);
+            if !seen.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(&literal);
+            seen.insert(literal);
         }
     }
-    format!("({})", seen.join(", "))
+    out.push(')');
+    out
 }
 
 /// A fixed-width text table.
@@ -255,6 +263,7 @@ pub fn by_hint(
         let context = gogosql_transfer::TransferContext {
             dialect: None,
             source_name: (!table.is_empty()).then(|| table.to_string()),
+            ..Default::default()
         };
         gogosql_transfer::copy_rows_as(id, columns, rows, &context).ok()
     };

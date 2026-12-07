@@ -107,9 +107,5 @@ pub fn consume_context_key(ui: &egui::Ui) -> bool {
 /// Gives a text box without a visible label a name for screen readers (its placeholder is not
 /// read reliably). Returns the response for chaining.
 pub fn named(response: egui::Response, label: &str) -> egui::Response {
-    let label = label.to_string();
-    response
-        .ctx
-        .accesskit_node_builder(response.id, move |node| node.set_label(label));
-    response
+    crate::widgets::name_field(response, label)
 }

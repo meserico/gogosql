@@ -4,6 +4,12 @@
 #
 # DuckDB is not compiled from source here: the official prebuilt libduckdb is downloaded and
 # shipped next to the executable, which takes most of the build time and memory away.
+# `gogosql-cmd.py ci-env` owns the version rules: it reads the version from Cargo.toml (and stops a
+# tag build whose tag names another version), picks the DuckDB release matching Cargo.lock and
+# verifies the archive's checksum.
+#
+# Actions are pinned to commit SHAs (the tag they were taken from is in the comment). Only the
+# release job may write to the repository.
 
 name: Release
 
@@ -13,11 +19,9 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 env:
-  # Must match the DuckDB release the duckdb crate in Cargo.lock wraps (1.20001 -> v2.0.1).
-  DUCKDB_VERSION: v2.0.1
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
 
@@ -25,22 +29,12 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Version
-        shell: bash
-        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
-      - name: Download libduckdb
-        shell: bash
-        run: |
-          mkdir -p duckdb
-          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-windows-amd64.tar.gz" | tar -xz -C duckdb
-          ls duckdb
-          # link.exe reads only Windows paths, not Git Bash's /d/a/... form.
-          dir="$(cygpath -w "$PWD/duckdb")"
-          echo "DUCKDB_LIB_DIR=$dir" >> "$GITHUB_ENV"
-          echo "DUCKDB_INCLUDE_DIR=$dir" >> "$GITHUB_ENV"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Version and libduckdb
+        # Python on Windows writes Windows paths, the only form link.exe reads.
+        run: python gogosql-cmd.py ci-env windows-amd64
       - name: Build
         run: cargo build --release --locked -p gogosql-app
       - name: Installer
@@ -48,9 +42,9 @@ jobs:
         run: |
           choco install innosetup -y --no-progress
           $iscc = Get-ChildItem "C:\Program Files*\Inno Setup*\ISCC.exe" | Select-Object -First 1
-          & $iscc.FullName "/DVersion=$env:VERSION" "/DDuckDbDll=$env:GITHUB_WORKSPACE\duckdb\duckdb.dll" installer\windows\gogosql.iss
+          & $iscc.FullName "/DVersion=$env:VERSION" "/DDuckDbDll=$env:DUCKDB_LIB_DIR\duckdb.dll" installer\windows\gogosql.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows
           path: artifacts/installer/*.exe
@@ -69,29 +63,23 @@ jobs:
             duckdb: linux-arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: System packages
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends unixodbc-dev libssl-dev libxkbcommon-dev libgtk-3-dev file
-      - name: Version
-        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
-      - name: Download libduckdb
-        run: |
-          mkdir -p duckdb
-          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-${{ matrix.duckdb }}.tar.gz" | tar -xz -C duckdb
-          echo "DUCKDB_LIB_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
-          echo "DUCKDB_INCLUDE_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
+      - name: Version and libduckdb
+        run: python3 gogosql-cmd.py ci-env ${{ matrix.duckdb }}
       - name: Build
         env:
           # Find libduckdb.so in the AppImage's usr/lib.
           RUSTFLAGS: "-C link-arg=-Wl,-rpath,$ORIGIN/../lib"
         run: cargo build --release --locked -p gogosql-app
       - name: AppImage
-        run: python3 installer/linux/build-appimage.py "$VERSION" target/release/gogosql duckdb/libduckdb.so artifacts
-      - uses: actions/upload-artifact@v4
+        run: python3 installer/linux/build-appimage.py "$VERSION" target/release/gogosql "$DUCKDB_LIB_DIR/libduckdb.so" artifacts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-${{ matrix.arch }}
           path: artifacts/*.AppImage
@@ -110,19 +98,13 @@ jobs:
             duckdb: osx-amd64
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Version
-        run: echo "VERSION=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)" >> "$GITHUB_ENV"
-      - name: Download libduckdb
-        run: |
-          mkdir -p duckdb
-          curl -fsSL "https://github.com/duckdb/duckdb/releases/download/${DUCKDB_VERSION}/duckdb-shared-libs-${{ matrix.duckdb }}.tar.gz" | tar -xz -C duckdb
-          echo "DUCKDB_LIB_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
-          echo "DUCKDB_INCLUDE_DIR=$PWD/duckdb" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Version and libduckdb
+        run: python3 gogosql-cmd.py ci-env ${{ matrix.duckdb }}
       - name: Build
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-rpath,@executable_path/../Frameworks"
@@ -135,8 +117,9 @@ jobs:
           app="GoGoSql.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Frameworks" "$app/Contents/Resources"
           cp gogosql "$app/Contents/MacOS/"
-          cp duckdb/libduckdb.dylib "$app/Contents/Frameworks/"
-          sed "s/@VERSION@/${VERSION}/g" installer/macos/Info.plist > "$app/Contents/Info.plist"
+          cp "$DUCKDB_LIB_DIR/libduckdb.dylib" "$app/Contents/Frameworks/"
+          # Bundle versions take numbers only: 1.2.0-rc.1 is written as 1.2.0.
+          sed "s/@VERSION@/${NUMERIC_VERSION}/g" installer/macos/Info.plist > "$app/Contents/Info.plist"
           # The executable must load libduckdb through the bundle's Frameworks folder.
           old=$(otool -L "$app/Contents/MacOS/gogosql" | awk '/libduckdb/ {print $1}')
           if [ -n "$old" ] && [ "$old" != "@rpath/libduckdb.dylib" ]; then
@@ -195,7 +178,7 @@ jobs:
           xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" \
             --team-id "$APPLE_TEAM_ID" --wait --timeout 30m
           xcrun stapler staple "$DMG"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-${{ matrix.arch }}
           path: artifacts/*.dmg
@@ -204,14 +187,16 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows, linux, macos]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
           generate_release_notes: true

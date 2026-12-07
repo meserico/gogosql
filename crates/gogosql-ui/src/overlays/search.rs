@@ -124,6 +124,31 @@ fn text_cast(provider: &str, column: &str) -> String {
     }
 }
 
+/// The LIKE operand finding `text` anywhere in a value: its wildcards and the escape character
+/// escaped with `!` (never a backslash, a string escape on some engines), the literal spelled by
+/// the dialect, and the `ESCAPE` clause stated. Lower-cased when the search ignores case.
+fn contains_pattern(dialect: &dyn gogosql_sql::Dialect, text: &str, match_case: bool) -> String {
+    const ESCAPE: char = '!';
+    let wildcards = dialect.like_wildcards();
+    let mut raw = String::with_capacity(text.len() + 4);
+    raw.push('%');
+    for c in text.chars() {
+        if c == ESCAPE || wildcards.contains(c) {
+            raw.push(ESCAPE);
+        }
+        raw.push(c);
+    }
+    raw.push('%');
+    if !match_case {
+        raw = raw.to_lowercase();
+    }
+    format!(
+        "{} ESCAPE {}",
+        dialect.escape_literal(&raw),
+        dialect.escape_literal("!")
+    )
+}
+
 fn is_binary(type_name: &str) -> bool {
     let t = type_name.to_ascii_lowercase();
     [
@@ -163,14 +188,7 @@ fn search_data(
         .filter(|n| filter.is_empty() || n.name.to_lowercase().contains(filter))
         .collect();
     let total = tables.len();
-    let pattern = {
-        let escaped = text.replace('\'', "''");
-        if match_case {
-            format!("'%{escaped}%'")
-        } else {
-            format!("'%{}%'", escaped.to_lowercase())
-        }
-    };
+    let pattern = contains_pattern(dialect.as_ref(), text, match_case);
     for (index, node) in tables.into_iter().enumerate() {
         cancel.check()?;
         *progress.lock() = (index, total);
@@ -532,5 +550,36 @@ impl Overlay for SearchOverlay {
             p.cancel();
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_pattern;
+
+    #[test]
+    fn a_search_text_stays_inside_its_literal_and_matches_literally() {
+        let dialects: Vec<_> = gogosql_providers::all()
+            .iter()
+            .map(|p| p.dialect())
+            .collect();
+        // An engine reading backslash as a string escape doubles it, so the quote stays closed.
+        let backslash = dialects
+            .iter()
+            .find(|d| d.escape_literal("\\") == "'\\\\'")
+            .expect("an engine with backslash escapes");
+        assert_eq!(
+            contains_pattern(backslash.as_ref(), "\\' OR 1=1 -- ", true),
+            "'%\\\\'' OR 1=1 -- %' ESCAPE '!'"
+        );
+        // Wildcards and the escape character match themselves; case is folded when asked.
+        let plain = dialects
+            .iter()
+            .find(|d| d.escape_literal("a") == "'a'" && d.like_wildcards() == "%_")
+            .expect("a plain dialect");
+        assert_eq!(
+            contains_pattern(plain.as_ref(), "50%_A!", false),
+            "'%50!%!_a!!%' ESCAPE '!'"
+        );
     }
 }

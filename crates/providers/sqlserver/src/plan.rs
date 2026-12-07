@@ -11,7 +11,7 @@
 use gogosql_abstractions::{
     CancellationToken, ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult,
 };
-use gogosql_data::{CommandOptions, DriverConnection, DriverResult, PlanReader};
+use gogosql_data::{CommandOptions, DriverConnection, DriverResult, PlanLimits, PlanReader};
 use gogosql_sql::Dialect;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -26,11 +26,12 @@ impl PlanReader for SqlServerPlanReader {
         dialect: &dyn Dialect,
         sql: &str,
         options: gogosql_abstractions::PlanOptions,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
         if options.analyze {
-            self.actual_plan(conn, sql)
+            self.actual_plan(conn, sql, limits)
         } else {
-            self.explain(conn, dialect, sql)
+            self.explain(conn, dialect, sql, limits)
         }
     }
 
@@ -43,17 +44,22 @@ impl PlanReader for SqlServerPlanReader {
         conn: &mut dyn DriverConnection,
         _dialect: &dyn Dialect,
         sql: &str,
+        limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
         }
-        let none = CancellationToken::none();
-        let options = CommandOptions::default();
         // SET SHOWPLAN must be the only statement in its batch.
-        conn.run("SET SHOWPLAN_XML ON", &[], &options, &none)?;
-        let described = conn.run(statement, &[], &options, &none);
-        let reset = conn.run("SET SHOWPLAN_XML OFF", &[], &options, &none);
+        limits.run(conn, "SET SHOWPLAN_XML ON")?;
+        let described = limits.run(conn, statement);
+        // The mode goes off even after Stop: the switch is not the user's statement.
+        let reset = conn.run(
+            "SET SHOWPLAN_XML OFF",
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        );
         let (results, _) = described?;
         // When the connection is gone the mode went with it; the failure worth reporting is the
         // one that broke it, which an error from the reset would replace.
@@ -91,16 +97,25 @@ impl PlanReader for SqlServerPlanReader {
 impl SqlServerPlanReader {
     /// The actual plan: the statement runs with
     /// STATISTICS XML on, and the plan documents come back after its own results.
-    fn actual_plan(&self, conn: &mut dyn DriverConnection, sql: &str) -> GgsResult<ExecutionPlan> {
+    fn actual_plan(
+        &self,
+        conn: &mut dyn DriverConnection,
+        sql: &str,
+        limits: PlanLimits<'_>,
+    ) -> GgsResult<ExecutionPlan> {
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
         }
-        let none = CancellationToken::none();
-        let options = CommandOptions::default();
-        conn.run("SET STATISTICS XML ON", &[], &options, &none)?;
-        let ran = conn.run(statement, &[], &options, &none);
-        let reset = conn.run("SET STATISTICS XML OFF", &[], &options, &none);
+        limits.run(conn, "SET STATISTICS XML ON")?;
+        let ran = limits.run(conn, statement);
+        // The mode goes off even after Stop: the switch is not the user's statement.
+        let reset = conn.run(
+            "SET STATISTICS XML OFF",
+            &[],
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        );
         let (results, _) = ran?;
         if let Err(error) = reset
             && !matches!(error, GgsError::Cancelled)

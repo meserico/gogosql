@@ -13,6 +13,23 @@ use gogosql_abstractions::{
     RowLimitPlacement, SplitterOptions, StatementInfo, Value, format_float,
 };
 
+/// The standard SQL string literal: quoted, with each `'` doubled. Engines whose literals treat
+/// other characters specially (MySQL's backslash) override [`Dialect::escape_literal`].
+pub fn standard_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// A T-SQL Unicode literal (`N'…'`) through the dialect's own rule; the SQL Server dialect
+/// already writes `N'…'`, so the prefix is added only when missing.
+pub fn unicode_literal(dialect: &dyn Dialect, value: &str) -> String {
+    let literal = dialect.escape_literal(value);
+    if literal.starts_with('N') {
+        literal
+    } else {
+        format!("N{literal}")
+    }
+}
+
 pub trait Dialect: Send + Sync {
     // ---- identity and lexical rules (required) -------------------------------------------------
 
@@ -203,6 +220,18 @@ pub trait Dialect: Send + Sync {
         }
     }
 
+    /// `catalog.schema.name`: the catalogue (database) prefixed when one is given, so a table
+    /// the engine reported in another database is never mistaken for a same-named one in the
+    /// current database. With no schema the engine's default schema is kept (`catalog..name`
+    /// would be engine-specific), so the name becomes `catalog.name`.
+    fn qualified_name_in(&self, catalog: Option<&str>, schema: Option<&str>, name: &str) -> String {
+        let local = self.qualified_name(schema, name);
+        match catalog {
+            Some(c) if !c.is_empty() => format!("{}.{local}", self.quote_identifier(c)),
+            _ => local,
+        }
+    }
+
     // ---- server-side cursors (Template Method hooks) ------------------------------------------
 
     /// The statement that opens a server-side cursor named `name` over `query`, kept open after
@@ -233,7 +262,7 @@ pub trait Dialect: Send + Sync {
 
     /// Escapes a string literal, including its surrounding quotes.
     fn escape_literal(&self, value: &str) -> String {
-        format!("'{}'", value.replace('\'', "''"))
+        standard_literal(value)
     }
 
     /// A SELECT returning at most `row_count` rows of an already quoted object.

@@ -6,6 +6,8 @@
 //! variables (editable while paused) and what the call returned.
 
 use super::{Document, DocumentId};
+use crate::commands::DebuggerAction;
+use crate::gestures;
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
@@ -218,21 +220,71 @@ impl BreakpointStore {
             .join("debugger_breakpoints.json")
     }
 
-    pub fn load(state: &AppState) -> Self {
-        std::fs::read_to_string(Self::path(state))
+    /// Runs `work` on the remembered breakpoints. The file is read once per data folder on a
+    /// background thread and then kept in memory, shared by every debugger document, so the
+    /// interface never waits on the disk and two documents never overwrite each other's
+    /// changes. `None` while the file is still being read: the caller asks again on a later
+    /// frame (a repaint is requested when it arrives).
+    pub fn with<R>(
+        state: &AppState,
+        ctx: &egui::Context,
+        work: impl FnOnce(&mut BreakpointStore) -> R,
+    ) -> Option<R> {
+        type Shared = Option<(std::path::PathBuf, Option<BreakpointStore>)>;
+        static SHARED: parking_lot::Mutex<Shared> = parking_lot::Mutex::new(None);
+        let path = Self::path(state);
+        let mut shared = SHARED.lock();
+        match &mut *shared {
+            Some((p, Some(store))) if *p == path => return Some(work(store)),
+            Some((p, None)) if *p == path => return None,
+            _ => {}
+        }
+        *shared = Some((path.clone(), None));
+        drop(shared);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let store = Self::read(&path);
+            if let Some((p, slot @ None)) = &mut *SHARED.lock()
+                && *p == path
+            {
+                *slot = Some(store);
+            }
+            ctx.request_repaint();
+        });
+        None
+    }
+
+    /// Reads the file; a missing or unreadable one is an empty store.
+    fn read(path: &std::path::Path) -> Self {
+        crate::results::file_io::read_limited(path, 16 * 1024 * 1024)
             .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default()
     }
 
+    /// Writes the breakpoints on a background thread, through a temporary file renamed into
+    /// place. Each thread writes the latest set asked for, so a slow write never lands after a
+    /// newer one.
     pub fn save(&self, state: &AppState) {
-        let path = Self::path(state);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
-        }
+        static LATEST: parking_lot::Mutex<Option<(std::path::PathBuf, Vec<u8>)>> =
+            parking_lot::Mutex::new(None);
+        static WRITING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        let Ok(text) = serde_json::to_vec_pretty(self) else {
+            return;
+        };
+        *LATEST.lock() = Some((Self::path(state), text));
+        std::thread::spawn(|| {
+            let _turn = WRITING.lock();
+            let Some((path, text)) = LATEST.lock().take() else {
+                return;
+            };
+            if let Err(e) = gogosql_persistence::write_atomic(&path, &text) {
+                tracing::warn!(
+                    "GGS-GEN-0003: breakpoints not saved to {}: {e}",
+                    path.display()
+                );
+            }
+        });
     }
 }
 
@@ -316,7 +368,7 @@ impl RoutineDebuggerDocument {
     /// Once a routine's source is known (and the remembered breakpoints were set), checks its
     /// saved breakpoints against it: moved lines follow their text, vanished ones are dropped
     /// and the user is told.
-    fn anchor(&mut self, state: &AppState) {
+    fn anchor(&mut self, state: &AppState, ctx: &egui::Context) {
         if !self.snapshot.breakpoints_restored {
             return;
         }
@@ -330,7 +382,9 @@ impl RoutineDebuggerDocument {
         if fresh.is_empty() {
             return;
         }
-        let mut store = BreakpointStore::load(state);
+        let Some(mut store) = BreakpointStore::with(state, ctx, |s| s.clone()) else {
+            return;
+        };
         let mut changed = false;
         for (routine, source) in fresh {
             self.anchored.insert(routine.clone());
@@ -384,6 +438,7 @@ impl RoutineDebuggerDocument {
         if changed {
             store.save(state);
             self.saved_lines = Some(self.saved_breakpoints(&store));
+            BreakpointStore::with(state, ctx, |shared| *shared = store);
         }
     }
 
@@ -535,7 +590,15 @@ impl RoutineDebuggerDocument {
             ui.add_space(8.0);
             ui.label(RichText::new(self.call_sql()).monospace().color(p.muted));
             ui.add_space(8.0);
-            if widgets::button(ui, Some(icons::PLAY), &t("Debugger_Start")).clicked() {
+            // The remembered breakpoints are set at start, so it waits for them to be read.
+            if widgets::button_enabled(
+                ui,
+                self.saved_lines.is_some(),
+                Some(icons::PLAY),
+                &t("Debugger_Start"),
+            )
+            .clicked()
+            {
                 start = true;
             }
         });
@@ -544,12 +607,40 @@ impl RoutineDebuggerDocument {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut Ui) {
-        let paused = matches!(self.snapshot.phase, DebugPhase::Paused(_));
-        let live = matches!(
+    fn is_paused(&self) -> bool {
+        matches!(self.snapshot.phase, DebugPhase::Paused(_))
+    }
+
+    /// A session is running or paused (Stop applies).
+    fn is_live(&self) -> bool {
+        matches!(
             self.snapshot.phase,
             DebugPhase::Paused(_) | DebugPhase::Running | DebugPhase::Starting
-        ) && self.controller().is_some();
+        ) && self.controller().is_some()
+    }
+
+    /// Carries out a debugger action, from the toolbar or a shortcut
+    /// ([`crate::commands::AppCommand::Debugger`]). An action the current phase does not allow
+    /// (stepping while running) does nothing, and keys do nothing while a variable is being
+    /// edited.
+    pub fn debug_action(&mut self, action: DebuggerAction) {
+        let allowed = match action {
+            DebuggerAction::Stop => self.is_live(),
+            _ => self.is_paused(),
+        };
+        if !allowed || self.editing.is_some() {
+            return;
+        }
+        self.send(match action {
+            DebuggerAction::StepInto => DebugCommand::StepInto,
+            DebuggerAction::StepOver => DebugCommand::StepOver,
+            DebuggerAction::Continue => DebugCommand::Continue,
+            DebuggerAction::Stop => DebugCommand::Stop,
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let (paused, live) = (self.is_paused(), self.is_live());
         let mut command = None;
         let mut restart = false;
         widgets::toolbar(ui, |ui| {
@@ -562,10 +653,10 @@ impl RoutineDebuggerDocument {
             }
             widgets::toolbar_separator(ui);
             if widgets::button_enabled(ui, paused, Some(icons::ARROW_DOWN), &t("Debugger_StepInto"))
-                .on_hover_text("F11")
+                .on_hover_text(shortcut(&gestures::DEBUG_STEP_INTO))
                 .clicked()
             {
-                command = Some(DebugCommand::StepInto);
+                command = Some(DebuggerAction::StepInto);
             }
             if widgets::button_enabled(
                 ui,
@@ -573,22 +664,22 @@ impl RoutineDebuggerDocument {
                 Some(egui_phosphor::regular::ARROW_ARC_RIGHT),
                 &t("Debugger_StepOver"),
             )
-            .on_hover_text("F10")
+            .on_hover_text(shortcut(&gestures::DEBUG_STEP_OVER))
             .clicked()
             {
-                command = Some(DebugCommand::StepOver);
+                command = Some(DebuggerAction::StepOver);
             }
             if widgets::button_enabled(ui, paused, Some(icons::PLAY), &t("Debugger_Continue"))
-                .on_hover_text("F5")
+                .on_hover_text(shortcut(&gestures::DEBUG_CONTINUE))
                 .clicked()
             {
-                command = Some(DebugCommand::Continue);
+                command = Some(DebuggerAction::Continue);
             }
             if widgets::button_enabled(ui, live, Some(icons::STOP), &t("Debugger_Stop"))
-                .on_hover_text("Shift+F5")
+                .on_hover_text(shortcut(&gestures::DEBUG_STOP))
                 .clicked()
             {
-                command = Some(DebugCommand::Stop);
+                command = Some(DebuggerAction::Stop);
             }
             widgets::toolbar_separator(ui);
             if widgets::button_enabled(ui, !live, Some(icons::REFRESH), &t("Debugger_Restart"))
@@ -609,21 +700,8 @@ impl RoutineDebuggerDocument {
             };
             widgets::soft_badge(ui, &text, color);
         });
-        if self.editing.is_none() {
-            ui.input(|i| {
-                if paused && i.key_pressed(Key::F11) {
-                    command = Some(DebugCommand::StepInto);
-                } else if paused && i.key_pressed(Key::F10) {
-                    command = Some(DebugCommand::StepOver);
-                } else if live && i.modifiers.shift && i.key_pressed(Key::F5) {
-                    command = Some(DebugCommand::Stop);
-                } else if paused && i.key_pressed(Key::F5) {
-                    command = Some(DebugCommand::Continue);
-                }
-            });
-        }
-        if let Some(c) = command {
-            self.send(c);
+        if let Some(action) = command {
+            self.debug_action(action);
         }
         if restart {
             self.stage = Some(Stage::Parameters);
@@ -842,6 +920,11 @@ impl RoutineDebuggerDocument {
 }
 
 /// A localization key when the text is one, else the text itself.
+/// The shortcut in force for a debugger action, as the platform writes it.
+fn shortcut(default: &egui::KeyboardShortcut) -> String {
+    gestures::text(&gestures::effective(default))
+}
+
 fn t_or_raw(text: &str) -> String {
     if text.starts_with("Debugger_") {
         t(text)
@@ -886,26 +969,40 @@ impl Document for RoutineDebuggerDocument {
         })
     }
 
+    fn as_debugger(&mut self) -> Option<&mut RoutineDebuggerDocument> {
+        Some(self)
+    }
+
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         if let Err(key) = &self.debugger {
             widgets::placeholder(ui, t(key));
             return;
         }
+        let ctx = ui.ctx().clone();
         if self.saved_lines.is_none() {
-            self.saved_lines = Some(self.saved_breakpoints(&BreakpointStore::load(state)));
+            self.saved_lines =
+                BreakpointStore::with(state, &ctx, |store| self.saved_breakpoints(store));
         }
         if let Some((routine, line)) = self.toggled.take() {
-            let mut store = BreakpointStore::load(state);
             let text = self
                 .snapshot
                 .source(&routine)
-                .and_then(|s| line_text(s, line));
-            store.toggle(&self.store_key(&routine), line, text);
-            store.save(state);
-            self.saved_lines = Some(self.saved_breakpoints(&store));
+                .and_then(|s| line_text(s, line))
+                .map(str::to_string);
+            let key = self.store_key(&routine);
+            let saved = BreakpointStore::with(state, &ctx, |store| {
+                store.toggle(&key, line, text.as_deref());
+                store.save(state);
+                self.saved_breakpoints(store)
+            });
+            match saved {
+                Some(saved) => self.saved_lines = Some(saved),
+                // Still reading the file: the toggle is remembered on a later frame.
+                None => self.toggled = Some((routine, line)),
+            }
         }
         self.poll();
-        self.anchor(state);
+        self.anchor(state, &ctx);
         match &self.stage {
             Some(Stage::Loading(_)) | None => {
                 ui.spinner();

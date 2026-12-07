@@ -43,6 +43,18 @@ static APPLIED: Mutex<Option<Applied>> = Mutex::new(None);
 pub fn apply(ctx: &egui::Context, settings: &UserSettings) {
     let e = &settings.ext;
     set_privacy(e.privacy_mode);
+    let mut applied = APPLIED.lock();
+    // Called every frame: compared in place, cloned only when something changed.
+    if applied.as_ref().is_some_and(|a| {
+        a.theme == e.theme
+            && a.high_contrast == e.high_contrast
+            && a.reduce_motion == e.reduce_motion
+            && a.scale == e.ui_scale.clamp(0.6, 2.5)
+            && a.font_file == e.editor_font_file
+            && a.shortcuts == e.shortcuts
+    }) {
+        return;
+    }
     let wanted = Applied {
         theme: e.theme,
         high_contrast: e.high_contrast,
@@ -51,11 +63,7 @@ pub fn apply(ctx: &egui::Context, settings: &UserSettings) {
         font_file: e.editor_font_file.clone(),
         shortcuts: e.shortcuts.clone(),
     };
-    let mut applied = APPLIED.lock();
-    let previous = applied.clone();
-    if previous.as_ref() == Some(&wanted) {
-        return;
-    }
+    let previous = applied.take();
     let restyled = previous
         .as_ref()
         .is_none_or(|p| p.high_contrast != wanted.high_contrast);

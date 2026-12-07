@@ -295,7 +295,7 @@ fn load_triggers(
                 let name = text(r, 0)?;
                 let table = text_or_empty(r, 1);
                 let mut node = MetadataNode::new(
-                    format!("{}/{name}", parent.id),
+                    MetadataNode::child_id(&parent.id, &name),
                     name.clone(),
                     MetadataNodeKind::Trigger,
                 );

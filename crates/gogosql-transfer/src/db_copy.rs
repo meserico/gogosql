@@ -7,7 +7,7 @@
 //! `batch_size` rows, optionally as upserts and with constraint checks switched off.
 
 use gogosql_abstractions::{
-    ColumnDefinition, GgsError, GgsResult, MetadataNode, TableDefinition, Value,
+    CancellationToken, ColumnDefinition, GgsError, GgsResult, MetadataNode, TableDefinition, Value,
 };
 use gogosql_data::Session;
 use gogosql_data::admin::{Engine, ObjectAdmin};
@@ -116,8 +116,26 @@ pub fn family_of(type_name: &str) -> TypeFamily {
     let base = lower.split('(').next().unwrap_or("").trim().to_string();
     let args = args_of(&lower);
     let has = |w: &str| base.contains(w);
-    if base.contains("with time zone") || base == "timestamptz" || base == "datetimeoffset" {
-        return TypeFamily::TimestampTz;
+    // The whole name is looked at: `timestamp(6) with time zone` has its precision before the
+    // zone, so `base` stops at `timestamp`. A time of day with a zone stays a time.
+    let zoned = lower.contains("with time zone") || lower.contains("with local time zone");
+    if zoned || base == "timestamptz" || base == "datetimeoffset" || base == "timetz" {
+        return if base.starts_with("time") && !base.starts_with("timestamp") {
+            TypeFamily::Time
+        } else {
+            TypeFamily::TimestampTz
+        };
+    }
+    // An unsigned 64-bit value does not fit a signed BIGINT; an unsigned INT fits one.
+    if lower.contains("unsigned") {
+        match base.split_whitespace().next().unwrap_or_default() {
+            "bigint" => return TypeFamily::Decimal(20, 0),
+            "int" | "integer" | "mediumint" => return TypeFamily::BigInt,
+            "smallint" | "tinyint" if !lower.starts_with("tinyint(1)") => {
+                return TypeFamily::Int;
+            }
+            _ => {}
+        }
     }
     match base.as_str() {
         "tinyint" | "smallint" | "int2" | "smallserial" => {
@@ -144,6 +162,8 @@ pub fn family_of(type_name: &str) -> TypeFamily {
         },
         "float" | "real" | "double" | "double precision" | "float4" | "float8"
         | "binary_double" | "binary_float" => TypeFamily::Double,
+        // A MySQL `BIT(n)` wider than one bit is a bit field, not a flag.
+        "bit" if args.first().is_some_and(|n| *n > 1) => TypeFamily::Binary,
         "bool" | "boolean" | "bit" => TypeFamily::Bool,
         "date" => TypeFamily::Date,
         "time" | "time without time zone" => TypeFamily::Time,
@@ -178,10 +198,20 @@ pub fn render_family(family: TypeFamily, engine: Engine) -> String {
         (F::BigInt, E::Oracle) => "NUMBER(19)".into(),
         (F::BigInt, E::Sqlite) => "INTEGER".into(),
         (F::BigInt, _) => "BIGINT".into(),
-        (F::Decimal(p, s), E::Oracle) => format!("NUMBER({}, {s})", p.min(38)),
+        // The scale never exceeds the precision once the precision is clamped to the engine's.
+        (F::Decimal(p, s), E::Oracle) => {
+            let p = p.clamp(1, 38);
+            format!("NUMBER({p}, {})", s.min(p))
+        }
         (F::Decimal(..), E::Sqlite) => "NUMERIC".into(),
-        (F::Decimal(p, s), E::MySql) => format!("DECIMAL({}, {})", p.min(65), s.min(30)),
-        (F::Decimal(p, s), _) => format!("NUMERIC({}, {s})", p.min(38)),
+        (F::Decimal(p, s), E::MySql) => {
+            let p = p.clamp(1, 65);
+            format!("DECIMAL({p}, {})", s.min(30).min(p))
+        }
+        (F::Decimal(p, s), _) => {
+            let p = p.clamp(1, 38);
+            format!("NUMERIC({p}, {})", s.min(p))
+        }
         (F::Double, E::PostgreSql) => "DOUBLE PRECISION".into(),
         (F::Double, E::SqlServer) => "FLOAT".into(),
         (F::Double, E::Oracle) => "BINARY_DOUBLE".into(),
@@ -193,8 +223,11 @@ pub fn render_family(family: TypeFamily, engine: Engine) -> String {
         (F::Bool, E::Sqlite) => "INTEGER".into(),
         (F::Bool, _) => "BOOLEAN".into(),
         (F::Text(n), E::PostgreSql) => n.map_or("TEXT".into(), |n| format!("VARCHAR({n})")),
+        // A MySQL row holds at most 65 535 bytes, four per character in utf8mb4: a few wide
+        // VARCHARs already go over it, while TEXT columns are stored off the row.
         (F::Text(n), E::MySql) => match n {
-            Some(n) if n <= 16_000 => format!("VARCHAR({n})"),
+            Some(n) if n <= 1024 => format!("VARCHAR({n})"),
+            Some(n) if n <= 16_383 => "TEXT".into(),
             _ => "LONGTEXT".into(),
         },
         (F::Text(n), E::SqlServer) => match n {
@@ -352,36 +385,69 @@ fn target_node(map: &TableMap, qualified: &str) -> MetadataNode {
     node
 }
 
-fn constraint_toggle(
-    engine: Engine,
-    dialect: &dyn Dialect,
-    table: &str,
-    off: bool,
-) -> Option<String> {
-    let _ = dialect;
-    Some(match (engine, off) {
-        (Engine::PostgreSql, true) => "SET session_replication_role = replica".into(),
-        (Engine::PostgreSql, false) => "SET session_replication_role = DEFAULT".into(),
-        (Engine::MySql, true) => "SET FOREIGN_KEY_CHECKS = 0".into(),
-        (Engine::MySql, false) => "SET FOREIGN_KEY_CHECKS = 1".into(),
-        (Engine::SqlServer, true) => format!("ALTER TABLE {table} NOCHECK CONSTRAINT ALL"),
-        (Engine::SqlServer, false) => {
-            format!("ALTER TABLE {table} WITH CHECK CHECK CONSTRAINT ALL")
-        }
-        (Engine::Sqlite, true) => "PRAGMA foreign_keys = OFF".into(),
-        (Engine::Sqlite, false) => "PRAGMA foreign_keys = ON".into(),
-        _ => return None,
-    })
+/// The statements that switch constraint checks off for a copy and back to what they were.
+struct ConstraintToggle {
+    off: String,
+    restore: String,
 }
 
-/// Copies one table. `progress` gets the rows written so far; `cancelled` is polled between
-/// batches. Returns the number of rows written.
+/// The query that reads the session's current check setting, where the setting is per session.
+fn constraint_state_query(engine: Engine) -> Option<&'static str> {
+    match engine {
+        Engine::PostgreSql => Some("SHOW session_replication_role"),
+        Engine::MySql => Some("SELECT @@FOREIGN_KEY_CHECKS"),
+        Engine::Sqlite => Some("PRAGMA foreign_keys"),
+        _ => None,
+    }
+}
+
+/// The toggle for `engine`, restoring `previous` (the answer of [`constraint_state_query`]) rather
+/// than forcing the checks on: a session that had them off keeps them off. `None` when the engine
+/// has no such switch.
+fn constraint_toggle(
+    engine: Engine,
+    table: &str,
+    previous: Option<&str>,
+) -> Option<ConstraintToggle> {
+    let previous = previous.map(str::trim).unwrap_or_default();
+    let (off, restore) = match engine {
+        Engine::PostgreSql => (
+            "SET session_replication_role = replica".to_string(),
+            match previous.to_ascii_lowercase().as_str() {
+                "replica" => "SET session_replication_role = replica",
+                "local" => "SET session_replication_role = local",
+                _ => "SET session_replication_role = DEFAULT",
+            }
+            .to_string(),
+        ),
+        Engine::MySql => (
+            "SET FOREIGN_KEY_CHECKS = 0".to_string(),
+            format!("SET FOREIGN_KEY_CHECKS = {}", u8::from(previous != "0")),
+        ),
+        Engine::Sqlite => (
+            "PRAGMA foreign_keys = OFF".to_string(),
+            format!(
+                "PRAGMA foreign_keys = {}",
+                if previous == "1" { "ON" } else { "OFF" }
+            ),
+        ),
+        Engine::SqlServer => (
+            format!("ALTER TABLE {table} NOCHECK CONSTRAINT ALL"),
+            format!("ALTER TABLE {table} WITH CHECK CHECK CONSTRAINT ALL"),
+        ),
+        _ => return None,
+    };
+    Some(ConstraintToggle { off, restore })
+}
+
+/// Copies one table. `progress` gets the rows written so far; `cancel` stops the source query
+/// itself as well as the writes between batches. Returns the number of rows written.
 pub fn copy_table(
     source: &Session,
     target: &Session,
     map: &TableMap,
     options: &CopyOptions,
-    cancelled: &dyn Fn() -> bool,
+    cancel: &CancellationToken,
     progress: &mut dyn FnMut(u64),
 ) -> GgsResult<u64> {
     if target.descriptor().is_read_only {
@@ -432,13 +498,15 @@ pub fn copy_table(
     let batch = options.batch_size.max(1);
     let mut written = 0u64;
 
-    let toggle_off = if options.disable_constraints {
-        constraint_toggle(target_engine, td.as_ref(), &target_name, true)
-    } else {
-        None
-    };
-    let toggle_on = if options.disable_constraints {
-        constraint_toggle(target_engine, td.as_ref(), &target_name, false)
+    let toggle = if options.disable_constraints {
+        let previous = match constraint_state_query(target_engine) {
+            Some(sql) => target
+                .with_connection(|c| c.query_strings(sql, &[]))?
+                .into_iter()
+                .next(),
+            None => None,
+        };
+        constraint_toggle(target_engine, &target_name, previous.as_deref())
     } else {
         None
     };
@@ -490,26 +558,47 @@ pub fn copy_table(
         })
     };
 
-    if let Some(sql) = &toggle_off {
-        target.with_connection(|c| c.execute(sql, &[]))?;
+    // Explicit values for an identity column, which the engine may refuse without being asked.
+    let identity = match admin.identity_insert(td.as_ref(), &target_name) {
+        Some(identity) => {
+            let identity_columns =
+                target.with_connection(|c| c.query_strings(&identity.probe, &[]))?;
+            columns
+                .iter()
+                .any(|c| {
+                    identity_columns
+                        .iter()
+                        .any(|i| i.eq_ignore_ascii_case(&c.target))
+                })
+                .then_some(identity)
+        }
+        None => None,
+    };
+    if let Some(toggle) = &toggle {
+        target.with_connection(|c| c.execute(&toggle.off, &[]))?;
+    }
+    if let Some(identity) = &identity
+        && let Err(e) = target.with_connection(|c| c.execute(&identity.on, &[]))
+    {
+        if let Some(toggle) = &toggle {
+            let _ = target.with_connection(|c| c.execute(&toggle.restore, &[]));
+        }
+        return Err(e);
     }
     // The source is read on a private connection, a batch at a time, so a large table is never
     // held in memory whole and the target (possibly the same session) stays free for the writes.
-    let token = gogosql_abstractions::CancellationToken::none();
     let outcome = (|| -> GgsResult<()> {
-        let mut reader = source.open_private_connection(&token)?;
+        let mut reader = source.open_private_connection(cancel)?;
         reader.stream_rows(
             &select,
             &[],
             &gogosql_data::CommandOptions::default(),
             batch,
-            &token,
+            cancel,
             &mut |_, rows| {
+                cancel.check()?;
                 if rows.is_empty() {
                     return Ok(());
-                }
-                if cancelled() {
-                    return Err(GgsError::Cancelled);
                 }
                 write_block(&rows)?;
                 written += rows.len() as u64;
@@ -518,10 +607,24 @@ pub fn copy_table(
             },
         )
     })();
-    if let Some(sql) = &toggle_on {
-        let _ = target.with_connection(|c| c.execute(sql, &[]));
+    if let Some(identity) = &identity
+        && let Err(e) = target.with_connection(|c| c.execute(&identity.off, &[]))
+    {
+        tracing::warn!(target: "gogosql_transfer", "Switching IDENTITY_INSERT off failed: {e}");
     }
+    // Restored whatever happened. When the copy failed its own error is the one reported; when
+    // it succeeded a failed restore is an error too: on SQL Server it means the copied rows break
+    // a constraint, which would otherwise stay switched off (NOCHECK) for good.
+    let restored = match &toggle {
+        Some(toggle) => target.with_connection(|c| c.execute(&toggle.restore, &[])),
+        None => Ok(0),
+    };
     outcome?;
+    restored.map_err(|e| {
+        GgsError::other(format!(
+            "The rows were copied, but switching the constraint checks of {target_name} back on failed: {e}"
+        ))
+    })?;
     Ok(written)
 }
 
@@ -665,6 +768,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn constraint_checks_return_to_the_previous_state() {
+        let restore = |e, p| constraint_toggle(e, "t", p).map(|t| t.restore);
+        assert_eq!(
+            restore(Engine::Sqlite, Some("0")).as_deref(),
+            Some("PRAGMA foreign_keys = OFF")
+        );
+        assert_eq!(
+            restore(Engine::Sqlite, Some("1")).as_deref(),
+            Some("PRAGMA foreign_keys = ON")
+        );
+        assert_eq!(
+            restore(Engine::MySql, Some("0")).as_deref(),
+            Some("SET FOREIGN_KEY_CHECKS = 0")
+        );
+        assert_eq!(
+            restore(Engine::MySql, None).as_deref(),
+            Some("SET FOREIGN_KEY_CHECKS = 1")
+        );
+        assert_eq!(
+            restore(Engine::PostgreSql, Some("origin")).as_deref(),
+            Some("SET session_replication_role = DEFAULT")
+        );
+        assert!(restore(Engine::Generic, None).is_none());
+    }
+
+    #[test]
     fn types_cross_engines() {
         assert_eq!(
             map_type("nvarchar(50)", Engine::SqlServer, Engine::PostgreSql),
@@ -689,6 +818,54 @@ mod tests {
                 Engine::SqlServer
             ),
             "DATETIMEOFFSET"
+        );
+        assert_eq!(
+            map_type(
+                "TIMESTAMP(6) WITH TIME ZONE",
+                Engine::Oracle,
+                Engine::PostgreSql
+            ),
+            "TIMESTAMPTZ"
+        );
+        assert_eq!(
+            map_type(
+                "timestamp(6) with local time zone",
+                Engine::Oracle,
+                Engine::SqlServer
+            ),
+            "DATETIMEOFFSET"
+        );
+        assert_eq!(
+            map_type("time with time zone", Engine::PostgreSql, Engine::MySql),
+            "TIME"
+        );
+        assert_eq!(
+            map_type("bit(8)", Engine::MySql, Engine::PostgreSql),
+            "BYTEA"
+        );
+        assert_eq!(
+            map_type("bit", Engine::SqlServer, Engine::PostgreSql),
+            "BOOLEAN"
+        );
+        assert_eq!(
+            map_type("bigint unsigned", Engine::MySql, Engine::PostgreSql),
+            "NUMERIC(20, 0)"
+        );
+        assert_eq!(
+            map_type("int unsigned", Engine::MySql, Engine::PostgreSql),
+            "BIGINT"
+        );
+        assert_eq!(
+            render_family(TypeFamily::Decimal(60, 45), Engine::SqlServer),
+            "NUMERIC(38, 38)"
+        );
+        assert_eq!(
+            render_family(TypeFamily::Text(Some(16_000)), Engine::MySql),
+            "TEXT"
+        );
+        assert_eq!(
+            render_family(TypeFamily::Text(Some(255)), Engine::MySql),
+            "VARCHAR(255)"
         );
         assert_eq!(
             map_type("text", Engine::PostgreSql, Engine::PostgreSql),

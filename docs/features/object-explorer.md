@@ -38,7 +38,9 @@ The tree loads each level on demand and keeps what it read until you refresh it.
   - Hide system objects.
   - Favourites only: shows just the objects you marked as favourites.
   - Hide objects matching (per connection): name patterns such as `tmp_*, *_old`, saved for each
-    connection.
+    connection. `*` and `?` are wildcards and case is ignored; a pattern without wildcards
+    hides every name containing it. Schema compare's exclusions use the same matcher, but there
+    a pattern without wildcards must match the whole name.
 
 ## Explorer layouts
 
@@ -112,9 +114,11 @@ Creates a table or changes an existing one, and applies the change directly.
     on MySQL, tablespace on PostgreSQL and Oracle).
   - The generated script is shown as you edit. **Apply…** runs it after a preview;
     **Open in editor** copies it to a SQL editor instead.
-- **Notes:** the designer explains what an engine cannot express (for example SQLite cannot
-  change a column without rebuilding the table, and the designer rebuilds it, copying the rows,
-  where possible). On ODBC connections the existing CHECK constraints cannot be read, and the
+- **Notes:** the designer explains what an engine cannot express. On SQLite, whose ALTER TABLE
+  only adds, drops and renames columns, any other change (a column's type, nullability, default
+  or auto-increment, a foreign key, a CHECK or UNIQUE constraint) rebuilds the table in one
+  transaction: a new table is created, the rows are copied across, the old table is dropped and
+  the new one renamed, with foreign keys switched off around it and checked before commit. On ODBC connections the existing CHECK constraints cannot be read, and the
   constraints tab says so (see [ODBC connections](connections.md#odbc-connections)). A dark-theme
   view is in
   [24-table-designer-dark](../screenshots/24-table-designer-dark.png).
@@ -146,7 +150,12 @@ Steps through a stored routine line by line.
 - **Where:** context menu on a procedure or function > Debug….
 - **How:** enter the input parameters, then Start debugging. Set breakpoints in the gutter, use
   Continue, Step over, Step into, Stop and Restart. The Call stack, Variables (double-click a value
-  to change it) and Result are shown beside the source. Breakpoints are remembered per routine.
+  to change it) and Result are shown beside the source. Breakpoints are remembered per routine;
+  the file is read in the background and Start debugging waits until it is.
+- **Keys** (while the debugger tab is in front; the toolbar tooltips show the keys in force):
+  Step into F11, Step over F10, Continue F5, Stop Shift+F5. Step into and Step over can be
+  rebound in Preferences > Keyboard; Continue and Stop follow the keys of Execute and Cancel
+  Execution. Keys do nothing while a variable value is being edited.
 - **Engines:**
   - PostgreSQL: PL/pgSQL through the pldebugger extension (`pldbgapi`, `plugin_debugger` in
     `shared_preload_libraries`).

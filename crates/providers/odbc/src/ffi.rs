@@ -183,9 +183,10 @@ pub fn statistics(
     let mut buffer = Vec::new();
     let mut field = |row: &mut odbc_api::CursorRow<'_>, column: u16| -> GgsResult<String> {
         buffer.clear();
+        // Through `text`, the one place that knows this system's encoding (narrow on macOS).
         Ok(
-            if row.get_wide_text(column, &mut buffer).map_err(map_error)? {
-                String::from_utf16_lossy(&buffer)
+            if text::fetch(row, column, &mut buffer).map_err(map_error)? {
+                text::decode(&buffer)
             } else {
                 String::new()
             },

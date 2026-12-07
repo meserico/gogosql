@@ -72,12 +72,7 @@ fn type_word(s: &str) -> String {
     if w.is_empty() { "unknown".into() } else { w }
 }
 
-fn xml(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
+use gogosql_transfer::formats::html::escape_html as xml;
 
 /// Whether the foreign key's columns are nullable (an optional relation) — the "zero or one"
 /// end of Crow's foot.

@@ -225,7 +225,8 @@ impl SshAuth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SshOptions {
     pub host: String,
-    pub port: u16,
+    /// `None` when the connection does not set one: `~/.ssh/config`'s `Port` applies, else 22.
+    pub port: Option<u16>,
     pub user: String,
     pub auth: SshAuth,
     pub password: String,
@@ -250,7 +251,7 @@ impl SshOptions {
             host: host.trim().to_string(),
             port: number(descriptor, SSH_PORT)
                 .and_then(|p| u16::try_from(p).ok())
-                .unwrap_or(22),
+                .filter(|p| *p > 0),
             user: descriptor.parameter(SSH_USER, "").trim().to_string(),
             auth: SshAuth::parse(&descriptor.parameter(SSH_AUTH, "Password")),
             password: descriptor.parameter(SSH_PASSWORD, ""),
@@ -514,7 +515,7 @@ mod tests {
     fn ssh_needs_the_flag_and_a_host() {
         assert!(SshOptions::of(&descriptor(&[(SSH_HOST, "h")])).is_none());
         let ssh = SshOptions::of(&descriptor(&[(SSH_ENABLED, "true"), (SSH_HOST, "h")])).unwrap();
-        assert_eq!(ssh.port, 22);
+        assert_eq!(ssh.port, None);
         assert!(ssh.accept_new_host_keys);
     }
 

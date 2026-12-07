@@ -81,7 +81,7 @@ impl DataFormat for SqlInsertDataFormat {
             output,
             options,
             dialect,
-            context.source_name.clone(),
+            SourceTable::of(context),
             false,
         )))
     }
@@ -98,13 +98,39 @@ impl DataFormat for SqlInsertDataFormat {
     }
 }
 
+/// The table the rows came from, as the transfer context names it.
+pub(crate) enum SourceTable {
+    /// Quoted by its engine, schema included: split on the dots outside quotes.
+    Quoted(String),
+    /// A display name, taken as one identifier: its dots may be part of the name.
+    Display(String),
+}
+
+impl SourceTable {
+    fn of(context: &TransferContext) -> Option<Self> {
+        let usable = |n: &&String| !n.trim().is_empty();
+        context
+            .source_qualified_name
+            .as_ref()
+            .filter(usable)
+            .map(|n| Self::Quoted(n.clone()))
+            .or_else(|| {
+                context
+                    .source_name
+                    .as_ref()
+                    .filter(usable)
+                    .map(|n| Self::Display(n.clone()))
+            })
+    }
+}
+
 /// Writes rows as INSERT statements: into one table for a plain export, into each table in turn
 /// when several go into the same script.
 pub(crate) struct SqlInsertSink {
     writer: BufWriter<Output>,
     dialect: Arc<dyn Dialect>,
     table_setting: String,
-    source_name: Option<String>,
+    source: Option<SourceTable>,
     several_tables: bool,
     rows_per_statement: usize,
     pending: Vec<String>,
@@ -118,7 +144,7 @@ impl SqlInsertSink {
         output: Output,
         options: &FormatOptions,
         dialect: Arc<dyn Dialect>,
-        source_name: Option<String>,
+        source: Option<SourceTable>,
         several_tables: bool,
     ) -> Self {
         let mut rows_per_statement = options
@@ -147,7 +173,7 @@ impl SqlInsertSink {
             writer: BufWriter::with_capacity(1 << 16, output),
             dialect,
             table_setting: options.text(TABLE_NAME_SETTING, ""),
-            source_name,
+            source,
             several_tables,
             rows_per_statement,
             pending: Vec::new(),
@@ -175,7 +201,17 @@ impl SqlInsertSink {
         self.put(&text)
     }
 
-    fn begin(&mut self, table_name: &str, schema: &DataSchema) -> GgsResult<()> {
+    /// Writes one statement of the caller's between the blocks of rows, terminated as they are.
+    pub(crate) fn statement(&mut self, sql: &str) -> GgsResult<()> {
+        self.flush_statement()?;
+        let text = format!("{sql}{}{NEW_LINE}{NEW_LINE}", self.terminator);
+        self.put(&text)
+    }
+
+    /// Opens a block of statements into `table_name`. A `qualified` name is split on the dots
+    /// outside quotes (what the user typed, or a name already quoted part by part); otherwise it
+    /// is one identifier, dots and all, as a table's display name is.
+    fn begin(&mut self, table_name: &str, qualified: bool, schema: &DataSchema) -> GgsResult<()> {
         self.flush_statement()?;
         self.columns = schema.columns.len();
         let columns: Vec<String> = schema
@@ -185,21 +221,22 @@ impl SqlInsertSink {
             .collect();
         // "dbo.orders" means a table in a schema; quoted whole it named a table with a dot in it.
         // A part already quoted ("a.b", [a.b] or `a.b`) is kept whole, dots and all.
-        let qualified: Vec<String> = split_qualified(table_name)
-            .into_iter()
-            .map(|p| {
-                if is_quoted(p) {
-                    p.to_string()
-                } else {
-                    self.dialect.quote_identifier(p)
-                }
-            })
-            .collect();
-        self.prefix = format!(
-            "INSERT INTO {} ({}) VALUES",
-            qualified.join("."),
-            columns.join(", ")
-        );
+        let target = if qualified {
+            split_qualified(table_name)
+                .into_iter()
+                .map(|p| {
+                    if is_quoted(p) {
+                        p.to_string()
+                    } else {
+                        self.dialect.quote_identifier(p)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        } else {
+            self.dialect.quote_identifier(table_name.trim())
+        };
+        self.prefix = format!("INSERT INTO {target} ({}) VALUES", columns.join(", "));
         if self.several_tables {
             // Each table's statements open with its name, so the script reads as the list of
             // tables it fills.
@@ -234,15 +271,18 @@ impl DataSink for SqlInsertSink {
     fn start(&mut self, schema: &DataSchema, _cancel: &CancellationToken) -> GgsResult<()> {
         // The table the settings name, or else the one the rows came from: a script of a table
         // called orders that inserted into imported_data had to be edited before it was any use.
-        let table = if !self.table_setting.trim().is_empty() {
-            self.table_setting.clone()
+        // A display name is never split on its dots: a source table literally called
+        // `sales.2024` stays one name.
+        let (table, qualified) = if !self.table_setting.trim().is_empty() {
+            (self.table_setting.clone(), true)
         } else {
-            match &self.source_name {
-                Some(name) if !name.trim().is_empty() => name.clone(),
-                _ => DEFAULT_TABLE_NAME.to_string(),
+            match &self.source {
+                Some(SourceTable::Quoted(name)) => (name.clone(), true),
+                Some(SourceTable::Display(name)) => (name.clone(), false),
+                None => (DEFAULT_TABLE_NAME.to_string(), false),
             }
         };
-        self.begin(&table, schema)
+        self.begin(&table, qualified, schema)
     }
 
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
@@ -262,7 +302,7 @@ impl MultiTableDataSink for SqlInsertSink {
         schema: &DataSchema,
         _cancel: &CancellationToken,
     ) -> GgsResult<()> {
-        self.begin(table_name, schema)
+        self.begin(table_name, true, schema)
     }
 
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {

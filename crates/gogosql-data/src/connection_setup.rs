@@ -4,11 +4,15 @@
 
 use crate::driver::DriverConnection;
 use crate::provider::DatabaseProvider;
+use gogosql_abstractions::CancellationToken;
 use gogosql_abstractions::connection_options::{
     self as opts, PasswordSource, ProxyOptions, SshOptions,
 };
 use gogosql_abstractions::{ConnectionDescriptor, ConnectionParameterKind, GgsError, GgsResult};
 use parking_lot::Mutex;
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// The name of the engine's password parameter, when it has one.
 pub fn password_parameter(provider: &dyn DatabaseProvider) -> Option<&'static str> {
@@ -27,27 +31,87 @@ fn default_of(provider: &dyn DatabaseProvider, name: &str) -> Option<&'static st
         .and_then(|p| p.default_value)
 }
 
-/// Runs the password command and returns what it printed (first line, trimmed).
-pub fn run_password_command(command: &str) -> GgsResult<String> {
-    let output = if cfg!(windows) {
-        std::process::Command::new("cmd")
-            .args(["/C", command])
-            .output()
+/// How long a password command may run before it is stopped: one that waits for input it will
+/// never get must not hang the connect, the reconnect or the keep-alive for good.
+pub const PASSWORD_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs the password command and returns what it printed (first line, trimmed). It reads no
+/// input (stdin is closed, so a command that prompts fails at once), is stopped when `cancel`
+/// fires or after `timeout`, and its output is read on helper threads so a large output cannot
+/// block it.
+pub fn run_password_command(
+    command: &str,
+    cancel: &CancellationToken,
+    timeout: Duration,
+) -> GgsResult<String> {
+    let mut shell = if cfg!(windows) {
+        let mut c = Command::new("cmd");
+        c.args(["/C", command]);
+        c
     } else {
-        std::process::Command::new("sh")
-            .args(["-c", command])
-            .output()
-    }
-    .map_err(|e| GgsError::other(format!("The password command could not run: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(GgsError::other(format!(
-            "The password command failed ({}): {}",
-            output.status,
+        let mut c = Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    let mut child = shell
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| crate::errors::password_command_failed(&e.to_string()))?;
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let stderr = drain(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                return Err(crate::errors::password_command_failed(&e.to_string()));
+            }
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GgsError::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(crate::errors::password_command_timed_out(timeout.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout = stdout.join().unwrap_or_default();
+    let stderr = stderr.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr);
+        return Err(crate::errors::password_command_failed(&format!(
+            "{status}: {}",
             stderr.trim()
         )));
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    let text = String::from_utf8_lossy(&stdout);
     Ok(text.lines().next().unwrap_or("").trim().to_string())
 }
 
@@ -62,6 +126,7 @@ pub fn effective_descriptor(
     provider: &dyn DatabaseProvider,
     descriptor: &ConnectionDescriptor,
     tunnel: &Mutex<Option<gogosql_tunnel::Tunnel>>,
+    cancel: &CancellationToken,
 ) -> GgsResult<ConnectionDescriptor> {
     let mut d = descriptor.clone();
     if PasswordSource::of(descriptor) == PasswordSource::Command
@@ -69,7 +134,7 @@ pub fn effective_descriptor(
     {
         let command = descriptor.parameter(opts::PASSWORD_COMMAND, "");
         if !command.trim().is_empty() {
-            let password = run_password_command(&command)?;
+            let password = run_password_command(&command, cancel, PASSWORD_COMMAND_TIMEOUT)?;
             d.parameters.insert(name.to_string(), password);
         }
     }
@@ -90,7 +155,7 @@ pub fn effective_descriptor(
     let port = inline_port
         .or_else(|| descriptor.parameter("Port", "").trim().parse().ok())
         .or_else(|| default_of(provider, "Port").and_then(|p| p.parse().ok()))
-        .ok_or_else(|| GgsError::other("A tunnel needs the server's port."))?;
+        .ok_or_else(crate::errors::tunnel_needs_port)?;
     let mut slot = tunnel.lock();
     let reuse = slot.as_ref().is_some_and(|t| t.is_alive());
     if !reuse {
@@ -101,7 +166,8 @@ pub fn effective_descriptor(
             target_host: host,
             target_port: port,
         };
-        let opened = gogosql_tunnel::open(config).map_err(GgsError::other)?;
+        let opened = gogosql_tunnel::open(config)
+            .map_err(|e| crate::errors::tunnel_failed(&e.to_string()))?;
         tracing::info!(name = %descriptor.display_name, port = opened.local_port(), "tunnel opened");
         *slot = Some(opened);
     }
@@ -111,7 +177,9 @@ pub fn effective_descriptor(
     Ok(d)
 }
 
-/// The statement that makes `schema` the default, per engine.
+/// The statement that makes `schema` the default, per engine. SQL Server has no session default
+/// schema (it belongs to the user): there the option names the default database, and the form
+/// labels it so.
 pub fn default_schema_sql(
     provider_id: &str,
     schema: &str,
@@ -141,17 +209,13 @@ pub fn after_connect(
         })
     {
         conn.execute(&sql, &[])
-            .map_err(|e| GgsError::other(format!("The default schema could not be set: {e}")))?;
+            .map_err(|e| crate::errors::default_schema_failed(&e))?;
     }
     let startup = descriptor.parameter(opts::STARTUP_SQL, "");
     if !startup.trim().is_empty() {
         for statement in dialect.split(&startup) {
-            conn.execute(&statement.text, &[]).map_err(|e| {
-                GgsError::other(format!(
-                    "Start-up SQL failed at \"{}\": {e}",
-                    statement.text
-                ))
-            })?;
+            conn.execute(&statement.text, &[])
+                .map_err(|e| crate::errors::startup_sql_failed(&statement.text, &e))?;
         }
     }
     Ok(())
@@ -162,5 +226,62 @@ pub fn ping_sql(provider_id: &str) -> &'static str {
     match provider_id.to_ascii_lowercase().as_str() {
         "oracle" => "SELECT 1 FROM DUAL",
         _ => "SELECT 1",
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_password_command_prints_its_first_line() {
+        let out = run_password_command(
+            "printf 'secret\\nmore'",
+            &CancellationToken::none(),
+            PASSWORD_COMMAND_TIMEOUT,
+        )
+        .unwrap();
+        assert_eq!(out, "secret");
+    }
+
+    #[test]
+    fn a_password_command_that_waits_for_input_gets_none() {
+        // stdin is closed: a read ends at once instead of waiting on the terminal.
+        let out = run_password_command(
+            "read x; echo \"got:$x\"",
+            &CancellationToken::none(),
+            Duration::from_secs(10),
+        );
+        assert!(matches!(out.as_deref(), Ok("got:") | Err(_)), "{out:?}");
+    }
+
+    #[test]
+    fn a_password_command_that_hangs_is_stopped() {
+        let started = Instant::now();
+        let error = run_password_command(
+            "sleep 30",
+            &CancellationToken::none(),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(&error, GgsError::Detailed(d) if d.code.as_deref() == Some("GGS-CONN-0002"))
+        );
+    }
+
+    #[test]
+    fn cancelling_stops_the_password_command() {
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let error =
+            run_password_command("sleep 30", &cancel, PASSWORD_COMMAND_TIMEOUT).unwrap_err();
+        assert!(error.is_cancelled());
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

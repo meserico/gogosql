@@ -223,7 +223,7 @@ fn relation_node(
     name: &str,
     kind: MetadataNodeKind,
 ) -> MetadataNode {
-    let mut node = MetadataNode::new(format!("{}/{name}", parent.id), name, kind);
+    let mut node = MetadataNode::new(MetadataNode::child_id(&parent.id, name), name, kind);
     node.parent_id = Some(parent.id.clone());
     node.schema_name = Some(schema.to_string());
     node.qualified_name = Some(dialect.qualified_name(Some(schema), name));
@@ -297,8 +297,11 @@ fn load_routines(
                 MetadataNodeKind::Function
             };
             // An overloaded function is identified by its arguments as well as its name.
-            let mut node =
-                MetadataNode::new(format!("{}/{name}({arguments})", parent.id), &name, kind);
+            let mut node = MetadataNode::new(
+                MetadataNode::child_id(&parent.id, &format!("{name}({arguments})")),
+                &name,
+                kind,
+            );
             node.parent_id = Some(parent.id.clone());
             node.schema_name = Some(schema.clone());
             node.qualified_name = Some(dialect.qualified_name(Some(&schema), &name));
@@ -333,7 +336,7 @@ fn load_triggers(
         .map(|row| {
             let (name, table) = (row.text(0), row.text(1));
             let mut node = MetadataNode::new(
-                format!("{}/{table}/{name}", parent.id),
+                MetadataNode::child_id(&MetadataNode::child_id(&parent.id, &table), &name),
                 &name,
                 MetadataNodeKind::Trigger,
             );
@@ -372,7 +375,7 @@ fn load_columns(
             let name = row.text(0);
             let ty = row.text(1);
             let mut node = MetadataNode::new(
-                format!("{}/col:{name}", parent.id),
+                MetadataNode::child_id(&parent.id, &format!("col:{name}")),
                 &name,
                 MetadataNodeKind::Column,
             );

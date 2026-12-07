@@ -3,8 +3,10 @@
 //! what is missing is reported, the one-click fixes work when run by an account allowed to, and
 //! the view opens once everything is in place.
 //!
-//! PostgreSQL: `GOGOSQL_IT_PREREQ_PG_PORT` (default 55433), superuser `postgres` with password
-//! `GoGoSql2026`. Oracle: `GOGOSQL_IT_PREREQ_ORACLE_PORT` (default 51523), SYS/SYSTEM password
+//! `scripts/integration-tests.py` runs them on its PostgreSQL and Oracle containers (area
+//! `connect`; each test's name starts with `prerequisite_<engine>_`).
+//! PostgreSQL: `GOGOSQL_IT_PREREQ_PG_PORT` (default 55432), superuser `postgres` with password
+//! `GoGoSql2026`. Oracle: `GOGOSQL_IT_PREREQ_ORACLE_PORT` (default 51521), SYS/SYSTEM password
 //! `GoGoSql2026`, service FREEPDB1 (gvenzl/oracle-free).
 
 mod common;
@@ -50,7 +52,7 @@ fn pg(user: &str, password: &str) -> Arc<Session> {
             (pg::HOST_PARAMETER, "127.0.0.1".to_string()),
             (
                 pg::PORT_PARAMETER,
-                env("GOGOSQL_IT_PREREQ_PG_PORT", "55433"),
+                env("GOGOSQL_IT_PREREQ_PG_PORT", "55432"),
             ),
             (pg::DATABASE_PARAMETER, "postgres".to_string()),
             (pg::USERNAME_PARAMETER, user.to_string()),
@@ -61,7 +63,7 @@ fn pg(user: &str, password: &str) -> Arc<Session> {
 
 #[test]
 #[ignore = "needs PostgreSQL (see the module comment)"]
-fn postgresql_reports_and_fixes_its_setup() {
+fn prerequisite_postgresql_reports_and_fixes_its_setup() {
     let admin = pg("postgres", "GoGoSql2026");
     try_raw(&admin, "DROP EXTENSION IF EXISTS pg_stat_statements");
     try_raw(&admin, "DROP ROLE IF EXISTS ggs_low");
@@ -154,7 +156,7 @@ fn oracle(user: &str, role: Option<&str>) -> Arc<Session> {
     let provider: Arc<dyn DatabaseProvider> = Arc::new(gogosql_provider_oracle::OracleProvider);
     let mut parameters = vec![
         ("Host", "127.0.0.1".to_string()),
-        ("Port", env("GOGOSQL_IT_PREREQ_ORACLE_PORT", "51523")),
+        ("Port", env("GOGOSQL_IT_PREREQ_ORACLE_PORT", "51521")),
         ("ConnectionType", "ServiceName".to_string()),
         ("ServiceName", "FREEPDB1".to_string()),
         ("Username", user.to_string()),
@@ -168,7 +170,7 @@ fn oracle(user: &str, role: Option<&str>) -> Arc<Session> {
 
 #[test]
 #[ignore = "needs Oracle (see the module comment)"]
-fn oracle_reports_and_fixes_the_catalogue_and_alert_log_grants() {
+fn prerequisite_oracle_reports_and_fixes_the_catalogue_and_alert_log_grants() {
     let system = oracle("system", None);
     try_raw(&system, "DROP USER ggs_prereq CASCADE");
     exec_raw(

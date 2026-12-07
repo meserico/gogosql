@@ -273,15 +273,26 @@ impl client::Handler for HostKeyCheck {
         let fingerprint = key.fingerprint(Default::default()).to_string();
         match russh::keys::check_known_hosts(&self.host, self.port, &key) {
             Ok(true) => Ok(true),
-            Ok(false) if self.accept_new => {
-                if let Err(e) =
-                    russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &key)
-                {
-                    tracing::warn!(target: "gogosql_tunnel", "known_hosts could not be updated: {e}");
+            // Trust on first use only when known_hosts is missing or readable: one that exists
+            // but cannot be opened reads as empty, and a changed key would then pass as a new one.
+            Ok(false) if self.accept_new => match unreadable_known_hosts() {
+                Some(reason) => {
+                    *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
+                        "known_hosts could not be read ({reason}), so the key {fingerprint} of {} cannot be checked; the connection was refused.",
+                        self.host
+                    ));
+                    Ok(false)
                 }
-                tracing::info!(target: "gogosql_tunnel", "New SSH host {} remembered ({fingerprint}).", self.host);
-                Ok(true)
-            }
+                None => {
+                    if let Err(e) =
+                        russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &key)
+                    {
+                        tracing::warn!(target: "gogosql_tunnel", "known_hosts could not be updated: {e}");
+                    }
+                    tracing::info!(target: "gogosql_tunnel", "New SSH host {} remembered ({fingerprint}).", self.host);
+                    Ok(true)
+                }
+            },
             Ok(false) => {
                 *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!(
                     "The SSH host {} is not in known_hosts (key {fingerprint}); the connection's policy refuses unknown hosts.",
@@ -296,17 +307,24 @@ impl client::Handler for HostKeyCheck {
                 ));
                 Ok(false)
             }
-            // No known_hosts file at all: the first host is like any unknown one.
-            Err(_) if self.accept_new => {
-                let _ = russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, &key);
-                Ok(true)
-            }
+            // A missing file reads as empty (above); any error here is a damaged or unreadable
+            // file, which never counts as "unknown host", even under trust on first use.
             Err(e) => {
                 *self.refusal.lock().unwrap_or_else(|e| e.into_inner()) =
                     Some(format!("known_hosts could not be read: {e}"));
                 Ok(false)
             }
         }
+    }
+}
+
+/// Why `~/.ssh/known_hosts` exists but cannot be opened, `None` when it is missing or readable.
+fn unreadable_known_hosts() -> Option<String> {
+    let path = home()?.join(".ssh").join("known_hosts");
+    match std::fs::File::open(&path) {
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("{}: {e}", path.display())),
     }
 }
 
@@ -332,10 +350,12 @@ fn expand(path: &str) -> PathBuf {
     }
 }
 
-fn resolve(host: &str, port: u16, user: &str, use_config: bool) -> (Hop, Option<String>) {
+/// Applies `~/.ssh/config` to an endpoint. `port` is `None` when the connection leaves it unset:
+/// the config's `Port` applies then, else 22; a port that is set, 22 included, always wins.
+fn resolve(host: &str, port: Option<u16>, user: &str, use_config: bool) -> (Hop, Option<String>) {
     let mut hop = Hop {
         host: host.to_string(),
-        port,
+        port: port.unwrap_or(22),
         user: user.to_string(),
         identity_files: Vec::new(),
     };
@@ -344,7 +364,7 @@ fn resolve(host: &str, port: u16, user: &str, use_config: bool) -> (Hop, Option<
         if let Some(h) = found.host_name {
             hop.host = h;
         }
-        if port == 22
+        if port.is_none()
             && let Some(p) = found.port
         {
             hop.port = p;
@@ -365,18 +385,28 @@ fn resolve(host: &str, port: u16, user: &str, use_config: bool) -> (Hop, Option<
     (hop, jump)
 }
 
-/// `[user@]host[:port]`.
-fn parse_jump(text: &str) -> (String, String, u16) {
+/// `[user@]host[:port]`, with an IPv6 host in brackets (`[::1]:2222`). The port is `None` when
+/// the text has none.
+fn parse_jump(text: &str) -> (String, String, Option<u16>) {
     let text = text.split(',').next().unwrap_or("").trim();
     let (user, rest) = match text.rsplit_once('@') {
         Some((u, r)) => (u.to_string(), r),
         None => (String::new(), text),
     };
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h.to_string(), p.parse().unwrap_or(22)),
-        _ => (rest.to_string(), 22),
-    };
-    (user, host, port)
+    if let Some(bracketed) = rest.strip_prefix('[')
+        && let Some((host, after)) = bracketed.split_once(']')
+    {
+        let port = after.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (user, host.to_string(), port);
+    }
+    // A bare IPv6 address has several colons and no port.
+    match rest.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => match p.parse::<u16>() {
+            Ok(port) => (user, h.to_string(), Some(port)),
+            Err(_) => (user, rest.to_string(), None),
+        },
+        _ => (user, rest.to_string(), None),
+    }
 }
 
 fn ssh_config(keep_alive: u64) -> Arc<client::Config> {
@@ -604,11 +634,30 @@ mod tests {
     fn jump_hosts_parse() {
         assert_eq!(
             super::parse_jump("me@bastion:2222"),
-            ("me".into(), "bastion".into(), 2222)
+            ("me".into(), "bastion".into(), Some(2222))
         );
         assert_eq!(
             super::parse_jump("bastion"),
-            ("".into(), "bastion".into(), 22)
+            ("".into(), "bastion".into(), None)
         );
+        assert_eq!(
+            super::parse_jump("me@[::1]:2222"),
+            ("me".into(), "::1".into(), Some(2222))
+        );
+        assert_eq!(
+            super::parse_jump("[fe80::1]"),
+            ("".into(), "fe80::1".into(), None)
+        );
+        assert_eq!(super::parse_jump("::1"), ("".into(), "::1".into(), None));
+    }
+
+    #[test]
+    fn an_explicit_port_wins_over_the_default() {
+        let (hop, _) = super::resolve("h", Some(22), "u", false);
+        assert_eq!(hop.port, 22);
+        let (hop, _) = super::resolve("h", None, "u", false);
+        assert_eq!(hop.port, 22);
+        let (hop, _) = super::resolve("h", Some(2200), "u", false);
+        assert_eq!(hop.port, 2200);
     }
 }

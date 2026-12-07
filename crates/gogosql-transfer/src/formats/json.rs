@@ -10,7 +10,8 @@ use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
     GgsResult, Value, ValueKind, base64_lite,
 };
-use std::io::{BufWriter, Read, Write};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, BufWriter, Seek, SeekFrom, Write};
 
 pub const LAYOUT_SETTING: &str = "Layout";
 pub const INDENT_SETTING: &str = "Indent";
@@ -58,6 +59,7 @@ impl DataFormat for JsonDataFormat {
             input: Some(input),
             records: None,
             schema: None,
+            index: HashMap::new(),
         }))
     }
     fn create_sink(
@@ -301,26 +303,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-type Record = Vec<(String, Json)>;
-
-fn to_record(value: Json) -> Record {
-    match value {
-        // A later duplicate property wins, as it does in a dictionary.
-        Json::Object(members) => {
-            let mut record: Record = Vec::with_capacity(members.len());
-            for (k, v) in members {
-                if let Some(slot) = record.iter_mut().find(|(name, _)| *name == k) {
-                    slot.1 = v;
-                } else {
-                    record.push((k, v));
-                }
-            }
-            record
-        }
-        _ => Vec::new(),
-    }
-}
-
 fn to_value(value: &Json) -> Value {
     match value {
         Json::Null => Value::Null,
@@ -381,38 +363,220 @@ fn write_raw(value: &Json, out: &mut String) {
     }
 }
 
+/// Hands a JSON file over one record at a time, without ever holding the whole file: either the
+/// elements of a top-level array, or a sequence of top-level values (one object per line, or a
+/// single object spread over several lines). The layout is detected rather than asked for: the
+/// file already says which it is. **Iterator** (GoF) over the file's records.
+struct RecordScanner<R> {
+    reader: R,
+    /// `None` until the first byte was looked at.
+    in_array: Option<bool>,
+    /// Whether an array element was read, so the next one must follow a comma.
+    after_element: bool,
+    done: bool,
+    /// Bytes consumed, for error positions.
+    offset: u64,
+    /// The bytes of the current record, kept between records so none allocates.
+    value: Vec<u8>,
+}
+
+impl<R: BufRead> RecordScanner<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            in_array: None,
+            after_element: false,
+            done: false,
+            offset: 0,
+            value: Vec::new(),
+        }
+    }
+
+    fn error(&self, what: &str) -> String {
+        format!("The JSON is not valid at position {}: {what}.", self.offset)
+    }
+
+    fn peek(&mut self) -> Result<Option<u8>, String> {
+        let buffer = self.reader.fill_buf().map_err(|e| e.to_string())?;
+        Ok(buffer.first().copied())
+    }
+
+    fn bump(&mut self) {
+        self.reader.consume(1);
+        self.offset += 1;
+    }
+
+    /// The next byte, consumed; an error at the end of the file.
+    fn take(&mut self) -> Result<u8, String> {
+        let byte = self
+            .peek()?
+            .ok_or_else(|| self.error("the text ends too early"))?;
+        self.bump();
+        Ok(byte)
+    }
+
+    fn skip_ws(&mut self) -> Result<Option<u8>, String> {
+        while let Some(b) = self.peek()? {
+            if !matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                return Ok(Some(b));
+            }
+            self.bump();
+        }
+        Ok(None)
+    }
+
+    /// The next record, `None` at the end of the file.
+    fn next_record(&mut self) -> Result<Option<Json>, String> {
+        if self.done {
+            return Ok(None);
+        }
+        if self.in_array.is_none() {
+            // A byte order mark says UTF-8, which is what is read anyway.
+            if self
+                .reader
+                .fill_buf()
+                .map_err(|e| e.to_string())?
+                .starts_with(&[0xEF, 0xBB, 0xBF])
+            {
+                self.reader.consume(3);
+                self.offset += 3;
+            }
+            let array = self.skip_ws()? == Some(b'[');
+            if array {
+                self.bump();
+            }
+            self.in_array = Some(array);
+        }
+        let next = self.skip_ws()?;
+        if self.in_array == Some(true) {
+            match next {
+                Some(b']') => {
+                    self.bump();
+                    self.done = true;
+                    if self.skip_ws()?.is_some() {
+                        return Err(self.error("unexpected text after the document"));
+                    }
+                    return Ok(None);
+                }
+                Some(b',') if self.after_element => {
+                    self.bump();
+                    self.skip_ws()?;
+                }
+                None => return Err(self.error("the array is not closed")),
+                Some(_) if self.after_element => {
+                    return Err(self.error("a comma or the end of the array was expected"));
+                }
+                Some(_) => {}
+            }
+        } else if next.is_none() {
+            self.done = true;
+            return Ok(None);
+        }
+        let start = self.offset;
+        self.read_value()?;
+        self.after_element = true;
+        let text = String::from_utf8_lossy(&self.value);
+        Parser::new(&text)
+            .document()
+            .map(Some)
+            .map_err(|e| format!("{e} (in the record starting at byte {start})"))
+    }
+
+    /// Copies the bytes of one value into `self.value`, following strings and nesting only as
+    /// far as needed to find where it ends; [`Parser`] then reads it.
+    fn read_value(&mut self) -> Result<(), String> {
+        self.value.clear();
+        let first = self.take()?;
+        self.value.push(first);
+        match first {
+            b'{' | b'[' => {
+                let mut depth = 1usize;
+                let mut in_string = false;
+                while depth > 0 {
+                    let b = self.take()?;
+                    self.value.push(b);
+                    if in_string {
+                        match b {
+                            b'\\' => {
+                                let escaped = self.take()?;
+                                self.value.push(escaped);
+                            }
+                            b'"' => in_string = false,
+                            _ => {}
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_string = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            b'"' => loop {
+                let b = self.take()?;
+                self.value.push(b);
+                match b {
+                    b'\\' => {
+                        let escaped = self.take()?;
+                        self.value.push(escaped);
+                    }
+                    b'"' => break,
+                    _ => {}
+                }
+            },
+            _ => {
+                while let Some(b) = self.peek()? {
+                    if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}') {
+                        break;
+                    }
+                    self.value.push(b);
+                    self.bump();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 struct JsonSource {
     input: Option<Input>,
-    records: Option<std::vec::IntoIter<Record>>,
+    records: Option<RecordScanner<BufReader<Input>>>,
     schema: Option<DataSchema>,
+    /// Each column's position, by property name.
+    index: HashMap<String, usize>,
 }
 
 impl JsonSource {
-    fn load(&mut self) -> GgsResult<()> {
+    /// Reads the file once for its columns, then rewinds it for the rows: neither pass holds
+    /// more than one record.
+    fn load(&mut self, cancel: &CancellationToken) -> GgsResult<()> {
         if self.records.is_some() {
             return Ok(());
         }
-        let mut input = self
+        let input = self
             .input
             .take()
             .ok_or_else(|| invalid_operation("The file was already read."))?;
-        let mut bytes = Vec::new();
-        input.read_to_end(&mut bytes).map_err(io_error)?;
-        let text = String::from_utf8_lossy(&bytes);
-        let text = text.trim_start_matches('\u{FEFF}').trim();
-        let records = parse_records(text).map_err(invalid_operation)?;
+        let mut reader = BufReader::with_capacity(1 << 16, input);
 
         // The column order follows first appearance across every record: a later object may
         // introduce a property the first one omitted, and dropping it would lose data.
         let mut names: Vec<String> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for record in &records {
-            for (key, _) in record {
-                if seen.insert(key.clone()) {
-                    names.push(key.clone());
+        let mut scanner = RecordScanner::new(&mut reader);
+        while let Some(record) = scanner.next_record().map_err(invalid_operation)? {
+            check(cancel)?;
+            if let Json::Object(members) = record {
+                for (key, _) in members {
+                    if !self.index.contains_key(&key) {
+                        self.index.insert(key.clone(), names.len());
+                        names.push(key);
+                    }
                 }
             }
         }
+        reader.seek(SeekFrom::Start(0)).map_err(io_error)?;
         self.schema = Some(DataSchema {
             columns: names
                 .into_iter()
@@ -423,42 +587,14 @@ impl JsonSource {
                 })
                 .collect(),
         });
-        self.records = Some(records.into_iter());
+        self.records = Some(RecordScanner::new(reader));
         Ok(())
     }
 }
 
-/// Reads every record. The layout is detected rather than asked for: the file already says which
-/// it is, and making the user pick correctly would only be a way to get it wrong.
-fn parse_records(text: &str) -> Result<Vec<Record>, String> {
-    if text.is_empty() {
-        return Ok(Vec::new());
-    }
-    if text.starts_with('[') {
-        return match Parser::new(text).document()? {
-            Json::Array(items) => Ok(items.into_iter().map(to_record).collect()),
-            _ => Err("The JSON document is not an array.".into()),
-        };
-    }
-    // A single object spread over several lines is one record, not a file of broken lines. Only
-    // when the whole text is not one document is it read one object per line.
-    if let Ok(single @ Json::Object(_)) = Parser::new(text).document() {
-        return Ok(vec![to_record(single)]);
-    }
-    let mut records = Vec::new();
-    for line in text.split('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        records.push(to_record(Parser::new(trimmed).document()?));
-    }
-    Ok(records)
-}
-
 impl DataSource for JsonSource {
-    fn read_schema(&mut self, _cancel: &CancellationToken) -> GgsResult<DataSchema> {
-        self.load()?;
+    fn read_schema(&mut self, cancel: &CancellationToken) -> GgsResult<DataSchema> {
+        self.load(cancel)?;
         Ok(self.schema.clone().unwrap_or_default())
     }
 
@@ -467,25 +603,22 @@ impl DataSource for JsonSource {
         batch_size: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
-        self.load()?;
-        let schema = self.schema.clone().unwrap_or_default();
+        self.load(cancel)?;
+        let width = self.index.len();
         let records = self.records.as_mut().expect("loaded");
         let mut rows = Vec::new();
-        for record in records.by_ref() {
+        while let Some(record) = records.next_record().map_err(invalid_operation)? {
             check(cancel)?;
-            rows.push(
-                schema
-                    .columns
-                    .iter()
-                    .map(|c| {
-                        record
-                            .iter()
-                            .find(|(k, _)| *k == c.name)
-                            .map(|(_, v)| to_value(v))
-                            .unwrap_or(Value::Null)
-                    })
-                    .collect(),
-            );
+            let mut row = vec![Value::Null; width];
+            // A later duplicate property wins, as it does in a dictionary.
+            if let Json::Object(members) = record {
+                for (key, value) in &members {
+                    if let Some(&at) = self.index.get(key) {
+                        row[at] = to_value(value);
+                    }
+                }
+            }
+            rows.push(row);
             if rows.len() >= batch_size.max(1) {
                 break;
             }
@@ -635,6 +768,57 @@ impl DataSink for JsonSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every record of `text`, each as its properties.
+    fn parse_records(text: &str) -> Result<Vec<Vec<(String, Json)>>, String> {
+        let mut scanner = RecordScanner::new(text.as_bytes());
+        let mut out = Vec::new();
+        while let Some(record) = scanner.next_record()? {
+            out.push(match record {
+                Json::Object(members) => members,
+                _ => Vec::new(),
+            });
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn records_are_read_one_at_a_time_whatever_the_layout() {
+        assert_eq!(parse_records("\u{FEFF} [ ] ").unwrap().len(), 0);
+        assert_eq!(parse_records("").unwrap().len(), 0);
+        assert_eq!(
+            parse_records("[{\"a\":\"x]}\\\"\"}, {\"b\":[1,{\"c\":2}]}]")
+                .unwrap()
+                .len(),
+            2
+        );
+        assert!(parse_records("[{\"a\":1} {\"a\":2}]").is_err());
+        assert!(parse_records("[{\"a\":1}").is_err());
+        assert!(parse_records("[{\"a\":1}] x").is_err());
+    }
+
+    #[test]
+    fn columns_follow_first_appearance_and_later_duplicates_win() {
+        let text = "{\"a\":1,\"a\":2}\n{\"b\":3}\n";
+        let mut source = JsonDataFormat
+            .open_source(
+                Box::new(std::io::Cursor::new(text.as_bytes().to_vec())),
+                &JsonDataFormat.create_options(),
+                &TransferContext::none(),
+            )
+            .unwrap();
+        let cancel = CancellationToken::new();
+        assert_eq!(source.read_schema(&cancel).unwrap().names(), ["a", "b"]);
+        let rows = source.read_batch(10, &cancel).unwrap().unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::Int(2), Value::Null],
+                vec![Value::Null, Value::Int(3)]
+            ]
+        );
+        assert!(source.read_batch(10, &cancel).unwrap().is_none());
+    }
 
     #[test]
     fn numbers_keep_their_spelling() {

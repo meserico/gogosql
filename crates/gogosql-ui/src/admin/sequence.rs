@@ -314,11 +314,14 @@ impl Overlay for SequenceEditor {
                 .color(p.muted),
             );
         } else {
-            ui.add(
-                egui::TextEdit::multiline(&mut preview)
-                    .code_editor()
-                    .desired_rows(2)
-                    .desired_width(f32::INFINITY),
+            crate::widgets::name_field(
+                ui.add(
+                    egui::TextEdit::multiline(&mut preview)
+                        .code_editor()
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY),
+                ),
+                &t("A11y_Preview"),
             );
         }
         ui.add_space(12.0);

@@ -20,11 +20,19 @@ confirm; transfers and comparisons run in the background with a live log.
     rows per statement, target table…).
   - Several objects: one file per object in a folder, one file per object in a ZIP archive, or
     every object in one file (a sheet per object in a workbook, a block per object in a script).
-  - File name template with `{table} {connection} {date} {time} {timestamp}`.
+  - File name template with `{table} {connection} {date} {time} {timestamp}`. For several
+    objects the destination is a folder or archive: `{table}` expands to nothing there, the
+    other variables as usual (saved and scheduled exports included).
   - Row limit (zero exports every row), skip files that already exist, carry on when one object
     fails, also copy the file's text to the clipboard.
   - The Summary page lists everything before you press Export.
-- **Notes:** a file already there is replaced only once the new one is complete.
+- **Notes:** rows are read from the server and written in batches on every engine, so a large
+  table is never held in memory whole. A file already there is replaced only once the new one is complete. File names for
+  several objects never use a name Windows reserves for a device (`CON`, `NUL`, `COM1`…): such a
+  name gets a `_` after it. A SQL INSERT script of a table inserts into its schema-qualified name;
+  a dot inside a table's own name stays part of it. A script with Structure and data on SQL
+  Server switches `IDENTITY_INSERT` on and off around the rows of a table with an identity
+  column. Fixed-width widths are kept between 1 and 65535.
 
 ## Repeatable exports and export history
 
@@ -43,7 +51,8 @@ confirm; transfers and comparisons run in the background with a live log.
   desktop onto a table or schema in the explorer.
 - **How:**
   - Read from CSV, Excel, LibreOffice Calc, JSON, XML, Parquet or fixed-width text, with a
-    preview.
+    preview; the preview of an Excel or Calc sheet reads only its first rows, not the whole
+    sheet.
   - Destination: an existing table, or a new table shaped after the file, with column types
     proposed from the data and an editable CREATE TABLE (Regenerate rebuilds it).
   - Column mapping from file columns to table columns.
@@ -51,9 +60,14 @@ confirm; transfers and comparisons run in the background with a live log.
     on production).
   - Update if exists (upsert): choose key columns; rows whose key exists are updated.
   - If a row is rejected: stop at the first failing row, or skip failing rows and report them,
-    optionally writing them with the reason to a rejected rows CSV.
+    optionally writing them with the reason to a rejected rows CSV (row number, reason, then the
+    mapped file columns, in mapping order).
   - During the import: disable constraint checks, indexes (rebuilt afterwards) or triggers, where
-    the engine allows it.
+    the engine allows it. Checks that can fail at once (no upsert on the engine, replacing every
+    row while skipping bad ones without savepoints) run before anything is disabled; once
+    something is, it is switched back on however the import ends, cancelled or failed.
+  - Files are read as a stream: JSON, XML and Parquet hold one record or one row group at a time,
+    and the type sample is read once and reused by the import.
 - **Notes:** Save definition… stores every choice in a `.ggsimport` file; Tools > Open import
   definition… and Tools > Recent imports… run an import again.
 
@@ -72,7 +86,16 @@ Copies tables from one connection to another, of the same engine or a different 
   - Target table: Create, Append, Empty first, or Drop and create.
   - Source filter (WHERE), Commit every N rows, Disable foreign-key checks while loading, and
     Update rows whose key exists (upsert).
-  - The copy runs table by table with a live log.
+  - The copy runs table by table with a live log. Cancelling stops the source query too.
+  - Disable foreign-key checks returns them afterwards to what the session had (on SQLite,
+    MySQL and PostgreSQL); on SQL Server, re-enabling the constraints checks the copied rows, and
+    a failure is reported instead of leaving them disabled.
+  - On SQL Server, rows copied into a table with an identity column keep their values
+    (`IDENTITY_INSERT` is switched on for the copy).
+  - Type translation keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
+    time, maps unsigned 64-bit integers to `NUMERIC(20, 0)`, a MySQL `BIT(n)` wider than one bit
+    to binary, keeps the scale of a decimal within its precision, and writes long MySQL text as
+    `TEXT` beyond 1024 characters.
 - **Notes:** a production target needs an explicit acknowledgement. Dropped tables open the
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
@@ -118,8 +141,19 @@ Copies tables from one connection to another, of the same engine or a different 
 - **How:** choose the target connection and table; rows are matched by primary key. The result
   counts rows to insert, update and delete; tick Insert, Update, Delete to build the sync script,
   then Apply to target or Open in editor.
-- **Notes:** the table needs a primary key. Two result grids can also be compared from the
-  results area (key columns, ignored columns, numeric tolerance, only differences).
+- **Notes:** the table needs a primary key. Both tables are read ordered by the key and
+  compared as a streaming sorted merge, so memory stays bounded whatever their size: the rows
+  pass through a sort on temporary files with one order of its own (NULL first, then numbers by
+  value, then text by its bytes), which settles the engines' differences in NULL placement and
+  collation, and a key the engine cannot order by is read unordered and sorted there. A NULL key
+  value is its own value (not an empty text) and is found with `IS NULL` in the UPDATE and
+  DELETE statements; a number read as text on one side matches the same number on the other.
+  The sync script is written to a temporary file as it is produced; Apply to target and Open in
+  editor read it back, and a script larger than 32 MB is refused with "The sync script is … MB;
+  scripts larger than 32 MB cannot be opened or applied from here". The MCP `data_compare` tool
+  returns the counts and the first statements of the script. Two result grids can also be
+  compared from the results area (key columns, ignored columns, numeric tolerance, only
+  differences).
 
 ## Deployment cart
 
@@ -146,5 +180,7 @@ Collects objects from several connections and deploys them together.
 - **Where:** context menu on a table > Generate sample data….
 - **How:** choose how many rows; GoGoSql proposes plausible values per column (names, e-mail
   addresses, cities, phone numbers, dates, numbers, text sized to the column) and draws foreign
-  key values from the rows the referenced tables really hold. The INSERTs are previewed, then run.
+  key values from the rows the referenced tables really hold: a foreign key over several columns
+  takes all of them from the same parent row, and at most 5000 parent keys are read per foreign
+  key. The INSERTs are previewed, then run.
 - **Notes:** not available on read-only connections.

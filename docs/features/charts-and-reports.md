@@ -13,15 +13,17 @@ Any result can be drawn as a chart.
   - Kinds: Lines, Bars (grouped or Stacked), Area, Pie, Scatter.
   - Choose the X column and one or more numeric series.
   - Zoom and pan on the X axis; Reset zoom.
-  - Export as PNG or Export as SVG.
-- **Notes:** at least one numeric series is needed.
+  - Export as PNG or Export as SVG (written in the background).
+- **Notes:** at least one numeric series is needed. The chart is laid out again only when its
+  rows, kind, axes, zoom or size change.
 
 ## Chart directive in a script
 
 A comment above a statement makes its result open as a chart on every run.
 
 - **How:** `-- chart: bar x=month y=total,count stacked` (kinds: `line`, `bar`, `area`, `pie`,
-  `scatter`). In the chart view, "Save in script" writes the comment for you.
+  `scatter`). In the chart view, "Save in script" writes the comment for you, above the
+  statement that ran (found again by its text when the script was edited since).
 - **Notes:** the directive is a comment: the engine never sees it.
 
 ## Reports

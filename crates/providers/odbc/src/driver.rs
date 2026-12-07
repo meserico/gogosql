@@ -42,7 +42,7 @@ pub struct OdbcConnection {
 /// more". Many drivers allow only one active statement per connection, so every other command
 /// closes it first.
 struct OdbcCursor {
-    cursor: odbc_api::CursorImpl<odbc_api::handles::StatementImpl<'static>>,
+    cursor: odbc_api::CursorImpl<PublishedStatement>,
     types: Vec<DataType>,
 }
 
@@ -85,6 +85,54 @@ struct RunningGuard(RunningStatement);
 impl Drop for RunningGuard {
     fn drop(&mut self) {
         *self.0.lock() = None;
+    }
+}
+
+/// A statement handle published for `cancel_handle` from the moment it is allocated:
+/// **Proxy** (GoF) over the handle, so `SQLCancel` reaches a statement while it executes, and
+/// the handle is withdrawn under the lock before it is freed (however the execution ends, even
+/// inside odbc-api when it fails). Both paths that execute (a plain command and a kept cursor)
+/// allocate their statement through [`OdbcConnection::published_statement`].
+struct PublishedStatement {
+    statement: odbc_api::handles::StatementImpl<'static>,
+    running: RunningStatement,
+}
+
+impl PublishedStatement {
+    fn address(&self) -> usize {
+        self.statement.as_sys().0 as usize
+    }
+}
+
+impl Drop for PublishedStatement {
+    fn drop(&mut self) {
+        let mut running = self.running.lock();
+        if *running == Some(self.address()) {
+            *running = None;
+        }
+        // `statement` is freed after this, no longer reachable by a cancel.
+    }
+}
+
+// SAFETY: the handle is the owned, valid statement handle of `statement`.
+unsafe impl odbc_api::handles::AnyHandle for PublishedStatement {
+    fn as_handle(&self) -> odbc_api::sys::Handle {
+        self.statement.as_handle()
+    }
+
+    fn handle_type(&self) -> odbc_api::sys::HandleType {
+        odbc_api::sys::HandleType::Stmt
+    }
+}
+
+impl Statement for PublishedStatement {
+    fn as_sys(&self) -> odbc_api::sys::HStmt {
+        self.statement.as_sys()
+    }
+
+    /// Owned exclusively, like `StatementImpl`: the cursor is closed when the handle is freed.
+    fn end_cursor_scope(&mut self) -> odbc_api::handles::SqlResult<()> {
+        odbc_api::handles::SqlResult::Success(())
     }
 }
 
@@ -148,13 +196,35 @@ impl OdbcConnection {
             }
             Err(error) => {
                 self.cursor = None;
-                Err(if cancel.is_cancelled() {
-                    GgsError::Cancelled
-                } else {
-                    error
-                })
+                Err(stopped(error, cancel))
             }
         }
+    }
+
+    /// A fresh statement on this connection, published for `cancel_handle` from now on, with the
+    /// command timeout set, ready to execute.
+    fn published_statement(
+        &self,
+        options: &CommandOptions,
+    ) -> GgsResult<odbc_api::Preallocated<PublishedStatement>> {
+        // SAFETY: the connection is boxed (stable address) and outlives every statement on it:
+        // a kept cursor is dropped first (field order, and every replacement of `self.cursor`),
+        // and a command's statement ends with the command.
+        let connection: &'static Connection<'static> =
+            unsafe { &*(&*self.connection as *const Connection<'static>) };
+        let statement = PublishedStatement {
+            statement: connection.preallocate().map_err(map_error)?.into_handle(),
+            running: self.running.clone(),
+        };
+        *self.running.lock() = Some(statement.address());
+        // SAFETY: a freshly allocated handle, nothing bound and nothing prepared.
+        let mut statement = unsafe { odbc_api::Preallocated::new(statement) };
+        if options.timeout_seconds > 0 {
+            statement
+                .set_query_timeout_sec(options.timeout_seconds as usize)
+                .map_err(map_error)?;
+        }
+        Ok(statement)
     }
 
     /// Runs one command, handing over each result set as soon as it is read: a later result
@@ -173,15 +243,7 @@ impl OdbcConnection {
             .iter()
             .map(|(_, value)| to_parameter(value))
             .collect();
-        let mut statement = self.connection.preallocate().map_err(map_error)?;
-        // Published for `cancel_handle`; the guard (dropped before `statement`) withdraws it.
-        *self.running.lock() = Some(statement.as_stmt_ref().as_sys().0 as usize);
-        let _guard = RunningGuard(self.running.clone());
-        if options.timeout_seconds > 0 {
-            statement
-                .set_query_timeout_sec(options.timeout_seconds as usize)
-                .map_err(map_error)?;
-        }
+        let mut statement = self.published_statement(options)?;
         if let Some(mut cursor) = statement
             .execute(sql, bound.as_slice())
             .map_err(map_error)?
@@ -222,14 +284,37 @@ fn read_result_set(
     let sources = column_sources(cursor, types.len() as u16);
 
     let mut rows = Vec::new();
-    let mut truncated = false;
+    let truncated = read_rows(cursor, &types, options.max_rows, cancel, &mut |values| {
+        rows.push(values);
+        Ok(())
+    })?;
+    // The keys are asked once the rows are read: a driver with one active statement per
+    // connection may refuse a catalogue call while rows are pending.
+    let describes_source = attach_origins(connection, &mut columns, &sources);
+    Ok(DriverResult::Rows {
+        columns,
+        rows,
+        truncated,
+        describes_source,
+    })
+}
+
+/// Reads a result set's rows into `push`, stopping one row past `max_rows` (zero: no cap) so
+/// truncation is known rather than guessed; whether it was truncated.
+fn read_rows(
+    cursor: &mut impl Cursor,
+    types: &[DataType],
+    max_rows: usize,
+    cancel: &CancellationToken,
+    push: &mut dyn FnMut(Vec<Value>) -> GgsResult<()>,
+) -> GgsResult<bool> {
+    let mut read = 0usize;
     let mut text = Vec::new();
     while let Some(mut row) = cursor.next_row().map_err(map_error)? {
         // Besides `SQLCancel` (see `cancel_handle`), the token is honoured between rows.
         cancel.check()?;
-        if options.max_rows > 0 && rows.len() >= options.max_rows {
-            truncated = true;
-            break;
+        if max_rows > 0 && read >= max_rows {
+            return Ok(true);
         }
         let mut values = Vec::with_capacity(types.len());
         for (index, data_type) in types.iter().enumerate() {
@@ -240,17 +325,10 @@ fn read_result_set(
                 &mut text,
             )?);
         }
-        rows.push(values);
+        read += 1;
+        push(values)?;
     }
-    // The keys are asked once the rows are read: a driver with one active statement per
-    // connection may refuse a catalogue call while rows are pending.
-    let describes_source = attach_origins(connection, &mut columns, &sources);
-    Ok(DriverResult::Rows {
-        columns,
-        rows,
-        truncated,
-        describes_source,
-    })
+    Ok(false)
 }
 
 /// A base table (catalogue, schema, name) and its primary key's columns.
@@ -282,14 +360,21 @@ fn attach_origins(
     if keys.is_empty() {
         return false;
     }
+    // The current catalogue is left out of the origin: some drivers report it as a file path,
+    // which cannot qualify a name. Another catalogue is kept, so an edit goes to that database.
+    let current = connection.current_catalog().unwrap_or_default();
     for (column, source) in columns.iter_mut().zip(sources) {
-        column.origin = origin_of(source, &keys);
+        column.origin = origin_of(source, &keys, &current);
     }
     true
 }
 
 /// The origin of one column: none for an expression (no base table or column named).
-fn origin_of(source: &ColumnSourceAttributes, keys: &[TableKey]) -> Option<ColumnOrigin> {
+fn origin_of(
+    source: &ColumnSourceAttributes,
+    keys: &[TableKey],
+    current_catalog: &str,
+) -> Option<ColumnOrigin> {
     if source.base_table.is_empty() || source.base_column.is_empty() {
         return None;
     }
@@ -300,7 +385,9 @@ fn origin_of(source: &ColumnSourceAttributes, keys: &[TableKey]) -> Option<Colum
         })
         .is_some_and(|(_, key)| key.contains(&source.base_column));
     Some(ColumnOrigin {
-        catalog: (!source.catalog.is_empty()).then(|| source.catalog.clone()),
+        catalog: (!source.catalog.is_empty()
+            && !source.catalog.eq_ignore_ascii_case(current_catalog))
+        .then(|| source.catalog.clone()),
         schema: (!source.schema.is_empty()).then(|| source.schema.clone()),
         table: source.base_table.clone(),
         column: source.base_column.clone(),
@@ -510,6 +597,23 @@ pub(crate) fn map_error(error: odbc_api::Error) -> GgsError {
     }
 }
 
+/// SQLSTATE of an operation `SQLCancel` interrupted.
+const CANCELLED_SQLSTATE: &str = "HY008";
+
+/// The one reading of a failure that may come from Stop: [`GgsError::Cancelled`] when the token
+/// was cancelled or the driver says the operation was cancelled (HY008), the error otherwise.
+pub(crate) fn stopped(error: GgsError, cancel: &CancellationToken) -> GgsError {
+    let interrupted = matches!(
+        &error,
+        GgsError::Database { sql_state: Some(state), .. } if state == CANCELLED_SQLSTATE
+    );
+    if cancel.is_cancelled() || interrupted {
+        GgsError::Cancelled
+    } else {
+        error
+    }
+}
+
 impl DriverConnection for OdbcConnection {
     fn run(
         &mut self,
@@ -520,7 +624,8 @@ impl DriverConnection for OdbcConnection {
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
         cancel.check()?;
         let mut results = Vec::new();
-        self.run_statement(sql, params, options, cancel, &mut |r| results.push(r))?;
+        self.run_statement(sql, params, options, cancel, &mut |r| results.push(r))
+            .map_err(|error| stopped(error, cancel))?;
         Ok((results, Vec::new()))
     }
 
@@ -535,6 +640,46 @@ impl DriverConnection for OdbcConnection {
     ) -> GgsResult<()> {
         cancel.check()?;
         self.run_statement(sql, params, options, cancel, on_result)
+            .map_err(|error| stopped(error, cancel))
+    }
+
+    /// Streams the first result set: rows are read one at a time and handed over batch by
+    /// batch, so an export never holds the whole table.
+    fn stream_rows(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        batch_size: usize,
+        cancel: &CancellationToken,
+        on_batch: &mut gogosql_data::RowBatchSink<'_>,
+    ) -> GgsResult<()> {
+        cancel.check()?;
+        self.cursor = None;
+        let bound: Vec<Box<dyn InputParameter>> = params
+            .iter()
+            .map(|(_, value)| to_parameter(value))
+            .collect();
+        let outcome = (|| {
+            let mut statement = self.published_statement(options)?;
+            let Some(mut cursor) = statement
+                .execute(sql, bound.as_slice())
+                .map_err(map_error)?
+            else {
+                return on_batch(&[], Vec::new());
+            };
+            let (columns, types) = describe_result(&mut cursor)?;
+            let mut batcher = gogosql_data::RowBatcher::new(batch_size, on_batch);
+            read_rows(
+                &mut cursor,
+                &types,
+                options.max_rows,
+                cancel,
+                &mut |values| batcher.push(&columns, values),
+            )?;
+            batcher.finish(&columns)
+        })();
+        outcome.map_err(|error| stopped(error, cancel))
     }
 
     /// Nothing is known of the engine behind the driver, and SAVEPOINT is not universal (Access,
@@ -552,18 +697,20 @@ impl DriverConnection for OdbcConnection {
     ) -> GgsResult<Option<DriverResult>> {
         self.cursor = None;
         cancel.check()?;
-        // SAFETY: the connection is boxed (stable address) and outlives the cursor, which is
-        // dropped first (field order, and every replacement of `self.cursor`).
-        let connection: &'static Connection<'static> =
-            unsafe { &*(&*self.connection as *const Connection<'static>) };
-        let timeout = (options.timeout_seconds > 0).then_some(options.timeout_seconds as usize);
-        let Ok(Some(mut cursor)) = connection.execute(sql, (), timeout) else {
-            return Ok(None);
+        // Published (and bounded by the timeout) while it executes, so Stop reaches it; its
+        // failure is the statement's error, never a reason to run it again.
+        let statement = self.published_statement(options)?;
+        let executed = statement.into_cursor(sql, ());
+        let Some(mut cursor) = executed.map_err(|error| stopped(map_error(error), cancel))? else {
+            // Not a query after all: it ran, and changed nothing that needs reporting twice.
+            return Ok(Some(DriverResult::Affected(-1)));
         };
+        *self.running.lock() = None;
         let (mut columns, types) = describe_result(&mut cursor)?;
         if columns.is_empty() {
-            return Ok(None);
+            return Ok(Some(DriverResult::Affected(-1)));
         }
+        let connection: &Connection<'static> = &self.connection;
         let sources = column_sources(&mut cursor, types.len() as u16);
         // The cursor stays open: a driver with one active statement refuses the key lookup,
         // and the result is then reported as of unknown source.

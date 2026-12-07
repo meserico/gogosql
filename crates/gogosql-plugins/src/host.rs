@@ -30,6 +30,7 @@
 //! `-2` nothing available (no grid, no editor, no connection), `-3` refused (no consent).
 
 use crate::manifest::{Manifest, Permission};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use wasmi::{
     Caller, Config, Engine, Error, Extern, Instance, Linker, Memory, Module, Store, StoreLimits,
@@ -125,18 +126,56 @@ struct HostState {
     deadline: Instant,
     limits: Limits,
     store_limits: StoreLimits,
+    /// Bytes of `effects.output` and `effects.editor_inserts` so far, kept as they grow so
+    /// checking the output limit costs nothing per host call.
+    output_used: usize,
 }
 
-fn engine() -> Engine {
-    let mut config = Config::default();
-    config.consume_fuel(true);
-    Engine::new(&config)
+/// The one interpreter engine every module is compiled for, so a compiled module can be reused.
+fn engine() -> &'static Engine {
+    static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        Engine::new(&config)
+    });
+    &ENGINE
+}
+
+/// How many compiled modules [`compile`] keeps.
+const MODULE_CACHE_SIZE: usize = 8;
+
+/// The module of `wasm`, compiled once: **Proxy** (GoF) over `Module::new`, with a small cache
+/// of the latest modules, most recent last. A hit is told by the bytes themselves, never by a
+/// hash a crafted module could collide with.
+fn compile(wasm: &[u8]) -> Result<Module, String> {
+    /// A module's bytes and what they compiled to.
+    type Compiled = (Box<[u8]>, Module);
+    static CACHE: LazyLock<Mutex<Vec<Compiled>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(at) = cache.iter().position(|(bytes, _)| **bytes == *wasm) {
+        let hit = cache.remove(at);
+        let module = hit.1.clone();
+        cache.push(hit);
+        return Ok(module);
+    }
+    let module = Module::new(engine(), wasm).map_err(|e| e.to_string())?;
+    if cache.len() >= MODULE_CACHE_SIZE {
+        cache.remove(0);
+    }
+    cache.push((wasm.into(), module.clone()));
+    Ok(module)
+}
+
+fn exports_all(module: &Module, names: &[&str]) -> bool {
+    names
+        .iter()
+        .all(|n| module.exports().any(|e| e.name() == *n))
 }
 
 /// Checks a module before it is installed: it must compile, import nothing but the host
 /// functions and export the ABI the manifest needs.
 pub fn validate(wasm: &[u8], manifest: &Manifest) -> Result<(), String> {
-    let module = Module::new(&engine(), wasm).map_err(|e| e.to_string())?;
+    let module = compile(wasm)?;
     for import in module.imports() {
         if import.module() != "gogosql" || !HOST_FUNCTIONS.contains(&import.name()) {
             return Err(format!(
@@ -186,10 +225,7 @@ pub const STREAM_EXPORTS: [&str; 3] = [
 
 /// Whether the module implements the streaming export ABI.
 pub fn supports_streaming(wasm: &[u8]) -> bool {
-    Module::new(&engine(), wasm).is_ok_and(|m| {
-        let exports: Vec<&str> = m.exports().map(|e| e.name()).collect();
-        STREAM_EXPORTS.iter().all(|e| exports.contains(e))
-    })
+    compile(wasm).is_ok_and(|m| exports_all(&m, &STREAM_EXPORTS))
 }
 
 fn memory(caller: &Caller<'_, HostState>) -> Result<Memory, Error> {
@@ -238,17 +274,13 @@ fn check(caller: &Caller<'_, HostState>, permission: Option<Permission>) -> Resu
     Ok(permission.is_none_or(|p| state.permissions.contains(&p)))
 }
 
+/// Counts `more` bytes of output, failing when they would pass the limit.
 fn add_output(state: &mut HostState, more: usize) -> Result<(), Error> {
-    let used: usize = state.effects.output.len()
-        + state
-            .effects
-            .editor_inserts
-            .iter()
-            .map(String::len)
-            .sum::<usize>();
-    if used + more > state.limits.output {
+    let used = state.output_used.saturating_add(more);
+    if used > state.limits.output {
         return Err(Error::new("output limit exceeded"));
     }
+    state.output_used = used;
     Ok(())
 }
 
@@ -380,15 +412,18 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
     Ok(l)
 }
 
+/// The most entries of one table a module may declare: a table is allocated whole at
+/// instantiation, outside the memory cap.
+const MAX_TABLE_ELEMENTS: usize = 100_000;
+
 /// Instantiates a module with a fresh store holding `invocation`.
 fn instantiate(
-    wasm: &[u8],
+    module: &Module,
     manifest: &Manifest,
     invocation: Invocation,
     limits: Limits,
 ) -> Result<(Store<HostState>, Instance), String> {
     let engine = engine();
-    let module = Module::new(&engine, wasm).map_err(|e| e.to_string())?;
     let state = HostState {
         permissions: manifest.permissions.clone(),
         invocation,
@@ -397,15 +432,19 @@ fn instantiate(
         limits,
         store_limits: StoreLimitsBuilder::new()
             .memory_size(limits.memory)
+            .table_elements(MAX_TABLE_ELEMENTS)
             .instances(1)
+            .tables(4)
+            .memories(1)
             .build(),
+        output_used: 0,
     };
-    let mut store = Store::new(&engine, state);
+    let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.store_limits);
     store.set_fuel(limits.fuel).map_err(|e| e.to_string())?;
-    let linker = linker(&engine).map_err(|e| e.to_string())?;
+    let linker = linker(engine).map_err(|e| e.to_string())?;
     let instance = linker
-        .instantiate_and_start(&mut store, &module)
+        .instantiate_and_start(&mut store, module)
         .map_err(|e| describe(&e))?;
     Ok((store, instance))
 }
@@ -515,11 +554,11 @@ pub fn run(
     invocation: Invocation,
     limits: Limits,
 ) -> Result<Effects, String> {
+    let module = compile(wasm)?;
     // A module with only the streaming ABI exports a grid in one batch.
     if let Entry::Export(format) = entry
-        && supports_streaming(wasm)
-        && !Module::new(&engine(), wasm)
-            .is_ok_and(|m| m.exports().any(|e| e.name() == "gogosql_export"))
+        && exports_all(&module, &STREAM_EXPORTS)
+        && !exports_all(&module, &["gogosql_export"])
     {
         let grid: serde_json::Value = invocation
             .grid
@@ -539,14 +578,15 @@ pub fn run(
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_else(|| serde_json::json!({}));
-        let mut stream = ExportStream::begin(wasm, manifest, format, &columns, &settings, limits)?;
+        let mut stream =
+            ExportStream::start(&module, manifest, format, &columns, &settings, limits)?;
         let mut output = stream.rows(&grid["rows"].to_string())?;
         let mut effects = stream.end()?;
         output.append(&mut effects.output);
         effects.output = output;
         return Ok(effects);
     }
-    let (mut store, instance) = instantiate(wasm, manifest, invocation, limits)?;
+    let (mut store, instance) = instantiate(&module, manifest, invocation, limits)?;
     let (export, id) = match entry {
         Entry::Command(id) => ("gogosql_command", id),
         Entry::Export(id) => ("gogosql_export", id),
@@ -588,6 +628,17 @@ impl ExportStream {
         settings: &serde_json::Value,
         limits: Limits,
     ) -> Result<Self, String> {
+        Self::start(&compile(wasm)?, manifest, format, columns, settings, limits)
+    }
+
+    fn start(
+        module: &Module,
+        manifest: &Manifest,
+        format: &str,
+        columns: &[String],
+        settings: &serde_json::Value,
+        limits: Limits,
+    ) -> Result<Self, String> {
         if !manifest.has(Permission::GridRead) {
             return Err("the plugin does not declare the grid.read permission".into());
         }
@@ -595,7 +646,7 @@ impl ExportStream {
             export_settings: Some(settings.to_string()),
             ..Default::default()
         };
-        let (store, instance) = instantiate(wasm, manifest, invocation, limits)?;
+        let (store, instance) = instantiate(module, manifest, invocation, limits)?;
         let mut stream = Self {
             store,
             instance,
@@ -654,7 +705,10 @@ impl ExportStream {
             return Err(failure(status, &self.store.data().effects));
         }
         let mut out = std::mem::take(&mut self.pending);
-        out.append(&mut self.store.data_mut().effects.output);
+        let state = self.store.data_mut();
+        // The output is taken, so the next call may write as much again.
+        state.output_used = state.output_used.saturating_sub(state.effects.output.len());
+        out.append(&mut state.effects.output);
         Ok(out)
     }
 }
@@ -716,8 +770,9 @@ pub fn export_grid<W: std::io::Write>(
     limits: Limits,
     out: &mut LimitedWriter<W>,
 ) -> Result<Effects, String> {
-    if supports_streaming(wasm) {
-        let mut stream = ExportStream::begin(wasm, manifest, format, columns, settings, limits)?;
+    let module = compile(wasm)?;
+    if exports_all(&module, &STREAM_EXPORTS) {
+        let mut stream = ExportStream::start(&module, manifest, format, columns, settings, limits)?;
         for batch in rows.chunks(EXPORT_BATCH) {
             out.put(&stream.rows(&serde_json::Value::from(batch.to_vec()).to_string())?)?;
         }
@@ -825,6 +880,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(effects.editor_inserts, ["SELECT 1"]);
+    }
+
+    #[test]
+    fn an_oversized_table_is_refused_before_it_is_allocated() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (memory (export "memory") 1)
+                (table 200000000 funcref)
+                (func (export "gogosql_alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "gogosql_command") (param i32 i32) (result i32) (i32.const 0)))"#,
+        )
+        .unwrap();
+        let m = manifest(&[]);
+        let err = run(
+            &wasm,
+            &m,
+            &Entry::Command("x".into()),
+            Invocation::default(),
+            Limits::default(),
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn a_module_is_compiled_once_and_reused() {
+        let first = compile(&wasm()).unwrap();
+        let again = compile(&wasm()).unwrap();
+        assert_eq!(
+            first.exports().count(),
+            again.exports().count(),
+            "the cached module answers the same exports"
+        );
+        assert!(supports_streaming(&wasm()) == exports_all(&first, &STREAM_EXPORTS));
     }
 
     #[test]

@@ -1142,3 +1142,25 @@ pub fn server_properties(session: &Session, failures: &mut Failures) {
         failures.check(&format!("{view:?} has rows"), n > 0, &sql);
     }
 }
+
+/// EXPLAIN within Stop and the command timeout: a plan comes back; a stopped request ends as
+/// cancelled, and the connection still explains afterwards.
+pub fn scenario_explain(session: &Session, sql: &str) {
+    let none = CancellationToken::none();
+    let plan = session
+        .explain(sql, &none, 30)
+        .unwrap_or_else(|e| panic!("{sql}\n=> {e}"));
+    assert!(
+        !plan.text.trim().is_empty() || plan.has_tree(),
+        "an empty plan"
+    );
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    match session.explain(sql, &stopped, 30) {
+        Err(error) => assert!(error.is_cancelled(), "{error}"),
+        Ok(_) => panic!("a stopped explain returned a plan"),
+    }
+    session
+        .explain(sql, &none, 30)
+        .expect("the connection still explains after a stop");
+}

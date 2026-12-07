@@ -3,6 +3,7 @@
 //! that start everything an object can do — queries, scripts, the data editor, properties, and the
 //! phase-2 designers.
 
+use super::name_pattern::NamePattern;
 use crate::commands::{AppCommand, EditorRequest, ErScope};
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -38,8 +39,11 @@ struct Tree {
     scroll_to: Option<String>,
     /// Bumped whenever a level is read or dropped, so the filter's match set knows it is stale.
     version: u64,
-    /// The nodes the filter keeps (matching, or holding a match), for a filter and a version.
-    visible: Option<(String, u64, HashSet<String>)>,
+    /// The nodes the filter keeps (matching, or holding a match), for a filter and a version;
+    /// `true` for a node that matches itself.
+    visible: Option<(String, u64, HashMap<String, bool>)>,
+    /// The display switches, compiled once and rebuilt only when the preferences change.
+    view: Option<ViewOptions>,
     /// Ctrl/Cmd-clicked nodes, for the bulk actions.
     multi: Vec<MetadataNode>,
     /// Row counts and sizes per schema key, then per table name.
@@ -66,6 +70,8 @@ impl Tree {
 pub struct ExplorerTool {
     trees: HashMap<uuid::Uuid, Tree>,
     filter: String,
+    /// The filter as typed and its trimmed lower-case form, recomputed only when it changes.
+    filter_lower: (String, String),
     /// A server search running, for a session.
     finding: Option<(uuid::Uuid, Pending<Option<Vec<FoundNode>>>)>,
     /// The last server search's answer: its session, and the objects (`None`: not supported).
@@ -85,7 +91,7 @@ pub struct ExplorerTool {
 /// What the explorer remembers between runs: favourite objects
 /// and "hide" patterns per connection, whether system objects show, whether row counts show.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
-struct ExplorerPrefs {
+pub(super) struct ExplorerPrefs {
     #[serde(default)]
     favorites: HashMap<String, Vec<String>>,
     #[serde(default)]
@@ -120,35 +126,95 @@ impl ExplorerPrefs {
     }
 }
 
-/// The display switches a node walk needs.
+/// The display switches a node walk needs, with the hidden patterns compiled.
 struct ViewOptions {
     hide_system: bool,
     show_counts: bool,
     favorites: HashSet<String>,
     favorites_only: bool,
-    hidden: Vec<String>,
+    hidden: Vec<NamePattern>,
+    /// The preference lists this was built from, to tell when it is stale.
+    favorites_src: Vec<String>,
+    hidden_src: Vec<String>,
 }
 
 impl ViewOptions {
+    /// The options in `slot`, rebuilt only when they no longer describe the preferences.
+    fn refresh<'a>(
+        slot: &'a mut Option<Self>,
+        prefs: &ExplorerPrefs,
+        conn_key: &str,
+        favorites_only: bool,
+        show_counts: bool,
+    ) -> &'a Self {
+        if !slot
+            .as_ref()
+            .is_some_and(|v| v.is_current(prefs, conn_key, favorites_only, show_counts))
+        {
+            *slot = Some(Self::build(prefs, conn_key, favorites_only, show_counts));
+        }
+        slot.get_or_insert_with(|| Self::build(prefs, conn_key, favorites_only, show_counts))
+    }
+
+    fn build(
+        prefs: &ExplorerPrefs,
+        conn_key: &str,
+        favorites_only: bool,
+        show_counts: bool,
+    ) -> Self {
+        let favorites_src = prefs.favorites.get(conn_key).cloned().unwrap_or_default();
+        let hidden_src = prefs.hidden.get(conn_key).cloned().unwrap_or_default();
+        Self {
+            hide_system: prefs.hide_system,
+            show_counts,
+            favorites: favorites_src.iter().cloned().collect(),
+            favorites_only,
+            hidden: hidden_src
+                .iter()
+                .map(|p| NamePattern::contains_when_plain(p))
+                .collect(),
+            favorites_src,
+            hidden_src,
+        }
+    }
+
+    /// Whether it still describes these preferences (compared without allocating).
+    fn is_current(
+        &self,
+        prefs: &ExplorerPrefs,
+        conn_key: &str,
+        favorites_only: bool,
+        show_counts: bool,
+    ) -> bool {
+        self.hide_system == prefs.hide_system
+            && self.show_counts == show_counts
+            && self.favorites_only == favorites_only
+            && prefs.favorites.get(conn_key).map_or(&[][..], Vec::as_slice)
+                == self.favorites_src.as_slice()
+            && prefs.hidden.get(conn_key).map_or(&[][..], Vec::as_slice)
+                == self.hidden_src.as_slice()
+    }
+
     /// Whether a node is kept by the system/hidden/favourite switches.
     fn keeps(&self, node: &MetadataNode) -> bool {
         if self.hide_system && is_system(node) {
             return false;
         }
-        let lower = node.name.to_lowercase();
         if node.kind != MetadataNodeKind::Folder
-            && self
-                .hidden
-                .iter()
-                .any(|p| wildcard(&p.to_lowercase(), &lower))
+            && self.hidden.iter().any(|p| p.matches(&node.name))
         {
             return false;
         }
         if self.favorites_only && !self.favorites.is_empty() {
-            let id = &node.id;
-            return self.favorites.iter().any(|f| {
-                f == id || f.starts_with(&format!("{id}/")) || id.starts_with(&format!("{f}/"))
-            });
+            let id = node.id.as_str();
+            // `a` is `b` or lies under it (`b/...`).
+            let under = |a: &str, b: &str| {
+                a.len() > b.len() && a.starts_with(b) && a.as_bytes()[b.len()] == b'/'
+            };
+            return self
+                .favorites
+                .iter()
+                .any(|f| f == id || under(f, id) || under(id, f));
         }
         true
     }
@@ -207,25 +273,6 @@ fn is_system(node: &MetadataNode) -> bool {
         || n.starts_with("apex_")
 }
 
-/// `*` and `?` wildcards; a pattern without them matches as a substring.
-fn wildcard(pattern: &str, text: &str) -> bool {
-    if !pattern.contains(['*', '?']) {
-        return text.contains(pattern);
-    }
-    fn go(p: &[char], t: &[char]) -> bool {
-        match (p.first(), t.first()) {
-            (None, None) => true,
-            (Some('*'), _) => go(&p[1..], t) || (!t.is_empty() && go(p, &t[1..])),
-            (Some('?'), Some(_)) => go(&p[1..], &t[1..]),
-            (Some(a), Some(b)) if a == b => go(&p[1..], &t[1..]),
-            _ => false,
-        }
-    }
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    go(&p, &t)
-}
-
 /// A node found on the server, with the ids of the nodes above it.
 type FoundNode = (MetadataNode, Vec<String>);
 
@@ -278,6 +325,14 @@ enum NodeAction {
 }
 
 impl ExplorerTool {
+    /// The filter trimmed and lower-cased, recomputed only when its text changed.
+    fn filter_lowercase(&mut self) -> &str {
+        if self.filter_lower.0 != self.filter {
+            self.filter_lower = (self.filter.clone(), self.filter.trim().to_lowercase());
+        }
+        &self.filter_lower.1
+    }
+
     /// Drops cached catalogue and reloads what is shown (refresh, or a schema change).
     pub fn invalidate(&mut self, state: &AppState, session_id: uuid::Uuid) {
         if let Some(session) = state.find_session(session_id) {
@@ -494,10 +549,13 @@ impl ExplorerTool {
                         .map(|v| v.join(", "))
                         .unwrap_or_default();
                 }
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.hidden_text)
-                        .hint_text("tmp_*, *_old")
-                        .desired_width(220.0),
+                let r = crate::widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.hidden_text)
+                            .hint_text("tmp_*, *_old")
+                            .desired_width(220.0),
+                    ),
+                    &t("Explorer_HiddenPatterns"),
                 );
                 if r.changed() {
                     let list: Vec<String> = self
@@ -705,6 +763,7 @@ impl ExplorerTool {
         depth: usize,
     ) -> usize {
         let p = Palette::of(ui.ctx());
+        self.filter_lowercase();
         let tree = self.trees.entry(session.id()).or_default();
         Self::poll(tree);
         if tree.roots.is_none() && !tree.loading.contains_key(ROOT) {
@@ -715,7 +774,7 @@ impl ExplorerTool {
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        let filter = self.filter.trim().to_lowercase();
+        let filter = self.filter_lower.1.as_str();
         // What the filter keeps, worked out once per change instead of per node per frame.
         if !filter.is_empty()
             && tree
@@ -723,12 +782,12 @@ impl ExplorerTool {
                 .as_ref()
                 .is_none_or(|(f, v, _)| *f != filter || *v != tree.version)
         {
-            let set = visible_set(tree, &filter);
-            tree.visible = Some((filter.clone(), tree.version, set));
+            let set = visible_set(tree, filter);
+            tree.visible = Some((filter.to_string(), tree.version, set));
         }
         // Taken out of the tree for the walk (which borrows the tree) and put back after.
         let visible_cache = tree.visible.take();
-        let no_filter = HashSet::new();
+        let no_filter = HashMap::new();
         let visible = if filter.is_empty() {
             &no_filter
         } else {
@@ -737,21 +796,22 @@ impl ExplorerTool {
                 .map(|(_, _, s)| s)
                 .unwrap_or(&no_filter)
         };
-        let conn_key = session.descriptor().id.to_string();
-        let view = {
+        let view_cache = {
             let prefs = self.prefs.get_or_insert_with(Default::default);
-            ViewOptions {
-                hide_system: prefs.hide_system,
-                show_counts: prefs.show_counts,
-                favorites: prefs
-                    .favorites
-                    .get(&conn_key)
-                    .map(|v| v.iter().cloned().collect())
-                    .unwrap_or_default(),
-                favorites_only: self.favorites_only,
-                hidden: prefs.hidden.get(&conn_key).cloned().unwrap_or_default(),
-            }
+            let conn_key = session.descriptor().id.to_string();
+            let mut slot = tree.view.take();
+            ViewOptions::refresh(
+                &mut slot,
+                prefs,
+                &conn_key,
+                self.favorites_only,
+                prefs.show_counts,
+            );
+            slot.unwrap_or_else(|| {
+                ViewOptions::build(prefs, &conn_key, self.favorites_only, prefs.show_counts)
+            })
         };
+        let view = &view_cache;
         let finished: Vec<String> = tree
             .counts_loading
             .iter()
@@ -797,12 +857,12 @@ impl ExplorerTool {
                             session,
                             node,
                             depth,
-                            &filter,
+                            filter,
                             visible,
                             false,
                             &mut actions,
                             &mut to_load,
-                            &view,
+                            view,
                             &mut to_count,
                         );
                     }
@@ -816,6 +876,7 @@ impl ExplorerTool {
             }
         });
         tree.visible = visible_cache;
+        tree.view = Some(view_cache);
         for node in to_load {
             Self::load(tree, state, session, Some(&node));
         }
@@ -935,8 +996,13 @@ fn find_node(tree: &Tree, id: &str) -> Option<MetadataNode> {
 /// was loaded below them. A node whose children were never read stays visible: what it holds is
 /// unknown, and hiding it would hide the match too. One walk of the loaded tree: each node is
 /// looked at once, where asking node by node walked every subtree again at each level.
-fn visible_set(tree: &Tree, filter: &str) -> HashSet<String> {
-    fn walk(tree: &Tree, node: &MetadataNode, filter: &str, out: &mut HashSet<String>) -> bool {
+fn visible_set(tree: &Tree, filter: &str) -> HashMap<String, bool> {
+    fn walk(
+        tree: &Tree,
+        node: &MetadataNode,
+        filter: &str,
+        out: &mut HashMap<String, bool>,
+    ) -> bool {
         let below = match tree.children.get(&node.id) {
             // Every child is walked (no short-circuit), so each gets its own answer.
             Some(children) if node.has_children => {
@@ -957,13 +1023,13 @@ fn visible_set(tree: &Tree, filter: &str) -> HashSet<String> {
                     )
             }
         };
-        let keep = below || node_caption(node).to_lowercase().contains(filter);
-        if keep {
-            out.insert(node.id.clone());
+        let matches = node_caption(node).to_lowercase().contains(filter);
+        if below || matches {
+            out.insert(node.id.clone(), matches);
         }
-        keep
+        below || matches
     }
-    let mut out = HashSet::new();
+    let mut out = HashMap::new();
     for root in tree.roots.iter().flatten() {
         walk(tree, root, filter, &mut out);
     }
@@ -1040,7 +1106,7 @@ fn node_ui(
     node: &MetadataNode,
     depth: usize,
     filter: &str,
-    visible: &HashSet<String>,
+    visible: &HashMap<String, bool>,
     parent_matched: bool,
     actions: &mut Vec<NodeAction>,
     to_load: &mut Vec<MetadataNode>,
@@ -1050,9 +1116,8 @@ fn node_ui(
     if !view.keeps(node) {
         return 0;
     }
-    let self_matches =
-        parent_matched || filter.is_empty() || node_caption(node).to_lowercase().contains(filter);
-    if !self_matches && !visible.contains(&node.id) {
+    let self_matches = parent_matched || filter.is_empty() || visible.get(&node.id) == Some(&true);
+    if !self_matches && !visible.contains_key(&node.id) {
         return 0;
     }
     let p = Palette::of(ui.ctx());

@@ -69,6 +69,32 @@ pub struct ChartState {
     png_outcome: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     last_rect: Option<Rect>,
     pub message: Option<String>,
+    /// The rows charted, projected once per version of the data (see [`show_projected`]).
+    data: Option<ChartData>,
+    /// The last layout and what it was made from: laid out again only when one of them changes.
+    scene: Option<(SceneKey, Scene)>,
+    /// The SVG export writing in the background.
+    svg_write: Option<std::sync::mpsc::Receiver<Result<std::path::PathBuf, String>>>,
+}
+
+/// Rows projected for the chart, with the version of the data they came from.
+struct ChartData {
+    version: u64,
+    columns: Vec<ResultColumn>,
+    rows: Vec<Vec<Value>>,
+}
+
+/// Everything a layout depends on besides the rows.
+#[derive(Debug, Clone, PartialEq)]
+struct SceneKey {
+    kind: ChartKind,
+    x: Option<usize>,
+    ys: Vec<usize>,
+    stacked: bool,
+    zoom: (f64, f64),
+    size: Vec2,
+    colors: [Color32; 3],
+    rows: usize,
 }
 
 impl ChartState {
@@ -104,6 +130,9 @@ impl ChartState {
             png_outcome: Default::default(),
             last_rect: None,
             message: None,
+            data: None,
+            scene: None,
+            svg_write: None,
         }
     }
 
@@ -129,6 +158,40 @@ impl ChartState {
             state.ys = ys;
         }
         state
+    }
+
+    /// The rows changed: the next frame lays the chart out again.
+    pub fn invalidate(&mut self) {
+        self.scene = None;
+    }
+
+    /// The chart laid out for `size`, from the cache when nothing it depends on changed.
+    pub fn scene(
+        &mut self,
+        columns: &[ResultColumn],
+        rows: &[Vec<Value>],
+        size: Vec2,
+        colors: [Color32; 3],
+    ) -> &Scene {
+        let key = SceneKey {
+            kind: self.kind,
+            x: self.x,
+            ys: self.ys.clone(),
+            stacked: self.stacked,
+            zoom: self.zoom,
+            size,
+            colors,
+            rows: rows.len(),
+        };
+        if self.scene.as_ref().is_none_or(|(k, _)| *k != key) {
+            let scene = layout(self, columns, rows, size, colors[0], colors[1], colors[2]);
+            self.scene = Some((key, scene));
+        }
+        static EMPTY: Scene = Scene {
+            size: Vec2::ZERO,
+            shapes: Vec::new(),
+        };
+        self.scene.as_ref().map_or(&EMPTY, |(_, scene)| scene)
     }
 
     pub fn directive(&self, columns: &[ResultColumn]) -> ChartDirective {
@@ -644,8 +707,33 @@ pub enum ChartEvent {
     SaveToScript(String),
 }
 
+/// Draws the chart over rows projected by `project`, called again only when `version` changes,
+/// so a large result is not copied on every frame.
+pub fn show_projected(
+    ui: &mut Ui,
+    state: &mut ChartState,
+    version: u64,
+    project: impl FnOnce() -> (Vec<ResultColumn>, Vec<Vec<Value>>),
+) -> Option<ChartEvent> {
+    let data = match state.data.take() {
+        Some(data) if data.version == version => data,
+        _ => {
+            let (columns, rows) = project();
+            state.invalidate();
+            ChartData {
+                version,
+                columns,
+                rows,
+            }
+        }
+    };
+    let event = show(ui, state, &data.columns, &data.rows);
+    state.data = Some(data);
+    event
+}
+
 /// Draws the chart view: its bar of choices and the chart.
-pub fn show(
+fn show(
     ui: &mut Ui,
     state: &mut ChartState,
     columns: &[ResultColumn],
@@ -742,16 +830,13 @@ pub fn show(
     state.last_rect = Some(rect);
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, p.surface);
-    let scene = layout(
-        state,
+    let scene = state.scene(
         columns,
         rows,
         rect.size(),
-        p.foreground,
-        p.muted,
-        p.border,
+        [p.foreground, p.muted, p.border],
     );
-    paint(&painter, rect.min, &scene);
+    paint(&painter, rect.min, scene);
 
     // Zoom with the wheel around the pointer, pan by dragging, reset with a double-click.
     if response.hovered() {
@@ -780,18 +865,33 @@ pub fn show(
         state.zoom = (0.0, 1.0);
     }
 
-    // SVG: written straight from the scene.
+    // SVG: written straight from the scene, on a background thread.
     if let Some(dialog) = &state.pending_svg
         && let Some(answer) = dialog.poll()
     {
         state.pending_svg = None;
-        if let Some(path) = answer {
-            let svg = to_svg(&scene, p.surface);
-            state.message = Some(match std::fs::write(&path, svg) {
-                Ok(()) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
-                Err(e) => e.to_string(),
+        if let Some(path) = answer
+            && let Some((_, scene)) = &state.scene
+        {
+            let svg = to_svg(scene, p.surface);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let written = gogosql_persistence::write_atomic(&path, svg.as_bytes())
+                    .map(|()| path)
+                    .map_err(super::file_io::io_error_text);
+                let _ = tx.send(written);
+                ctx.request_repaint();
             });
+            state.svg_write = Some(rx);
         }
+    }
+    if let Some(written) = state.svg_write.as_ref().and_then(|rx| rx.try_recv().ok()) {
+        state.svg_write = None;
+        state.message = Some(match written {
+            Ok(path) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
+            Err(e) => e,
+        });
     }
     // PNG: a screenshot of the window, cut to the chart.
     if let Some(dialog) = &state.pending_png
@@ -810,14 +910,16 @@ pub fn show(
                     .iter()
                     .flat_map(|c| c.to_srgba_unmultiplied())
                     .collect();
-                let saved = image::RgbaImage::from_raw(w as u32, h as u32, bytes)
-                    .ok_or_else(|| "image".to_string())
-                    .and_then(|img| img.save(&path).map_err(|e| e.to_string()));
-                *outcome.lock() = Some(match saved {
-                    Ok(()) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
-                    Err(e) => e,
+                // Encoded and written off the interface thread.
+                std::thread::spawn(move || {
+                    let saved = super::file_io::encode_png(w as u32, h as u32, bytes)
+                        .and_then(|png| Ok(gogosql_persistence::write_atomic(&path, &png)?));
+                    *outcome.lock() = Some(match saved {
+                        Ok(()) => crate::i18n::tf("Chart_Saved", &[&path.display()]),
+                        Err(e) => super::file_io::error_text(&e),
+                    });
+                    ctx.request_repaint();
                 });
-                ctx.request_repaint();
             });
         }
     }

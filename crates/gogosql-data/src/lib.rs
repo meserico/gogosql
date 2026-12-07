@@ -5,11 +5,13 @@
 //! information-schema, scripting and plan helpers engines reuse.
 
 pub mod admin;
+pub mod cancel;
 pub mod completion;
 pub mod connection_setup;
 pub mod debugger;
 pub mod diagnostics;
 pub mod driver;
+pub mod errors;
 pub mod identity;
 pub mod information_schema;
 pub mod jobs;

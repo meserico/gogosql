@@ -63,6 +63,8 @@ Every main command can be rebound, starting from a preset.
   - Each command shows its key; click it and **Press keys…** to record a new one, or **Reset**
     to go back to the default. A command can be left **(none)**.
   - Menus show the keys in force.
+  - When one shortcut contains another (Ctrl+Alt+L and Ctrl+L), the one with more modifiers
+    wins: Ctrl+Alt+L locks, it never runs Explain.
 - **Notes:** on macOS Ctrl is Cmd and Alt is Option.
 
 ## Export and import of settings
@@ -94,7 +96,12 @@ reach.
 
 - **Where:** Preferences > Privacy and security; Tools > Lock now (Ctrl+Alt+L) once a PIN is set.
 - **How:**
-  - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted hash.
+  - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash and checked in constant time. It is a
+    convenience lock for an unattended window, not protection of the data: a short PIN read from
+    a copied settings file can be found by trying them all.
   - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed.
   - **Disconnect after idle** (minutes, 0 = never) closes idle connections; their tabs stay open
-    and reconnect on use.
+    and reconnect on use. A connection still running something (a query, a script, an export)
+    or holding an open transaction is left open.
+  - While the window is locked, notifications wait behind the cover and appear once it is
+    unlocked.

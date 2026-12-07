@@ -4,6 +4,7 @@
 //! kept in memory once read, so a search never touches the disk, and written as one JSON file
 //! (`query-history.json`) beside the other stores, capped at [`QueryHistoryStore::CAPACITY`].
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -54,7 +55,7 @@ pub struct QueryHistoryStore {
     path: PathBuf,
     capacity: usize,
     /// Newest first; `None` until first read.
-    cache: Mutex<Option<Vec<QueryHistoryEntry>>>,
+    cache: Mutex<Option<VecDeque<QueryHistoryEntry>>>,
     /// When the file was last written, and whether the cache holds runs not yet on disk.
     flush_state: Mutex<FlushState>,
 }
@@ -70,22 +71,28 @@ struct FlushState {
 /// the next add after the interval, by [`QueryHistoryStore::flush`], and when the store is dropped.
 const FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Hides the passwords a statement carries (`PASSWORD 'x'`, `IDENTIFIED BY x`, `PWD = 'x'`,
-/// `password = "x"`) before it is stored: the history file is plain text.
+/// Hides the passwords a statement carries (`PASSWORD 'x'`, `PASSWORD = N'x'`,
+/// `IDENTIFIED BY x`, `PWD = 'x'`, `password = "x"`, and `Pwd=x` inside a connection string
+/// written as a literal) before it is stored: the history file is plain text.
 pub fn mask_secrets(sql: &str) -> String {
     static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
-            r#"(?i)(\b(?:PASSWORD|PASSWD|PWD|SECRET|IDENTIFIED\s+(?:BY|WITH\s+\w+\s+(?:BY|AS)))\s*(?:=\s*|\s+)?)('(?:[^']|'')*'|"(?:[^"]|"")*"|[^\s;,)'"]+)"#,
+            r#"(?i)(\b(?:PASSWORD|PASSWD|PWD|SECRET|IDENTIFIED\s+(?:BY|WITH\s+\w+\s+(?:BY|AS)))\s*(?:=\s*|\s+)?)((?:N|E|_\w+\s*)?'(?:[^']|'')*'|"(?:[^"]|"")*"|\{[^}]*\}|[^\s;,)'"]+)"#,
         )
         .expect("the secret pattern is valid")
     });
     SECRET
         .replace_all(sql, |c: &regex::Captures<'_>| {
             let value = &c[2];
-            // Only Oracle's IDENTIFIED BY takes a bare password; a bare word after PASSWORD is a
-            // column name or a keyword (PASSWORD NULL, SELECT password FROM ...).
-            let bare = !value.starts_with(['\'', '"']);
+            // A literal (with or without an `N`/`E`/`_charset` prefix) or a braced connection
+            // string value is always a secret. A bare value is one inside a string literal (a
+            // connection string: `'…;Pwd=x;…'`) and after Oracle's IDENTIFIED BY; elsewhere a
+            // bare word after PASSWORD is a column name or a keyword (PASSWORD NULL, SELECT
+            // password FROM ...).
+            let bare = !value.ends_with(['\'', '"', '}']);
+            let start = c.get(0).map_or(0, |m| m.start());
             if bare
+                && !inside_literal(sql, start)
                 && (!c[1].to_ascii_uppercase().starts_with("IDENTIFIED")
                     || is_password_keyword(value))
             {
@@ -94,6 +101,12 @@ pub fn mask_secrets(sql: &str) -> String {
             format!("{}'***'", &c[1])
         })
         .into_owned()
+}
+
+/// Whether byte `at` of `sql` falls inside a single-quoted literal (a doubled `''` keeps the
+/// count even, so it reads right).
+fn inside_literal(sql: &str, at: usize) -> bool {
+    sql.as_bytes()[..at].iter().filter(|&&b| b == b'\'').count() % 2 == 1
 }
 
 /// Whether a statement carries a password: such statements are left out
@@ -142,7 +155,7 @@ impl QueryHistoryStore {
 
     /// Every entry, newest first.
     pub fn load(&self) -> GgsResult<Vec<QueryHistoryEntry>> {
-        self.with_entries(|entries| Ok(entries.clone()))
+        self.with_entries(|entries| Ok(entries.iter().cloned().collect()))
     }
 
     /// Records a run at the top; the oldest entries fall off past the capacity. Passwords in
@@ -153,8 +166,8 @@ impl QueryHistoryStore {
             entry.error = Some(mask_secrets(&error));
         }
         self.change(false, |entries| {
-            entries.insert(0, entry);
-            entries.truncate(self.capacity);
+            entries.truncate(self.capacity.saturating_sub(1));
+            entries.push_front(entry);
             true
         })
     }
@@ -189,39 +202,48 @@ impl QueryHistoryStore {
         Ok(())
     }
 
-    /// Applies `edit` to a copy; the cache takes the copy only once it is on disk (or, for a
-    /// deferred write, once it is due to be written), so a failed write never leaves the cache
-    /// claiming what the file does not hold.
+    /// Applies `edit` and writes the file when it is due. An `immediate` change (a delete, a
+    /// clear: rare user actions) edits a copy that the cache takes only once it is on disk, so a
+    /// failed write leaves the list as the file holds it. A recorded run edits the list in place:
+    /// copying up to [`QueryHistoryStore::CAPACITY`] entries for every statement of a script was
+    /// the cost; if its write fails the run stays pending and the next write retries it.
     fn change(
         &self,
         immediate: bool,
-        edit: impl FnOnce(&mut Vec<QueryHistoryEntry>) -> bool,
+        edit: impl FnOnce(&mut VecDeque<QueryHistoryEntry>) -> bool,
     ) -> GgsResult<()> {
         self.with_entries(|entries| {
-            let mut edited = entries.clone();
-            if !edit(&mut edited) {
-                return Ok(());
-            }
             let mut state = self.flush_state.lock();
-            let due = immediate
-                || state
-                    .last_write
-                    .is_none_or(|t| t.elapsed() >= FLUSH_INTERVAL);
-            if due {
+            if immediate {
+                let mut edited = entries.clone();
+                if !edit(&mut edited) {
+                    return Ok(());
+                }
                 self.write_file(&edited)?;
+                *entries = edited;
                 state.last_write = Some(Instant::now());
                 state.dirty = false;
-            } else {
-                state.dirty = true;
+                return Ok(());
             }
-            *entries = edited;
+            if !edit(entries) {
+                return Ok(());
+            }
+            state.dirty = true;
+            if state
+                .last_write
+                .is_none_or(|t| t.elapsed() >= FLUSH_INTERVAL)
+            {
+                self.write_file(entries)?;
+                state.last_write = Some(Instant::now());
+                state.dirty = false;
+            }
             Ok(())
         })
     }
 
     /// Entries whose statement, connection name or error contains `text`, ignoring case; every
-    /// entry for an empty search. Newest first.
-    pub fn search(&self, text: &str) -> GgsResult<Vec<QueryHistoryEntry>> {
+    /// entry for an empty search. Newest first, at most `limit` (only those are cloned).
+    pub fn search(&self, text: &str, limit: usize) -> GgsResult<Vec<QueryHistoryEntry>> {
         let needle = text.trim().to_lowercase();
         self.with_entries(|entries| {
             Ok(entries
@@ -235,6 +257,7 @@ impl QueryHistoryStore {
                             .as_deref()
                             .is_some_and(|e| e.to_lowercase().contains(&needle))
                 })
+                .take(limit)
                 .cloned()
                 .collect())
         })
@@ -242,7 +265,7 @@ impl QueryHistoryStore {
 
     fn with_entries<R>(
         &self,
-        f: impl FnOnce(&mut Vec<QueryHistoryEntry>) -> GgsResult<R>,
+        f: impl FnOnce(&mut VecDeque<QueryHistoryEntry>) -> GgsResult<R>,
     ) -> GgsResult<R> {
         let mut cache = self.cache.lock();
         if cache.is_none() {
@@ -254,23 +277,25 @@ impl QueryHistoryStore {
         }
     }
 
-    fn read_file(&self) -> GgsResult<Vec<QueryHistoryEntry>> {
+    fn read_file(&self) -> GgsResult<VecDeque<QueryHistoryEntry>> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(VecDeque::new());
+            }
             Err(error) => return Err(error.into()),
         };
-        match serde_json::from_slice::<Option<Vec<QueryHistoryEntry>>>(strip_bom(&bytes)) {
+        match serde_json::from_slice::<Option<VecDeque<QueryHistoryEntry>>>(strip_bom(&bytes)) {
             Ok(entries) => Ok(entries.unwrap_or_default()),
             Err(error) => {
                 tracing::error!(target: "gogosql_persistence", "The query history in {} could not be read: {error}", self.path.display());
                 set_aside(&self.path);
-                Ok(Vec::new())
+                Ok(VecDeque::new())
             }
         }
     }
 
-    fn write_file(&self, entries: &[QueryHistoryEntry]) -> GgsResult<()> {
+    fn write_file(&self, entries: &VecDeque<QueryHistoryEntry>) -> GgsResult<()> {
         let value = serde_json::to_value(entries).map_err(|e| GgsError::other(e.to_string()))?;
         write_atomic(&self.path, &to_pretty_bytes(&value))?;
         Ok(())
@@ -341,10 +366,11 @@ mod tests {
         };
         store.add(entry("SELECT * FROM orders")).unwrap();
         store.add(failed.clone()).unwrap();
-        assert_eq!(store.search("ORDERS").unwrap().len(), 1);
-        assert_eq!(store.search("does not exist").unwrap()[0].id, failed.id);
-        assert_eq!(store.search("shop").unwrap().len(), 2);
-        assert_eq!(store.search("  ").unwrap().len(), 2);
+        assert_eq!(store.search("ORDERS", 10).unwrap().len(), 1);
+        assert_eq!(store.search("does not exist", 10).unwrap()[0].id, failed.id);
+        assert_eq!(store.search("shop", 10).unwrap().len(), 2);
+        assert_eq!(store.search("  ", 10).unwrap().len(), 2);
+        assert_eq!(store.search("", 1).unwrap().len(), 1);
         store.delete(failed.id).unwrap();
         assert_eq!(store.load().unwrap().len(), 1);
         store.clear().unwrap();
@@ -374,6 +400,33 @@ mod tests {
             "ALTER ROLE r PASSWORD NULL"
         );
         assert_eq!(mask_secrets("SELECT 1"), "SELECT 1");
+        assert_eq!(
+            mask_secrets("CREATE MASTER KEY ENCRYPTION BY PASSWORD = N'S3cret!'"),
+            "CREATE MASTER KEY ENCRYPTION BY PASSWORD = '***'"
+        );
+        assert_eq!(
+            mask_secrets(
+                "CREATE DATABASE SCOPED CREDENTIAL c WITH IDENTITY = 'u', SECRET = N'S3cret!'"
+            ),
+            "CREATE DATABASE SCOPED CREDENTIAL c WITH IDENTITY = 'u', SECRET = '***'"
+        );
+        assert_eq!(
+            mask_secrets("ALTER ROLE r PASSWORD E'pw'"),
+            "ALTER ROLE r PASSWORD '***'"
+        );
+        assert_eq!(
+            mask_secrets("SET PASSWORD = _utf8mb4'pw'"),
+            "SET PASSWORD = '***'"
+        );
+        let masked = mask_secrets(
+            "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=s;Uid=u;Pwd=secret;', 'SELECT 1')",
+        );
+        assert!(!masked.contains("secret"), "{masked}");
+        let masked = mask_secrets("SELECT * FROM OPENDATASOURCE('x', 'Password={a;b};')");
+        assert!(!masked.contains("a;b"), "{masked}");
+        assert!(carries_secret(
+            "CREATE MASTER KEY ENCRYPTION BY PASSWORD = N'S3cret!'"
+        ));
         assert_eq!(
             mask_secrets("SELECT pwd AS p, password FROM t"),
             "SELECT pwd AS p, password FROM t"

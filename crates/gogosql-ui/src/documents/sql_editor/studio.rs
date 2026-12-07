@@ -931,10 +931,10 @@ impl SqlEditorDocument {
         ));
     }
 
-    /// Writes `-- chart: …` on the line above the statement at `offset`.
-    pub(super) fn save_chart(&mut self, offset: usize, directive: &str) {
+    /// Writes `-- chart: …` on the line above the statement that ran at `offset`.
+    pub(super) fn save_chart(&mut self, offset: usize, statement: &str, directive: &str) {
         let text = self.editor.text().to_string();
-        let offset = offset.min(text.len());
+        let offset = locate_statement(&text, offset, statement);
         let line_start = text[..offset].rfind('\n').map(|i| i + 1).unwrap_or(0);
         // A chart comment already right above is replaced.
         let prev_start = text[..line_start.saturating_sub(1)]
@@ -1768,4 +1768,34 @@ pub fn apply_with_expressions(
             statements: ran,
         })
     })
+}
+
+/// Where a statement that ran at `offset` is now: there still when the text there is the
+/// statement, otherwise its occurrence nearest to `offset` (the script was edited since), and
+/// as a last resort `offset` moved back to a character boundary.
+pub(super) fn locate_statement(text: &str, offset: usize, statement: &str) -> usize {
+    let offset = text.floor_char_boundary(offset.min(text.len()));
+    let statement = statement.trim();
+    if statement.is_empty() || text[offset..].trim_start().starts_with(statement) {
+        return offset;
+    }
+    text.match_indices(statement)
+        .map(|(i, _)| i)
+        .min_by_key(|i| i.abs_diff(offset))
+        .unwrap_or(offset)
+}
+
+#[cfg(test)]
+mod locate_tests {
+    use super::locate_statement;
+
+    #[test]
+    fn finds_the_statement_after_edits_and_never_splits_a_character() {
+        let text = "SELECT 1;\nSELECT 2;\n";
+        assert_eq!(locate_statement(text, 10, "SELECT 2"), 10);
+        let edited = "-- è\nSELECT 1;\nSELECT 2;\n";
+        assert_eq!(locate_statement(edited, 10, "SELECT 2"), 16);
+        // Unknown text: the offset is kept on a character boundary.
+        assert_eq!(locate_statement("aè", 2, "zzz"), 1);
+    }
 }

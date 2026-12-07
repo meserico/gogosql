@@ -94,6 +94,9 @@ pub struct ResultGrid {
     pub(crate) editing: Option<(usize, usize, String, bool)>,
     pub(crate) widths: Vec<f32>,
     pub(crate) table_generation: u32,
+    /// Bumped each time the view is rebuilt, so caches over the visible rows (the chart) know
+    /// when to refresh.
+    pub(crate) view_generation: u64,
     /// "N changes applied", shown until the next edit.
     pub applied_text: Option<String>,
     /// The apply is running; the grid stays read-only meanwhile.
@@ -138,6 +141,7 @@ impl ResultGrid {
             selection: None,
             editing: None,
             table_generation: 0,
+            view_generation: 0,
             applied_text: None,
             applying: false,
             other_pages_pending: 0,
@@ -601,11 +605,12 @@ impl ResultGrid {
             self.search_text = vec![None; originals];
         }
         let mut view: Vec<usize> = Vec::with_capacity(self.total_rows());
+        let column_filter = self.tools.filter.compile();
         for row in 0..self.total_rows() {
             // A row being changed always stays visible: hiding it because the edit no longer
             // matches the search would make the change look lost. Clean rows hold their original
             // values, so their cached text is always current.
-            if !self.is_dirty(row) && !self.passes_filter(row) {
+            if !self.is_dirty(row) && !self.passes_filter(row, &column_filter) {
                 continue;
             }
             let keep = needle.is_empty() || self.is_dirty(row) || {
@@ -625,6 +630,7 @@ impl ResultGrid {
             });
         }
         self.view = view;
+        self.view_generation = self.view_generation.wrapping_add(1);
     }
 
     fn measure_widths(&self) -> Vec<f32> {
@@ -685,6 +691,7 @@ impl ResultGrid {
             let context = gogosql_transfer::TransferContext {
                 dialect: None,
                 source_name: (!table.is_empty()).then(|| table.clone()),
+                ..Default::default()
             };
             if let Ok(text) = gogosql_transfer::copy_rows_as(
                 format.transfer_id(),

@@ -561,23 +561,25 @@ impl Document for DataEditorDocument {
                 reload = Some(self.page + 1);
             }
             widgets::toolbar_separator(ui);
-            // The grid's column filter becomes the WHERE clause (read again on the server).
-            let grid_where = self.grid.as_ref().and_then(|g| {
-                g.tools.filter.is_active().then(|| {
-                    g.tools
-                        .filter
-                        .where_sql(&g.result.columns, Some(self.session.dialect().as_ref()))
-                })
-            });
-            if let Some(clause) = grid_where
+            // The grid's column filter becomes the WHERE clause (read again on the server),
+            // written only when the button is clicked.
+            let filtered = self
+                .grid
+                .as_ref()
+                .is_some_and(|g| g.tools.filter.is_active());
+            if filtered
                 && ui
                     .add(IconButton::new(
                         icons::FILTER,
                         t("DataEditor_UseGridFilter"),
                     ))
                     .clicked()
+                && let Some(g) = &self.grid
             {
-                self.filter = clause;
+                self.filter = g
+                    .tools
+                    .filter
+                    .where_sql(&g.result.columns, Some(self.session.dialect().as_ref()));
                 if let Some(g) = &mut self.grid {
                     g.tools.filter.conditions.clear();
                 }

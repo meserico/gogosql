@@ -4,8 +4,11 @@
 use egui::viewport::ResizeDirection;
 use egui::{CursorIcon, Id, Rect, Sense, Ui, Vec2, ViewportCommand};
 
+/// How far into the window an edge handle reaches.
 const EDGE: f32 = 5.0;
-const CORNER: f32 = 12.0;
+/// The side of a corner handle, and where the edge handles start: one size, so the corners and
+/// edges meet with no dead strip between them.
+const CORNER: f32 = 10.0;
 
 /// Places the resize handles along the edges of `rect` (the whole window).
 pub fn handles(ui: &mut Ui, rect: Rect) {
@@ -13,7 +16,8 @@ pub fn handles(ui: &mut Ui, rect: Rect) {
     if maximized {
         return;
     }
-    let zones: [(ResizeDirection, Rect, CursorIcon); 8] = [
+    let corner = Vec2::splat(CORNER);
+    let zones: [(ResizeDirection, Rect, CursorIcon, &str); 8] = [
         (
             ResizeDirection::North,
             Rect::from_min_max(
@@ -21,6 +25,7 @@ pub fn handles(ui: &mut Ui, rect: Rect) {
                 rect.right_top() + Vec2::new(-CORNER, EDGE),
             ),
             CursorIcon::ResizeNorth,
+            "Window_ResizeNorth",
         ),
         (
             ResizeDirection::South,
@@ -29,6 +34,7 @@ pub fn handles(ui: &mut Ui, rect: Rect) {
                 rect.right_bottom() - Vec2::new(CORNER, 0.0),
             ),
             CursorIcon::ResizeSouth,
+            "Window_ResizeSouth",
         ),
         (
             ResizeDirection::West,
@@ -37,6 +43,7 @@ pub fn handles(ui: &mut Ui, rect: Rect) {
                 rect.left_bottom() + Vec2::new(EDGE, -CORNER),
             ),
             CursorIcon::ResizeWest,
+            "Window_ResizeWest",
         ),
         (
             ResizeDirection::East,
@@ -45,43 +52,42 @@ pub fn handles(ui: &mut Ui, rect: Rect) {
                 rect.right_bottom() - Vec2::new(0.0, CORNER),
             ),
             CursorIcon::ResizeEast,
+            "Window_ResizeEast",
         ),
         (
             ResizeDirection::NorthWest,
-            Rect::from_min_size(rect.left_top(), Vec2::splat(CORNER.min(EDGE * 2.0))),
+            Rect::from_min_size(rect.left_top(), corner),
             CursorIcon::ResizeNorthWest,
+            "Window_ResizeNorthWest",
         ),
         (
             ResizeDirection::NorthEast,
-            Rect::from_min_size(
-                rect.right_top() - Vec2::new(CORNER.min(EDGE * 2.0), 0.0),
-                Vec2::splat(CORNER.min(EDGE * 2.0)),
-            ),
+            Rect::from_min_size(rect.right_top() - Vec2::new(CORNER, 0.0), corner),
             CursorIcon::ResizeNorthEast,
+            "Window_ResizeNorthEast",
         ),
         (
             ResizeDirection::SouthWest,
-            Rect::from_min_size(
-                rect.left_bottom() - Vec2::new(0.0, CORNER.min(EDGE * 2.0)),
-                Vec2::splat(CORNER.min(EDGE * 2.0)),
-            ),
+            Rect::from_min_size(rect.left_bottom() - Vec2::new(0.0, CORNER), corner),
             CursorIcon::ResizeSouthWest,
+            "Window_ResizeSouthWest",
         ),
         (
             ResizeDirection::SouthEast,
-            Rect::from_min_size(
-                rect.right_bottom() - Vec2::splat(CORNER.min(EDGE * 2.0)),
-                Vec2::splat(CORNER.min(EDGE * 2.0)),
-            ),
+            Rect::from_min_size(rect.right_bottom() - corner, corner),
             CursorIcon::ResizeSouthEast,
+            "Window_ResizeSouthEast",
         ),
     ];
-    for (direction, zone, cursor) in zones {
+    for (direction, zone, cursor, label) in zones {
         let response = ui.interact(
             zone,
             Id::unique(("window_resize", direction as u8)),
             Sense::drag(),
         );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Splitter, true, crate::i18n::t(label))
+        });
         if response.hovered() || response.dragged() {
             ui.ctx().set_cursor_icon(cursor);
         }

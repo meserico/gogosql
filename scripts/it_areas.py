@@ -17,6 +17,7 @@ import subprocess
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+ROOT = Path(__file__).resolve().parent.parent
 ENGINES = ["postgres", "mssql", "mysql", "oracle", "odbc"]
 
 # Area -> the test names it owns (fnmatch patterns, matched against the test function's name).
@@ -30,9 +31,34 @@ AREAS: Dict[str, List[str]] = {
     "transfer": ["export_import_*", "transfer_*"],
     "debugger": ["*debugger*", "routine_keys_*"],
     "mcp": ["mcp_*"],
-    "schema_compare": ["*_compare_*"],
+    "schema_compare": ["*_schema_compare_*"],
+    "data_compare": ["*_data_compare_*"],
+    "plan": ["explain_*"],
 }
 EVERY_AREA = sorted(AREAS)
+
+# Live test files of crates/gogosql-it shared by several engines (beside the one file per engine):
+# file stem -> engine -> the prefix of that engine's tests in it.
+SHARED_TEST_FILES: Dict[str, Dict[str, str]] = {
+    "prerequisites": {"postgres": "prerequisite_postgresql_", "oracle": "prerequisite_oracle_"},
+}
+
+# Live test files of crates/gogosql-ui/tests (the interface's own code run against a server): file
+# stem -> the area of its tests. Each test's name starts with its engine (see UI_ENGINE_PREFIX);
+# a test named after an engine without a server (SQLite, DuckDB) is a plain test instead.
+UI_TEST_FILES: Dict[str, str] = {
+    "it_schema_compare": "schema_compare",
+    "it_data_compare": "data_compare",
+}
+
+# The prefix of an engine's tests in the UI_TEST_FILES.
+UI_ENGINE_PREFIX = {
+    "postgres": "postgres_",
+    "mssql": "sqlserver_",
+    "mysql": "mysql_",
+    "oracle": "oracle_",
+    "odbc": "odbc_",
+}
 
 # Folder of each engine's provider and the engine it is.
 PROVIDER_ENGINE = {
@@ -60,6 +86,7 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-data/src/session.rs", ["connect", "cursor", "data_edit", "mcp"]),
     ("crates/gogosql-data/src/session/*", ["connect", "cursor", "data_edit", "mcp"]),
     ("crates/gogosql-data/src/driver.rs", ["*"]),
+    ("crates/gogosql-data/src/cancel.rs", ["connect", "cursor"]),
     ("crates/gogosql-data/src/provider.rs", ["*"]),
     ("crates/gogosql-data/src/registry.rs", ["*"]),
     ("crates/gogosql-data/src/lib.rs", ["*"]),
@@ -77,6 +104,8 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-data/src/debugger/*", ["debugger"]),
     ("crates/gogosql-data/src/mcp_exec.rs", ["mcp"]),
     ("crates/gogosql-data/src/diagnostics.rs", ["connect"]),
+    ("crates/gogosql-data/src/errors.rs", ["connect", "data_edit", "mcp", "plan"]),
+    ("crates/gogosql-data/src/plan.rs", ["plan"]),
     ("crates/gogosql-data/Cargo.toml", ["*"]),
     # SQL without a server.
     ("crates/gogosql-sql/src/dialect.rs", ["*"]),
@@ -100,10 +129,13 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/vendor/tiberius/*", ["*"]),
     # Interface code that runs against a server.
     ("crates/gogosql-ui/src/admin/schema_compare.rs", ["schema_compare"]),
+    ("crates/gogosql-ui/src/admin/data_compare.rs", ["data_compare"]),
+    ("crates/gogosql-ui/src/admin/data_compare/*", ["data_compare"]),
     ("crates/gogosql-ui/src/admin/*", ["admin"]),
     ("crates/gogosql-ui/src/workspace/mcp_tools.rs", ["mcp"]),
     ("crates/gogosql-ui/src/workspace/mcp_tools/*", ["mcp"]),
     ("crates/gogosql-ui/tests/it_schema_compare.rs", ["schema_compare"]),
+    ("crates/gogosql-ui/tests/it_data_compare.rs", ["data_compare"]),
 ]
 
 # Inside a provider folder: file name -> areas ("*": everything of that engine).
@@ -111,7 +143,7 @@ PROVIDER_FILES: Dict[str, List[str]] = {
     "catalog.rs": ["metadata", "schema_compare", "admin"],
     "ddl.rs": ["ddl", "schema_compare", "transfer"],
     "scripter.rs": ["admin", "schema_compare"],
-    "plan.rs": [],
+    "plan.rs": ["plan"],
     "listener.rs": [],
     "errors.rs": ["connect"],
     "params.rs": ["connect"],
@@ -151,6 +183,13 @@ def classify(path: str, selection: Selection) -> None:
     if match and match.group(1) in ENGINES:
         _add(selection, [match.group(1)], ["*"])
         return
+    # A shared test file: the areas of its tests, for the engines it has tests for.
+    if match and match.group(1) in SHARED_TEST_FILES:
+        source = ROOT / path
+        names = test_names(source) if source.is_file() else []
+        areas = {area_of(n) for n in names} - {None} or set(EVERY_AREA)
+        _add(selection, SHARED_TEST_FILES[match.group(1)], areas)
+        return
     for pattern, areas in RULES:
         if fnmatch.fnmatch(path, pattern):
             # A rule on a file named after one engine touches only that engine.
@@ -184,6 +223,24 @@ def test_names(test_file: Path) -> List[str]:
     """The `#[ignore]`d (live) tests of a test file, in order."""
     text = test_file.read_text(encoding="utf-8")
     return re.findall(r"#\[ignore[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*(?:async\s+)?fn\s+(\w+)", text)
+
+
+def ui_test_file(stem: str) -> Path:
+    return ROOT / "crates" / "gogosql-ui" / "tests" / f"{stem}.rs"
+
+
+def ui_tests(engine: str, areas: Optional[Set[str]]) -> Dict[str, List[str]]:
+    """The live tests of crates/gogosql-ui to run for `engine`, by test target (the file stem):
+    those named after the engine, in the files of `areas` (every file when None)."""
+    prefix = UI_ENGINE_PREFIX[engine]
+    found: Dict[str, List[str]] = {}
+    for stem, area in UI_TEST_FILES.items():
+        if areas is not None and area not in areas:
+            continue
+        names = [n for n in test_names(ui_test_file(stem)) if n.startswith(prefix)]
+        if names:
+            found[stem] = names
+    return found
 
 
 def area_of(test: str) -> Optional[str]:

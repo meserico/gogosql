@@ -25,7 +25,8 @@ Looks for a text in every text-like column of many tables at once.
   **Match case**, then **Search**. The search runs as a cancellable task; each table with
   matches shows how many rows match, and opening it shows the table filtered to those rows.
 - **Notes:** needs an open connection; it runs one `LIKE` query per table, so large databases
-  take time.
+  take time. The text is matched literally: `%`, `_` and quotes in it are escaped for the
+  engine, never read as wildcards or SQL.
 
 ## Search in definitions
 
@@ -59,6 +60,7 @@ Keeps database objects and lines of `.sql` scripts for quick return.
   | Go to tab 1…9 | Alt+1 … Alt+9 |
   | Next panel (View menu) | Ctrl+F7 |
 - **Notes:** the last 30 closed tabs are kept, with their state, and reopen in reverse order.
+  Go to tab 1…9 can be rebound in Preferences > Keyboard like every other shortcut.
 
 ## Local history
 

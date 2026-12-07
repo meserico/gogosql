@@ -201,8 +201,16 @@ pub trait DdlGenerator: Send + Sync {
         None
     }
 
+    /// Whether the change from `original` to `modified` needs the table rebuilt (see
+    /// [`DdlGenerator::rebuild_table`]) instead of ALTER statements: by default, a CHECK or
+    /// UNIQUE change on an engine without [`DdlGenerator::supports_constraint_changes`].
+    fn needs_rebuild(&self, original: &TableDefinition, modified: &TableDefinition) -> bool {
+        !self.supports_constraint_changes() && constraints_differ(original, modified)
+    }
+
     /// The script rebuilding a table to change what ALTER TABLE cannot (CHECK and UNIQUE
-    /// constraints on SQLite and DuckDB); `None` when the engine does not rebuild.
+    /// constraints on SQLite and DuckDB, column and foreign-key changes on SQLite); `None` when
+    /// the engine does not rebuild.
     fn rebuild_table(
         &self,
         dialect: &dyn Dialect,
@@ -607,6 +615,36 @@ pub fn indexes_match(left: &IndexDefinition, right: &IndexDefinition) -> bool {
         })
 }
 
+/// For each designed column, the existing column it was loaded from (`None`: a new column).
+/// A column that carries no original name is matched by its own name, unless another column
+/// already claims that one: renaming "a" to "b" and adding a new "a" must not turn the new
+/// column into the old. The one place that pairs columns, for ALTER and for a rebuild alike.
+pub fn column_sources<'a>(
+    original: &'a TableDefinition,
+    modified: &TableDefinition,
+) -> Vec<Option<&'a ColumnDefinition>> {
+    let claimed: std::collections::HashSet<String> = modified
+        .columns
+        .iter()
+        .filter_map(|c| c.original_name.as_ref().map(|n| n.to_lowercase()))
+        .collect();
+    modified
+        .columns
+        .iter()
+        .map(|c| {
+            let source = match &c.original_name {
+                Some(n) => n.as_str(),
+                None if claimed.contains(&c.name.to_lowercase()) => return None,
+                None => c.name.as_str(),
+            };
+            original
+                .columns
+                .iter()
+                .find(|o| o.name.eq_ignore_ascii_case(source))
+        })
+        .collect()
+}
+
 /// Whether two columns are the same in every way the generator cares about.
 pub fn columns_match(left: &ColumnDefinition, right: &ColumnDefinition) -> bool {
     left.type_name.eq_ignore_ascii_case(&right.type_name)
@@ -775,8 +813,7 @@ pub mod ansi {
         original: &TableDefinition,
         modified: &TableDefinition,
     ) -> DdlScript {
-        if !g.supports_constraint_changes()
-            && constraints_differ(original, modified)
+        if g.needs_rebuild(original, modified)
             && let Some(script) = g.rebuild_table(dialect, original, modified)
         {
             return script;
@@ -815,30 +852,12 @@ pub mod ansi {
             AlterPhase::BeforeColumns,
         );
 
-        let by_original_name: HashMap<String, &ColumnDefinition> = original
-            .columns
+        let sources = column_sources(original, modified);
+        let kept: HashSet<String> = sources
             .iter()
-            .map(|c| (c.name.to_lowercase(), c))
+            .flatten()
+            .map(|c| c.name.to_lowercase())
             .collect();
-
-        // Each designed column is matched to the column it was loaded from. A column that carries
-        // no original name is matched by its own name, unless another column already claims that
-        // one: renaming "a" to "b" and adding a new "a" must not turn the new column into the old.
-        let claimed: HashSet<String> = modified
-            .columns
-            .iter()
-            .filter_map(|c| c.original_name.as_ref().map(|n| n.to_lowercase()))
-            .collect();
-        let sources: Vec<Option<&str>> = modified
-            .columns
-            .iter()
-            .map(|c| match &c.original_name {
-                Some(n) => Some(n.as_str()),
-                None if claimed.contains(&c.name.to_lowercase()) => None,
-                None => Some(c.name.as_str()),
-            })
-            .collect();
-        let kept: HashSet<String> = sources.iter().flatten().map(|s| s.to_lowercase()).collect();
 
         for column in original
             .columns
@@ -848,9 +867,8 @@ pub mod ansi {
             g.append_drop_column(dialect, &mut statements, &mut limitations, modified, column);
         }
 
-        for (column, source) in modified.columns.iter().zip(&sources) {
-            let before = source.and_then(|s| by_original_name.get(&s.to_lowercase()).copied());
-            let Some(before) = before else {
+        for (column, before) in modified.columns.iter().zip(&sources) {
+            let Some(before) = *before else {
                 g.append_add_column(dialect, &mut statements, &mut limitations, modified, column);
                 continue;
             };
@@ -1437,25 +1455,15 @@ pub mod ansi {
         let mut limitations = created.limitations;
         // Each column is copied from the one it was loaded from (renames included); a new
         // column gets its default.
-        let claimed: HashSet<String> = modified
-            .columns
-            .iter()
-            .filter_map(|c| c.original_name.as_ref().map(|n| n.to_lowercase()))
-            .collect();
         let mut targets = Vec::new();
         let mut sources = Vec::new();
-        for column in &modified.columns {
-            let source = match &column.original_name {
-                Some(n) => Some(n.as_str()),
-                None if claimed.contains(&column.name.to_lowercase()) => None,
-                None => Some(column.name.as_str()),
-            };
-            if let Some(before) = source.and_then(|s| {
-                original
-                    .columns
-                    .iter()
-                    .find(|c| c.name.eq_ignore_ascii_case(s))
-            }) && column.computed_expression.is_none()
+        for (column, before) in modified
+            .columns
+            .iter()
+            .zip(super::column_sources(original, modified))
+        {
+            if let Some(before) = before
+                && column.computed_expression.is_none()
             {
                 targets.push(dialect.quote_identifier(&column.name));
                 sources.push(dialect.quote_identifier(&before.name));

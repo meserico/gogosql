@@ -5,6 +5,7 @@
 //! engine to parse a statement that is, by definition, still unfinished.
 
 use crate::lex::prev_char;
+use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::{Token, TokenKind, tokenize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -208,7 +209,7 @@ fn read(words: &[Token<'_>], index: &mut usize) -> Option<CompletionSource> {
     }
     if let Some(t) = words.get(*index)
         && matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdentifier)
-        && !is_stop_word(unquote(t.text))
+        && !is_stop_word(&unquote(t.text))
     {
         alias = unquote(t.text).to_string();
         *index += 1;
@@ -223,17 +224,6 @@ fn read(words: &[Token<'_>], index: &mut usize) -> Option<CompletionSource> {
 
 fn is_stop_word(word: &str) -> bool {
     STOP_WORDS.iter().any(|w| w.eq_ignore_ascii_case(word))
-}
-
-fn unquote(name: &str) -> &str {
-    if name.len() >= 2 && matches!(name.as_bytes()[0], b'"' | b'`' | b'[') {
-        // The closing quote is ASCII, so the slice stays on a boundary; an unterminated quote
-        // loses its last character.
-        let end = name.len() - prev_char(name, name.len()).len_utf8();
-        &name[1..end.max(1)]
-    } else {
-        name
-    }
 }
 
 fn is_name_char(c: char) -> bool {

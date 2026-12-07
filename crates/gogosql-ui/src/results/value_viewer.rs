@@ -10,6 +10,27 @@ use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
 use gogosql_abstractions::Value;
 
+/// **State** (GoF): an image cell decodes on a background thread, then shows as a texture.
+enum ImageState {
+    Decoding(std::sync::mpsc::Receiver<Option<egui::ColorImage>>),
+    Ready(egui::TextureHandle),
+    /// Not decodable, or larger than the viewer's limits.
+    Failed,
+}
+
+impl ImageState {
+    /// Starts decoding when the bytes start like an image (only the header is read here).
+    fn start(bytes: &[u8]) -> Option<Self> {
+        image::guess_format(bytes).ok()?;
+        let bytes = bytes.to_vec();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(super::file_io::decode_image(&bytes));
+        });
+        Some(Self::Decoding(rx))
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Text,
@@ -32,8 +53,7 @@ pub struct ValueViewer {
     tree: Option<serde_json::Value>,
     tree_search: String,
     xml: Option<String>,
-    image: Option<egui::ColorImage>,
-    texture: Option<egui::TextureHandle>,
+    image: Option<ImageState>,
     geometry: Option<super::geometry::Geometry>,
 }
 
@@ -55,7 +75,7 @@ impl ValueViewer {
             _ => None,
         };
         let image = match &value {
-            Value::Bytes(b) => decode_image(b),
+            Value::Bytes(b) => ImageState::start(b),
             _ => None,
         };
         let geometry = super::geometry::decode(&value, &type_name);
@@ -82,7 +102,6 @@ impl ValueViewer {
             tree_search: String::new(),
             xml,
             image,
-            texture: None,
             geometry,
         }
     }
@@ -221,22 +240,53 @@ impl Overlay for ValueViewer {
         });
         ui.add_space(6.0);
         if self.mode == Mode::Image
-            && let Some(image) = &self.image
+            && let Some(image) = &mut self.image
         {
-            let texture = self.texture.get_or_insert_with(|| {
-                ui.ctx()
-                    .load_texture("value_viewer_image", image.clone(), Default::default())
-            });
-            let size = texture.resolution_vec2();
-            ui.label(
-                RichText::new(format!("{} × {}", size.x, size.y))
-                    .size(12.0)
-                    .color(p.muted),
-            );
-            egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
-                let scale = (680.0 / size.x).min(1.0);
-                ui.image((texture.id(), size * scale));
-            });
+            if let ImageState::Decoding(rx) = image {
+                match rx.try_recv() {
+                    Ok(Some(decoded)) => {
+                        *image = ImageState::Ready(ui.ctx().load_texture(
+                            "value_viewer_image",
+                            decoded,
+                            Default::default(),
+                        ));
+                    }
+                    Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        *image = ImageState::Failed;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(50));
+                    }
+                }
+            }
+            match image {
+                ImageState::Decoding(_) => {
+                    ui.spinner();
+                }
+                ImageState::Failed => {
+                    ui.label(
+                        RichText::new(tf(
+                            "Grid_ValueImageUnreadable",
+                            &[&super::file_io::MAX_IMAGE_SIDE],
+                        ))
+                        .size(12.0)
+                        .color(p.muted),
+                    );
+                }
+                ImageState::Ready(texture) => {
+                    let size = texture.resolution_vec2();
+                    ui.label(
+                        RichText::new(format!("{} × {}", size.x, size.y))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    egui::ScrollArea::both().max_height(420.0).show(ui, |ui| {
+                        let scale = (680.0 / size.x).min(1.0);
+                        ui.image((texture.id(), size * scale));
+                    });
+                }
+            }
         } else if self.mode == Mode::Geometry
             && let Some(geometry) = &self.geometry
         {
@@ -406,13 +456,6 @@ pub fn pretty_xml(text: &str) -> Option<String> {
         }
     }
     Some(out.trim_end().to_string())
-}
-
-/// An image the bytes hold (PNG, JPEG, GIF, WebP, BMP: the decoders the image crate is built with).
-fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
-    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    let size = [img.width() as usize, img.height() as usize];
-    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
 }
 
 pub use super::geometry::parse_wkt;

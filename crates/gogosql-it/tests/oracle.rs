@@ -94,6 +94,12 @@ fn node(s: &Session, name: &str) -> MetadataNode {
 
 #[test]
 #[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn explain_plan_within_stop() {
+    scenario_explain(&session(), "SELECT 1 FROM dual");
+}
+
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
 fn connect_and_query() {
     let s = session();
     let info = s.server_info().expect("server info");

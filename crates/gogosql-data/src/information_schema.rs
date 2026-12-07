@@ -486,7 +486,7 @@ fn load_sequences<H: InformationSchemaHooks + ?Sized>(
         .filter_map(|r| text(r, 0))
         .map(|name| {
             let mut n = MetadataNode::new(
-                format!("{}/{name}", parent.id),
+                MetadataNode::child_id(&parent.id, &name),
                 name.clone(),
                 MetadataNodeKind::Sequence,
             );
@@ -534,7 +534,11 @@ fn load_relations<H: InformationSchemaHooks + ?Sized>(
         .iter()
         .filter_map(|r| text(r, 0))
         .map(|name| {
-            let mut n = MetadataNode::new(format!("{}/{name}", parent.id), name.clone(), kind);
+            let mut n = MetadataNode::new(
+                MetadataNode::child_id(&parent.id, &name),
+                name.clone(),
+                kind,
+            );
             n.parent_id = Some(parent.id.clone());
             n.qualified_name = Some(hooks.qualify(dialect, &schema, &name));
             n.schema_name = Some(schema.clone());
@@ -566,7 +570,11 @@ fn load_routines<H: InformationSchemaHooks + ?Sized>(
             } else {
                 MetadataNodeKind::Function
             };
-            let mut n = MetadataNode::new(format!("{}/{name}", parent.id), name.clone(), kind);
+            let mut n = MetadataNode::new(
+                MetadataNode::child_id(&parent.id, &name),
+                name.clone(),
+                kind,
+            );
             n.parent_id = Some(parent.id.clone());
             n.qualified_name = Some(hooks.qualify(dialect, &schema, &name));
             n.schema_name = Some(schema.clone());
@@ -638,7 +646,7 @@ fn load_column_nodes<H: InformationSchemaHooks + ?Sized>(
         .into_iter()
         .map(|c| {
             let mut n = MetadataNode::new(
-                format!("{}/col:{}", parent.id, c.name),
+                MetadataNode::child_id(&parent.id, &format!("col:{}", c.name)),
                 c.name.clone(),
                 MetadataNodeKind::Column,
             );

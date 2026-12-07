@@ -4,6 +4,7 @@
 //! reinterpreted on the way.
 
 use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, ServerInfo, Value, ValueKind};
+use gogosql_data::cancel::{CancelWatch, timeout_error};
 use gogosql_data::{
     CancelHandle, ColumnOrigin, CommandOptions, DriverColumn, DriverConnection, DriverResult,
     Parameter, RowBatchSink,
@@ -14,8 +15,7 @@ use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Batch, Connection, ErrorCode, OpenFlags};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long a statement waits for a lock held by another connection, as Microsoft.Data.Sqlite's
@@ -713,56 +713,6 @@ impl DriverConnection for SqliteConnection {
             .query_row("SELECT 1", [], |_| Ok(()))
             .is_ok()
     }
-}
-
-/// Interrupts the running command when the token is cancelled or the timeout elapses, and stops
-/// watching as soon as the command is over.
-struct CancelWatch {
-    registration: u64,
-    stop: Option<mpsc::Sender<()>>,
-    timed_out: Arc<AtomicBool>,
-}
-
-impl CancelWatch {
-    fn start(
-        cancel: &CancellationToken,
-        timeout_seconds: u32,
-        interrupt: impl Fn() + Send + Sync + Clone + 'static,
-    ) -> Self {
-        let registration = cancel.on_cancel(interrupt.clone());
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let stop = (timeout_seconds > 0).then(|| {
-            let (tx, rx) = mpsc::channel::<()>();
-            let flag = timed_out.clone();
-            std::thread::spawn(move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(u64::from(timeout_seconds)))
-                {
-                    flag.store(true, Ordering::SeqCst);
-                    interrupt();
-                }
-            });
-            tx
-        });
-        Self {
-            registration,
-            stop,
-            timed_out,
-        }
-    }
-
-    /// Stops watching; whether the timeout fired.
-    fn finish(mut self, cancel: &CancellationToken) -> bool {
-        cancel.unregister(self.registration);
-        drop(self.stop.take());
-        self.timed_out.load(Ordering::SeqCst)
-    }
-}
-
-fn timeout_error(seconds: u32) -> GgsError {
-    GgsError::database(format!(
-        "The command did not finish within {seconds} seconds and was cancelled."
-    ))
 }
 
 #[cfg(test)]

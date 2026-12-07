@@ -17,9 +17,7 @@ use gogosql_data::{
 };
 use gogosql_sql::Dialect;
 use gogosql_sql::tokenizer::{TokenKind, tokenize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::Arc;
 
 /// The value that opens a transient in-memory database.
 pub const IN_MEMORY_DATA_SOURCE: &str = ":memory:";
@@ -126,11 +124,10 @@ impl DuckDbConnection {
         let Some(cursor) = self.cursor.as_mut() else {
             return Ok(None);
         };
-        let handle = self.connection.interrupt_handle();
-        let watch = CancelWatch::start(cancel, timeout_seconds, move || handle.interrupt());
-        let outcome = cursor.read(limit, cancel);
-        let timed_out = watch.finish(cancel);
-        match outcome {
+        let interrupt = self.connection.interrupt_handle();
+        match guarded(interrupt, timeout_seconds, cancel, || {
+            cursor.read(limit, cancel)
+        }) {
             Ok((rows, exhausted)) => {
                 if exhausted {
                     self.cursor = None;
@@ -139,13 +136,7 @@ impl DuckDbConnection {
             }
             Err(error) => {
                 self.cursor = None;
-                Err(if cancel.is_cancelled() {
-                    GgsError::Cancelled
-                } else if timed_out {
-                    timeout_error(timeout_seconds)
-                } else {
-                    error
-                })
+                Err(error)
             }
         }
     }
@@ -465,7 +456,7 @@ fn render(value: &DuckValue) -> String {
             "{{{}}}",
             fields
                 .iter()
-                .map(|(k, v)| format!("'{k}': {}", render_quoted(v)))
+                .map(|(k, v)| format!("{}: {}", quote_text(k), render_quoted(v)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -484,9 +475,14 @@ fn render(value: &DuckValue) -> String {
     }
 }
 
+/// A string literal as DuckDB writes it: between quotes, inner quotes doubled.
+fn quote_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 fn render_quoted(value: &DuckValue) -> String {
     match value {
-        DuckValue::Text(s) | DuckValue::Enum(s) => format!("'{}'", s.replace('\'', "''")),
+        DuckValue::Text(s) | DuckValue::Enum(s) => quote_text(s),
         other => render(other),
     }
 }
@@ -639,16 +635,11 @@ impl DriverConnection for DuckDbConnection {
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
         cancel.check()?;
         self.cursor = None;
-        let handle = self.connection.interrupt_handle();
-        let watch = CancelWatch::start(cancel, options.timeout_seconds, move || handle.interrupt());
-        let outcome = self.run_batch(sql, params, options);
-        let timed_out = watch.finish(cancel);
-        match outcome {
-            Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
-            Err(_) if timed_out => Err(timeout_error(options.timeout_seconds)),
-            Err(e) => Err(e),
-            Ok(results) => Ok((results, Vec::new())),
-        }
+        let interrupt = self.connection.interrupt_handle();
+        let results = guarded(interrupt, options.timeout_seconds, cancel, || {
+            self.run_batch(sql, params, options)
+        })?;
+        Ok((results, Vec::new()))
     }
 
     fn stream_rows(
@@ -662,10 +653,9 @@ impl DriverConnection for DuckDbConnection {
     ) -> GgsResult<()> {
         cancel.check()?;
         self.cursor = None;
-        let handle = self.connection.interrupt_handle();
-        let watch = CancelWatch::start(cancel, options.timeout_seconds, move || handle.interrupt());
+        let interrupt = self.connection.interrupt_handle();
         let mut streamed = false;
-        let outcome = (|| {
+        let outcome = guarded(interrupt, options.timeout_seconds, cancel, || {
             let mut counting = |columns: &[DriverColumn], rows: Vec<Vec<Value>>| {
                 streamed = true;
                 cancel.check()?;
@@ -682,14 +672,12 @@ impl DriverConnection for DuckDbConnection {
                 }
             }
             GgsResult::Ok(())
-        })();
-        let timed_out = watch.finish(cancel);
-        match outcome {
-            Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
-            Err(_) if timed_out => Err(timeout_error(options.timeout_seconds)),
-            Err(e) => Err(e),
-            Ok(()) if !streamed => on_batch(&[], Vec::new()),
-            Ok(()) => Ok(()),
+        });
+        outcome?;
+        if streamed {
+            Ok(())
+        } else {
+            on_batch(&[], Vec::new())
         }
     }
 
@@ -714,8 +702,15 @@ impl DriverConnection for DuckDbConnection {
         // SAFETY: `stmt` stays allocated until the cursor (or this function, on failure) frees
         // it, and nothing else refers to it.
         let statement = unsafe { &mut *stmt };
-        // Streaming execution: DuckDB produces the chunks as they are read, not all up front.
-        let started = statement.stream_arrow([]).map(drop);
+        // Streaming execution: DuckDB produces the chunks as they are read, not all up front, but
+        // blocking operators (sorts, aggregates) run here, so the timeout and Stop cover it. Its
+        // failure is the statement's error, never a reason to run it again.
+        let started = guarded(
+            conn.interrupt_handle(),
+            options.timeout_seconds,
+            cancel,
+            || statement.stream_arrow([]).map(drop).map_err(map_error),
+        );
         let count = if started.is_ok() {
             statement.column_count()
         } else {
@@ -724,7 +719,8 @@ impl DriverConnection for DuckDbConnection {
         if count == 0 {
             // SAFETY: from `Box::into_raw` above, not shared with anything.
             drop(unsafe { Box::from_raw(stmt) });
-            return Ok(None);
+            // It ran: an error is reported, a statement without rows is done.
+            return started.map(|()| Some(DriverResult::Affected(-1)));
         }
         let names = statement.column_names();
         let described: Vec<(LogicalTypeId, String)> = (0..count)
@@ -831,52 +827,14 @@ impl DriverConnection for DuckDbConnection {
     }
 }
 
-/// Interrupts the running command when the token is cancelled or the timeout elapses, and stops
-/// watching as soon as the command is over.
-struct CancelWatch {
-    registration: u64,
-    stop: Option<mpsc::Sender<()>>,
-    timed_out: Arc<AtomicBool>,
-}
-
-impl CancelWatch {
-    fn start(
-        cancel: &CancellationToken,
-        timeout_seconds: u32,
-        interrupt: impl Fn() + Send + Sync + Clone + 'static,
-    ) -> Self {
-        let registration = cancel.on_cancel(interrupt.clone());
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let stop = (timeout_seconds > 0).then(|| {
-            let (tx, rx) = mpsc::channel::<()>();
-            let flag = timed_out.clone();
-            std::thread::spawn(move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(u64::from(timeout_seconds)))
-                {
-                    flag.store(true, Ordering::SeqCst);
-                    interrupt();
-                }
-            });
-            tx
-        });
-        Self {
-            registration,
-            stop,
-            timed_out,
-        }
-    }
-
-    /// Stops watching; whether the timeout fired.
-    fn finish(mut self, cancel: &CancellationToken) -> bool {
-        cancel.unregister(self.registration);
-        drop(self.stop.take());
-        self.timed_out.load(Ordering::SeqCst)
-    }
-}
-
-fn timeout_error(seconds: u32) -> GgsError {
-    GgsError::database(format!(
-        "The command did not finish within {seconds} seconds and was cancelled."
-    ))
+/// Runs `call` under the shared [`gogosql_data::cancel::guarded`] **Decorator** (GoF), with
+/// DuckDB's interrupt handle: every call that reaches the engine (a command, a stream, opening a
+/// cursor, reading from it) is bounded by Stop and the timeout.
+fn guarded<T>(
+    interrupt: Arc<duckdb::InterruptHandle>,
+    timeout_seconds: u32,
+    cancel: &CancellationToken,
+    call: impl FnOnce() -> GgsResult<T>,
+) -> GgsResult<T> {
+    gogosql_data::cancel::guarded(cancel, timeout_seconds, move || interrupt.interrupt(), call)
 }

@@ -365,10 +365,108 @@ pub fn dock_style(ui: &Ui) -> egui_dock::Style {
     style
 }
 
+/// Tab captions built once per change, not per tab per frame: keyed by everything a caption
+/// shows (title, unsaved mark, connection colour, unread count, language), bounded.
+#[derive(Default)]
+pub struct TabTitles {
+    entries: std::collections::HashMap<Id, (u64, WidgetText, String)>,
+}
+
+impl TabTitles {
+    const MAX: usize = 256;
+
+    fn get(
+        &mut self,
+        id: Id,
+        key: u64,
+        build: impl FnOnce() -> (WidgetText, String),
+    ) -> &(u64, WidgetText, String) {
+        if self.entries.get(&id).is_none_or(|(k, _, _)| *k != key) {
+            if self.entries.len() >= Self::MAX {
+                self.entries.clear();
+            }
+            let (text, plain) = build();
+            self.entries.insert(id, (key, text, plain));
+        }
+        &self.entries[&id]
+    }
+}
+
 /// Draws tools and documents into the dock.
 pub struct ShellTabViewer<'a> {
     pub state: &'a mut AppState,
     pub tools: &'a mut Tools,
+    pub titles: &'a mut TabTitles,
+}
+
+impl ShellTabViewer<'_> {
+    /// The caption of a tab, from the cache when nothing it shows changed.
+    fn caption(&mut self, tab: &Tab) -> &(u64, WidgetText, String) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        gogosql_localization::version().hash(&mut h);
+        match tab {
+            Tab::Tool(kind) => {
+                let id = Id::unique(("tool", *kind));
+                let unread = if *kind == ToolKind::Notifications {
+                    self.state.notifications.unread_count()
+                } else {
+                    0
+                };
+                unread.hash(&mut h);
+                self.titles.get(id, h.finish(), || {
+                    let mut title = format!("{}  {}", kind.icon(), t(kind.title_key()));
+                    if unread > 0 {
+                        title.push_str(&format!("  ({unread})"));
+                    }
+                    (title.clone().into(), title)
+                })
+            }
+            Tab::Document(d) => {
+                let id = Id::unique(("document", d.id()));
+                let title = d.title();
+                // A buffer never saved holds unsaved work too: the dot marks every tab whose
+                // work exists nowhere else.
+                let dirty = d.has_unsaved_work() || d.has_uncommitted_changes();
+                // A connection with its own colour tints its tabs with a stripe-like dot.
+                let color = d.session().and_then(|s| {
+                    gogosql_abstractions::connection_options::connection_color(s.descriptor())
+                });
+                (&title, dirty, color).hash(&mut h);
+                let icon = d.icon();
+                self.titles.get(id, h.finish(), || {
+                    let dot = if dirty { "• " } else { "" };
+                    let text = format!("{icon}  {dot}{title}");
+                    let widget = match color {
+                        Some([r, g, b]) => {
+                            let mut job = egui::text::LayoutJob::default();
+                            job.append(
+                                "▍",
+                                0.0,
+                                egui::TextFormat {
+                                    color: crate::theme::rgb([r, g, b]),
+                                    font_id: egui::FontId::proportional(13.0),
+                                    ..Default::default()
+                                },
+                            );
+                            job.append(
+                                &text,
+                                2.0,
+                                egui::TextFormat {
+                                    color: egui::Color32::PLACEHOLDER,
+                                    font_id: egui::FontId::proportional(13.0),
+                                    ..Default::default()
+                                },
+                            );
+                            WidgetText::LayoutJob(job.into())
+                        }
+                        None => text.clone().into(),
+                    };
+                    (widget, text)
+                })
+            }
+        }
+    }
 }
 
 impl TabViewer for ShellTabViewer<'_> {
@@ -382,64 +480,17 @@ impl TabViewer for ShellTabViewer<'_> {
     }
 
     fn title(&mut self, tab: &mut Tab) -> WidgetText {
-        match tab {
-            Tab::Tool(kind) => {
-                let mut title = format!("{}  {}", kind.icon(), t(kind.title_key()));
-                if *kind == ToolKind::Notifications {
-                    let unread = self.state.notifications.unread_count();
-                    if unread > 0 {
-                        title.push_str(&format!("  ({unread})"));
-                    }
-                }
-                title.into()
-            }
-            Tab::Document(d) => {
-                // A buffer never saved holds unsaved work too: the dot marks every tab whose work
-                // exists nowhere else.
-                let dot = if d.has_unsaved_work() || d.has_uncommitted_changes() {
-                    "• "
-                } else {
-                    ""
-                };
-                let text = format!("{}  {dot}{}", d.icon(), d.title());
-                // A connection with its own colour tints its tabs with a stripe-like dot.
-                match d.session().and_then(|s| {
-                    gogosql_abstractions::connection_options::connection_color(s.descriptor())
-                }) {
-                    Some([r, g, b]) => {
-                        let mut job = egui::text::LayoutJob::default();
-                        job.append(
-                            "▍",
-                            0.0,
-                            egui::TextFormat {
-                                color: crate::theme::rgb([r, g, b]),
-                                font_id: egui::FontId::proportional(13.0),
-                                ..Default::default()
-                            },
-                        );
-                        job.append(
-                            &text,
-                            2.0,
-                            egui::TextFormat {
-                                color: egui::Color32::PLACEHOLDER,
-                                font_id: egui::FontId::proportional(13.0),
-                                ..Default::default()
-                            },
-                        );
-                        WidgetText::LayoutJob(job.into())
-                    }
-                    None => text.into(),
-                }
-            }
-        }
+        self.caption(tab).1.clone()
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         // Ctrl+F7 lands on this anchor; Tab continues inside the panel, Shift+F10 opens the
         // tab's own menu.
         let id = self.id(tab);
-        let label = self.title(tab).text().to_string();
-        let anchor = crate::workspace::keyboard::panel_anchor(ui, id, &label);
+        let anchor = {
+            let label = &self.caption(tab).2;
+            crate::workspace::keyboard::panel_anchor(ui, id, label)
+        };
         if let Tab::Document(d) = tab {
             let popup = egui::Popup::menu(&anchor).id(id.with("tab_menu"));
             let popup = if anchor.has_focus() && crate::workspace::keyboard::consume_context_key(ui)

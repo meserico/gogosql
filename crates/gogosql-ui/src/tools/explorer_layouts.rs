@@ -25,6 +25,8 @@ use std::sync::Arc;
 /// View state the layouts keep besides the shared model.
 #[derive(Default)]
 pub(super) struct LayoutView {
+    /// The columns layout's display switches, compiled once per preference change.
+    columns_view: Option<ViewOptions>,
     /// The name of a folder being created (unified layout).
     new_folder: Option<String>,
     /// A folder being renamed: (old name, new name).
@@ -408,10 +410,13 @@ impl LayoutStrategy for Unified {
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let r = ui.add(
-                            egui::TextEdit::singleline(name)
-                                .hint_text(t("Explorer_NewFolder"))
-                                .desired_width((ui.available_width() - 70.0).max(80.0)),
+                        let r = crate::widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::singleline(name)
+                                    .hint_text(t("Explorer_NewFolder"))
+                                    .desired_width((ui.available_width() - 70.0).max(80.0)),
+                            ),
+                            &t("Explorer_NewFolder"),
                         );
                         r.request_focus();
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -520,7 +525,10 @@ fn folder_menu(
         .renaming
         .get_or_insert_with(|| (folder.to_string(), folder.to_string()));
     ui.label(t("Connections_RenameFolder"));
-    ui.text_edit_singleline(&mut editing.1);
+    crate::widgets::name_field(
+        ui.text_edit_singleline(&mut editing.1),
+        &t("Connections_RenameFolder"),
+    );
     if ui.button(t("Common_Ok")).clicked() {
         if let Some((from, to)) = tool.layout_view.renaming.take() {
             let to = to.trim().trim_matches('/').to_string();
@@ -909,14 +917,16 @@ impl LayoutStrategy for Columns {
             tool.layout_view.columns.clear();
             tool.layout_view.columns_session = session_id;
         }
-        let filter = tool.filter.trim().to_lowercase();
+        tool.filter_lowercase();
         let ExplorerTool {
             trees,
             prefs,
             layout_view,
             favorites_only,
+            filter_lower,
             ..
         } = tool;
+        let filter = filter_lower.1.as_str();
         let mut actions: Vec<NodeAction> = Vec::new();
         let mut clicked: Option<(usize, MetadataNode)> = None;
         let mut connect_to: Option<ConnectionDescriptor> = None;
@@ -944,29 +954,22 @@ impl LayoutStrategy for Columns {
             }
             tree
         });
-        let view = match (&current, prefs.as_ref()) {
-            (Some(s), Some(prefs)) => {
-                let key = s.descriptor().id.to_string();
-                ViewOptions {
-                    hide_system: prefs.hide_system,
-                    show_counts: false,
-                    favorites: prefs
-                        .favorites
-                        .get(&key)
-                        .map(|v| v.iter().cloned().collect())
-                        .unwrap_or_default(),
-                    favorites_only: *favorites_only,
-                    hidden: prefs.hidden.get(&key).cloned().unwrap_or_default(),
-                }
+        let empty_prefs;
+        let (prefs, key) = match (&current, prefs.as_ref()) {
+            (Some(s), Some(prefs)) => (prefs, s.descriptor().id.to_string()),
+            _ => {
+                empty_prefs = super::ExplorerPrefs::default();
+                (&empty_prefs, String::new())
             }
-            _ => ViewOptions {
-                hide_system: false,
-                show_counts: false,
-                favorites: HashSet::new(),
-                favorites_only: false,
-                hidden: Vec::new(),
-            },
         };
+        let favorites_only = current.is_some() && *favorites_only;
+        let view = ViewOptions::refresh(
+            &mut layout_view.columns_view,
+            prefs,
+            &key,
+            favorites_only,
+            false,
+        );
         let selected_node = tree.as_ref().and_then(|tree| {
             layout_view
                 .columns
@@ -1057,7 +1060,7 @@ impl LayoutStrategy for Columns {
                                             | MetadataNodeKind::Database
                                             | MetadataNodeKind::Schema
                                     )
-                                    && !caption.to_lowercase().contains(&filter);
+                                    && !caption.to_lowercase().contains(filter);
                                 if filtered {
                                     continue;
                                 }

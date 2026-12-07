@@ -3,6 +3,7 @@
 use crate::params;
 use crate::value::{ColumnShape, convert, kind_of, to_mysql, type_name};
 use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, ServerInfo, Value};
+use gogosql_data::cancel::{CancelWatch, timeout_error};
 use gogosql_data::{
     CancelHandle, ColumnOrigin, CommandOptions, DriverColumn, DriverConnection, DriverResult,
     Parameter, RowBatchSink,
@@ -10,17 +11,13 @@ use gogosql_data::{
 use mysql::consts::ColumnFlags;
 use mysql::prelude::{Protocol, Queryable};
 use mysql::{Conn, Opts, QueryResult};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 /// One open MySQL or MariaDB connection.
 pub struct MySqlConnection {
-    /// The query whose rows are still arriving, kept for "Load more". Declared before `conn`,
-    /// which it borrows, so it is dropped first.
-    cursor: Option<MySqlCursor>,
-    /// Boxed so its address is stable while the open cursor borrows it.
-    conn: Box<Conn>,
+    /// The connection and the query whose rows are still arriving, kept for "Load more".
+    session: session::Session,
     /// The server's id of this session, for `KILL QUERY`; read once, since the connection is
     /// borrowed by the cursor while a result is pending.
     connection_id: u32,
@@ -35,8 +32,7 @@ impl MySqlConnection {
     pub(crate) fn new(conn: Conn, opts: Opts) -> Self {
         let connection_id = conn.connection_id();
         Self {
-            cursor: None,
-            conn: Box::new(conn),
+            session: session::Session::new(conn),
             connection_id,
             opts,
             killed: Arc::new(AtomicBool::new(false)),
@@ -47,7 +43,8 @@ impl MySqlConnection {
     pub fn sql_mode(&mut self) -> GgsResult<String> {
         self.end_cursor();
         let mode: Option<Option<String>> = self
-            .conn
+            .session
+            .conn()
             .query_first("SELECT @@SESSION.sql_mode")
             .map_err(map_error)?;
         Ok(mode.flatten().unwrap_or_default())
@@ -73,7 +70,7 @@ impl MySqlConnection {
     /// transaction is stopped on the server (`KILL QUERY`) so the rest is not sent for nothing;
     /// otherwise the rest is read and discarded, as for a result cut at the row limit.
     fn end_cursor(&mut self) {
-        let Some(cursor) = self.cursor.take() else {
+        let Some(cursor) = self.session.take_cursor() else {
             return;
         };
         if cursor.stoppable {
@@ -92,7 +89,7 @@ impl MySqlConnection {
         timeout_seconds: u32,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<(Vec<Vec<Value>>, bool)>> {
-        if self.cursor.is_none() {
+        if !self.session.has_cursor() {
             return Ok(None);
         }
         self.killed.store(false, Ordering::SeqCst);
@@ -103,8 +100,8 @@ impl MySqlConnection {
             interrupt();
         });
         let outcome = self
-            .cursor
-            .as_mut()
+            .session
+            .cursor_mut()
             .map(|c| c.read(limit, cancel))
             .unwrap_or(Ok((Vec::new(), true)));
         let timed_out = watch.finish(cancel);
@@ -112,18 +109,16 @@ impl MySqlConnection {
             Ok((rows, exhausted)) => {
                 if exhausted || self.killed.load(Ordering::SeqCst) {
                     // Exhausted, or a kill that arrived after the read stopped the query anyway.
-                    drop(self.cursor.take());
+                    drop(self.session.take_cursor());
                     self.absorb_late_kill();
                 }
                 Ok(Some((rows, exhausted)))
             }
             Err(error) => {
-                drop(self.cursor.take());
+                drop(self.session.take_cursor());
                 self.absorb_late_kill();
                 Err(if timed_out {
-                    GgsError::database(format!(
-                        "The command did not finish within {timeout_seconds} seconds and was cancelled."
-                    ))
+                    timeout_error(timeout_seconds)
                 } else if cancel.is_cancelled() {
                     GgsError::Cancelled
                 } else {
@@ -150,21 +145,27 @@ impl MySqlConnection {
         };
         if parameters.is_empty() {
             let result = self
-                .conn
+                .session
+                .conn()
                 .query_iter(sql)
                 .map_err(|e| map_error_in(e, sql))?;
-            read_results(result, sql, options, cancel, &interrupt, on_result, stream)
+            read_results(result, sql, options, cancel, &interrupt, on_result, stream)?;
         } else {
             let names: Vec<String> = parameters.iter().map(|(n, _)| n.clone()).collect();
             let (text, order) = params::rewrite_named(sql, &names);
             let values: Vec<mysql::Value> =
                 order.iter().map(|&i| to_mysql(&parameters[i].1)).collect();
             let result = self
-                .conn
+                .session
+                .conn()
                 .exec_iter(text, mysql::Params::Positional(values))
                 .map_err(|e| map_error_in(e, sql))?;
-            read_results(result, sql, options, cancel, &interrupt, on_result, stream)
+            read_results(result, sql, options, cancel, &interrupt, on_result, stream)?;
         }
+        // The connection keeps the last OK (or end-of-rows) packet, which is the last
+        // statement's: the one SHOW WARNINGS describes. A row set's own count is not readable
+        // from the result, whose state has moved on once its rows are read.
+        Ok(self.session.conn().warnings())
     }
 
     /// A `KILL QUERY` sent just as the statement finished finds the session idle; some servers
@@ -172,12 +173,16 @@ impl MySqlConnection {
     /// ignored) so that neither SHOW WARNINGS nor the user's next command does.
     fn absorb_late_kill(&mut self) {
         if self.killed.swap(false, Ordering::SeqCst) {
-            let _ = self.conn.query_drop("DO 0");
+            let _ = self.session.conn().query_drop("DO 0");
         }
     }
 
     fn warnings(&mut self) -> Vec<String> {
-        let rows: Vec<mysql::Row> = self.conn.query("SHOW WARNINGS").unwrap_or_default();
+        let rows: Vec<mysql::Row> = self
+            .session
+            .conn()
+            .query("SHOW WARNINGS")
+            .unwrap_or_default();
         rows.into_iter()
             .map(|row| {
                 let cell = |i: usize| -> String {
@@ -196,8 +201,85 @@ impl MySqlConnection {
 
 /// A plain read whose rows are read a batch at a time while the server keeps sending them:
 /// **Iterator** (GoF) over a result pending on the connection between "Load more" requests.
+/// **Proxy** (GoF): the only owner of the connection and of the cursor that borrows it. Its
+/// fields are private to this module, so the compiler guarantees that the connection is reached
+/// only through [`Session::conn`], which closes any open cursor first: the two can never hold a
+/// live `&mut Conn` at once.
+mod session {
+    use super::{ColumnShape, GgsResult, MySqlCursor, map_error_in};
+    use mysql::prelude::Queryable;
+    use mysql::{Conn, QueryResult, Text};
+
+    pub(super) struct Session {
+        /// Declared before `conn`, which it borrows, so it is dropped first.
+        cursor: Option<MySqlCursor>,
+        /// Boxed so its address is stable while the open cursor borrows it.
+        conn: Box<Conn>,
+    }
+
+    impl Session {
+        pub(super) fn new(conn: Conn) -> Self {
+            Self {
+                cursor: None,
+                conn: Box::new(conn),
+            }
+        }
+
+        /// The connection, with any open cursor closed (its remaining rows read and discarded)
+        /// first: the protocol allows nothing else while a result is arriving.
+        pub(super) fn conn(&mut self) -> &mut Conn {
+            drop(self.cursor.take());
+            &mut self.conn
+        }
+
+        pub(super) fn has_cursor(&self) -> bool {
+            self.cursor.is_some()
+        }
+
+        pub(super) fn cursor_mut(&mut self) -> Option<&mut MySqlCursor> {
+            self.cursor.as_mut()
+        }
+
+        /// Hands the open cursor to the caller, to be closed its own way.
+        pub(super) fn take_cursor(&mut self) -> Option<MySqlCursor> {
+            self.cursor.take()
+        }
+
+        /// Sends `sql` and keeps its result open as the cursor when `describe` accepts it
+        /// (returning the shapes, whether it may be stopped, and its own value). `Err` when the
+        /// query fails; `Ok(None)` when `describe` declines (no result set), in which case the
+        /// result is closed at once.
+        pub(super) fn open<T>(
+            &mut self,
+            sql: &str,
+            describe: impl FnOnce(
+                &QueryResult<'static, 'static, 'static, Text>,
+            ) -> Option<(Vec<ColumnShape>, bool, T)>,
+        ) -> GgsResult<Option<T>> {
+            drop(self.cursor.take());
+            // SAFETY: the connection is boxed (stable address) and outlives the cursor, which
+            // is dropped first (field order, and `conn()`/`open` close it before any other use
+            // of `conn`); the fields are private to this module, so nothing else can reach
+            // `conn` while the cursor lives.
+            let conn: &'static mut Conn = unsafe { &mut *(&mut *self.conn as *mut Conn) };
+            // Once sent, a failure is the statement's own error (never run a second time); a
+            // result without columns (no result set) answers `None`.
+            let result = conn.query_iter(sql).map_err(|e| map_error_in(e, sql))?;
+            let Some((shapes, stoppable, value)) = describe(&result) else {
+                return Ok(None);
+            };
+            self.cursor = Some(MySqlCursor {
+                result,
+                shapes,
+                stoppable,
+            });
+            Ok(Some(value))
+        }
+    }
+}
+
 struct MySqlCursor {
-    /// Borrows the boxed connection of the owning [`MySqlConnection`].
+    /// Borrows the boxed connection of the owning [`session::Session`].
     result: QueryResult<'static, 'static, 'static, mysql::Text>,
     shapes: Vec<ColumnShape>,
     /// A plain read outside a transaction: closing it early stops it on the server.
@@ -233,8 +315,7 @@ impl MySqlCursor {
 }
 
 /// Reads every result set of a statement, stopping each at `max_rows`, and hands each over as
-/// soon as it is read: a procedure whose third result fails still shows the first two. Returns
-/// the number of warnings the server reported.
+/// soon as it is read: a procedure whose third result fails still shows the first two.
 fn read_results<P: Protocol>(
     mut result: QueryResult<'_, '_, '_, P>,
     sql: &str,
@@ -243,23 +324,20 @@ fn read_results<P: Protocol>(
     interrupt: &impl Fn(),
     on_result: &mut dyn FnMut(DriverResult),
     mut stream: Option<gogosql_data::RowBatcher<'_>>,
-) -> GgsResult<u16> {
-    let mut warnings = 0u16;
+) -> GgsResult<()> {
     while let Some(mut set) = result.iter() {
         let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
         if columns.is_empty() {
             // A set without columns is either an OK packet or the error of a later statement;
             // the crate reports the latter only through the set's first item, and dropping the
             // set unread would swallow it.
-            // The counts are read first: once `next` has run the set is spent and reports the
+            // The count is read first: once `next` has run the set is spent and reports the
             // following state, so every UPDATE and DELETE used to count 0 rows (and the grid's
             // write-back, which checks for exactly one, rolled every edit back).
             let affected = set.affected_rows();
-            let set_warnings = set.warnings();
             if let Some(Err(error)) = set.next() {
                 return Err(map_error_in(error, sql));
             }
-            warnings = warnings.saturating_add(set_warnings);
             on_result(DriverResult::Affected(
                 i64::try_from(affected).unwrap_or(i64::MAX),
             ));
@@ -280,7 +358,7 @@ fn read_results<P: Protocol>(
                     if !options.in_transaction && params::is_plain_read(sql) {
                         interrupt();
                         batcher.finish(&driver_columns)?;
-                        return Ok(warnings.saturating_add(set.warnings()));
+                        return Ok(());
                     }
                     break;
                 }
@@ -297,7 +375,6 @@ fn read_results<P: Protocol>(
                         .collect(),
                 )?;
             }
-            warnings = warnings.saturating_add(set.warnings());
             batcher.finish(&driver_columns)?;
             continue;
         }
@@ -314,14 +391,13 @@ fn read_results<P: Protocol>(
                 truncated = true;
                 if !options.in_transaction && params::is_plain_read(sql) {
                     interrupt();
-                    let warnings = warnings.saturating_add(set.warnings());
                     on_result(DriverResult::Rows {
                         columns: driver_columns,
                         rows,
                         truncated,
                         describes_source: true,
                     });
-                    return Ok(warnings);
+                    return Ok(());
                 }
                 break;
             }
@@ -336,7 +412,6 @@ fn read_results<P: Protocol>(
                 .collect();
             rows.push(values);
         }
-        warnings = warnings.saturating_add(set.warnings());
         on_result(DriverResult::Rows {
             columns: driver_columns,
             rows,
@@ -344,7 +419,7 @@ fn read_results<P: Protocol>(
             describes_source: true,
         });
     }
-    Ok(warnings)
+    Ok(())
 }
 
 /// What the server said about a column: the original table and column (the alias aside), its
@@ -424,15 +499,7 @@ impl DriverConnection for MySqlConnection {
                 }
                 Ok(())
             }
-            Err(_) if timed_out => Err(GgsError::Database {
-                message: format!(
-                    "The command did not finish within {} seconds and was cancelled.",
-                    options.timeout_seconds
-                ),
-                sql_state: Some("70100".into()),
-                engine_code: Some("1317".into()),
-                position: None,
-            }),
+            Err(_) if timed_out => Err(timeout_error(options.timeout_seconds)),
             Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
             Err(error) => Err(error),
         }
@@ -470,15 +537,7 @@ impl DriverConnection for MySqlConnection {
         match outcome {
             Ok(_) if row_sets == 0 => on_batch(&[], Vec::new()),
             Ok(_) => Ok(()),
-            Err(_) if timed_out => Err(GgsError::Database {
-                message: format!(
-                    "The command did not finish within {} seconds and was cancelled.",
-                    options.timeout_seconds
-                ),
-                sql_state: Some("70100".into()),
-                engine_code: Some("1317".into()),
-                position: None,
-            }),
+            Err(_) if timed_out => Err(timeout_error(options.timeout_seconds)),
             Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
             Err(error) => Err(error),
         }
@@ -499,35 +558,29 @@ impl DriverConnection for MySqlConnection {
         if !params::is_single_statement(sql) {
             return Ok(None);
         }
-        // SAFETY: the connection is boxed (stable address) and outlives the cursor, which is
-        // dropped first (field order, and `end_cursor` before every other use of `conn`); while
-        // the cursor lives, `conn` is reached only through it.
-        let conn: &'static mut Conn = unsafe { &mut *(&mut *self.conn as *mut Conn) };
-        let result = match conn.query_iter(sql) {
-            Ok(result) => result,
-            Err(_) => return Ok(None),
+        // A query calling a function that may write is read to the end rather than killed.
+        let stoppable = !options.in_transaction && params::is_plain_read(sql);
+        let Some(driver_columns) = self.session.open(sql, |result| {
+            let columns: Vec<mysql::Column> = result.columns().as_ref().to_vec();
+            if columns.is_empty() {
+                return None;
+            }
+            let shapes: Vec<ColumnShape> = columns.iter().map(ColumnShape::of).collect();
+            let driver_columns: Vec<DriverColumn> = columns
+                .iter()
+                .zip(&shapes)
+                .map(|(c, s)| describe(c, s))
+                .collect();
+            Some((shapes, stoppable, driver_columns))
+        })?
+        else {
+            // It ran and returned no result set: done, never run again.
+            return Ok(Some(DriverResult::Affected(-1)));
         };
-        let columns: Vec<mysql::Column> = result.columns().as_ref().to_vec();
-        if columns.is_empty() {
-            drop(result);
-            return Ok(None);
-        }
-        let shapes: Vec<ColumnShape> = columns.iter().map(ColumnShape::of).collect();
-        let driver_columns: Vec<DriverColumn> = columns
-            .iter()
-            .zip(&shapes)
-            .map(|(c, s)| describe(c, s))
-            .collect();
-        self.cursor = Some(MySqlCursor {
-            result,
-            shapes,
-            // A query calling a function that may write is read to the end rather than killed.
-            stoppable: !options.in_transaction && params::is_plain_read(sql),
-        });
         let Some((rows, exhausted)) =
             self.read_cursor(options.max_rows, options.timeout_seconds, cancel)?
         else {
-            return Ok(None);
+            return Ok(Some(DriverResult::Affected(-1)));
         };
         Ok(Some(DriverResult::Rows {
             columns: driver_columns,
@@ -552,7 +605,8 @@ impl DriverConnection for MySqlConnection {
     fn server_info(&mut self) -> GgsResult<ServerInfo> {
         self.end_cursor();
         let row: Option<(Option<String>, Option<String>)> = self
-            .conn
+            .session
+            .conn()
             .query_first("SELECT VERSION(), DATABASE()")
             .map_err(map_error)?;
         let (version, database) = row.unwrap_or_default();
@@ -571,17 +625,23 @@ impl DriverConnection for MySqlConnection {
 
     fn begin(&mut self) -> GgsResult<()> {
         self.end_cursor();
-        self.conn.query_drop("START TRANSACTION").map_err(map_error)
+        self.session
+            .conn()
+            .query_drop("START TRANSACTION")
+            .map_err(map_error)
     }
 
     fn commit(&mut self) -> GgsResult<()> {
         self.end_cursor();
-        self.conn.query_drop("COMMIT").map_err(map_error)
+        self.session.conn().query_drop("COMMIT").map_err(map_error)
     }
 
     fn rollback(&mut self) -> GgsResult<()> {
         self.end_cursor();
-        self.conn.query_drop("ROLLBACK").map_err(map_error)
+        self.session
+            .conn()
+            .query_drop("ROLLBACK")
+            .map_err(map_error)
     }
 
     fn cancel_handle(&self) -> Option<CancelHandle> {
@@ -590,74 +650,10 @@ impl DriverConnection for MySqlConnection {
 
     fn is_alive(&mut self) -> bool {
         // A result still arriving proves the connection; a ping would break the protocol.
-        if self.cursor.is_some() {
+        if self.session.has_cursor() {
             return true;
         }
-        self.conn.ping().is_ok()
-    }
-}
-
-/// Interrupts the running command when the token is cancelled or the timeout elapses.
-///
-/// Both the cancel callback and the timer interrupt only while the command is still running:
-/// `finish` clears `running` under the same lock, so a kill can never start after it returns and
-/// reach the next command on the connection.
-struct CancelWatch {
-    registration: u64,
-    stop: Option<std::sync::mpsc::Sender<()>>,
-    timed_out: Arc<AtomicBool>,
-    running: Arc<Mutex<bool>>,
-}
-
-impl CancelWatch {
-    fn start(
-        cancel: &CancellationToken,
-        timeout_seconds: u32,
-        interrupt: impl Fn() + Send + Sync + Clone + 'static,
-    ) -> Self {
-        let running = Arc::new(Mutex::new(true));
-        let guarded = {
-            let running = running.clone();
-            let interrupt = interrupt.clone();
-            move || {
-                let running = running.lock().unwrap_or_else(|e| e.into_inner());
-                if *running {
-                    interrupt();
-                }
-            }
-        };
-        let registration = cancel.on_cancel(guarded);
-        let timed_out = Arc::new(AtomicBool::new(false));
-        let stop = (timeout_seconds > 0).then(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<()>();
-            let flag = timed_out.clone();
-            let running = running.clone();
-            std::thread::spawn(move || {
-                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(u64::from(timeout_seconds)))
-                {
-                    let running = running.lock().unwrap_or_else(|e| e.into_inner());
-                    if *running {
-                        flag.store(true, Ordering::SeqCst);
-                        interrupt();
-                    }
-                }
-            });
-            tx
-        });
-        Self {
-            registration,
-            stop,
-            timed_out,
-            running,
-        }
-    }
-
-    fn finish(mut self, cancel: &CancellationToken) -> bool {
-        *self.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
-        cancel.unregister(self.registration);
-        drop(self.stop.take());
-        self.timed_out.load(Ordering::SeqCst)
+        self.session.conn().ping().is_ok()
     }
 }
 

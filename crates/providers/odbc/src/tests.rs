@@ -532,3 +532,30 @@ fn the_designer_is_told_check_constraints_are_not_read() {
         Some("Designer_ConstraintsUnread_Odbc")
     );
 }
+
+#[test]
+fn an_interrupted_operation_reads_as_cancelled() {
+    use gogosql_abstractions::CancellationToken;
+    let interrupted = GgsError::Database {
+        message: "Operation canceled".into(),
+        sql_state: Some("HY008".into()),
+        engine_code: Some("0".into()),
+        position: None,
+    };
+    let none = CancellationToken::none();
+    assert!(matches!(
+        crate::driver::stopped(interrupted, &none),
+        GgsError::Cancelled
+    ));
+    let other = GgsError::database("syntax");
+    assert!(matches!(
+        crate::driver::stopped(other.clone(), &none),
+        GgsError::Database { .. }
+    ));
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    assert!(matches!(
+        crate::driver::stopped(other, &stopped),
+        GgsError::Cancelled
+    ));
+}

@@ -31,7 +31,7 @@ The agent starts GoGoSql as a child process and talks to it over standard input 
 window and no port open. The tools use the **saved connections** (passwords come from the system
 keychain); each opens on first use and closes when the agent ends the process.
 
-- **`--connection NAME`** (repeatable) narrows the connections the preferences allow. It never
+- **`--connection NAME`** (also `-c NAME` or `--connection=NAME`; repeatable) narrows the connections the preferences allow. It never
   widens them: a connection must be allowed by both.
 - **`--allow-writes`** keeps the powers that write. Without it they are dropped from the mode:
   nobody is there to approve a statement, so starting with the flag is the approval.
@@ -144,7 +144,10 @@ power. So Read-only still refuses them all, and Read-write runs procedure calls 
   sequences, comments and string literals are all classified correctly. A statement it does not
   recognise is refused, and a refusal names the missing power.
 - **Reads cannot write behind its back.** A statement that only reads runs in a transaction that
-  is rolled back, read-only where the engine allows it:
+  is rolled back, read-only where the engine allows it. It is refused (`GGS-MCP-0001`) while the
+  user has a transaction open on the connection, an implicit one included (MySQL after
+  `SET autocommit = 0`, SQL Server after `SET IMPLICIT_TRANSACTIONS ON`): beginning its own
+  would commit or roll back the user's work.
 
   | Engine | How a read runs | What is still possible |
   |---|---|---|
@@ -161,8 +164,16 @@ power. So Read-only still refuses them all, and Read-write runs procedure calls 
 - **Removing is dropping.** `ALTER TABLE … DROP COLUMN / CONSTRAINT / INDEX / PARTITION` needs
   both ALTER and DROP, so a Custom mode with ALTER but not DROP can add and change columns but not
   remove them. `ALTER COLUMN … DROP DEFAULT / NOT NULL` needs ALTER only.
-- **Allowed connections.** *Connections MCP clients may use* takes names or ids, separated by
-  commas; empty means all.
+- **Session settings.** `SET ROLE`, `SET SESSION ROLE`, `SET LOCAL ROLE`,
+  `SET SESSION AUTHORIZATION`, `SET PASSWORD` and `SET DEFAULT ROLE` need the security power;
+  `SET GLOBAL / PERSIST` and `SET RESOURCE GROUP` need server configuration; a setting that
+  changes transactions or read-only mode (`transaction_read_only`, `autocommit`…) needs
+  transaction control, however it is written (quoted, or as `@@SESSION.name` / `@@name`). Other
+  `SET` statements count as reads.
+- **Allowed connections.** *Connections MCP clients may use* is a menu of the saved connections,
+  each with a check box; with none ticked it reads *All connections* and every connection is
+  allowed. A name kept in the list that matches no saved connection stays listed so it can be
+  cleared.
 - **Read-only connections stay read-only**, whatever the mode.
 - **Approval.** Over HTTP, anything that writes waits for **Run it**, also on production
   connections and whatever the mode.

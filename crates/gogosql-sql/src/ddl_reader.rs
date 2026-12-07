@@ -3,6 +3,7 @@
 //! model has is read (columns, primary key, foreign keys, unique constraints and indexes);
 //! anything else in the script is ignored and counted.
 
+use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::{TokenKind, tokenize};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ForeignKeyAction, ForeignKeyDefinition, IndexColumn,
@@ -29,19 +30,6 @@ impl Tok {
     fn punct(&self, p: &str) -> bool {
         self.kind == TokenKind::Punctuation && self.text == p
     }
-}
-
-fn unquote(text: &str) -> String {
-    let b = text.as_bytes();
-    if text.len() >= 2
-        && matches!(
-            (b[0], b[text.len() - 1]),
-            (b'"', b'"') | (b'`', b'`') | (b'[', b']')
-        )
-    {
-        return text[1..text.len() - 1].to_string();
-    }
-    text.to_string()
 }
 
 fn text_of(tokens: &[Tok]) -> String {
@@ -92,7 +80,7 @@ fn read_name(tokens: &[Tok]) -> Option<(Option<String>, String, usize)> {
                 }
                 parts.extend(pieces.into_iter().map(str::to_string));
             }
-            TokenKind::QuotedIdentifier => parts.push(unquote(&t.text)),
+            TokenKind::QuotedIdentifier => parts.push(unquote(&t.text).into_owned()),
             _ => return None,
         }
         i += 1;
@@ -217,7 +205,7 @@ const COLUMN_STOPWORDS: &[&str] = &[
 
 fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &mut usize) {
     let Some(first) = item.first() else { return };
-    let name = unquote(&first.text);
+    let name = unquote(&first.text).into_owned();
     // The type runs to the first column keyword at depth 0.
     let mut i = 1;
     let mut depth = 0;
@@ -365,7 +353,7 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
         let mut body: &[Tok] = &item;
         let mut constraint_name = None;
         if body.first().is_some_and(|t| t.is("CONSTRAINT")) {
-            constraint_name = body.get(1).map(|t| unquote(&t.text));
+            constraint_name = body.get(1).map(|t| unquote(&t.text).into_owned());
             body = &body[2.min(body.len())..];
         }
         let Some(first) = body.first() else { continue };
@@ -409,7 +397,7 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
                 // MySQL: UNIQUE KEY name (cols) / KEY name (cols).
                 let inline_name = at
                     .filter(|at| *at >= 2)
-                    .map(|at| unquote(&body[at - 1].text))
+                    .map(|at| unquote(&body[at - 1].text).into_owned())
                     .filter(|n| !n.eq_ignore_ascii_case("KEY") && !n.eq_ignore_ascii_case("INDEX"));
                 let name = constraint_name.clone().or(inline_name).unwrap_or_else(|| {
                     let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
@@ -575,13 +563,13 @@ pub fn read_table_constraints(create_sql: &str) -> Vec<TableConstraintDefinition
             || first.is("PRIMARY")
             || first.is("FOREIGN");
         // A column's name is its first token: its constraints are on the same column.
-        let column = (!table_level).then(|| unquote(&first.text));
+        let column = (!table_level).then(|| unquote(&first.text).into_owned());
         let mut name: Option<String> = None;
         let mut j = usize::from(!table_level);
         while j < item.len() {
             let t = &item[j];
             if t.is("CONSTRAINT") {
-                name = item.get(j + 1).map(|n| unquote(&n.text));
+                name = item.get(j + 1).map(|n| unquote(&n.text).into_owned());
                 j += 2;
                 continue;
             }
