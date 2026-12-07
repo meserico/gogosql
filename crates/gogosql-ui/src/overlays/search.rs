@@ -54,6 +54,8 @@ pub struct SearchOverlay {
     progress: Arc<Mutex<(usize, usize)>>,
     error: Option<String>,
     focus: bool,
+    /// The open connections offered by the combo, read again only when they change.
+    sessions: super::wizard::OpenSessions,
 }
 
 impl SearchOverlay {
@@ -71,6 +73,7 @@ impl SearchOverlay {
             progress: Arc::default(),
             error: None,
             focus: true,
+            sessions: super::wizard::OpenSessions::default(),
         }
     }
 
@@ -129,16 +132,6 @@ impl SearchOverlay {
     }
 }
 
-fn text_cast(provider: &str, column: &str) -> String {
-    match provider.to_ascii_lowercase().as_str() {
-        "mysql" => format!("CAST({column} AS CHAR)"),
-        "sqlserver" => format!("CAST({column} AS NVARCHAR(MAX))"),
-        "oracle" => format!("TO_CHAR({column})"),
-        "duckdb" => format!("CAST({column} AS VARCHAR)"),
-        _ => format!("CAST({column} AS TEXT)"),
-    }
-}
-
 /// The LIKE operand finding `text` anywhere in a value: its wildcards and the escape character
 /// escaped with `!` (never a backslash, a string escape on some engines), the literal spelled by
 /// the dialect, and the `ESCAPE` clause stated. Lower-cased when the search ignores case.
@@ -155,13 +148,29 @@ fn contains_pattern(dialect: &dyn gogosql_sql::Dialect, text: &str, match_case: 
     }
     raw.push('%');
     if !match_case {
-        raw = raw.to_lowercase();
+        raw = dialect.case_fold_text(&raw);
     }
     format!(
         "{} ESCAPE {}",
         dialect.escape_literal(&raw),
         dialect.escape_literal("!")
     )
+}
+
+/// The test finding `pattern` in one column: the column read as text by the dialect, its case
+/// folded the way the pattern was when the search ignores case.
+fn column_condition(
+    dialect: &dyn gogosql_sql::Dialect,
+    column: &str,
+    pattern: &str,
+    match_case: bool,
+) -> String {
+    let cast = dialect.cast_to_text(&dialect.quote_identifier(column));
+    if match_case {
+        format!("{cast} LIKE {pattern}")
+    } else {
+        format!("{} LIKE {pattern}", dialect.case_fold(&cast))
+    }
 }
 
 fn is_binary(type_name: &str) -> bool {
@@ -196,7 +205,6 @@ fn search_data(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<()> {
     let dialect = session.dialect();
-    let provider = session.provider().id().to_string();
     let tables: Vec<MetadataNode> = crate::documents::canvas::collect_tables(session, schema)?
         .into_iter()
         .filter(|n| n.kind == MetadataNodeKind::Table)
@@ -221,14 +229,7 @@ fn search_data(
             .columns
             .iter()
             .filter(|c| !is_binary(&c.type_name))
-            .map(|c| {
-                let cast = text_cast(&provider, &dialect.quote_identifier(&c.name));
-                if match_case {
-                    format!("{cast} LIKE {pattern}")
-                } else {
-                    format!("LOWER({cast}) LIKE {pattern}")
-                }
-            })
+            .map(|c| column_condition(dialect.as_ref(), &c.name, &pattern, match_case))
             .collect();
         if conditions.is_empty() {
             continue;
@@ -411,7 +412,7 @@ impl Overlay for SearchOverlay {
         );
         ui.add_space(8.0);
         // ---- connection
-        let sessions = state.sessions();
+        self.sessions.refresh(state);
         let current = self
             .session
             .as_ref()
@@ -426,7 +427,7 @@ impl Overlay for SearchOverlay {
                 .selected_text(current)
                 .width(260.0)
                 .show_ui(ui, |ui| {
-                    for s in &sessions {
+                    for s in self.sessions.list() {
                         let selected = self.session.as_ref().is_some_and(|c| c.id() == s.id());
                         if ui
                             .selectable_label(
@@ -486,15 +487,18 @@ impl Overlay for SearchOverlay {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let busy = self.running.is_some();
-            if ui
-                .add(
-                    AccentButton::new(t("Search_Run"))
-                        .icon(crate::icons::SEARCH)
-                        .enabled(!busy && self.session.is_some()),
-                )
-                .clicked()
-                || (enter && !busy)
-            {
+            let open = self.session.as_ref().is_some_and(|s| s.is_open());
+            let run = ui.add(
+                AccentButton::new(t("Search_Run"))
+                    .icon(crate::icons::SEARCH)
+                    .enabled(!busy && open),
+            );
+            let run = if self.session.is_some() && !open {
+                run.on_disabled_hover_text(t("Search_ConnectionClosed"))
+            } else {
+                run
+            };
+            if run.clicked() || (enter && !busy && open) {
                 self.start(state);
             }
             if busy {
@@ -608,7 +612,25 @@ impl Drop for SearchOverlay {
 
 #[cfg(test)]
 mod tests {
-    use super::contains_pattern;
+    use super::{column_condition, contains_pattern};
+
+    /// Every engine reads the column as text through its own dialect (ODBC included), and folds
+    /// case with the dialect's fold.
+    #[test]
+    fn a_column_condition_uses_the_dialect_cast_and_fold() {
+        for provider in gogosql_providers::all() {
+            let d = provider.dialect();
+            let cast = d.cast_to_text(&d.quote_identifier("Name"));
+            assert_eq!(
+                column_condition(d.as_ref(), "Name", "'%a%'", true),
+                format!("{cast} LIKE '%a%'")
+            );
+            assert_eq!(
+                column_condition(d.as_ref(), "Name", "'%a%'", false),
+                format!("{} LIKE '%a%'", d.case_fold(&cast))
+            );
+        }
+    }
 
     #[test]
     fn a_search_text_stays_inside_its_literal_and_matches_literally() {

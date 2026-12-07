@@ -60,6 +60,14 @@ impl Dialect for SqliteDialect {
         format!("CAST({expr} AS TEXT)")
     }
 
+    /// SQLite's built-in `LOWER` folds ASCII letters only, so the column goes through the
+    /// Unicode-aware function every connection of this driver registers (see
+    /// `driver::CASE_FOLD_FUNCTION`); the literal keeps the default `to_lowercase`, the same fold.
+    /// Used only by the app's own search queries, never by SQL handed to the user.
+    fn case_fold(&self, expr: &str) -> String {
+        format!("{}({expr})", crate::driver::CASE_FOLD_FUNCTION)
+    }
+
     fn column_type_name(&self, kind: InferredColumnType) -> String {
         // SQLite has no rigid types, only affinities, and stores a date as text.
         match kind {
@@ -244,3 +252,52 @@ pub const KEYWORDS: &[&str] = &[
     "WITH",
     "WITHOUT",
 ];
+
+#[cfg(test)]
+mod case_fold_tests {
+    use super::SqliteDialect;
+    use crate::driver::{OpenMode, SqliteConnection};
+    use gogosql_sql::Dialect;
+
+    /// On a real SQLite file opened by the driver, folding is Unicode-aware on both sides.
+    /// `to_lowercase` is lower-casing, not full case folding: `ß` and `ss` stay different.
+    #[test]
+    fn search_folds_unicode_on_a_real_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fold.db");
+        let conn =
+            SqliteConnection::open(path.to_str().unwrap(), OpenMode::ReadWriteCreate).unwrap();
+        let db = conn.native();
+        db.execute_batch(
+            "CREATE TABLE t (name TEXT); INSERT INTO t VALUES ('MÜLLER'), ('Straße'), (NULL), (42);",
+        )
+        .unwrap();
+        let dialect = SqliteDialect::instance();
+        for (search, expected) in [
+            ("MÜLLER", 1),
+            ("mÜller", 1),
+            ("müller", 1),
+            ("STRASSE", 0),
+            ("straße", 1),
+            ("STRAßE", 1),
+            ("42", 1),
+        ] {
+            let pattern = dialect.case_fold_text(&format!("%{search}%"));
+            let sql = format!(
+                "SELECT COUNT(*) FROM t WHERE {} LIKE {}",
+                dialect.case_fold(&dialect.cast_to_text("name")),
+                dialect.escape_literal(&pattern)
+            );
+            let count: i64 = db.query_row(&sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(count, expected, "{search}");
+        }
+        let null: Option<String> = db
+            .query_row("SELECT ggs_casefold(NULL)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(null, None);
+        let int: i64 = db
+            .query_row("SELECT ggs_casefold(7)", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(int, 7);
+    }
+}

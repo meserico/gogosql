@@ -30,12 +30,35 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Parameter values confirmed in the values window: (scope, buffer revision, values).
-pub(super) type ApprovedValues = (
-    ExecuteScope,
-    crate::editor::code_editor::Revision,
-    HashMap<String, String>,
-);
+/// Parameter values confirmed in the values window, for the scope and buffer revision the
+/// window was built from.
+pub(super) struct ApprovedValues {
+    scope: ExecuteScope,
+    revision: crate::editor::code_editor::Revision,
+    values: HashMap<String, String>,
+    /// A safety confirmation was asked after the values: only the run that confirmation
+    /// starts (a forced one) takes them; a declined confirmation followed by a plain Run asks
+    /// for the values again.
+    awaiting_confirmation: bool,
+}
+
+/// A parameter's row of the values window, with the value remembered for its name.
+fn remembered_value(
+    remembered: &std::collections::BTreeMap<String, prefs::RememberedValue>,
+    name: String,
+) -> (String, String, ParameterKind) {
+    let r = remembered.get(&name).cloned().unwrap_or_default();
+    let kind = match r.kind.as_str() {
+        "number" => ParameterKind::Number,
+        "raw" => ParameterKind::Raw,
+        "null" => ParameterKind::Null,
+        _ => ParameterKind::Text,
+    };
+    (name, r.text, kind)
+}
+
+/// What a SQLCMD expansion was made for: a scope of one buffer revision.
+type SqlcmdKey = (ExecuteScope, crate::editor::code_editor::Revision);
 
 /// What a saved-query file operation came to.
 enum SavedIo {
@@ -46,8 +69,9 @@ enum SavedIo {
     Deleted,
 }
 
-/// The file a saved-query name stands for inside `dir`: `/` or `\` separate folders, `.sql`
-/// is added when there is no extension. `None` for a name with anything but plain parts (a
+/// The file a saved-query name stands for inside `dir`: `/` or `\` separate folders, and the
+/// file always ends in `.sql` (added unless the name already ends so), since the panel lists
+/// only `.sql` files. `None` for a name with anything but plain parts (a
 /// drive, a root, `..`, a `:`), which could leave the folder.
 pub(crate) fn saved_query_path(dir: &std::path::Path, name: &str) -> Option<PathBuf> {
     let name = name.trim().replace('\\', "/");
@@ -68,8 +92,13 @@ pub(crate) fn saved_query_path(dir: &std::path::Path, name: &str) -> Option<Path
     if !any {
         return None;
     }
-    if path.extension().is_none() {
-        path.set_extension("sql");
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
+    {
+        let mut file = path.file_name()?.to_os_string();
+        file.push(".sql");
+        path.set_file_name(file);
     }
     Some(path)
 }
@@ -123,8 +152,13 @@ pub(super) enum SideTab {
 /// The values window shown before a run with parameters.
 pub(super) struct ParamsPrompt {
     scope: ExecuteScope,
+    /// The buffer revision the names were found in: a Run after the text changed finds them
+    /// again first.
+    revision: crate::editor::code_editor::Revision,
     values: Vec<(String, String, ParameterKind)>,
     focus: bool,
+    /// Opened for a run (only Run), or from the menu (Save keeps the values without running).
+    for_run: bool,
 }
 
 /// The database / schema selector (`gestures::PICK_DATABASE` / `PICK_SCHEMA`).
@@ -132,6 +166,8 @@ pub(super) struct Picker {
     schema: bool,
     pending: Option<Pending<Vec<String>>>,
     items: Vec<String>,
+    /// `items` in lower case, for the filter (made once when the list arrives).
+    lowered: Vec<String>,
     filter: String,
     error: Option<String>,
 }
@@ -198,9 +234,10 @@ pub(super) struct Studio {
     cursor_more: Option<CursorFetch>,
     dedicated: Option<Pending<Arc<Session>>>,
     pub owns_session: bool,
-    saved: Option<Vec<PathBuf>>,
+    /// The saved queries, each with its label (its path inside the folder), made once.
+    saved: Option<Vec<(PathBuf, String)>>,
     /// The saved-queries folder being listed in the background.
-    saved_listing: Option<Pending<Vec<PathBuf>>>,
+    saved_listing: Option<Pending<Vec<(PathBuf, String)>>>,
     /// A saved-query file being written, read or deleted in the background.
     saved_io: Option<Pending<SavedIo>>,
     save_name: String,
@@ -217,10 +254,12 @@ pub(super) struct Studio {
     /// When the text (or the session) last changed without the names being checked since.
     pub(super) unknown_due: Option<std::time::Instant>,
     unknown_pending: Option<Pending<Vec<gogosql_data::completion::UnknownName>>>,
-    /// SQLCMD expansion (it reads `:r` files) running off the interface thread for a run.
-    sqlcmd_pending: Option<(ExecuteScope, Pending<sqlcmd::SqlcmdScript>)>,
-    /// The expanded script the next run of its scope takes.
-    sqlcmd_ready: Option<(ExecuteScope, sqlcmd::SqlcmdScript)>,
+    /// SQLCMD expansion (it reads `:r` files) running off the interface thread for a run, for
+    /// a scope and buffer revision.
+    sqlcmd_pending: Option<(SqlcmdKey, Pending<sqlcmd::SqlcmdScript>)>,
+    /// The expanded script of a scope and revision: every attempt to start that run (values
+    /// window, confirmations) takes it, until the run begins or the text changes.
+    sqlcmd_ready: Option<(SqlcmdKey, sqlcmd::SqlcmdScript)>,
 }
 
 impl Studio {
@@ -621,6 +660,7 @@ impl SqlEditorDocument {
                     schema,
                     pending: Some(pending),
                     items: Vec::new(),
+                    lowered: Vec::new(),
                     filter: String::new(),
                     error: None,
                 });
@@ -636,7 +676,8 @@ impl SqlEditorDocument {
                         &[],
                     );
                 } else {
-                    self.open_params(ExecuteScope::Script, names, false);
+                    let revision = self.editor.revision();
+                    self.open_params(ExecuteScope::Script, revision, names, false);
                 }
             }
             EditorOp::ToggleSidePanel => self.studio.side = !self.studio.side,
@@ -704,35 +745,38 @@ impl SqlEditorDocument {
         names
     }
 
-    fn open_params(&mut self, scope: ExecuteScope, names: Vec<String>, _run: bool) {
+    /// The values window for `names`, found in the buffer at `revision`, each with its
+    /// remembered value. `for_run`: opened by a run (Run only) rather than from the menu.
+    fn open_params(
+        &mut self,
+        scope: ExecuteScope,
+        revision: crate::editor::code_editor::Revision,
+        names: Vec<String>,
+        for_run: bool,
+    ) {
         let remembered = prefs::snapshot().variables;
         let values = names
             .into_iter()
-            .map(|n| {
-                let r = remembered.get(&n).cloned().unwrap_or_default();
-                let kind = match r.kind.as_str() {
-                    "number" => ParameterKind::Number,
-                    "raw" => ParameterKind::Raw,
-                    "null" => ParameterKind::Null,
-                    _ => ParameterKind::Text,
-                };
-                (n, r.text, kind)
-            })
+            .map(|n| remembered_value(&remembered, n))
             .collect();
         self.studio.params = Some(ParamsPrompt {
             scope,
+            revision,
             values,
             focus: true,
+            for_run,
         });
     }
 
     /// The statements to run: SQLCMD expanded, parameters replaced. `None` when the run waits
     /// for the values window or cannot start.
+    /// `forced`: the run a confirmation started (values approved before it are taken).
     pub(super) fn prepare_run(
         &mut self,
         scope: ExecuteScope,
         statements: Vec<StatementInfo>,
         dialect: &dyn Dialect,
+        forced: bool,
         state: &mut AppState,
     ) -> Option<PreparedRun> {
         let snapshot = prefs::snapshot();
@@ -744,10 +788,25 @@ impl SqlEditorDocument {
         if self.studio.sqlcmd {
             // The expansion reads files, so it runs as a task; when it is done the run starts
             // again and takes the expanded script.
-            let script = match self.studio.sqlcmd_ready.take() {
-                Some((ready_scope, script)) if ready_scope == scope => script,
-                _ => {
-                    if self.studio.sqlcmd_pending.is_none() {
+            let key = (scope, revision);
+            // An expansion of other text or another scope is stale.
+            if self
+                .studio
+                .sqlcmd_ready
+                .as_ref()
+                .is_some_and(|(k, _)| *k != key)
+            {
+                self.studio.sqlcmd_ready = None;
+            }
+            let script = match &self.studio.sqlcmd_ready {
+                Some((_, script)) => script,
+                None => {
+                    if self
+                        .studio
+                        .sqlcmd_pending
+                        .as_ref()
+                        .is_none_or(|(k, _)| *k != key)
+                    {
                         let source = statements
                             .iter()
                             .map(|s| s.text.as_str())
@@ -762,7 +821,7 @@ impl SqlEditorDocument {
                             })
                             .map_err(Into::into)
                         });
-                        self.studio.sqlcmd_pending = Some((scope, pending));
+                        self.studio.sqlcmd_pending = Some((key, pending));
                     }
                     return None;
                 }
@@ -779,23 +838,28 @@ impl SqlEditorDocument {
             .map(|s| params::find(&s.text, Some(&options)))
             .collect();
         if found.iter().any(|f| !f.is_empty()) {
-            let approved = self
-                .studio
-                .approved
-                .as_ref()
-                .filter(|(s, r, _)| *s == scope && *r == revision);
-            let Some((_, _, values)) = approved else {
-                let mut names = Vec::new();
-                for f in &found {
-                    for n in params::distinct_names(f) {
-                        if !names.contains(&n) {
-                            names.push(n);
-                        }
+            let mut names = Vec::new();
+            for f in &found {
+                for n in params::distinct_names(f) {
+                    if !names.contains(&n) {
+                        names.push(n);
                     }
                 }
-                self.open_params(scope, names, true);
+            }
+            // Values of this scope and text, for every name found, and not left behind by a
+            // confirmation the user declined.
+            let approved = self.studio.approved.as_ref().filter(|a| {
+                a.scope == scope
+                    && a.revision == revision
+                    && (forced || !a.awaiting_confirmation)
+                    && names.iter().all(|n| a.values.contains_key(n))
+            });
+            let Some(approved) = approved else {
+                self.studio.approved = None;
+                self.open_params(scope, revision, names, true);
                 return None;
             };
+            let values = &approved.values;
             for (s, f) in statements.iter_mut().zip(&found) {
                 if !f.is_empty() {
                     let (text, splices) = params::substitute_mapped(&s.text, f, values);
@@ -813,13 +877,15 @@ impl SqlEditorDocument {
         })
     }
 
-    /// The values window; Run writes the values and starts the run again.
+    /// The values window; Run writes the values and starts the run again, Save (opened from
+    /// the menu) only writes them.
     pub(super) fn params_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
         let Some(mut prompt) = self.studio.params.take() else {
             return;
         };
         let mut open = true;
         let mut run = false;
+        let mut save = false;
         let mut cancelled = false;
         let p = Palette::of(ctx);
         egui::Window::new(t("Params_Title"))
@@ -834,9 +900,12 @@ impl SqlEditorDocument {
                     .show(ui, |ui| {
                         for (i, (name, text, kind)) in prompt.values.iter_mut().enumerate() {
                             ui.label(RichText::new(name.as_str()).monospace());
-                            let r = ui.add_enabled(
-                                *kind != ParameterKind::Null,
-                                egui::TextEdit::singleline(text).desired_width(200.0),
+                            let r = widgets::name_field(
+                                ui.add_enabled(
+                                    *kind != ParameterKind::Null,
+                                    egui::TextEdit::singleline(text).desired_width(200.0),
+                                ),
+                                name,
                             );
                             if i == 0 && std::mem::take(&mut prompt.focus) {
                                 r.request_focus();
@@ -869,12 +938,41 @@ impl SqlEditorDocument {
                     {
                         run = true;
                     }
+                    if !prompt.for_run
+                        && widgets::button(ui, Some(icons::SAVE), t("Params_Save")).clicked()
+                    {
+                        save = true;
+                    }
                     if ui.button(t("Common_Cancel")).clicked() {
                         cancelled = true;
                     }
                 });
             });
-        if run {
+        // The text changed while the window was open: the names are found again, and a new
+        // one is shown for a value before anything runs.
+        let revision = self.editor.revision();
+        if (run || save) && prompt.revision != revision {
+            let names = self.parameter_names(prompt.scope, state);
+            let remembered = prefs::snapshot().variables;
+            let mut values = Vec::with_capacity(names.len());
+            let mut added = false;
+            for name in names {
+                match prompt.values.iter().position(|(n, _, _)| *n == name) {
+                    Some(i) => values.push(prompt.values.swap_remove(i)),
+                    None => {
+                        added = true;
+                        values.push(remembered_value(&remembered, name));
+                    }
+                }
+            }
+            prompt.values = values;
+            prompt.revision = revision;
+            if added {
+                self.studio.params = Some(prompt);
+                return;
+            }
+        }
+        if run || save {
             let dialect = self.dialect(state);
             let mut values = HashMap::new();
             let mut bad = None;
@@ -921,8 +1019,15 @@ impl SqlEditorDocument {
                     );
                 }
             });
-            self.studio.approved = Some((prompt.scope, self.editor.revision(), values));
-            self.execute(prompt.scope, true, state);
+            if run {
+                self.studio.approved = Some(ApprovedValues {
+                    scope: prompt.scope,
+                    revision: prompt.revision,
+                    values,
+                    awaiting_confirmation: false,
+                });
+                self.execute(prompt.scope, true, state);
+            }
         } else if open && !cancelled {
             self.studio.params = Some(prompt);
         } else {
@@ -988,9 +1093,18 @@ impl SqlEditorDocument {
             .push_decorated(Some(source), result, title, text, chart);
     }
 
+    /// A safety confirmation was asked before the run: the values approved for it are kept
+    /// only for the run that confirmation starts.
+    pub(super) fn awaiting_confirmation(&mut self) {
+        if let Some(approved) = &mut self.studio.approved {
+            approved.awaiting_confirmation = true;
+        }
+    }
+
     /// A run starts: statistics, diagnostics and the kept tabs.
     pub(super) fn begin_run(&mut self) {
         self.studio.approved = None;
+        self.studio.sqlcmd_ready = None;
         self.studio.stats = Some(RunStatistics::new());
         self.studio.diagnostics.clear();
         self.studio.diagnostics_dirty = true;
@@ -1138,15 +1252,15 @@ impl SqlEditorDocument {
     pub(super) fn poll_studio(&mut self, state: &mut AppState) {
         self.check_unknown_names(state);
         self.poll_saved(state);
-        if let Some((scope, pending)) = &self.studio.sqlcmd_pending
+        if let Some((key, pending)) = &self.studio.sqlcmd_pending
             && let Some(outcome) = pending.poll()
         {
-            let scope = *scope;
+            let key = *key;
             self.studio.sqlcmd_pending = None;
             match outcome {
                 Ok(script) => {
-                    self.studio.sqlcmd_ready = Some((scope, script));
-                    state.send(AppCommand::ExecuteForced(scope));
+                    self.studio.sqlcmd_ready = Some((key, script));
+                    state.send(AppCommand::ExecuteForced(key.0));
                 }
                 Err(e) => {
                     let detail = state.report(&e, "Editor_SqlcmdFailed");
@@ -1238,7 +1352,10 @@ impl SqlEditorDocument {
             && let Some(outcome) = take_finished(&mut picker.pending)
         {
             match outcome {
-                Ok(items) => picker.items = items,
+                Ok(items) => {
+                    picker.lowered = items.iter().map(|i| i.to_lowercase()).collect();
+                    picker.items = items;
+                }
                 Err(e) => picker.error = Some(e.to_string()),
             }
         }
@@ -1248,7 +1365,7 @@ impl SqlEditorDocument {
                 .and_then(workbench::query::first_result_set)
             {
                 Ok(_) => {
-                    self.keywords_for = None;
+                    self.catalogue_changed();
                     if let Some(s) = &self.session {
                         state.send(AppCommand::InvalidateExplorer { session_id: s.id() });
                     }
@@ -1409,13 +1526,16 @@ impl SqlEditorDocument {
                     .push((k.keyword.clone(), k.body.clone()));
             }
         }
-        decorations.hover = self
-            .studio
-            .hover_cache
-            .get(&self.studio.hover_word)
-            .cloned()
-            .flatten()
-            .map(|card| (self.studio.hover_word.clone(), card));
+        // Copied only when the hovered word or its card changes, not every frame.
+        let word = &self.studio.hover_word;
+        let card = self.studio.hover_cache.get(word).and_then(|c| c.as_deref());
+        let current = decorations
+            .hover
+            .as_ref()
+            .map(|(w, c)| (w.as_str(), c.as_str()));
+        if current != card.map(|c| (word.as_str(), c)) {
+            decorations.hover = card.map(|c| (word.clone(), c.to_string()));
+        }
         self.editor.decorations = decorations;
     }
 
@@ -1476,7 +1596,8 @@ impl SqlEditorDocument {
     /// The selector, the JOIN suggestions and the values windows.
     pub(super) fn studio_windows(&mut self, ctx: &egui::Context, state: &mut AppState) {
         self.params_window(ctx, state);
-        if let Some(items) = self.studio.join_items.clone() {
+        // Taken out and put back while open: nothing is copied per frame.
+        if let Some(items) = self.studio.join_items.take() {
             let mut open = true;
             let mut chosen = None;
             egui::Window::new(t("Editor_SuggestJoins"))
@@ -1497,8 +1618,8 @@ impl SqlEditorDocument {
             if let Some(i) = chosen {
                 self.editor.insert(&format!("\n{}", items[i]));
             }
-            if !open || chosen.is_some() {
-                self.studio.join_items = None;
+            if open && chosen.is_none() && self.studio.join_items.is_none() {
+                self.studio.join_items = Some(items);
             }
         }
         let Some(mut picker) = self.studio.picker.take() else {
@@ -1516,8 +1637,12 @@ impl SqlEditorDocument {
         .collapsible(false)
         .default_width(320.0)
         .show(ctx, |ui| {
-            let r = ui
-                .add(egui::TextEdit::singleline(&mut picker.filter).hint_text(t("Columns_Search")));
+            let r = widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut picker.filter).hint_text(t("Columns_Search")),
+                ),
+                t("Columns_Search"),
+            );
             if picker.items.is_empty() && picker.pending.is_none() {
                 r.request_focus();
             }
@@ -1531,10 +1656,11 @@ impl SqlEditorDocument {
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
-                    for item in picker
+                    for (item, _) in picker
                         .items
                         .iter()
-                        .filter(|i| i.to_lowercase().contains(&needle))
+                        .zip(&picker.lowered)
+                        .filter(|(_, l)| l.contains(&needle))
                     {
                         if ui.selectable_label(false, item).clicked() {
                             chosen = Some(item.clone());
@@ -1545,8 +1671,9 @@ impl SqlEditorDocument {
                 chosen = picker
                     .items
                     .iter()
-                    .find(|i| i.to_lowercase().contains(&needle))
-                    .cloned();
+                    .zip(&picker.lowered)
+                    .find(|(_, l)| l.contains(&needle))
+                    .map(|(i, _)| i.clone());
             }
         });
         if let Some(name) = chosen {
@@ -1649,14 +1776,26 @@ impl SqlEditorDocument {
                     let folder = dir.clone();
                     let descriptor = BackgroundTaskDescriptor::new("Saved_Listing")
                         .category(BackgroundTaskCategory::General);
-                    self.studio.saved_listing =
-                        Some(state.spawn(descriptor, move |_, _| Ok(list_sql_files(&folder))));
+                    self.studio.saved_listing = Some(state.spawn(descriptor, move |_, _| {
+                        Ok(list_sql_files(&folder)
+                            .into_iter()
+                            .map(|path| {
+                                let rel = path.strip_prefix(&folder).unwrap_or(&path).display();
+                                let label = format!("{}  {rel}", icons::SQL_FILE);
+                                (path, label)
+                            })
+                            .collect())
+                    }));
                 }
+                let mut refreshed = false;
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.studio.save_name)
-                            .hint_text(t("Saved_NameHint"))
-                            .desired_width(150.0),
+                    widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.studio.save_name)
+                                .hint_text(t("Saved_NameHint"))
+                                .desired_width(150.0),
+                        ),
+                        t("Saved_NameHint"),
                     );
                     if ui
                         .add(IconButton::new(icons::SAVE, t("Saved_Save")))
@@ -1677,7 +1816,7 @@ impl SqlEditorDocument {
                         .add(IconButton::new(icons::REFRESH, t("Metadata_Refresh")))
                         .clicked()
                     {
-                        self.studio.saved = None;
+                        refreshed = true;
                         shared::reload_keywords(state.paths.user_data_dir());
                     }
                 });
@@ -1686,7 +1825,8 @@ impl SqlEditorDocument {
                         .size(11.0)
                         .color(p.muted),
                 );
-                let files = self.studio.saved.clone().unwrap_or_default();
+                // Borrowed out and put back: nothing is copied per frame.
+                let files = self.studio.saved.take().unwrap_or_default();
                 let mut action = None;
                 egui::ScrollArea::vertical()
                     .id_salt(("saved", self.id))
@@ -1694,15 +1834,11 @@ impl SqlEditorDocument {
                         if files.is_empty() {
                             widgets::hint(ui, t("Saved_Empty"));
                         }
-                        for path in files {
-                            let rel = path
-                                .strip_prefix(&dir)
-                                .unwrap_or(&path)
-                                .display()
-                                .to_string();
-                            let r =
-                                ui.selectable_label(false, format!("{}  {rel}", icons::SQL_FILE));
-                            if r.double_clicked() || r.clicked() {
+                        for (path, label) in &files {
+                            let r = ui.selectable_label(false, label);
+                            // One open per click: a double-click's second click focuses the
+                            // tab the first one opened.
+                            if r.clicked() {
                                 state.send(workbench::cmd(
                                     workbench::StudioCommand::OpenSavedQuery(path.clone()),
                                 ));
@@ -1719,6 +1855,11 @@ impl SqlEditorDocument {
                             });
                         }
                     });
+                // Put back unless the list was dropped meanwhile (Refresh).
+                if self.studio.saved_listing.is_none() && self.studio.saved.is_none() && !refreshed
+                {
+                    self.studio.saved = Some(files);
+                }
                 if let Some((path, delete)) = action
                     && self.studio.saved_io.is_none()
                 {
@@ -2137,7 +2278,15 @@ mod saved_query_tests {
         );
         assert_eq!(
             saved_query_path(dir, "a\\b.txt"),
-            Some(dir.join("a").join("b.txt"))
+            Some(dir.join("a").join("b.txt.sql"))
+        );
+        assert_eq!(
+            saved_query_path(dir, "report.2024"),
+            Some(dir.join("report.2024.sql"))
+        );
+        assert_eq!(
+            saved_query_path(dir, "daily.SQL"),
+            Some(dir.join("daily.SQL"))
         );
         for bad in [
             "",
@@ -2150,5 +2299,70 @@ mod saved_query_tests {
         ] {
             assert_eq!(saved_query_path(dir, bad), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+    use crate::documents::sql_editor::TitleSource;
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir);
+        let stores = crate::stores::Stores::open(&paths, gogosql_providers::registry());
+        AppState::new(egui::Context::default(), paths, stores)
+    }
+
+    fn approve(doc: &mut SqlEditorDocument, values: &[(&str, &str)]) {
+        doc.studio.params = None;
+        doc.studio.approved = Some(ApprovedValues {
+            scope: ExecuteScope::Script,
+            revision: doc.editor.revision(),
+            values: values
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            awaiting_confirmation: false,
+        });
+    }
+
+    fn prepare(doc: &mut SqlEditorDocument, forced: bool, state: &mut AppState) -> bool {
+        let dialect = gogosql_provider_sqlite::SqliteDialect::instance();
+        let statements = doc.statements_for(ExecuteScope::Script, dialect.as_ref());
+        doc.prepare_run(
+            ExecuteScope::Script,
+            statements,
+            dialect.as_ref(),
+            forced,
+            state,
+        )
+        .is_some()
+    }
+
+    #[test]
+    fn values_are_asked_again_when_a_name_has_none_or_a_confirmation_was_declined() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let mut doc =
+            SqlEditorDocument::new(1, TitleSource::Untitled(1), "SELECT :a, :b".into(), None);
+        // No values yet: the window opens with both names, for this revision.
+        assert!(!prepare(&mut doc, false, &mut state));
+        let prompt = doc.studio.params.as_ref().expect("values window");
+        assert_eq!(prompt.revision, doc.editor.revision());
+        assert_eq!(prompt.values.len(), 2);
+        // A name without a value (added while the window was open) asks again.
+        approve(&mut doc, &[("a", "1")]);
+        assert!(!prepare(&mut doc, false, &mut state));
+        assert!(doc.studio.params.is_some());
+        // Every value: the run is prepared.
+        approve(&mut doc, &[("a", "1"), ("b", "2")]);
+        assert!(prepare(&mut doc, false, &mut state));
+        // A confirmation came in between: only the run it starts takes the values…
+        doc.awaiting_confirmation();
+        assert!(prepare(&mut doc, true, &mut state));
+        // …a plain Run after declining it asks for them again.
+        assert!(!prepare(&mut doc, false, &mut state));
+        assert!(doc.studio.params.is_some());
+        assert!(doc.studio.approved.is_none());
     }
 }

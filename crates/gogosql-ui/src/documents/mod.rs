@@ -161,3 +161,31 @@ impl DocumentIds {
         self.next
     }
 }
+
+/// `prefix` followed by the first ordinal from `start` that no name in `taken` holds (compared
+/// without case): the one rule every generated constraint, index or column name follows.
+pub fn unique_name<S: AsRef<str>>(taken: &[S], prefix: &str, start: usize) -> String {
+    let mut ordinal = start;
+    loop {
+        let candidate = format!("{prefix}{ordinal}");
+        if !taken
+            .iter()
+            .any(|e| e.as_ref().eq_ignore_ascii_case(&candidate))
+        {
+            return candidate;
+        }
+        ordinal += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn unique_names_skip_the_taken_ones() {
+        assert_eq!(
+            super::unique_name(&["ck_t_1", "CK_T_2"], "ck_t_", 1),
+            "ck_t_3"
+        );
+        assert_eq!(super::unique_name::<&str>(&[], "fk_", 2), "fk_2");
+    }
+}

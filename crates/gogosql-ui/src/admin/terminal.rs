@@ -97,7 +97,8 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
             ("kitty", &[]),
             ("xterm", &["-e"]),
         ];
-        let mut last = String::from("no terminal emulator found");
+        // A terminal that is not installed is skipped; any other failure is the one reported.
+        let mut last: Option<String> = None;
         for (terminal, prefix) in candidates {
             let mut c = Command::new(terminal);
             c.args(prefix).arg(&cmd.program).args(&cmd.args);
@@ -109,10 +110,16 @@ pub fn launch(cmd: &NativeCommand) -> Result<(), String> {
                     super::reap(child);
                     return Ok(());
                 }
-                Err(e) => last = format!("{terminal}: {e}"),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => last = Some(format!("{terminal}: {e}")),
             }
         }
-        Err(last)
+        Err(last.unwrap_or_else(|| {
+            format!(
+                "GGS-ADMIN-0040: {}",
+                crate::i18n::t("Admin_NoTerminalEmulator")
+            )
+        }))
     }
 }
 

@@ -69,7 +69,8 @@ confirm; transfers and comparisons run in the background with a live log.
   ran, newest first; Repeat opens the wizard on its summary with the same choices. When the
   export's connection is saved but not open, Repeat opens it the usual way (asking for the
   password of an **Ask every time** connection, without opening an editor) and the wizard
-  follows once it is open; the list itself is read in the background.
+  follows once it is open; the list itself is read in the background, and **Remove from the history**
+  and **Clear the history** rewrite the history file in the background too.
 
 ## Import data
 
@@ -193,13 +194,15 @@ Copies tables from one connection to another, of the same engine or a different 
     and triggers.
   - Each object is Identical, Different, Only in source or Only in target; Hide identical keeps
     the list short. An object whose definition cannot be read on either side (a missing grant,
-    a timeout, an engine that cannot script it) is marked Unreadable, with the reason on hover
+    a timeout, an engine that cannot script it), a table included, is marked Unreadable, with the reason on hover
     and in the detail pane: it is never checked and never written in the script, so a definition
     that could not be read never drops the target's object.
   - Selecting an object shows source and target DDL side by side, differences highlighted, and the
     statements that bring the target in line.
   - Tick the objects to include in the Migration script; "Drop what is only in the target" adds
-    the drops. Apply to target, Open in editor or Save script….
+    the drops. Apply to target, Open in editor or Save script… (a notification says "The
+    migration script was saved"). The object list and the side-by-side DDL lay out only the
+    lines in view, so thousands of objects or a long routine body stay fast.
 - **Notes:** tables are compared across engines (types translated); other objects are compared by
   their CREATE scripts and only between connections of the same engine. A schema name is
   ignored only where it qualifies a name (`s.t`, `"s".t`, `[s].t`), never inside another
@@ -270,8 +273,11 @@ Collects objects from several connections and deploys them together.
   addresses, cities, phone numbers, dates, numbers, text sized to the column) and draws foreign
   key values from the rows the referenced tables really hold: a foreign key over several columns
   takes all of them from the same parent row, and at most 5000 parent keys are read per foreign
-  key. An integer primary key counts on from the largest key the table already holds, and a key
-  the database fills (identity, or a default such as a sequence) is left out, so the rows insert
-  next to existing ones. The INSERTs are previewed, then run (more than 1 MB of them as a large
+  key. Whole numbers stay within the column's type (TINYINT up to 127, or 255 unsigned;
+  SMALLINT up to 32767; NUMBER(2) up to 99, and so on). An integer primary key, TINYINT and
+  SMALLINT included, counts on from the largest key the table already holds and is never NULL;
+  when the type cannot hold that many more keys the generator refuses ("The key column … cannot
+  hold that many more rows", `GGS-ADM-0103`). A key the database fills (identity, or a default
+  such as a sequence) is left out, so the rows insert next to existing ones. The INSERTs are previewed, then run (more than 1 MB of them as a large
   script, see Run SQL file).
 - **Notes:** not available on read-only connections.

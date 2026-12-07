@@ -40,6 +40,9 @@ use std::time::Duration;
 /// out and the user told so.
 pub const MAX_TABLES: usize = 150;
 
+/// The most foreign-key hops "Depth" reaches around the picked tables.
+pub const MAX_DEPTH: usize = 5;
+
 const WIDTH: f32 = 230.0;
 pub(crate) const HEADER: f32 = 30.0;
 pub(crate) const ROW: f32 = 19.0;
@@ -225,13 +228,7 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
                 )
             } else {
                 let overlap = fr.left() < tr.right() && tr.left() < fr.right();
-                let (start, sd, end, ed) = if overlap {
-                    (pos2(fr.right(), y_from), 1.0, pos2(tr.right(), y_to), 1.0)
-                } else if tr.center().x >= fr.center().x {
-                    (pos2(fr.right(), y_from), 1.0, pos2(tr.left(), y_to), -1.0)
-                } else {
-                    (pos2(fr.left(), y_from), -1.0, pos2(tr.right(), y_to), 1.0)
-                };
+                let (start, sd, end, ed) = link_ends(fr, tr, y_from, y_to);
                 let reach = if overlap {
                     36.0 + (y_to - y_from).abs() * 0.08
                 } else {
@@ -514,6 +511,8 @@ pub struct ErDiagramDocument {
     editing_note: Option<usize>,
     /// Neighbours added around picked tables, in foreign-key hops.
     depth: usize,
+    /// The depth of the last read started, so a value that settles where it was reads nothing.
+    loaded_depth: usize,
     text_dialog: Option<(PendingDialog, crate::admin::er_export::TextFormat)>,
     /// A layout file being saved (`false`) or opened (`true`).
     layout_dialog: Option<(PendingDialog, bool)>,
@@ -530,15 +529,34 @@ pub struct ErDiagramDocument {
     /// script until applied.
     edit_mode: bool,
     linking: Option<usize>,
-    pending: Vec<String>,
-    /// Columns added on the diagram and not yet applied, by table key: drawn in their box and
-    /// part of the pending script.
-    added: Vec<(String, ColumnDefinition)>,
+    /// The proposed changes, one entry per changed table.
+    pending: Vec<PendingTable>,
+    /// What each box draws that is derived from its definition (key, row type texts and
+    /// markers), rebuilt when the boxes change rather than every frame.
+    boxes: Vec<BoxCache>,
     /// Why the last link drawn was refused (the engine cannot add that foreign key), reported
     /// once by the next frame.
     link_refused: Option<String>,
     /// The "Add column" form, open on one table.
     column_form: Option<ColumnForm>,
+}
+
+/// The marker drawn in front of a column of a box.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowMark {
+    None,
+    Added,
+    Key,
+    Link,
+}
+
+/// One box's derived drawing data.
+#[derive(Debug, Clone, Default)]
+struct BoxCache {
+    key: String,
+    title: String,
+    /// Per column: the type text and the marker.
+    rows: Vec<(String, RowMark)>,
 }
 
 /// The "Add column" form of edit mode.
@@ -549,137 +567,225 @@ pub struct ColumnForm {
     pub type_name: String,
     pub nullable: bool,
     pub default: String,
-    /// What is wrong with the column, as a localization key.
-    pub error: Option<&'static str>,
+    /// What is wrong with the column, already localized.
+    pub error: Option<String>,
     /// The engine's types, offered by the type box (read once when the form opens).
     pub types: Vec<String>,
 }
 
-/// The statements adding `column` to `table` (as read from the database, with the columns
-/// already added on the diagram in `added_before`), written by the engine's DDL generator:
-/// a plain ADD COLUMN where the engine has one, a rebuild where it must.
-pub fn add_column_statements(
-    dialect: &dyn gogosql_sql::Dialect,
-    table: &TableDefinition,
-    added_before: &[&ColumnDefinition],
-    column: &ColumnDefinition,
-) -> Result<Vec<String>, &'static str> {
-    if column.name.trim().is_empty() {
-        return Err("Er_ColumnNameRequired");
-    }
-    if column.type_name.trim().is_empty() {
-        return Err("Er_ColumnTypeRequired");
-    }
-    let taken = table
-        .columns
-        .iter()
-        .chain(added_before.iter().copied())
-        .any(|c| c.name.eq_ignore_ascii_case(column.name.trim()));
-    if taken {
-        return Err("Er_ColumnExists");
-    }
-    // What the database will hold before this column: every column is an existing one.
-    let mut original = table.clone();
-    original
-        .columns
-        .extend(added_before.iter().map(|c| (*c).clone()));
-    for c in &mut original.columns {
-        c.original_name = Some(c.name.clone());
-    }
-    let mut modified = original.clone();
-    let mut new = column.clone();
-    new.name = new.name.trim().to_string();
-    new.original_name = None;
-    modified.columns.push(new);
-    let script = dialect.ddl().generate_alter(dialect, &original, &modified);
-    if script.statements.is_empty() {
-        return Err("Er_ColumnNotSupported");
-    }
-    Ok(script.statements)
+/// The changes proposed on one table in edit mode, owned in one place: the table as read, the
+/// table as it will be (every column and foreign key added on the diagram), and the engine
+/// generator's whole script between the two. A new change regenerates the script, so an engine
+/// that rebuilds the table for each change keeps everything proposed before it.
+#[derive(Debug, Clone)]
+pub struct PendingTable {
+    pub key: String,
+    /// As read, every column marked existing.
+    original: TableDefinition,
+    /// As it will be once the script runs.
+    pub modified: TableDefinition,
+    /// Columns and foreign keys proposed.
+    pub changes: usize,
+    /// The script, without terminators.
+    pub statements: Vec<String>,
+    /// Limitations the generator reported for the changes accepted so far.
+    limitations: usize,
 }
 
-/// The statements adding a foreign key from `child` to `parent`'s primary key, written by the
-/// engine's DDL generator: an existing column named after the referenced table and key is
-/// used, otherwise one is added (returned, so the diagram shows it). `Err` carries the reason
-/// the engine cannot do it (no primary key, or what the generator reports).
-pub fn foreign_key_statements(
-    dialect: &dyn gogosql_sql::Dialect,
-    child: &TableDefinition,
-    added_before: &[&ColumnDefinition],
-    parent: &TableDefinition,
-) -> Result<(Vec<String>, Vec<ColumnDefinition>), String> {
-    let key: Vec<&ColumnDefinition> = parent.primary_key_columns();
-    if key.is_empty() {
-        return Err(tf("Er_LinkNoKey", &[&parent.name]));
+impl PendingTable {
+    pub fn new(table: &TableDefinition) -> Self {
+        let mut original = table.clone();
+        for c in &mut original.columns {
+            c.original_name = Some(c.name.clone());
+        }
+        Self {
+            key: table_key(table.schema_name.as_deref(), &table.name),
+            modified: original.clone(),
+            original,
+            changes: 0,
+            statements: Vec::new(),
+            limitations: 0,
+        }
     }
-    // What the database holds now: every column, the ones added earlier included, exists.
-    let mut original = child.clone();
-    original
-        .columns
-        .extend(added_before.iter().map(|c| (*c).clone()));
-    for c in &mut original.columns {
-        c.original_name = Some(c.name.clone());
-    }
-    let mut modified = original.clone();
-    let mut added = Vec::new();
-    let mut columns = Vec::new();
-    for k in &key {
-        let candidates = [
-            format!("{}_{}", parent.name, k.name),
-            format!("{}{}", parent.name, k.name),
-            k.name.clone(),
-        ];
-        let existing = candidates.iter().find_map(|c| {
-            original
-                .columns
-                .iter()
-                .find(|x| x.name.eq_ignore_ascii_case(c) && !(x.is_primary_key && c == &k.name))
-                .map(|x| x.name.clone())
-        });
-        let column = match existing {
-            Some(c) => c,
-            None => {
-                let mut new = ColumnDefinition::new(candidates[0].to_lowercase(), &k.type_name);
-                new.original_name = None;
-                modified.columns.push(new.clone());
-                added.push(new);
-                candidates[0].to_lowercase()
-            }
-        };
-        columns.push(column);
-    }
-    modified
-        .foreign_keys
-        .push(gogosql_abstractions::ForeignKeyDefinition {
-            name: format!("fk_{}_{}", child.name, parent.name).to_lowercase(),
-            original_name: None,
-            columns,
-            referenced_schema: parent.schema_name.clone(),
-            referenced_table: parent.name.clone(),
-            referenced_columns: key.iter().map(|c| c.name.clone()).collect(),
-            on_delete: Default::default(),
-            on_update: Default::default(),
-        });
-    let script = dialect.ddl().generate_alter(dialect, &original, &modified);
-    if !script.limitations.is_empty() || script.statements.is_empty() {
-        let reasons: Vec<String> = script
-            .limitations
+
+    /// Whether `column` is one added on the diagram.
+    pub fn is_added(&self, column: &str) -> bool {
+        self.modified
+            .columns
             .iter()
-            .map(|l| {
-                let args: Vec<&dyn ToString> =
-                    l.arguments.iter().map(|a| a as &dyn ToString).collect();
-                tf(&l.message_key, &args)
-            })
-            .collect();
-        return Err(if reasons.is_empty() {
-            t("Er_LinkNotSupported").to_string()
-        } else {
-            reasons.join(" ")
-        });
+            .any(|c| c.original_name.is_none() && c.name == column)
     }
-    Ok((script.statements, added))
+
+    /// Adds `column` to the table; on error nothing changes and the reason is returned.
+    pub fn add_column(
+        &mut self,
+        dialect: &dyn gogosql_sql::Dialect,
+        column: &ColumnDefinition,
+    ) -> Result<(), String> {
+        let name = column.name.trim();
+        if name.is_empty() {
+            return Err(t("Er_ColumnNameRequired").to_string());
+        }
+        if column.type_name.trim().is_empty() {
+            return Err(t("Er_ColumnTypeRequired").to_string());
+        }
+        if self
+            .modified
+            .columns
+            .iter()
+            .any(|c| c.name.eq_ignore_ascii_case(name))
+        {
+            return Err(t("Er_ColumnExists").to_string());
+        }
+        let mut modified = self.modified.clone();
+        let mut new = column.clone();
+        new.name = name.to_string();
+        new.original_name = None;
+        modified.columns.push(new);
+        self.regenerate(dialect, modified, false, "Er_ColumnNotSupported")
+    }
+
+    /// Adds a foreign key to `parent`'s primary key: a column named after the referenced table
+    /// and key is used when no other key of the table holds it, otherwise one is added
+    /// (returned, so the diagram shows it). The key's name is unique in the table. On error
+    /// nothing changes and the reason is returned (no primary key, or what the generator says).
+    pub fn add_foreign_key(
+        &mut self,
+        dialect: &dyn gogosql_sql::Dialect,
+        parent: &TableDefinition,
+    ) -> Result<Vec<ColumnDefinition>, String> {
+        let key: Vec<&ColumnDefinition> = parent.primary_key_columns();
+        if key.is_empty() {
+            return Err(tf("Er_LinkNoKey", &[&parent.name]));
+        }
+        let mut modified = self.modified.clone();
+        let mut added = Vec::new();
+        let mut columns = Vec::new();
+        for k in &key {
+            let base = format!("{}_{}", parent.name, k.name).to_lowercase();
+            let candidates = [
+                base.clone(),
+                format!("{}{}", parent.name, k.name),
+                k.name.clone(),
+            ];
+            // A column another key already uses is not taken again (two links to the same
+            // table, say billing and shipping, need two columns).
+            let in_a_key = |name: &str| {
+                modified
+                    .foreign_keys
+                    .iter()
+                    .flat_map(|f| f.columns.iter())
+                    .chain(columns.iter())
+                    .any(|c| c.eq_ignore_ascii_case(name))
+            };
+            let existing = candidates.iter().find_map(|c| {
+                modified
+                    .columns
+                    .iter()
+                    .find(|x| {
+                        x.name.eq_ignore_ascii_case(c)
+                            && !(x.is_primary_key && c == &k.name)
+                            && !in_a_key(&x.name)
+                    })
+                    .map(|x| x.name.clone())
+            });
+            let column = match existing {
+                Some(c) => c,
+                None => {
+                    let taken: Vec<&str> =
+                        modified.columns.iter().map(|c| c.name.as_str()).collect();
+                    let name = if taken.iter().any(|n| n.eq_ignore_ascii_case(&base)) {
+                        super::unique_name(&taken, &base, 2)
+                    } else {
+                        base
+                    };
+                    let mut new = ColumnDefinition::new(name.clone(), &k.type_name);
+                    new.original_name = None;
+                    modified.columns.push(new.clone());
+                    added.push(new);
+                    name
+                }
+            };
+            columns.push(column);
+        }
+        let base = format!("fk_{}_{}", self.original.name, parent.name).to_lowercase();
+        let taken: Vec<&str> = modified
+            .foreign_keys
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        let name = if taken.iter().any(|n| n.eq_ignore_ascii_case(&base)) {
+            super::unique_name(&taken, &base, 2)
+        } else {
+            base
+        };
+        modified
+            .foreign_keys
+            .push(gogosql_abstractions::ForeignKeyDefinition {
+                name,
+                original_name: None,
+                columns,
+                referenced_schema: parent.schema_name.clone(),
+                referenced_table: parent.name.clone(),
+                referenced_columns: key.iter().map(|c| c.name.clone()).collect(),
+                on_delete: Default::default(),
+                on_update: Default::default(),
+            });
+        self.regenerate(dialect, modified, true, "Er_LinkNotSupported")?;
+        Ok(added)
+    }
+
+    /// Writes the whole script from the table as read to `modified` and keeps it; refused when
+    /// the generator writes nothing or, when `strict`, reports a new limitation.
+    fn regenerate(
+        &mut self,
+        dialect: &dyn gogosql_sql::Dialect,
+        modified: TableDefinition,
+        strict: bool,
+        fallback: &str,
+    ) -> Result<(), String> {
+        let script = dialect
+            .ddl()
+            .generate_alter(dialect, &self.original, &modified);
+        if (strict && script.limitations.len() > self.limitations) || script.statements.is_empty() {
+            let reasons: Vec<String> = script
+                .limitations
+                .iter()
+                .map(|l| {
+                    let args: Vec<&dyn ToString> =
+                        l.arguments.iter().map(|a| a as &dyn ToString).collect();
+                    tf(&l.message_key, &args)
+                })
+                .collect();
+            return Err(if reasons.is_empty() {
+                t(fallback).to_string()
+            } else {
+                reasons.join(" ")
+            });
+        }
+        let terminator = dialect.statement_terminator();
+        self.statements = script
+            .statements
+            .iter()
+            .map(|s| s.trim_end().trim_end_matches(terminator).to_string())
+            .collect();
+        self.limitations = script.limitations.len();
+        self.modified = modified;
+        self.changes += 1;
+        Ok(())
+    }
 }
 
+/// The pending script of every changed table, in the order the tables were first changed.
+pub fn pending_script(pending: &[PendingTable]) -> String {
+    let mut script = pending
+        .iter()
+        .flat_map(|p| p.statements.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(";\n");
+    script.push(';');
+    script
+}
 /// The parts of a diagram only a layout file keeps: its notes and header colours.
 #[derive(Debug, Default, Clone, PartialEq)]
 struct LayoutMarks {
@@ -850,6 +956,17 @@ fn draw_notation(
 
 impl ErDiagramDocument {
     pub fn new(state: &AppState, id: DocumentId, session: Arc<Session>, scope: ErScope) -> Self {
+        Self::with_depth(state, id, session, scope, 0)
+    }
+
+    /// A diagram that also draws the tables within `depth` foreign-key hops of the picked ones.
+    pub fn with_depth(
+        state: &AppState,
+        id: DocumentId,
+        session: Arc<Session>,
+        scope: ErScope,
+        depth: usize,
+    ) -> Self {
         let mut document = Self {
             id,
             session,
@@ -875,7 +992,8 @@ impl ErDiagramDocument {
             notes: Vec::new(),
             moving_note: None,
             editing_note: None,
-            depth: 0,
+            depth: depth.min(MAX_DEPTH),
+            loaded_depth: 0,
             text_dialog: None,
             layout_dialog: None,
             file_writes: Vec::new(),
@@ -885,7 +1003,7 @@ impl ErDiagramDocument {
             edit_mode: false,
             linking: None,
             pending: Vec::new(),
-            added: Vec::new(),
+            boxes: Vec::new(),
             link_refused: None,
             column_form: None,
         };
@@ -901,6 +1019,7 @@ impl ErDiagramDocument {
         let session = self.session.clone();
         let scope = self.scope.clone();
         let depth = self.depth;
+        self.loaded_depth = depth;
         let descriptor = BackgroundTaskDescriptor::new("Er_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
@@ -928,45 +1047,54 @@ impl ErDiagramDocument {
         }));
     }
 
-    /// A foreign key from `from` (the referencing table) to `to`'s primary key, written by the
-    /// engine's DDL generator ([`foreign_key_statements`]): `Ok(None)` for a link onto itself,
-    /// `Err(reason)` when the engine cannot add it.
-    fn propose_foreign_key(
-        &self,
-        from: usize,
-        to: usize,
-    ) -> Result<Option<(String, Vec<ColumnDefinition>)>, String> {
+    /// The pending changes of the table with `key`, started from its definition as read.
+    fn pending_entry(&mut self, key: &str) -> Option<&mut PendingTable> {
+        let index = match self.pending.iter().position(|p| p.key == key) {
+            Some(i) => i,
+            None => {
+                let original = self
+                    .originals
+                    .iter()
+                    .find(|o| table_key(o.schema_name.as_deref(), &o.name) == key)?;
+                self.pending.push(PendingTable::new(original));
+                self.pending.len() - 1
+            }
+        };
+        self.pending.get_mut(index)
+    }
+
+    /// Drops a pending entry left without changes (its first change was refused).
+    fn drop_unchanged(&mut self) {
+        self.pending.retain(|p| p.changes > 0);
+    }
+
+    /// A foreign key from `from` (the referencing table) to `to`'s primary key, added to the
+    /// child table's pending changes ([`PendingTable::add_foreign_key`]); a link onto itself
+    /// does nothing, `Err(reason)` when the engine cannot add it.
+    fn link(&mut self, from: usize, to: usize) -> Result<(), String> {
         if from == to {
-            return Ok(None);
+            return Ok(());
         }
-        let (Some(child), Some(target)) = (self.tables.get(from), self.tables.get(to)) else {
-            return Ok(None);
+        let (Some(child), Some(target)) = (self.boxes.get(from), self.boxes.get(to)) else {
+            return Ok(());
         };
-        let (child_key, parent_key) = (child.key(), target.key());
-        let find = |key: &str| {
-            self.originals
-                .iter()
-                .find(|o| table_key(o.schema_name.as_deref(), &o.name) == key)
-        };
-        let (Some(child_full), Some(parent)) = (find(&child_key), find(&parent_key)) else {
-            return Ok(None);
-        };
-        let before: Vec<&ColumnDefinition> = self
-            .added
+        let (child_key, parent_key) = (child.key.clone(), target.key.clone());
+        let Some(parent) = self
+            .originals
             .iter()
-            .filter(|(k, _)| *k == child_key)
-            .map(|(_, c)| c)
-            .collect();
+            .find(|o| table_key(o.schema_name.as_deref(), &o.name) == parent_key)
+            .cloned()
+        else {
+            return Ok(());
+        };
         let dialect = self.session.dialect();
-        foreign_key_statements(dialect.as_ref(), child_full, &before, parent).map(|(sql, added)| {
-            let terminator = dialect.statement_terminator();
-            let sql = sql
-                .iter()
-                .map(|s| s.trim_end().trim_end_matches(terminator).to_string())
-                .collect::<Vec<_>>()
-                .join(";\n");
-            Some((sql, added))
-        })
+        let result = match self.pending_entry(&child_key) {
+            Some(entry) => entry.add_foreign_key(dialect.as_ref(), &parent).map(|_| ()),
+            None => Ok(()),
+        };
+        self.drop_unchanged();
+        self.apply_keys_only();
+        result
     }
 
     /// Hands the pending script to the apply dialog (the "Apply pending" button and Ctrl+S);
@@ -979,7 +1107,7 @@ impl ErDiagramDocument {
             crate::admin::apply_sql::ApplySql::new(
                 self.session.clone(),
                 t("Er_PendingScript"),
-                self.pending.join(";\n") + ";",
+                pending_script(&self.pending),
             )
             .then(vec![crate::commands::AppCommand::DocumentAction {
                 id: self.id,
@@ -992,11 +1120,12 @@ impl ErDiagramDocument {
     /// Forgets the pending script and takes the columns it would have added off the boxes.
     fn clear_pending(&mut self) {
         self.pending.clear();
-        for (key, column) in std::mem::take(&mut self.added) {
-            if let Some(table) = self.tables.iter_mut().find(|t| t.key() == key) {
-                table.definition.columns.retain(|c| c.name != column.name);
-            }
-        }
+        self.apply_keys_only();
+    }
+
+    /// Columns and foreign keys proposed, over every table.
+    fn pending_changes(&self) -> usize {
+        self.pending.iter().map(|p| p.changes).sum()
     }
 
     /// Opens the "Add column" form on table `index`, with the engine's first type proposed.
@@ -1067,8 +1196,8 @@ impl ErDiagramDocument {
             {
                 cancel = true;
             }
-            if let Some(error) = form.error {
-                ui.label(RichText::new(t(error)).color(p.danger).size(12.0));
+            if let Some(error) = &form.error {
+                ui.label(RichText::new(error.as_str()).color(p.danger).size(12.0));
             }
         });
         if cancel {
@@ -1078,79 +1207,112 @@ impl ErDiagramDocument {
         }
     }
 
-    /// Adds the column of the form to the pending script and to its box.
+    /// Adds the column of the form to its table's pending changes and to its box.
     fn submit_column_form(&mut self) {
-        let Some(form) = &mut self.column_form else {
+        let Some(form) = &self.column_form else {
             return;
         };
-        let Some(table) = self.tables.get(form.table) else {
-            self.column_form = None;
-            return;
-        };
-        let key = table.key();
-        let Some(original) = self
-            .originals
-            .iter()
-            .find(|o| table_key(o.schema_name.as_deref(), &o.name) == key)
-        else {
+        let Some(key) = self.boxes.get(form.table).map(|b| b.key.clone()) else {
             self.column_form = None;
             return;
         };
         let mut column = ColumnDefinition::new(form.name.trim(), form.type_name.trim());
         column.is_nullable = form.nullable;
         column.default_expression = Some(form.default.trim().to_string()).filter(|d| !d.is_empty());
-        let before: Vec<&ColumnDefinition> = self
-            .added
-            .iter()
-            .filter(|(k, _)| *k == key)
-            .map(|(_, c)| c)
-            .collect();
         let dialect = self.session.dialect();
-        match add_column_statements(dialect.as_ref(), original, &before, &column) {
-            Ok(statements) => {
-                let terminator = dialect.statement_terminator();
-                self.pending.push(
-                    statements
-                        .iter()
-                        .map(|s| s.trim_end().trim_end_matches(terminator).to_string())
-                        .collect::<Vec<_>>()
-                        .join(";\n"),
-                );
-                if !self.keys_only
-                    && let Some(table) = self.tables.get_mut(form.table)
-                {
-                    table.definition.columns.push(column.clone());
-                }
-                self.added.push((key, column));
+        let result = match self.pending_entry(&key) {
+            Some(entry) => entry.add_column(dialect.as_ref(), &column),
+            None => {
                 self.column_form = None;
+                return;
             }
-            Err(error) => form.error = Some(error),
+        };
+        self.drop_unchanged();
+        match result {
+            Ok(()) => {
+                self.column_form = None;
+                self.apply_keys_only();
+            }
+            Err(error) => {
+                if let Some(form) = &mut self.column_form {
+                    form.error = Some(error);
+                }
+            }
         }
     }
 
+    /// Puts every box's definition back from the one place that owns it: the pending changes
+    /// of its table when there are some, the definition as read otherwise (keys only when the
+    /// view asks for it), then recomputes the lines and the drawing cache.
     fn apply_keys_only(&mut self) {
         for t in &mut self.tables {
             let k = t.key();
-            if let Some(o) = self
+            let pending = self
+                .pending
+                .iter()
+                .find(|p| p.key == k)
+                .map(|p| &p.modified);
+            let read = self
                 .originals
                 .iter()
-                .find(|o| table_key(o.schema_name.as_deref(), &o.name) == k)
-            {
+                .find(|o| table_key(o.schema_name.as_deref(), &o.name) == k);
+            if let Some(d) = pending.or(read) {
                 t.definition = if self.keys_only {
-                    keys_only(o)
+                    keys_only(d)
                 } else {
-                    let mut d = o.clone();
-                    d.columns.extend(
-                        self.added
-                            .iter()
-                            .filter(|(key, _)| *key == k)
-                            .map(|(_, c)| c.clone()),
-                    );
-                    d
+                    d.clone()
                 };
             }
         }
         self.relations = relations(&self.tables);
+        self.rebuild_boxes();
+    }
+
+    /// Recomputes what the boxes draw from their definitions.
+    fn rebuild_boxes(&mut self) {
+        let show_schema = !matches!(self.scope, ErScope::Schema(Some(_)));
+        self.boxes = self
+            .tables
+            .iter()
+            .map(|table| {
+                let key = table.key();
+                let d = &table.definition;
+                let pending = self.pending.iter().find(|p| p.key == key);
+                let title = match &d.schema_name {
+                    Some(schema) if show_schema => {
+                        format!("{}  {schema}.{}", icons::TABLE, d.name)
+                    }
+                    _ => format!("{}  {}", icons::TABLE, d.name),
+                };
+                let rows = d
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        let mark = if pending.is_some_and(|p| p.is_added(&column.name)) {
+                            RowMark::Added
+                        } else if column.is_primary_key {
+                            RowMark::Key
+                        } else if d.foreign_keys.iter().any(|f| {
+                            f.columns
+                                .iter()
+                                .any(|c| c.eq_ignore_ascii_case(&column.name))
+                        }) {
+                            RowMark::Link
+                        } else {
+                            RowMark::None
+                        };
+                        let type_name = column.type_name.to_lowercase();
+                        let text = if column.is_nullable {
+                            type_name
+                        } else {
+                            format!("{type_name} *")
+                        };
+                        (text, mark)
+                    })
+                    .collect();
+                BoxCache { key, title, rows }
+            })
+            .collect();
     }
 
     fn layout(&self) -> crate::admin::er_export::ErLayout {
@@ -1446,9 +1608,12 @@ impl ErDiagramDocument {
         let mut color_change: Option<(String, Option<[u8; 3]>)> = None;
         let mut focus_to: Option<usize> = None;
         let mut focus_step: Option<isize> = None;
+        if self.boxes.len() != self.tables.len() {
+            self.rebuild_boxes();
+        }
         for (index, table) in self.tables.iter().enumerate() {
             let screen = self.canvas.rect_to_screen(origin, table.rect());
-            let table_key = table.key();
+            let cache = &self.boxes[index];
             // Boxes out of view are not drawn, but stay in the accessibility tree and in the
             // keyboard's Tab order.
             if screen.intersects(rect) {
@@ -1472,7 +1637,7 @@ impl ErDiagramDocument {
                         sw: 0,
                         se: 0,
                     },
-                    match self.colors.get(&table.key()) {
+                    match self.colors.get(&cache.key) {
                         Some([r, g, b]) if ui.visuals().dark_mode => {
                             crate::theme::rgb([*r, *g, *b]).gamma_multiply(0.35)
                         }
@@ -1480,47 +1645,28 @@ impl ErDiagramDocument {
                         None => p.accent_soft,
                     },
                 );
-                let title = match &table.definition.schema_name {
-                    Some(schema) if !matches!(self.scope, ErScope::Schema(Some(_))) => {
-                        format!("{}  {schema}.{}", icons::TABLE, table.definition.name)
-                    }
-                    _ => format!("{}  {}", icons::TABLE, table.definition.name),
-                };
                 painter.text(
                     header.left_center() + vec2(8.0 * zoom, 0.0),
                     Align2::LEFT_CENTER,
-                    title,
+                    &cache.title,
                     FontId::proportional(13.0 * zoom),
                     p.foreground,
                 );
-                let fk_columns: Vec<&str> = table
-                    .definition
-                    .foreign_keys
-                    .iter()
-                    .flat_map(|f| f.columns.iter().map(String::as_str))
-                    .collect();
                 if zoom > 0.45 {
-                    for (i, column) in table.definition.columns.iter().enumerate() {
+                    for (i, (column, (type_text, mark))) in
+                        table.definition.columns.iter().zip(&cache.rows).enumerate()
+                    {
                         let top = screen.top() + (HEADER + i as f32 * ROW) * zoom;
                         let row = Rect::from_min_max(
                             pos2(screen.left(), top),
                             pos2(screen.right(), top + ROW * zoom),
                         );
-                        let pending_column = self
-                            .added
-                            .iter()
-                            .any(|(k, c)| *k == table_key && c.name == column.name);
-                        let marker = if pending_column {
-                            Some((icons::PLUS, p.success))
-                        } else if column.is_primary_key {
-                            Some((icons::KEY, p.warning))
-                        } else if fk_columns
-                            .iter()
-                            .any(|c| c.eq_ignore_ascii_case(&column.name))
-                        {
-                            Some((icons::LINK, p.accent))
-                        } else {
-                            None
+                        let pending_column = *mark == RowMark::Added;
+                        let marker = match mark {
+                            RowMark::Added => Some((icons::PLUS, p.success)),
+                            RowMark::Key => Some((icons::KEY, p.warning)),
+                            RowMark::Link => Some((icons::LINK, p.accent)),
+                            RowMark::None => None,
                         };
                         if let Some((glyph, color)) = marker {
                             painter.text(
@@ -1551,11 +1697,6 @@ impl ErDiagramDocument {
                             font,
                             name_color,
                         );
-                        let type_text = if column.is_nullable {
-                            column.type_name.to_lowercase()
-                        } else {
-                            format!("{} *", column.type_name.to_lowercase())
-                        };
                         painter.text(
                             row.right_center() - vec2(8.0 * zoom, 0.0),
                             Align2::RIGHT_CENTER,
@@ -1608,7 +1749,7 @@ impl ErDiagramDocument {
             if response.clicked() || response.drag_started() {
                 clicked = Some(index);
             }
-            let key = table_key;
+            let key = &cache.key;
             response.context_menu(|ui| {
                 ui.label(RichText::new(t("Er_Color")).size(12.0));
                 ui.horizontal(|ui| {
@@ -1694,23 +1835,10 @@ impl ErDiagramDocument {
                             .rect_to_screen(origin, t.rect())
                             .contains(pointer)
                     });
-                    if let Some(to) = target {
-                        match self.propose_foreign_key(from, to) {
-                            Ok(Some((sql, added))) => {
-                                self.pending.push(sql);
-                                let key = self.tables[from].key();
-                                for column in added {
-                                    if !self.keys_only {
-                                        self.tables[from].definition.columns.push(column.clone());
-                                    }
-                                    self.added.push((key.clone(), column));
-                                }
-                            }
-                            Ok(None) => {}
-                            Err(reason) => {
-                                self.link_refused = Some(reason);
-                            }
-                        }
+                    if let Some(to) = target
+                        && let Err(reason) = self.link(from, to)
+                    {
+                        self.link_refused = Some(reason);
                     }
                     self.linking = None;
                 }
@@ -1810,7 +1938,6 @@ impl Document for ErDiagramDocument {
             "save" => self.apply_pending(state),
             APPLIED => {
                 self.pending.clear();
-                self.added.clear();
                 self.session.invalidate(None);
                 self.load(state);
             }
@@ -1827,6 +1954,7 @@ impl Document for ErDiagramDocument {
             connection_id: super::connection_id(&self.session),
             schema,
             tables,
+            depth: self.depth,
         })
     }
 
@@ -1889,7 +2017,8 @@ impl Document for ErDiagramDocument {
                         auto_layout(&mut self.tables);
                         self.fit_pending = true;
                     }
-                    self.relations = relations(&self.tables);
+                    // Pending changes stay drawn across a refresh.
+                    self.apply_keys_only();
                     self.left_out = left_out;
                     self.selected = self.selected.filter(|i| *i < self.tables.len());
                     self.column_form = None;
@@ -1924,6 +2053,7 @@ impl Document for ErDiagramDocument {
         }
 
         let mut refresh = false;
+        let mut reload = false;
         widgets::toolbar(ui, |ui| {
             ui.label(
                 RichText::new(tf(
@@ -2066,12 +2196,17 @@ impl Document for ErDiagramDocument {
                 if matches!(self.scope, ErScope::Tables(_)) {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(t("Er_Depth"));
-                        if ui
-                            .add(egui::DragValue::new(&mut self.depth).range(0..=5))
-                            .changed()
+                        let label = ui.label(t("Er_Depth"));
+                        let response = ui
+                            .add(egui::DragValue::new(&mut self.depth).range(0..=MAX_DEPTH))
+                            .labelled_by(label.id);
+                        // The catalogue did not change: the diagram is read again once the
+                        // value settles (released, typed, or stepped), never per drag step.
+                        if response.drag_stopped()
+                            || response.lost_focus()
+                            || (response.changed() && !response.dragged() && !response.has_focus())
                         {
-                            refresh = true;
+                            reload = true;
                         }
                     });
                 }
@@ -2192,7 +2327,7 @@ impl Document for ErDiagramDocument {
                         egui::Button::new(format!(
                             "{}  {}",
                             icons::PLAY,
-                            tf("Er_ApplyPending", &[&self.pending.len()])
+                            tf("Er_ApplyPending", &[&self.pending_changes()])
                         )),
                     )
                     .on_hover_text(shortcut)
@@ -2215,7 +2350,10 @@ impl Document for ErDiagramDocument {
             widgets::toolbar(ui, |ui| {
                 ui.label(RichText::new(t("Er_Note")).size(12.0).color(p.muted));
                 if let Some(note) = self.notes.get_mut(i) {
-                    ui.add(egui::TextEdit::singleline(&mut note.text).desired_width(360.0));
+                    widgets::name_field(
+                        ui.add(egui::TextEdit::singleline(&mut note.text).desired_width(360.0)),
+                        t("Er_Note"),
+                    );
                 }
                 if ui
                     .add(IconButton::new(icons::DELETE, t("Er_DeleteNote")))
@@ -2254,6 +2392,8 @@ impl Document for ErDiagramDocument {
         }
         if refresh {
             self.session.invalidate(None);
+        }
+        if refresh || (reload && self.depth != self.loaded_depth) {
             self.load(state);
         }
     }
@@ -2369,7 +2509,7 @@ mod tests {
 
 #[cfg(test)]
 mod foreign_key_tests {
-    use super::foreign_key_statements;
+    use super::PendingTable;
     use gogosql_abstractions::{ColumnDefinition, TableDefinition};
 
     fn table(name: &str, columns: &[(&str, &str, bool)]) -> TableDefinition {
@@ -2388,13 +2528,22 @@ mod foreign_key_tests {
         }
     }
 
+    fn link(
+        dialect: &dyn gogosql_sql::Dialect,
+        child: &TableDefinition,
+        parent: &TableDefinition,
+    ) -> Result<(Vec<String>, Vec<ColumnDefinition>), String> {
+        let mut pending = PendingTable::new(child);
+        let added = pending.add_foreign_key(dialect, parent)?;
+        Ok((pending.statements, added))
+    }
+
     #[test]
     fn the_link_goes_through_the_engine_generator() {
         let customers = table("customers", &[("id", "INT", true), ("name", "TEXT", false)]);
         let orders = table("orders", &[("id", "INT", true)]);
         let mysql = gogosql_provider_mysql::MySqlDialect::instance();
-        let (statements, added) =
-            foreign_key_statements(mysql.as_ref(), &orders, &[], &customers).unwrap();
+        let (statements, added) = link(mysql.as_ref(), &orders, &customers).unwrap();
         assert_eq!(
             added.len(),
             1,
@@ -2409,11 +2558,11 @@ mod foreign_key_tests {
             "orders",
             &[("id", "INT", true), ("customers_id", "INT", false)],
         );
-        let (_, added) = foreign_key_statements(mysql.as_ref(), &orders, &[], &customers).unwrap();
+        let (_, added) = link(mysql.as_ref(), &orders, &customers).unwrap();
         assert!(added.is_empty());
         // No primary key to point at: refused with the reason.
         let plain = table("plain", &[("a", "INT", false)]);
-        let reason = foreign_key_statements(mysql.as_ref(), &orders, &[], &plain).unwrap_err();
+        let reason = link(mysql.as_ref(), &orders, &plain).unwrap_err();
         assert!(reason.contains("plain"), "{reason}");
     }
 
@@ -2426,10 +2575,70 @@ mod foreign_key_tests {
                 as std::sync::Arc<dyn gogosql_sql::Dialect>,
             gogosql_provider_duckdb::DuckDbDialect::instance(),
         ] {
-            match foreign_key_statements(dialect.as_ref(), &orders, &[], &customers) {
+            match link(dialect.as_ref(), &orders, &customers) {
                 Ok((statements, _)) => assert!(!statements.is_empty()),
                 Err(reason) => assert!(!reason.is_empty()),
             }
         }
+    }
+
+    /// A rebuild engine: the second link from the same table keeps the first, because the
+    /// table's whole script is written again from every change proposed on it.
+    #[test]
+    fn two_links_from_one_table_keep_both_keys_on_sqlite() {
+        let sqlite = gogosql_provider_sqlite::SqliteDialect::instance();
+        let customers = table("customers", &[("id", "INTEGER", true)]);
+        let products = table("products", &[("id", "INTEGER", true)]);
+        let orders = table("orders", &[("id", "INTEGER", true)]);
+        let mut pending = PendingTable::new(&orders);
+        pending
+            .add_foreign_key(sqlite.as_ref(), &customers)
+            .unwrap();
+        pending.add_foreign_key(sqlite.as_ref(), &products).unwrap();
+        let mut column = ColumnDefinition::new("note", "TEXT");
+        column.is_nullable = true;
+        pending.add_column(sqlite.as_ref(), &column).unwrap();
+        assert_eq!(pending.changes, 3);
+        let script = super::pending_script(std::slice::from_ref(&pending));
+        assert!(script.contains("fk_orders_customers"), "{script}");
+        assert!(script.contains("fk_orders_products"), "{script}");
+        assert!(script.contains("note"), "{script}");
+        // The script runs and leaves both keys.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE customers (id INTEGER PRIMARY KEY);
+             CREATE TABLE products (id INTEGER PRIMARY KEY);
+             CREATE TABLE orders (id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        db.execute_batch(&script).unwrap();
+        let keys: Vec<String> = db
+            .prepare("SELECT \"table\" FROM pragma_foreign_key_list('orders') ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(keys, ["customers", "products"]);
+    }
+
+    /// Two links to the same table (billing and shipping) get two columns and two key names.
+    #[test]
+    fn a_second_link_to_the_same_table_gets_its_own_column_and_name() {
+        let mysql = gogosql_provider_mysql::MySqlDialect::instance();
+        let customers = table("customers", &[("id", "INT", true)]);
+        let orders = table("orders", &[("id", "INT", true)]);
+        let mut pending = PendingTable::new(&orders);
+        let first = pending.add_foreign_key(mysql.as_ref(), &customers).unwrap();
+        let second = pending.add_foreign_key(mysql.as_ref(), &customers).unwrap();
+        assert_eq!(first[0].name, "customers_id");
+        assert_eq!(second[0].name, "customers_id2");
+        let names: Vec<&str> = pending
+            .modified
+            .foreign_keys
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        assert_eq!(names, ["fk_orders_customers", "fk_orders_customers2"]);
     }
 }

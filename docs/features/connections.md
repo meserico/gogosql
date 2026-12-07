@@ -162,8 +162,9 @@ Moves saved connections between machines.
   wrong passphrase or damaged file, `GGS-IMP-0003` passphrase needed, `GGS-IMP-0004` not a
   connection export); writing an export can fail with `GGS-IMP-0005` (the connections could not
   be written), `GGS-SEC-0003` (no random bytes for the salt) or `GGS-SEC-0004` (encryption
-  failed), shown in the dialog with its code. The passphrase key derivation and the
-  file are handled in the background, so the window keeps responding.
+  failed), shown in the dialog with its code. The passphrase key derivation, the file and the
+  saving of imported connections are handled in the background, so the window keeps
+  responding; closing the dialog during an export stops it before the file is written.
 - **Notes:** passwords are left out by default; without encryption they are readable by anyone
   with the file. An export file can come from anyone, so nothing in it runs when you connect:
   on import the **Password command** and the **SQL run after connecting** are removed (a

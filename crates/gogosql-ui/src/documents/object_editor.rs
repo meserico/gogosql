@@ -150,6 +150,27 @@ fn editor_env<'a>(
     }
 }
 
+/// Points `node` at the object a saved body renamed it to (when the name differs), so the tab,
+/// its reload and its next DROP follow the object rather than describing one that is gone.
+pub(crate) fn follow_rename(node: &mut MetadataNode, schema: Option<String>, new_name: String) {
+    if new_name.eq_ignore_ascii_case(&node.name) {
+        return;
+    }
+    node.id = match node.parent_id.as_deref().filter(|p| !p.is_empty()) {
+        Some(parent) => format!("{parent}/{new_name}"),
+        // No parent: the old id with its last segment replaced, never "/name".
+        None => match node.id.rsplit_once('/') {
+            Some((prefix, _)) => format!("{prefix}/{new_name}"),
+            None => new_name.clone(),
+        },
+    };
+    node.name = new_name;
+    node.qualified_name = None;
+    if schema.is_some() {
+        node.schema_name = schema;
+    }
+}
+
 /// What is wrong with a view's name, as a localization key.
 pub fn view_name_error(name: &str) -> Option<&'static str> {
     if name.trim().is_empty() {
@@ -168,7 +189,10 @@ pub fn view_name_error(name: &str) -> Option<&'static str> {
 /// With `parts` (the statement was read), the whole CREATE VIEW is written again: the name as
 /// it is now, `text` as the query, and what the engine wrote around the query (DEFINER, a
 /// column list) carried through. Without them the editor showed the complete statement the
-/// reader could not split, so `text` is sent as written, never wrapped in another CREATE VIEW.
+/// reader could not split, so `text` is sent as written, never wrapped in another CREATE VIEW,
+/// and never followed by a DROP: the name inside the statement is not provably the new one, so
+/// a rename is refused there (see [`ViewEditorDocument::can_rename`]) rather than risking a
+/// drop of the view the statement just created.
 pub fn view_save_script(
     dialect: &dyn gogosql_sql::Dialect,
     parts: Option<&ViewStatementParts>,
@@ -177,24 +201,10 @@ pub fn view_save_script(
     name: &str,
     text: &str,
 ) -> String {
-    let renaming = name != original_name;
     let Some(parts) = parts else {
-        let statement = text.trim().to_string();
-        if !renaming {
-            return statement;
-        }
-        let terminator = dialect.statement_terminator();
-        let created = if terminator.is_empty() || statement.ends_with(terminator) {
-            statement
-        } else {
-            statement + terminator
-        };
-        return format!(
-            "{created}{}DROP VIEW {}{terminator}",
-            dialect.script_separator(),
-            dialect.qualified_name(schema, original_name)
-        );
+        return text.trim().to_string();
     };
+    let renaming = name != original_name;
     let statement = view_statement::write(
         &ViewStatementParts {
             select: text.to_string(),
@@ -262,8 +272,14 @@ impl ViewEditorDocument {
         self.loaded = true;
     }
 
+    /// Whether the name field may change the view's name: only when the statement was split,
+    /// so the name written is the one created and the DROP provably names another view.
+    fn can_rename(&self) -> bool {
+        self.parts.is_some()
+    }
+
     fn is_renaming(&self) -> bool {
-        !self.name.trim().is_empty() && self.name.trim() != self.original_name
+        self.can_rename() && !self.name.trim().is_empty() && self.name.trim() != self.original_name
     }
 
     fn has_changes(&self) -> bool {
@@ -345,12 +361,7 @@ impl ViewEditorDocument {
         self.original_name = name.clone();
         if renaming {
             // The tab follows the view to its new name rather than describing one that is gone.
-            self.node.id = match self.node.parent_id.as_deref() {
-                Some(parent) if !parent.is_empty() => format!("{parent}/{name}"),
-                _ => name.clone(),
-            };
-            self.node.name = name.clone();
-            self.node.qualified_name = None;
+            follow_rename(&mut self.node, None, name.clone());
         }
         let key = if renaming {
             "View_Renamed"
@@ -458,8 +469,21 @@ impl Document for ViewEditorDocument {
                 ui.label(RichText::new(format!("{schema}.")).color(p.muted));
             }
             let name_error = view_name_error(&self.name);
-            ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(220.0))
-                .on_hover_text(t("View_NameTip"));
+            let can_rename = self.can_rename();
+            let tip = if can_rename {
+                t("View_NameTip")
+            } else {
+                t("View_RenameFromStatement")
+            };
+            widgets::name_field(
+                ui.add_enabled(
+                    can_rename,
+                    egui::TextEdit::singleline(&mut self.name).desired_width(220.0),
+                ),
+                t("View_Name"),
+            )
+            .on_hover_text(tip)
+            .on_disabled_hover_text(tip);
             if let Some(error) = name_error {
                 ui.label(RichText::new(t(error)).color(p.danger).size(12.0));
             } else if self.is_renaming() {
@@ -713,21 +737,8 @@ impl RoutineEditorDocument {
                 .dismiss_after(Duration::from_secs(4)),
         );
         // A body saved under another name renamed the routine: this tab follows it.
-        if let Some((schema, new_name)) = gogosql_sql::routine_header::try_read_name(&body)
-            && !new_name.eq_ignore_ascii_case(&self.node.name)
-        {
-            self.node.id = match self.node.parent_id.as_deref().filter(|p| !p.is_empty()) {
-                Some(parent) => format!("{parent}/{new_name}"),
-                // No parent: the old id with its last segment replaced, never "/name".
-                None => match self.node.id.rsplit_once('/') {
-                    Some((prefix, _)) => format!("{prefix}/{new_name}"),
-                    None => new_name.clone(),
-                },
-            };
-            self.node.name = new_name;
-            if schema.is_some() {
-                self.node.schema_name = schema;
-            }
+        if let Some((schema, new_name)) = gogosql_sql::routine_header::try_read_name(&body) {
+            follow_rename(&mut self.node, schema, new_name);
         }
         // The signature may have changed with the body.
         let session = self.session.clone();
@@ -776,7 +787,7 @@ impl RoutineEditorDocument {
                     } else {
                         parameter.name.clone()
                     };
-                    ui.label(RichText::new(name).family(theme::semibold_family()));
+                    ui.label(RichText::new(&name).family(theme::semibold_family()));
                     ui.label(
                         RichText::new(&parameter.type_name)
                             .color(p.muted)
@@ -795,14 +806,16 @@ impl RoutineEditorDocument {
                         parameter.direction,
                         RoutineParameterDirection::In | RoutineParameterDirection::InOut
                     );
-                    if ui
-                        .add_enabled(
+                    if widgets::name_field(
+                        ui.add_enabled(
                             input,
                             egui::TextEdit::singleline(value)
                                 .desired_width(220.0)
                                 .hint_text("NULL"),
-                        )
-                        .changed()
+                        ),
+                        &name,
+                    )
+                    .changed()
                     {
                         changed = true;
                     }
@@ -1115,16 +1128,66 @@ mod tests {
     }
 
     #[test]
-    fn a_statement_the_reader_could_not_split_is_saved_as_written() {
+    fn a_statement_the_reader_could_not_split_is_saved_as_written_and_never_dropped() {
         let text = "/* kept */ CREATE OR REPLACE VIEW v AS SELECT 1";
         for provider in gogosql_providers::all() {
             let dialect = provider.dialect();
-            let saved = view_save_script(dialect.as_ref(), None, None, "v", "v", text);
-            assert_eq!(saved, text);
-            let renamed = view_save_script(dialect.as_ref(), None, None, "v", "w", text);
-            assert!(renamed.starts_with(text), "{renamed}");
-            assert_eq!(renamed.matches("CREATE").count(), 1, "{renamed}");
-            assert!(renamed.contains("DROP VIEW"), "{renamed}");
+            for name in ["v", "w"] {
+                let saved = view_save_script(dialect.as_ref(), None, None, "v", name, text);
+                assert_eq!(saved, text);
+                assert!(!saved.contains("DROP"), "{saved}");
+            }
         }
+    }
+
+    #[test]
+    fn a_renamed_trigger_is_followed_by_its_tab() {
+        let mut node = MetadataNode::new(
+            "main/triggers/t_old",
+            "t_old",
+            gogosql_abstractions::MetadataNodeKind::Trigger,
+        );
+        let body = "CREATE TRIGGER t_new AFTER INSERT ON x BEGIN SELECT 1; END";
+        let (schema, name) =
+            gogosql_sql::routine_header::try_read_trigger_name(body).expect("named");
+        follow_rename(&mut node, schema, name);
+        assert_eq!(node.name, "t_new");
+        assert_eq!(node.id, "main/triggers/t_new");
+        // The same name, in another case, is not a rename.
+        follow_rename(&mut node, None, "T_NEW".into());
+        assert_eq!(node.name, "t_new");
+    }
+
+    #[test]
+    fn renaming_a_view_on_a_real_sqlite_file_keeps_it_under_the_new_name() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("views.db");
+        let db = rusqlite::Connection::open(&path).expect("open");
+        db.execute_batch("CREATE TABLE t (a INTEGER); CREATE VIEW v AS SELECT a FROM t;")
+            .expect("seed");
+        let dialect = gogosql_provider_sqlite::SqliteDialect::instance();
+        let definition: String = db
+            .query_row("SELECT sql FROM sqlite_master WHERE name = 'v'", [], |r| {
+                r.get(0)
+            })
+            .expect("definition");
+        let parts = view_statement::try_parse(&definition).expect("parsed");
+        let script = view_save_script(
+            dialect.as_ref(),
+            Some(&parts),
+            None,
+            "v",
+            "w",
+            &parts.select,
+        );
+        db.execute_batch(&script).expect("rename script");
+        let names: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
+            .and_then(|mut s| {
+                s.query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<String>, _>>()
+            })
+            .expect("views");
+        assert_eq!(names, vec!["w".to_string()], "{script}");
     }
 }

@@ -138,6 +138,24 @@ pub fn kept_descriptor<'a>(
     std::borrow::Cow::Owned(kept)
 }
 
+/// **Proxy** (GoF): the connection store as the interface may write to it, every save passing
+/// through [`kept_descriptor`]. Cheap to clone and `Send`, so a background task can save.
+#[derive(Clone)]
+pub struct ConnectionSaver {
+    store: Arc<gogosql_persistence::ConnectionStore>,
+    registry: Arc<ProviderRegistry>,
+}
+
+impl ConnectionSaver {
+    pub fn save(&self, descriptor: &ConnectionDescriptor) -> GgsResult<()> {
+        let descriptor = &*kept_descriptor(&self.registry, descriptor);
+        self.store.save(descriptor).map_err(|e| match e {
+            PersistenceError::Other(error) => error,
+            secret => GgsError::detailed(secret.to_detail(&descriptor.display_name)),
+        })
+    }
+}
+
 /// **Command** (GoF): one write for the background writer. Sent through a single channel, so a
 /// clear can never be overtaken by entries queued before it.
 enum StoreWrite {
@@ -330,6 +348,7 @@ impl Stores {
     /// deferred history to disk.
     pub fn shutdown(&self) {
         self.flush_writes();
+        crate::workbench::prefs::flush();
         if let Err(error) = self.persistence.queries.flush() {
             tracing::warn!(target: "gogosql_ui", "The query history could not be written: {error}");
         }
@@ -381,14 +400,16 @@ impl Stores {
     /// when the preference allows it, and never one typed each time or read from a command
     /// ([`kept_descriptor`]).
     pub fn save_connection(&self, descriptor: &ConnectionDescriptor) -> GgsResult<()> {
-        let descriptor = &*kept_descriptor(&self.registry, descriptor);
-        self.persistence
-            .connections
-            .save(descriptor)
-            .map_err(|e| match e {
-                PersistenceError::Other(error) => error,
-                secret => GgsError::detailed(secret.to_detail(&descriptor.display_name)),
-            })
+        self.connection_saver().save(descriptor)
+    }
+
+    /// A handle that saves connections from a background task, by the same rules as
+    /// [`save_connection`](Self::save_connection).
+    pub fn connection_saver(&self) -> ConnectionSaver {
+        ConnectionSaver {
+            store: self.persistence.connections.clone(),
+            registry: self.registry.clone(),
+        }
     }
 
     pub fn delete_connection(&self, id: uuid::Uuid) -> GgsResult<()> {
@@ -521,5 +542,64 @@ impl Stores {
     /// Where saved passwords are kept, as a localization key (shown under the preference).
     pub fn secret_location_key(&self) -> String {
         self.persistence.connections.secret_location_key()
+    }
+}
+
+#[cfg(test)]
+mod kept_descriptor_tests {
+    use super::kept_descriptor;
+    use gogosql_abstractions::connection_options::PASSWORD_SOURCE;
+    use gogosql_abstractions::{ConnectionDescriptor, ProviderId};
+    use std::borrow::Cow;
+
+    fn postgres(parameters: &[(&str, &str)]) -> ConnectionDescriptor {
+        ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "pg".into(),
+            provider_id: ProviderId::new("postgresql"),
+            parameters: parameters
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        }
+    }
+
+    fn password_name() -> &'static str {
+        let registry = gogosql_providers::registry();
+        let provider = registry.find(&ProviderId::new("postgresql")).unwrap();
+        gogosql_data::connection_setup::password_parameter(provider.as_ref()).unwrap()
+    }
+
+    #[test]
+    fn a_password_typed_each_time_is_never_kept() {
+        let registry = gogosql_providers::registry();
+        let password = password_name();
+        for source in ["Ask", "Command"] {
+            let d = postgres(&[(PASSWORD_SOURCE, source), (password, "typed")]);
+            let kept = kept_descriptor(&registry, &d);
+            assert!(matches!(kept, Cow::Owned(_)));
+            assert!(!kept.parameters.contains_key(password), "{source}");
+            assert_eq!(
+                kept.parameters.get(PASSWORD_SOURCE).map(String::as_str),
+                Some(source)
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_password_is_kept_and_nothing_is_copied_without_one() {
+        let registry = gogosql_providers::registry();
+        let password = password_name();
+        let saved = postgres(&[(password, "secret")]);
+        let kept = kept_descriptor(&registry, &saved);
+        assert!(matches!(kept, Cow::Borrowed(_)));
+        assert_eq!(
+            kept.parameters.get(password).map(String::as_str),
+            Some("secret")
+        );
+        let ask = postgres(&[(PASSWORD_SOURCE, "Ask")]);
+        assert!(matches!(kept_descriptor(&registry, &ask), Cow::Borrowed(_)));
     }
 }

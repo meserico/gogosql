@@ -386,10 +386,12 @@ fn diagram_ops(
             );
         }
     }
-    let _ = writeln!(out, "0.8 w");
     for table in tables {
         let r = table.rect();
-        let _ = write!(out, "{} rg {} RG ", rgb(P.card), rgb(P.border));
+        // The width is set with each box: a bold title drawn with a stroked face changes the
+        // line width (graphics state outlives the text object), and the next border must not
+        // inherit it.
+        let _ = write!(out, "0.8 w {} rg {} RG ", rgb(P.card), rgb(P.border));
         rounded_rect(&mut out, r, 6.0);
         let _ = writeln!(out, "B");
         let _ = writeln!(
@@ -1158,7 +1160,7 @@ impl PrintPanel {
                                 "Er_PrintMissingGlyphs",
                                 &[&missing.len(), &format!("{list}{more}")],
                             ))
-                            .color(ui.visuals().warn_fg_color),
+                            .color(crate::theme::Palette::of(ui.ctx()).warning),
                         )
                         .wrap(),
                     );

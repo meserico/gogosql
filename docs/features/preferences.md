@@ -72,7 +72,7 @@ Every main command can be rebound, starting from a preset.
     to edit a cell, Delete for rows). Rebinding them never changes the SQL editor's keys that
     share the same default, and the other way round.
   - Each command shows its key; click it and **Press keys…** to record a new one, or **Reset**
-    to go back to the default. A command can be left **(none)**. The key pressed while
+    to go back to the default (saved like any other change, and undone by **Cancel**). A command can be left **(none)**. The key pressed while
     recording is only recorded: it does not also run its current command.
   - Menus show the keys in force.
   - When one shortcut contains another (Ctrl+Alt+L and Ctrl+L), the one with more modifiers

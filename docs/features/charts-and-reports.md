@@ -58,8 +58,13 @@ a chart or one value.
 A canvas of tiles, each running a query and showing a chart, a small table or one value.
 
 - **Where:** Database > New dashboard; saved dashboards reopen from the Reports page (Open
-  dashboard lists the dashboards folder each time the menu opens).
+  dashboard lists the dashboards folder in the background each time the menu opens, with a
+  progress bar until the list arrives).
 - **How:**
+  - The dashboard runs on its own connection: the active one when it is created, or the one
+    picked in the toolbar, saved with the dashboard. When it closes the tiles say "This
+    dashboard runs on <name>, which is not connected…" and wait for it (or for another pick);
+    they never move to whatever connection is active.
   - Add tile / Edit tile / Remove tile; each tile has a title, SQL, a view, a Connection (its own
     or the dashboard's) and can be Full width. A tile pinned to a connection runs only there:
     when that connection is not open it says "This tile runs on <name>, which is not connected"
@@ -74,6 +79,8 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
     `${name}` or `:name`; choosing another value runs again every tile that names it. A tile
     whose variable has no value says "Choose a value for <name>". The pencil and the cross beside
     a drop-down edit or remove the variable; the choice made is saved with the dashboard.
+    Removing a tile or variable while another is being edited keeps that editor on its own
+    entry (it closes when its own entry is removed).
 - **Notes:** dashboards are saved as JSON files in the profile's `dashboards` folder. The
   first save names the file after the dashboard (letters, digits, `-` and `_`; `dashboard`
   when nothing is left) and never replaces another dashboard's file: a taken name gets a
@@ -93,5 +100,8 @@ highlighted.
   - Each connection gets a column with its rows. Cells, rows and columns that differ from the
     baseline are highlighted, and the header says "Same as the baseline" or "N differences"
     (with the baseline's rows missing). Columns are matched by name; rows by position, or by
-    their first column with "Match rows by first column".
-- **Notes:** up to 1000 rows are read per connection.
+    their first column with "Match rows by first column" (rows sharing a first-column value
+    are paired in order, each baseline row used once).
+- **Notes:** up to 1000 rows are read per connection; the cells are formatted once when a
+  result arrives and only the rows on screen are drawn. Dashboards and monitors are kept by
+  work sessions; a restored monitor adds each connection's column once that connection opens.

@@ -438,16 +438,16 @@ impl UsersAndRoles {
         let title = t(self.action.key());
         let mut dialog = if self.has_password() {
             let masked = self.sql_with(PASSWORD_MASK)?;
-            let statements = self
-                .session
-                .dialect()
-                .split(&real)
-                .into_iter()
-                .map(|s| s.text)
-                .collect();
-            ApplySql::new(self.session.clone(), title, String::new())
-                .statements(masked, statements)
-                .sensitive()
+            let dialect = self.session.dialect();
+            let split = |sql: &str| -> Vec<String> {
+                dialect.split(sql).into_iter().map(|s| s.text).collect()
+            };
+            let (statements, masked_statements) = (split(&real), split(&masked));
+            ApplySql::new(self.session.clone(), title, String::new()).secret_statements(
+                masked,
+                statements,
+                masked_statements,
+            )
         } else {
             ApplySql::new(self.session.clone(), title, real)
         };
@@ -764,5 +764,35 @@ mod password_tests {
         assert!(shown.contains(PASSWORD_MASK));
         let prepared = prepared.expect("prepared statements");
         assert!(prepared.iter().any(|s| s.contains("Sup3r-secret!")));
+
+        // The run log, its errors included, shows only the masked statements.
+        let info = |index: usize, text: &str| gogosql_abstractions::StatementInfo {
+            index,
+            text: text.trim().trim_end_matches(';').to_string(),
+            start_offset: 0,
+            length: text.len(),
+            start_line: 1,
+            kind: Default::default(),
+        };
+        let mut results = Vec::new();
+        for (index, text) in prepared.iter().enumerate() {
+            results.push(gogosql_abstractions::StatementResult::SchemaChange {
+                statement: info(index, text),
+                elapsed: Default::default(),
+            });
+            results.push(gogosql_abstractions::StatementResult::Error {
+                statement: info(index, text),
+                elapsed: Default::default(),
+                error: gogosql_abstractions::ErrorDetail::new("Er_LinkRefusedReason")
+                    .arg(format!("syntax error in {}", text.trim())),
+            });
+        }
+        let failure = format!("failed: {}", prepared[0]);
+        let log = dialog.log_of(&results, Some(&failure));
+        assert!(!log.contains("Sup3r-secret!"), "{log}");
+        for line in log.lines() {
+            assert!(!line.contains("Sup3r-secret!"), "{line}");
+        }
+        assert!(log.contains(PASSWORD_MASK), "{log}");
     }
 }

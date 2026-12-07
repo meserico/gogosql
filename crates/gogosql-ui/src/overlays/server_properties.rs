@@ -171,11 +171,14 @@ struct ViewRows {
     shown_for: Option<String>,
     started: bool,
     failed: Option<String>,
+    /// Whether the engine has this view, asked once when the dialog opens.
+    supported: bool,
 }
 
 impl ViewRows {
-    fn new(view: AdminView) -> Self {
+    fn new(view: AdminView, session: &Session) -> Self {
         Self {
+            supported: session.provider().admin().view_query(view).is_some(),
             view,
             loading: None,
             columns: Vec::new(),
@@ -254,14 +257,13 @@ impl ViewRows {
     fn table(
         &mut self,
         ui: &mut Ui,
-        session: &Session,
         id: &str,
         filter: &str,
         selected: Option<usize>,
         height: f32,
     ) -> Option<usize> {
         let p = Palette::of(ui.ctx());
-        if self.sql(session).is_none() {
+        if !self.supported {
             widgets::placeholder(ui, t("Admin_NotSupported"));
             return None;
         }
@@ -330,17 +332,24 @@ pub struct ServerProperties {
     value: String,
     /// The General tab's rows, built once when the dialog opens.
     facts: Vec<(String, String)>,
+    /// Whether the engine can change a variable, asked once when the dialog opens.
+    can_set: bool,
+    /// The variable and value last checked, and whether the engine accepts them: checked again
+    /// only when either changes, and the statement itself is built on click.
+    checked: Option<(String, String, bool)>,
 }
 
 impl ServerProperties {
     pub fn new(session: Arc<Session>) -> Self {
         Self {
             facts: facts(&session),
+            can_set: session.provider().admin().set_variable("x", "1").is_some(),
+            checked: None,
+            variables: ViewRows::new(AdminView::ServerVariables, &session),
+            databases: ViewRows::new(AdminView::DatabaseSizes, &session),
+            tables: ViewRows::new(AdminView::TableSizes, &session),
             session,
             tab: ServerTab::General,
-            variables: ViewRows::new(AdminView::ServerVariables),
-            databases: ViewRows::new(AdminView::DatabaseSizes),
-            tables: ViewRows::new(AdminView::TableSizes),
             filter: String::new(),
             selected: None,
             value: String::new(),
@@ -386,14 +395,10 @@ impl ServerProperties {
             self.variables.read(&self.session, state);
         }
         ui.add_space(4.0);
-        if let Some(i) = self.variables.table(
-            ui,
-            &self.session,
-            "server_variables",
-            &self.filter,
-            self.selected,
-            300.0,
-        ) {
+        if let Some(i) =
+            self.variables
+                .table(ui, "server_variables", &self.filter, self.selected, 300.0)
+        {
             self.selected = Some(i);
             let column = Self::value_column(&self.variables.columns);
             self.value = self.variables.rows[i]
@@ -402,12 +407,11 @@ impl ServerProperties {
                 .unwrap_or_default();
         }
         ui.add_space(6.0);
-        let can_set = admin.set_variable("x", "1").is_some();
+        let can_set = self.can_set;
         let name = self
             .selected
             .and_then(|i| self.variables.rows.get(i))
-            .and_then(|r| r.first())
-            .cloned();
+            .and_then(|r| r.first());
         ui.horizontal(|ui| {
             ui.label(RichText::new(t("Server_NewValue")).color(p.muted));
             let field = ui.add_enabled(
@@ -417,14 +421,19 @@ impl ServerProperties {
             field.widget_info(|| {
                 egui::WidgetInfo::labeled(egui::Role::TextInput, true, t("Server_NewValue"))
             });
-            let sql = name
-                .as_deref()
-                .and_then(|n| admin.set_variable(n, &self.value));
+            let valid = name.is_some_and(|n| match &self.checked {
+                Some((cn, cv, ok)) if cn == n && *cv == self.value => *ok,
+                _ => {
+                    let ok = admin.set_variable(n, &self.value).is_some();
+                    self.checked = Some((n.clone(), self.value.clone(), ok));
+                    ok
+                }
+            });
             let reason = if !can_set {
                 Some(t("Admin_NotSupported"))
             } else if name.is_none() {
                 Some(t("Server_SelectVariable"))
-            } else if sql.is_none() {
+            } else if !valid {
                 Some(t("Server_InvalidVariable"))
             } else {
                 None
@@ -439,7 +448,8 @@ impl ServerProperties {
                 None => response,
             };
             if response.clicked()
-                && let (Some(sql), Some(name)) = (sql, name.as_deref())
+                && let Some(name) = name
+                && let Some(sql) = admin.set_variable(name, &self.value)
             {
                 state.send(
                     super::super::admin::apply_sql::ApplySql::new(
@@ -473,24 +483,12 @@ impl ServerProperties {
         }
         ui.add_space(4.0);
         ui.label(RichText::new(t("Admin_View_DatabaseSizes")).family(theme::semibold_family()));
-        self.databases.table(
-            ui,
-            &self.session,
-            "server_db_sizes",
-            &self.filter,
-            None,
-            130.0,
-        );
+        self.databases
+            .table(ui, "server_db_sizes", &self.filter, None, 130.0);
         ui.add_space(8.0);
         ui.label(RichText::new(t("Admin_View_TableSizes")).family(theme::semibold_family()));
-        self.tables.table(
-            ui,
-            &self.session,
-            "server_table_sizes",
-            &self.filter,
-            None,
-            200.0,
-        );
+        self.tables
+            .table(ui, "server_table_sizes", &self.filter, None, 200.0);
     }
 }
 

@@ -97,12 +97,6 @@ pub fn dragged_tables(ctx: &egui::Context) -> Option<DraggedTables> {
         .then_some(dragged)
 }
 
-/// Names a control that has no label of its own, for screen readers (built only when one asks).
-fn accessible_name(ui: &egui::Ui, response: &egui::Response, name: impl FnOnce() -> String) {
-    ui.ctx()
-        .accesskit_node_builder(response.id, |node| node.set_label(name()));
-}
-
 /// Where tables can be dropped: a connection (open or only saved), and on it a schema.
 pub struct DropTarget<'a> {
     pub descriptor: &'a gogosql_abstractions::ConnectionDescriptor,
@@ -425,7 +419,9 @@ impl Overlay for TransferData {
                             ui.horizontal(|ui| {
                                 let name = &m.source.name;
                                 let r = ui.add(egui::Checkbox::without_text(&mut m.include));
-                                accessible_name(ui, &r, || tf("Transfer_IncludeTable", &[name]));
+                                crate::widgets::accessible_name(&r, || {
+                                    tf("Transfer_IncludeTable", &[name])
+                                });
                                 if ui.selectable_label(i == self.selected, name).clicked() {
                                     self.selected = i;
                                 }
@@ -434,7 +430,9 @@ impl Overlay for TransferData {
                                     egui::TextEdit::singleline(&mut m.target_name)
                                         .desired_width(140.0),
                                 );
-                                accessible_name(ui, &r, || tf("Transfer_TargetNameOf", &[name]));
+                                crate::widgets::accessible_name(&r, || {
+                                    tf("Transfer_TargetNameOf", &[name])
+                                });
                             });
                         }
                     });
@@ -451,22 +449,22 @@ impl Overlay for TransferData {
                                         let name = &c.source;
                                         let r =
                                             ui.add(egui::Checkbox::without_text(&mut c.include));
-                                        accessible_name(ui, &r, || {
-                                            tf("Transfer_IncludeTable", &[name])
+                                        crate::widgets::accessible_name(&r, || {
+                                            tf("Transfer_IncludeColumn", &[name])
                                         });
                                         ui.label(name);
                                         let r = ui.add(
                                             egui::TextEdit::singleline(&mut c.target)
                                                 .desired_width(110.0),
                                         );
-                                        accessible_name(ui, &r, || {
+                                        crate::widgets::accessible_name(&r, || {
                                             tf("Transfer_TargetNameOf", &[name])
                                         });
                                         let r = ui.add(
                                             egui::TextEdit::singleline(&mut c.target_type)
                                                 .desired_width(120.0),
                                         );
-                                        accessible_name(ui, &r, || {
+                                        crate::widgets::accessible_name(&r, || {
                                             tf("Transfer_TargetTypeOf", &[name])
                                         });
                                         ui.end_row();

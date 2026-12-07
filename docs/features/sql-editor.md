@@ -84,12 +84,17 @@ error card that links back to the statement.
 
 Scripts can hold placeholders that are filled in before the statement reaches the engine.
 
-- **Where:** asked automatically when running; Query > Parameters and variables.
+- **Where:** asked automatically when running; Query > Parameters and variables (which also
+  offers Save values, to remember the values without running).
 - **How:**
   - Recognised forms: `:name`, `?` (numbered in order), `&var` / `&&var`, `${var}`.
   - Each value is written as Text, Number, "SQL as typed" or NULL.
   - Values are remembered for the next run. Once Run is pressed they are used for that run, a
     confirmation the connection asks for on the way included: the window is not shown twice.
+    When that confirmation is declined, the next Run asks for the values again.
+  - The values belong to the text the window was opened for: when the text changes while the
+    window is open, Run finds the placeholders again and a new one gets its own row before
+    anything runs; a placeholder without a value never reaches the engine.
 - **Notes:** placeholders inside strings, comments and quoted identifiers are left alone.
 
 ## Result format hints in comments
@@ -179,7 +184,9 @@ A side panel with the outline of the script and your library of saved queries.
 - **How:**
   - Outline: the script's statements and CTEs; it follows the caret, a click jumps there.
   - Saved: `.sql` files kept in folders (`folder/name`); "Save the editor's text", "Insert at the
-    caret", Delete. A `-- keyword: name` line makes the query expand from its name + Tab.
+    caret", Delete. The file always ends in `.sql` (`report.2024` is saved as `report.2024.sql`),
+    so every saved query is listed. A click opens the query; a query already open in an editor
+    is brought to the front instead of opening twice. A `-- keyword: name` line makes the query expand from its name + Tab.
   - Saving under a name that exists asks "Replace the saved query?" first. A name may only hold
     plain folder and file names (no drive, `..` or `:`), so it always stays in the saved
     queries folder; otherwise "Use a plain name, with folders separated by /" is shown.
@@ -192,7 +199,9 @@ Change the current database or schema of the editor's connection without leaving
 
 - **Where:** Query > Switch database (Ctrl+9 by default), Switch schema (Ctrl+0 by default);
   editor header menu. The menu shows the shortcut as set in Preferences > Keyboard.
-- **Notes:** an engine that cannot switch on an open session says so.
+- **Notes:** an engine that cannot switch on an open session says so. After a switch the hover
+  cards and the unknown table and column warnings are dropped and the names are checked again
+  against the new database or schema.
 
 ## Editing aids
 
@@ -264,7 +273,9 @@ SQL Server scripts written for sqlcmd run in the editor.
 - **Where:** Query > SQLCMD mode (toggle).
 - **How:** `:setvar NAME value`, `$(NAME)`, `:r file`, `:on error exit|ignore` and `GO n` (run a
   batch n times, at most 10,000; `GO` and `GO n` may carry a trailing `-- comment`) are expanded on the client before the script runs, as a
-  background task ("Expanding the SQLCMD script") because `:r` reads files. `:r` paths are
+  background task ("Expanding the SQLCMD script") because `:r` reads files. The expansion is
+  made once per text: the values window or a confirmation on the way reuses it, and editing the
+  text expands it again. `:r` paths are
   relative to the script's folder; a file that includes itself (under any path) or includes
   nested more than 32 deep is refused. Any other directive (`:connect`, `:!!`, a misspelt one)
   is refused rather than sent to the server. Errors carry a code (`GGS-SQLCMD-0001` undefined

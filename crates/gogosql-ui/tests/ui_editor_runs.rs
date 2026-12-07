@@ -164,6 +164,7 @@ fn a_tile_pinned_to_a_closed_connection_never_runs_elsewhere() {
             ..Default::default()
         }],
         variables: Vec::new(),
+        connection: None,
     };
     let screen = DashboardScreen {
         app: None,

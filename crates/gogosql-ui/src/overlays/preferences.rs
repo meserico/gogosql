@@ -159,13 +159,19 @@ pub fn merge_changes(
 }
 
 /// Writes into `merged` every value of `after` that differs from `before`, descending into
-/// objects present on both sides.
+/// objects present on both sides, and removes every key that `before` had and `after` dropped
+/// (a shortcut reset, for example).
 fn merge_objects(
     merged: &mut serde_json::Map<String, serde_json::Value>,
     before: &serde_json::Map<String, serde_json::Value>,
     after: serde_json::Map<String, serde_json::Value>,
 ) {
     use serde_json::Value;
+    for key in before.keys() {
+        if !after.contains_key(key) {
+            merged.remove(key);
+        }
+    }
     for (key, value) in after {
         match (before.get(&key), value, merged.get_mut(&key)) {
             (Some(b), a, _) if *b == a => {}
@@ -307,5 +313,27 @@ mod tests {
         let restored = crate::overlays::preferences::merge_changes(&merged, &edited, &original);
         assert_eq!(restored.ext.privacy_mode, original.ext.privacy_mode);
         assert_eq!(restored.ext.reconnect_answer, "all");
+    }
+
+    #[test]
+    fn a_removed_shortcut_is_removed_by_the_merge() {
+        let mut original = gogosql_abstractions::UserSettings::default();
+        original
+            .ext
+            .shortcuts
+            .insert("cmd.a".into(), "Ctrl+K".into());
+        original
+            .ext
+            .shortcuts
+            .insert("cmd.b".into(), "Ctrl+J".into());
+        let current = original.clone();
+        let mut edited = original.clone();
+        edited.ext.shortcuts.remove("cmd.a");
+        let merged = crate::overlays::preferences::merge_changes(&current, &original, &edited);
+        assert!(!merged.ext.shortcuts.contains_key("cmd.a"));
+        assert_eq!(
+            merged.ext.shortcuts.get("cmd.b").map(String::as_str),
+            Some("Ctrl+J")
+        );
     }
 }

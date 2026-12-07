@@ -47,6 +47,7 @@ fn spec() -> DashboardSpec {
                 selected: String::new(),
             },
         ],
+        connection: None,
     }
 }
 
@@ -123,4 +124,69 @@ fn variables_feed_the_tiles_and_refresh_them() {
     h.get_by_role_and_label(Role::Button, "8").click();
     wait(&mut h, "1008");
     assert!(h.query_by_label_contains("Add variable").is_some());
+}
+
+/// A dashboard whose connection closes waits for it: its tiles say it is not connected and
+/// never run on the connection that happens to be active.
+#[test]
+fn a_closed_dashboard_connection_never_moves_to_the_active_one() {
+    let mut h = harness();
+    h.run_steps(3);
+    wait(&mut h, "20");
+    // The dashboard's connection closes, and another one becomes the active connection.
+    let old = h
+        .state()
+        .app
+        .as_ref()
+        .unwrap()
+        .active_session
+        .expect("active");
+    {
+        let s = h.state_mut();
+        let app = s.app.as_mut().unwrap();
+        app.connections.disconnect(old);
+        s.doc.on_session_closed(old);
+        let other = ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "other".into(),
+            provider_id: ProviderId::new("sqlite"),
+            parameters: [(
+                "DataSource".to_string(),
+                s.dir.path().join("other.db").to_string_lossy().into_owned(),
+            )]
+            .into_iter()
+            .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = app
+            .connections
+            .connect(&other, &Default::default())
+            .expect("sqlite opens");
+        app.active_session = Some(session.id());
+    }
+    h.run_steps(2);
+    h.get_all_by_label("Refresh")
+        .next()
+        .expect("refresh")
+        .click();
+    let closed = "This dashboard runs on demo, which is not connected.";
+    for _ in 0..300 {
+        h.step();
+        if h.query_all_by_label_contains(closed).next().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        h.query_all_by_label_contains(closed).next().is_some(),
+        "no closed notice"
+    );
+    assert!(
+        h.state()
+            .doc
+            .session()
+            .is_none_or(|s| s.descriptor().display_name != "other"),
+        "the dashboard took the active connection"
+    );
 }

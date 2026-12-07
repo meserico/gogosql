@@ -112,7 +112,7 @@ impl Engine {
     pub fn of(id: &ProviderId) -> Self {
         match id.as_str().to_ascii_lowercase().as_str() {
             "postgresql" => Self::PostgreSql,
-            "mysql" => Self::MySql,
+            "mysql" | "mariadb" => Self::MySql,
             "sqlserver" => Self::SqlServer,
             "oracle" => Self::Oracle,
             "sqlite" => Self::Sqlite,

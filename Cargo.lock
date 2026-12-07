@@ -3128,6 +3128,7 @@ dependencies = [
  "memmap2",
  "parking_lot",
  "rfd",
+ "rusqlite",
  "serde",
  "serde_json",
  "skrifa",

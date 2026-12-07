@@ -117,14 +117,17 @@ Creates a table or changes an existing one, and applies the change directly.
   - Tab **Columns, keys and indexes:** name, type, nullable, default, auto-increment, computed
     (and stored) columns, comment, primary key order, indexes (unique, descending columns) and
     foreign keys (on delete / on update).
-  - Tab **CHECK / UNIQUE constraints:** add, edit or drop constraints.
+  - Tab **CHECK / UNIQUE constraints:** add, edit or drop constraints. A new one is named
+    `ck_<table>_<n>` or `uq_<table>_<n>` with the first number no other constraint of the table
+    holds, so adding one after a removal never repeats a name.
   - Tab **Comment and options:** table comment and engine options (storage engine and collation
     on MySQL, tablespace on PostgreSQL and Oracle).
   - The generated script is shown as you edit. **Apply…** runs it after a preview;
     **Open in editor** copies it to a SQL editor instead. Once the script has run, the
     designer reads the table back under the name the design gives it, so a renamed table
     stays open under its new name and a new table becomes an existing one: the next Apply
-    alters it instead of creating it again.
+    alters it instead of creating it again. A new table that was only opened (with the `id`
+    column it proposes) closes without asking; once anything is edited, closing asks first.
   - Every field and check box of a column row is named for screen readers after its header
     and the column (for example "Nullable, column id"). Two designers open side by side keep
     their own drop-downs and scroll positions.
@@ -157,8 +160,10 @@ Creates a table or changes an existing one, and applies the change directly.
   Save view (Ctrl+S) applies it; saving under another name renames the view. Format lays out
   the query. New view… asks whether to write the statement by hand or with the query builder.
 - **Notes:** on a connection tagged production, saving asks for confirmation. A definition the
-  editor cannot split into its CREATE VIEW and query is shown whole, and saved exactly as
-  written (with a rename, followed by a DROP VIEW of the old name). SQLite has no CREATE OR
+  editor cannot split into its CREATE VIEW and query is shown whole and saved exactly as
+  written; its name field is then disabled ("The statement could not be split into name and
+  query, so the name is edited in the statement text…"), so a save never drops the view it just
+  wrote. SQLite has no CREATE OR
   REPLACE VIEW, so the view is dropped and created again; the new definition is first tried as
   a temporary view, so one with an error stops the save before the old view is dropped.
 
@@ -250,7 +255,8 @@ Steps through a stored routine line by line.
   disabled with the reason). Trigger templates and Edit trigger on PostgreSQL, MySQL, SQL Server,
   Oracle and SQLite. On SQL Server and Oracle each schema has a Triggers folder listing its
   triggers (renaming one in the text also works on Oracle: the new one is created, the old
-  dropped).
+  dropped). After a save that renamed the trigger, the tab, its reload and the next save follow
+  the new name.
 - **Notes:** a production connection asks for an explicit acknowledgement before running; a
   read-only one cannot run the statements.
 

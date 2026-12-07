@@ -201,20 +201,20 @@ pub fn format_settings(
                             }
                         }
                         FormatSettingKind::Choice => {
-                            let allowed: Vec<String> = setting
-                                .allowed_values
-                                .iter()
-                                .map(|s| s.to_string())
-                                .collect();
-                            widgets::combo(
+                            // The choices are static text: the combo borrows them, and the value
+                            // is copied only when another one is picked.
+                            let mut picked: &str = setting.value.as_str();
+                            if widgets::combo(
                                 ui,
                                 id.with(index),
                                 t(setting.display_name_key),
-                                &mut setting.value,
-                                &allowed,
+                                &mut picked,
+                                &setting.allowed_values,
                                 240.0,
-                                |v| v.clone(),
-                            );
+                                |v| (*v).to_string(),
+                            ) {
+                                setting.value = picked.to_string();
+                            }
                         }
                     }
                     if let Some(hint) = setting.description_key {

@@ -55,5 +55,7 @@ gogosql-provider-mysql.workspace = true
 gogosql-provider-oracle.workspace = true
 gogosql-provider-sqlite.workspace = true
 gogosql-provider-duckdb.workspace = true
+# The ER pending-script test runs the SQLite rebuild it writes (same build as the provider's).
+rusqlite = { version = "0.43", features = ["bundled"] }
 wat = "1"
 egui_kittest = { version = "0.38", default-features = false, features = ["eframe"] }

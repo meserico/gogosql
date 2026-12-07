@@ -314,7 +314,7 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
                 "",
             ),
         ],
-        Engine::Other => Vec::new(),
+        Engine::Generic => Vec::new(),
     }
 }
 
@@ -472,8 +472,10 @@ pub struct ReportsDocument {
     editing: Option<Editing>,
     filter: String,
     list: ReportList,
-    /// The saved dashboards, listed once when the Open dashboard menu opens.
+    /// The saved dashboards, listed on a background task when the Open dashboard menu opens
+    /// and kept while it stays open.
     dashboards: Option<Vec<(String, std::path::PathBuf)>>,
+    dashboards_listing: Option<Pending<Vec<(String, std::path::PathBuf)>>>,
     /// The values window of a report with parameters, before it runs.
     prompt: Option<(Report, ParamPrompt)>,
     /// The SQL last run (parameters replaced): what Export and Load more read.
@@ -494,6 +496,7 @@ impl ReportsDocument {
             filter: String::new(),
             list: ReportList::default(),
             dashboards: None,
+            dashboards_listing: None,
             prompt: None,
             ran_sql: None,
         }
@@ -912,11 +915,24 @@ impl Document for ReportsDocument {
                 state.send(workbench::cmd(StudioCommand::NewDashboard));
             }
             let menu = ui.menu_button(t("Dashboard_Open"), |ui| {
-                let files = self.dashboards.get_or_insert_with(|| {
-                    list_dashboards(&super::dashboard::dashboards_dir(
-                        state.paths.user_data_dir(),
-                    ))
-                });
+                if let Some(listed) = crate::tasks::take_finished(&mut self.dashboards_listing) {
+                    // A failed read is reported by the task service; the menu shows none.
+                    self.dashboards = Some(listed.unwrap_or_default());
+                }
+                if self.dashboards.is_none() && self.dashboards_listing.is_none() {
+                    let dir = super::dashboard::dashboards_dir(state.paths.user_data_dir());
+                    let task =
+                        gogosql_abstractions::BackgroundTaskDescriptor::new("Dashboard_Listing")
+                            .category(gogosql_abstractions::BackgroundTaskCategory::General);
+                    self.dashboards_listing =
+                        Some(state.spawn(task, move |_, _| Ok(list_dashboards(&dir))));
+                }
+                let Some(files) = &self.dashboards else {
+                    widgets::indeterminate_bar(ui, 120.0, 4.0);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                    return;
+                };
                 if files.is_empty() {
                     ui.label(t("Dashboard_None"));
                 }
@@ -930,6 +946,7 @@ impl Document for ReportsDocument {
             if menu.inner.is_none() {
                 // Closed: listed again the next time it opens.
                 self.dashboards = None;
+                self.dashboards_listing = None;
             }
             if self.pending.is_some() {
                 widgets::indeterminate_bar(ui, 60.0, 4.0);

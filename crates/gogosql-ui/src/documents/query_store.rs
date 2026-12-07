@@ -19,14 +19,14 @@ use gogosql_abstractions::{ExecutionPlan, StatementResult};
 use gogosql_data::Session;
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum View {
     Regressed,
     TopConsumers,
     Forced,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Metric {
     Duration,
     Cpu,
@@ -219,8 +219,9 @@ pub struct QueryStoreDocument {
     error: Option<String>,
     status: Option<String>,
     started: bool,
-    /// A force / unforce waiting for the user's confirmation, and the flag the dialog raises.
-    confirming: Option<(Action, Arc<std::sync::atomic::AtomicBool>)>,
+    /// A force / unforce waiting for the user's confirmation, the session it was asked on, and
+    /// the flag the dialog raises.
+    confirming: Option<(Action, uuid::Uuid, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 impl QueryStoreDocument {
@@ -248,6 +249,14 @@ impl QueryStoreDocument {
         }
     }
 
+    /// Reopens with the view, metric and window a work session kept.
+    pub fn with_settings(mut self, view: View, metric: Metric, hours: u32) -> Self {
+        self.view = view;
+        self.metric = metric;
+        self.hours = hours.clamp(1, 24 * 90);
+        self
+    }
+
     fn open_session(&self) -> Option<Arc<Session>> {
         self.session.clone().filter(|s| s.is_open())
     }
@@ -269,6 +278,7 @@ impl QueryStoreDocument {
     }
 
     fn load_plans(&mut self, state: &AppState, query_id: i64) {
+        self.error = None;
         let Some(session) = self.open_session() else {
             return;
         };
@@ -285,6 +295,7 @@ impl QueryStoreDocument {
     }
 
     fn load_plan(&mut self, state: &AppState, plan_id: i64) {
+        self.error = None;
         let Some(session) = self.open_session() else {
             return;
         };
@@ -322,16 +333,23 @@ impl QueryStoreDocument {
                 &[&descriptor.display_name],
             ));
         }
-        self.confirming = Some((action, flag));
+        self.confirming = Some((action, session.id(), flag));
         state.send(crate::commands::AppCommand::ShowConfirmation(Box::new(
             confirmation,
         )));
     }
 
-    fn act(&mut self, state: &AppState, action: Action) {
+    /// Runs a confirmed force / unforce, only on the session it was confirmed for: the ids
+    /// belong to that server's Query Store.
+    fn act(&mut self, state: &AppState, action: Action, asked_on: uuid::Uuid) {
+        self.error = None;
         let Some(session) = self.open_session() else {
             return;
         };
+        if session.id() != asked_on {
+            self.error = Some(t("QueryStore_ConnectionChanged").to_string());
+            return;
+        }
         let sql = match action {
             Action::Force(q, p) => {
                 format!("EXEC sys.sp_query_store_force_plan @query_id = {q}, @plan_id = {p}")
@@ -451,6 +469,16 @@ impl Document for QueryStoreDocument {
         self.session.clone()
     }
 
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        let session = self.session.as_ref()?;
+        Some(super::snapshot::DocumentSnapshot::QueryStore {
+            connection_id: super::connection_id(session),
+            view: self.view,
+            metric: self.metric,
+            hours: self.hours,
+        })
+    }
+
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         self.poll(state);
@@ -493,6 +521,8 @@ impl Document for QueryStoreDocument {
                             .clicked()
                         {
                             self.session = Some(s);
+                            // A pending confirmation was for the other server's ids.
+                            self.confirming = None;
                             refresh = true;
                         }
                     }
@@ -523,9 +553,10 @@ impl Document for QueryStoreDocument {
                 crate::widgets::name_combo(&named.response, t("A11y_Metric"));
             }
             if self.view != View::Forced {
-                ui.label(t("QueryStore_Hours"));
+                let label = ui.label(t("QueryStore_Hours"));
                 refresh |= ui
                     .add(egui::DragValue::new(&mut self.hours).range(1..=24 * 90))
+                    .labelled_by(label.id)
                     .lost_focus();
             }
             if ui
@@ -645,13 +676,13 @@ impl Document for QueryStoreDocument {
         if let Some(action) = action {
             self.ask(state, action);
         }
-        if let Some((action, flag)) = &self.confirming
+        if let Some((action, asked_on, flag)) = &self.confirming
             && flag.load(std::sync::atomic::Ordering::SeqCst)
         {
-            let action = *action;
+            let (action, asked_on) = (*action, *asked_on);
             self.confirming = None;
             self.status = None;
-            self.act(state, action);
+            self.act(state, action, asked_on);
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             if self.list.rows.is_empty() {

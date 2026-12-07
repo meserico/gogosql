@@ -24,6 +24,13 @@ use std::time::{Duration, Instant};
 
 pub const PAGE_SIZE: usize = 200;
 
+/// The placement a page is written with: one with an OFFSET form, `None` otherwise (ROWNUM
+/// cannot page). The one owner of the rule, so the SQL ([`page_sql`]) and the rows read and
+/// skipped ([`page_fetch`]) always agree.
+pub fn paging(placement: Option<RowLimitPlacement>) -> Option<RowLimitPlacement> {
+    placement.filter(|p| p.can_page())
+}
+
 /// The SELECT for one page. Paging is written per engine: `LIMIT/OFFSET`, `OFFSET … FETCH` (which
 /// SQL Server only accepts after an ORDER BY, hence the neutral one when none was given).
 pub fn page_sql(
@@ -45,7 +52,7 @@ pub fn page_sql(
     let fetch = page_size + 1;
     let offset = page * page_size;
     // A placement without an OFFSET form (ROWNUM) cannot page: read as without one.
-    let Some(placement) = placement.filter(|p| p.can_page()) else {
+    let Some(placement) = paging(placement) else {
         // No OFFSET form on this connection: no limit; the read is capped by max_rows and the
         // earlier pages are skipped by the caller (see `page_fetch`).
         if !order.is_empty() {
@@ -81,8 +88,12 @@ pub fn page_sql(
 /// How many rows to read for a page, and how many of them to skip: with a SQL limit only the
 /// page (plus one row telling whether another follows); without one, every row up to the end of
 /// the page, the earlier pages' rows skipped.
-pub fn page_fetch(sql_limit: bool, page: usize, page_size: usize) -> (usize, usize) {
-    if sql_limit {
+pub fn page_fetch(
+    placement: Option<RowLimitPlacement>,
+    page: usize,
+    page_size: usize,
+) -> (usize, usize) {
+    if paging(placement).is_some() {
         (page_size + 1, 0)
     } else {
         ((page + 1) * page_size + 1, page * page_size)
@@ -307,7 +318,7 @@ impl DataEditorDocument {
             page,
             PAGE_SIZE,
         );
-        let (max_rows, skip) = page_fetch(placement.is_some(), page, PAGE_SIZE);
+        let (max_rows, skip) = page_fetch(placement, page, PAGE_SIZE);
         self.loading_skip = skip;
         let statement = StatementInfo {
             index: 0,
@@ -499,12 +510,15 @@ impl Document for DataEditorDocument {
             );
             widgets::toolbar_separator(ui);
             ui.label(RichText::new("WHERE").monospace().color(p.syntax_keyword));
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .hint_text(t("DataEditor_FilterHint"))
-                    .code_editor()
-                    .desired_width(260.0)
-                    .margin(Margin::symmetric(6, 3)),
+            let r = widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.filter)
+                        .hint_text(t("DataEditor_FilterHint"))
+                        .code_editor()
+                        .desired_width(260.0)
+                        .margin(Margin::symmetric(6, 3)),
+                ),
+                t("DataEditor_FilterHint"),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 reload = Some(0);
@@ -514,12 +528,15 @@ impl Document for DataEditorDocument {
                     .monospace()
                     .color(p.syntax_keyword),
             );
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.order)
-                    .hint_text(t("DataEditor_OrderHint"))
-                    .code_editor()
-                    .desired_width(160.0)
-                    .margin(Margin::symmetric(6, 3)),
+            let r = widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.order)
+                        .hint_text(t("DataEditor_OrderHint"))
+                        .code_editor()
+                        .desired_width(160.0)
+                        .margin(Margin::symmetric(6, 3)),
+                ),
+                t("DataEditor_OrderHint"),
             );
             if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 reload = Some(0);
@@ -921,8 +938,28 @@ mod tests {
             page_sql(None, "", "t", "", "id", 3, 10),
             "SELECT *\nFROM t\nORDER BY id"
         );
-        assert_eq!(page_fetch(false, 3, 10), (41, 30));
-        assert_eq!(page_fetch(true, 3, 10), (11, 0));
+        assert_eq!(page_fetch(None, 3, 10), (41, 30));
+        assert_eq!(
+            page_fetch(Some(RowLimitPlacement::TrailingLimit), 3, 10),
+            (11, 0)
+        );
+        // A placement that cannot page reads as without a limit, exactly as its SQL is written.
+        assert_eq!(
+            page_fetch(Some(RowLimitPlacement::WrappingRownum), 3, 10),
+            (41, 30)
+        );
+        assert!(
+            !page_sql(
+                Some(RowLimitPlacement::WrappingRownum),
+                "",
+                "t",
+                "",
+                "",
+                3,
+                10
+            )
+            .contains("OFFSET")
+        );
     }
 }
 

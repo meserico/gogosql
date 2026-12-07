@@ -16,7 +16,7 @@ One fuzzy search over everything you can open.
   disk in the background; the objects of every open connection are searched on the servers in
   the background ("Searching the servers…"), and those searches stop when the palette closes.
   Enter opens the selected entry; a saved query opens in a new editor on the active
-  connection.
+  connection, or brings the editor that already holds it to the front.
 
 ## Search in data
 
@@ -30,7 +30,14 @@ Looks for a text in every text-like column of many tables at once.
   a search runs, and choosing another one clears them. **No matches** appears only once a
   search has finished without any. Tables whose query failed (a column type the engine cannot
   cast, no permission) are counted and reported under the search. Closing the dialog in any
-  way stops a search still running.
+  way stops a search still running. The connection list offers the open connections; when the
+  chosen one closes, **Search** is disabled and its tooltip says why.
+- **Case:** each column is read as text the way its engine spells it (the same cast the rest of
+  the app uses, ODBC included). Without **Match case**, the column and the text are folded to
+  lower case the same way, for every letter, not only ASCII ones: on SQLite, whose built-in
+  `LOWER` folds only ASCII letters, each connection the app opens registers its own
+  Unicode-aware lower-case function, used only by this search, so `müller` finds `MÜLLER`.
+  This is lower-casing, not full case folding: `straße` finds `STRAßE` but not `STRASSE`.
 - **Notes:** needs an open connection; it runs one `LIKE` query per table, so large databases
   take time. The text is matched literally: `%`, `_` and quotes in it are escaped for the
   engine, never read as wildcards or SQL.
@@ -75,7 +82,9 @@ Revisions of a `.sql` file, kept every time it is saved and while it is edited.
 
 - **Where:** File > Local history (Ctrl+Alt+H), for the editor in front; also in Open anything.
 - **How:** pick a revision to see it beside the current text with the lines added and removed;
-  **Copy** or **Restore into editor**. Restoring can be undone and leaves the file untouched
+  **Copy** or **Restore into editor**. Both are enabled only once the revision has been read;
+  a revision that cannot be read (removed since the list was shown, or too large) shows the
+  error in place of its text. Restoring can be undone and leaves the file untouched
   until you save; the text it replaces is kept as a revision too (written in the background, a
   failure reported in a notification). A revision is also kept while you edit, once the text has been left alone
   for 20 seconds after a change (written in the background; a text equal to the newest

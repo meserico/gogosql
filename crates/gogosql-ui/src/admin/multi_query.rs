@@ -117,6 +117,14 @@ impl Overlay for MultiQuery {
         880.0
     }
 
+    /// Escape, or the dialog closing any other way, interrupts every server's command.
+    fn cancel(&mut self, _state: &mut AppState) -> bool {
+        if let Some(running) = &self.running {
+            running.cancel();
+        }
+        true
+    }
+
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
@@ -190,8 +198,8 @@ impl Overlay for MultiQuery {
                         .into_iter()
                         .map(|s| {
                             let sql = sql.clone();
-                            // Every server's command is interrupted by Cancel or by closing
-                            // the dialog.
+                            // Every server's command is interrupted by Cancel, Close, Escape
+                            // or the dialog closing (`Overlay::cancel`).
                             let cancel = cancel.clone();
                             std::thread::spawn(move || {
                                 let name = s.descriptor().display_name.clone();
@@ -294,6 +302,9 @@ impl Overlay for MultiQuery {
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
                 if ui.button(t("Common_Close")).clicked() {
+                    if let Some(running) = &self.running {
+                        running.cancel();
+                    }
                     result = OverlayResult::Close;
                 }
             },

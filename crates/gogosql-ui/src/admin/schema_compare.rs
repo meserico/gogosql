@@ -28,7 +28,7 @@ use crate::widgets::AccentButton;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, GgsResult, MetadataNode, MetadataNodeKind,
-    ScriptKind, TableDefinition,
+    Notification, NotificationSeverity, ScriptKind, TableDefinition,
 };
 use gogosql_data::Session;
 use gogosql_data::admin::Engine;
@@ -199,12 +199,20 @@ fn is_permission(statement: &str) -> bool {
         || (head.starts_with("ALTER ") && head.contains(" OWNER TO "))
 }
 
-impl CompareOptions {
+/// The exclusion patterns of a comparison, parsed once and asked for every name.
+pub struct Exclusions(Vec<NamePattern>);
+
+impl Exclusions {
     /// Whether an object called `name` is left out.
     pub fn excludes(&self, name: &str) -> bool {
-        NamePattern::list(&self.exclude, NamePattern::new)
-            .iter()
-            .any(|p| p.matches(name))
+        self.0.iter().any(|p| p.matches(name))
+    }
+}
+
+impl CompareOptions {
+    /// The exclusion patterns, parsed: done once per comparison, not once per name.
+    pub fn exclusions(&self) -> Exclusions {
+        Exclusions(NamePattern::list(&self.exclude, NamePattern::new))
     }
 
     /// A definition as compared: without the schema it was written in, and without what the
@@ -324,6 +332,9 @@ pub struct SchemaCompare {
     /// The running comparison: its rows and, for a script, the statements it skipped.
     loading: Option<Pending<(Vec<Row>, usize)>>,
     rows: Vec<Row>,
+    /// The indexes of the rows the filters show, rebuilt only when the rows, the type filter
+    /// or "Hide identical" change: the list is drawn from it a screenful at a time.
+    visible: Option<Vec<usize>>,
     selected: Option<usize>,
     error: Option<String>,
     /// A DDL script used as the source instead of the connection.
@@ -400,6 +411,7 @@ impl SchemaCompare {
             target_container: String::new(),
             include_drops: false,
             hide_identical: true,
+            visible: None,
             loading: None,
             rows: Vec::new(),
             selected: None,
@@ -429,6 +441,7 @@ impl SchemaCompare {
             .category(BackgroundTaskCategory::Metadata)
             .owner(target.id().to_string());
         self.rows.clear();
+        self.visible = None;
         self.selected = None;
         self.diff = None;
         self.error = None;
@@ -449,24 +462,25 @@ impl SchemaCompare {
             let source_defs = read.tables;
             let target_root = find_container(&target, &container)?;
             let target_defs = match target_root {
-                Some(n) => definitions(&target, &collect_tables(&target, &n)?)?,
-                None => Vec::new(),
+                Some(n) => {
+                    definitions(&target, Side::Target, &collect_tables(&target, &n)?, cancel)?
+                }
+                None => Definitions::default(),
             };
             // A script is written for the target's engine: no type translation.
             let engine = Engine::of(&target.provider().id());
-            Ok((
-                diff_with(
-                    target.dialect(),
-                    engine,
-                    &target,
-                    source_defs,
-                    target_defs,
-                    &container,
-                    include_drops,
-                    &options,
-                ),
-                skipped,
-            ))
+            let mut rows = diff_with(
+                target.dialect(),
+                engine,
+                &target,
+                source_defs,
+                target_defs.tables,
+                &container,
+                include_drops,
+                &options,
+            );
+            merge_unread(&mut rows, target_defs.unread);
+            Ok((rows, skipped))
         }));
     }
 
@@ -488,6 +502,7 @@ impl SchemaCompare {
             .category(BackgroundTaskCategory::Metadata)
             .owner(source.id().to_string());
         self.rows.clear();
+        self.visible = None;
         self.selected = None;
         self.diff = None;
         self.error = None;
@@ -566,29 +581,43 @@ pub fn compare_live_with(
             Ok(())
         }
     };
+    let excluded = options.exclusions();
     let kept = |nodes: Vec<MetadataNode>| -> Vec<MetadataNode> {
         nodes
             .into_iter()
-            .filter(|n| !options.excludes(&n.name))
+            .filter(|n| !excluded.excludes(&n.name))
             .collect()
     };
-    let source_defs = definitions(source, &kept(collect_tables(source, node)?))?;
+    let source_defs = definitions(
+        source,
+        Side::Source,
+        &kept(collect_tables(source, node)?),
+        cancel,
+    )?;
     check()?;
     let target_root = find_container(target, container)?;
     let target_defs = match &target_root {
-        Some(n) => definitions(target, &kept(collect_tables(target, n)?))?,
-        None => Vec::new(),
+        Some(n) => definitions(
+            target,
+            Side::Target,
+            &kept(collect_tables(target, n)?),
+            cancel,
+        )?,
+        None => Definitions::default(),
     };
     check()?;
     let mut rows = diff(
         source,
         target,
-        source_defs,
-        target_defs,
+        source_defs.tables,
+        target_defs.tables,
         container,
         include_drops,
         options,
     );
+    let mut unread = source_defs.unread;
+    unread.extend(target_defs.unread);
+    merge_unread(&mut rows, unread);
     if objects && source.provider().id() == target.provider().id() {
         rows.extend(diff_objects(
             source,
@@ -777,10 +806,11 @@ fn diff_objects(
     options: &CompareOptions,
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<Vec<Row>> {
+    let excluded = options.exclusions();
     let kept = |nodes: Vec<MetadataNode>| -> Vec<MetadataNode> {
         nodes
             .into_iter()
-            .filter(|n| !options.excludes(&n.name))
+            .filter(|n| !excluded.excludes(&n.name))
             .collect()
     };
     let left = kept(collect_objects(source, node)?);
@@ -819,23 +849,28 @@ type Scripter<'a> = dyn Fn(Side, &MetadataNode, ScriptKind) -> GgsResult<Option<
 
 /// The side of the comparison a script is read from.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Side {
+pub(crate) enum Side {
     Source,
     Target,
 }
 
 /// A script that must exist: `Ok(None)` or an empty text is as unreadable as an error, since
 /// comparing (or dropping) against an empty definition would be wrong.
+fn side_label(side: Side) -> String {
+    t(match side {
+        Side::Source => "Compare_Source",
+        Side::Target => "Transfer_Target",
+    })
+    .to_string()
+}
+
 fn required_script(
     scripter: &Scripter,
     side: Side,
     node: &MetadataNode,
     kind: ScriptKind,
 ) -> Result<String, String> {
-    let side_label = t(match side {
-        Side::Source => "Compare_Source",
-        Side::Target => "Transfer_Target",
-    });
+    let side_label = side_label(side);
     match scripter(side, node, kind) {
         Ok(Some(ddl)) if !ddl.trim().is_empty() => Ok(ddl),
         Ok(_) => Err(tf("Compare_NoDefinition", &[&side_label])),
@@ -1312,17 +1347,72 @@ fn line_diff(left: &str, right: &str, schemas: &[&str]) -> Vec<DiffLine> {
     out
 }
 
+/// The tables of one side as read, and the ones that could not be read.
+#[derive(Default)]
+pub(crate) struct Definitions {
+    pub tables: Vec<TableDefinition>,
+    /// [`Status::Error`] rows, one per table whose definition is missing or failed.
+    pub unread: Vec<Row>,
+}
+
+/// Reads the definition of every table in `nodes`. A table that cannot be read becomes an
+/// [`Status::Error`] row, as views and routines do: the comparison never takes a missing
+/// definition for a missing table. `cancel` is checked between tables.
 pub(crate) fn definitions(
     session: &Session,
+    side: Side,
     nodes: &[MetadataNode],
-) -> GgsResult<Vec<TableDefinition>> {
-    let mut v = Vec::new();
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<Definitions> {
+    let side_label = side_label(side);
+    let mut out = Definitions::default();
     for n in nodes {
-        if let Some(d) = session.table_definition(n)? {
-            v.push(d);
+        if cancel.is_cancelled() {
+            return Err(gogosql_abstractions::GgsError::Cancelled);
+        }
+        let error = match session.table_definition(n) {
+            Ok(Some(d)) => {
+                out.tables.push(d);
+                continue;
+            }
+            Ok(None) => tf("Compare_NoDefinition", &[&side_label]),
+            Err(gogosql_abstractions::GgsError::Cancelled) => {
+                return Err(gogosql_abstractions::GgsError::Cancelled);
+            }
+            Err(e) => tf(
+                "Compare_ReadFailed",
+                &[&side_label, &crate::results::file_io::error_text(&e)],
+            ),
+        };
+        out.unread.push(Row::unreadable(
+            MetadataNodeKind::Table,
+            n.name.clone(),
+            error,
+        ));
+    }
+    Ok(out)
+}
+
+/// Puts the unreadable tables of both sides in `rows`: each replaces any row of the same table
+/// (so a table unread on the source is never dropped from the target, nor recreated over one
+/// unread on the target).
+fn merge_unread(rows: &mut Vec<Row>, unread: Vec<Row>) {
+    if unread.is_empty() {
+        return;
+    }
+    rows.retain(|r| {
+        r.kind != MetadataNodeKind::Table
+            || !unread.iter().any(|u| u.name.eq_ignore_ascii_case(&r.name))
+    });
+    for u in unread {
+        if !rows
+            .iter()
+            .any(|r| r.kind == u.kind && r.name.eq_ignore_ascii_case(&u.name))
+        {
+            rows.push(u);
         }
     }
-    Ok(v)
+    rows.sort_by_key(|a| a.name.to_lowercase());
 }
 
 /// The schema or database called `name` on the target (the roots when no name is given).
@@ -1387,13 +1477,14 @@ fn diff_with(
     include_drops: bool,
     options: &CompareOptions,
 ) -> Vec<Row> {
+    let excluded = options.exclusions();
     let source_defs: Vec<TableDefinition> = source_defs
         .into_iter()
-        .filter(|d| !options.excludes(&d.name))
+        .filter(|d| !excluded.excludes(&d.name))
         .collect();
     let target_defs: Vec<TableDefinition> = target_defs
         .into_iter()
-        .filter(|d| !options.excludes(&d.name))
+        .filter(|d| !excluded.excludes(&d.name))
         .collect();
     let td = target.dialect();
     let te = Engine::of(&target.provider().id());
@@ -1523,6 +1614,7 @@ impl Overlay for SchemaCompare {
         match take_finished(&mut self.loading) {
             Some(Ok((rows, skipped))) => {
                 self.rows = rows;
+                self.visible = None;
                 self.plan = None;
                 self.file_skipped = skipped;
             }
@@ -1624,7 +1716,7 @@ impl Overlay for SchemaCompare {
                         if ui
                             .selectable_label(
                                 Some(s.id()) == self.target,
-                                &s.descriptor().display_name,
+                                crate::workspace::connection_name(s.descriptor()),
                             )
                             .clicked()
                         {
@@ -1641,7 +1733,12 @@ impl Overlay for SchemaCompare {
             )
             .labelled_by(label.id);
             ui.checkbox(&mut self.include_drops, t("Compare_IncludeDrops"));
-            ui.checkbox(&mut self.hide_identical, t("Compare_HideIdentical"));
+            if ui
+                .checkbox(&mut self.hide_identical, t("Compare_HideIdentical"))
+                .changed()
+            {
+                self.visible = None;
+            }
             if ui
                 .add(
                     AccentButton::new(t("Compare_Run"))
@@ -1680,6 +1777,7 @@ impl Overlay for SchemaCompare {
                 let mut on = self.kinds.contains(&kind);
                 if ui.checkbox(&mut on, t(key)).changed() {
                     self.plan = None;
+                    self.visible = None;
                     if on {
                         self.kinds.push(kind);
                     } else {
@@ -1719,23 +1817,33 @@ impl Overlay for SchemaCompare {
                         .color(p.danger),
                 );
             }
-            let shown: Vec<bool> = self.rows.iter().map(|r| self.shown(r)).collect();
+            let visible = match self.visible.take() {
+                Some(visible) => visible,
+                None => (0..self.rows.len())
+                    .filter(|&i| self.shown(&self.rows[i]))
+                    .collect(),
+            };
             let mut checks_changed = false;
+            let row_height = ui.spacing().interact_size.y.max(18.0);
             egui::ScrollArea::vertical()
                 .id_salt("compare_rows")
                 .max_height(200.0)
-                .show(ui, |ui| {
-                    for (i, r) in self.rows.iter_mut().enumerate() {
-                        if !shown[i] {
+                .auto_shrink([false, true])
+                .show_rows(ui, row_height, visible.len(), |ui, range| {
+                    for &i in &visible[range] {
+                        let Some(r) = self.rows.get_mut(i) else {
                             continue;
-                        }
+                        };
                         ui.horizontal(|ui| {
-                            checks_changed |= ui
-                                .add_enabled(
-                                    r.syncable(),
-                                    egui::Checkbox::without_text(&mut r.include),
-                                )
-                                .changed();
+                            ui.set_min_height(row_height);
+                            let check = ui.add_enabled(
+                                r.syncable(),
+                                egui::Checkbox::without_text(&mut r.include),
+                            );
+                            crate::widgets::accessible_name(&check, || {
+                                tf("Compare_IncludeObject", &[&r.name])
+                            });
+                            checks_changed |= check.changed();
                             let color = match r.status {
                                 Status::Identical => p.muted,
                                 Status::Different => p.warning,
@@ -1760,7 +1868,9 @@ impl Overlay for SchemaCompare {
             if checks_changed {
                 self.plan = None;
             }
-            if let Some(i) = self.selected.filter(|i| shown.get(*i) == Some(&true))
+            let selected_shown = self.selected.filter(|i| visible.contains(i));
+            self.visible = Some(visible);
+            if let Some(i) = selected_shown
                 && let Some(r) = self.rows.get(i)
             {
                 let engine = target
@@ -1814,14 +1924,20 @@ impl Overlay for SchemaCompare {
                 let sql = render_script(engine, self.plan(), true);
                 let descriptor = BackgroundTaskDescriptor::new("Compare_SaveScript")
                     .category(BackgroundTaskCategory::Export);
+                self.error = None;
                 self.saving = Some(state.spawn(descriptor, move |_, _| {
                     std::fs::write(&path, sql)
                         .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))
                 }));
             }
         }
-        if let Some(Err(e)) = take_finished(&mut self.saving) {
-            self.error = Some(e.to_string());
+        match take_finished(&mut self.saving) {
+            Some(Ok(())) => state.notify(Notification::new(
+                "Compare_ScriptSaved",
+                NotificationSeverity::Success,
+            )),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
+            None => {}
         }
         ui.add_space(8.0);
         let count = self.plan().len();
@@ -1939,29 +2055,29 @@ fn ddl_diff(ui: &mut Ui, p: &Palette, lines: &[DiffLine]) {
                 .color(p.muted),
         );
     });
-    egui::ScrollArea::both()
+    // Only the lines in view are laid out: a long routine body diffs to thousands of lines.
+    let font = egui::FontId::monospace(12.0);
+    let height = ui.fonts_mut(|f| f.row_height(&font));
+    let half = (ui.available_width() / 2.0 - 8.0).max(80.0);
+    egui::ScrollArea::vertical()
         .id_salt("compare_ddl_diff")
         .max_height(240.0)
         .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let half = (ui.available_width() / 2.0 - 8.0).max(80.0);
-            egui::Grid::new("compare_ddl_grid")
-                .num_columns(2)
-                .min_col_width(half)
-                .max_col_width(half)
-                .spacing([8.0, 0.0])
-                .show(ui, |ui| {
-                    for (left, right, same) in lines {
-                        for (text, color) in [(left, p.danger), (right, p.success)] {
-                            let line = RichText::new(text.as_deref().unwrap_or(""))
-                                .monospace()
-                                .size(12.0);
-                            let line = if *same { line } else { line.color(color) };
-                            ui.add(egui::Label::new(line).extend());
-                        }
-                        ui.end_row();
+        .show_rows(ui, height, lines.len(), |ui, range| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (left, right, same) in &lines[range] {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (text, color) in [(left, p.danger), (right, p.success)] {
+                        let line = RichText::new(text.as_deref().unwrap_or("")).font(font.clone());
+                        let line = if *same { line } else { line.color(color) };
+                        ui.add_sized(
+                            [half, height],
+                            egui::Label::new(line).truncate().halign(egui::Align::LEFT),
+                        );
                     }
                 });
+            }
         });
 }
 
@@ -1986,6 +2102,33 @@ mod tests {
             true,
             &CompareOptions::default(),
         )
+    }
+
+    #[test]
+    fn an_unreadable_source_table_never_drops_the_target_table() {
+        let drop = Row {
+            kind: MetadataNodeKind::Table,
+            name: "Orders".into(),
+            status: Status::OnlyTarget,
+            source_ddl: String::new(),
+            target_ddl: "CREATE TABLE orders (id int)".into(),
+            script: vec!["DROP TABLE orders".into()],
+            include: true,
+            error: None,
+        };
+        let mut rows = vec![drop];
+        merge_unread(
+            &mut rows,
+            vec![Row::unreadable(
+                MetadataNodeKind::Table,
+                "orders".into(),
+                "no grant".into(),
+            )],
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Status::Error);
+        assert!(rows[0].script.is_empty());
+        assert!(!rows[0].include && !rows[0].syncable());
     }
 
     #[test]
@@ -2053,12 +2196,12 @@ mod tests {
             exclude: "tmp_*, audit_log ;x?y".into(),
             ..Default::default()
         };
-        assert!(o.excludes("TMP_orders"));
-        assert!(o.excludes("audit_log"));
-        assert!(o.excludes("xay"));
-        assert!(!o.excludes("orders"));
-        assert!(!o.excludes("audit_logs"));
-        assert!(!CompareOptions::default().excludes("anything"));
+        assert!(o.exclusions().excludes("TMP_orders"));
+        assert!(o.exclusions().excludes("audit_log"));
+        assert!(o.exclusions().excludes("xay"));
+        assert!(!o.exclusions().excludes("orders"));
+        assert!(!o.exclusions().excludes("audit_logs"));
+        assert!(!CompareOptions::default().exclusions().excludes("anything"));
     }
 
     #[test]

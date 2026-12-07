@@ -12,21 +12,31 @@ use gogosql_abstractions::{
 use std::collections::HashSet;
 use std::fmt;
 
-/// The query refers to an alias that is none of its sources.
+/// Why a query cannot be written.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UnknownAlias(pub String);
+pub enum WriteError {
+    /// The query refers to an alias that is none of its sources.
+    UnknownAlias(String),
+    /// A HAVING condition applies an aggregate other than COUNT to `*`; it is refused rather
+    /// than rewritten into a COUNT(*) the user did not ask for.
+    StarAggregate(AggregateFunction),
+}
 
-impl fmt::Display for UnknownAlias {
+impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "The query refers to '{}', which is not one of its sources.",
-            self.0
-        )
+        match self {
+            Self::UnknownAlias(alias) => write!(
+                f,
+                "The query refers to '{alias}', which is not one of its sources."
+            ),
+            Self::StarAggregate(aggregate) => {
+                write!(f, "{aggregate:?} cannot be applied to '*': only COUNT can.")
+            }
+        }
     }
 }
 
-impl std::error::Error for UnknownAlias {}
+impl std::error::Error for WriteError {}
 
 /// Writes the query; empty when it has no source yet, or when it names an alias that is none of
 /// its sources (see [`try_write`] for the reason).
@@ -36,7 +46,7 @@ pub fn write(dialect: &dyn Dialect, query: &SelectQuery) -> String {
 
 /// Writes the query. An alias that names no source would produce a statement the engine rejects
 /// with a message pointing nowhere useful, so it is refused where it can still be explained.
-pub fn try_write(dialect: &dyn Dialect, query: &SelectQuery) -> Result<String, UnknownAlias> {
+pub fn try_write(dialect: &dyn Dialect, query: &SelectQuery) -> Result<String, WriteError> {
     let Some(from) = &query.from else {
         return Ok(String::new());
     };
@@ -125,7 +135,7 @@ impl Writer<'_> {
         sql: &mut String,
         from: &QuerySource,
         query: &SelectQuery,
-    ) -> Result<(), UnknownAlias> {
+    ) -> Result<(), WriteError> {
         self.append_projections(sql, query)?;
         self.append_from(sql, from, query)?;
         self.append_filters(sql, query)?;
@@ -157,7 +167,7 @@ impl Writer<'_> {
         sql.push_str(&sorts.join(", "));
     }
 
-    fn semi_join(&self, join: &gogosql_abstractions::QueryJoin) -> Result<String, UnknownAlias> {
+    fn semi_join(&self, join: &gogosql_abstractions::QueryJoin) -> Result<String, WriteError> {
         let mut text = String::new();
         if join.kind == JoinKind::NotExists {
             text.push_str("NOT ");
@@ -180,7 +190,7 @@ impl Writer<'_> {
         Ok(text)
     }
 
-    fn append_having(&self, sql: &mut String, query: &SelectQuery) -> Result<(), UnknownAlias> {
+    fn append_having(&self, sql: &mut String, query: &SelectQuery) -> Result<(), WriteError> {
         if query.having.is_empty() {
             return Ok(());
         }
@@ -198,9 +208,12 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn having_condition(&self, having: &QueryHaving) -> Result<String, UnknownAlias> {
+    fn having_condition(&self, having: &QueryHaving) -> Result<String, WriteError> {
         let filter = &having.filter;
         let expression = if filter.column.trim().is_empty() || filter.column == "*" {
+            if having.aggregate != AggregateFunction::Count {
+                return Err(WriteError::StarAggregate(having.aggregate));
+            }
             "COUNT(*)".to_string()
         } else {
             self.aggregated(&QueryProjection {
@@ -213,11 +226,7 @@ impl Writer<'_> {
         Ok(self.condition_on(&expression, filter))
     }
 
-    fn append_projections(
-        &self,
-        sql: &mut String,
-        query: &SelectQuery,
-    ) -> Result<(), UnknownAlias> {
+    fn append_projections(&self, sql: &mut String, query: &SelectQuery) -> Result<(), WriteError> {
         if query.projections.is_empty() {
             sql.push('*');
             return Ok(());
@@ -244,7 +253,7 @@ impl Writer<'_> {
         sql: &mut String,
         from: &QuerySource,
         query: &SelectQuery,
-    ) -> Result<(), UnknownAlias> {
+    ) -> Result<(), WriteError> {
         sql.push_str("\nFROM ");
         sql.push_str(&self.source(from));
         for join in query.joins.iter().filter(|j| !j.kind.is_semi()) {
@@ -272,7 +281,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn append_filters(&self, sql: &mut String, query: &SelectQuery) -> Result<(), UnknownAlias> {
+    fn append_filters(&self, sql: &mut String, query: &SelectQuery) -> Result<(), WriteError> {
         let semis = query
             .joins
             .iter()
@@ -306,7 +315,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn append_grouping(&self, sql: &mut String, query: &SelectQuery) -> Result<(), UnknownAlias> {
+    fn append_grouping(&self, sql: &mut String, query: &SelectQuery) -> Result<(), WriteError> {
         if !query
             .projections
             .iter()
@@ -330,7 +339,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn append_sorts(&self, sql: &mut String, query: &SelectQuery) -> Result<(), UnknownAlias> {
+    fn append_sorts(&self, sql: &mut String, query: &SelectQuery) -> Result<(), WriteError> {
         if query.sorts.is_empty() {
             return Ok(());
         }
@@ -370,9 +379,9 @@ impl Writer<'_> {
         )
     }
 
-    fn column(&self, alias: &str, column: &str) -> Result<String, UnknownAlias> {
+    fn column(&self, alias: &str, column: &str) -> Result<String, WriteError> {
         if !self.aliases.contains(alias) {
-            return Err(UnknownAlias(alias.to_string()));
+            return Err(WriteError::UnknownAlias(alias.to_string()));
         }
         Ok(format!(
             "{}.{}",
@@ -381,7 +390,7 @@ impl Writer<'_> {
         ))
     }
 
-    fn aggregated(&self, projection: &QueryProjection) -> Result<String, UnknownAlias> {
+    fn aggregated(&self, projection: &QueryProjection) -> Result<String, WriteError> {
         if projection.aggregate == AggregateFunction::Count
             && (projection.column.is_empty() || projection.column == "*")
         {
@@ -399,7 +408,7 @@ impl Writer<'_> {
         })
     }
 
-    fn condition(&self, filter: &QueryFilter) -> Result<String, UnknownAlias> {
+    fn condition(&self, filter: &QueryFilter) -> Result<String, WriteError> {
         let column = self.column(&filter.alias, &filter.column)?;
         Ok(self.condition_on(&column, filter))
     }
@@ -679,6 +688,33 @@ mod tests {
 
     fn sql(query: &SelectQuery) -> String {
         write(&TestDialect::ansi(), query)
+    }
+
+    #[test]
+    fn having_on_star_is_count_only() {
+        let star = |aggregate| SelectQuery {
+            having: vec![QueryHaving {
+                aggregate,
+                filter: QueryFilter {
+                    alias: String::new(),
+                    column: String::new(),
+                    ..filter(
+                        "",
+                        FilterOperator::GreaterThan,
+                        Some("1000"),
+                        QueryValueKind::Number,
+                        false,
+                    )
+                },
+            }],
+            ..base()
+        };
+        let counted = try_write(&TestDialect::ansi(), &star(AggregateFunction::Count)).unwrap();
+        assert!(counted.contains("COUNT(*) > 1000"), "{counted}");
+        assert_eq!(
+            try_write(&TestDialect::ansi(), &star(AggregateFunction::Sum)),
+            Err(WriteError::StarAggregate(AggregateFunction::Sum))
+        );
     }
 
     #[test]

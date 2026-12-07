@@ -68,9 +68,48 @@ pub struct QueryTable {
     /// False when the definition could not be read: the box still works, as `*`.
     pub has_columns: bool,
     pub position: Pos2,
+    /// How far the box's column list is scrolled, in rows (the wheel over a box scrolls it
+    /// when it has more than [`MAX_ROWS`] columns).
+    pub scroll: f32,
 }
 
 impl QueryTable {
+    /// The first column row shown.
+    pub fn first_row(&self) -> usize {
+        self.scroll.max(0.0) as usize
+    }
+
+    /// The column rows shown: (index in `columns`, position in the box).
+    pub fn shown_columns(&self) -> impl Iterator<Item = (usize, usize, &BoxColumn)> {
+        let first = self.first_row();
+        self.columns
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(MAX_ROWS)
+            .map(move |(i, c)| (i, i - first, c))
+    }
+
+    /// Scrolls the column list by `rows` (positive: down), kept within the columns.
+    pub fn scroll_by(&mut self, rows: f32) {
+        let last = self.columns.len().saturating_sub(MAX_ROWS) as f32;
+        self.scroll = (self.scroll + rows).clamp(0.0, last);
+    }
+
+    /// The height a join line meets the box at for `column`, in box units from its top: the
+    /// row's middle when shown, the header's bottom or the box's bottom when scrolled out.
+    fn column_y(&self, column: &str) -> Option<f32> {
+        let index = self.columns.iter().position(|c| c.name == column)?;
+        let first = self.first_row();
+        Some(if index < first {
+            HEADER
+        } else if index >= first + MAX_ROWS {
+            box_rect(self).height()
+        } else {
+            HEADER + ((index - first) as f32 + 0.5) * ROW
+        })
+    }
+
     fn source(&self) -> QuerySource {
         QuerySource {
             name: self.node.name.clone(),
@@ -230,6 +269,7 @@ impl QueryDesign {
             has_columns: !columns.is_empty(),
             columns,
             position,
+            scroll: 0.0,
         });
         alias
     }
@@ -743,7 +783,9 @@ pub struct QueryBuilderDocument {
     id: DocumentId,
     session: Arc<Session>,
     design: QueryDesign,
-    catalogue: Option<Pending<Vec<MetadataNode>>>,
+    catalogue: Option<Pending<(Vec<MetadataNode>, usize)>>,
+    /// Containers of the catalogue the login could not list (their tables are missing).
+    catalogue_skipped: usize,
     available: Vec<MetadataNode>,
     /// The lower-cased names of `available`, parallel to it.
     available_lower: Vec<String>,
@@ -783,13 +825,14 @@ impl QueryBuilderDocument {
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
         let catalogue = Some(state.spawn(descriptor, move |_, _| {
-            canvas::collect_tables(&worker, None)
+            canvas::collect_tables_counted(&worker, None)
         }));
         let mut document = Self {
             id,
             session,
             design: QueryDesign::new(),
             catalogue,
+            catalogue_skipped: 0,
             available: Vec::new(),
             available_lower: Vec::new(),
             visible: Vec::new(),
@@ -994,12 +1037,18 @@ impl QueryBuilderDocument {
                     );
                     row.is_or = or;
                 }
+                // On "*" only Count means anything: the other aggregates need a column.
+                let star = row.column.is_empty();
                 changed |= widgets::combo(
                     ui,
                     ("qb_hv_agg", index),
                     t("A11y_Aggregate"),
                     &mut row.aggregate,
-                    aggregates,
+                    if star {
+                        &[AggregateFunction::Count]
+                    } else {
+                        aggregates
+                    },
                     90.0,
                     |a| t(a.key()).to_string(),
                 );
@@ -1021,6 +1070,9 @@ impl QueryBuilderDocument {
                 ) {
                     row.alias = selected.0;
                     row.column = selected.1;
+                    if row.column.is_empty() {
+                        row.aggregate = AggregateFunction::Count;
+                    }
                     changed = true;
                 }
                 changed |= widgets::combo(
@@ -1032,9 +1084,11 @@ impl QueryBuilderDocument {
                     80.0,
                     |o| t(o.key()).to_string(),
                 );
-                changed |= ui
-                    .add(egui::TextEdit::singleline(&mut row.value).desired_width(70.0))
-                    .changed();
+                changed |= widgets::name_field(
+                    ui.add(egui::TextEdit::singleline(&mut row.value).desired_width(70.0)),
+                    t("Query_Grid_Value"),
+                )
+                .changed();
                 changed |= widgets::combo(
                     ui,
                     ("qb_hv_kind", index),
@@ -1282,10 +1336,16 @@ impl QueryBuilderDocument {
         // Borrowed: one rectangle per visible column, no name copied per frame.
         let mut column_rects: Vec<(&str, &str, Rect)> = Vec::new();
         let mut box_rects: Vec<(&str, Rect)> = Vec::new();
+        // The wheel over a box with more columns than it shows scrolls its list, not the canvas.
+        let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+        let mut box_scrolled = None;
         for table in &self.design.tables {
             let screen = self.canvas.rect_to_screen(origin, box_rect(table));
             box_rects.push((&table.alias, screen));
-            for (i, column) in table.columns.iter().take(MAX_ROWS).enumerate() {
+            if wheel != 0.0 && table.columns.len() > MAX_ROWS && ui.rect_contains_pointer(screen) {
+                box_scrolled = Some((table.alias.clone(), -wheel / (ROW * zoom)));
+            }
+            for (_, i, column) in table.shown_columns() {
                 let top = screen.top() + (HEADER + i as f32 * ROW) * zoom;
                 column_rects.push((
                     &table.alias,
@@ -1299,27 +1359,17 @@ impl QueryBuilderDocument {
         }
         // Lines first, under the boxes.
         for join in &self.design.joins {
+            // A column scrolled out of its box is reached at the box's edge.
             let find = |a: &str, c: &str| {
-                column_rects
-                    .iter()
-                    .find(|(x, y, _)| *x == a && *y == c)
-                    .map(|(_, _, r)| *r)
+                let table = self.design.table(a)?;
+                let screen = box_rects.iter().find(|(x, _)| *x == a)?.1;
+                Some((screen, screen.top() + table.column_y(c)? * zoom))
             };
-            let boxes = |a: &str| box_rects.iter().find(|(x, _)| *x == a).map(|(_, r)| *r);
-            if let (Some(l), Some(r), Some(lb), Some(rb)) = (
+            if let (Some((lb, ly)), Some((rb, ry))) = (
                 find(&join.left_alias, &join.left_column),
                 find(&join.right_alias, &join.right_column),
-                boxes(&join.left_alias),
-                boxes(&join.right_alias),
             ) {
-                let middle = canvas::link(
-                    &painter,
-                    lb,
-                    rb,
-                    l.center().y,
-                    r.center().y,
-                    Stroke::new(1.6, p.accent),
-                );
+                let middle = canvas::link(&painter, lb, rb, ly, ry, Stroke::new(1.6, p.accent));
                 painter.text(
                     middle,
                     Align2::CENTER_CENTER,
@@ -1409,7 +1459,22 @@ impl QueryBuilderDocument {
                     p.muted,
                 );
             }
-            for (i, column) in table.columns.iter().take(MAX_ROWS).enumerate() {
+            if table.columns.len() > MAX_ROWS {
+                // Where the list is: a thin bar on the right edge.
+                let body = Rect::from_min_max(
+                    pos2(screen.right() - 3.0 * zoom, screen.top() + HEADER * zoom),
+                    pos2(screen.right() - 1.0, screen.bottom() - 3.0 * zoom),
+                );
+                let total = table.columns.len() as f32;
+                let top = body.top() + body.height() * table.first_row() as f32 / total;
+                let height = body.height() * MAX_ROWS as f32 / total;
+                painter.rect_filled(
+                    Rect::from_min_size(pos2(body.left(), top), vec2(body.width(), height)),
+                    CornerRadius::same(1),
+                    p.border_strong,
+                );
+            }
+            for (_, i, column) in table.shown_columns() {
                 let top = screen.top() + (HEADER + i as f32 * ROW) * zoom;
                 let row = Rect::from_min_max(
                     pos2(screen.left() + 1.0, top),
@@ -1511,7 +1576,11 @@ impl QueryBuilderDocument {
                 self.moving = None;
             }
         }
-        if self.moving.is_none() && self.dragging.is_none() {
+        if let Some((alias, rows)) = box_scrolled {
+            if let Some(table) = self.design.tables.iter_mut().find(|t| t.alias == alias) {
+                table.scroll_by(rows);
+            }
+        } else if self.moving.is_none() && self.dragging.is_none() {
             self.canvas.interact(ui, origin, &background);
         }
         if let Some((alias, column)) = toggled {
@@ -1562,12 +1631,14 @@ impl QueryBuilderDocument {
                                 RichText::new(format!("{}.{}", output.alias, output.column))
                                     .monospace(),
                             );
-                            changed |= ui
-                                .add_sized(
+                            changed |= widgets::name_field(
+                                ui.add_sized(
                                     [90.0, 24.0],
                                     egui::TextEdit::singleline(&mut output.output_alias),
-                                )
-                                .changed();
+                                ),
+                                t("Query_Grid_Alias"),
+                            )
+                            .changed();
                             changed |=
                                 widgets::name_checkbox(ui, &mut output.shown, t("Query_Grid_Show"))
                                     .changed();
@@ -1593,12 +1664,14 @@ impl QueryBuilderDocument {
                                 sorts.push((index, sort));
                             }
                             ui.add_enabled_ui(output.sort != SortDirection::None, |ui| {
-                                changed |= ui
-                                    .add(
+                                changed |= widgets::name_field(
+                                    ui.add(
                                         egui::DragValue::new(&mut output.sort_priority)
                                             .range(1..=99),
-                                    )
-                                    .changed();
+                                    ),
+                                    t("Query_Grid_Order"),
+                                )
+                                .changed();
                             });
                             ui.horizontal(|ui| {
                                 changed |= widgets::name_checkbox(
@@ -1624,9 +1697,12 @@ impl QueryBuilderDocument {
                             let needs_value = output.operator.needs_value();
                             let r = ui
                                 .add_enabled_ui(needs_value, |ui| {
-                                    ui.add_sized(
-                                        [110.0, 24.0],
-                                        egui::TextEdit::singleline(&mut output.value),
+                                    widgets::name_field(
+                                        ui.add_sized(
+                                            [110.0, 24.0],
+                                            egui::TextEdit::singleline(&mut output.value),
+                                        ),
+                                        t("Query_Grid_Value"),
                                     )
                                 })
                                 .inner;
@@ -1787,7 +1863,8 @@ impl Document for QueryBuilderDocument {
         let mut changed = false;
         if let Some(result) = take_finished(&mut self.catalogue) {
             match result {
-                Ok(found) => {
+                Ok((found, skipped)) => {
+                    self.catalogue_skipped = skipped;
                     self.available_lower = found.iter().map(|n| n.name.to_lowercase()).collect();
                     self.available = found;
                     self.visible_for = None;
@@ -1841,9 +1918,11 @@ impl Document for QueryBuilderDocument {
                 .checkbox(&mut self.design.has_row_limit, t("Query_RowLimit"))
                 .changed();
             ui.add_enabled_ui(self.design.has_row_limit, |ui| {
-                changed |= ui
-                    .add(egui::DragValue::new(&mut self.design.row_limit).range(1..=1_000_000))
-                    .changed();
+                changed |= widgets::name_field(
+                    ui.add(egui::DragValue::new(&mut self.design.row_limit).range(1..=1_000_000)),
+                    t("Query_RowLimit"),
+                )
+                .changed();
             });
             widgets::toolbar_separator(ui);
             if widgets::button(ui, Some(icons::CLEAR), t("Query_Clear")).clicked() {
@@ -1936,6 +2015,20 @@ impl Document for QueryBuilderDocument {
                         ui.add(egui::Label::new(RichText::new(note).monospace().size(11.0)).wrap());
                     }
                 }
+                if self.catalogue_skipped > 0 {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{}  {}",
+                                icons::WARNING,
+                                tf("Query_CatalogueSkipped", &[&self.catalogue_skipped])
+                            ))
+                            .color(p.warning)
+                            .size(12.0),
+                        )
+                        .wrap(),
+                    );
+                }
                 for warning in &self.warnings {
                     ui.add(
                         egui::Label::new(
@@ -1989,6 +2082,36 @@ mod tests {
 
     fn node(name: &str) -> MetadataNode {
         MetadataNode::new(name, name, MetadataNodeKind::Table)
+    }
+
+    #[test]
+    fn a_wide_table_scrolls_so_column_twenty_can_be_ticked_and_joined() {
+        let mut design = QueryDesign::new();
+        let definition = TableDefinition {
+            name: "orders".into(),
+            columns: (1..=30)
+                .map(|i| ColumnDefinition::new(format!("c{i}"), "integer"))
+                .collect(),
+            ..Default::default()
+        };
+        let alias = design.add_table(node("orders"), Some(&definition));
+        let table = design.table(&alias).expect("added");
+        assert!(table.shown_columns().all(|(i, _, _)| i < MAX_ROWS));
+        // Out of view below: a join line meets the box's bottom edge.
+        assert_eq!(table.column_y("c20"), Some(box_rect(table).height()));
+        let table = design.tables.first_mut().expect("added");
+        table.scroll_by(100.0);
+        assert_eq!(table.first_row(), 30 - MAX_ROWS);
+        let shown: Vec<&str> = table
+            .shown_columns()
+            .map(|(_, _, c)| c.name.as_str())
+            .collect();
+        assert!(shown.contains(&"c20"), "{shown:?}");
+        assert!(table.column_y("c20").expect("shown") < box_rect(table).height());
+        table.scroll_by(-100.0);
+        assert_eq!(table.first_row(), 0);
+        design.toggle_column(&alias, "c20");
+        assert!(design.outputs.iter().any(|o| o.column == "c20"));
     }
 
     fn definition(name: &str, columns: &[&str]) -> TableDefinition {

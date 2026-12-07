@@ -20,8 +20,14 @@ pub struct LocalHistory {
     path: PathBuf,
     current: String,
     revisions: Vec<Revision>,
+    /// The date of every revision, formatted once when the listing arrives.
+    dates: Vec<String>,
     selected: Option<usize>,
-    text: String,
+    /// The selected revision's text: `Some` only after a successful read, so Restore and Copy
+    /// can never act on the empty text of a failed one.
+    text: Option<String>,
+    /// Why the selected revision could not be read.
+    failed: Option<String>,
     /// Lines added and removed against the current text, computed once per revision read.
     changes: (usize, usize),
     /// The selected revision, read on a background task.
@@ -42,8 +48,10 @@ impl LocalHistory {
             path,
             current,
             revisions: Vec::new(),
+            dates: Vec::new(),
             selected: None,
-            text: String::new(),
+            text: None,
+            failed: None,
             changes: (0, 0),
             reading: None,
             listing: Some(listing),
@@ -54,6 +62,11 @@ impl LocalHistory {
     fn poll_listing(&mut self, state: &AppState) {
         if let Some(listed) = take_finished(&mut self.listing) {
             self.revisions = listed.unwrap_or_default();
+            self.dates = self
+                .revisions
+                .iter()
+                .map(|r| r.when.format("%Y-%m-%d %H:%M:%S").to_string())
+                .collect();
             self.select(state, 0);
         }
     }
@@ -61,7 +74,8 @@ impl LocalHistory {
     fn select(&mut self, state: &AppState, index: usize) {
         if let Some(r) = self.revisions.get(index) {
             self.selected = Some(index);
-            self.text.clear();
+            self.text = None;
+            self.failed = None;
             self.changes = (0, 0);
             self.reading = Some(crate::results::file_io::spawn_read(
                 state,
@@ -72,17 +86,33 @@ impl LocalHistory {
     }
 
     /// Takes the revision once its read has finished.
-    fn poll_reading(&mut self) {
+    fn poll_reading(&mut self, state: &AppState) {
         if let Some(done) = take_finished(&mut self.reading) {
-            // A failed read is reported by the task service; the pane stays empty.
-            self.text = done
-                .map(|bytes| match String::from_utf8(bytes) {
+            self.apply_read(state, done);
+        }
+    }
+
+    /// Keeps the outcome of a revision read: its text, or the error shown in the pane.
+    fn apply_read(&mut self, state: &AppState, done: gogosql_abstractions::GgsResult<Vec<u8>>) {
+        match done {
+            Ok(bytes) => {
+                let text = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                })
-                .unwrap_or_default();
-            self.changes = line_changes(&self.text, &self.current);
+                };
+                self.changes = line_changes(&text, &self.current);
+                self.text = Some(text);
+            }
+            Err(e) => {
+                self.text = None;
+                self.failed = Some(super::error_message(state, &e, "Error_IoFailure"));
+            }
         }
+    }
+
+    /// Restore and Copy act only on a revision that was read successfully.
+    fn readable(&self) -> Option<&str> {
+        self.text.as_deref()
     }
 }
 
@@ -116,7 +146,7 @@ impl Overlay for LocalHistory {
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         self.poll_listing(state);
-        self.poll_reading();
+        self.poll_reading(state);
         if self.listing.is_some() || self.reading.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
@@ -147,10 +177,9 @@ impl Overlay for LocalHistory {
                     .id_salt("revisions")
                     .max_height(380.0)
                     .show(ui, |ui| {
-                        for (index, r) in self.revisions.iter().enumerate() {
+                        for (index, when) in self.dates.iter().enumerate() {
                             let selected = self.selected == Some(index);
-                            let when = r.when.format("%Y-%m-%d %H:%M:%S").to_string();
-                            if widgets::list_row(ui, selected, 26.0, &when, |ui| {
+                            if widgets::list_row(ui, selected, 26.0, when, |ui| {
                                 ui.label(when.as_str());
                             })
                             .clicked()
@@ -161,7 +190,9 @@ impl Overlay for LocalHistory {
                     });
             });
             ui.vertical(|ui| {
-                if self.selected.is_some() && self.reading.is_none() {
+                if let Some(error) = &self.failed {
+                    widgets::field_error(ui, error.as_str());
+                } else if self.text.is_some() {
                     let (added, removed) = self.changes;
                     ui.label(
                         RichText::new(tf("LocalHistory_Changes", &[&added, &removed]))
@@ -175,7 +206,7 @@ impl Overlay for LocalHistory {
                     .show(ui, |ui| {
                         crate::workspace::keyboard::named(
                             ui.add(
-                                egui::TextEdit::multiline(&mut self.text.as_str())
+                                egui::TextEdit::multiline(&mut self.text.as_deref().unwrap_or(""))
                                     .code_editor()
                                     .desired_width(f32::INFINITY),
                             ),
@@ -195,9 +226,10 @@ impl Overlay for LocalHistory {
                 if ui
                     .add(
                         AccentButton::new(t("LocalHistory_Restore"))
-                            .enabled(self.selected.is_some() && self.reading.is_none()),
+                            .enabled(self.readable().is_some()),
                     )
                     .clicked()
+                    && let Some(text) = self.readable()
                 {
                     // The text being replaced is kept too, so a restore can be undone from here;
                     // written off the UI thread, and a failure is reported by the task service.
@@ -208,11 +240,19 @@ impl Overlay for LocalHistory {
                         .category(BackgroundTaskCategory::General)
                         .not_cancellable();
                     let _kept = state.spawn(task, move |_, _| store.add(&path, &current));
-                    state.send(wb(W::ReplaceEditorText(self.document, self.text.clone())));
+                    state.send(wb(W::ReplaceEditorText(self.document, text.to_owned())));
                     result = OverlayResult::Close;
                 }
-                if widgets::button(ui, Some(crate::icons::COPY), t("LocalHistory_Copy")).clicked() {
-                    ui.ctx().copy_text(self.text.clone());
+                if widgets::button_enabled(
+                    ui,
+                    self.readable().is_some(),
+                    Some(crate::icons::COPY),
+                    t("LocalHistory_Copy"),
+                )
+                .clicked()
+                    && let Some(text) = self.readable()
+                {
+                    ui.ctx().copy_text(text.to_owned());
                 }
                 if widgets::button(ui, None, t("Common_Close")).clicked() {
                     result = OverlayResult::Close;

@@ -111,7 +111,8 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   previews the `REVOKE` of that privilege on those columns (on Oracle, from the whole table).
   The statements are previewed, then run. In the preview a password is shown as `********`: the
   text cannot be edited, Copy and Open in editor are disabled ("The text holds a password…"),
-  and the real statement runs as prepared. Passwords and names are written as literals the way
+  and the real statement runs as prepared. The run log, its errors included, shows the masked
+  statements too: the password never appears on screen. Passwords and names are written as literals the way
   the connection's dialect writes them (on MySQL a backslash is escaped unless the session runs
   with `NO_BACKSLASH_ESCAPES`), so no character can end the literal early. A password Oracle
   cannot take (one with a double quote) is never changed to fit: no statement is built for it, Preview SQL stays disabled and the form says why.
@@ -140,7 +141,7 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   runs it on its own thread; the rows come back as one table with a first column naming the
   server, and a server that failed adds a row with its error. Copy copies the table. Each server
   returns at most 2000 rows ("Only the first 2000 rows of each server are shown; more rows
-  exist on: …"); Cancel, or closing the dialog, interrupts every server's command.
+  exist on: …"); Cancel, Close or Escape interrupts every server's command.
 - **Notes:** read-only connections refuse statements that change data.
 
 ## Native terminal
@@ -149,7 +150,9 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **How:** starts the engine's command-line client in the platform's terminal, connected with the
   connection's parameters.
 - **Engines:** psql (PostgreSQL), mysql (MySQL), sqlcmd (SQL Server), sqlplus (Oracle), sqlite3
-  (SQLite), duckdb (DuckDB). The client must be installed.
+  (SQLite), duckdb (DuckDB). The client must be installed. On Linux the first terminal emulator
+  found is used; when none is installed the dialog says "No terminal emulator was found"
+  (`GGS-ADMIN-0040`).
 - **Notes:** the password is passed in the environment (PGPASSWORD, MYSQL_PWD, SQLCMDPASSWORD),
   never on the command line. On Windows the client opens in a console of its own, with no
   command interpreter between, so names holding `&` or `|` are passed literally. On macOS the
@@ -166,7 +169,8 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   with Run now; each run keeps its log and a failure raises a notification. Delete asks for
   Confirm delete. A saved export that a task runs cannot be deleted ("This saved export is run
   by: …"). Saving a task in the editor keeps the runs recorded while the editor was open. A
-  script file is read as it runs, a few MB at a time, never whole.
+  script file is read as it runs, a few MB at a time, never whole. The tasks and their runs are
+  written to disk in the background, never while a frame is drawn.
 - **Notes:** a monthly task runs on the First run's day of the month, on the last day of
   shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
   when the clocks go forward runs one hour later. Tasks run only while GoGoSql is open; a run missed while it was closed happens at the

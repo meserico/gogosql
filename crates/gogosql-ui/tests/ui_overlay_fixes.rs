@@ -5,7 +5,7 @@
 //! typed for an "Ask every time" connection is never saved with it.
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use gogosql_abstractions::connection_options::PASSWORD_SOURCE;
 use gogosql_abstractions::{ConnectionDescriptor, ExportHistoryEntry, ProviderId};
 use gogosql_ui::commands::AppCommand;
@@ -232,4 +232,39 @@ fn repeating_a_transfer_opens_its_connection_through_the_shell() {
         AppCommand::Workbench(W::Reconnect { connections, remember: None })
             if connections.len() == 1 && connections[0].display_name == "warehouse"
     )));
+}
+
+/// A revision that cannot be read never enables Restore or Copy: restoring it would have
+/// replaced the editor's text with nothing.
+#[test]
+fn a_revision_that_cannot_be_read_cannot_be_restored() {
+    let mut h = harness(
+        Box::new(|app| {
+            let file = app.paths.user_data_dir().join("q.sql");
+            app.stores.local_history.add(&file, "select 1").unwrap();
+            // The revision becomes unreadable: a folder where its file was.
+            let revision = app.stores.local_history.revisions(&file).remove(0).file;
+            std::fs::remove_file(&revision).unwrap();
+            std::fs::create_dir(&revision).unwrap();
+        }),
+        Box::new(|app| {
+            let file = app.paths.user_data_dir().join("q.sql");
+            Box::new(gogosql_ui::overlays::local_history::LocalHistory::new(
+                app,
+                1,
+                file,
+                "select 2".into(),
+            ))
+        }),
+    );
+    // The read fails once the listing has arrived: the dialog settles with both disabled.
+    for _ in 0..100 {
+        h.run_steps(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let restore = h.get_by_label(t("LocalHistory_Restore"));
+    assert!(restore.accesskit_node().is_disabled());
+    let copy_label = format!("{}  {}", gogosql_ui::icons::COPY, t("LocalHistory_Copy"));
+    let copy = h.get_by_label(&copy_label);
+    assert!(copy.accesskit_node().is_disabled());
 }

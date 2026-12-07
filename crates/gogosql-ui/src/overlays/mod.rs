@@ -113,19 +113,6 @@ impl OverlayStack {
         id
     }
 
-    /// Closes the top dialog that is not the barrier: a close asked by a command can never
-    /// take the lock screen away (only typing the PIN does).
-    pub fn pop_command(&mut self) {
-        let index = self
-            .stack
-            .iter()
-            .rposition(|(id, ..)| self.barrier != Some(*id));
-        if let Some(index) = index {
-            self.stack.remove(index);
-            self.closed_at = Some(self.last_now);
-        }
-    }
-
     /// Whether the dialog with this id is still open.
     pub fn contains(&self, id: u64) -> bool {
         self.stack.iter().any(|(i, ..)| *i == id)
@@ -378,9 +365,7 @@ mod barrier_tests {
             vec![before, quit, lock],
             "the barrier must stay on top"
         );
-        // A command's close never removes the barrier.
-        stack.pop_command();
-        assert!(stack.contains(lock) && !stack.contains(quit));
+        assert!(stack.contains(lock) && stack.contains(quit));
         // Closing the barrier itself lifts it: later dialogs go on top again.
         stack.pop();
         let next = stack.push(Box::new(Dummy), 0.0);

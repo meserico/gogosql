@@ -238,6 +238,12 @@ pub struct TableDesign {
     pub foreign_keys: Vec<ForeignKeyRow>,
     pub script: String,
     pub limitations: Vec<String>,
+    /// The user changed something since the design opened: a new table that was only opened
+    /// (with its proposed `id` column) is not unsaved work.
+    pub edited: bool,
+    /// Raised every time the script is written again, so its highlighting is laid out once
+    /// per script rather than hashed every frame.
+    pub revision: u64,
 }
 
 impl TableDesign {
@@ -331,17 +337,6 @@ impl TableDesign {
             .collect()
     }
 
-    fn next_name(existing: &[String], prefix: &str, start: usize) -> String {
-        let mut ordinal = start;
-        loop {
-            let candidate = format!("{prefix}{ordinal}");
-            if !existing.iter().any(|e| e.eq_ignore_ascii_case(&candidate)) {
-                return candidate;
-            }
-            ordinal += 1;
-        }
-    }
-
     fn table_or_default(&self) -> String {
         if self.table_name.trim().is_empty() {
             "table".into()
@@ -350,9 +345,26 @@ impl TableDesign {
         }
     }
 
+    /// A new CHECK (or UNIQUE) constraint, named so that no other constraint of the table
+    /// holds the name, even after one was removed.
+    pub fn add_constraint(&mut self, unique: bool) {
+        let names: Vec<&str> = self.constraints.iter().map(|c| c.name.as_str()).collect();
+        let prefix = format!(
+            "{}_{}_",
+            if unique { "uq" } else { "ck" },
+            self.table_or_default()
+        );
+        let name = super::unique_name(&names, &prefix, self.constraints.len() + 1);
+        self.constraints.push(ConstraintRow {
+            name,
+            is_unique: unique,
+            ..Default::default()
+        });
+    }
+
     pub fn add_column(&mut self, type_name: String) -> usize {
         let names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
-        let name = Self::next_name(&names, "column", self.columns.len() + 1);
+        let name = super::unique_name(&names, "column", self.columns.len() + 1);
         self.columns
             .push(ColumnRow::from_definition(ColumnDefinition::new(
                 name, type_name,
@@ -362,7 +374,7 @@ impl TableDesign {
 
     pub fn add_index(&mut self) {
         let names: Vec<String> = self.indexes.iter().map(|i| i.name.clone()).collect();
-        let name = Self::next_name(
+        let name = super::unique_name(
             &names,
             &format!("ix_{}_", self.table_or_default()),
             self.indexes.len() + 1,
@@ -383,7 +395,7 @@ impl TableDesign {
 
     pub fn add_foreign_key(&mut self) {
         let names: Vec<String> = self.foreign_keys.iter().map(|f| f.name.clone()).collect();
-        let name = Self::next_name(
+        let name = super::unique_name(
             &names,
             &format!("fk_{}_", self.table_or_default()),
             self.foreign_keys.len() + 1,
@@ -610,6 +622,7 @@ impl TableDesign {
 
     /// Writes the script again from the design as it is now.
     pub fn refresh(&mut self, dialect: &dyn Dialect) {
+        self.revision = self.revision.wrapping_add(1);
         self.sync_key_order();
         let problems = self.name_problems();
         if !problems.is_empty() {
@@ -697,8 +710,54 @@ impl TableDesign {
     pub fn has_changes(&self) -> bool {
         match &self.original {
             Some(_) => !self.script.trim().is_empty(),
-            None => !self.columns.is_empty() || !self.table_name.trim().is_empty(),
+            None => self.edited,
         }
+    }
+}
+
+/// The grid header captions each field of a column row is named after.
+const FIELD_KEYS: [&str; 9] = [
+    "Query_Grid_Column",
+    "Designer_Type",
+    "Designer_Nullable",
+    "Designer_PrimaryKey",
+    "Designer_AutoIncrement",
+    "Designer_Default",
+    "Designer_Computed",
+    "Designer_Stored",
+    "Designer_Comment",
+];
+
+/// The accessible names of every field of the column grid ("Type of id"…), built when a
+/// column's name (or the language) changes rather than for every field of every frame.
+#[derive(Debug, Default)]
+struct FieldNames {
+    /// Per row: the column name the names were built for, and one name per [`FIELD_KEYS`].
+    rows: Vec<(String, [String; FIELD_KEYS.len()])>,
+}
+
+impl FieldNames {
+    /// Brings row `index` up to date with `name`.
+    fn sync(&mut self, index: usize, name: &str) {
+        if self.rows.len() <= index {
+            self.rows.resize_with(index + 1, Default::default);
+        }
+        let row = &mut self.rows[index];
+        if row.0 != name || row.1[0].is_empty() {
+            row.0 = name.to_string();
+            row.1 = FIELD_KEYS.map(|key| tf("Designer_ColumnField", &[&t(key), &name]));
+        }
+    }
+
+    /// The column name row `index` was last synced with.
+    fn name(&self, index: usize) -> &str {
+        self.rows.get(index).map_or("", |r| r.0.as_str())
+    }
+
+    /// The name of field `key` of row `index` (synced first).
+    fn get(&self, index: usize, key: &str) -> &str {
+        let at = FIELD_KEYS.iter().position(|k| *k == key).unwrap_or(0);
+        self.rows.get(index).map_or("", |r| r.1[at].as_str())
     }
 }
 
@@ -718,8 +777,14 @@ pub struct TableDesignerDocument {
     /// The name a column had when its name box took the keyboard: the rename reaches the
     /// indexes, keys and foreign keys once the box lets go of it (Enter or focus lost).
     renaming: Option<(usize, String)>,
-    /// The highlighted script, kept while the script and the theme stay the same.
-    script_job: Option<(u64, egui::text::LayoutJob)>,
+    /// The highlighted script, laid out once per script revision, theme and wrap width.
+    script_galley: Option<((u64, bool, u32), Arc<egui::Galley>)>,
+    /// The column grid's accessible names.
+    field_names: FieldNames,
+    /// The type a new column starts with, and the table options the engine has: both fixed
+    /// for the session, read once.
+    text_type: String,
+    option_kinds: Vec<gogosql_data::admin::TableOptionKind>,
     /// Raised by the Apply dialog once the script ran; the designer then reads the table again.
     applied: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tab: DesignerTab,
@@ -734,6 +799,8 @@ impl TableDesignerDocument {
         tab: DesignerTab,
     ) -> Self {
         let types = Self::column_types(&session);
+        let text_type = Self::text_type(&session);
+        let option_kinds = session.provider().admin().table_option_kinds();
         Self {
             id,
             session,
@@ -746,7 +813,10 @@ impl TableDesignerDocument {
             started: false,
             types,
             renaming: None,
-            script_job: None,
+            script_galley: None,
+            field_names: FieldNames::default(),
+            text_type,
+            option_kinds,
             applied: Default::default(),
             tab,
         }
@@ -766,6 +836,8 @@ impl TableDesignerDocument {
         design.columns[first].is_nullable = false;
         design.refresh(dialect.as_ref());
         let types = Self::column_types(&session);
+        let text_type = Self::text_type(&session);
+        let option_kinds = session.provider().admin().table_option_kinds();
         Self {
             id,
             session,
@@ -778,10 +850,20 @@ impl TableDesignerDocument {
             started: true,
             types,
             renaming: None,
-            script_job: None,
+            script_galley: None,
+            field_names: FieldNames::default(),
+            text_type,
+            option_kinds,
             applied: Default::default(),
             tab: DesignerTab::Structure,
         }
+    }
+
+    fn text_type(session: &Session) -> String {
+        let dialect = session.dialect();
+        dialect
+            .ddl()
+            .suggest_type_name(dialect.as_ref(), InferredColumnType::Text)
     }
 
     fn column_types(session: &Session) -> Vec<String> {
@@ -840,6 +922,7 @@ impl TableDesignerDocument {
         ddl: &dyn DdlGenerator,
         selected: &mut Option<usize>,
         renaming: &mut Option<(usize, String)>,
+        names: &mut FieldNames,
     ) -> bool {
         let p = Palette::of(ui.ctx());
         let mut changed = false;
@@ -866,17 +949,16 @@ impl TableDesignerDocument {
                 ui.end_row();
                 let count = design.columns.len();
                 for (index, column) in design.columns.iter_mut().enumerate() {
-                    let before = column.name.clone();
                     // The captions are the grid header, so each field is named after its
                     // header and the column's name for a screen reader.
-                    let field = |key: &str| tf("Designer_ColumnField", &[&t(key), &before]);
+                    names.sync(index, &column.name);
                     let r = widgets::name_field(
                         ui.add_sized([140.0, 24.0], egui::TextEdit::singleline(&mut column.name)),
-                        &field("Query_Grid_Column"),
+                        names.get(index, "Query_Grid_Column"),
                     );
                     if r.gained_focus() {
                         *selected = Some(index);
-                        *renaming = Some((index, before.clone()));
+                        *renaming = Some((index, names.name(index).to_string()));
                     }
                     changed |= r.changed();
                     if r.lost_focus()
@@ -889,7 +971,7 @@ impl TableDesignerDocument {
                     changed |= widgets::editable_combo(
                         ui,
                         ("designer_type", index),
-                        &field("Designer_Type"),
+                        names.get(index, "Designer_Type"),
                         &mut column.type_name,
                         types,
                         150.0,
@@ -898,21 +980,21 @@ impl TableDesignerDocument {
                         changed |= widgets::name_checkbox(
                             ui,
                             &mut column.is_nullable,
-                            &field("Designer_Nullable"),
+                            names.get(index, "Designer_Nullable"),
                         )
                         .changed();
                     });
                     changed |= widgets::name_checkbox(
                         ui,
                         &mut column.is_primary_key,
-                        &field("Designer_PrimaryKey"),
+                        names.get(index, "Designer_PrimaryKey"),
                     )
                     .changed();
                     ui.horizontal(|ui| {
                         changed |= widgets::name_checkbox(
                             ui,
                             &mut column.is_auto_increment,
-                            &field("Designer_AutoIncrement"),
+                            names.get(index, "Designer_AutoIncrement"),
                         )
                         .changed();
                         if let Some(problem) = column.auto_increment_problem(ddl) {
@@ -926,7 +1008,7 @@ impl TableDesignerDocument {
                             egui::TextEdit::singleline(&mut column.default_expression)
                                 .code_editor(),
                         ),
-                        &field("Designer_Default"),
+                        names.get(index, "Designer_Default"),
                     )
                     .changed();
                     ui.horizontal(|ui| {
@@ -937,14 +1019,14 @@ impl TableDesignerDocument {
                                     .code_editor()
                                     .hint_text(t("Designer_ComputedHint")),
                             ),
-                            &field("Designer_Computed"),
+                            names.get(index, "Designer_Computed"),
                         )
                         .changed();
                         ui.add_enabled_ui(!column.computed_expression.trim().is_empty(), |ui| {
                             changed |= widgets::name_checkbox(
                                 ui,
                                 &mut column.is_computed_stored,
-                                &field("Designer_Stored"),
+                                names.get(index, "Designer_Stored"),
                             )
                             .on_hover_text(t("Designer_Stored"))
                             .changed();
@@ -955,7 +1037,7 @@ impl TableDesignerDocument {
                             [140.0, 24.0],
                             egui::TextEdit::singleline(&mut column.comment),
                         ),
-                        &field("Designer_Comment"),
+                        names.get(index, "Designer_Comment"),
                     )
                     .changed();
                     ui.horizontal(|ui| {
@@ -1022,26 +1104,11 @@ impl TableDesignerDocument {
         }
         ui.horizontal(|ui| {
             if widgets::button(ui, Some(icons::PLUS), t("Designer_AddCheck")).clicked() {
-                design.constraints.push(ConstraintRow {
-                    name: format!(
-                        "ck_{}_{}",
-                        design.table_name.trim(),
-                        design.constraints.len() + 1
-                    ),
-                    ..Default::default()
-                });
+                design.add_constraint(false);
                 changed = true;
             }
             if widgets::button(ui, Some(icons::PLUS), t("Designer_AddUnique")).clicked() {
-                design.constraints.push(ConstraintRow {
-                    name: format!(
-                        "uq_{}_{}",
-                        design.table_name.trim(),
-                        design.constraints.len() + 1
-                    ),
-                    is_unique: true,
-                    ..Default::default()
-                });
+                design.add_constraint(true);
                 changed = true;
             }
         });
@@ -1119,13 +1186,15 @@ impl TableDesignerDocument {
             }
             if let Some((_, value)) = design.options.iter_mut().find(|(k, _)| k == kind) {
                 widgets::field(ui, t(kind.label_key()), None, |ui| {
-                    changed |= ui
-                        .add(
+                    changed |= widgets::name_field(
+                        ui.add(
                             egui::TextEdit::singleline(value)
                                 .hint_text(t("Designer_OptionUnchanged"))
                                 .desired_width(240.0),
-                        )
-                        .changed();
+                        ),
+                        t(kind.label_key()),
+                    )
+                    .changed();
                 });
             }
         }
@@ -1442,6 +1511,7 @@ impl Document for TableDesignerDocument {
         if let Some(d) = &mut self.design {
             d.refresh(dialect.as_ref());
         }
+        self.field_names = FieldNames::default();
     }
 
     /// Ctrl+S: the designer saves nothing itself, so it opens the script that would.
@@ -1506,9 +1576,6 @@ impl Document for TableDesignerDocument {
             return;
         }
         let dialect = self.session.dialect();
-        let suggested = dialect
-            .ddl()
-            .suggest_type_name(dialect.as_ref(), InferredColumnType::Text);
         let Some(design) = &mut self.design else {
             return;
         };
@@ -1542,7 +1609,7 @@ impl Document for TableDesignerDocument {
             .changed();
             widgets::toolbar_separator(ui);
             if widgets::button(ui, Some(icons::PLUS), t("Designer_AddColumn")).clicked() {
-                let index = design.add_column(suggested.clone());
+                let index = design.add_column(self.text_type.clone());
                 self.selected_column = Some(index);
                 changed = true;
             }
@@ -1622,7 +1689,8 @@ impl Document for TableDesignerDocument {
                     .show(ui, |ui| {
                         // Read-only: the script is generated from the design, edits would be lost.
                         let mut script: &str = &design.script;
-                        let script_job = &mut self.script_job;
+                        let script_galley = &mut self.script_galley;
+                        let revision = design.revision;
                         let response = ui.add(
                             egui::TextEdit::multiline(&mut script)
                                 .code_editor()
@@ -1630,33 +1698,30 @@ impl Document for TableDesignerDocument {
                                 .desired_width(f32::INFINITY)
                                 .layouter(
                                     &mut |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                                        use std::hash::{Hash, Hasher};
-                                        let mut hasher =
-                                            std::collections::hash_map::DefaultHasher::new();
-                                        text.as_str().hash(&mut hasher);
-                                        ui.visuals().dark_mode.hash(&mut hasher);
-                                        let key = hasher.finish();
-                                        if script_job.as_ref().is_none_or(|(k, _)| *k != key) {
-                                            let keywords = crate::editor::highlight::Keywords::new(
-                                                dialect.keywords().iter().copied(),
-                                            );
-                                            let job = crate::editor::highlight::layout_job(
-                                                text.as_str(),
-                                                &keywords,
-                                                None,
-                                                Palette::of(ui.ctx()),
-                                                egui::FontId::monospace(13.0),
-                                                &[],
-                                                None,
-                                            );
-                                            *script_job = Some((key, job));
+                                        let key =
+                                            (revision, ui.visuals().dark_mode, wrap.to_bits());
+                                        match script_galley {
+                                            Some((k, galley)) if *k == key => galley.clone(),
+                                            _ => {
+                                                let keywords =
+                                                    crate::editor::highlight::Keywords::new(
+                                                        dialect.keywords().iter().copied(),
+                                                    );
+                                                let mut job = crate::editor::highlight::layout_job(
+                                                    text.as_str(),
+                                                    &keywords,
+                                                    None,
+                                                    Palette::of(ui.ctx()),
+                                                    egui::FontId::monospace(13.0),
+                                                    &[],
+                                                    None,
+                                                );
+                                                job.wrap.max_width = wrap;
+                                                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                                                *script_galley = Some((key, galley.clone()));
+                                                galley
+                                            }
                                         }
-                                        let mut job = script_job
-                                            .as_ref()
-                                            .map(|(_, j)| j.clone())
-                                            .unwrap_or_default();
-                                        job.wrap.max_width = wrap;
-                                        ui.fonts_mut(|f| f.layout_job(job))
                                     },
                                 ),
                         );
@@ -1677,7 +1742,6 @@ impl Document for TableDesignerDocument {
             }
         });
         let tab = self.tab;
-        let option_kinds = self.session.provider().admin().table_option_kinds();
         let unread_reason = self.session.dialect().ddl().unread_constraints_reason();
         // Every grid, combo box and list below takes its id from this scope, so two designers
         // docked side by side never share popups or scroll state.
@@ -1695,7 +1759,7 @@ impl Document for TableDesignerDocument {
                                 return;
                             }
                             if tab == DesignerTab::Options {
-                                changed |= Self::options_ui(design, ui, &option_kinds);
+                                changed |= Self::options_ui(design, ui, &self.option_kinds);
                                 return;
                             }
                             if Self::columns_ui(
@@ -1705,6 +1769,7 @@ impl Document for TableDesignerDocument {
                                 dialect.ddl(),
                                 &mut self.selected_column,
                                 &mut self.renaming,
+                                &mut self.field_names,
                             ) {
                                 // The key list follows the key boxes; it only needs rebuilding when they move.
                                 design.sync_key_order();
@@ -1739,6 +1804,7 @@ impl Document for TableDesignerDocument {
             });
 
         if changed {
+            design.edited = true;
             design.refresh(dialect.as_ref());
             if !design.script.is_empty() {
                 self.message = None;
@@ -1773,6 +1839,29 @@ mod tests {
 
     fn dialect() -> Arc<dyn Dialect> {
         gogosql_providers::all()[1].dialect()
+    }
+
+    #[test]
+    fn generated_constraint_names_never_collide_after_a_removal() {
+        let mut design = TableDesign::new(Some(original()), None);
+        design.constraints.clear();
+        design.add_constraint(false);
+        design.add_constraint(false);
+        design.constraints.remove(0);
+        design.add_constraint(false);
+        design.add_constraint(true);
+        let names: Vec<&str> = design.constraints.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["ck_orders_2", "ck_orders_3", "uq_orders_3"]);
+    }
+
+    #[test]
+    fn a_new_table_only_opened_is_not_unsaved_work() {
+        let mut design = TableDesign::new(None, None);
+        design.add_column("INTEGER".into());
+        design.refresh(dialect().as_ref());
+        assert!(!design.has_changes());
+        design.edited = true;
+        assert!(design.has_changes());
     }
 
     fn original() -> TableDefinition {

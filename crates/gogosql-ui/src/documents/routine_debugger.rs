@@ -11,12 +11,14 @@ use crate::gestures;
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
+use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets;
 use egui::{Align, FontId, Key, Layout, RichText, Sense, Ui, vec2};
 use gogosql_abstractions::{
-    CancellationToken, MetadataNode, MetadataNodeKind, NotificationSeverity, RoutineDefinition,
-    RoutineParameter, RoutineParameterDirection,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, CancellationToken, MetadataNode,
+    MetadataNodeKind, NotificationSeverity, RoutineDefinition, RoutineParameter,
+    RoutineParameterDirection,
 };
 use gogosql_data::Session;
 use gogosql_data::debugger::{
@@ -24,7 +26,6 @@ use gogosql_data::debugger::{
     RoutineDebugger, VariableClass,
 };
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 
 /// Whether the session's engine can debug routines: `Err` holds the localization key of why not.
 pub fn availability(session: &Session) -> Result<(), &'static str> {
@@ -32,8 +33,9 @@ pub fn availability(session: &Session) -> Result<(), &'static str> {
 }
 
 enum Stage {
-    /// Reading the routine's parameters.
-    Loading(Receiver<Result<Option<RoutineDefinition>, String>>),
+    /// Reading the routine's parameters: a task of the task service (listed in the Task
+    /// Center, cancelled when the tab closes); `None` until the first frame starts it.
+    Loading(Option<Pending<Option<RoutineDefinition>>>),
     /// Asking for the input values.
     Parameters,
     Debugging(DebugController),
@@ -310,19 +312,12 @@ fn routine_id(node: &MetadataNode) -> Option<String> {
 impl RoutineDebuggerDocument {
     pub fn new(id: DocumentId, session: Arc<Session>, node: MetadataNode) -> Self {
         let debugger = session.provider().debugger();
-        let (tx, rx) = channel();
-        if debugger.is_ok() {
-            let (s, n) = (session.clone(), node.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(s.routine_definition(&n).map_err(|e| e.to_string()));
-            });
-        }
         Self {
             id,
             session,
             node,
             debugger,
-            stage: Some(Stage::Loading(rx)),
+            stage: Some(Stage::Loading(None)),
             definition: None,
             parameters: Vec::new(),
             values: Vec::new(),
@@ -507,18 +502,19 @@ impl RoutineDebuggerDocument {
         self.stage = Some(Stage::Debugging(controller));
     }
 
-    fn poll(&mut self) {
-        match &self.stage {
-            Some(Stage::Loading(rx)) => {
-                let answer = match rx.try_recv() {
-                    Ok(answer) => Some(answer),
-                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
-                    // The reading thread died without an answer: say so instead of spinning.
-                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        Some(Err(t("Debugger_DefinitionLost").to_string()))
-                    }
-                };
-                if let Some(answer) = answer {
+    fn poll(&mut self, state: &AppState) {
+        match &mut self.stage {
+            Some(Stage::Loading(slot @ None)) => {
+                let (session, node) = (self.session.clone(), self.node.clone());
+                let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+                    .category(BackgroundTaskCategory::Metadata)
+                    .owner(session.id().to_string());
+                *slot =
+                    Some(state.spawn(descriptor, move |_, _| session.routine_definition(&node)));
+            }
+            Some(Stage::Loading(slot)) => {
+                if let Some(answer) = take_finished(slot) {
+                    let answer = answer.map_err(|e| e.to_string());
                     match answer {
                         Ok(definition) => {
                             let parameters: Vec<RoutineParameter> = definition
@@ -550,8 +546,9 @@ impl RoutineDebuggerDocument {
                 }
             }
             Some(Stage::Debugging(c)) if c.revision() != self.snapshot.revision => {
+                let fresh = c.snapshot();
                 let before = self.current_line();
-                self.snapshot = c.snapshot();
+                self.snapshot = fresh;
                 if self.current_line() != before {
                     self.selected_frame = None;
                     self.scroll_to_line = self.current_line().map(|(_, l)| l);
@@ -609,10 +606,11 @@ impl RoutineDebuggerDocument {
                         } else {
                             parameter.name.clone()
                         };
-                        ui.label(name);
+                        let label = ui.label(name);
                         ui.label(RichText::new(&parameter.type_name).color(p.muted));
                         if ui
                             .add(egui::TextEdit::singleline(value).desired_width(260.0))
+                            .labelled_by(label.id)
                             .changed()
                         {
                             changed = true;
@@ -891,8 +889,10 @@ impl RoutineDebuggerDocument {
                     ui.label(RichText::new(&variable.type_name).color(p.muted));
                     match &mut self.editing {
                         Some((i, text)) if *i == index => {
-                            let response =
-                                ui.add(egui::TextEdit::singleline(text).desired_width(140.0));
+                            let response = widgets::name_field(
+                                ui.add(egui::TextEdit::singleline(text).desired_width(140.0)),
+                                &variable.name,
+                            );
                             if response.lost_focus() {
                                 if ui.input(|i| i.key_pressed(Key::Enter)) {
                                     deposit = Some((variable.clone(), text.clone()));
@@ -1055,7 +1055,7 @@ impl Document for RoutineDebuggerDocument {
                 None => self.toggled = Some((routine, line)),
             }
         }
-        self.poll();
+        self.poll(state);
         self.anchor(state, &ctx);
         match &self.stage {
             Some(Stage::Loading(_)) | None => {

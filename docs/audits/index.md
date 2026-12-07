@@ -75,3 +75,12 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [gogosql-transfer and the import/export wizards (cycle 7)](2026-12-07-c7-transfer-wizards.md) | 2 | 6 | 15 | Fixed |
 | [Interface: shell, app and tools (cycle 7)](2026-12-07-c7-ui-shell-tools.md) | 1 | 4 | 8 | Fixed |
 | [SQLite, DuckDB, ODBC, SSH tunnel, plugins (cycle 7)](2026-12-07-c7-sqlite-duckdb-odbc-tunnel-plugins.md) | 0 | 3 | 6 | Fixed |
+
+## Cycle 8 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: overlays and dialogs (cycle 8)](2026-12-08-c8-ui-overlays.md) | 0 | 4 | 6 | Fixed |
+| [Interface: administration tools and workbench (cycle 8)](2026-12-08-c8-ui-admin-workbench.md) | 3 | 6 | 7 | Fixed |
+| [Interface: SQL editor, ER diagram, table designer (cycle 8)](2026-12-08-c8-ui-editor-er-designer.md) | 0 | 3 | 10 | Fixed |
+| [Interface: query builder, dashboards, monitors and other documents (cycle 8)](2026-12-08-c8-ui-other-documents.md) | 1 | 5 | 12 | Fixed |

@@ -46,11 +46,46 @@ struct Reading {
 /// How often the list is read again; zero is "only when asked".
 pub const INTERVALS: [u64; 5] = [0, 2, 5, 10, 30];
 
-/// The rows whose text contains `filter`, without case.
-pub fn filter_rows<'a>(rows: &'a [Vec<String>], filter: &str) -> Vec<&'a Vec<String>> {
+/// The rows shown and what they are filtered by, recomputed only when the rows or the filter
+/// change (never per frame): each row's cells are lower-cased once per reading.
+#[derive(Default)]
+struct RowFilter {
+    /// Each row's cells, lower-cased, joined by a separator no filter contains.
+    lowered: Vec<String>,
+    /// Indices of the rows that match `filter`.
+    visible: Vec<usize>,
+    /// The filter `visible` was computed for; `None` after the rows changed.
+    filter: Option<String>,
+}
+
+impl RowFilter {
+    /// New rows were read: lower-case them once.
+    fn set_rows(&mut self, rows: &[Vec<String>]) {
+        self.lowered = rows
+            .iter()
+            .map(|r| r.join("\u{1}").to_lowercase())
+            .collect();
+        self.filter = None;
+    }
+
+    /// The indices of the rows whose text contains `filter`, without case.
+    fn visible(&mut self, filter: &str) -> &[usize] {
+        if self.filter.as_deref() != Some(filter) {
+            self.visible = filter_indices(&self.lowered, filter);
+            self.filter = Some(filter.to_string());
+        }
+        &self.visible
+    }
+}
+
+/// The indices of the lower-cased rows that contain `filter`, without case.
+pub fn filter_indices(lowered: &[String], filter: &str) -> Vec<usize> {
     let needle = filter.trim().to_lowercase();
-    rows.iter()
-        .filter(|r| needle.is_empty() || r.iter().any(|c| c.to_lowercase().contains(&needle)))
+    lowered
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| needle.is_empty() || r.contains(&needle))
+        .map(|(i, _)| i)
         .collect()
 }
 
@@ -98,6 +133,8 @@ pub struct ActivityMonitorDocument {
     view: MonitorView,
     /// The overview points of the last reads, oldest first (a ring buffer of [`HISTORY`]).
     history: VecDeque<Sample>,
+    /// The rows that pass the filter, cached per reading and filter.
+    row_filter: RowFilter,
     /// The counters of the last read and when they were read, to work out rates.
     last_counters: Option<(Instant, Counters)>,
 }
@@ -161,6 +198,7 @@ impl ActivityMonitorDocument {
             suspended_interval: None,
             view: MonitorView::Sessions,
             history: VecDeque::with_capacity(HISTORY),
+            row_filter: RowFilter::default(),
             last_counters: None,
         }
     }
@@ -368,6 +406,7 @@ impl Document for ActivityMonitorDocument {
                         .iter()
                         .map(|r| r.iter().map(crate::results::copy::display).collect())
                         .collect();
+                    self.row_filter.set_rows(&self.rows);
                     if self.selected.as_ref().is_some_and(|s| {
                         !self.rows.iter().any(|r| r.get(self.id_column) == Some(s))
                     }) {
@@ -377,6 +416,7 @@ impl Document for ActivityMonitorDocument {
                 Ok(None) if self.view != MonitorView::Sessions => {
                     self.columns = vec![t("Admin_NotSupported").to_string()];
                     self.rows.clear();
+                    self.row_filter.set_rows(&self.rows);
                 }
                 Ok(None) => self.unsupported = true,
                 Err(error) if !error.is_cancelled() => {
@@ -514,6 +554,7 @@ impl Document for ActivityMonitorDocument {
             self.selected = None;
             self.columns.clear();
             self.rows.clear();
+            self.row_filter.set_rows(&self.rows);
             if let Some(stale) = self.loading.take() {
                 stale.cancel();
             }
@@ -532,7 +573,7 @@ impl Document for ActivityMonitorDocument {
             return;
         }
 
-        let rows = filter_rows(&self.rows, &self.filter);
+        let visible = self.row_filter.visible(&self.filter);
         let id_col = self.id_column;
         egui::Frame::new()
             .inner_margin(egui::Margin::same(6))
@@ -562,8 +603,10 @@ impl Document for ActivityMonitorDocument {
                         }
                     })
                     .body(|body| {
-                        body.rows(22.0, rows.len(), |mut row| {
-                            let values = rows[row.index()];
+                        body.rows(22.0, visible.len(), |mut row| {
+                            let Some(values) = self.rows.get(visible[row.index()]) else {
+                                return;
+                            };
                             let selected = self
                                 .selected
                                 .as_ref()
@@ -710,8 +753,12 @@ mod tests {
             vec!["1".to_string(), "Alice".to_string()],
             vec!["2".to_string(), "bob".to_string()],
         ];
-        assert_eq!(filter_rows(&rows, "ALI").len(), 1);
-        assert_eq!(filter_rows(&rows, " ").len(), 2);
+        let mut cache = RowFilter::default();
+        cache.set_rows(&rows);
+        assert_eq!(cache.visible("ALI"), &[0]);
+        assert_eq!(cache.visible(" "), &[0, 1]);
+        // A filter never matches across two cells.
+        assert!(cache.visible("1alice").is_empty());
     }
 
     #[test]

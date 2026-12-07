@@ -45,11 +45,9 @@ impl Overlay for ReconnectPrompt {
         ui.add_space(8.0);
         for (descriptor, chosen) in &mut self.connections {
             ui.horizontal(|ui| {
-                widgets::name_checkbox(ui, chosen, &crate::workspace::connection_name(descriptor));
-                ui.label(
-                    RichText::new(crate::workspace::connection_name(descriptor))
-                        .family(theme::semibold_family()),
-                );
+                let name = crate::workspace::connection_name(descriptor);
+                widgets::name_checkbox(ui, chosen, &name);
+                ui.label(RichText::new(name).family(theme::semibold_family()));
                 widgets::soft_badge(
                     ui,
                     t(descriptor.environment.key()),
@@ -61,14 +59,15 @@ impl Overlay for ReconnectPrompt {
         ui.checkbox(&mut self.remember, t("WorkSession_RememberAnswer"));
         widgets::hint(ui, t("WorkSession_RememberHint"));
         ui.add_space(12.0);
-        let all: Vec<ConnectionDescriptor> =
-            self.connections.iter().map(|(d, _)| d.clone()).collect();
-        let chosen: Vec<ConnectionDescriptor> = self
-            .connections
-            .iter()
-            .filter(|(_, c)| *c)
-            .map(|(d, _)| d.clone())
-            .collect();
+        // The lists are copied only when a button sends them, never on an ordinary frame.
+        let connections = &self.connections;
+        let pick = |only_chosen: bool| -> Vec<ConnectionDescriptor> {
+            connections
+                .iter()
+                .filter(|(_, c)| !only_chosen || *c)
+                .map(|(d, _)| d.clone())
+                .collect()
+        };
         let remember = self.remember;
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), super::FOOTER_HEIGHT),
@@ -79,7 +78,7 @@ impl Overlay for ReconnectPrompt {
                     .clicked()
                 {
                     state.send(wb(W::Reconnect {
-                        connections: all,
+                        connections: pick(false),
                         remember: remember.then_some("all"),
                     }));
                     result = OverlayResult::Close;
@@ -91,7 +90,7 @@ impl Overlay for ReconnectPrompt {
                         .on_disabled_hover_text(t("WorkSession_RememberNotChosen"));
                 if chosen_button.clicked() {
                     state.send(wb(W::Reconnect {
-                        connections: chosen,
+                        connections: pick(true),
                         remember: None,
                     }));
                     result = OverlayResult::Close;

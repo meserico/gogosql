@@ -1,7 +1,7 @@
-//! Reads the name a routine body declares.
+//! Reads the name a routine or trigger body declares.
 //!
-//! Used to tell an edit of a routine's body from a rename: a body whose header names another
-//! routine creates that one, and the old one has to be dropped.
+//! Used to tell an edit of a body from a rename: a body whose header names another routine (or
+//! trigger) creates that one, and the editor has to follow it.
 
 use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::TokenKind;
@@ -17,8 +17,28 @@ static HEADER: LazyLock<Regex> = LazyLock::new(|| {
     .expect("the routine header pattern is valid")
 });
 
-/// `(schema, name)` as written, unquoted.
+// CREATE [OR REPLACE | OR ALTER] [DEFINER=…] [[NON]EDITIONABLE] [CONSTRAINT] [TEMP] TRIGGER
+// [IF NOT EXISTS] name, as the engines write it.
+static TRIGGER_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)\b(?:CREATE|ALTER)\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:CONSTRAINT\s+)?(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?P<schema>`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$#@]+)\s*\.\s*)?(?P<name>`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$#@]+)"#,
+    )
+    .expect("the trigger header pattern is valid")
+});
+
+/// `(schema, name)` of the routine, as written, unquoted.
 pub fn try_read_name(body: &str) -> Option<(Option<String>, String)> {
+    read_header(body, &HEADER)
+}
+
+/// `(schema, name)` of the trigger a CREATE TRIGGER declares, as written, unquoted.
+pub fn try_read_trigger_name(body: &str) -> Option<(Option<String>, String)> {
+    read_header(body, &TRIGGER_HEADER)
+}
+
+/// **Template Method** (GoF): the masking of comments and literals is shared, the header
+/// pattern is the step that varies.
+fn read_header(body: &str, header: &Regex) -> Option<(Option<String>, String)> {
     // Only code counts: a comment such as "-- copied from CREATE PROCEDURE old_p" or a string
     // holding a header must not be read as the routine's name (that would turn an edit into a
     // rename, and a rename drops the old routine). Comments and literals are blanked out with
@@ -32,7 +52,7 @@ pub fn try_read_name(body: &str) -> Option<(Option<String>, String)> {
             _ => masked.push_str(token.text),
         }
     }
-    let captures = HEADER.captures(&masked)?;
+    let captures = header.captures(&masked)?;
     let slice = |m: regex::Match<'_>| &body[m.start()..m.end()];
     let schema = captures
         .name("schema")
@@ -44,6 +64,25 @@ pub fn try_read_name(body: &str) -> Option<(Option<String>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_trigger_names() {
+        assert_eq!(
+            try_read_trigger_name("CREATE TRIGGER IF NOT EXISTS t2 AFTER INSERT ON x BEGIN END"),
+            Some((None, "t2".into()))
+        );
+        assert_eq!(
+            try_read_trigger_name(
+                "-- CREATE TRIGGER old\nCREATE OR ALTER TRIGGER [dbo].[New] ON x"
+            ),
+            Some((Some("dbo".into()), "New".into()))
+        );
+        assert_eq!(
+            try_read_trigger_name("CREATE DEFINER=`root`@`%` TRIGGER `shop`.`t` BEFORE"),
+            Some((Some("shop".into()), "t".into()))
+        );
+        assert_eq!(try_read_trigger_name("CREATE PROCEDURE p"), None);
+    }
 
     fn read(body: &str) -> Option<(Option<String>, String)> {
         try_read_name(body)

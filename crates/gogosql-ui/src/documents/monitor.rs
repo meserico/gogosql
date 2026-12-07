@@ -15,9 +15,10 @@ use crate::theme::Palette;
 use crate::widgets::{self, IconButton};
 use crate::workbench::query;
 use egui::{RichText, Ui};
+use egui_extras::{Column, TableBuilder};
 use gogosql_abstractions::{ResultSet, StatementResult};
 use gogosql_data::Session;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,7 +47,8 @@ impl Differences {
 }
 
 /// Compares `other` with `base`: columns are matched by name (case ignored); rows by position,
-/// or, with `by_key`, by the value of their first column (the order then does not matter).
+/// or, with `by_key`, by the value of their first column (the order then does not matter;
+/// rows sharing a key are paired in the order they come, each base row used once).
 pub fn differences(base: &ResultSet, other: &ResultSet, by_key: bool) -> Differences {
     let mut out = Differences::default();
     let column_in_base: Vec<Option<usize>> = other
@@ -66,19 +68,19 @@ pub fn differences(base: &ResultSet, other: &ResultSet, by_key: bool) -> Differe
     let base_rows = &base.rows.rows;
     let other_rows = &other.rows.rows;
     let key = |row: &[gogosql_abstractions::Value]| row.first().map(display).unwrap_or_default();
-    let index: HashMap<String, usize> = if by_key {
-        base_rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (key(r), i))
-            .collect()
-    } else {
-        HashMap::new()
-    };
+    let mut index: HashMap<String, VecDeque<usize>> = HashMap::new();
+    if by_key {
+        for (i, r) in base_rows.iter().enumerate() {
+            index.entry(key(r)).or_default().push_back(i);
+        }
+    }
     let mut matched = 0;
     for (r, row) in other_rows.iter().enumerate() {
         let base_row = if by_key {
-            index.get(&key(row)).map(|&i| &base_rows[i])
+            index
+                .get_mut(&key(row))
+                .and_then(VecDeque::pop_front)
+                .map(|i| &base_rows[i])
         } else {
             base_rows.get(r)
         };
@@ -108,6 +110,8 @@ struct Lane {
     refreshed: Option<chrono::DateTime<chrono::Local>>,
     /// Against the baseline; `None` for the baseline itself or before both have results.
     diff: Option<Differences>,
+    /// The result's cells formatted once when it arrives, never per frame.
+    cells: Vec<Vec<String>>,
 }
 
 pub struct MonitorDocument {
@@ -118,6 +122,10 @@ pub struct MonitorDocument {
     paused: bool,
     by_key: bool,
     last_run: Option<Instant>,
+    /// Saved connections a restored monitor still waits for, in lane order; their lanes join
+    /// once they open (checked at most once a second).
+    awaiting: Vec<uuid::Uuid>,
+    awaiting_checked: Option<Instant>,
 }
 
 impl MonitorDocument {
@@ -131,6 +139,58 @@ impl MonitorDocument {
             paused: false,
             by_key: false,
             last_run: None,
+            awaiting: Vec::new(),
+            awaiting_checked: None,
+        }
+    }
+
+    /// A monitor restored from a work session: the query, the connections (opened as they
+    /// connect), the refresh interval and the matching rule.
+    pub fn restored(
+        id: DocumentId,
+        sql: String,
+        connection_ids: Vec<uuid::Uuid>,
+        refresh_seconds: u64,
+        by_key: bool,
+    ) -> Self {
+        let mut doc = Self::new(id, None);
+        doc.sql = sql;
+        doc.awaiting = connection_ids;
+        doc.refresh_seconds = if EVERY.contains(&refresh_seconds) {
+            refresh_seconds
+        } else {
+            0
+        };
+        doc.by_key = by_key;
+        doc
+    }
+
+    /// Adds the lanes of awaited connections that are open now, keeping the saved order.
+    fn join_awaiting(&mut self, state: &AppState) {
+        if self.awaiting.is_empty()
+            || self
+                .awaiting_checked
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.awaiting_checked = Some(Instant::now());
+        let open = state.sessions();
+        let before = self.lanes.len();
+        self.awaiting.retain(|wanted| {
+            match open
+                .iter()
+                .find(|s| s.descriptor().id == *wanted && s.is_open())
+            {
+                Some(s) => {
+                    self.lanes.push(Self::lane(s.clone()));
+                    false
+                }
+                None => true,
+            }
+        });
+        if self.lanes.len() != before {
+            self.compare();
         }
     }
 
@@ -142,6 +202,7 @@ impl MonitorDocument {
             error: None,
             refreshed: None,
             diff: None,
+            cells: Vec::new(),
         }
     }
 
@@ -183,11 +244,22 @@ impl MonitorDocument {
                 .and_then(query::first_result_set)
             {
                 Ok(set) => {
+                    lane.cells = set
+                        .as_ref()
+                        .map(|s| {
+                            s.rows
+                                .rows
+                                .iter()
+                                .map(|r| r.iter().map(display).collect())
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     lane.result = set;
                     lane.error = None;
                 }
                 Err(e) => {
                     lane.result = None;
+                    lane.cells = Vec::new();
                     lane.error = Some(e);
                 }
             }
@@ -259,7 +331,7 @@ impl MonitorDocument {
                     if *s == 0 {
                         t("Dashboard_Manual").to_string()
                     } else {
-                        format!("{s} s")
+                        tf("Common_SecondsShort", &[s])
                     }
                 },
             );
@@ -345,46 +417,52 @@ impl MonitorDocument {
                     return;
                 };
                 let highlight = p.warning.gamma_multiply(0.35);
-                egui::ScrollArea::both()
-                    .id_salt(("monitor_lane", self.id, i))
-                    .max_height(ui.available_height().max(200.0))
-                    .show(ui, |ui| {
-                        egui::Grid::new(("monitor_grid", self.id, i))
-                            .striped(true)
-                            .show(ui, |ui| {
-                                for (c, col) in set.columns.iter().enumerate() {
+                let diff = lane.diff.as_ref();
+                let changed = |r: usize, c: usize| {
+                    diff.is_some_and(|d| {
+                        d.extra_rows.contains(&r)
+                            || d.cells.contains(&(r, c))
+                            || d.extra_columns.contains(&c)
+                    })
+                };
+                // Virtualized: only the rows on screen are laid out, from cells formatted once.
+                ui.push_id(("monitor_lane", self.id, i), |ui| {
+                    let height = ui.available_height().max(200.0);
+                    let mut table = TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        .max_scroll_height(height)
+                        .auto_shrink([false, true]);
+                    for _ in &set.columns {
+                        table = table.column(Column::auto().at_least(60.0).clip(true));
+                    }
+                    table
+                        .header(22.0, |mut header| {
+                            for (c, col) in set.columns.iter().enumerate() {
+                                header.col(|ui| {
                                     let mut text = RichText::new(&col.name).strong();
-                                    if lane
-                                        .diff
-                                        .as_ref()
-                                        .is_some_and(|d| d.extra_columns.contains(&c))
-                                    {
+                                    if diff.is_some_and(|d| d.extra_columns.contains(&c)) {
                                         text = text.background_color(highlight);
                                     }
                                     ui.label(text);
-                                }
-                                ui.end_row();
-                                for (r, row) in set.rows.rows.iter().enumerate() {
-                                    let extra = lane
-                                        .diff
-                                        .as_ref()
-                                        .is_some_and(|d| d.extra_rows.contains(&r));
-                                    for (c, v) in row.iter().enumerate() {
-                                        let changed = extra
-                                            || lane.diff.as_ref().is_some_and(|d| {
-                                                d.cells.contains(&(r, c))
-                                                    || d.extra_columns.contains(&c)
-                                            });
-                                        let mut text = RichText::new(display(v)).size(12.0);
-                                        if changed {
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            body.rows(20.0, lane.cells.len(), |mut row| {
+                                let r = row.index();
+                                for (c, value) in lane.cells[r].iter().enumerate() {
+                                    row.col(|ui| {
+                                        let mut text = RichText::new(value).size(12.0);
+                                        if changed(r, c) {
                                             text = text.background_color(highlight);
                                         }
                                         ui.label(text);
-                                    }
-                                    ui.end_row();
+                                    });
                                 }
                             });
-                    });
+                        });
+                });
             });
     }
 }
@@ -410,8 +488,27 @@ impl Document for MonitorDocument {
         self.lanes.first().map(|l| l.session.clone())
     }
 
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        let connection_ids = self
+            .lanes
+            .iter()
+            .map(|l| super::connection_id(&l.session))
+            .chain(self.awaiting.iter().copied())
+            .collect();
+        Some(super::snapshot::DocumentSnapshot::Monitor {
+            sql: self.sql.clone(),
+            connection_ids,
+            refresh_seconds: self.refresh_seconds,
+            by_key: self.by_key,
+        })
+    }
+
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
+        self.join_awaiting(state);
+        if !self.awaiting.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_secs(1));
+        }
         self.poll();
         if self.refresh_seconds > 0 && !self.paused {
             let every = Duration::from_secs(self.refresh_seconds);
@@ -533,6 +630,21 @@ mod tests {
         let d = differences(&base, &wider, false);
         assert_eq!(d.extra_columns, HashSet::from([2]));
         assert_eq!(d.missing_rows, 2);
+    }
+
+    #[test]
+    fn duplicate_keys_pair_rows_in_order_and_count_what_is_missing() {
+        let base = set(&["k", "v"], vec![row("a", 1), row("a", 2), row("b", 3)]);
+        let same = set(&["k", "v"], vec![row("a", 1), row("a", 2), row("b", 3)]);
+        assert_eq!(differences(&base, &same, true).count(), 0);
+        let fewer = set(&["k", "v"], vec![row("a", 1), row("a", 2)]);
+        let d = differences(&base, &fewer, true);
+        assert!(d.cells.is_empty());
+        assert_eq!(d.missing_rows, 1);
+        let more = set(&["k", "v"], vec![row("a", 1), row("a", 2), row("a", 3)]);
+        let d = differences(&base, &more, true);
+        assert_eq!(d.extra_rows, HashSet::from([2]));
+        assert_eq!(d.missing_rows, 1);
     }
 
     #[test]

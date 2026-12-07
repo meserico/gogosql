@@ -28,7 +28,10 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
 
 - **Where:** View menu of the diagram > Neighbours (FK hops), when the diagram was opened from
   selected tables.
-- **How:** adds the tables reachable through foreign keys, from 0 to 5 hops away.
+- **How:** adds the tables reachable through foreign keys, from 0 to 5 hops away. The diagram is
+  read again once the value settles (the drag released, a value typed or stepped), not at every
+  step of a drag, and the connection's cached catalogue is kept (only Refresh reads it anew). The
+  value is kept with the diagram in the work session.
 
 ## View options
 
@@ -51,18 +54,23 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 
 - **Where:** the Edit button in the diagram toolbar.
 - **How:**
-  - Drag from one table to another to add a foreign key to the target's primary key; each
-    change joins a pending list. An existing column named after the referenced table and key
-    (`customers_id`, `customersid` or the key's own name) is used, otherwise one is added and
-    shown in the box as pending. The script comes from the engine's DDL generator (DuckDB and
-    SQLite rebuild the table). When the engine cannot add the key, or the target has no primary
+  - Drag from one table to another to add a foreign key to the target's primary key; the line
+    is drawn at once and the change joins the pending changes of the table. An existing column
+    named after the referenced table and key (`customers_id`, `customersid` or the key's own
+    name) is used unless another key of the table already uses it, otherwise one is added
+    (`customers_id`, then `customers_id2` for a second link to the same table) and shown in the
+    box as pending. The key is named `fk_<table>_<referenced table>`, numbered when the table
+    already has that name. The script comes from the engine's DDL generator, written for each
+    table from all of its pending changes together (DuckDB and SQLite rebuild the table once,
+    keeping every key and column proposed on it). When the engine cannot add the key, or the target has no primary
     key, the link is refused with a "Foreign key not added" notice that gives the reason.
   - Add column (with a table selected) opens a row above the canvas: Name, Type (the engine's
     types, or any typed), Nullable and Default; Add puts the column in the table's box, marked
-    as pending, and its ALTER TABLE in the pending list. A name the table already has is refused.
-  - Apply pending (N), or Ctrl+S, shows the script and runs it after confirmation; once it ran,
+    as pending, and joins the table's pending changes. A name the table already has is refused.
+  - Apply pending (N, the number of columns and keys proposed), or Ctrl+S, shows the script and runs it after confirmation; once it ran,
     the list empties and the diagram is read again with the boxes where they were. Discard
-    pending changes drops the list and the added columns. Closing the diagram with pending
+    pending changes drops the list and the added columns and lines. Refresh keeps the pending
+    changes drawn. Closing the diagram with pending
     changes asks first.
   - New table and Design table open the table designer.
 - **Notes:** the usual safety rules apply: read-only connections cannot run the script, and
@@ -74,7 +82,8 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 - **How:**
   - Save as PNG…, Save as SVG…, Export PDF….
   - Text formats, saved to a file or copied (Copy as …): Mermaid, PlantUML, Graphviz DOT and
-    draw.io (the draw.io file keeps the boxes where you placed them).
+    draw.io (the draw.io file keeps the boxes where you placed them). Names holding quotes,
+    braces or line breaks are escaped in every format, so the file always opens.
   - Print… chooses printer, paper, orientation, copies, and either Fit to one page or a scale
     with tiling over several pages.
 - **Notes:** when no print spooler is found, or when the default printer is used and the
@@ -100,11 +109,16 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   > With the query builder.
 - **How:**
   - Add tables and views from the list (with a filter) to the Diagram; drag a column onto another
-    table to join them.
+    table to join them. A box shows 14 columns at a time: the mouse wheel over a box with more
+    scrolls its list (a thin bar shows where), and a join to a column scrolled out of view meets
+    the box at its top or bottom edge.
+  - A schema or folder the login cannot list is skipped, with "N schemas or folders could not be
+    listed…"; the tables found elsewhere stay in the list.
   - Joins: Inner, Left, Right, Full, Cross, Exists (semi-join) and Not exists (anti-join).
   - Columns grid: show, alias, aggregate (Count, Count distinct, Sum, Average, Minimum, Maximum),
     condition and value, Or conditions, sort and sort order.
-  - Having conditions, Distinct rows only, Limit rows (written in the engine's own syntax: `LIMIT`,
+  - Having conditions (on "*" only Count is offered; any other aggregate needs a column, and the
+    writer refuses one on "*" rather than turning it into COUNT(*)), Distinct rows only, Limit rows (written in the engine's own syntax: `LIMIT`,
     `TOP`, `FETCH FIRST`, or on Oracle before 12c the whole query wrapped in `WHERE ROWNUM <= n`).
     The limit always covers the whole result: a combined query on SQL Server is wrapped as
     `SELECT TOP (n) * FROM (…) AS q`, and read back the same way.

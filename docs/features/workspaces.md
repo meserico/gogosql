@@ -68,8 +68,9 @@ The start screen and the place where sessions are managed.
   - Switching keeps the session you leave as it is; the tabs of the new one come back.
   - A session keeps the open documents with their state (SQL text and caret, unsaved text
     included, connection of each editor, data editor filters and pending grid edits, the
-    object of each designer, ER diagram, query builder, activity monitor and debugger), the
-    tab in front, the panel layout and the explorer layout.
+    object of each designer, ER diagram, query builder, activity monitor, debugger,
+    dashboards with their unsaved tiles, monitors with their query and connections, and Query
+    Store with its view), the tab in front, the panel layout and the explorer layout.
 - **Notes:** the active work session cannot be deleted. The first session is called "Default".
   When the sessions file cannot be read at start (another program holds it), each save first
   tries the file again: while it is still unreadable the save is refused (`GGS-STORE-0002`) and a

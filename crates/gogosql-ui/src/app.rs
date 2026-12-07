@@ -182,7 +182,28 @@ impl GoGoSqlApp {
         self.active_doc_mut().and_then(|d| d.as_sql_editor())
     }
 
+    /// Brings the editor already bound to `path` to the front; `false` when none is open.
+    /// Every way of opening a script file goes through here, so a file is never open twice.
+    pub(crate) fn focus_open_file(&mut self, path: &std::path::Path) -> bool {
+        let open = docking::documents(&self.dock)
+            .find(|d| d.file_path() == Some(path))
+            .map(|d| d.id());
+        match open {
+            Some(id) => {
+                docking::focus_document(&mut self.dock, id);
+                self.active_document = Some(id);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn new_query(&mut self, request: EditorRequest) {
+        if let Some(path) = &request.path
+            && self.focus_open_file(path)
+        {
+            return;
+        }
         let session = request.session.clone().or_else(|| {
             self.state
                 .active_session
@@ -866,7 +887,6 @@ impl GoGoSqlApp {
             AppCommand::ShowOverlay(overlay) => {
                 self.overlays.push(overlay, now);
             }
-            AppCommand::CloseOverlay => self.overlays.pop_command(),
             AppCommand::ClearNotifications => {
                 self.state.notifications.clear();
                 self.toasts.dismiss_all(now);
@@ -1483,6 +1503,19 @@ impl GoGoSqlApp {
         docking::document_mut(&mut self.dock, id)
             .and_then(|d| d.as_sql_editor())
             .and_then(|e| e.session_ref().map(|s| s.descriptor().id))
+    }
+
+    /// Runs a command as the shell does.
+    pub fn test_dispatch(&mut self, command: AppCommand) {
+        self.dispatch(command);
+    }
+
+    /// The documents bound to `path`.
+    pub fn test_documents_for(&self, path: &std::path::Path) -> Vec<DocumentId> {
+        docking::documents(&self.dock)
+            .filter(|d| d.file_path() == Some(path))
+            .map(|d| d.id())
+            .collect()
     }
 
     /// The shared application state.

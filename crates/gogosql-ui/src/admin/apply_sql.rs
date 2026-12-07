@@ -38,16 +38,76 @@ use super::script_stream::{
 /// Rebuilds the SQL from what the user typed in the dialog's input (rename, new schema…).
 pub type SqlBuilder = Box<dyn Fn(&str) -> Option<String>>;
 
+/// Statements holding a secret, each with the masked text that stands for it. It is the one
+/// place that decides what of such a run is shown: the run log, its errors and anything copied
+/// from the log see only the masked text, while the server gets the real one.
+#[derive(Clone, Default)]
+pub struct SecretMask {
+    /// `(real, masked)` per prepared statement, by index.
+    statements: Arc<[(String, String)]>,
+}
+
+impl SecretMask {
+    /// `real` and `masked` are the same statements, in the same order.
+    pub fn new(real: &[String], masked: Vec<String>) -> Self {
+        Self {
+            statements: real.iter().cloned().zip(masked).collect(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.statements.is_empty()
+    }
+
+    /// The text to show for statement `index`, whose real text is `real`.
+    fn shown<'a>(&'a self, index: usize, real: &'a str) -> &'a str {
+        match self.statements.get(index) {
+            Some((r, masked)) if core(r) == core(real) => masked,
+            _ => real,
+        }
+    }
+
+    /// `text` (an error, a message) with every real statement replaced by its masked text.
+    fn scrub(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (real, masked) in self.statements.iter() {
+            let real = core(real);
+            if !real.is_empty() && out.contains(real) {
+                out = out.replace(real, core(masked));
+            }
+        }
+        out
+    }
+}
+
+/// A statement without surrounding blanks or its terminator, as drivers report it.
+fn core(statement: &str) -> &str {
+    statement.trim().trim_end_matches(';').trim_end()
+}
+
 #[derive(Clone, Default)]
 struct RunOutcome {
     log: RunLog,
     failed: usize,
     succeeded: usize,
+    mask: SecretMask,
 }
 
 impl RunOutcome {
+    fn masked(mask: SecretMask) -> Self {
+        Self {
+            mask,
+            ..Default::default()
+        }
+    }
+
     fn record(&mut self, r: &StatementResult) {
-        let (ok, text) = describe(r);
+        let (ok, text) = describe(r, &self.mask);
+        let text = if self.mask.is_empty() {
+            text
+        } else {
+            self.mask.scrub(&text)
+        };
         if ok {
             self.succeeded += 1;
         } else {
@@ -58,7 +118,8 @@ impl RunOutcome {
 
     fn fail(&mut self, text: &str) {
         self.failed += 1;
-        self.log.push(false, text);
+        let text = self.mask.scrub(text);
+        self.log.push(false, &text);
     }
 }
 
@@ -93,8 +154,9 @@ pub struct ApplySql {
     atomic: bool,
     /// Set for a script too large to show whole.
     large: Option<LargeScript>,
-    /// The shown text is masked: read-only, never copied or opened in an editor.
-    sensitive: bool,
+    /// Set when the shown text is masked: it is read-only, never copied or opened in an
+    /// editor, and the run is logged with the masked statements.
+    mask: Option<SecretMask>,
     /// How far a streamed run got.
     progress: Option<Arc<StreamProgress>>,
 }
@@ -157,7 +219,7 @@ impl ApplySql {
             prepared: None,
             atomic: false,
             large: None,
-            sensitive: false,
+            mask: None,
             progress: None,
         }
     }
@@ -180,11 +242,24 @@ impl ApplySql {
         dialog
     }
 
-    /// The shown text holds a secret masked: it cannot be edited (the prepared statements run),
-    /// copied or opened in an editor.
-    pub fn sensitive(mut self) -> Self {
-        self.sensitive = true;
-        self
+    /// Statements holding a secret: `masked` is the text shown (with the secret masked),
+    /// `statements` the real ones that run and `masked_statements` the same statements masked,
+    /// which stand for them in the run log. The text cannot be edited, copied or opened in an
+    /// editor.
+    pub fn secret_statements(
+        self,
+        masked: String,
+        statements: Vec<String>,
+        masked_statements: Vec<String>,
+    ) -> Self {
+        let mask = SecretMask::new(&statements, masked_statements);
+        let mut dialog = self.statements(masked, statements);
+        dialog.mask = Some(mask);
+        dialog
+    }
+
+    fn sensitive(&self) -> bool {
+        self.mask.is_some()
     }
 
     /// Runs the prepared statements in one transaction, rolled back whole when one fails.
@@ -280,13 +355,27 @@ impl ApplySql {
         (
             &self.sql,
             self.prepared.as_ref().map(|(_, s)| s.as_slice()),
-            self.sensitive,
+            self.sensitive(),
         )
+    }
+
+    /// The run log `results` would leave, logged as a run of this dialog logs them (for
+    /// tests).
+    #[cfg(test)]
+    pub(crate) fn log_of(&self, results: &[StatementResult], failure: Option<&str>) -> String {
+        let mut out = RunOutcome::masked(self.mask.clone().unwrap_or_default());
+        for r in results {
+            out.record(r);
+        }
+        if let Some(text) = failure {
+            out.fail(text);
+        }
+        out.log.text()
     }
 
     /// Why the text cannot be copied or opened in an editor, if it cannot.
     fn export_blocked(&self) -> Option<String> {
-        if self.sensitive {
+        if self.sensitive() {
             Some(t("Admin_SecretHidden").to_string())
         } else if self.large.as_ref().is_some_and(|l| l.source.is_some()) {
             Some(t("Admin_ScriptTooLarge").to_string())
@@ -299,6 +388,7 @@ impl ApplySql {
     fn start_stream(&mut self, state: &AppState, source: ScriptSource) {
         let session = self.session.clone();
         let stop_on_error = !self.continue_on_error;
+        let mask = self.mask.clone().unwrap_or_default();
         let progress = Arc::new(StreamProgress::default());
         self.progress = Some(progress.clone());
         let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
@@ -306,7 +396,7 @@ impl ApplySql {
             .owner(session.id().to_string());
         self.outcome = None;
         self.running = Some(state.spawn(descriptor, move |context, cancel| {
-            let mut out = RunOutcome::default();
+            let mut out = RunOutcome::masked(mask);
             let result = super::script_stream::run(
                 &session,
                 &source,
@@ -335,6 +425,7 @@ impl ApplySql {
             Some((shown, statements)) if *shown == self.sql => prepared(&session, statements),
             _ => dialect.split(&self.sql),
         };
+        let mask = self.mask.clone().unwrap_or_default();
         let stop_on_error = !self.continue_on_error;
         // Only the statements as prepared are atomic: an edited text is an ordinary script.
         let atomic =
@@ -354,7 +445,7 @@ impl ApplySql {
                     ..Default::default()
                 },
             };
-            let mut out = RunOutcome::default();
+            let mut out = RunOutcome::masked(mask);
             if atomic {
                 run_atomic(&session, &request.statements, cancel, &mut out);
                 return Ok(out);
@@ -382,6 +473,7 @@ fn run_atomic(
         in_transaction: true,
         ..Default::default()
     };
+    let mask = out.mask.clone();
     let result = session.run_in_transaction(cancel, |conn| {
         for statement in statements {
             let text = statement.text.trim_end();
@@ -391,7 +483,7 @@ fn run_atomic(
                 _ => text,
             };
             conn.execute_with(text, &[], &options, cancel)?;
-            ran.push(first_line(text));
+            ran.push(first_line(mask.shown(statement.index, &statement.text)));
         }
         Ok(())
     });
@@ -417,10 +509,11 @@ fn first_line(text: &str) -> String {
 
 /// A one-line account of a statement's outcome; result sets are written out as text so the
 /// output of CHECK TABLE, integrity checks and the like is readable in the log.
-fn describe(r: &StatementResult) -> (bool, String) {
+fn describe(r: &StatementResult, mask: &SecretMask) -> (bool, String) {
+    let line = |s: &StatementInfo| first_line(mask.shown(s.index, &s.text));
     match r {
         StatementResult::ResultSet(set) => {
-            let mut text = format!("✓ {}", first_line(&set.statement.text));
+            let mut text = format!("✓ {}", line(&set.statement));
             let header: Vec<&str> = set.columns.iter().map(|c| c.name.as_str()).collect();
             text.push_str(&format!("\n    {}", header.join(" | ")));
             for row in set.rows.rows.iter().take(200) {
@@ -440,24 +533,18 @@ fn describe(r: &StatementResult) -> (bool, String) {
             true,
             format!(
                 "✓ {} — {}",
-                first_line(&statement.text),
+                line(statement),
                 tf("Admin_RowsAffected", &[affected_rows])
             ),
         ),
-        StatementResult::SchemaChange { statement, .. } => {
-            (true, format!("✓ {}", first_line(&statement.text)))
-        }
+        StatementResult::SchemaChange { statement, .. } => (true, format!("✓ {}", line(statement))),
         StatementResult::Messages {
             statement,
             messages,
             ..
         } => (
             true,
-            format!(
-                "✓ {}\n    {}",
-                first_line(&statement.text),
-                messages.join("\n    ")
-            ),
+            format!("✓ {}\n    {}", line(statement), messages.join("\n    ")),
         ),
         StatementResult::Error {
             statement, error, ..
@@ -465,7 +552,7 @@ fn describe(r: &StatementResult) -> (bool, String) {
             false,
             format!(
                 "✗ {} ({})\n    {}",
-                first_line(&statement.text),
+                line(statement),
                 tf("Admin_AtLine", &[&statement.start_line]),
                 crate::results::cards::error_text(error)
             ),
@@ -589,7 +676,7 @@ impl Overlay for ApplySql {
                         // read-only.
                         let read_only = match &self.large {
                             Some(large) => Some(large.preview.as_str()),
-                            None => self.sensitive.then_some(self.sql.as_str()),
+                            None => self.sensitive().then_some(self.sql.as_str()),
                         };
                         let name = t("A11y_SqlText");
                         match read_only {

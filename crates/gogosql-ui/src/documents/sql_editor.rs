@@ -181,8 +181,14 @@ impl SqlEditorDocument {
 
     pub fn set_session(&mut self, session: Option<Arc<Session>>) {
         self.session = session;
+        self.catalogue_changed();
+    }
+
+    /// Another catalogue (another session, or another database or schema of the same one):
+    /// the keywords, hover cards and name warnings of the old one are dropped and the names
+    /// are checked again.
+    pub(super) fn catalogue_changed(&mut self) {
         self.keywords_for = None;
-        // Another catalogue: the names are checked again.
         self.studio.unknown.clear();
         self.studio.diagnostics_dirty = true;
         self.studio.unknown_due = Some(Instant::now());
@@ -335,7 +341,7 @@ impl SqlEditorDocument {
             statements,
             repeats,
             stop_on_error,
-        }) = self.prepare_run(scope, statements, dialect.as_ref(), state)
+        }) = self.prepare_run(scope, statements, dialect.as_ref(), force, state)
         else {
             return;
         };
@@ -347,6 +353,7 @@ impl SqlEditorDocument {
             scope,
             AppCommand::ExecuteForced(scope),
         ) {
+            self.awaiting_confirmation();
             return;
         }
         self.begin_run();
@@ -1145,7 +1152,7 @@ impl Document for SqlEditorDocument {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         if self.session.as_ref().is_some_and(|s| !s.is_open()) {
-            self.session = None;
+            self.set_session(None);
         }
         // The dialect's keywords colour the text; read once per session.
         let session_id = self.session.as_ref().map(|s| s.id());
@@ -1248,7 +1255,7 @@ impl Document for SqlEditorDocument {
     fn on_session_closed(&mut self, session_id: uuid::Uuid) {
         if self.session.as_ref().is_some_and(|s| s.id() == session_id) {
             self.cancel();
-            self.session = None;
+            self.set_session(None);
         }
     }
 }

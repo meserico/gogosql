@@ -128,14 +128,32 @@ fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
     s
 }
 
+/// A name as PlantUML text: line breaks become spaces, and the quote and braces that would end
+/// the entity's string or block are written as Unicode escapes, so any name gives a valid file.
+fn puml(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '"' | '{' | '}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn plantuml(tables: &[ErTable], relations: &[Relation]) -> String {
     let mut s = String::from("@startuml\nhide circle\nskinparam linetype ortho\n\n");
     for t in tables {
         let d = &t.definition;
-        s.push_str(&format!("entity \"{}\" as {} {{\n", d.name, ident(&d.name)));
+        s.push_str(&format!(
+            "entity \"{}\" as {} {{\n",
+            puml(&d.name),
+            ident(&d.name)
+        ));
         let (keys, rest): (Vec<_>, Vec<_>) = d.columns.iter().partition(|c| c.is_primary_key);
         for c in &keys {
-            s.push_str(&format!("  * {} : {}\n", c.name, c.type_name));
+            s.push_str(&format!("  * {} : {}\n", puml(&c.name), puml(&c.type_name)));
         }
         if !keys.is_empty() {
             s.push_str("  --\n");
@@ -144,8 +162,8 @@ fn plantuml(tables: &[ErTable], relations: &[Relation]) -> String {
             s.push_str(&format!(
                 "  {}{} : {}\n",
                 if c.is_nullable { "" } else { "* " },
-                c.name,
-                c.type_name
+                puml(&c.name),
+                puml(&c.type_name)
             ));
         }
         s.push_str("}\n\n");
@@ -269,4 +287,17 @@ pub struct ErLayout {
     pub notation: String,
     #[serde(default)]
     pub keys_only: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plantuml_names_never_end_the_string_or_the_block() {
+        let name = "odd\"name}\n{x";
+        let text = puml(name);
+        assert!(!text.contains(['"', '{', '}', '\n']), "{text}");
+        assert_eq!(text, "odd<U+0022>name<U+007D> <U+007B>x");
+    }
 }

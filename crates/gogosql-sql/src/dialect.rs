@@ -78,6 +78,18 @@ pub trait Dialect: Send + Sync {
         ansi_cast_to_text(expr)
     }
 
+    /// An expression with its case folded, for a case-insensitive text test.
+    fn case_fold(&self, expr: &str) -> String {
+        format!("LOWER({expr})")
+    }
+
+    /// The fold [`case_fold`](Self::case_fold) applies, done here to a literal so both sides of
+    /// a comparison agree. Engines whose `LOWER` folds only ASCII letters override
+    /// [`case_fold`](Self::case_fold) with a Unicode-aware function instead.
+    fn case_fold_text(&self, text: &str) -> String {
+        text.to_lowercase()
+    }
+
     /// The characters that act as wildcards inside LIKE, besides the escape character.
     fn like_wildcards(&self) -> &'static str {
         "%_"

@@ -168,6 +168,9 @@ pub enum DocumentSnapshot {
         connection_id: uuid::Uuid,
         schema: Option<String>,
         tables: Option<Vec<MetadataNode>>,
+        /// Foreign-key hops of neighbours drawn around the picked tables.
+        #[serde(default)]
+        depth: usize,
     },
     #[serde(rename_all = "camelCase")]
     ActivityMonitor {
@@ -180,6 +183,34 @@ pub enum DocumentSnapshot {
         node: MetadataNode,
         #[serde(default)]
         values: Vec<String>,
+    },
+    /// A dashboard: its file (when saved to one) and its spec as it stands, with the spec as
+    /// last saved when they differ, so unsaved tiles survive and the tab restores as modified.
+    /// It finds its own connection (the spec names it), so it opens without one.
+    #[serde(rename_all = "camelCase")]
+    Dashboard {
+        path: Option<PathBuf>,
+        spec: crate::documents::dashboard::DashboardSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved: Option<crate::documents::dashboard::DashboardSpec>,
+    },
+    /// A monitor: its query and the connections it compares, in order (the first is the
+    /// baseline). Lanes join as their connections open.
+    #[serde(rename_all = "camelCase")]
+    Monitor {
+        sql: String,
+        connection_ids: Vec<uuid::Uuid>,
+        #[serde(default)]
+        refresh_seconds: u64,
+        #[serde(default)]
+        by_key: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    QueryStore {
+        connection_id: uuid::Uuid,
+        view: crate::documents::query_store::View,
+        metric: crate::documents::query_store::Metric,
+        hours: u32,
     },
     Welcome,
 }
@@ -197,14 +228,18 @@ impl DocumentSnapshot {
             | Self::QueryBuilder { connection_id }
             | Self::ErDiagram { connection_id, .. }
             | Self::ActivityMonitor { connection_id }
+            | Self::QueryStore { connection_id, .. }
             | Self::RoutineDebugger { connection_id, .. } => Some(*connection_id),
-            Self::Welcome => None,
+            Self::Dashboard { .. } | Self::Monitor { .. } | Self::Welcome => None,
         }
     }
 
     /// Whether the document can open without its connection (a SQL editor can, unconnected).
     pub fn works_offline(&self) -> bool {
-        matches!(self, Self::SqlEditor { .. } | Self::Welcome)
+        matches!(
+            self,
+            Self::SqlEditor { .. } | Self::Dashboard { .. } | Self::Monitor { .. } | Self::Welcome
+        )
     }
 
     /// A caption for lists (reopen closed tab, the palette).
@@ -231,7 +266,61 @@ impl DocumentSnapshot {
             Self::ActivityMonitor { .. } => {
                 crate::i18n::t("Menu_Database_ActivityMonitor").to_string()
             }
+            Self::Dashboard { path, spec, .. } => path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| spec.name.clone()),
+            Self::Monitor { .. } => crate::i18n::t("Monitor_Title").to_string(),
+            Self::QueryStore { .. } => crate::i18n::t("QueryStore_Title").to_string(),
             Self::Welcome => String::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboards_monitors_and_query_store_tabs_round_trip() {
+        let spec = crate::documents::dashboard::DashboardSpec {
+            name: "ops".into(),
+            connection: Some(uuid::Uuid::new_v4()),
+            ..Default::default()
+        };
+        let snapshots = [
+            DocumentSnapshot::Dashboard {
+                path: None,
+                spec: spec.clone(),
+                saved: Some(Default::default()),
+            },
+            DocumentSnapshot::Monitor {
+                sql: "select 1".into(),
+                connection_ids: vec![uuid::Uuid::new_v4(), uuid::Uuid::new_v4()],
+                refresh_seconds: 5,
+                by_key: true,
+            },
+            DocumentSnapshot::QueryStore {
+                connection_id: uuid::Uuid::new_v4(),
+                view: crate::documents::query_store::View::TopConsumers,
+                metric: crate::documents::query_store::Metric::Cpu,
+                hours: 48,
+            },
+        ];
+        for snapshot in snapshots {
+            let json = serde_json::to_value(&snapshot).expect("written");
+            let back: DocumentSnapshot = serde_json::from_value(json).expect("read");
+            assert_eq!(back, snapshot);
+        }
+        let dashboard = DocumentSnapshot::Dashboard {
+            path: None,
+            spec,
+            saved: None,
+        };
+        // A dashboard and a monitor find their own connections, so they open without one.
+        assert!(dashboard.works_offline());
+        assert_eq!(dashboard.connection_id(), None);
+        assert_eq!(dashboard.caption(), "ops");
     }
 }

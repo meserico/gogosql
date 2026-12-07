@@ -112,28 +112,12 @@ pub fn op(op: EditorOp) -> AppCommand {
     AppCommand::Studio(StudioCommand::Editor(op))
 }
 
-/// The engine family of a session (provider ids are strings).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Engine {
-    PostgreSql,
-    SqlServer,
-    MySql,
-    Oracle,
-    Sqlite,
-    DuckDb,
-    Other,
-}
+/// The engine family of a session: the one classification in [`gogosql_data::admin::Engine`].
+pub use gogosql_data::admin::Engine;
 
+/// The engine of `session`, classified by [`Engine::of`], the one place that reads provider ids.
 pub fn engine_of(session: &Session) -> Engine {
-    match session.provider().id().to_string().to_lowercase().as_str() {
-        "postgresql" => Engine::PostgreSql,
-        "sqlserver" => Engine::SqlServer,
-        "mysql" | "mariadb" => Engine::MySql,
-        "oracle" => Engine::Oracle,
-        "sqlite" => Engine::Sqlite,
-        "duckdb" => Engine::DuckDb,
-        _ => Engine::Other,
-    }
+    Engine::of(&session.provider().id())
 }
 
 /// The session the menus act on.

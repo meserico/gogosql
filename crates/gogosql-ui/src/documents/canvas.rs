@@ -141,35 +141,68 @@ pub fn link(
 
 /// Every table and view of the catalogue, found by walking only the containers and only so deep
 /// (a catalogue can hold tens of thousands of objects, and none of the deeper levels holds one).
+/// A container the login cannot list is skipped (see [`collect_tables_counted`]).
 pub fn collect_tables(session: &Session, schema: Option<&str>) -> GgsResult<Vec<MetadataNode>> {
-    fn walk(
-        session: &Session,
-        node: &MetadataNode,
-        found: &mut Vec<MetadataNode>,
-        depth: usize,
-    ) -> GgsResult<()> {
-        match node.kind {
-            MetadataNodeKind::Table
-            | MetadataNodeKind::View
-            | MetadataNodeKind::MaterializedView => {
-                found.push(node.clone());
-                Ok(())
-            }
-            MetadataNodeKind::Folder | MetadataNodeKind::Database | MetadataNodeKind::Schema
-                if depth < 3 =>
-            {
-                for child in session.children(node)? {
-                    walk(session, &child, found, depth + 1)?;
+    collect_tables_counted(session, schema).map(|(found, _)| found)
+}
+
+/// [`collect_tables`] with the number of containers that could not be listed. One schema the
+/// login cannot read never empties the whole list: it is skipped (and logged), and the tables
+/// found elsewhere are returned. Only when nothing was found and something failed is the first
+/// failure returned.
+pub fn collect_tables_counted(
+    session: &Session,
+    schema: Option<&str>,
+) -> GgsResult<(Vec<MetadataNode>, usize)> {
+    struct Walk<'a> {
+        session: &'a Session,
+        found: Vec<MetadataNode>,
+        skipped: usize,
+        first_error: Option<gogosql_abstractions::GgsError>,
+    }
+    impl Walk<'_> {
+        fn visit(&mut self, node: &MetadataNode, depth: usize) {
+            match node.kind {
+                MetadataNodeKind::Table
+                | MetadataNodeKind::View
+                | MetadataNodeKind::MaterializedView => self.found.push(node.clone()),
+                MetadataNodeKind::Folder
+                | MetadataNodeKind::Database
+                | MetadataNodeKind::Schema
+                    if depth < 3 =>
+                {
+                    match self.session.children(node) {
+                        Ok(children) => {
+                            for child in &children {
+                                self.visit(child, depth + 1);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!("catalogue: {} skipped: {error}", node.id);
+                            self.skipped += 1;
+                            self.first_error.get_or_insert(error);
+                        }
+                    }
                 }
-                Ok(())
+                _ => {}
             }
-            _ => Ok(()),
         }
     }
-    let mut found = Vec::new();
+    let mut walk = Walk {
+        session,
+        found: Vec::new(),
+        skipped: 0,
+        first_error: None,
+    };
     for root in session.roots()? {
-        walk(session, &root, &mut found, 0)?;
+        walk.visit(&root, 0);
     }
+    if walk.found.is_empty()
+        && let Some(error) = walk.first_error
+    {
+        return Err(error);
+    }
+    let mut found = walk.found;
     if let Some(schema) = schema {
         found.retain(|n| {
             n.schema_name
@@ -178,7 +211,7 @@ pub fn collect_tables(session: &Session, schema: Option<&str>) -> GgsResult<Vec<
         });
     }
     found.sort_by_key(|n| n.name.to_lowercase());
-    Ok(found)
+    Ok((found, walk.skipped))
 }
 
 #[cfg(test)]

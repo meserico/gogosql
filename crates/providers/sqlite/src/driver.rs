@@ -138,6 +138,31 @@ impl SqliteCursor {
     }
 }
 
+/// The name of the Unicode-aware lower-case function every connection registers.
+pub const CASE_FOLD_FUNCTION: &str = "ggs_casefold";
+
+/// Registers [`CASE_FOLD_FUNCTION`]: SQLite's built-in `LOWER` folds ASCII letters only, this
+/// one lowers every letter with Rust's `str::to_lowercase` (so `MÜLLER` becomes `müller`; it is
+/// lower-casing, not full case folding: `ß` stays `ß` and `SS` becomes `ss`). NULL gives NULL,
+/// any other non-text value is returned unchanged. Deterministic, so SQLite may reuse results.
+fn register_case_fold(connection: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    connection.create_scalar_function(
+        CASE_FOLD_FUNCTION,
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |ctx| {
+            Ok(match ctx.get_raw(0) {
+                ValueRef::Text(bytes) => {
+                    SqlValue::Text(String::from_utf8_lossy(bytes).to_lowercase())
+                }
+                other => SqlValue::try_from(other)
+                    .map_err(|e| rusqlite::Error::UserFunctionError(Box::new(e)))?,
+            })
+        },
+    )
+}
+
 impl SqliteConnection {
     /// Opens `data_source` in `mode`, with foreign keys enforced.
     pub fn open(data_source: &str, mode: OpenMode) -> GgsResult<Self> {
@@ -149,6 +174,7 @@ impl SqliteConnection {
         connection
             .execute_batch("PRAGMA foreign_keys = ON;")
             .map_err(map_error)?;
+        register_case_fold(&connection).map_err(map_error)?;
         Ok(Self {
             cursor: None,
             connection,

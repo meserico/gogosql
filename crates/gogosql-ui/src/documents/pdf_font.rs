@@ -156,6 +156,11 @@ pub struct UnicodeFont {
     /// font n / 256.
     drawn: Vec<(u16, bool, String)>,
     code_of: std::collections::HashMap<(u16, bool), usize>,
+    /// The character map as looked up so far (`None`: the face lacks the character), so the
+    /// font is not parsed again for every character of every run.
+    charmap: parking_lot::Mutex<std::collections::HashMap<char, Option<u16>>>,
+    /// The face's units per em, read once.
+    units_per_em: f32,
 }
 
 /// TrueType and OpenType fonts tried in order, after the bundled Inter. Collections (`.ttc`) are
@@ -227,6 +232,10 @@ impl UnicodeFont {
     ) -> Option<Self> {
         let data = data.into();
         let outlines = outlines(&data, index)?;
+        let units_per_em = FontRef::from_index(&data, index)
+            .ok()?
+            .metrics(Size::unscaled(), LocationRef::default())
+            .units_per_em as f32;
         Some(Self {
             data,
             index,
@@ -235,6 +244,8 @@ impl UnicodeFont {
             used: BTreeMap::new(),
             drawn: Vec::new(),
             code_of: std::collections::HashMap::new(),
+            charmap: Default::default(),
+            units_per_em,
         })
     }
 
@@ -247,23 +258,26 @@ impl UnicodeFont {
     }
 
     fn units_per_em(&self) -> f32 {
-        self.font()
-            .metrics(Size::unscaled(), LocationRef::default())
-            .units_per_em as f32
+        self.units_per_em
+    }
+
+    /// The glyph of a character, `None` when the face lacks it; cached per character.
+    fn lookup(&self, c: char) -> Option<u16> {
+        *self
+            .charmap
+            .lock()
+            .entry(c)
+            .or_insert_with(|| self.font().charmap().map(c).map(|g| g.to_u32() as u16))
     }
 
     /// Whether the font has a glyph for the character.
     pub fn covers(&self, c: char) -> bool {
-        c.is_whitespace() || self.font().charmap().map(c).is_some()
+        c.is_whitespace() || self.lookup(c).is_some()
     }
 
     /// The glyph of a character (0, the missing glyph, when the font lacks it).
     fn glyph(&self, c: char) -> u16 {
-        self.font()
-            .charmap()
-            .map(c)
-            .map(|g| g.to_u32() as u16)
-            .unwrap_or(0)
+        self.lookup(c).unwrap_or(0)
     }
 
     /// The text as a PDF hex string of character ids, recording the glyphs used.
@@ -285,13 +299,12 @@ impl UnicodeFont {
     /// The width of the text at `size` points.
     pub fn width(&self, text: &str, size: f32) -> f32 {
         let font = self.font();
-        let map = font.charmap();
         let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
         let units: f32 = text
             .chars()
             .map(|c| {
                 metrics
-                    .advance_width(map.map(c).unwrap_or(GlyphId::new(0)))
+                    .advance_width(GlyphId::new(u32::from(self.glyph(c))))
                     .unwrap_or(0.0)
             })
             .sum();

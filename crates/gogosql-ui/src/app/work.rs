@@ -627,13 +627,18 @@ fn document_for(
                 &app.state, id, session, None,
             ))
         }
-        DocumentSnapshot::ErDiagram { schema, tables, .. } => {
+        DocumentSnapshot::ErDiagram {
+            schema,
+            tables,
+            depth,
+            ..
+        } => {
             let scope = match tables {
                 Some(tables) => ErScope::Tables(tables),
                 None => ErScope::Schema(schema),
             };
-            Box::new(crate::documents::er_diagram::ErDiagramDocument::new(
-                &app.state, id, session, scope,
+            Box::new(crate::documents::er_diagram::ErDiagramDocument::with_depth(
+                &app.state, id, session, scope, depth,
             ))
         }
         DocumentSnapshot::ActivityMonitor { .. } => {
@@ -644,6 +649,46 @@ fn document_for(
                 .with_values(values),
         ),
         DocumentSnapshot::Welcome => Box::new(WelcomeDocument::new(id)),
+        DocumentSnapshot::Dashboard { .. } | DocumentSnapshot::Monitor { .. } => {
+            return offline_document(app, snapshot);
+        }
+        DocumentSnapshot::QueryStore {
+            view,
+            metric,
+            hours,
+            ..
+        } => Box::new(
+            crate::documents::query_store::QueryStoreDocument::new(id, Some(session))
+                .with_settings(view, metric, hours),
+        ),
+    })
+}
+
+/// The documents that open without a connection and find their own: a dashboard (its spec
+/// names its connection) and a monitor (its lanes join as their connections open).
+fn offline_document(
+    app: &mut GoGoSqlApp,
+    snapshot: &DocumentSnapshot,
+) -> Option<Box<dyn Document>> {
+    let id = app.ids.next_id();
+    Some(match snapshot.clone() {
+        DocumentSnapshot::Dashboard { path, spec, saved } => Box::new(
+            crate::documents::dashboard::DashboardDocument::restored(id, path, spec, saved),
+        ),
+        DocumentSnapshot::Monitor {
+            sql,
+            connection_ids,
+            refresh_seconds,
+            by_key,
+        } => Box::new(crate::documents::monitor::MonitorDocument::restored(
+            id,
+            sql,
+            connection_ids,
+            refresh_seconds,
+            by_key,
+        )),
+        DocumentSnapshot::Welcome => Box::new(WelcomeDocument::new(id)),
+        _ => return None,
     })
 }
 
@@ -677,9 +722,12 @@ fn build_dock(app: &mut GoGoSqlApp, record: &WorkSessionRecord) -> Built {
                 }
                 doc.map(|d| Box::new(d) as Box<dyn Document>)
             }
-            (DocumentSnapshot::Welcome, None) => {
-                Some(Box::new(WelcomeDocument::new(app.ids.next_id())))
-            }
+            (
+                DocumentSnapshot::Welcome
+                | DocumentSnapshot::Dashboard { .. }
+                | DocumentSnapshot::Monitor { .. },
+                None,
+            ) => offline_document(app, &snapshot),
             (_, None) => {
                 deferred.push(snapshot.clone());
                 None
@@ -1549,6 +1597,8 @@ fn reopen(app: &mut GoGoSqlApp, snapshot: DocumentSnapshot) {
                     app.work.awaiting.push((doc.id(), c));
                 }
                 app.open(Box::new(doc));
+            } else if let Some(doc) = offline_document(app, &snapshot) {
+                app.open(doc);
             }
         }
         None => {
@@ -2179,24 +2229,16 @@ fn open_bookmark(app: &mut GoGoSqlApp, bookmark: gogosql_persistence::Bookmark) 
         gogosql_persistence::BookmarkKind::ScriptLine => {
             let path = std::path::PathBuf::from(&bookmark.target);
             // Already open: jump there.
-            let open = docking::documents(&app.dock)
-                .find(|d| d.file_path() == Some(path.as_path()))
-                .map(|d| d.id());
-            match open {
-                Some(id) => {
-                    docking::focus_document(&mut app.dock, id);
-                    app.active_document = Some(id);
-                    if let Some(editor) = app.active_editor() {
-                        let text = editor.text();
-                        let index = text
-                            .split_inclusive('\n')
-                            .take(bookmark.line.saturating_sub(1))
-                            .map(|l| l.chars().count())
-                            .sum();
-                        editor.editor.select(index, index);
-                    }
-                }
-                None => dispatch(app, W::OpenPath(path, Some(bookmark.line))),
+            if !app.focus_open_file(&path) {
+                dispatch(app, W::OpenPath(path, Some(bookmark.line)));
+            } else if let Some(editor) = app.active_editor() {
+                let text = editor.text();
+                let index = text
+                    .split_inclusive('\n')
+                    .take(bookmark.line.saturating_sub(1))
+                    .map(|l| l.chars().count())
+                    .sum();
+                editor.editor.select(index, index);
             }
         }
         gogosql_persistence::BookmarkKind::Object => {

@@ -84,5 +84,8 @@ SQL Server's Query Store in its own tab.
     the plan views.
   - "Force plan" / "Unforce plan" after confirmation.
 - **Engines:** SQL Server with Query Store enabled.
-- **Notes:** forcing is refused on read-only connections; on a Production connection you must
+- **Notes:** a confirmed force or unforce runs only on the connection it was asked on: when the
+  connection changed meanwhile nothing runs ("The connection changed before the plan change was
+  confirmed…"). The tab is kept by work sessions with its view, metric and hours. Forcing is
+  refused on read-only connections; on a Production connection you must
   confirm "I understand that … is a Production connection".

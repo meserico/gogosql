@@ -50,10 +50,14 @@ struct Scheduler {
 
 static SCHEDULER: LazyLock<Mutex<Scheduler>> = LazyLock::new(Default::default);
 
+/// Writes the tasks on the ordered background writer: a snapshot is taken here, the file is
+/// written off the UI thread, after every write queued before it.
 fn save(state: &AppState, tasks: &[ScheduledTask]) {
-    if let Err(error) = scheduled_tasks(&state.paths).save(tasks) {
-        state.report(&error, "Schedule_SaveFailed");
-    }
+    let store = scheduled_tasks(&state.paths);
+    let tasks = tasks.to_vec();
+    state
+        .stores
+        .write_file("scheduled tasks", move || store.save(&tasks));
 }
 
 /// The tasks as they are now.
@@ -107,9 +111,11 @@ pub fn add_saved_export(state: &AppState, export: SavedExport) {
 
 /// Replaces the saved exports and writes them.
 fn save_exports(state: &AppState, list: Vec<SavedExport>) {
-    if let Err(error) = saved_exports(&state.paths).save(&list) {
-        state.report(&error, "Schedule_SaveFailed");
-    }
+    let store = saved_exports(&state.paths);
+    let written = list.clone();
+    state
+        .stores
+        .write_file("saved exports", move || store.save(&written));
     SCHEDULER.lock().saved = Some(list);
 }
 
@@ -246,7 +252,10 @@ pub fn tick(state: &mut AppState) {
         let missed = task
             .next_run
             .is_some_and(|n| n < launched - chrono::Duration::seconds(30));
-        match start(state, &task) {
+        // The saved exports are read from the scheduler already locked here: `start` never
+        // takes the lock itself, so a due export cannot block the frame on its own lock.
+        let started = start(state, saved_list(&mut s, state), &task);
+        match started {
             Ok(pending) => s.running.push(Running {
                 task: task.id,
                 started: now,
@@ -316,7 +325,13 @@ fn open(
     Ok(PrivateSession(session))
 }
 
-fn start(state: &AppState, task: &ScheduledTask) -> GgsResult<Pending<String>> {
+/// Starts one run. The caller holds the scheduler and hands in the saved exports, so this
+/// function never takes [`SCHEDULER`] (it is not re-entrant).
+fn start(
+    state: &AppState,
+    saved_exports: &[SavedExport],
+    task: &ScheduledTask,
+) -> GgsResult<Pending<String>> {
     let registry = state.registry.clone();
     let name = task.name.clone();
     let task_descriptor = BackgroundTaskDescriptor::new("Schedule_Running")
@@ -382,7 +397,7 @@ fn start(state: &AppState, task: &ScheduledTask) -> GgsResult<Pending<String>> {
             }))
         }
         TaskAction::Export { saved_export_id } => {
-            let saved = saved_list(&mut SCHEDULER.lock(), state)
+            let saved = saved_exports
                 .iter()
                 .find(|s| s.id == saved_export_id)
                 .cloned()

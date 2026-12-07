@@ -19,7 +19,12 @@ use gogosql_abstractions::{
 enum Outcome {
     /// How many connections were written, and where.
     Exported(usize, std::path::PathBuf),
-    Imported(gogosql_persistence::ConnectionImport),
+    /// The file read, how many of its connections were saved, and why the others were not.
+    Imported(
+        gogosql_persistence::ConnectionImport,
+        usize,
+        Vec<gogosql_abstractions::GgsError>,
+    ),
 }
 
 pub struct ConnectionsIo {
@@ -69,7 +74,7 @@ impl ConnectionsIo {
             let encrypt = self.encrypt;
             let task = BackgroundTaskDescriptor::new("Connections_Export")
                 .category(BackgroundTaskCategory::Export);
-            self.working = Some(state.spawn(task, move |_, _| {
+            self.working = Some(state.spawn(task, move |_, cancel| {
                 let names = |d: &ConnectionDescriptor| {
                     chosen
                         .iter()
@@ -85,14 +90,17 @@ impl ConnectionsIo {
                     include_secrets,
                     encrypt.then_some(passphrase.as_str()),
                 )?;
+                // Closing the dialog during the key derivation leaves no file behind.
+                cancel.check()?;
                 std::fs::write(&path, bytes)?;
                 Ok(Outcome::Exported(descriptors.len(), path))
             }));
         } else {
             let registry = state.registry.clone();
+            let saver = state.stores.connection_saver();
             let task = BackgroundTaskDescriptor::new("Connections_Import")
                 .category(BackgroundTaskCategory::Import);
-            self.working = Some(state.spawn(task, move |_, _| {
+            self.working = Some(state.spawn(task, move |_, cancel| {
                 // The engine's own parameters that load code (an ODBC driver by path).
                 let executable = |d: &ConnectionDescriptor| {
                     registry
@@ -101,12 +109,22 @@ impl ConnectionsIo {
                         .unwrap_or_default()
                 };
                 let bytes = std::fs::read(&path)?;
-                gogosql_persistence::import_connections(
+                let import = gogosql_persistence::import_connections(
                     &bytes,
                     Some(passphrase.as_str()),
                     &executable,
-                )
-                .map(Outcome::Imported)
+                )?;
+                // Saved here, off the UI thread: a large file never stalls the window.
+                let mut saved = 0;
+                let mut failed = Vec::new();
+                for d in &import.connections {
+                    cancel.check()?;
+                    match saver.save(d) {
+                        Ok(()) => saved += 1,
+                        Err(error) => failed.push(error),
+                    }
+                }
+                Ok(Outcome::Imported(import, saved, failed))
             }));
         }
     }
@@ -116,15 +134,9 @@ impl ConnectionsIo {
             Ok(Outcome::Exported(count, path)) => {
                 self.message = Some((true, tf("Connections_Exported", &[&count, &path.display()])))
             }
-            Ok(Outcome::Imported(import)) => {
-                let mut saved = 0;
-                for d in &import.connections {
-                    match state.stores.save_connection(d) {
-                        Ok(()) => saved += 1,
-                        Err(error) => {
-                            state.report(&error, "Connection_SaveFailed");
-                        }
-                    }
+            Ok(Outcome::Imported(import, saved, failed)) => {
+                for error in &failed {
+                    state.report(error, "Connection_SaveFailed");
                 }
                 state.send(AppCommand::ReloadSavedConnections);
                 state.notify_simple(

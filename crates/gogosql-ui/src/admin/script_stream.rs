@@ -198,8 +198,14 @@ impl<R: Read> StatementStream<R> {
         let mut delimiter = current;
         for line in text.lines() {
             let line = line.trim_start();
-            if line.len() > 10 && line[..10].eq_ignore_ascii_case("DELIMITER ") {
-                let value = line[10..].trim();
+            // Compared as bytes: byte 10 of a line may fall inside a multi-byte character.
+            const DIRECTIVE: &[u8] = b"DELIMITER ";
+            let bytes = line.as_bytes();
+            if bytes.len() > DIRECTIVE.len()
+                && bytes[..DIRECTIVE.len()].eq_ignore_ascii_case(DIRECTIVE)
+            {
+                // The directive is ASCII, so the rest starts on a character boundary.
+                let value = line.get(DIRECTIVE.len()..).unwrap_or_default().trim();
                 if !value.is_empty() {
                     delimiter = (value != ";").then(|| value.to_string());
                 }
@@ -339,6 +345,19 @@ mod tests {
 
     fn pg() -> Arc<dyn Dialect> {
         gogosql_provider_postgresql::PostgreSqlDialect::instance()
+    }
+
+    #[test]
+    fn non_ascii_text_at_the_directive_boundary_never_panics() {
+        let dialect: Arc<dyn Dialect> = gogosql_provider_mysql::MySqlDialect::instance();
+        // Byte 10 of the first line falls inside "è"; the next lines inside "€" and "ö".
+        let mut text = String::from("SELECT 'aè…' AS x;\nSELECT 'bbbbbbbb€' AS y;\n");
+        text.push_str("DELIMITERö 1;\nDELIMITER $$\nSELECT 'çç' $$\nDELIMITER ;\nSELECT 1;\n");
+        for window in [5, 11, 64, 4096] {
+            let streamed = statements(&text, dialect.clone(), window);
+            assert!(streamed.len() >= 4, "window {window}: {}", streamed.len());
+            assert!(streamed[0].text.contains("aè…"));
+        }
     }
 
     #[test]

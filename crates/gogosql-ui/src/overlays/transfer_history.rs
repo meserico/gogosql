@@ -252,6 +252,9 @@ pub struct TransferHistory {
     dialog: Option<PendingDialog>,
     /// A `.ggsimport` definition being read.
     definition: Option<Pending<ImportHistoryEntry>>,
+    /// A Delete (`Some(id)`) or Clear (`None`) being written to the history file off the UI
+    /// thread; the rows change once it has been written.
+    writing: Option<Pending<Option<uuid::Uuid>>>,
 }
 
 impl TransferHistory {
@@ -263,6 +266,7 @@ impl TransferHistory {
             waiting: None,
             dialog: None,
             definition: None,
+            writing: None,
         };
         me.rebuild_rows(state);
         me
@@ -310,8 +314,53 @@ impl TransferHistory {
         };
     }
 
+    /// Deletes one entry (`Some(id)`) or clears the history (`None`) on a background task.
+    fn write(&mut self, state: &AppState, delete: Option<uuid::Uuid>) {
+        let export = matches!(self.kind, HistoryKind::Export(_));
+        let exports = state.stores.exports();
+        let imports = state.stores.imports();
+        let task = BackgroundTaskDescriptor::new("ExportHistory_Clear")
+            .category(BackgroundTaskCategory::General)
+            .not_cancellable();
+        self.writing = Some(state.spawn(task, move |_, _| {
+            match (export, delete) {
+                (true, Some(id)) => exports.delete(id)?,
+                (true, None) => exports.clear()?,
+                (false, Some(id)) => imports.delete(id)?,
+                (false, None) => imports.clear()?,
+            }
+            Ok(delete)
+        }));
+    }
+
+    /// Applies a finished Delete or Clear to the rows, or reports why it failed.
+    fn written(
+        &mut self,
+        state: &AppState,
+        done: gogosql_abstractions::GgsResult<Option<uuid::Uuid>>,
+    ) {
+        match done {
+            Ok(Some(id)) => match &mut self.kind {
+                HistoryKind::Export(entries) => entries.retain(|e| e.id != id),
+                HistoryKind::Import(entries) => entries.retain(|e| e.id != id),
+            },
+            Ok(None) => match &mut self.kind {
+                HistoryKind::Export(entries) => entries.clear(),
+                HistoryKind::Import(entries) => entries.clear(),
+            },
+            Err(error) => {
+                state.report(&error, "ExportHistory_SaveFailed");
+                return;
+            }
+        }
+        self.rebuild_rows(state);
+    }
+
     /// Advances the background work; true when the dialog is done (a wizard opened).
     fn poll(&mut self, state: &mut AppState) -> bool {
+        if let Some(done) = take_finished(&mut self.writing) {
+            self.written(state, done);
+        }
         // A failed read is reported by the task service; the list stays empty.
         if let Some(Ok(kind)) = take_finished(&mut self.loading) {
             self.kind = kind;
@@ -394,7 +443,7 @@ impl Overlay for TransferHistory {
         widgets::hint(ui, t(intro));
         ui.add_space(8.0);
 
-        let busy = self.waiting.is_some() || self.definition.is_some();
+        let busy = self.waiting.is_some() || self.definition.is_some() || self.writing.is_some();
         let mut repeat_this = None;
         let mut delete = None;
         if self.loading.is_some() {
@@ -456,22 +505,7 @@ impl Overlay for TransferHistory {
             });
 
         if let Some(id) = delete {
-            let result = match &mut self.kind {
-                HistoryKind::Export(entries) => state
-                    .stores
-                    .exports()
-                    .delete(id)
-                    .map(|_| entries.retain(|e| e.id != id)),
-                HistoryKind::Import(entries) => state
-                    .stores
-                    .imports()
-                    .delete(id)
-                    .map(|_| entries.retain(|e| e.id != id)),
-            };
-            if let Err(error) = result {
-                state.report(&error, "ExportHistory_SaveFailed");
-            }
-            self.rebuild_rows(state);
+            self.write(state, Some(id));
         }
         let mut close = false;
         if let Some(index) = repeat_this {
@@ -498,18 +532,7 @@ impl Overlay for TransferHistory {
             )
             .clicked()
             {
-                let result = match &mut self.kind {
-                    HistoryKind::Export(entries) => {
-                        state.stores.exports().clear().map(|_| entries.clear())
-                    }
-                    HistoryKind::Import(entries) => {
-                        state.stores.imports().clear().map(|_| entries.clear())
-                    }
-                };
-                if let Err(error) = result {
-                    state.report(&error, "ExportHistory_SaveFailed");
-                }
-                self.rebuild_rows(state);
+                self.write(state, None);
             }
             if matches!(self.kind, HistoryKind::Import(_))
                 && widgets::button_enabled(

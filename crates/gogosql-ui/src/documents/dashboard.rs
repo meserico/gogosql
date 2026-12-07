@@ -48,6 +48,9 @@ pub struct DashboardSpec {
     pub tiles: Vec<TileSpec>,
     /// Drop-down variables the tiles' SQL refers to as `${name}` or `:name`.
     pub variables: Vec<VariableSpec>,
+    /// The saved connection the dashboard runs on (its descriptor id). When it closes the
+    /// tiles say so and wait for it: they never move to another connection.
+    pub connection: Option<uuid::Uuid>,
 }
 
 /// A dashboard variable: a drop-down list whose choice is written into every tile that names it.
@@ -150,6 +153,9 @@ pub struct DashboardDocument {
     saved: DashboardSpec,
     tiles: Vec<TileState>,
     session: Option<Arc<Session>>,
+    /// The name of the dashboard's connection as last seen, for the "not connected" notice
+    /// when it is not a saved connection.
+    connection_label: Option<String>,
     last_refresh: Option<Instant>,
     editing: Option<(Option<usize>, TileSpec)>,
     paused: bool,
@@ -167,6 +173,7 @@ impl DashboardDocument {
             refresh_seconds: 0,
             tiles: Vec::new(),
             variables: Vec::new(),
+            connection: None,
         });
         let tiles = spec.tiles.iter().map(|_| TileState::default()).collect();
         let variables = spec
@@ -184,6 +191,7 @@ impl DashboardDocument {
             path: None,
             tiles,
             session: None,
+            connection_label: None,
             last_refresh: None,
             editing: None,
             paused: false,
@@ -212,6 +220,22 @@ impl DashboardDocument {
     pub fn from_spec(id: DocumentId, path: PathBuf, spec: DashboardSpec) -> Self {
         let mut doc = Self::new(id, Some(spec));
         doc.path = Some(path);
+        doc
+    }
+
+    /// A dashboard restored from a work session: `spec` as it stood, `saved` the spec as last
+    /// saved when it differed (the tab then restores as modified).
+    pub fn restored(
+        id: DocumentId,
+        path: Option<PathBuf>,
+        spec: DashboardSpec,
+        saved: Option<DashboardSpec>,
+    ) -> Self {
+        let mut doc = Self::new(id, Some(spec));
+        doc.path = path;
+        if let Some(saved) = saved {
+            doc.saved = saved;
+        }
         doc
     }
 
@@ -274,11 +298,39 @@ impl DashboardDocument {
                     tf("Dashboard_TileConnectionClosed", &[&name])
                 });
         }
-        self.session
-            .clone()
-            .filter(|s| s.is_open())
-            .or_else(|| crate::workbench::active_session(state))
-            .ok_or_else(|| t("Execution_NoConnection").to_string())
+        self.dashboard_session(state)
+    }
+
+    /// The dashboard's own session: the one picked, or the open session of the saved
+    /// connection. When neither is open it says so and never takes another connection.
+    fn dashboard_session(&self, state: &AppState) -> Result<Arc<Session>, String> {
+        if let Some(session) = self.session.as_ref().filter(|s| s.is_open()) {
+            return Ok(session.clone());
+        }
+        let Some(conn) = self.spec.connection else {
+            return Err(t("Execution_NoConnection").to_string());
+        };
+        state
+            .sessions()
+            .into_iter()
+            .find(|s| s.descriptor().id == conn && s.is_open())
+            .ok_or_else(|| {
+                let name = state
+                    .saved_connections
+                    .iter()
+                    .find(|d| d.id == conn)
+                    .map(crate::workspace::connection_name)
+                    .or_else(|| self.connection_label.clone())
+                    .unwrap_or_else(|| conn.to_string());
+                tf("Dashboard_ConnectionClosed", &[&name])
+            })
+    }
+
+    /// Binds the dashboard to `session` and remembers its connection.
+    fn use_session(&mut self, session: Arc<Session>) {
+        self.spec.connection = Some(session.descriptor().id);
+        self.connection_label = Some(crate::workspace::connection_name(session.descriptor()));
+        self.session = Some(session);
     }
 
     fn refresh(&mut self, i: usize, state: &AppState) {
@@ -335,13 +387,17 @@ impl DashboardDocument {
             var.error = None;
             return;
         }
-        let Some(session) = self
-            .session
-            .clone()
-            .filter(|s| s.is_open())
-            .or_else(|| crate::workbench::active_session(state))
+        let session = match self.dashboard_session(state) {
+            Ok(session) => session,
+            Err(message) => {
+                if let Some(var) = self.variables.get_mut(i) {
+                    var.error = Some(message);
+                }
+                return;
+            }
+        };
+        let (Some(spec), Some(var)) = (self.spec.variables.get(i), self.variables.get_mut(i))
         else {
-            var.error = Some(t("Execution_NoConnection").to_string());
             return;
         };
         if let Some(p) = var.pending.take() {
@@ -488,6 +544,13 @@ impl DashboardDocument {
         if let Some(i) = remove {
             self.spec.variables.remove(i);
             self.variables.remove(i);
+            // An open editor keeps pointing at the same variable, or closes with it.
+            if let Some((index, ..)) = &mut self.editing_variable {
+                match shift_after_remove(*index, i) {
+                    Some(moved) => *index = moved,
+                    None => self.editing_variable = None,
+                }
+            }
         }
     }
 
@@ -840,8 +903,9 @@ impl DashboardDocument {
                 egui::Grid::new(("tile_edit_grid", self.id))
                     .num_columns(2)
                     .show(ui, |ui| {
-                        ui.label(t("Reports_Name"));
-                        ui.text_edit_singleline(&mut spec.title);
+                        let label = ui.label(t("Reports_Name"));
+                        ui.text_edit_singleline(&mut spec.title)
+                            .labelled_by(label.id);
                         ui.end_row();
                         ui.label(t("Reports_View"));
                         ui.horizontal(|ui| {
@@ -858,9 +922,12 @@ impl DashboardDocument {
                         ui.end_row();
                         if spec.view == "chart" {
                             ui.label(t("Reports_Chart"));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut spec.chart)
-                                    .hint_text("line x=at y=value"),
+                            widgets::name_field(
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut spec.chart)
+                                        .hint_text("line x=at y=value"),
+                                ),
+                                t("Reports_Chart"),
                             );
                             ui.end_row();
                         }
@@ -892,13 +959,14 @@ impl DashboardDocument {
                         ui.checkbox(&mut spec.wide, t("Dashboard_Wide"));
                         ui.end_row();
                     });
-                ui.label("SQL");
+                let label = ui.label(t("Dashboard_TileSql"));
                 ui.add(
                     egui::TextEdit::multiline(&mut spec.sql)
                         .code_editor()
                         .desired_rows(6)
                         .desired_width(f32::INFINITY),
-                );
+                )
+                .labelled_by(label.id);
                 if ui.add(widgets::AccentButton::new(t("Common_Ok"))).clicked() {
                     done = true;
                 }
@@ -919,6 +987,17 @@ impl DashboardDocument {
         } else if open {
             self.editing = Some((index, spec));
         }
+    }
+}
+
+/// Where the entry an editor holds (`index`; `None` for a new one) is after the entry at
+/// `removed` was taken out: one place lower when it came after. `None` when it was the one
+/// removed, and the editor closes rather than writing over another entry.
+fn shift_after_remove(index: Option<usize>, removed: usize) -> Option<Option<usize>> {
+    match index {
+        Some(j) if j == removed => None,
+        Some(j) if j > removed => Some(Some(j - 1)),
+        other => Some(other),
     }
 }
 
@@ -953,10 +1032,27 @@ impl Document for DashboardDocument {
         self.session.clone()
     }
 
+    fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
+        Some(super::snapshot::DocumentSnapshot::Dashboard {
+            path: self.path.clone(),
+            spec: self.spec.clone(),
+            saved: (self.spec != self.saved).then(|| self.saved.clone()),
+        })
+    }
+
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
-        if self.session.is_none() {
-            self.session = crate::workbench::active_session(state);
+        // A new dashboard takes the active connection once; after that it keeps its own.
+        if self.session.is_none()
+            && self.spec.connection.is_none()
+            && let Some(active) = crate::workbench::active_session(state)
+        {
+            let id = active.descriptor().id;
+            self.use_session(active);
+            if self.saved.connection.is_none() {
+                // Taking the active connection is not an edit to save.
+                self.saved.connection = Some(id);
+            }
         }
         if self.last_refresh.is_none() {
             self.load_variables(state);
@@ -981,12 +1077,15 @@ impl Document for DashboardDocument {
         self.edit_window(ui.ctx(), state);
         self.variable_window(ui.ctx(), state);
         widgets::toolbar(ui, |ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.spec.name)
-                    .hint_text(t("Dashboard_Name"))
-                    .desired_width(180.0),
+            widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.spec.name)
+                        .hint_text(t("Dashboard_Name"))
+                        .desired_width(180.0),
+                ),
+                t("Dashboard_Name"),
             );
-            let label = match &self.session {
+            let label = match self.session.as_ref().filter(|s| s.is_open()) {
                 Some(s) => format!(
                     "{}  {}",
                     icons::DATABASE,
@@ -1013,7 +1112,7 @@ impl Document for DashboardDocument {
                 });
             crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
             if let Some(s) = chosen {
-                self.session = Some(s);
+                self.use_session(s);
                 self.load_variables(state);
                 self.refresh_all(state);
             }
@@ -1044,14 +1143,14 @@ impl Document for DashboardDocument {
                 .selected_text(if secs == 0 {
                     t("Dashboard_Manual").to_string()
                 } else {
-                    format!("{secs} s")
+                    tf("Common_SecondsShort", &[&secs])
                 })
                 .show_ui(ui, |ui| {
                     for s in [0u64, 2, 5, 10, 30, 60, 300] {
                         let label = if s == 0 {
                             t("Dashboard_Manual").to_string()
                         } else {
-                            format!("{s} s")
+                            tf("Common_SecondsShort", &[&s])
                         };
                         ui.selectable_value(&mut secs, s, label);
                     }
@@ -1118,6 +1217,13 @@ impl Document for DashboardDocument {
                 TileAction::Remove => {
                     self.spec.tiles.remove(i);
                     self.tiles.remove(i);
+                    // An open editor keeps pointing at the same tile, or closes with it.
+                    if let Some((index, _)) = &mut self.editing {
+                        match shift_after_remove(*index, i) {
+                            Some(moved) => *index = moved,
+                            None => self.editing = None,
+                        }
+                    }
                 }
             }
         }
@@ -1152,6 +1258,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_open_editor_follows_its_entry_when_another_is_removed() {
+        assert_eq!(shift_after_remove(Some(3), 1), Some(Some(2)));
+        assert_eq!(shift_after_remove(Some(0), 1), Some(Some(0)));
+        // The entry being edited was removed: the editor closes.
+        assert_eq!(shift_after_remove(Some(1), 1), None);
+        // A new entry stays new.
+        assert_eq!(shift_after_remove(None, 0), Some(None));
+    }
+
+    #[test]
     fn specs_round_trip_through_json() {
         let spec = DashboardSpec {
             name: "a".into(),
@@ -1169,6 +1285,7 @@ mod tests {
                 query: String::new(),
                 selected: "South".into(),
             }],
+            connection: Some(uuid::Uuid::new_v4()),
         };
         let text = serde_json::to_string(&spec).unwrap();
         assert_eq!(serde_json::from_str::<DashboardSpec>(&text).unwrap(), spec);

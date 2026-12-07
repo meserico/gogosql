@@ -147,6 +147,13 @@ impl TriggerEditorDocument {
             state.send(AppCommand::InvalidateExplorer {
                 session_id: self.session.id(),
             });
+            // A body that names another trigger renamed it: the tab, the reload and the next
+            // DROP follow the new one.
+            if let Some((schema, name)) =
+                gogosql_sql::routine_header::try_read_trigger_name(&self.original)
+            {
+                super::object_editor::follow_rename(&mut self.node, schema, name);
+            }
             // The DROP of the trigger as it now is (a rename changes it).
             self.loaded = false;
             self.drop = None;
@@ -232,8 +239,10 @@ impl Document for TriggerEditorDocument {
             match result {
                 Ok((create, drop)) => {
                     // A reload after a save keeps what is being typed.
-                    if self.original.is_empty() || self.editor.text() == self.original {
-                        let text = create.unwrap_or_default();
+                    // An empty script never replaces the text shown.
+                    if let Some(text) = create.filter(|c| !c.trim().is_empty())
+                        && (self.original.is_empty() || self.editor.text() == self.original)
+                    {
                         self.editor.set_text(text.clone());
                         self.original = text;
                     }

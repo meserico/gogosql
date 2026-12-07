@@ -235,28 +235,102 @@ pub fn get() -> MappedMutexGuard<'static, Prefs> {
     MutexGuard::map(store().lock(), |s| &mut s.prefs)
 }
 
-/// Writes the preferences back: serialized under the store's lock, written after it is
-/// released, atomically (a crash mid-write never leaves a truncated file). The writer lock is
-/// taken before the store's is released, so saves land in the order they were made.
+/// Writes the preferences back: serialized under the store's lock, then handed to a writer
+/// thread, so a slow profile folder never stalls a frame. Only the newest text waits to be
+/// written (an older one it replaces is out of date anyway); the file is written atomically.
 pub fn save() {
     REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    static WRITER: Mutex<()> = Mutex::new(());
-    let (path, text, _writing) = {
+    let (path, text) = {
         let s = store().lock();
         let Some(path) = s.path.clone() else {
             return;
         };
-        let text = match serde_json::to_vec_pretty(&s.prefs) {
-            Ok(text) => text,
+        match serde_json::to_vec_pretty(&s.prefs) {
+            Ok(text) => (path, text),
             Err(error) => {
                 tracing::warn!("workbench preferences could not be written: {error}");
                 return;
             }
-        };
-        (path, text, WRITER.lock())
+        }
     };
-    if let Err(error) = gogosql_persistence::write_atomic(&path, &text) {
-        tracing::warn!("workbench preferences could not be written: {error}");
+    writer::queue(path, text);
+}
+
+/// Waits until the newest preferences are on disk (at shutdown, and in tests).
+pub fn flush() {
+    writer::flush();
+}
+
+/// The background writer of [`save`]: one slot holding the newest text, one thread writing it.
+mod writer {
+    use parking_lot::{Condvar, Mutex};
+    use std::path::PathBuf;
+
+    #[derive(Default)]
+    struct Slot {
+        next: Option<(PathBuf, Vec<u8>)>,
+        writing: bool,
+        thread: bool,
+    }
+
+    static SLOT: Mutex<Slot> = Mutex::new(Slot {
+        next: None,
+        writing: false,
+        thread: false,
+    });
+    static IDLE: Condvar = Condvar::new();
+
+    fn write((path, text): (PathBuf, Vec<u8>)) {
+        if let Err(error) = gogosql_persistence::write_atomic(&path, &text) {
+            tracing::warn!("workbench preferences could not be written: {error}");
+        }
+    }
+
+    pub(super) fn queue(path: PathBuf, text: Vec<u8>) {
+        let mut slot = SLOT.lock();
+        slot.next = Some((path, text));
+        if slot.thread {
+            IDLE.notify_all();
+            return;
+        }
+        slot.thread = true;
+        let spawned = std::thread::Builder::new()
+            .name("gogosql-workbench-prefs".into())
+            .spawn(run);
+        if spawned.is_err() {
+            // No thread: written here rather than lost.
+            slot.thread = false;
+            if let Some(next) = slot.next.take() {
+                drop(slot);
+                write(next);
+            }
+        }
+    }
+
+    fn run() {
+        let mut slot = SLOT.lock();
+        loop {
+            match slot.next.take() {
+                Some(next) => {
+                    slot.writing = true;
+                    drop(slot);
+                    write(next);
+                    slot = SLOT.lock();
+                    slot.writing = false;
+                    IDLE.notify_all();
+                }
+                None => {
+                    IDLE.wait(&mut slot);
+                }
+            }
+        }
+    }
+
+    pub(super) fn flush() {
+        let mut slot = SLOT.lock();
+        while slot.next.is_some() || slot.writing {
+            IDLE.wait(&mut slot);
+        }
     }
 }
 

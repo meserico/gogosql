@@ -705,6 +705,14 @@ pub fn name_field(response: egui::Response, name: &str) -> egui::Response {
     response
 }
 
+/// Names a control that has no label of its own (a bare check box in a list row), for screen
+/// readers. `name` is built only while accessibility output is being collected.
+pub fn accessible_name(response: &egui::Response, name: impl FnOnce() -> String) {
+    response
+        .ctx
+        .accesskit_node_builder(response.id, |node| node.set_label(name()));
+}
+
 /// A drop-down over a list of choices, each shown through `text`; returns whether it changed.
 /// `name` is its accessible name.
 pub fn combo<T: PartialEq + Clone>(

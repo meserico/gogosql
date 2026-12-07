@@ -50,6 +50,11 @@ fn statement_end(src: &[u8], from: usize) -> usize {
 
 /// Where every widget built with `needle` must be named, as `(file, line)` entries.
 fn unnamed(needles: &[&str], scope: &[&str]) -> Vec<String> {
+    unnamed_where(needles, scope, None)
+}
+
+/// As [`unnamed`], for the widgets whose statement holds `only_with` when it is given.
+fn unnamed_where(needles: &[&str], scope: &[&str], only_with: Option<&str>) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     for part in scope {
@@ -77,6 +82,9 @@ fn unnamed(needles: &[&str], scope: &[&str]) -> Vec<String> {
                 let start = src[..at].rmatch_indices('\n').nth(4).map_or(0, |(i, _)| i);
                 // After the widget, any marker names it; before it, only a call that wraps it
                 // (a `name_combo` there belongs to the widget before).
+                if only_with.is_some_and(|w| !src[at..end].contains(w)) {
+                    continue;
+                }
                 let named_after = MARKERS.iter().any(|m| src[at..tail_end].contains(m));
                 let named_before = WRAPPERS.iter().any(|m| src[start..at].contains(m));
                 if !named_after && !named_before {
@@ -128,6 +136,21 @@ fn every_text_and_number_field_has_an_accessible_name() {
     assert!(
         unnamed.is_empty(),
         "Field without an accessible name (use labelled_by or widgets::name_field): {unnamed:#?}"
+    );
+}
+
+/// A field whose only caption is its placeholder (`hint_text`) has no accessible name: the
+/// placeholder disappears once something is typed. Checked everywhere, documents included.
+#[test]
+fn every_field_with_only_a_placeholder_has_an_accessible_name() {
+    let unnamed = unnamed_where(
+        &["TextEdit::singleline(", "TextEdit::multiline("],
+        &[""],
+        Some("hint_text("),
+    );
+    assert!(
+        unnamed.is_empty(),
+        "Field named only by its placeholder (use widgets::name_field): {unnamed:#?}"
     );
 }
 

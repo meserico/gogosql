@@ -109,6 +109,42 @@ impl Rng {
     }
 }
 
+/// The largest whole number a column of type `type_name` holds: TINYINT, SMALLINT and
+/// MEDIUMINT (signed or unsigned), INTEGER, and NUMBER / NUMERIC / DECIMAL with a precision and
+/// no scale. Generated values and counted keys stay within it.
+fn integer_max(type_name: &str) -> i64 {
+    let lower = type_name.trim().to_ascii_lowercase();
+    let unsigned = lower.contains("unsigned");
+    let base = lower
+        .split(|c: char| c == '(' || c.is_whitespace())
+        .next()
+        .unwrap_or("");
+    let precision = || -> Option<u32> {
+        let args = lower.split_once('(')?.1.split_once(')')?.0;
+        let mut parts = args.split(',').map(str::trim);
+        let p = parts.next()?.parse::<u32>().ok()?;
+        match parts.next() {
+            None | Some("0") => Some(p),
+            Some(_) => None,
+        }
+    };
+    match base {
+        "tinyint" if unsigned => 255,
+        "tinyint" => 127,
+        "smallint" | "int2" | "smallserial" if unsigned => 65_535,
+        "smallint" | "int2" | "smallserial" => 32_767,
+        "mediumint" if unsigned => 16_777_215,
+        "mediumint" => 8_388_607,
+        "int" | "integer" | "int4" | "serial" if unsigned => 4_294_967_295,
+        "int" | "integer" | "int4" | "serial" => i64::from(i32::MAX),
+        "number" | "numeric" | "decimal" => match precision() {
+            Some(p) if p <= 18 => 10i64.pow(p) - 1,
+            _ => i64::MAX,
+        },
+        _ => i64::MAX,
+    }
+}
+
 /// A value for `column` in row `row`; an integer key counts on from `key_base` (the largest key
 /// the table already holds), so generated rows never collide with existing ones.
 fn value_for(column: &ColumnDefinition, row: usize, key_base: i64, rng: &mut Rng) -> Value {
@@ -156,12 +192,18 @@ fn value_for(column: &ColumnDefinition, row: usize, key_base: i64, rng: &mut Rng
                 fit(words.join(" "))
             }
         }
-        TypeFamily::SmallInt => Value::Int(rng.below(1000) as i64),
-        TypeFamily::Int | TypeFamily::BigInt => {
+        TypeFamily::SmallInt | TypeFamily::Int | TypeFamily::BigInt => {
+            let max = integer_max(&column.type_name);
             if column.is_primary_key {
-                Value::Int(key_base.saturating_add(row as i64 + 1))
+                // Within the range: `generate` refuses a count the range cannot hold.
+                Value::Int(key_base.saturating_add(row as i64 + 1).min(max))
             } else {
-                Value::Int(rng.below(100_000) as i64)
+                let spread = if family == TypeFamily::SmallInt {
+                    1000
+                } else {
+                    100_000
+                };
+                Value::Int(rng.below(spread.min(max.max(0) as u64 + 1)) as i64)
             }
         }
         TypeFamily::Decimal(p, s) => {
@@ -261,7 +303,7 @@ fn is_counted_key(c: &ColumnDefinition) -> bool {
         && !filled_by_database(c)
         && matches!(
             family_of(&c.type_name),
-            TypeFamily::Int | TypeFamily::BigInt
+            TypeFamily::SmallInt | TypeFamily::Int | TypeFamily::BigInt
         )
 }
 
@@ -308,15 +350,17 @@ struct ParentKeys {
     tuples: Vec<Vec<Value>>,
 }
 
-/// The INSERT statements for `count` rows. Each foreign key in `parents` fills all of its
-/// columns from one tuple its referenced table holds.
+/// The INSERT statements for `count` rows, as one script (each statement ends with `;` on its
+/// own line), written straight into one string. Each foreign key in `parents` fills all of its
+/// columns from one tuple its referenced table holds. A counted key whose type cannot hold
+/// `count` more values past its largest one is refused.
 fn generate(
     dialect: &dyn Dialect,
     def: &TableDefinition,
     count: usize,
     parents: &[ParentKeys],
     key_bases: &[(String, i64)],
-) -> Vec<String> {
+) -> GgsResult<String> {
     let d = dialect;
     let mut rng = Rng::new();
     let cols: Vec<&ColumnDefinition> = def
@@ -333,6 +377,17 @@ fn generate(
                 .map_or(0, |(_, b)| *b)
         })
         .collect();
+    for (c, base) in cols.iter().zip(&bases) {
+        let max = integer_max(&c.type_name);
+        if is_counted_key(c) && base.saturating_add(count as i64) > max {
+            return Err(GgsError::detailed(
+                gogosql_abstractions::ErrorDetail::new("Admin_FakeKeyRangeFull")
+                    .arg(&c.name)
+                    .arg(max)
+                    .code("GGS-ADM-0103"),
+            ));
+        }
+    }
     let table = d.qualified_name(def.schema_name.as_deref(), &def.name);
     let list = cols
         .iter()
@@ -351,34 +406,39 @@ fn generate(
         })
         .collect();
     let mut picked = vec![0usize; parents.len()];
-    (0..count)
-        .map(|row| {
-            for (k, p) in parents.iter().enumerate() {
-                if !p.tuples.is_empty() {
-                    picked[k] = rng.below(p.tuples.len() as u64) as usize;
-                }
+    let head = format!("INSERT INTO {table} ({list}) VALUES (");
+    let mut script = String::with_capacity(count * (head.len() + 16 * cols.len() + 4));
+    for row in 0..count {
+        for (k, p) in parents.iter().enumerate() {
+            if !p.tuples.is_empty() {
+                picked[k] = rng.below(p.tuples.len() as u64) as usize;
             }
-            let values = cols
-                .iter()
-                .zip(&sources)
-                .zip(&bases)
-                .map(|((c, source), base)| match source {
-                    Some((k, i)) => d.format_literal(&parents[*k].tuples[picked[*k]][*i]),
-                    None if c.is_nullable && rng.below(20) == 0 => "NULL".to_string(),
-                    None => d.format_literal(&value_for(c, row, *base, &mut rng)),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("INSERT INTO {table} ({list}) VALUES ({values})")
-        })
-        .collect()
+        }
+        script.push_str(&head);
+        for (n, ((c, source), base)) in cols.iter().zip(&sources).zip(&bases).enumerate() {
+            if n > 0 {
+                script.push_str(", ");
+            }
+            match source {
+                Some((k, i)) => {
+                    script.push_str(&d.format_literal(&parents[*k].tuples[picked[*k]][*i]))
+                }
+                None if c.is_nullable && !c.is_primary_key && rng.below(20) == 0 => {
+                    script.push_str("NULL")
+                }
+                None => script.push_str(&d.format_literal(&value_for(c, row, *base, &mut rng))),
+            }
+        }
+        script.push_str(");\n");
+    }
+    Ok(script)
 }
 
 pub struct FakeData {
     session: Arc<Session>,
     node: MetadataNode,
     count: usize,
-    loading: Option<Pending<Vec<String>>>,
+    loading: Option<Pending<String>>,
     error: Option<String>,
 }
 
@@ -402,12 +462,12 @@ impl Overlay for FakeData {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let mut result = OverlayResult::Keep;
         match take_finished(&mut self.loading) {
-            Some(Ok(statements)) => {
+            Some(Ok(script)) => {
                 state.send(
                     ApplySql::new(
                         self.session.clone(),
                         tf("Admin_FakeDataTitle", &[&self.node.name]),
-                        statements.join(";\n") + ";",
+                        script,
                     )
                     .boxed(),
                 );
@@ -463,13 +523,7 @@ impl Overlay for FakeData {
                         if cancel.is_cancelled() {
                             return Err(GgsError::Cancelled);
                         }
-                        Ok(generate(
-                            s.dialect().as_ref(),
-                            &def,
-                            count,
-                            &parents,
-                            &bases,
-                        ))
+                        generate(s.dialect().as_ref(), &def, count, &parents, &bases)
                     }));
                 }
                 if ui.button(t("Common_Cancel")).clicked() {
@@ -506,9 +560,10 @@ mod tests {
                 vec![Value::Int(2), Value::Int(20)],
             ],
         }];
-        for sql in generate(dialect.as_ref(), &def, 200, &parents, &[]) {
+        let script = generate(dialect.as_ref(), &def, 200, &parents, &[]).unwrap();
+        for sql in script.lines() {
             assert!(
-                sql.ends_with("VALUES (10, 1)") || sql.ends_with("VALUES (20, 2)"),
+                sql.ends_with("VALUES (10, 1);") || sql.ends_with("VALUES (20, 2);"),
                 "{sql}"
             );
         }
@@ -527,9 +582,10 @@ mod tests {
             columns: vec![id, serial],
             ..TableDefinition::default()
         };
-        let rows = generate(dialect.as_ref(), &def, 3, &[], &[("id".into(), 41)]);
+        let script = generate(dialect.as_ref(), &def, 3, &[], &[("id".into(), 41)]).unwrap();
+        let rows: Vec<&str> = script.lines().collect();
         assert!(
-            rows[0].ends_with("(id) VALUES (42)") || rows[0].contains("VALUES (42)"),
+            rows[0].ends_with("(id) VALUES (42);") || rows[0].contains("VALUES (42)"),
             "{}",
             rows[0]
         );
@@ -538,5 +594,45 @@ mod tests {
             !rows[0].contains("\"n\""),
             "a key with a default is left to the database"
         );
+    }
+
+    #[test]
+    fn values_stay_within_the_column_range() {
+        assert_eq!(integer_max("TINYINT"), 127);
+        assert_eq!(integer_max("tinyint unsigned"), 255);
+        assert_eq!(integer_max("smallint"), 32_767);
+        assert_eq!(integer_max("NUMBER(2)"), 99);
+        assert_eq!(integer_max("numeric(3,0)"), 999);
+        assert_eq!(integer_max("bigint"), i64::MAX);
+        let mut rng = Rng::new();
+        for type_name in ["tinyint", "NUMBER(2)", "number(1)"] {
+            let column = ColumnDefinition::new("status", type_name);
+            let max = integer_max(type_name);
+            for row in 0..2000 {
+                let Value::Int(v) = value_for(&column, row, 0, &mut rng) else {
+                    panic!("{type_name} gives an integer");
+                };
+                assert!((0..=max).contains(&v), "{type_name}: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_integer_keys_count_on_and_refuse_a_full_range() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let mut id = ColumnDefinition::new("id", "tinyint");
+        id.is_primary_key = true;
+        let def = TableDefinition {
+            name: "t".into(),
+            columns: vec![id],
+            ..TableDefinition::default()
+        };
+        assert!(is_counted_key(&def.columns[0]));
+        let script = generate(dialect.as_ref(), &def, 7, &[], &[("id".into(), 120)]).unwrap();
+        let keys: Vec<&str> = script.lines().collect();
+        assert!(keys[0].contains("VALUES (121)"), "{}", keys[0]);
+        assert!(keys[6].contains("VALUES (127)"), "{}", keys[6]);
+        // One more row would not fit in a TINYINT.
+        assert!(generate(dialect.as_ref(), &def, 8, &[], &[("id".into(), 120)]).is_err());
     }
 }
