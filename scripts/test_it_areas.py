@@ -33,7 +33,7 @@ class ProviderFiles(unittest.TestCase):
     def test_file_only_provider_has_no_server(self):
         self.assertEqual(select("crates/providers/sqlite/src/lib.rs"), {})
 
-    def test_gated_provider_file_also_selects_its_old_server_engine(self):
+    def test_gated_provider_file_also_selects_its_extra_server_engine(self):
         self.assertEqual(select("crates/providers/postgresql/src/catalog.rs"),
                          {"postgres": {"metadata", "schema_compare", "admin"},
                           "postgres96": set(it_areas.EVERY_AREA)})
@@ -42,13 +42,22 @@ class ProviderFiles(unittest.TestCase):
         # Other provider files leave the older server alone.
         self.assertEqual(set(select("crates/providers/postgresql/src/driver.rs")), {"postgres"})
 
-    def test_old_server_test_file_selects_its_engine(self):
+    def test_extra_server_test_file_selects_its_engine(self):
         self.assertEqual(select("crates/gogosql-it/tests/postgres96.rs"),
                          {"postgres96": set(it_areas.EVERY_AREA)})
+        self.assertEqual(select("crates/gogosql-it/tests/mariadb.rs"),
+                         {"mariadb": set(it_areas.EVERY_AREA)})
 
-    def test_shared_files_leave_old_server_engines_alone(self):
+    def test_mysql_plan_reader_also_selects_mariadb(self):
+        self.assertEqual(select("crates/providers/mysql/src/plan.rs"),
+                         {"mysql": {"plan"}, "mariadb": set(it_areas.EVERY_AREA)})
+        self.assertEqual(set(select("crates/providers/mysql/src/ddl.rs")), {"mysql"})
+
+    def test_shared_files_leave_extra_server_engines_alone(self):
         self.assertNotIn("postgres96", select("Cargo.lock", "crates/gogosql-data/src/session.rs"))
         self.assertEqual(it_areas.ui_tests("postgres96", None), {})
+        self.assertNotIn("mariadb", select("Cargo.lock", "crates/gogosql-data/src/session.rs"))
+        self.assertEqual(it_areas.ui_tests("mariadb", None), {})
 
     def test_provider_file_with_no_live_effect_selects_nothing(self):
         self.assertEqual(select("crates/providers/postgresql/src/listener.rs"), {})

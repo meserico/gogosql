@@ -336,8 +336,8 @@ impl QueryDesign {
     /// The query a view saved from the design stores: the preview's row limit is left out (it
     /// would cap the view for good), and so are the sorts, since a view has no order and SQL
     /// Server refuses an ORDER BY in one.
-    pub fn view_query(&self) -> SelectQuery {
-        let mut query = self.to_query();
+    pub fn view_query(&self, dialect: &dyn gogosql_sql::Dialect) -> SelectQuery {
+        let mut query = self.to_query(dialect);
         query.row_limit = None;
         query.sorts.clear();
         query
@@ -346,12 +346,13 @@ impl QueryDesign {
     /// The CREATE VIEW for the design, in `dialect`, in the schema of its first table; `None`
     /// while the design cannot be written.
     pub fn create_view(&self, dialect: &dyn gogosql_sql::Dialect, name: &str) -> Option<String> {
-        let body = gogosql_sql::query_writer::try_write(dialect, &self.view_query()).ok()?;
+        let body = gogosql_sql::query_writer::try_write(dialect, &self.view_query(dialect)).ok()?;
         let schema = self.tables.first().and_then(|t| t.node.schema_name.clone());
         Some(dialect.write_create_view(schema.as_deref(), name, &body))
     }
 
-    pub fn to_query(&self) -> SelectQuery {
+    /// The design as a query; the SQL of its union parts is read with `dialect`'s rules.
+    pub fn to_query(&self, dialect: &dyn gogosql_sql::Dialect) -> SelectQuery {
         let Some(first) = self.tables.first() else {
             return SelectQuery::default();
         };
@@ -478,7 +479,7 @@ impl QueryDesign {
                 .unions
                 .iter()
                 .filter_map(|u| {
-                    let read = gogosql_sql::query_reader::read(&u.sql)?;
+                    let read = gogosql_sql::query_reader::read(&u.sql, dialect)?;
                     read.query.from.is_some().then_some(QueryUnion {
                         operator: u.operator,
                         query: read.query,
@@ -610,7 +611,7 @@ impl QueryDesign {
     }
 
     /// What the user should know about the query, in their language.
-    pub fn warnings(&self, query: &SelectQuery) -> Vec<String> {
+    pub fn warnings(&self, query: &SelectQuery, dialect: &dyn gogosql_sql::Dialect) -> Vec<String> {
         let mut warnings = Vec::new();
         if query.joins.iter().any(|j| j.kind == JoinKind::Cross) {
             warnings.push(t("Query_Warning_CrossJoin"));
@@ -634,7 +635,7 @@ impl QueryDesign {
             warnings.push(t("Query_Warning_SemiJoinColumns"));
         }
         for part in &self.unions {
-            match gogosql_sql::query_reader::read(&part.sql) {
+            match gogosql_sql::query_reader::read(&part.sql, dialect) {
                 Some(read) if read.query.from.is_some() && read.unsupported.is_empty() => {
                     let columns = read.query.projections.len();
                     if columns != query.projections.len() {
@@ -840,7 +841,8 @@ impl QueryBuilderDocument {
 
     /// Reads `sql` and starts loading the definitions of the tables it names.
     fn start_load(&mut self, state: &AppState, sql: &str) {
-        let Some(read) = gogosql_sql::query_reader::read(sql) else {
+        let Some(read) = gogosql_sql::query_reader::read(sql, self.session.dialect().as_ref())
+        else {
             self.load_notes = vec![t("Query_Load_NotSelect")];
             return;
         };
@@ -1104,11 +1106,12 @@ impl QueryBuilderDocument {
     }
 
     fn refresh(&mut self) {
-        let query = self.design.to_query();
+        let dialect = self.session.dialect();
+        let query = self.design.to_query(dialect.as_ref());
         // A dangling reference means the design is mid-edit; the warnings say what is missing.
-        self.sql = gogosql_sql::query_writer::try_write(self.session.dialect().as_ref(), &query)
-            .unwrap_or_default();
-        self.warnings = self.design.warnings(&query);
+        self.sql =
+            gogosql_sql::query_writer::try_write(dialect.as_ref(), &query).unwrap_or_default();
+        self.warnings = self.design.warnings(&query, dialect.as_ref());
         self.having_columns.clear();
         self.having_columns.push((String::new(), String::new()));
         for table in &self.design.tables {
@@ -1983,6 +1986,10 @@ mod tests {
     use super::*;
     use gogosql_abstractions::{ColumnDefinition, MetadataNodeKind};
 
+    fn test_dialect() -> Arc<dyn gogosql_sql::Dialect> {
+        gogosql_providers::all()[0].dialect()
+    }
+
     fn node(name: &str) -> MetadataNode {
         MetadataNode::new(name, name, MetadataNodeKind::Table)
     }
@@ -2015,11 +2022,11 @@ mod tests {
     fn an_unjoined_table_is_a_cross_join_and_warned() {
         let mut design = two_tables();
         design.toggle_column("t1", "name");
-        let query = design.to_query();
+        let query = design.to_query(test_dialect().as_ref());
         assert_eq!(query.joins[0].kind, JoinKind::Cross);
         assert!(
             design
-                .warnings(&query)
+                .warnings(&query, test_dialect().as_ref())
                 .iter()
                 .any(|w| *w == t("Query_Warning_CrossJoin"))
         );
@@ -2035,7 +2042,7 @@ mod tests {
             "the same join twice"
         );
         design.joins[0].kind = JoinKind::Left;
-        let query = design.to_query();
+        let query = design.to_query(test_dialect().as_ref());
         assert_eq!(query.joins[0].kind, JoinKind::Right);
         assert_eq!(query.joins[0].left_alias, "t1");
         assert_eq!(query.joins[0].left_column, "id");
@@ -2047,7 +2054,7 @@ mod tests {
         let mut design = two_tables();
         design.add_join(("t1", "id"), ("t2", "customer_id"));
         design.add_join(("t1", "name"), ("t2", "id"));
-        let query = design.to_query();
+        let query = design.to_query(test_dialect().as_ref());
         assert_eq!(query.joins[0].more_conditions.len(), 1);
     }
 
@@ -2068,16 +2075,16 @@ mod tests {
         design.toggle_column("t2", "id");
         design.set_sort(1, SortDirection::Descending);
         design.set_sort(0, SortDirection::Ascending);
-        let query = design.to_query();
+        let query = design.to_query(test_dialect().as_ref());
         assert_eq!(query.sorts[0].column, "id");
         assert!(query.sorts[0].descending);
         design.outputs[0].aggregate = AggregateFunction::Count;
-        let query = design.to_query();
+        let query = design.to_query(test_dialect().as_ref());
         assert_eq!(
-            design.warnings(&query).len(),
+            design.warnings(&query, test_dialect().as_ref()).len(),
             1,
             "{:?}",
-            design.warnings(&query)
+            design.warnings(&query, test_dialect().as_ref())
         );
         assert!(design.sort_priorities_valid());
         design.outputs[0].sort_priority = design.outputs[1].sort_priority;
@@ -2101,7 +2108,10 @@ mod tests {
         design.add_join(("t1", "id"), ("t2", "customer_id"));
         design.toggle_column("t1", "name");
         let dialect = gogosql_providers::all()[0].dialect();
-        let sql = gogosql_sql::query_writer::write(dialect.as_ref(), &design.to_query());
+        let sql = gogosql_sql::query_writer::write(
+            dialect.as_ref(),
+            &design.to_query(test_dialect().as_ref()),
+        );
         assert!(sql.contains("JOIN") && sql.contains("LIMIT 200"), "{sql}");
     }
 

@@ -22,6 +22,7 @@ use std::sync::Arc;
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 
 /// The stores the library tools read (work sessions, bookmarks, query history).
+#[derive(Clone)]
 pub struct Library {
     pub work: Arc<gogosql_persistence::WorkSessionStore>,
     pub bookmarks: Arc<gogosql_persistence::BookmarkStore>,
@@ -64,10 +65,17 @@ pub trait McpHost: Send + Sync {
 
 /// Whether the allow-list of the settings lets a connection through (an empty list allows all).
 pub fn allowed(settings: &McpSettings, descriptor: &ConnectionDescriptor) -> bool {
+    allowed_by_list(settings, Some(descriptor.id), &descriptor.display_name)
+}
+
+/// The one allow-list rule: an empty list allows all, otherwise an entry must name the
+/// connection (case-insensitively) or carry its id.
+fn allowed_by_list(settings: &McpSettings, id: Option<uuid::Uuid>, name: &str) -> bool {
     settings.allowed_connections.is_empty()
         || settings.allowed_connections.iter().any(|a| {
             let a = a.trim();
-            a.eq_ignore_ascii_case(&descriptor.display_name) || a == descriptor.id.to_string()
+            (!name.is_empty() && a.eq_ignore_ascii_case(name))
+                || id.is_some_and(|id| a == id.to_string())
         })
 }
 
@@ -604,6 +612,27 @@ impl Ctx<'_> {
     pub fn session(&self, key: &str) -> Result<Arc<Session>, String> {
         self.host.session(&self.arg(key))
     }
+    /// The filter every tool that returns connection-scoped data from the library (history,
+    /// bookmarks, work sessions) goes through: the allow-list of the settings in force
+    /// (`--connection` included), or a connection the host offers by id.
+    pub fn connection_filter(&self) -> impl Fn(Option<uuid::Uuid>, &str) -> bool + '_ {
+        let offered: std::cell::OnceCell<Vec<String>> = std::cell::OnceCell::new();
+        move |id, name| {
+            allowed_by_list(&self.settings, id, name)
+                || id.is_some_and(|id| {
+                    let id = id.to_string();
+                    offered
+                        .get_or_init(|| {
+                            self.host
+                                .connections()
+                                .iter()
+                                .filter_map(|c| c["id"].as_str().map(str::to_string))
+                                .collect()
+                        })
+                        .contains(&id)
+                })
+        }
+    }
     /// Refuses unless every power in `needs` is granted.
     pub fn require(&self, needs: &[McpPower]) -> Result<(), String> {
         let missing: Vec<McpPower> = McpPowers::of(needs)
@@ -632,6 +661,15 @@ impl Ctx<'_> {
             });
         }
         Ok(())
+    }
+    /// Asks for approval of a file the tool writes on this machine (an export): the same window
+    /// as a write, whatever the connection's read-only flag (the database is only read).
+    pub fn approve_file(&self, session: &Session, what: &str) -> Result<(), String> {
+        if self.host.approve(&session.descriptor().display_name, what) {
+            Ok(())
+        } else {
+            Err("The user did not approve writing the file.".into())
+        }
     }
     /// Classifies, checks, approves (when it writes) and runs SQL.
     pub fn run_sql(

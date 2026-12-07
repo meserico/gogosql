@@ -210,6 +210,11 @@ Change the current database or schema of the editor's connection without leaving
 
 - Foldable regions: `BEGIN … END`, `CASE … END`, brackets over several lines, block comments.
 - The bracket matching the one at the caret is highlighted.
+- The Find, Replace with and go-to-line fields carry accessible names ("Find", "Replace with",
+  and the "Line (1–N):" label) for screen readers.
+- In the completion list, Up and Down wrap around the entries shown.
+- Undo keeps up to 500 steps and at most 64 MiB of changed text; past either, the oldest steps
+  are dropped.
 
 ## Formatter options
 
@@ -253,7 +258,7 @@ SQL Server scripts written for sqlcmd run in the editor.
 
 - **Where:** Query > SQLCMD mode (toggle).
 - **How:** `:setvar NAME value`, `$(NAME)`, `:r file`, `:on error exit|ignore` and `GO n` (run a
-  batch n times, at most 10,000) are expanded on the client before the script runs, as a
+  batch n times, at most 10,000; `GO` and `GO n` may carry a trailing `-- comment`) are expanded on the client before the script runs, as a
   background task ("Expanding the SQLCMD script") because `:r` reads files. `:r` paths are
   relative to the script's folder; a file that includes itself (under any path) or includes
   nested more than 32 deep is refused. Any other directive (`:connect`, `:!!`, a misspelt one)

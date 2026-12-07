@@ -337,14 +337,20 @@ fn open_query(
         .as_ref()
         .filter(|(_, _, rowid)| *rowid)
         .map(|(select, ..)| source::with_rowid(sql, select));
-    if let Some(text) = &rewritten {
+    if let Some(query) = &rewritten {
         drop(statement);
         statement = connection
-            .statement(text)
+            .statement(&query.text)
             .fetch_array_size(FETCH_ARRAY_SIZE)
-            .build()?;
+            .build()
+            .map_err(|e| in_users_text(e, query))?;
     }
-    let rows = statement.into_result_set_named::<Row>(named)?;
+    let rows = statement
+        .into_result_set_named::<Row>(named)
+        .map_err(|e| match &rewritten {
+            Some(query) => in_users_text(e, query),
+            None => e,
+        })?;
     let mut columns: Vec<DriverColumn> = rows
         .column_info()
         .iter()
@@ -369,6 +375,28 @@ fn open_query(
         columns,
         describes_source,
     })
+}
+
+/// The server's error with its parse position moved from the rewritten query (ROWID appended)
+/// back to the user's text, so the editor underlines the right spot.
+fn in_users_text(error: oracle::Error, query: &source::RowidQuery) -> oracle::Error {
+    match error.db_error() {
+        Some(db) if db.offset() > 0 && error.oci_code().is_some() => {
+            let offset = query.original_offset(db.offset() as usize);
+            let moved = oracle::DbError::new(
+                db.code(),
+                u32::try_from(offset).unwrap_or(u32::MAX),
+                db.message(),
+                db.fn_name().to_string(),
+                db.action().to_string(),
+            );
+            // The variant is the only way to carry a DbError of one's own in this driver
+            // release.
+            #[allow(deprecated)]
+            oracle::Error::OciError(moved)
+        }
+        _ => error,
+    }
 }
 
 /// A query's result set left open on the connection and fetched a batch at a time: **Iterator**
@@ -529,16 +557,44 @@ fn to_value(value: &SqlValue<'_>, kind: ValueKind) -> Value {
         ValueKind::DateTimeTz => value
             .get::<chrono::DateTime<chrono::FixedOffset>>()
             .map(Value::DateTimeTz),
-        ValueKind::Interval => value.get::<chrono::Duration>().map(|d| {
-            d.num_microseconds()
-                .map_or(Value::Null, |us| Value::Interval(Interval::from_micros(us)))
-        }),
+        ValueKind::Interval => value.get::<chrono::Duration>().map(interval_value),
         ValueKind::Bytes => value.get::<Vec<u8>>().map(Value::Bytes),
         ValueKind::Bool => value.get::<bool>().map(Value::Bool),
         _ => value.get::<String>().map(Value::Text),
     };
     // A type the driver cannot hand over as asked (an object, a BFILE) is still shown as text.
     converted.unwrap_or_else(|_| Value::Text(value.to_string()))
+}
+
+/// An INTERVAL DAY TO SECOND as a value. One longer than microseconds can count (about 292,000
+/// years; an INTERVAL DAY(9) holds up to 999,999,999 days) is shown as its text, never as NULL.
+fn interval_value(duration: chrono::Duration) -> Value {
+    match duration.num_microseconds() {
+        Some(us) => Value::Interval(Interval::from_micros(us)),
+        None => Value::Text(interval_text(duration)),
+    }
+}
+
+/// `+DDDDDDDDD HH:MI:SS.FFFFFF`, the server's own spelling of an INTERVAL DAY TO SECOND.
+fn interval_text(duration: chrono::Duration) -> String {
+    let sign = if duration < chrono::Duration::zero() {
+        '-'
+    } else {
+        '+'
+    };
+    let duration = duration.abs();
+    let days = duration.num_days();
+    let rest = duration - chrono::Duration::days(days);
+    let seconds = rest.num_seconds();
+    let micros = (rest - chrono::Duration::seconds(seconds))
+        .num_microseconds()
+        .unwrap_or(0);
+    format!(
+        "{sign}{days:09} {:02}:{:02}:{:02}.{micros:06}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
 }
 
 /// Error numbers that mean the Oracle Client libraries could not be loaded.
@@ -827,6 +883,26 @@ impl Drop for OracleConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interval_too_long_for_microseconds_is_text_not_null() {
+        let short = chrono::Duration::days(2) + chrono::Duration::milliseconds(1500);
+        assert_eq!(
+            interval_value(short),
+            Value::Interval(Interval::from_micros(short.num_microseconds().unwrap()))
+        );
+        let long = chrono::Duration::days(999_999_999)
+            + chrono::Duration::seconds(3 * 3600 + 4 * 60 + 5)
+            + chrono::Duration::microseconds(6);
+        assert_eq!(
+            interval_value(long),
+            Value::Text("+999999999 03:04:05.000006".into())
+        );
+        assert_eq!(
+            interval_value(-long),
+            Value::Text("-999999999 03:04:05.000006".into())
+        );
+    }
 
     #[test]
     fn numbers_keep_their_leading_zero() {

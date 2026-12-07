@@ -373,16 +373,52 @@ pub fn needs_rowid(select: &SingleTableSelect, info: &TableInfo) -> bool {
             .any(|i| matches!(i, Item::Column { column, .. } if column == ROWID))
 }
 
+/// A query rewritten with ROWID appended, and the edits that made it, so a position the server
+/// reports in the rewritten text can be told in the user's.
+pub struct RowidQuery {
+    pub text: String,
+    /// (start in the original, length there, length in the rewrite), in text order.
+    edits: Vec<(usize, usize, usize)>,
+}
+
+impl RowidQuery {
+    /// The position in the user's text of `offset`, a position in the rewritten one. A position
+    /// inside an inserted piece is the start of what it replaced (the list's end for ROWID).
+    pub fn original_offset(&self, offset: usize) -> usize {
+        let mut shift: isize = 0;
+        for &(start, old_len, new_len) in &self.edits {
+            let new_start = start.saturating_add_signed(shift);
+            if offset < new_start {
+                break;
+            }
+            if offset < new_start + new_len {
+                return start;
+            }
+            shift += new_len as isize - old_len as isize;
+        }
+        offset.saturating_add_signed(-shift)
+    }
+}
+
 /// The query with ROWID appended to its select list.
-pub fn with_rowid(sql: &str, select: &SingleTableSelect) -> String {
+pub fn with_rowid(sql: &str, select: &SingleTableSelect) -> RowidQuery {
     // Inserted right after the list's last token: a line comment between it and FROM must not
     // swallow the appended column.
     let (head, tail) = sql.split_at(select.list_end);
+    let mut edits = Vec::with_capacity(2);
     let head = match select.bare_star {
-        Some((s, e)) => format!("{}{}.*{}", &head[..s], select.qualifier, &head[e..]),
+        Some((s, e)) => {
+            edits.push((s, e - s, select.qualifier.len() + 2));
+            format!("{}{}.*{}", &head[..s], select.qualifier, &head[e..])
+        }
         None => head.to_string(),
     };
-    format!("{head}, {}.ROWID{tail}", select.qualifier)
+    let rowid = format!(", {}.ROWID", select.qualifier);
+    edits.push((select.list_end, 0, rowid.len()));
+    RowidQuery {
+        text: format!("{head}{rowid}{tail}"),
+        edits,
+    }
 }
 
 /// The origin of every result column, matched against the names OCI reported; `None` when the
@@ -534,7 +570,7 @@ mod tests {
         let s = read("select * from t where id = 1").unwrap();
         assert!(needs_rowid(&s, &info(false)));
         assert_eq!(
-            with_rowid("select * from t where id = 1", &s),
+            with_rowid("select * from t where id = 1", &s).text,
             "select t.*, t.ROWID from t where id = 1"
         );
         let o = origins(
@@ -550,18 +586,43 @@ mod tests {
         let s = read("SELECT name FROM t").unwrap();
         assert!(!needs_rowid(&s, &info(true)));
         assert_eq!(
-            with_rowid("SELECT name FROM t", &s),
+            with_rowid("SELECT name FROM t", &s).text,
             "SELECT name, t.ROWID FROM t"
         );
         let commented = "SELECT id, name -- columns\nFROM t";
         let c = read(commented).unwrap();
         assert_eq!(
-            with_rowid(commented, &c),
+            with_rowid(commented, &c).text,
             "SELECT id, name, t.ROWID -- columns\nFROM t"
         );
         // A key left out is no key: nothing is marked, so the result is not editable.
         let o = origins(&s, &info(true), &cols(&["NAME"]), false).unwrap();
         assert!(!o[0].as_ref().unwrap().is_key);
+    }
+
+    #[test]
+    fn a_server_position_in_the_rewrite_maps_back_to_the_users_text() {
+        let sql = "SELECT * FROM t WHERE bad_col = 1";
+        let s = read(sql).unwrap();
+        let q = with_rowid(sql, &s);
+        assert_eq!(q.text, "SELECT t.*, t.ROWID FROM t WHERE bad_col = 1");
+        let bad = |text: &str| text.find("bad_col").unwrap();
+        assert_eq!(q.original_offset(bad(&q.text)), bad(sql));
+        // Before every edit: unchanged.
+        assert_eq!(q.original_offset(3), 3);
+        // Inside the inserted ROWID: the end of the select list.
+        let inside = q.text.find("ROWID").unwrap();
+        assert_eq!(q.original_offset(inside), s.list_end);
+        // Inside the expanded star: the star.
+        assert_eq!(q.original_offset(7), 7);
+
+        let sql = "SELECT name FROM t WHERE x = 1";
+        let s = read(sql).unwrap();
+        let q = with_rowid(sql, &s);
+        assert_eq!(
+            q.original_offset(q.text.find("x =").unwrap()),
+            sql.find("x =").unwrap()
+        );
     }
 
     #[test]

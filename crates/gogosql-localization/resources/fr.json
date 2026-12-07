@@ -2615,5 +2615,14 @@
   "Docs_Columns": "Colonnes",
   "Docs_Unique": "Unique",
   "Docs_ForeignKey": "Clé étrangère",
-  "Docs_References": "Références"
+  "Docs_References": "Références",
+  "Mcp_TokenReadFailed": "Impossible de lire le jeton d'accès MCP dans le trousseau du système. Le serveur reste arrêté et réessaie bientôt ; le jeton enregistré n'est pas modifié.",
+  "Mcp_TokenStoreFailed": "Impossible d'enregistrer un nouveau jeton d'accès MCP dans le trousseau du système. Le serveur reste arrêté et réessaie bientôt.",
+  "Settings_ImportHeldTitle": "Le fichier modifie aussi ces réglages de sécurité. Ils n'ont pas été appliqués :",
+  "Settings_ImportGuardMcp": "Serveur MCP (mode, pouvoirs, accès distant, connexions autorisées)",
+  "Settings_ImportGuardAi": "Fournisseur et adresse de l'assistant (où la clé d'API est envoyée)",
+  "Settings_ImportGuardTools": "Outils externes (programmes lancés par l'application)",
+  "Settings_ImportGuardPin": "Code PIN de verrouillage",
+  "Settings_ImportApplyHeld": "Les appliquer aussi",
+  "Settings_ImportKeepHeld": "Garder les miens"
 }

@@ -2615,5 +2615,14 @@
   "Docs_Columns": "Columns",
   "Docs_Unique": "Unique",
   "Docs_ForeignKey": "Foreign key",
-  "Docs_References": "References"
+  "Docs_References": "References",
+  "Mcp_TokenReadFailed": "The MCP access token could not be read from the system keychain. The server stays off and tries again shortly; the stored token is left as it is.",
+  "Mcp_TokenStoreFailed": "A new MCP access token could not be saved in the system keychain. The server stays off and tries again shortly.",
+  "Settings_ImportHeldTitle": "The file also changes these security settings. They were not applied:",
+  "Settings_ImportGuardMcp": "MCP server (mode, powers, remote access, allowed connections)",
+  "Settings_ImportGuardAi": "Assistant provider and address (where the API key is sent)",
+  "Settings_ImportGuardTools": "External tools (programs the app starts)",
+  "Settings_ImportGuardPin": "Lock PIN",
+  "Settings_ImportApplyHeld": "Apply them too",
+  "Settings_ImportKeepHeld": "Keep mine"
 }

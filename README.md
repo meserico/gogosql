@@ -61,9 +61,9 @@ The DuckDB C++ code is large: keep `CARGO_BUILD_JOBS=4` on machines with little 
 cargo test --workspace                 # unit and headless UI tests
 python gogosql-cmd.py it                      # only the areas your changes touch
 python gogosql-cmd.py it --plan               # what that would run, starting nothing
-python gogosql-cmd.py it oracle odbc          # only some engines: postgres mssql mysql oracle odbc postgres96
+python gogosql-cmd.py it oracle odbc          # only some engines: postgres mssql mysql oracle odbc postgres96 mariadb
 python scripts/integration-tests.py           # everything, against real servers in containers
-python scripts/integration-tests.py postgres  # or only some engines: postgres mssql mysql oracle odbc postgres96
+python scripts/integration-tests.py postgres  # or only some engines: postgres mssql mysql oracle odbc postgres96 mariadb
 python scripts/integration-tests.py --area cursor --area admin   # or only some areas
 ```
 
@@ -97,7 +97,14 @@ no `pg_sequence`, no identity or generated columns. Its tests (`crates/gogosql-i
 connect, read the object tree, read a `serial` column in the table designer and script a table and
 a sequence with Script as CREATE, running the scripts back. It is not in the default run: it runs
 when named, or with `--changed` when the provider's `catalog.rs`, `ddl.rs` or `scripter.rs` (or its
-own test file) changes (`OLD_SERVER_ENGINES` in `scripts/it_areas.py`).
+own test file) changes (`EXTRA_SERVER_ENGINES` in `scripts/it_areas.py`).
+
+`mariadb` is an optional extra server of the MySQL provider (image `mariadb:11`, container
+`gogosql-it-mariadb`, port 53307) for its MariaDB-only code. Its tests
+(`crates/gogosql-it/tests/mariadb.rs`) connect, check the server is read as MariaDB, and run
+Explain and Explain analyze (MariaDB's `ANALYZE FORMAT=JSON`). It is not in the default run: it
+runs when named, or with `--changed` when the provider's `plan.rs` or `dialect.rs` (or its own
+test file) changes.
 
 The integration tests use podman, or docker when podman is missing (`CONTAINER_ENGINE` picks
 one). The Oracle tests need Instant Client: it is downloaded once on Linux and Windows; on macOS

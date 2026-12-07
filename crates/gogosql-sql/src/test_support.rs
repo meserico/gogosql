@@ -86,6 +86,11 @@ impl TestDialect {
                 supports_backslash_escapes: true,
                 supports_hash_line_comments: true,
                 supports_delimiter_directive: true,
+                dash_comment_needs_space: true,
+                supports_executable_comments: true,
+                double_quote_is_string: true,
+                backslash_depends_on_session: true,
+                double_quote_depends_on_session: true,
                 ..SplitterOptions::default()
             },
             quotes: ('`', '`'),
@@ -114,6 +119,7 @@ impl TestDialect {
             options: SplitterOptions {
                 batch_separator_word: Some("/"),
                 supports_plsql_blocks: true,
+                supports_q_quotes: true,
                 routine_bodies: gogosql_abstractions::RoutineBodyRule::UntilBatchSeparator,
                 ..SplitterOptions::default()
             },

@@ -44,6 +44,8 @@ impl OracleDialect {
                 batch_separator_word: Some("/"),
                 routine_bodies: RoutineBodyRule::UntilBatchSeparator,
                 supports_plsql_blocks: true,
+                // q'[…]' / nq'{…}' alternative quoting: one literal, quotes and `;` inside.
+                supports_q_quotes: true,
                 ..SplitterOptions::ansi()
             },
             ddl: OracleDdlGenerator,
@@ -90,24 +92,14 @@ impl Dialect for OracleDialect {
         &self.ddl
     }
 
-    /// FETCH FIRST is the modern form, supported from Oracle 12c onwards, which is every release
-    /// still under support.
+    /// FETCH FIRST from Oracle 12c onwards. Before 12c the only row limit is ROWNUM, around the
+    /// whole query so its ORDER BY is honoured first; it has no OFFSET, so pages are read
+    /// without a limit, capped by `max_rows` (the default `page_row_limit`).
     fn row_limit_placement(&self) -> RowLimitPlacement {
-        RowLimitPlacement::TrailingFetchFirst
-    }
-
-    /// Before 12c there is no OFFSET: pages are read without a limit, capped by `max_rows`.
-    fn page_row_limit(&self) -> Option<RowLimitPlacement> {
-        (!self.pre_12c).then_some(RowLimitPlacement::TrailingFetchFirst)
-    }
-
-    /// Before 12c the only row limit is ROWNUM, applied around the query so an ORDER BY inside
-    /// it would still be honoured first.
-    fn build_row_limited_select(&self, qualified_name: &str, row_count: u32) -> String {
         if self.pre_12c {
-            format!("SELECT *\nFROM {qualified_name}\nWHERE ROWNUM <= {row_count}")
+            RowLimitPlacement::WrappingRownum
         } else {
-            format!("SELECT *\nFROM {qualified_name}\nFETCH FIRST {row_count} ROWS ONLY")
+            RowLimitPlacement::TrailingFetchFirst
         }
     }
 
@@ -383,7 +375,10 @@ mod tests {
     #[test]
     fn an_11g_server_gets_rownum() {
         let sql = OracleDialect::for_version("11.2.0.4.0").build_row_limited_select("\"T\"", 5);
-        assert_eq!(sql, "SELECT *\nFROM \"T\"\nWHERE ROWNUM <= 5");
+        assert_eq!(
+            sql,
+            "SELECT *\nFROM (\nSELECT *\nFROM \"T\"\n)\nWHERE ROWNUM <= 5"
+        );
         assert!(
             OracleDialect::for_version("19.3.0.0.0")
                 .build_row_limited_select("\"T\"", 5)
@@ -498,5 +493,37 @@ mod tests {
             Some(RowLimitPlacement::TrailingFetchFirst)
         );
         assert_eq!(OracleDialect::for_version("11.2.0").page_row_limit(), None);
+    }
+
+    /// The visual query builder's row limit, per server version: ROWNUM around the whole query
+    /// (ORDER BY included) before 12c, FETCH FIRST after it.
+    #[test]
+    fn the_query_builder_limit_follows_the_server_version() {
+        use gogosql_abstractions::{QuerySource, SelectQuery};
+        let query = SelectQuery {
+            from: Some(QuerySource {
+                name: "T".into(),
+                schema_name: None,
+                alias: "t".into(),
+            }),
+            row_limit: Some(10),
+            ..Default::default()
+        };
+        let old = gogosql_sql::query_writer::write(
+            OracleDialect::for_version("11.2.0.4.0").as_ref(),
+            &query,
+        );
+        assert!(old.starts_with("SELECT *\nFROM (\nSELECT "), "{old}");
+        assert!(old.ends_with("\n)\nWHERE ROWNUM <= 10"), "{old}");
+        assert!(!old.contains("FETCH"), "{old}");
+        let new =
+            gogosql_sql::query_writer::write(OracleDialect::for_version("19.3.0").as_ref(), &query);
+        assert!(new.ends_with("FETCH FIRST 10 ROWS ONLY"), "{new}");
+        assert_eq!(
+            OracleDialect::for_version("11.2.0")
+                .row_limit_placement()
+                .syntax(),
+            "WHERE ROWNUM <= n"
+        );
     }
 }

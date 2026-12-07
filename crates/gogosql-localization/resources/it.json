@@ -2615,5 +2615,14 @@
   "Docs_Columns": "Colonne",
   "Docs_Unique": "Univoco",
   "Docs_ForeignKey": "Chiave esterna",
-  "Docs_References": "Riferimenti"
+  "Docs_References": "Riferimenti",
+  "Mcp_TokenReadFailed": "Impossibile leggere il token di accesso MCP dal portachiavi di sistema. Il server resta spento e riprova tra poco; il token salvato non viene toccato.",
+  "Mcp_TokenStoreFailed": "Impossibile salvare un nuovo token di accesso MCP nel portachiavi di sistema. Il server resta spento e riprova tra poco.",
+  "Settings_ImportHeldTitle": "Il file modifica anche queste impostazioni di sicurezza. Non sono state applicate:",
+  "Settings_ImportGuardMcp": "Server MCP (modalità, poteri, accesso remoto, connessioni consentite)",
+  "Settings_ImportGuardAi": "Fornitore e indirizzo dell'assistente (dove viene inviata la chiave API)",
+  "Settings_ImportGuardTools": "Strumenti esterni (programmi avviati dall'app)",
+  "Settings_ImportGuardPin": "PIN di blocco",
+  "Settings_ImportApplyHeld": "Applica anche queste",
+  "Settings_ImportKeepHeld": "Mantieni le mie"
 }

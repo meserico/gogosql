@@ -72,3 +72,5 @@ strip = true
 tiberius = { path = "crates/vendor/tiberius" }
 # egui_dock with named splitters: see crates/vendor/egui_dock/README.md.
 egui_dock = { path = "crates/vendor/egui_dock" }
+# mysql with timeouts that can change on a live connection: see crates/vendor/mysql/README.md.
+mysql = { path = "crates/vendor/mysql" }

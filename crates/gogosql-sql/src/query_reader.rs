@@ -2,13 +2,14 @@
 //! query builder. It is the inverse of [`crate::query_writer`] for what the builder can express:
 //! anything else is reported as a fragment that was not loaded, never guessed at.
 
+use crate::Dialect;
 use crate::lex::unquote_identifier as unquote;
 use crate::query_writer::normalize_number;
 use crate::tokenizer::{TokenKind, tokenize};
 use gogosql_abstractions::{
     AggregateFunction, FilterOperator, JoinKind, QueryFilter, QueryHaving, QueryJoin,
     QueryJoinCondition, QueryProjection, QuerySort, QuerySource, QueryUnion, QueryValueKind,
-    SelectQuery, SetOperator,
+    SelectQuery, SetOperator, SplitterOptions,
 };
 
 /// What could be read, and the pieces of the statement that could not.
@@ -23,6 +24,9 @@ pub struct ReadQuery {
 struct Tok {
     text: String,
     kind: TokenKind,
+    /// A literal's value, decoded with the dialect's rules; `None` for anything else and for a
+    /// literal the builder cannot hold as text (`X'FF'`, `q'[…]'`, an octal escape…).
+    value: Option<String>,
 }
 
 impl Tok {
@@ -51,17 +55,50 @@ fn join_text(tokens: &[Tok]) -> String {
     out
 }
 
-fn unquote_literal(text: &str) -> Option<String> {
-    let start = text.find('\'')?;
+/// The value of a string literal under the dialect's rules: doubled quotes, backslash escapes
+/// where the dialect (or PostgreSQL's `E'…'`) has them, MySQL's `"…"` strings. `None` for a
+/// literal that is not plain text.
+fn decode_literal(text: &str, options: &SplitterOptions) -> Option<String> {
+    let start = text.find(['\'', '"'])?;
     let prefix = &text[..start];
-    if !prefix.is_empty() && !prefix.eq_ignore_ascii_case("N") {
+    let escape_prefix = options.supports_escape_string_prefix && prefix.eq_ignore_ascii_case("E");
+    if !(prefix.is_empty() || prefix.eq_ignore_ascii_case("N") || escape_prefix) {
         return None;
     }
+    let quote = text[start..].chars().next()?;
     let body = &text[start..];
-    if body.len() < 2 || !body.ends_with('\'') {
+    if body.len() < 2 || !body.ends_with(quote) {
         return None;
     }
-    Some(body[1..body.len() - 1].replace("''", "'"))
+    let body = &body[1..body.len() - 1];
+    let backslashes = options.supports_backslash_escapes || escape_prefix;
+    let mut value = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == quote {
+            // A doubled quote stands for one.
+            chars.next();
+            value.push(quote);
+        } else if c == '\\' && backslashes {
+            match chars.next()? {
+                'n' => value.push('\n'),
+                'r' => value.push('\r'),
+                't' => value.push('\t'),
+                'b' => value.push('\u{8}'),
+                // MySQL keeps the backslash before a LIKE wildcard: `\%` is `\%` in the value.
+                e @ ('%' | '_') if options.supports_backslash_escapes => {
+                    value.push('\\');
+                    value.push(e);
+                }
+                // Numeric and Unicode escapes are not read back: the text says what it is.
+                '0'..='9' | 'x' | 'u' | 'U' | 'Z' | 'f' => return None,
+                other => value.push(other),
+            }
+        } else {
+            value.push(c);
+        }
+    }
+    Some(value)
 }
 
 /// Splits `tokens` at depth-0 occurrences of a predicate.
@@ -122,89 +159,175 @@ const CLAUSES: &[&str] = &[
 
 struct Reader {
     unsupported: Vec<String>,
+    /// The characters that are wildcards inside LIKE on this engine (`[` too on SQL Server).
+    like_wildcards: &'static str,
 }
 
-/// Reads `sql` (a single SELECT, possibly with UNION / INTERSECT / EXCEPT). Returns `None` when
-/// it is not a SELECT at all.
-pub fn read(sql: &str) -> Option<ReadQuery> {
-    let tokens: Vec<Tok> = tokenize(sql, None)
+/// Reads `sql` (a single SELECT, possibly with UNION / INTERSECT / EXCEPT) with `dialect`'s
+/// lexical rules (its quotes, escapes and LIKE wildcards). Returns `None` when it is not a SELECT
+/// at all.
+pub fn read(sql: &str, dialect: &dyn Dialect) -> Option<ReadQuery> {
+    let options = dialect.splitter_options();
+    let tokens: Vec<Tok> = tokenize(sql, Some(options))
         .into_iter()
         .filter(|t| t.is_significant())
         .map(|t| Tok {
             text: t.text.to_string(),
             kind: t.kind,
+            value: (t.kind == TokenKind::Literal)
+                .then(|| decode_literal(t.text, options))
+                .flatten(),
         })
         .filter(|t| !t.punct(";"))
         .collect();
-    let first = tokens.first()?;
     let mut reader = Reader {
         unsupported: Vec::new(),
+        like_wildcards: dialect.like_wildcards(),
     };
-    if first.is("WITH") {
-        reader.unsupported.push("WITH ...".to_string());
-        return Some(ReadQuery {
-            query: SelectQuery::default(),
-            unsupported: reader.unsupported,
-        });
+    // The writer limits a compound query on a TOP engine by wrapping it whole: read the
+    // compound with the outer limit and order.
+    if let Some((limit, inner)) = unwrap_compound_top(&tokens) {
+        let mut read = reader.read_tokens(&inner)?;
+        read.query.row_limit = Some(limit);
+        return Some(read);
     }
-    if !first.is("SELECT") {
+    reader.read_tokens(&tokens)
+}
+
+/// `SELECT TOP (n) * FROM (<compound>) [AS] q [ORDER BY …]`: the limit, and the compound with
+/// the outer ORDER BY moved onto it.
+fn unwrap_compound_top(tokens: &[Tok]) -> Option<(u32, Vec<Tok>)> {
+    let [select, top, open, n, close, star, from, paren, rest @ ..] = tokens else {
+        return None;
+    };
+    if !(select.is("SELECT")
+        && top.is("TOP")
+        && open.punct("(")
+        && close.punct(")")
+        && star.punct("*")
+        && from.is("FROM")
+        && paren.punct("("))
+    {
         return None;
     }
-
-    // Split on set operators at depth 0.
-    let mut parts: Vec<(Option<SetOperator>, Vec<Tok>)> = vec![(None, Vec::new())];
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < tokens.len() {
-        let t = &tokens[i];
+    let limit = n.text.parse::<u32>().ok()?;
+    let mut depth = 1i32;
+    let end = rest.iter().position(|t| {
         if t.punct("(") {
             depth += 1;
         } else if t.punct(")") {
             depth -= 1;
         }
-        if depth == 0 && (t.is("UNION") || t.is("INTERSECT") || t.is("EXCEPT") || t.is("MINUS")) {
-            let op = if t.is("UNION") {
-                if tokens.get(i + 1).is_some_and(|n| n.is("ALL")) {
-                    i += 1;
-                    SetOperator::UnionAll
-                } else {
-                    SetOperator::Union
-                }
-            } else if t.is("INTERSECT") {
-                SetOperator::Intersect
-            } else {
-                SetOperator::Except
-            };
-            parts.push((Some(op), Vec::new()));
-        } else {
-            parts.last_mut().expect("never empty").1.push(t.clone());
-        }
-        i += 1;
+        depth == 0
+    })?;
+    let inner = &rest[..end];
+    let mut after = &rest[end + 1..];
+    if after.first().is_some_and(|t| t.is("AS")) {
+        after = &after[1..];
     }
+    let [_alias, order @ ..] = after else {
+        return None;
+    };
+    if !(order.is_empty() || order.first().is_some_and(|t| t.is("ORDER"))) {
+        return None;
+    }
+    // Only a compound query is written this way.
+    let mut depth = 0i32;
+    let compound = inner.iter().any(|t| {
+        if t.punct("(") {
+            depth += 1;
+        } else if t.punct(")") {
+            depth -= 1;
+        }
+        depth == 0 && (t.is("UNION") || t.is("INTERSECT") || t.is("EXCEPT"))
+    });
+    if !compound {
+        return None;
+    }
+    let mut all = inner.to_vec();
+    all.extend_from_slice(order);
+    Some((limit, all))
+}
 
-    let last = parts.len() - 1;
-    let mut query = SelectQuery::default();
-    for (index, (op, part)) in parts.into_iter().enumerate() {
-        // Only the last SELECT of a compound statement carries the ORDER BY and the limit.
-        let mut single = reader.read_select(&part, index == last);
-        match op {
-            None => query = single,
-            Some(operator) => {
-                if index == last {
-                    query.sorts = std::mem::take(&mut single.sorts);
-                    query.row_limit = single.row_limit.take().or(query.row_limit);
+impl Reader {
+    fn read_tokens(&mut self, tokens: &[Tok]) -> Option<ReadQuery> {
+        let first = tokens.first()?;
+        if first.is("WITH") {
+            self.unsupported.push("WITH ...".to_string());
+            return Some(ReadQuery {
+                query: SelectQuery::default(),
+                unsupported: std::mem::take(&mut self.unsupported),
+            });
+        }
+        if !first.is("SELECT") {
+            return None;
+        }
+
+        // Split on set operators at depth 0.
+        let mut parts: Vec<(Option<SetOperator>, Vec<Tok>)> = vec![(None, Vec::new())];
+        let mut depth = 0i32;
+        let mut i = 0;
+        while i < tokens.len() {
+            let t = &tokens[i];
+            if t.punct("(") {
+                depth += 1;
+            } else if t.punct(")") {
+                depth -= 1;
+            }
+            if depth == 0 && (t.is("UNION") || t.is("INTERSECT") || t.is("EXCEPT") || t.is("MINUS"))
+            {
+                let op = if t.is("UNION") {
+                    if tokens.get(i + 1).is_some_and(|n| n.is("ALL")) {
+                        i += 1;
+                        SetOperator::UnionAll
+                    } else {
+                        SetOperator::Union
+                    }
+                } else if t.is("INTERSECT") {
+                    SetOperator::Intersect
+                } else {
+                    SetOperator::Except
+                };
+                parts.push((Some(op), Vec::new()));
+            } else {
+                parts.last_mut().expect("never empty").1.push(t.clone());
+            }
+            i += 1;
+        }
+
+        let last = parts.len() - 1;
+        let mut query = SelectQuery::default();
+        for (index, (op, part)) in parts.into_iter().enumerate() {
+            // Only the last SELECT of a compound statement carries the ORDER BY and the limit.
+            let mut single = self.read_select(&part, index == last);
+            match op {
+                None => {
+                    // A TOP in the first branch of a compound limits that branch only, which the
+                    // builder cannot express (its limit covers the whole result).
+                    if last > 0
+                        && let Some(n) = single.row_limit.take()
+                    {
+                        self.unsupported.push(format!("TOP ({n})"));
+                    }
+                    query = single;
                 }
-                query.unions.push(QueryUnion {
-                    operator,
-                    query: single,
-                });
+                Some(operator) => {
+                    if index == last {
+                        query.sorts = std::mem::take(&mut single.sorts);
+                        query.row_limit = single.row_limit.take();
+                    }
+                    query.unions.push(QueryUnion {
+                        operator,
+                        query: single,
+                    });
+                }
             }
         }
+        Some(ReadQuery {
+            query,
+            unsupported: std::mem::take(&mut self.unsupported),
+        })
     }
-    Some(ReadQuery {
-        query,
-        unsupported: reader.unsupported,
-    })
 }
 
 impl Reader {
@@ -224,14 +347,28 @@ impl Reader {
             index += 1;
         }
         if tokens.get(index).is_some_and(|t| t.is("TOP")) {
+            let top_at = index;
             let mut j = index + 1;
             let paren = tokens.get(j).is_some_and(|t| t.punct("("));
             if paren {
                 j += 1;
             }
             if let Some(n) = tokens.get(j).and_then(|t| t.text.parse::<u32>().ok()) {
-                query.row_limit = Some(n);
                 index = j + 1 + usize::from(paren);
+                // TOP n PERCENT and TOP n WITH TIES are not a row count: reported, not read.
+                let percent = tokens.get(index).is_some_and(|t| t.is("PERCENT"));
+                let ties = |at: usize| {
+                    tokens.get(at).is_some_and(|t| t.is("WITH"))
+                        && tokens.get(at + 1).is_some_and(|t| t.is("TIES"))
+                };
+                let extra = usize::from(percent);
+                if percent || ties(index) {
+                    let end = index + extra + if ties(index + extra) { 2 } else { 0 };
+                    self.skip(&tokens[top_at..end]);
+                    index = end;
+                } else {
+                    query.row_limit = Some(n);
+                }
             }
         }
 
@@ -289,6 +426,7 @@ impl Reader {
                     let mut all = vec![Tok {
                         text: other.to_string(),
                         kind: TokenKind::Word,
+                        value: None,
                     }];
                     all.extend(body);
                     self.skip(&all);
@@ -690,30 +828,39 @@ impl Reader {
         }
         if first.is("LIKE") {
             let literal = rest.get(1)?;
-            if literal.kind != TokenKind::Literal {
-                return None;
-            }
-            let pattern = unquote_literal(&literal.text)?;
+            let pattern = literal.value.as_deref()?;
             let escape = match &rest[2..] {
                 [] => None,
-                [e, c] if e.is("ESCAPE") && c.kind == TokenKind::Literal => {
-                    unquote_literal(&c.text)?.chars().next()
-                }
+                [e, c] if e.is("ESCAPE") => c.value.as_deref()?.chars().next(),
                 _ => return None,
             };
-            let starts = pattern.starts_with('%');
-            let ends = pattern.ends_with('%') && pattern.len() > 1;
-            let core = &pattern[usize::from(starts)..pattern.len() - usize::from(ends)];
-            let mut value = String::new();
-            let mut chars = core.chars();
+            // Without ESCAPE, engines disagree on whether a backslash escapes (it does on
+            // MySQL and PostgreSQL): a pattern holding one is not guessed at.
+            if escape.is_none() && pattern.contains('\\') {
+                return None;
+            }
+            // Each character with whether it was escaped; the wildcards at the ends are decided
+            // on that, so an escaped trailing `%` is part of the value.
+            let mut items: Vec<(char, bool)> = Vec::with_capacity(pattern.len());
+            let mut chars = pattern.chars();
             while let Some(c) = chars.next() {
                 if Some(c) == escape {
-                    value.push(chars.next()?);
-                } else if c == '%' || c == '_' {
-                    return None;
+                    items.push((chars.next()?, true));
                 } else {
-                    value.push(c);
+                    items.push((c, false));
                 }
+            }
+            let starts = items.first() == Some(&('%', false));
+            let ends = items.len() > usize::from(starts) && items.last() == Some(&('%', false));
+            let core = &items[usize::from(starts)..items.len() - usize::from(ends)];
+            let mut value = String::with_capacity(core.len());
+            for &(c, escaped) in core {
+                // An unescaped wildcard of this engine (`%`, `_`, and `[` on SQL Server) is a
+                // pattern the builder cannot hold.
+                if !escaped && self.like_wildcards.contains(c) {
+                    return None;
+                }
+                value.push(c);
             }
             let operator = match (starts, ends) {
                 (true, true) => FilterOperator::Contains,
@@ -737,7 +884,7 @@ impl Reader {
                 let [one] = item.as_slice() else { return None };
                 if one.kind == TokenKind::Literal {
                     kind = QueryValueKind::Text;
-                    let v = unquote_literal(&one.text)?;
+                    let v = one.value.clone()?;
                     values.push(format!("'{}'", v.replace('\'', "''")));
                 } else if normalize_number(&one.text).is_some() {
                     values.push(one.text.clone());
@@ -875,7 +1022,7 @@ fn read_value(tokens: &[Tok]) -> Option<(String, QueryValueKind)> {
     match tokens {
         [] => None,
         [one] if one.kind == TokenKind::Literal => {
-            unquote_literal(&one.text).map(|v| (v, QueryValueKind::Text))
+            one.value.clone().map(|v| (v, QueryValueKind::Text))
         }
         [one] if normalize_number(&one.text).is_some() => {
             Some((one.text.clone(), QueryValueKind::Number))
@@ -945,6 +1092,108 @@ fn is_reserved(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::query_writer::write;
+    use crate::test_support::TestDialect;
+
+    fn ansi() -> TestDialect {
+        TestDialect::ansi()
+    }
+
+    #[test]
+    fn a_compound_limit_means_the_whole_result_everywhere() {
+        let read_ansi = read(
+            "SELECT a.x FROM t a UNION SELECT b.x FROM u b ORDER BY x LIMIT 5",
+            &ansi(),
+        )
+        .unwrap();
+        assert!(
+            read_ansi.unsupported.is_empty(),
+            "{:?}",
+            read_ansi.unsupported
+        );
+        let mssql = TestDialect::sqlserver();
+        let text = write(&mssql, &read_ansi.query);
+        assert!(
+            text.starts_with("SELECT TOP (5) *\nFROM (\nSELECT "),
+            "{text}"
+        );
+        assert!(text.contains(") AS q\nORDER BY"), "{text}");
+        let back = read(&text, &mssql).unwrap();
+        assert!(back.unsupported.is_empty(), "{:?}", back.unsupported);
+        assert_eq!(back.query.row_limit, Some(5));
+        assert_eq!(back.query.sorts.len(), 1);
+        assert_eq!(back.query.unions.len(), 1);
+        assert!(write(&ansi(), &read_ansi.query).contains("\nLIMIT 5"));
+        // A TOP in the first branch limits that branch only: not read as the overall limit.
+        let first = read(
+            "SELECT TOP (3) a.x FROM t a UNION SELECT b.x FROM u b",
+            &mssql,
+        )
+        .unwrap();
+        assert_eq!(first.query.row_limit, None);
+        assert_eq!(first.unsupported, ["TOP (3)"]);
+    }
+
+    #[test]
+    fn literals_are_read_with_the_dialect_rules() {
+        let mysql = TestDialect::mysql();
+        let r = read(r"SELECT a.x FROM t a WHERE a.path = 'C:\\dir'", &mysql).unwrap();
+        assert_eq!(r.query.filters[0].value.as_deref(), Some(r"C:\dir"));
+        assert!(write(&mysql, &r.query).contains(r"'C:\\dir'"));
+        let r = read(r#"SELECT a.x FROM t a WHERE a.n = "it\"s""#, &mysql).unwrap();
+        assert_eq!(r.query.filters[0].value.as_deref(), Some("it\"s"));
+
+        let pg = TestDialect {
+            options: SplitterOptions {
+                supports_escape_string_prefix: true,
+                ..SplitterOptions::ansi()
+            },
+            ..ansi()
+        };
+        let r = read(r"SELECT a.x FROM t a WHERE a.n = E'a\'b\\c'", &pg).unwrap();
+        assert_eq!(r.query.filters[0].value.as_deref(), Some(r"a'b\c"));
+        let r = read(r"SELECT a.x FROM t a WHERE a.n = 'a\b'", &pg).unwrap();
+        assert_eq!(r.query.filters[0].value.as_deref(), Some(r"a\b"));
+    }
+
+    #[test]
+    fn like_wildcards_follow_the_engine() {
+        let mssql = TestDialect::sqlserver();
+        let r = read("SELECT a.x FROM t a WHERE a.n LIKE 'a[bc]%'", &mssql).unwrap();
+        assert!(r.query.filters.is_empty());
+        assert_eq!(r.unsupported.len(), 1);
+        let r = read(
+            r"SELECT a.x FROM t a WHERE a.n LIKE 'a\[bc]%' ESCAPE '\'",
+            &mssql,
+        )
+        .unwrap();
+        assert_eq!(r.query.filters[0].operator, FilterOperator::StartsWith);
+        assert_eq!(r.query.filters[0].value.as_deref(), Some("a[bc]"));
+        // An escaped trailing % belongs to the value.
+        let r = read(
+            r"SELECT a.x FROM t a WHERE a.n LIKE '%50\%' ESCAPE '\'",
+            &ansi(),
+        )
+        .unwrap();
+        assert_eq!(r.query.filters[0].operator, FilterOperator::EndsWith);
+        assert_eq!(r.query.filters[0].value.as_deref(), Some("50%"));
+    }
+
+    #[test]
+    fn top_percent_and_with_ties_are_reported() {
+        let mssql = TestDialect::sqlserver();
+        for sql in [
+            "SELECT TOP (10) PERCENT a.name FROM t a",
+            "SELECT TOP (10) WITH TIES a.name FROM t a ORDER BY a.name",
+            "SELECT TOP 10 PERCENT WITH TIES a.name FROM t a ORDER BY a.name",
+        ] {
+            let r = read(sql, &mssql).unwrap();
+            assert_eq!(r.query.row_limit, None, "{sql}");
+            assert_eq!(r.query.projections.len(), 1, "{sql}");
+            assert_eq!(r.query.projections[0].column, "name", "{sql}");
+            assert_eq!(r.unsupported.len(), 1, "{sql}: {:?}", r.unsupported);
+        }
+    }
 
     #[test]
     fn reads_a_join_a_filter_and_a_sort() {
@@ -952,6 +1201,7 @@ mod tests {
             "SELECT o.id, c.name AS customer FROM sales.orders o \
              LEFT JOIN customers c ON c.id = o.customer_id \
              WHERE o.total > 10 AND c.name LIKE 'A%' ORDER BY o.id DESC LIMIT 5",
+            &ansi(),
         )
         .unwrap();
         assert!(read.unsupported.is_empty(), "{:?}", read.unsupported);
@@ -969,6 +1219,7 @@ mod tests {
         let read = read(
             "SELECT a.x, COUNT(a.y) FROM t a WHERE NOT EXISTS (SELECT 1 FROM u b WHERE b.k = a.k) \
              GROUP BY a.x HAVING COUNT(a.y) > 2 UNION ALL SELECT b.x, b.y FROM u b",
+            &ansi(),
         )
         .unwrap();
         assert!(read.unsupported.is_empty(), "{:?}", read.unsupported);
@@ -979,7 +1230,11 @@ mod tests {
 
     #[test]
     fn reports_what_it_cannot_read() {
-        let read = read("SELECT upper(a.x) FROM t a WHERE (a.y = 1 OR a.z = 2)").unwrap();
+        let read = read(
+            "SELECT upper(a.x) FROM t a WHERE (a.y = 1 OR a.z = 2)",
+            &ansi(),
+        )
+        .unwrap();
         assert_eq!(read.unsupported.len(), 2);
     }
 
@@ -989,12 +1244,13 @@ mod tests {
             "SELECT a.x FROM t a WHERE EXISTS (SELECT 1 FROM u b WHERE b.k = a.k) OR a.y = 1",
             "SELECT a.x FROM t a WHERE a.y = 1 OR a.z = 2 AND EXISTS (SELECT 1 FROM u b WHERE b.k = a.k)",
         ] {
-            let read = read(sql).unwrap();
+            let read = read(sql, &ansi()).unwrap();
             assert!(read.query.joins.is_empty(), "{sql}");
             assert_eq!(read.unsupported.len(), 1, "{sql}: {:?}", read.unsupported);
         }
         let read = read(
             "SELECT a.x FROM t a WHERE a.y = 1 AND EXISTS (SELECT 1 FROM u b WHERE b.k = a.k)",
+            &ansi(),
         )
         .unwrap();
         assert_eq!(read.query.joins[0].kind, JoinKind::Exists);

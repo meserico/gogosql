@@ -104,7 +104,10 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - Joins: Inner, Left, Right, Full, Cross, Exists (semi-join) and Not exists (anti-join).
   - Columns grid: show, alias, aggregate (Count, Count distinct, Sum, Average, Minimum, Maximum),
     condition and value, Or conditions, sort and sort order.
-  - Having conditions, Distinct rows only, Limit rows.
+  - Having conditions, Distinct rows only, Limit rows (written in the engine's own syntax: `LIMIT`,
+    `TOP`, `FETCH FIRST`, or on Oracle before 12c the whole query wrapped in `WHERE ROWNUM <= n`).
+    The limit always covers the whole result: a combined query on SQL Server is wrapped as
+    `SELECT TOP (n) * FROM (…) AS q`, and read back the same way.
   - Combined queries: add UNION / INTERSECT / EXCEPT queries.
   - The Generated SQL updates as you edit; Run, Open in editor or Save as view.
   - Save as view writes the CREATE VIEW without the Limit rows value (a preview setting) and
@@ -121,3 +124,8 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
 - **Notes:** parts that cannot be represented are listed and left out; text that is not a SELECT
   is refused. An EXISTS becomes a semi-join only when the WHERE joins its conditions with AND
   alone; next to an OR it is listed as not representable, so the meaning never changes.
+  Literals are read with the connection's rules (MySQL backslash escapes and `"…"` strings,
+  PostgreSQL `E'…'`), so values survive the round trip. A LIKE pattern holding an unescaped
+  wildcard of the engine (`%`, `_`, and `[` on SQL Server) or a backslash without `ESCAPE` is
+  listed as not representable, as are `TOP n PERCENT`, `WITH TIES` and a `TOP` in the first part
+  of a combined query (it limits that part only).

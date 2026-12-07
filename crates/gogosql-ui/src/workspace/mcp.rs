@@ -25,7 +25,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 /// The keychain name of the access token.
@@ -106,16 +106,110 @@ pub fn new_token() -> String {
     )
 }
 
-/// The token in force (created and stored on first use).
-pub fn token(state: &AppState) -> String {
-    match state.stores.app_secret(TOKEN_SECRET) {
-        Some(t) if !t.is_empty() => t,
-        _ => {
+/// How often a failed keychain read is tried again.
+const TOKEN_RETRY_EVERY: Duration = Duration::from_secs(10);
+
+/// **State** (GoF) of what the server needs before it can listen: the token from the keychain
+/// and the library stores, both prepared off the UI thread once per enabling.
+enum Boot {
+    Idle,
+    Loading(Receiver<Result<(String, super::mcp_tools::Library), String>>),
+    Failed {
+        error: String,
+        retry_at: std::time::Instant,
+    },
+}
+
+static BOOT: Mutex<Boot> = Mutex::new(Boot::Idle);
+
+/// Reads the stored token, creating and storing one only when the keychain says there is none.
+/// A failed read is an error, never a reason to replace the token the clients hold.
+fn load_token(secrets: &crate::stores::AppSecrets) -> Result<String, String> {
+    let coded = |key: &str, e: &dyn std::fmt::Display| {
+        crate::results::file_io::error_text(&gogosql_abstractions::GgsError::detailed(
+            gogosql_abstractions::ErrorDetail::new(key)
+                .code("GGS-MCP-0003")
+                .technical(e.to_string()),
+        ))
+    };
+    match secrets.read(TOKEN_SECRET) {
+        Ok(Some(t)) if !t.is_empty() => Ok(t),
+        Ok(_) => {
             let t = new_token();
-            let _ = state.stores.set_app_secret(TOKEN_SECRET, &t);
-            t
+            secrets
+                .write(TOKEN_SECRET, &t)
+                .map_err(|e| coded("Mcp_TokenStoreFailed", &e))?;
+            Ok(t)
+        }
+        Err(e) => Err(coded("Mcp_TokenReadFailed", &e)),
+    }
+}
+
+/// Advances the boot; returns the token and library once they are ready.
+fn boot(state: &AppState, ctx: &egui::Context) -> Option<(String, super::mcp_tools::Library)> {
+    let mut boot = BOOT.lock();
+    let now = std::time::Instant::now();
+    match &*boot {
+        Boot::Idle => {}
+        Boot::Failed { retry_at, .. } if now < *retry_at => {
+            ctx.request_repaint_after(retry_at.saturating_duration_since(now));
+            return None;
+        }
+        Boot::Failed { .. } => {}
+        Boot::Loading(rx) => {
+            return match rx.try_recv() {
+                Ok(Ok(ready)) => {
+                    *boot = Boot::Idle;
+                    Some(ready)
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(target: "gogosql_ui", "MCP token: {error}");
+                    *boot = Boot::Failed {
+                        error,
+                        retry_at: now + TOKEN_RETRY_EVERY,
+                    };
+                    ctx.request_repaint_after(TOKEN_RETRY_EVERY);
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    None
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    *boot = Boot::Idle;
+                    None
+                }
+            };
         }
     }
+    let (tx, rx) = channel();
+    let secrets = state.stores.app_secrets();
+    let paths = state.paths.clone();
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-mcp-boot".into())
+        .spawn(move || {
+            let ready = load_token(&secrets).map(|t| (t, super::mcp_tools::Library::open(&paths)));
+            let _ = tx.send(ready);
+            ctx.request_repaint();
+        });
+    *boot = match spawned {
+        Ok(_) => Boot::Loading(rx),
+        Err(e) => Boot::Failed {
+            error: e.to_string(),
+            retry_at: now + TOKEN_RETRY_EVERY,
+        },
+    };
+    None
+}
+
+/// The token of the running server: what "Copy access token" copies, so it is always the one
+/// the clients must send.
+pub fn current_token() -> Option<String> {
+    SERVER
+        .lock()
+        .as_ref()
+        .map(|r| r.shared.token.lock().clone())
 }
 
 /// Called every frame: starts, restarts or stops the server to follow the preferences, hands it
@@ -128,6 +222,7 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) {
         if let Some(r) = guard.take() {
             r.shut_down();
         }
+        *BOOT.lock() = Boot::Idle;
         return;
     }
     let now = std::time::Instant::now();
@@ -135,10 +230,18 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) {
         .as_ref()
         .is_some_and(|r| r.bind != bind || r.retry_at.is_some_and(|at| now >= at));
     if restart && let Some(r) = guard.take() {
+        // A retry reuses the token and the stores: no keychain call, nothing reopened.
+        let ready = (r.shared.token.lock().clone(), r.shared.library.clone());
         r.shut_down();
+        *guard = Some(start(ctx, settings.clone(), ready));
     }
     if guard.is_none() {
-        *guard = Some(start(ctx, settings.clone(), token(state), &state.paths));
+        drop(guard);
+        let Some(ready) = boot(state, ctx) else {
+            return;
+        };
+        guard = SERVER.lock();
+        *guard = Some(start(ctx, settings.clone(), ready));
     }
     let Some(running) = guard.as_mut() else {
         return;
@@ -171,7 +274,12 @@ fn reject_all(shared: &Shared) {
 /// Whether the server runs, and the address or the error.
 pub fn status() -> Option<Result<String, String>> {
     let guard = SERVER.lock();
-    let r = guard.as_ref()?;
+    let Some(r) = guard.as_ref() else {
+        return match &*BOOT.lock() {
+            Boot::Failed { error, .. } => Some(Err(error.clone())),
+            _ => None,
+        };
+    };
     Some(match &r.error {
         Some(e) => Err(e.clone()),
         None => Ok(format!(
@@ -211,8 +319,7 @@ pub fn set_token(token: &str) {
 fn start(
     ctx: &egui::Context,
     settings: McpSettings,
-    token: String,
-    paths: &gogosql_core::AppPaths,
+    (token, library): (String, super::mcp_tools::Library),
 ) -> Running {
     let bind = (settings.port, settings.allow_remote);
     let shared = Arc::new(Shared {
@@ -223,7 +330,7 @@ fn start(
         approvals: Mutex::new(Vec::new()),
         next_id: AtomicU64::new(1),
         ctx: ctx.clone(),
-        library: super::mcp_tools::Library::open(paths),
+        library,
     });
     let stop = Arc::new(AtomicBool::new(false));
     let host = if bind.1 { "0.0.0.0" } else { "127.0.0.1" };
@@ -564,6 +671,45 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, mcp: &mut McpSettings
 
 #[cfg(test)]
 mod tests {
+
+    /// A keychain whose reads fail and which records writes.
+    #[derive(Default)]
+    struct Broken(parking_lot::Mutex<Vec<String>>);
+    impl gogosql_persistence::SecretStore for Broken {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn location_key(&self) -> &str {
+            "x"
+        }
+        fn get(&self, _key: &str) -> gogosql_abstractions::GgsResult<Option<String>> {
+            Err(gogosql_abstractions::GgsError::Other("locked".into()))
+        }
+        fn set(&self, key: &str, _secret: &str) -> gogosql_abstractions::GgsResult<()> {
+            self.0.lock().push(key.to_string());
+            Ok(())
+        }
+        fn delete(&self, _key: &str) -> gogosql_abstractions::GgsResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_keychain_read_never_replaces_the_token() {
+        let broken = std::sync::Arc::new(Broken::default());
+        let secrets = crate::stores::AppSecrets::new(broken.clone());
+        let error = super::load_token(&secrets).unwrap_err();
+        assert!(error.contains("GGS-MCP-0003"), "{error}");
+        assert!(
+            broken.0.lock().is_empty(),
+            "the stored token was overwritten"
+        );
+        // A token that is simply missing is created and stored.
+        let memory = std::sync::Arc::new(gogosql_persistence::MemorySecretStore::default());
+        let secrets = crate::stores::AppSecrets::new(memory);
+        let first = super::load_token(&secrets).unwrap();
+        assert_eq!(super::load_token(&secrets).unwrap(), first);
+    }
     use super::*;
 
     fn request(port: u16, text: &str) -> String {
@@ -589,11 +735,19 @@ mod tests {
             port,
             ..McpSettings::default()
         };
-        let local = start(&ctx, settings.clone(), "t".into(), &paths);
+        let local = start(
+            &ctx,
+            settings.clone(),
+            ("t".into(), super::super::mcp_tools::Library::open(&paths)),
+        );
         assert!(local.error.is_none(), "{:?}", local.error);
         local.shut_down();
         settings.allow_remote = true;
-        let remote = start(&ctx, settings, "t".into(), &paths);
+        let remote = start(
+            &ctx,
+            settings,
+            ("t".into(), super::super::mcp_tools::Library::open(&paths)),
+        );
         assert!(remote.error.is_none(), "{:?}", remote.error);
         assert!(request(port, "POST /mcp HTTP/1.1\r\n\r\n").starts_with("HTTP/1.1 401"));
         let huge = format!("POST /mcp HTTP/1.1\r\nX: {}\r\n\r\n", "a".repeat(64 * 1024));

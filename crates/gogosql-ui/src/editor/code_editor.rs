@@ -118,15 +118,22 @@ type VisibleItems = ((Revision, usize), Arc<[usize]>);
 
 /// What the editor reads from the whole buffer around the caret; see
 /// [`CodeEditor::caret_facts`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 struct CaretFacts {
     chars: usize,
     line_col: (usize, usize),
     brackets: Option<(usize, usize)>,
 }
 
+/// (revision, char count, round brackets) of a buffer.
+type TextFacts = (Revision, usize, Arc<[(usize, char)]>);
+
 /// (revision, needle, match case, matches).
-type FindCache = (Revision, String, bool, Vec<(usize, usize)>);
+type FindCache = (Revision, String, bool, Matches);
+
+/// The find bar's matches, shared without copying between the bar, the highlighter and the
+/// style key.
+type Matches = std::sync::Arc<[(usize, usize)]>;
 
 /// Identifies one state of the buffer: the view's revision (its own edits and the outside
 /// changes it synced) with the editor's count of outside changes not synced yet.
@@ -194,6 +201,9 @@ pub struct CodeEditor {
     outside_edits: u64,
     /// The caret's line and column and the brackets around it, for a revision and caret.
     caret_facts: Option<(Revision, usize, CaretFacts)>,
+    /// The buffer's char count and round brackets, for a revision: a caret move only searches
+    /// them, it never tokenizes the buffer again.
+    text_facts: Option<TextFacts>,
     popup: Option<Popup>,
     explicit_request: bool,
     /// What the document lays over the text.
@@ -259,6 +269,7 @@ impl CodeEditor {
             find_cache: None,
             outside_edits: 0,
             caret_facts: None,
+            text_facts: None,
             popup: None,
             explicit_request: false,
             decorations: Decorations::default(),
@@ -334,7 +345,7 @@ impl CodeEditor {
     }
 
     /// Every match of the find bar's needle, from the cache while text and needle are unchanged.
-    fn find_matches(&mut self) -> Vec<(usize, usize)> {
+    fn find_matches(&mut self) -> Matches {
         let hash = self.revision();
         if let Some((h, needle, case, matches)) = &self.find_cache
             && *h == hash
@@ -343,7 +354,8 @@ impl CodeEditor {
         {
             return matches.clone();
         }
-        let matches = text_ops::find_all(&self.text, &self.find.needle, self.find.match_case);
+        let matches: Matches =
+            text_ops::find_all(&self.text, &self.find.needle, self.find.match_case).into();
         self.find_cache = Some((
             hash,
             self.find.needle.clone(),
@@ -376,10 +388,18 @@ impl CodeEditor {
         {
             return facts;
         }
+        if self.text_facts.as_ref().is_none_or(|(k, ..)| *k != key) {
+            let brackets = super::decorations::bracket_tokens(&self.text, None);
+            self.text_facts = Some((key, self.text.chars().count(), brackets.into()));
+        }
+        let caret_byte = self.caret_byte();
+        let Some((_, chars, brackets)) = &self.text_facts else {
+            return CaretFacts::default();
+        };
         let facts = CaretFacts {
-            chars: self.text.chars().count(),
+            chars: *chars,
             line_col: text_ops::line_col(&self.text, caret),
-            brackets: super::decorations::matching_bracket(&self.text, self.caret_byte(), None),
+            brackets: super::decorations::bracket_partner(brackets, caret_byte),
         };
         self.caret_facts = Some((key, caret, facts));
         facts
@@ -516,11 +536,7 @@ impl CodeEditor {
         }
 
         let font = FontId::monospace(env.font_size.clamp(8.0, 40.0));
-        let highlights = if self.find.open {
-            self.find_matches()
-        } else {
-            Vec::new()
-        };
+        let highlights: Option<Matches> = self.find.open.then(|| self.find_matches());
         let current = self.find.current;
 
         // Keys meant for the popup are taken before the TextEdit sees them.
@@ -529,9 +545,11 @@ impl CodeEditor {
         let mut dismiss = false;
         let (accept_typed, accept_item) = self.completion_candidate();
         if editor_has_focus && self.popup.is_some() {
+            let visible = self.visible_items().len();
             ui.input_mut(|i| {
                 let popup = self.popup.as_mut().expect("checked above");
-                let count = popup.items.len().max(1);
+                // The arrows wrap over the entries the popup shows, not the whole list.
+                let count = visible.max(1);
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                     popup.selected = (popup.selected + 1) % count;
                     popup.navigated = true;
@@ -677,7 +695,12 @@ impl CodeEditor {
         let style_key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            highlights.hash(&mut h);
+            // The matches are named by what they were found from, never hashed one by one.
+            if highlights.is_some()
+                && let Some((revision, needle, case, _)) = &self.find_cache
+            {
+                (revision, needle, case).hash(&mut h);
+            }
             current.hash(&mut h);
             (keywords as *const Keywords as usize).hash(&mut h);
             splitter
@@ -694,7 +717,7 @@ impl CodeEditor {
                 splitter,
                 p,
                 layout_font.clone(),
-                &highlights,
+                highlights.as_deref().unwrap_or_default(),
                 current,
             )
         };
@@ -918,11 +941,15 @@ impl CodeEditor {
         let p = Palette::of(ui.ctx());
         let matches = self.find_matches();
         widgets::toolbar(ui, |ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.find.needle)
-                    .hint_text(t("Editor_FindPlaceholder"))
-                    .desired_width(200.0)
-                    .margin(Margin::symmetric(6, 3)),
+            let find_name = t("Editor_FindPlaceholder");
+            let r = widgets::name_field(
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.find.needle)
+                        .hint_text(find_name.as_str())
+                        .desired_width(200.0)
+                        .margin(Margin::symmetric(6, 3)),
+                ),
+                &find_name,
             );
             if std::mem::take(&mut self.find.focus) {
                 r.request_focus();
@@ -975,11 +1002,15 @@ impl CodeEditor {
             ui.label(RichText::new(counter).size(12.0).color(p.muted));
             if self.find.replace {
                 widgets::toolbar_separator(ui);
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.find.replacement)
-                        .hint_text(t("Editor_ReplacePlaceholder"))
-                        .desired_width(180.0)
-                        .margin(Margin::symmetric(6, 3)),
+                let replace_name = t("Editor_ReplacePlaceholder");
+                widgets::name_field(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.find.replacement)
+                            .hint_text(replace_name.as_str())
+                            .desired_width(180.0)
+                            .margin(Margin::symmetric(6, 3)),
+                    ),
+                    &replace_name,
                 );
                 if widgets::button_enabled(ui, !matches.is_empty(), None, &t("Editor_ReplaceOne"))
                     .clicked()
@@ -1066,12 +1097,14 @@ impl CodeEditor {
     fn goto_bar(&mut self, ui: &mut Ui) {
         let lines = text_ops::line_count(&self.text);
         widgets::toolbar(ui, |ui| {
-            ui.label(tf("Editor_GoToLinePrompt", &[&lines]));
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.goto.text)
-                    .desired_width(80.0)
-                    .margin(Margin::symmetric(6, 3)),
-            );
+            let label = ui.label(tf("Editor_GoToLinePrompt", &[&lines]));
+            let r = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.goto.text)
+                        .desired_width(80.0)
+                        .margin(Margin::symmetric(6, 3)),
+                )
+                .labelled_by(label.id);
             if std::mem::take(&mut self.goto.focus) {
                 r.request_focus();
             }

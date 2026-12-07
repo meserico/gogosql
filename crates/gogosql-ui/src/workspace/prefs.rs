@@ -39,10 +39,46 @@ struct Applied {
 
 static APPLIED: Mutex<Option<Applied>> = Mutex::new(None);
 
+/// The largest editor font file read.
+const FONT_FILE_LIMIT: u64 = 64 * 1024 * 1024;
+
+type FontJob = (String, super::file_job::FileJob<Result<Vec<u8>, String>>);
+
+/// The editor font being read in the background, with the file it reads.
+static FONT_JOB: Mutex<Option<FontJob>> = Mutex::new(None);
+
+/// Installs the editor font once its background read finishes.
+fn poll_font(ctx: &egui::Context) {
+    let mut job = FONT_JOB.lock();
+    let Some(done) = job.as_ref().and_then(|(_, j)| j.poll()) else {
+        return;
+    };
+    let Some((file, _)) = job.take() else {
+        return;
+    };
+    let mut fonts = crate::fonts::definitions();
+    match done {
+        Ok(bytes) => {
+            fonts.font_data.insert(
+                "user-mono".into(),
+                std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                list.insert(0, "user-mono".into());
+            }
+        }
+        Err(error) => {
+            tracing::warn!(target: "gogosql_ui", "The editor font {file} could not be read: {error}")
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
 /// Applies what changed since the last call.
 pub fn apply(ctx: &egui::Context, settings: &UserSettings) {
     let e = &settings.ext;
     set_privacy(e.privacy_mode);
+    poll_font(ctx);
     let mut applied = APPLIED.lock();
     // Called every frame: compared in place, cloned only when something changed.
     if applied.as_ref().is_some_and(|a| {
@@ -95,24 +131,23 @@ pub fn apply(ctx: &egui::Context, settings: &UserSettings) {
         .as_ref()
         .is_none_or(|p| p.font_file != wanted.font_file)
     {
-        let mut fonts = crate::fonts::definitions();
-        if !wanted.font_file.trim().is_empty() {
-            match std::fs::read(wanted.font_file.trim()) {
-                Ok(bytes) => {
-                    fonts.font_data.insert(
-                        "user-mono".into(),
-                        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-                    );
-                    if let Some(list) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
-                        list.insert(0, "user-mono".into());
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(target: "gogosql_ui", "The editor font {} could not be read: {error}", wanted.font_file)
-                }
+        let file = wanted.font_file.trim().to_string();
+        if file.is_empty() {
+            *FONT_JOB.lock() = None;
+            ctx.set_fonts(crate::fonts::definitions());
+        } else {
+            if previous.is_none() {
+                // The app's own fonts meanwhile, at start-up.
+                ctx.set_fonts(crate::fonts::definitions());
             }
+            // Read off the UI thread; installed by `poll_font` when it arrives.
+            let path = file.clone();
+            let job = super::file_job::FileJob::spawn(ctx, move || {
+                crate::results::file_io::read_limited(std::path::Path::new(&path), FONT_FILE_LIMIT)
+                    .map_err(|e| e.to_string())
+            });
+            *FONT_JOB.lock() = Some((file, job));
         }
-        ctx.set_fonts(fonts);
     }
     crate::workspace::keymap::install(&wanted.shortcuts);
     *applied = Some(wanted);

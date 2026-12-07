@@ -128,7 +128,8 @@ Creates a table or changes an existing one, and applies the change directly.
   PostgreSQL, Oracle and DuckDB, the `COMMENT` clause of the column on MySQL, and the
   `MS_Description` extended property on SQL Server (added, updated or dropped through
   `sp_addextendedproperty`, `sp_updateextendedproperty` and `sp_dropextendedproperty`). A
-  new column's comment is written with the column. Clearing a comment removes it (`IS NULL` on
+  new column's comment is written with the column, and a comment changed in the same save as the
+  column's type, nullability or default is written too. Clearing a comment removes it (`IS NULL` on
   PostgreSQL and DuckDB, `IS ''` on Oracle, the column restated without `COMMENT` on MySQL).
   SQLite has no column comments: a comment typed there is reported as a limitation. On MySQL an existing AUTO_INCREMENT column is
   read as auto-increment, and ticking or unticking it restates the column with `MODIFY
@@ -212,7 +213,7 @@ Steps through a stored routine line by line.
 - **How:** Specification and Body are edited side by side. Load reads a package by name, Compile
   writes it: the specification first, and when it fails the body is not sent. The log lists
   each unit and, under "Compilation errors (type, line:column, text):", the engine's errors. Sync body adds a stub for every procedure and function the specification declares
-  and the body lacks. On a Production connection Compile needs the acknowledgement checkbox;
+  and the body lacks (quoted names included; headings inside comments and strings are ignored). On a Production connection Compile needs the acknowledgement checkbox;
   on a read-only connection it is disabled with the reason on hover.
 - **Engines:** Oracle.
 

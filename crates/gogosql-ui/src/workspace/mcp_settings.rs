@@ -219,8 +219,13 @@ fn status_ui(ui: &mut egui::Ui, state: &AppState, danger: egui::Color32) {
         None => {}
     }
     ui.horizontal(|ui| {
-        if ui.button(t("Mcp_CopyToken")).clicked() {
-            ui.ctx().copy_text(mcp::token(state));
+        let token = mcp::current_token();
+        if ui
+            .add_enabled(token.is_some(), egui::Button::new(t("Mcp_CopyToken")))
+            .clicked()
+            && let Some(token) = token
+        {
+            ui.ctx().copy_text(token);
         }
         if ui.button(t("Mcp_NewToken")).clicked() {
             let fresh = mcp::new_token();

@@ -7,7 +7,7 @@ use crate::Dialect;
 use crate::dialect::{append_leading_limit, append_trailing_limit};
 use gogosql_abstractions::{
     AggregateFunction, FilterOperator, JoinKind, QueryFilter, QueryHaving, QueryProjection,
-    QuerySource, QueryValueKind, SelectQuery,
+    QuerySource, QueryValueKind, RowLimitPlacement, SelectQuery,
 };
 use std::collections::HashSet;
 use std::fmt;
@@ -49,8 +49,14 @@ pub fn try_write(dialect: &dyn Dialect, query: &SelectQuery) -> Result<String, U
     if query.is_distinct {
         sql.push_str("DISTINCT ");
     }
-    if let Some(limit) = query.row_limit {
-        append_leading_limit(&mut sql, dialect.row_limit_placement(), limit);
+    // A TOP engine limits one SELECT, not a compound statement: a compound query is written
+    // whole and wrapped, so the limit means the same rows as LIMIT or FETCH FIRST elsewhere.
+    let placement = dialect.row_limit_placement();
+    let wrapped_top = query
+        .row_limit
+        .filter(|_| placement == RowLimitPlacement::LeadingTop && !query.unions.is_empty());
+    if let Some(limit) = query.row_limit.filter(|_| wrapped_top.is_none()) {
+        append_leading_limit(&mut sql, placement, limit);
     }
     writer.append_body(&mut sql, from, query)?;
 
@@ -71,6 +77,10 @@ pub fn try_write(dialect: &dyn Dialect, query: &SelectQuery) -> Result<String, U
         inner.append_body(&mut sql, union_from, &union.query)?;
     }
 
+    if let Some(limit) = wrapped_top {
+        sql = format!("SELECT TOP ({limit}) *\nFROM (\n{sql}\n) AS q");
+    }
+
     if query.unions.is_empty() {
         writer.append_sorts(&mut sql, query)?;
     } else {
@@ -79,7 +89,7 @@ pub fn try_write(dialect: &dyn Dialect, query: &SelectQuery) -> Result<String, U
     }
 
     if let Some(limit) = query.row_limit {
-        append_trailing_limit(&mut sql, dialect.row_limit_placement(), limit);
+        append_trailing_limit(&mut sql, placement, limit);
     }
     sql.push_str(dialect.statement_terminator());
     Ok(sql)

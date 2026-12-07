@@ -71,14 +71,35 @@ impl ToolContext {
     }
 }
 
-/// `${name}` replaced by the variable's value; unknown names are left as written.
+/// `${name}` replaced by the variable's value; unknown names are left as written. The template
+/// is scanned once, so a value that contains `${…}` is never expanded again.
 pub fn substitute(template: &str, variables: &BTreeMap<&'static str, String>) -> String {
-    let mut out = template.to_string();
-    for (name, value) in variables {
-        out = out.replace(&format!("${{{name}}}"), value);
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find("${") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        match after
+            .find('}')
+            .and_then(|end| variables.get(&after[..end]).map(|v| (end, v)))
+        {
+            Some((end, value)) => {
+                out.push_str(value);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push_str("${");
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
+
+/// How long the output pipes may stay open after the program exits (a child it left behind
+/// holding them); what was read by then is reported.
+const PIPE_GRACE: Duration = Duration::from_secs(2);
 
 struct Job {
     name: String,
@@ -182,7 +203,10 @@ fn execute(
     }
     // Each pipe keeps its first OUTPUT_LIMIT bytes and drains the rest, so a program with more
     // to say never blocks on a full pipe: its output is cut, not its run.
+    // Each reader answers on a channel, so a pipe a grandchild keeps open (a daemon, a pager)
+    // cannot hold the job past the program's exit: see PIPE_GRACE.
     let read = |mut pipe: Box<dyn Read + Send>| {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
         std::thread::spawn(move || {
             let mut buffer = Vec::new();
             let _ = pipe
@@ -198,8 +222,9 @@ fn execute(
                     &[(OUTPUT_LIMIT / (1024 * 1024)).to_string()],
                 ));
             }
-            text
-        })
+            let _ = tx.send(text);
+        });
+        rx
     };
     let stdout = child.stdout.take().map(|p| read(Box::new(p)));
     let stderr = child.stderr.take().map(|p| read(Box::new(p)));
@@ -219,8 +244,16 @@ fn execute(
             Err(e) => return Err(e.to_string()),
         }
     };
-    let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
-    let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    let deadline = Instant::now() + PIPE_GRACE;
+    let collect = |rx: Option<std::sync::mpsc::Receiver<String>>| {
+        rx.and_then(|rx| {
+            rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .ok()
+        })
+        .unwrap_or_default()
+    };
+    let out = collect(stdout);
+    let err = collect(stderr);
     if status.success() {
         Ok(out)
     } else {
@@ -450,6 +483,8 @@ pub fn import_pack(pack: &Pack, tools: &mut Vec<ExternalTool>) -> usize {
 #[derive(Default)]
 pub struct ExtensionsView {
     dialog: Option<crate::file_dialogs::PendingDialog>,
+    /// The pack file being written or read off the UI thread.
+    file_job: Option<super::file_job::FileJob<PackIo>>,
     message: Option<String>,
 }
 
@@ -530,7 +565,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
                 ..Default::default()
             });
         }
-        let idle = view.dialog.is_none();
+        let idle = view.dialog.is_none() && view.file_job.is_none();
         let filter = || vec![(t("Tools_Pack"), vec!["json".to_string()])];
         if ui
             .add_enabled(idle, egui::Button::new(t("Tools_ExportPack")))
@@ -563,31 +598,47 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
     if let Some((purpose, answer)) = answer {
         view.dialog = None;
         if let (DialogPurpose::Other(tag), Some(path)) = (purpose, answer) {
-            view.message = Some(if tag == "pack_export" {
+            view.file_job = Some(if tag == "pack_export" {
                 let json = serde_json::to_string_pretty(&export_pack(tools)).unwrap_or_default();
-                match std::fs::write(&path, json) {
-                    Ok(()) => t("Tools_PackExported"),
-                    Err(e) => e.to_string(),
-                }
+                super::file_job::FileJob::spawn(ui.ctx(), move || {
+                    PackIo::Exported(std::fs::write(&path, json).map_err(|e| e.to_string()))
+                })
             } else {
-                match std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| read_pack(&s))
-                {
-                    Ok(pack) => tf_strings(
-                        "Tools_PackImported",
-                        &[import_pack(&pack, tools).to_string()],
-                    ),
-                    Err(e) => e,
-                }
+                super::file_job::FileJob::spawn(ui.ctx(), move || {
+                    PackIo::Read(
+                        crate::results::file_io::read_limited(&path, PACK_FILE_LIMIT)
+                            .map_err(|e| crate::results::file_io::error_text(&e))
+                            .and_then(|bytes| read_pack(&String::from_utf8_lossy(&bytes))),
+                    )
+                })
             });
         }
     } else if view.dialog.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
+    if let Some(done) = view.file_job.as_ref().and_then(|j| j.poll()) {
+        view.file_job = None;
+        view.message = Some(match done {
+            PackIo::Exported(Ok(())) => t("Tools_PackExported"),
+            PackIo::Read(Ok(pack)) => tf_strings(
+                "Tools_PackImported",
+                &[import_pack(&pack, tools).to_string()],
+            ),
+            PackIo::Exported(Err(e)) | PackIo::Read(Err(e)) => e,
+        });
+    }
     if let Some(m) = &view.message {
         crate::widgets::hint(ui, m.clone());
     }
+}
+
+/// The largest pack file an import reads.
+const PACK_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// What a pack file job reports.
+enum PackIo {
+    Exported(Result<(), String>),
+    Read(Result<Pack, String>),
 }
 
 #[cfg(test)]
@@ -600,6 +651,14 @@ mod tests {
         v.insert("database", "sales; rm -rf /".to_string());
         assert_eq!(substitute("-d=${database}", &v), "-d=sales; rm -rf /");
         assert_eq!(substitute("${unknown}", &v), "${unknown}");
+        // A value holding a variable is not expanded again.
+        let mut v = BTreeMap::new();
+        v.insert("database", "${text}".to_string());
+        v.insert("text", "secret".to_string());
+        assert_eq!(
+            substitute("${database} ${text} ${", &v),
+            "${text} secret ${"
+        );
     }
 
     #[test]

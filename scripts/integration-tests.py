@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Integration tests against real servers in podman (or docker) containers.
 
-    scripts/integration-tests.py [postgres] [mssql] [mysql] [oracle] [odbc] [postgres96]
-                                                     (default: all but the older postgres96)
+    scripts/integration-tests.py [postgres] [mssql] [mysql] [oracle] [odbc] [postgres96] [mariadb]
+                                          (default: all but the extra postgres96 and mariadb)
     scripts/integration-tests.py --changed [BASE]    only what the changed files can affect
     scripts/integration-tests.py --area cursor --area admin [engines]   only those areas
     scripts/integration-tests.py --changed --plan    show what would run, start nothing
@@ -31,9 +31,10 @@ installed on the host: the test binary is built on the host, then run inside a s
 container (scripts/it/odbc.Containerfile: unixODBC and the driver) that shares the server
 container's network. Linux only, since the binary must run in a Linux container.
 
-The `postgres96` engine is an optional older server (PostgreSQL 9.6, port 55496) for the
-provider's version-gated catalogue code (see it_areas.OLD_SERVER_ENGINES): it is not in the default
-run; --changed selects it only when those provider files change.
+The `postgres96` and `mariadb` engines are optional extra servers (PostgreSQL 9.6, port 55496;
+MariaDB 11, port 53307) for their provider's server-specific code (see
+it_areas.EXTRA_SERVER_ENGINES): they are not in the default run; --changed selects one only when
+those provider files change.
 
 Environment:
   GOGOSQL_IT_CARGO   the cargo command (default "cargo"), e.g. "flock /tmp/c.lock cargo"
@@ -79,11 +80,11 @@ KEEP = os.environ.get("GOGOSQL_IT_KEEP") == "1"
 CARGO = shlex.split(os.environ.get("GOGOSQL_IT_CARGO", "cargo"), posix=not IS_WINDOWS)
 ENGINE = os.environ.get("CONTAINER_ENGINE") or ("podman" if shutil.which("podman") else "docker")
 DEVNULL = subprocess.DEVNULL
-# Engines run when none is named: odbc needs a Linux host (see above); old-server engines only when
-# named or selected by --changed.
+# Engines run when none is named: odbc needs a Linux host (see above); extra-server engines only
+# when named or selected by --changed.
 DEFAULT_ENGINES = [e for e in it_areas.ENGINES if e != "odbc" or IS_LINUX]
 # Engines --changed may select.
-CHANGED_ENGINES = DEFAULT_ENGINES + list(it_areas.OLD_SERVER_ENGINES)
+CHANGED_ENGINES = DEFAULT_ENGINES + list(it_areas.EXTRA_SERVER_ENGINES)
 
 tls_dir: Optional[Path] = None
 
@@ -190,6 +191,10 @@ def start(engine: str) -> bool:
         return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "53306:3306",
                     "-e", f"MYSQL_ROOT_PASSWORD={PASSWORD}", "-e", "MYSQL_DATABASE=it",
                     "docker.io/library/mysql:8"])
+    if engine == "mariadb":
+        return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "53307:3306",
+                    "-e", f"MARIADB_ROOT_PASSWORD={PASSWORD}", "-e", "MARIADB_DATABASE=it",
+                    "docker.io/library/mariadb:11"])
     if engine == "oracle":
         return run([ENGINE, "run", "-d", "--rm", "--name", name, "-p", "51521:1521",
                     "-e", f"ORACLE_PASSWORD={PASSWORD}", "-e", "APP_USER=it",
@@ -208,6 +213,9 @@ def ready(engine: str) -> bool:
                     "localhost", "-U", "sa", "-P", MSSQL_PASSWORD, "-Q", "SELECT 1"])
     if engine == "mysql":
         return run([ENGINE, "exec", name, "mysql", "-uroot", f"-p{PASSWORD}", "-h127.0.0.1",
+                    "-e", "SELECT 1", "it"])
+    if engine == "mariadb":
+        return run([ENGINE, "exec", name, "mariadb", "-uroot", f"-p{PASSWORD}", "-h127.0.0.1",
                     "-e", "SELECT 1", "it"])
     if engine == "oracle":
         try:

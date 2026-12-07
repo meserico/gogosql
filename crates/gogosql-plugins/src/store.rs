@@ -40,6 +40,14 @@ pub struct Installed {
     pub path: PathBuf,
 }
 
+/// A module copied into the plugin folder, not yet in the store.
+#[derive(Debug, Clone)]
+pub struct PreparedInstall {
+    pub manifest: Manifest,
+    /// The installed copy.
+    pub target: PathBuf,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PluginStore {
     dir: PathBuf,
@@ -173,11 +181,18 @@ impl PluginStore {
     /// its permissions before it runs. Consents of an earlier version are kept only when the
     /// new version asks for no more than the old one did.
     pub fn install(&mut self, source: &Path) -> Result<Manifest, String> {
+        let prepared = Self::prepare_install(&self.dir, source)?;
+        self.register(prepared)
+    }
+
+    /// The file work of an install (read, validate, copy beside its manifest), done without
+    /// the store so it can run off the interface thread; [`Self::register`] finishes it.
+    pub fn prepare_install(dir: &Path, source: &Path) -> Result<PreparedInstall, String> {
         let wasm = std::fs::read(source).map_err(|e| e.to_string())?;
         let manifest = read_manifest(&wasm, Some(source))?;
         crate::host::validate(&wasm, &manifest)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        let target = self.dir.join(format!("{}.wasm", manifest.id));
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let target = dir.join(format!("{}.wasm", manifest.id));
         // The manifest is written beside the copy too, so a sidecar manifest survives.
         gogosql_persistence::write_atomic(&target, &wasm).map_err(|e| e.to_string())?;
         gogosql_persistence::write_atomic(
@@ -185,6 +200,12 @@ impl PluginStore {
             &serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
         )
         .map_err(|e| e.to_string())?;
+        Ok(PreparedInstall { manifest, target })
+    }
+
+    /// Adds a prepared module to the store (it starts disabled) and saves the store.
+    pub fn register(&mut self, prepared: PreparedInstall) -> Result<Manifest, String> {
+        let PreparedInstall { manifest, target } = prepared;
         let previous = self
             .plugins
             .iter()

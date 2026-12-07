@@ -58,6 +58,17 @@ fn configuration_error(message: impl Into<String>) -> GgsError {
     )
 }
 
+/// Refuses a value that would change the shape of the connect descriptor it is written into
+/// (a parenthesis, an equals sign or whitespace adds or breaks its elements).
+fn descriptor_value(what: &str, value: String) -> GgsResult<String> {
+    if value.contains(|c: char| matches!(c, '(' | ')' | '=') || c.is_whitespace()) {
+        return Err(configuration_error(format!(
+            "The {what} '{value}' cannot contain parentheses, '=' or spaces."
+        )));
+    }
+    Ok(value)
+}
+
 /// Seconds a connection attempt waits for the server before giving up.
 const CONNECT_TIMEOUT_SECONDS: u32 = 15;
 
@@ -68,20 +79,26 @@ impl Endpoint {
             .trim()
             .to_string();
         let connect_string = if tns.is_empty() {
-            let host = descriptor
-                .parameter(HOST_PARAMETER, "localhost")
-                .trim()
-                .to_string();
+            let host = descriptor_value(
+                "host",
+                descriptor
+                    .parameter(HOST_PARAMETER, "localhost")
+                    .trim()
+                    .to_string(),
+            )?;
             let port = descriptor
                 .parameter(PORT_PARAMETER, "1521")
                 .trim()
                 .to_string();
             port.parse::<u16>()
                 .map_err(|_| configuration_error(format!("'{port}' is not a port number.")))?;
-            let service = descriptor
-                .parameter(SERVICE_NAME_PARAMETER, "")
-                .trim()
-                .to_string();
+            let service = descriptor_value(
+                "service name or SID",
+                descriptor
+                    .parameter(SERVICE_NAME_PARAMETER, "")
+                    .trim()
+                    .to_string(),
+            )?;
             // The full descriptor (no tnsnames.ora needed on the client) carries a connect
             // timeout, so an unreachable host fails in seconds rather than after the system's
             // TCP timeout; Easy Connect takes one only from 19c clients on.
@@ -389,6 +406,24 @@ mod tests {
         .unwrap();
         assert_eq!(tns.connect_string, "PROD");
         assert!(Endpoint::from_descriptor(&descriptor(&[(PORT_PARAMETER, "abc")])).is_err());
+        // A host or service that would add elements to the descriptor is refused.
+        for (key, value) in [
+            (HOST_PARAMETER, "db)(PORT=1"),
+            (HOST_PARAMETER, "db host"),
+            (SERVICE_NAME_PARAMETER, "ORCL)(SERVER=DEDICATED"),
+            (SERVICE_NAME_PARAMETER, "a=b"),
+        ] {
+            let error = Endpoint::from_descriptor(&descriptor(&[(key, value)]))
+                .err()
+                .unwrap_or_else(|| panic!("{key}={value} was accepted"));
+            match error {
+                GgsError::Detailed(detail) => {
+                    assert_eq!(detail.code.as_deref(), Some("GGS-ORA-0005"))
+                }
+                other => panic!("{other}"),
+            }
+        }
+        assert!(Endpoint::from_descriptor(&descriptor(&[(HOST_PARAMETER, "[::1]")])).is_ok());
     }
 
     #[test]

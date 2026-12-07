@@ -7,7 +7,7 @@ use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::{TokenKind, tokenize};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ForeignKeyAction, ForeignKeyDefinition, IndexColumn,
-    IndexDefinition, TableConstraintDefinition, TableDefinition,
+    IndexDefinition, SplitterOptions, TableConstraintDefinition, TableDefinition,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -476,29 +476,27 @@ fn read_create_index(tokens: &[Tok], tables: &mut [TableDefinition]) -> bool {
 
 /// Reads every CREATE TABLE and CREATE INDEX of `script`.
 pub fn read(script: &str) -> ReadDdl {
-    let tokens: Vec<Tok> = tokenize(script, None)
-        .into_iter()
-        .filter(|t| t.is_significant())
-        .map(|t| Tok {
-            text: t.text.to_string(),
-            kind: t.kind,
+    // The shared splitter cuts the script: `;`, and SQL Server's `GO` only alone on its line,
+    // so a table called `go` stays inside its statement.
+    let options = SplitterOptions {
+        supports_bracket_identifiers: true,
+        supports_backtick_identifiers: true,
+        batch_separator_word: Some("GO"),
+        ..SplitterOptions::ansi()
+    };
+    let statements: Vec<Vec<Tok>> = crate::splitter::split(script, &options)
+        .iter()
+        .map(|statement| {
+            tokenize(&statement.text, Some(&options))
+                .into_iter()
+                .filter(|t| t.is_significant())
+                .map(|t| Tok {
+                    text: t.text.to_string(),
+                    kind: t.kind,
+                })
+                .collect()
         })
         .collect();
-    let mut statements: Vec<Vec<Tok>> = vec![Vec::new()];
-    let mut depth = 0i32;
-    for t in tokens {
-        if t.punct("(") {
-            depth += 1;
-        } else if t.punct(")") {
-            depth -= 1;
-        }
-        // `;` ends a statement, and so does SQL Server's batch separator on its own.
-        if depth == 0 && (t.punct(";") || t.is("GO")) {
-            statements.push(Vec::new());
-        } else {
-            statements.last_mut().expect("never empty").push(t);
-        }
-    }
     let mut out = ReadDdl::default();
     for statement in statements.into_iter().filter(|s| !s.is_empty()) {
         let is_create = statement[0].is("CREATE");

@@ -12,6 +12,8 @@ use std::sync::Arc;
 struct Host {
     settings: McpSettings,
     sessions: Vec<Arc<Session>>,
+    /// Answers every approval with "no".
+    refuse: bool,
 }
 
 impl McpHost for Host {
@@ -29,7 +31,7 @@ impl McpHost for Host {
             .ok_or_else(|| format!("no {key}"))
     }
     fn approve(&self, _connection: &str, _sql: &str) -> bool {
-        true
+        !self.refuse
     }
     fn record(&self, _peer: &str, _tool: &str, _detail: &str, _outcome: &str) {}
     fn instructions(&self) -> &'static str {
@@ -83,6 +85,7 @@ fn host(dir: &std::path::Path, mode: McpMode) -> Host {
     Host {
         settings,
         sessions: vec![a, b],
+        refuse: false,
     }
 }
 
@@ -334,4 +337,134 @@ fn run_query_refuses_huge_offsets() {
     )
     .unwrap_err();
     assert!(e.contains("offset"), "{e}");
+}
+
+/// A host with an allow-list and a library: the library tools return only allowed connections.
+struct LibraryHost {
+    settings: McpSettings,
+    /// What `list_connections` offers (the allowed connections).
+    offered: Vec<Json>,
+    library: crate::workspace::mcp_tools::Library,
+}
+
+impl McpHost for LibraryHost {
+    fn settings(&self) -> McpSettings {
+        self.settings.clone()
+    }
+    fn connections(&self) -> Vec<Json> {
+        self.offered.clone()
+    }
+    fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+        Err(format!("no {key}"))
+    }
+    fn approve(&self, _connection: &str, _sql: &str) -> bool {
+        false
+    }
+    fn record(&self, _peer: &str, _tool: &str, _detail: &str, _outcome: &str) {}
+    fn instructions(&self) -> &'static str {
+        ""
+    }
+    fn library(&self) -> Option<&crate::workspace::mcp_tools::Library> {
+        Some(&self.library)
+    }
+}
+
+#[test]
+fn library_tools_follow_the_allow_list() {
+    use gogosql_persistence::{QueryHistoryEntry, WorkSessionRecord, WorkSessions};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+    paths.ensure_created().unwrap();
+    let library = crate::workspace::mcp_tools::Library::open(&paths);
+    let (dev, prod) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    for (id, name, sql) in [
+        (dev, "Dev", "SELECT 1"),
+        (prod, "Prod", "UPDATE secret SET x = 1"),
+    ] {
+        library
+            .history
+            .add(QueryHistoryEntry {
+                id: uuid::Uuid::new_v4(),
+                executed_at: chrono::Utc::now(),
+                connection_id: id,
+                connection_name: name.into(),
+                sql: sql.into(),
+                duration_ms: 1,
+                row_count: None,
+                succeeded: true,
+                error: None,
+            })
+            .unwrap();
+    }
+    library
+        .work
+        .save(&WorkSessions {
+            sessions: vec![WorkSessionRecord {
+                id: uuid::Uuid::new_v4(),
+                name: "w".into(),
+                connection_ids: vec![dev, prod],
+                ..WorkSessionRecord::default()
+            }],
+            ..WorkSessions::default()
+        })
+        .unwrap();
+    let mut settings = McpSettings::default();
+    settings.set_mode(McpMode::ReadOnly);
+    settings.allowed_connections = vec!["dev".into()];
+    let host = LibraryHost {
+        settings,
+        library,
+        offered: vec![json!({"id": dev.to_string(), "name": "Dev"})],
+    };
+    let history = call_tool("query_history", &json!({}), "t", &host).unwrap();
+    let text = history.to_string();
+    assert!(text.contains("SELECT 1"));
+    assert!(!text.contains("secret"), "Prod history leaked: {text}");
+    let work = call_tool("work_sessions", &json!({}), "t", &host).unwrap();
+    let ids = &work[0]["connectionIds"];
+    assert_eq!(ids, &json!([dev.to_string()]));
+}
+
+#[test]
+fn export_query_refuses_unsafe_paths_and_asks_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = host(dir.path(), McpMode::Administrator);
+    let target = dir.path().join("out.csv");
+    for bad in ["relative.csv", "/tmp/../etc/x.csv"] {
+        let r = call_tool(
+            "export_query",
+            &json!({"connection": "a", "sql": "SELECT 1", "path": bad}),
+            "t",
+            &host,
+        );
+        assert!(r.is_err(), "{bad} was accepted");
+    }
+    let hidden = dir.path().join(".hidden.csv");
+    assert!(
+        call_tool(
+            "export_query",
+            &json!({"connection": "a", "sql": "SELECT 1", "path": hidden}),
+            "t",
+            &host,
+        )
+        .is_err()
+    );
+    host.refuse = true;
+    let refused = call_tool(
+        "export_query",
+        &json!({"connection": "a", "sql": "SELECT 1", "path": target}),
+        "t",
+        &host,
+    );
+    assert!(refused.is_err());
+    assert!(!target.exists(), "written without approval");
+    host.refuse = false;
+    call_tool(
+        "export_query",
+        &json!({"connection": "a", "sql": "SELECT 1", "path": target}),
+        "t",
+        &host,
+    )
+    .unwrap();
+    assert!(target.exists());
 }

@@ -30,6 +30,23 @@ pub struct SplitterOptions {
     pub supports_plsql_blocks: bool,
     /// MySQL client `DELIMITER x` directive.
     pub supports_delimiter_directive: bool,
+    /// `--` starts a comment only when a space or control character follows it (MySQL: `5--1`
+    /// is a subtraction).
+    pub dash_comment_needs_space: bool,
+    /// `/*! … */`, `/*!NNNNN … */` and `/*M! … */` are executable comments: their body is code
+    /// (MySQL, MariaDB).
+    pub supports_executable_comments: bool,
+    /// `"…"` is a string literal, honouring backslash escapes like `'…'` (MySQL without
+    /// `ANSI_QUOTES`).
+    pub double_quote_is_string: bool,
+    /// Oracle's alternative quoting: `q'[…]'`, `nq'{…}'`, `q'!…!'`.
+    pub supports_q_quotes: bool,
+    /// A session setting can switch backslash escapes on or off (MySQL `NO_BACKSLASH_ESCAPES`,
+    /// PostgreSQL `standard_conforming_strings`): fail-closed checks read the text both ways.
+    pub backslash_depends_on_session: bool,
+    /// A session setting can make `"` quote an identifier instead of a string (MySQL
+    /// `ANSI_QUOTES`): fail-closed checks read the text both ways.
+    pub double_quote_depends_on_session: bool,
 }
 
 impl SplitterOptions {

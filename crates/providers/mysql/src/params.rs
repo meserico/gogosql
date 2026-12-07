@@ -23,11 +23,7 @@ pub fn rewrite_named(sql: &str, names: &[String]) -> (String, Vec<usize>) {
     while i < bytes.len() {
         match bytes[i] {
             q @ (b'\'' | b'"' | b'`') => i = skip_quoted(bytes, i, q),
-            b'-' if bytes.get(i + 1) == Some(&b'-')
-                && bytes.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) =>
-            {
-                i = skip_line(bytes, i)
-            }
+            b'-' if starts_dash_comment(&bytes[i..]) => i = skip_line(bytes, i),
             b'#' => i = skip_line(bytes, i),
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i = sql[i + 2..]
@@ -236,11 +232,7 @@ pub fn is_single_statement(sql: &str) -> bool {
     while i < bytes.len() {
         match bytes[i] {
             q @ (b'\'' | b'"' | b'`') => i = skip_quoted(bytes, i, q),
-            b'-' if bytes.get(i + 1) == Some(&b'-')
-                && bytes.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) =>
-            {
-                i = skip_line(bytes, i)
-            }
+            b'-' if starts_dash_comment(&bytes[i..]) => i = skip_line(bytes, i),
             b'#' => i = skip_line(bytes, i),
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i = sql[i + 2..]
@@ -256,6 +248,13 @@ pub fn is_single_statement(sql: &str) -> bool {
         }
     }
     true
+}
+
+/// Whether `rest` starts a `-- ` line comment. MySQL needs whitespace (or the end of input)
+/// after the two dashes: `x--y` is an expression, not a comment. Shared by every lexer of the
+/// crate so they cannot drift apart.
+pub(crate) fn starts_dash_comment(rest: &[u8]) -> bool {
+    rest.starts_with(b"--") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace())
 }
 
 #[cfg(test)]

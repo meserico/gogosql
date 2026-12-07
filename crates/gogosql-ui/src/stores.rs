@@ -72,6 +72,22 @@ impl HistorySearch {
     }
 }
 
+/// The application secrets of the keychain, shareable with a background task.
+#[derive(Clone)]
+pub struct AppSecrets(Arc<dyn gogosql_persistence::SecretStore>);
+
+impl AppSecrets {
+    pub fn new(store: Arc<dyn gogosql_persistence::SecretStore>) -> Self {
+        Self(store)
+    }
+    pub fn read(&self, name: &str) -> GgsResult<Option<String>> {
+        self.0.get(&format!("app:{name}"))
+    }
+    pub fn write(&self, name: &str, value: &str) -> GgsResult<()> {
+        self.0.set(&format!("app:{name}"), value)
+    }
+}
+
 /// The application's stores.
 pub struct Stores {
     persistence: Persistence,
@@ -419,6 +435,12 @@ impl Stores {
             .get(&format!("app:{name}"))
             .ok()
             .flatten()
+    }
+
+    /// A handle on the keychain's application secrets for a background task: a failed read is
+    /// an error (`Err`), told apart from a secret that is not there (`Ok(None)`).
+    pub fn app_secrets(&self) -> AppSecrets {
+        AppSecrets(self.persistence.secrets.clone())
     }
 
     pub fn set_app_secret(&self, name: &str, value: &str) -> GgsResult<()> {

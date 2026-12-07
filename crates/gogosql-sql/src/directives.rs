@@ -308,17 +308,15 @@ pub fn outline(
         .collect()
 }
 
-/// "SELECT … FROM orders", "INSERT INTO orders", "CREATE TABLE t".
+/// "SELECT … FROM orders", "INSERT INTO orders", "CREATE TABLE t". Runs after every edit, so
+/// it compares the borrowed words in place and allocates only the label.
 fn summary(words: &[&str]) -> String {
-    let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
-    let first = upper.first().cloned().unwrap_or_default();
-    let after = |keyword: &str| {
-        upper
-            .iter()
-            .position(|w| w == keyword)
-            .and_then(|i| words.get(i + 1))
-            .map(|s| s.to_string())
+    let is = |i: usize, keyword: &str| {
+        words
+            .get(i)
+            .is_some_and(|w| w.eq_ignore_ascii_case(keyword))
     };
+    let position = |keyword: &str| words.iter().position(|w| w.eq_ignore_ascii_case(keyword));
     let object = |from: usize| -> String {
         let mut name = String::new();
         let mut i = from;
@@ -332,50 +330,46 @@ fn summary(words: &[&str]) -> String {
         }
         name
     };
-    match first.as_str() {
-        "SELECT" | "WITH" => match after("FROM") {
-            Some(_) => {
-                let i = upper.iter().position(|w| w == "FROM").unwrap_or(0) + 1;
-                format!("{first} … FROM {}", object(i))
-            }
-            None => first,
+    let Some(first) = words.first() else {
+        return String::new();
+    };
+    let lead = first.to_ascii_uppercase();
+    match lead.as_str() {
+        "SELECT" | "WITH" => match position("FROM") {
+            Some(i) => format!("{lead} … FROM {}", object(i + 1)),
+            None => lead,
         },
         "INSERT" => format!("INSERT INTO {}", object(2)),
         "UPDATE" => format!("UPDATE {}", object(1)),
-        "DELETE" => {
-            let i = upper
-                .iter()
-                .position(|w| w == "FROM")
-                .map(|i| i + 1)
-                .unwrap_or(1);
-            format!("DELETE FROM {}", object(i))
-        }
+        "DELETE" => format!(
+            "DELETE FROM {}",
+            object(position("FROM").map_or(1, |i| i + 1))
+        ),
         "CREATE" | "ALTER" | "DROP" => {
+            const MODIFIERS: &[&str] = &[
+                "OR",
+                "REPLACE",
+                "TEMP",
+                "TEMPORARY",
+                "UNIQUE",
+                "MATERIALIZED",
+                "IF",
+                "NOT",
+                "EXISTS",
+            ];
             let mut i = 1;
-            while upper.get(i).is_some_and(|w| {
-                matches!(
-                    w.as_str(),
-                    "OR" | "REPLACE"
-                        | "TEMP"
-                        | "TEMPORARY"
-                        | "UNIQUE"
-                        | "MATERIALIZED"
-                        | "IF"
-                        | "NOT"
-                        | "EXISTS"
-                )
-            }) {
+            while MODIFIERS.iter().any(|m| is(i, m)) {
                 i += 1;
             }
-            let kind = upper.get(i).cloned().unwrap_or_default();
-            i += 1;
-            while upper
+            let kind = words
                 .get(i)
-                .is_some_and(|w| matches!(w.as_str(), "IF" | "NOT" | "EXISTS"))
-            {
+                .map(|w| w.to_ascii_uppercase())
+                .unwrap_or_default();
+            i += 1;
+            while ["IF", "NOT", "EXISTS"].iter().any(|m| is(i, m)) {
                 i += 1;
             }
-            format!("{first} {kind} {}", object(i))
+            format!("{lead} {kind} {}", object(i))
         }
         _ => words.iter().take(3).copied().collect::<Vec<_>>().join(" "),
     }

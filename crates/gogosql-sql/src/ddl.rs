@@ -440,6 +440,32 @@ pub trait DdlGenerator: Send + Sync {
     }
 }
 
+/// Whether the column's comment differs (blank and missing are the same, edges trimmed).
+fn comment_changed(before: &ColumnDefinition, after: &ColumnDefinition) -> bool {
+    fn norm(c: Option<&str>) -> Option<&str> {
+        c.map(str::trim).filter(|c| !c.is_empty())
+    }
+    norm(before.comment.as_deref()) != norm(after.comment.as_deref())
+}
+
+/// Whether the engine writes a column's comment inside the column clause (so restating the
+/// column is how its comment changes) rather than in statements of its own: its comment hook
+/// writes nothing and reports nothing for a commented column.
+fn comments_in_column_clause<G: DdlGenerator + ?Sized>(
+    g: &G,
+    dialect: &dyn Dialect,
+    table: &TableDefinition,
+    column: &ColumnDefinition,
+) -> bool {
+    let mut probe = table.clone();
+    let mut commented = column.clone();
+    commented.comment = Some("probe".into());
+    probe.columns = vec![commented];
+    let (mut statements, mut limitations) = (Vec::new(), Vec::new());
+    g.append_comments(dialect, &mut statements, &mut limitations, &probe);
+    statements.is_empty() && limitations.is_empty()
+}
+
 pub const DEFAULT_COLUMN_TYPES: &[&str] = &[
     "VARCHAR(255)",
     "VARCHAR(4000)",
@@ -559,10 +585,8 @@ pub fn constraints_differ(original: &TableDefinition, modified: &TableDefinition
     matched != original.constraints.len()
 }
 
-/// Whether `sql` names `name` as a whole identifier (case ignored, any quoting).
+/// Whether `sql` names `name` as a whole identifier (any quoting). Both are already lower case.
 fn mentions_identifier(sql: &str, name: &str) -> bool {
-    let sql = sql.to_lowercase();
-    let name = name.to_lowercase();
     if name.is_empty() {
         return false;
     }
@@ -581,14 +605,16 @@ pub fn dependent_views(
     table: &str,
     views: &[(String, String)],
 ) -> Vec<gogosql_abstractions::DependentView> {
-    let mut names = vec![table.to_string()];
+    // Lower-cased once, not for every (view, name) pair on every pass.
+    let lowered: Vec<String> = views.iter().map(|(_, sql)| sql.to_lowercase()).collect();
+    let mut names = vec![table.to_lowercase()];
     let mut taken = vec![false; views.len()];
     loop {
         let mut grew = false;
-        for (i, (name, sql)) in views.iter().enumerate() {
-            if !taken[i] && names.iter().any(|n| mentions_identifier(sql, n)) {
+        for (i, (name, _)) in views.iter().enumerate() {
+            if !taken[i] && names.iter().any(|n| mentions_identifier(&lowered[i], n)) {
                 taken[i] = true;
-                names.push(name.clone());
+                names.push(name.to_lowercase());
                 grew = true;
             }
         }
@@ -997,20 +1023,18 @@ pub mod ansi {
                         column,
                     );
                 }
-            } else if (!is_blank(column.comment.as_deref()) || !is_blank(before.comment.as_deref()))
-                && before.comment.as_deref().map(str::trim)
-                    != column.comment.as_deref().map(str::trim)
-            {
-                {
-                    // A changed comment: the engine's own comment statements where it has them;
-                    // an engine that writes comments inside the column clause gets the column
-                    // restated instead. Either way the change is never dropped silently.
-                    let mut only = modified.clone();
-                    only.columns = vec![column.clone()];
-                    let (statements_before, limitations_before) =
-                        (statements.len(), limitations.len());
-                    if is_blank(column.comment.as_deref()) {
-                        g.append_comment_removal(
+            }
+
+            // A changed comment is decided on its own, whatever else changed: the engine's own
+            // comment statements where it has them; an engine that writes comments inside the
+            // column clause gets the column restated (once: a restatement made above for another
+            // change already carries the new comment). Never dropped silently.
+            if comment_changed(before, column) {
+                let restated = statements.len() > restated_from;
+                let inline = comments_in_column_clause(g, dialect, modified, column);
+                if inline {
+                    if !restated {
+                        g.append_alter_column(
                             dialect,
                             &mut statements,
                             &mut limitations,
@@ -1018,21 +1042,20 @@ pub mod ansi {
                             before,
                             column,
                         );
-                    } else {
-                        g.append_comments(dialect, &mut statements, &mut limitations, &only);
-                        if statements.len() == statements_before
-                            && limitations.len() == limitations_before
-                        {
-                            g.append_alter_column(
-                                dialect,
-                                &mut statements,
-                                &mut limitations,
-                                modified,
-                                before,
-                                column,
-                            );
-                        }
                     }
+                } else if is_blank(column.comment.as_deref()) {
+                    g.append_comment_removal(
+                        dialect,
+                        &mut statements,
+                        &mut limitations,
+                        modified,
+                        before,
+                        column,
+                    );
+                } else {
+                    let mut only = modified.clone();
+                    only.columns = vec![column.clone()];
+                    g.append_comments(dialect, &mut statements, &mut limitations, &only);
                 }
             }
 
@@ -2061,6 +2084,54 @@ mod tests {
         let script =
             generator().generate_alter(&dialect(), &table(vec![before]), &table(vec![after]));
         assert!(keys(&script).contains(&"Ddl_IdentityChangeUnsupported"));
+    }
+
+    #[test]
+    fn a_comment_changed_with_the_type_is_still_written() {
+        let mut before = column("a", "TEXT");
+        before.comment = Some("x".into());
+        let mut after = column("a", "VARCHAR(10)");
+        after.comment = Some("y".into());
+
+        // An engine without comment statements reports it.
+        let script = generator().generate_alter(
+            &dialect(),
+            &table(vec![before.clone()]),
+            &table(vec![after.clone()]),
+        );
+        assert!(keys(&script).contains(&"Ddl_CommentUnsupported"));
+
+        // An engine with COMMENT ON gets both the type change and the comment.
+        struct CommentOn;
+        impl DdlGenerator for CommentOn {
+            fn column_types(&self) -> &[&'static str] {
+                &["TEXT"]
+            }
+            fn append_comments(
+                &self,
+                dialect: &dyn Dialect,
+                statements: &mut Vec<String>,
+                _limitations: &mut Vec<DdlLimitation>,
+                table: &TableDefinition,
+            ) {
+                ansi::append_comment_on_column_statements(self, dialect, statements, table);
+            }
+        }
+        let script =
+            CommentOn.generate_alter(&dialect(), &table(vec![before]), &table(vec![after]));
+        assert!(
+            script.statements.iter().any(|s| s.contains("VARCHAR(10)")),
+            "{:?}",
+            script.statements
+        );
+        assert!(
+            script
+                .statements
+                .iter()
+                .any(|s| s.starts_with("COMMENT ON COLUMN") && s.contains("'y'")),
+            "{:?}",
+            script.statements
+        );
     }
 
     #[test]

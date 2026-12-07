@@ -147,7 +147,12 @@ impl MySqlProvider {
             // Never swap the TCP connection for a local socket behind the user's back: the form
             // names a host and a port, and TLS is negotiated on that.
             .prefer_socket(false)
-            .tcp_connect_timeout(Some(Duration::from_secs(15)))
+            .tcp_connect_timeout(Some(HANDSHAKE_TIMEOUT))
+            // Bounds the handshake too: a port that accepts TCP and never greets (an HTTPS
+            // port, a tunnel whose far end is down) would otherwise hang the attempt forever.
+            // `connect_live` lifts both once the connection is up.
+            .read_timeout(Some(HANDSHAKE_TIMEOUT))
+            .write_timeout(Some(HANDSHAKE_TIMEOUT))
             .connect_attrs(Some(attributes))
             .ssl_opts(ssl)
             // Affected rows count the rows a statement matched, not only those it changed, as
@@ -160,7 +165,7 @@ impl MySqlProvider {
     fn open(descriptor: &ConnectionDescriptor) -> GgsResult<(Conn, Opts)> {
         let mode = SslMode::parse(&descriptor.parameter(SSL_MODE_PARAMETER, "Preferred"));
         let opts = Self::build_opts(descriptor, with_tls_files(mode.ssl_opts(), descriptor));
-        match Conn::new(opts.clone()) {
+        match connect_live(opts.clone()) {
             Ok(conn) => Ok((conn, opts)),
             // Preferred means "encrypt when the server can": a server without TLS is still
             // reached, in the clear, as MySqlConnector did.
@@ -168,12 +173,23 @@ impl MySqlProvider {
                 if mode == SslMode::Preferred =>
             {
                 let plain = Self::build_opts(descriptor, None);
-                let conn = Conn::new(plain.clone()).map_err(map_error)?;
+                let conn = connect_live(plain.clone()).map_err(map_error)?;
                 Ok((conn, plain))
             }
             Err(error) => Err(map_error(error)),
         }
     }
+}
+
+/// How long reaching the server and its handshake may take.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Opens a session whose handshake is bounded by the options' timeouts, then lifts them: queries
+/// are bounded only by the command timeout (a server-side kill), never by the socket.
+pub(crate) fn connect_live(opts: Opts) -> mysql::Result<Conn> {
+    let mut conn = Conn::new(opts)?;
+    conn.set_timeouts(None, None)?;
+    Ok(conn)
 }
 
 /// Whether a server banner or product name is MariaDB's.

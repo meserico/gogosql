@@ -13,6 +13,7 @@ use gogosql_abstractions::{
 };
 use gogosql_data::Session;
 use gogosql_sql::Dialect;
+use gogosql_sql::tokenizer::{TokenKind, tokenize_checked};
 use std::sync::Arc;
 
 /// The rules in force for a connection.
@@ -20,111 +21,51 @@ pub fn rules(state: &AppState, descriptor: &ConnectionDescriptor) -> SafetyRules
     state.settings.ext.environments.effective(descriptor)
 }
 
-/// The text with comments, quoted literals and quoted names blanked, upper-cased: enough to
-/// look for words. The dialect says whether `[name]` is a quoted name and whether a backslash
-/// escapes the next character inside a literal.
-fn words_only(sql: &str, options: &SplitterOptions) -> String {
-    let mut out = String::with_capacity(sql.len());
-    let mut chars = sql.chars().peekable();
-    let mut previous = ' ';
-    while let Some(c) = chars.next() {
-        let quote = match c {
-            '\'' | '"' => Some(c),
-            '`' if options.supports_backtick_identifiers => Some(c),
-            '[' if options.supports_bracket_identifiers => Some(']'),
-            _ => None,
-        };
-        if let Some(close) = quote {
-            // Backslashes escape in every literal of the dialect, or only in `E'…'`.
-            let backslash = c == '\''
-                && (options.supports_backslash_escapes
-                    || (options.supports_escape_string_prefix
-                        && previous.eq_ignore_ascii_case(&'e')));
-            while let Some(d) = chars.next() {
-                if backslash && d == '\\' {
-                    chars.next();
-                } else if d == close {
-                    // A doubled quote is an escaped quote, not the end.
-                    if close != ']' && chars.peek() == Some(&close) {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
-            out.push(' ');
-            previous = ' ';
-            continue;
-        }
-        previous = c;
-        match c {
-            '-' if chars.peek() == Some(&'-') => {
-                for d in chars.by_ref() {
-                    if d == '\n' {
-                        break;
-                    }
-                }
-                out.push(' ');
-            }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                let mut last = ' ';
-                for d in chars.by_ref() {
-                    if last == '*' && d == '/' {
-                        break;
-                    }
-                    last = d;
-                }
-                out.push(' ');
-            }
-            _ => out.push(c.to_ascii_uppercase()),
-        }
-    }
-    out
-}
-
-/// The words of a text outside any parentheses, in order.
-fn top_level_words(text: &str) -> Vec<&str> {
+/// The upper-cased words of a statement outside any parentheses, in order. The dialect's own
+/// tokenizer (the one owner of SQL lexing) drops comments, literals and quoted names, so a
+/// `WHERE` inside any of them (`#` comments, dollar quotes, nested comments included) never counts.
+/// Also says whether every comment, string and quote was closed under that reading.
+fn top_level_words(sql: &str, options: &SplitterOptions) -> (Vec<String>, bool) {
     let mut words = Vec::new();
     let mut depth = 0usize;
-    let mut start = None;
-    for (i, c) in text.char_indices() {
-        let word_char = c.is_alphanumeric() || c == '_';
-        if word_char {
-            if start.is_none() && depth == 0 {
-                start = Some(i);
-            }
-            continue;
-        }
-        if let Some(s) = start.take() {
-            words.push(&text[s..i]);
-        }
-        match c {
-            '(' => depth += 1,
-            ')' => depth = depth.saturating_sub(1),
+    let (tokens, complete) = tokenize_checked(sql, Some(options));
+    for token in tokens {
+        match token.kind {
+            TokenKind::Word if depth == 0 => words.push(token.text.to_ascii_uppercase()),
+            TokenKind::Punctuation => match token.text {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            },
             _ => {}
         }
     }
-    if let Some(s) = start {
-        words.push(&text[s..]);
-    }
-    words
+    (words, complete)
 }
 
 /// Whether a statement is an UPDATE or DELETE that touches every row (no WHERE of its own).
 /// Behind a CTE list (`WITH x AS (...) DELETE ...`) the main verb is the first statement verb
 /// outside the CTE bodies, and only a WHERE outside parentheses counts: a WHERE inside a CTE
 /// or a sub-query does not bound the write, and `FOR UPDATE` on a read is not a write.
+///
+/// Fail-closed: the statement is flagged when any reading the server could make of it
+/// ([`gogosql_sql::lexer::readings`]: session-dependent backslashes and `"` quotes) is an
+/// unbounded write, or when a reading leaves something open.
 pub fn is_unbounded_write(sql: &str, options: &SplitterOptions) -> bool {
-    let text = words_only(sql, options);
-    let words = top_level_words(&text);
+    gogosql_sql::lexer::readings(options)
+        .iter()
+        .any(|reading| unbounded_in(sql, reading))
+}
+
+fn unbounded_in(sql: &str, options: &SplitterOptions) -> bool {
+    let (words, complete) = top_level_words(sql, options);
     let Some(first) = words.first() else {
         return false;
     };
-    let verb_at = if *first == "WITH" {
+    let verb_at = if first == "WITH" {
         words.iter().position(|w| {
             matches!(
-                *w,
+                w.as_str(),
                 "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "VALUES"
             )
         })
@@ -134,12 +75,14 @@ pub fn is_unbounded_write(sql: &str, options: &SplitterOptions) -> bool {
     let Some(verb_at) = verb_at else {
         return false;
     };
-    if !matches!(words[verb_at], "UPDATE" | "DELETE") {
+    if !matches!(words[verb_at].as_str(), "UPDATE" | "DELETE") {
         return false;
     }
-    !words[verb_at..]
-        .iter()
-        .any(|w| *w == "WHERE" || *w == "CURRENT")
+    // A write whose text leaves something open is flagged: its WHERE may be read otherwise.
+    !complete
+        || !words[verb_at..]
+            .iter()
+            .any(|w| w == "WHERE" || w == "CURRENT")
 }
 
 /// The one-based lines of the unbounded writes of a script, for the warning while typing.
@@ -438,5 +381,35 @@ mod tests {
         ));
         // A doubled quote stays inside the literal.
         assert!(u("UPDATE t SET a = 'it''s where'"));
+        // A literal left open hides whatever follows: flagged.
+        assert!(u("UPDATE t SET a = 'x WHERE id = 1"));
+        assert!(!u("SELECT 'open"));
+        // `#` comments, dollar quotes and nested comments hide their WHERE where the dialect has them.
+        let mysql = SplitterOptions {
+            supports_hash_line_comments: true,
+            supports_backtick_identifiers: true,
+            ..SplitterOptions::ansi()
+        };
+        assert!(is_unbounded_write(
+            "DELETE FROM orders # WHERE id = 5",
+            &mysql
+        ));
+        let postgres = SplitterOptions {
+            supports_dollar_quoting: true,
+            supports_nested_block_comments: true,
+            ..SplitterOptions::ansi()
+        };
+        assert!(is_unbounded_write(
+            "UPDATE docs SET body = $$see where$$",
+            &postgres
+        ));
+        assert!(is_unbounded_write(
+            "UPDATE t SET a = 1 /* x /* y */ WHERE id = 1 */",
+            &postgres
+        ));
+        assert!(!is_unbounded_write(
+            "UPDATE docs SET body = $$x$$ WHERE id = 1",
+            &postgres
+        ));
     }
 }

@@ -55,7 +55,7 @@ pub trait Dialect: Send + Sync {
     /// the engine (or connection) has no portable OFFSET form: the caller writes no limit, caps
     /// the read with `max_rows` and skips the earlier pages' rows itself.
     fn page_row_limit(&self) -> Option<RowLimitPlacement> {
-        Some(self.row_limit_placement())
+        Some(self.row_limit_placement()).filter(|p| p.can_page())
     }
 
     /// What terminates a statement in a script; empty where a plain query rejects a semicolon.
@@ -169,33 +169,14 @@ pub trait Dialect: Send + Sync {
 
     /// Replaces a routine whose name is unchanged.
     fn write_routine_replace_in_place(&self, _routine: &RoutineDefinition, body: &str) -> String {
-        // Read as words, so any spacing, comments or line breaks between them count the same.
-        let head: Vec<_> = crate::tokenizer::tokenize(body, None)
-            .into_iter()
-            .filter(crate::tokenizer::Token::is_significant)
-            .take(3)
-            .collect();
-        let is = |k: usize, w: &str| {
-            head.get(k).is_some_and(|t| {
-                t.kind == crate::tokenizer::TokenKind::Word && t.text.eq_ignore_ascii_case(w)
-            })
-        };
-        if !is(0, "CREATE") {
-            return body.to_string();
+        match routine_opening(body) {
+            // T-SQL's CREATE OR ALTER is this engine's CREATE OR REPLACE, not a word to keep
+            // after it.
+            Some((RoutineOpening::Create | RoutineOpening::CreateOrAlter, start, end)) => {
+                format!("{}CREATE OR REPLACE{}", &body[..start], &body[end..])
+            }
+            _ => body.to_string(),
         }
-        if is(1, "OR") && is(2, "REPLACE") {
-            return body.to_string();
-        }
-        // T-SQL's CREATE OR ALTER is this engine's CREATE OR REPLACE, not a word to keep after it.
-        let replaced = if is(1, "OR") && is(2, "ALTER") {
-            &head[2]
-        } else {
-            &head[0]
-        };
-        format!(
-            "CREATE OR REPLACE{}",
-            &body[replaced.start + replaced.text.len()..]
-        )
     }
 
     /// Creates the routine under its new name, then drops the old one.
@@ -450,14 +431,21 @@ pub fn ansi_cast_to_text(expr: &str) -> String {
     format!("CAST({expr} AS VARCHAR(4000))")
 }
 
+/// Writes the part of a row limit that goes right after `SELECT ` (`TOP (n)`). With
+/// [`append_trailing_limit`], the one place a row limit is spelled.
 pub fn append_leading_limit(sql: &mut String, placement: RowLimitPlacement, row_count: u32) {
     if placement == RowLimitPlacement::LeadingTop {
         sql.push_str(&format!("TOP ({row_count}) "));
     }
 }
 
+/// Finishes the row limit of a whole query (`sql` holds all of it, without its terminator):
+/// appends `LIMIT n` or `FETCH FIRST`, or wraps the query in a ROWNUM filter.
 pub fn append_trailing_limit(sql: &mut String, placement: RowLimitPlacement, row_count: u32) {
     match placement {
+        RowLimitPlacement::WrappingRownum => {
+            *sql = format!("SELECT *\nFROM (\n{sql}\n)\nWHERE ROWNUM <= {row_count}");
+        }
         RowLimitPlacement::TrailingLimit => sql.push_str(&format!("\nLIMIT {row_count}")),
         RowLimitPlacement::TrailingFetchFirst => {
             sql.push_str(&format!("\nFETCH FIRST {row_count} ROWS ONLY"))
@@ -466,15 +454,55 @@ pub fn append_trailing_limit(sql: &mut String, placement: RowLimitPlacement, row
     }
 }
 
-/// `CREATE OR REPLACE`, `CREATE OR ALTER` and `ALTER` become plain `CREATE`.
-pub fn as_plain_create(body: &str) -> String {
-    let trimmed = body.trim_start();
-    for prefix in ["CREATE OR REPLACE", "CREATE OR ALTER", "ALTER"] {
-        if starts_with_ci(trimmed, prefix) {
-            return format!("CREATE{}", &trimmed[prefix.len()..]);
-        }
+/// How a routine's text opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoutineOpening {
+    Create,
+    CreateOrReplace,
+    CreateOrAlter,
+    Alter,
+}
+
+/// The opening words of a routine's text, read as tokens so any spacing, comments or line
+/// breaks between them count the same: the opening, and the byte range the words cover. The one
+/// reader for the in-place replace and the rename.
+fn routine_opening(body: &str) -> Option<(RoutineOpening, usize, usize)> {
+    use crate::tokenizer::{Token, TokenKind, tokenize};
+    let head: Vec<Token> = tokenize(body, None)
+        .into_iter()
+        .filter(Token::is_significant)
+        .take(3)
+        .collect();
+    let is = |k: usize, w: &str| {
+        head.get(k)
+            .is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case(w))
+    };
+    let end = |k: usize| head[k].start + head[k].text.len();
+    let start = head.first()?.start;
+    if is(0, "ALTER") {
+        return Some((RoutineOpening::Alter, start, end(0)));
     }
-    trimmed.to_string()
+    if !is(0, "CREATE") {
+        return None;
+    }
+    Some(if is(1, "OR") && is(2, "REPLACE") {
+        (RoutineOpening::CreateOrReplace, start, end(2))
+    } else if is(1, "OR") && is(2, "ALTER") {
+        (RoutineOpening::CreateOrAlter, start, end(2))
+    } else {
+        (RoutineOpening::Create, start, end(0))
+    })
+}
+
+/// `CREATE OR REPLACE`, `CREATE OR ALTER` and `ALTER` become plain `CREATE`, whatever spacing or
+/// comments stand between or before the words.
+pub fn as_plain_create(body: &str) -> String {
+    match routine_opening(body) {
+        Some((RoutineOpening::Create, ..)) | None => body.trim_start().to_string(),
+        Some((_, start, end)) => format!("{}CREATE{}", &body[..start], &body[end..])
+            .trim_start()
+            .to_string(),
+    }
 }
 
 /// `yyyy-MM-dd<sep>hh:mm:ss[.fffffff]` with the fraction's trailing zeros trimmed.
@@ -572,6 +600,12 @@ mod tests {
         assert_eq!(
             oracle,
             "SELECT *\nFROM \"HR\".\"EMPLOYEES\"\nFETCH FIRST 50 ROWS ONLY"
+        );
+        let mut wrapped = String::from("SELECT a FROM t ORDER BY a");
+        append_trailing_limit(&mut wrapped, RowLimitPlacement::WrappingRownum, 3);
+        assert_eq!(
+            wrapped,
+            "SELECT *\nFROM (\nSELECT a FROM t ORDER BY a\n)\nWHERE ROWNUM <= 3"
         );
     }
 
@@ -715,6 +749,14 @@ mod tests {
         assert_eq!(as_plain_create("CREATE OR ALTER PROC p"), "CREATE PROC p");
         assert_eq!(as_plain_create("ALTER PROCEDURE p"), "CREATE PROCEDURE p");
         assert_eq!(as_plain_create("CREATE VIEW v"), "CREATE VIEW v");
+        assert_eq!(
+            as_plain_create("-- note\nALTER  PROCEDURE q AS"),
+            "-- note\nCREATE  PROCEDURE q AS"
+        );
+        assert_eq!(
+            as_plain_create("CREATE  OR\n ALTER /* x */ PROC q"),
+            "CREATE /* x */ PROC q"
+        );
     }
 
     #[test]

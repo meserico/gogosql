@@ -10,13 +10,17 @@ use gogosql_abstractions::{ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult
 use gogosql_data::plan::render_as_text;
 use gogosql_data::{DriverConnection, PlanLimits, PlanReader};
 use gogosql_sql::Dialect;
+use serde_json::Value as Json;
+
+use crate::dialect::is_mariadb_dialect;
 
 #[derive(Default)]
 pub struct MySqlPlanReader;
 
 impl PlanReader for MySqlPlanReader {
     /// EXPLAIN ANALYZE (MySQL 8.0.18+) runs the statement and writes the tree with what really
-    /// happened on every line.
+    /// happened on every line. MariaDB has its own statement for it, `ANALYZE FORMAT=JSON`,
+    /// whose document is read into nodes.
     fn explain_with(
         &self,
         conn: &mut dyn DriverConnection,
@@ -31,6 +35,15 @@ impl PlanReader for MySqlPlanReader {
         let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
         if statement.trim().is_empty() {
             return Err(GgsError::other("There is no statement to explain."));
+        }
+        if is_mariadb_dialect(dialect) {
+            let (_, rows) = limits.query(conn, &format!("ANALYZE FORMAT=JSON {statement}"))?;
+            let document = rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|value| value.to_invariant_string())
+                .unwrap_or_default();
+            return Ok(build_mariadb_analyze_plan(&document));
         }
         let (columns, rows) = limits.query(conn, &format!("EXPLAIN ANALYZE {statement}"))?;
         let names: Vec<String> = columns.into_iter().map(|c| c.name).collect();
@@ -77,6 +90,78 @@ impl PlanReader for MySqlPlanReader {
             ..Default::default()
         })
     }
+}
+
+/// Reads MariaDB's `ANALYZE FORMAT=JSON` document into nodes. Every object the document nests
+/// (`query_block`, `table`, `filesort`, the members of `nested_loop`…) is an operator; its
+/// scalar members are its properties, with `rows` the estimate and `r_rows`, `r_loops` and the
+/// `r_*_time_ms` figures what really happened. A document that does not parse stays text.
+pub fn build_mariadb_analyze_plan(document: &str) -> ExecutionPlan {
+    let mut plan = ExecutionPlan {
+        text: document.to_string(),
+        roots: Vec::new(),
+        is_estimated: false,
+        native: Some(document.to_string()),
+        ..Default::default()
+    };
+    if let Ok(Json::Object(root)) = serde_json::from_str::<Json>(document) {
+        plan.roots = root
+            .iter()
+            .filter_map(|(key, value)| mariadb_node(key, value))
+            .collect();
+        plan.execution_ms = plan.roots.first().and_then(|r| r.total_time_ms());
+    }
+    plan
+}
+
+/// One operator of MariaDB's analyzed plan, or `None` for a scalar member.
+fn mariadb_node(key: &str, value: &Json) -> Option<ExecutionPlanNode> {
+    let object = value.as_object()?;
+    let mut node = ExecutionPlanNode {
+        operation: key.to_string(),
+        ..Default::default()
+    };
+    let number = |name: &str| object.get(name).and_then(Json::as_f64);
+    if let Some(table) = object.get("table_name").and_then(Json::as_str) {
+        node.operation = format!("{key} {table}");
+    }
+    node.detail = object
+        .get("attached_condition")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    node.estimated_rows = number("rows");
+    node.estimated_cost = number("cost");
+    node.actual_rows = number("r_rows");
+    node.loops = number("r_loops");
+    let total = number("r_total_time_ms").or_else(|| {
+        let table = number("r_table_time_ms");
+        let other = number("r_other_time_ms");
+        (table.is_some() || other.is_some()).then(|| table.unwrap_or(0.0) + other.unwrap_or(0.0))
+    });
+    // The document gives the total over every loop; the node keeps the time of one.
+    node.actual_time_ms = total.map(|t| t / node.loops.unwrap_or(1.0).max(1.0));
+    for (name, member) in object {
+        match member {
+            Json::Object(_) => node.children.extend(mariadb_node(name, member)),
+            Json::Array(items) => {
+                for item in items {
+                    match item.as_object() {
+                        // `nested_loop: [{"table": {…}}, …]`: the single member names the node.
+                        Some(wrapper) if wrapper.len() == 1 => {
+                            for (inner, value) in wrapper {
+                                node.children.extend(mariadb_node(inner, value));
+                            }
+                        }
+                        Some(_) => node.children.extend(mariadb_node(name, item)),
+                        None => node.properties.push((name.clone(), item.to_string())),
+                    }
+                }
+            }
+            Json::String(text) => node.properties.push((name.clone(), text.clone())),
+            other => node.properties.push((name.clone(), other.to_string())),
+        }
+    }
+    Some(node)
 }
 
 /// 1791 ER_UNKNOWN_EXPLAIN_FORMAT, 1235 ER_NOT_SUPPORTED_YET, 1064 ER_PARSE_ERROR.
@@ -192,6 +277,45 @@ mod tests {
         assert!(!is_format_refusal(Some("1146")));
         assert!(!is_format_refusal(Some("1317")));
         assert!(!is_format_refusal(None));
+    }
+
+    #[test]
+    fn mariadb_analyze_json_becomes_nodes() {
+        let document = r#"{"query_block": {"select_id": 1, "r_loops": 1, "r_total_time_ms": 0.5,
+            "nested_loop": [
+              {"table": {"table_name": "c", "access_type": "ALL", "r_loops": 1, "rows": 2,
+                         "r_rows": 2, "r_table_time_ms": 0.1, "r_other_time_ms": 0.02}},
+              {"table": {"table_name": "o", "access_type": "eq_ref", "r_loops": 2, "rows": 1,
+                         "r_rows": 1, "r_table_time_ms": 0.2,
+                         "attached_condition": "o.total > 10"}}
+            ]}}"#;
+        let plan = build_mariadb_analyze_plan(document);
+        assert!(!plan.is_estimated);
+        assert_eq!(plan.roots.len(), 1);
+        let root = &plan.roots[0];
+        assert_eq!(root.operation, "query_block");
+        assert_eq!(root.actual_time_ms, Some(0.5));
+        assert_eq!(plan.execution_ms, Some(0.5));
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[0].operation, "table c");
+        assert_eq!(root.children[0].estimated_rows, Some(2.0));
+        assert_eq!(root.children[0].actual_rows, Some(2.0));
+        let o = &root.children[1];
+        assert_eq!(o.detail.as_deref(), Some("o.total > 10"));
+        assert_eq!(o.loops, Some(2.0));
+        assert_eq!(o.actual_time_ms, Some(0.1));
+        assert!(
+            o.properties
+                .iter()
+                .any(|(k, v)| k == "access_type" && v == "eq_ref")
+        );
+    }
+
+    #[test]
+    fn a_document_that_does_not_parse_stays_text() {
+        let plan = build_mariadb_analyze_plan("not json");
+        assert!(!plan.has_tree());
+        assert_eq!(plan.text, "not json");
     }
 
     #[test]

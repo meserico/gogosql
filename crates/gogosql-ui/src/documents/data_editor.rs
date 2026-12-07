@@ -44,7 +44,8 @@ pub fn page_sql(
     // One row more than a page tells whether another page exists.
     let fetch = page_size + 1;
     let offset = page * page_size;
-    let Some(placement) = placement else {
+    // A placement without an OFFSET form (ROWNUM) cannot page: read as without one.
+    let Some(placement) = placement.filter(|p| p.can_page()) else {
         // No OFFSET form on this connection: no limit; the read is capped by max_rows and the
         // earlier pages are skipped by the caller (see `page_fetch`).
         if !order.is_empty() {
@@ -60,7 +61,9 @@ pub fn page_sql(
             }
             sql.push_str(&format!("\nLIMIT {fetch} OFFSET {offset}"));
         }
-        RowLimitPlacement::TrailingFetchFirst | RowLimitPlacement::LeadingTop => {
+        RowLimitPlacement::TrailingFetchFirst
+        | RowLimitPlacement::LeadingTop
+        | RowLimitPlacement::WrappingRownum => {
             if !order.is_empty() {
                 sql.push_str(&format!("\nORDER BY {order}"));
             } else if placement == RowLimitPlacement::LeadingTop {

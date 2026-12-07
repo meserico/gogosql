@@ -165,17 +165,28 @@ pub fn ask(settings: &AiSettings, api_key: &str, system: &str, user: &str) -> Gg
     }
 }
 
-/// The first ```sql block of an answer (or the first fenced block), trimmed.
+/// The first fenced block tagged as SQL (any case: `sql`, `SQL`, `postgresql`, `tsql`…), else
+/// the first fenced block, trimmed. The rest of the opening fence line is never part of the
+/// statement.
 pub fn extract_sql(answer: &str) -> Option<String> {
-    let start = answer
-        .find("```sql")
-        .map(|i| i + 6)
-        .or_else(|| answer.find("```").map(|i| i + 3))?;
-    let rest = &answer[start..];
-    let rest = rest.strip_prefix('\n').unwrap_or(rest);
-    let end = rest.find("```")?;
-    let sql = rest[..end].trim();
-    (!sql.is_empty()).then(|| sql.to_string())
+    let mut first = None;
+    let mut rest = answer;
+    while let Some(open) = rest.find("```") {
+        let after = &rest[open + 3..];
+        let line_end = after.find('\n')?;
+        let tag = after[..line_end].trim();
+        let body = &after[line_end + 1..];
+        let end = body.find("```")?;
+        let sql = body[..end].trim();
+        if !sql.is_empty() {
+            if tag.to_ascii_lowercase().contains("sql") {
+                return Some(sql.to_string());
+            }
+            first.get_or_insert(sql);
+        }
+        rest = &body[end + 3..];
+    }
+    first.map(str::to_string)
 }
 
 #[cfg(test)]
@@ -187,5 +198,16 @@ mod tests {
             Some("SELECT 1;")
         );
         assert_eq!(super::extract_sql("no code"), None);
+        for tag in ["SQL", "postgresql", "tsql", ""] {
+            assert_eq!(
+                super::extract_sql(&format!("```{tag}\nSELECT 2\n```")).as_deref(),
+                Some("SELECT 2"),
+                "{tag}"
+            );
+        }
+        assert_eq!(
+            super::extract_sql("```text\nnote\n```\n```SQL\nSELECT 3\n```").as_deref(),
+            Some("SELECT 3")
+        );
     }
 }

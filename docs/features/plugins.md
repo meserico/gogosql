@@ -10,7 +10,9 @@ see [the plugin API](../development/plugin-api.md).
 - **Where:** Preferences ▸ Plugins
 - **How:**
   - **Install from file…** picks a `.wasm` file. GoGoSql checks the plugin before copying it into
-    your profile. A new or updated plugin starts **disabled**.
+    your profile; reading, checking and copying run in the background. A new or updated plugin
+    starts **disabled**. Each module is read from disk once, in the background, and kept in
+    memory until it is updated or removed.
   - Each plugin shows its id, version, author, description and the **permissions it asks for**.
   - **Enabled** turns it on: its commands appear in the **Plugins** menu of the title bar and in
     the command palette.
@@ -71,5 +73,5 @@ Every run starts fresh, on a background thread, so the interface never waits for
 - **Memory:** 64 MiB, one linear memory, tables of at most 100 000 entries.
 - **Output:** 32 MiB of inserted text or export output per call.
 - **Notifications:** at most 10 per run.
-- **Dialogs:** tables show at most 1 000 rows.
+- **Dialogs:** tables show at most 1 000 rows; only the rows in view are drawn.
 - **Exports:** one table per file. Query results come back with every value as text.

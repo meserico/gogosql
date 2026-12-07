@@ -2615,5 +2615,14 @@
   "Docs_Columns": "Spalten",
   "Docs_Unique": "Eindeutig",
   "Docs_ForeignKey": "Fremdschlüssel",
-  "Docs_References": "Verweist auf"
+  "Docs_References": "Verweist auf",
+  "Mcp_TokenReadFailed": "Das MCP-Zugriffstoken konnte nicht aus dem Systemschlüsselbund gelesen werden. Der Server bleibt aus und versucht es gleich erneut; das gespeicherte Token bleibt unverändert.",
+  "Mcp_TokenStoreFailed": "Ein neues MCP-Zugriffstoken konnte nicht im Systemschlüsselbund gespeichert werden. Der Server bleibt aus und versucht es gleich erneut.",
+  "Settings_ImportHeldTitle": "Die Datei ändert auch diese Sicherheitseinstellungen. Sie wurden nicht übernommen:",
+  "Settings_ImportGuardMcp": "MCP-Server (Modus, Befugnisse, Fernzugriff, erlaubte Verbindungen)",
+  "Settings_ImportGuardAi": "Anbieter und Adresse des Assistenten (wohin der API-Schlüssel gesendet wird)",
+  "Settings_ImportGuardTools": "Externe Werkzeuge (Programme, die die App startet)",
+  "Settings_ImportGuardPin": "Sperr-PIN",
+  "Settings_ImportApplyHeld": "Auch übernehmen",
+  "Settings_ImportKeepHeld": "Meine behalten"
 }

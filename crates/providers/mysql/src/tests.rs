@@ -698,3 +698,41 @@ fn auto_increment_is_the_identity_and_never_restated_from_the_attributes() {
         "{without}"
     );
 }
+
+#[test]
+fn two_dashes_without_a_space_are_not_a_comment_in_a_routine_header() {
+    // `-- ` followed by whitespace is a comment and is skipped.
+    assert_eq!(
+        dialect::rename_routine_in_header("CREATE -- note\nPROCEDURE p() SELECT 1", "x").as_deref(),
+        Some("CREATE -- note\nPROCEDURE x() SELECT 1")
+    );
+    // `--x` is not: the header is not of the expected shape and must not be misread.
+    assert_eq!(
+        dialect::rename_routine_in_header("CREATE --x\nPROCEDURE p() SELECT 1", "x"),
+        None
+    );
+    assert!(params::starts_dash_comment(b"--"));
+    assert!(!params::starts_dash_comment(b"--1"));
+}
+
+#[test]
+fn a_server_that_never_greets_fails_the_handshake_instead_of_hanging() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Accepts the connection and keeps it open without ever writing.
+    let holder = std::thread::spawn(move || listener.accept().map(|(socket, _)| socket));
+    let provider = MySqlProvider::new();
+    let mut d = descriptor(&provider);
+    d.parameters
+        .insert(HOST_PARAMETER.into(), "127.0.0.1".into());
+    d.parameters.insert(PORT_PARAMETER.into(), port.to_string());
+    let opts = MySqlProvider::build_opts(&d, None);
+    assert!(opts.get_read_timeout().is_some() && opts.get_write_timeout().is_some());
+    let short = mysql::OptsBuilder::from_opts(opts)
+        .read_timeout(Some(std::time::Duration::from_millis(300)))
+        .into();
+    let started = std::time::Instant::now();
+    assert!(connect_live(short).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    drop(holder.join());
+}

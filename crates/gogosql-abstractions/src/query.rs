@@ -248,4 +248,24 @@ pub enum RowLimitPlacement {
     TrailingFetchFirst,
     /// `TOP (n)`: SQL Server.
     LeadingTop,
+    /// `SELECT * FROM (<query>) WHERE ROWNUM <= n`: Oracle before 12c, which has no FETCH FIRST.
+    /// The query is wrapped whole, so its ORDER BY is applied before the rows are counted.
+    WrappingRownum,
+}
+
+impl RowLimitPlacement {
+    /// The syntax, as shown to the user (Server properties).
+    pub fn syntax(self) -> &'static str {
+        match self {
+            RowLimitPlacement::TrailingLimit => "LIMIT n",
+            RowLimitPlacement::TrailingFetchFirst => "FETCH FIRST n ROWS ONLY",
+            RowLimitPlacement::LeadingTop => "TOP (n)",
+            RowLimitPlacement::WrappingRownum => "WHERE ROWNUM <= n",
+        }
+    }
+
+    /// Whether the placement has an OFFSET form to read one page of a table with.
+    pub fn can_page(self) -> bool {
+        self != RowLimitPlacement::WrappingRownum
+    }
 }

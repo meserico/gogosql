@@ -2615,5 +2615,14 @@
   "Docs_Columns": "Columnas",
   "Docs_Unique": "Único",
   "Docs_ForeignKey": "Clave foránea",
-  "Docs_References": "Referencias"
+  "Docs_References": "Referencias",
+  "Mcp_TokenReadFailed": "No se pudo leer el token de acceso MCP del llavero del sistema. El servidor sigue apagado y lo reintenta en breve; el token guardado no se toca.",
+  "Mcp_TokenStoreFailed": "No se pudo guardar un nuevo token de acceso MCP en el llavero del sistema. El servidor sigue apagado y lo reintenta en breve.",
+  "Settings_ImportHeldTitle": "El archivo también cambia estos ajustes de seguridad. No se han aplicado:",
+  "Settings_ImportGuardMcp": "Servidor MCP (modo, permisos, acceso remoto, conexiones permitidas)",
+  "Settings_ImportGuardAi": "Proveedor y dirección del asistente (adonde se envía la clave de API)",
+  "Settings_ImportGuardTools": "Herramientas externas (programas que inicia la aplicación)",
+  "Settings_ImportGuardPin": "PIN de bloqueo",
+  "Settings_ImportApplyHeld": "Aplicarlos también",
+  "Settings_ImportKeepHeld": "Conservar los míos"
 }

@@ -168,7 +168,13 @@ pub fn fold_regions(text: &str, options: Option<&SplitterOptions>) -> Vec<FoldRe
 pub struct Folding {
     regions: Vec<FoldRegion>,
     folded: BTreeSet<usize>,
+    /// The hidden ranges, recomputed whenever the regions or the folds change (never per
+    /// frame) and shared with the display map without copying.
+    hidden: Hidden,
 }
+
+/// Hidden char ranges, outermost folds only, sorted.
+pub type Hidden = std::sync::Arc<[(usize, usize)]>;
 
 impl Folding {
     /// Reads the regions of the (changed) text; folds whose region is gone are dropped.
@@ -176,6 +182,7 @@ impl Folding {
         self.regions = fold_regions(text, options);
         let starts: BTreeSet<usize> = self.regions.iter().map(|r| r.start_line).collect();
         self.folded.retain(|l| starts.contains(l));
+        self.refresh();
     }
 
     pub fn regions(&self) -> &[FoldRegion] {
@@ -201,6 +208,7 @@ impl Folding {
         if !self.folded.remove(&line) && self.region_at(line).is_some() {
             self.folded.insert(line);
         }
+        self.refresh();
     }
 
     /// Folds the innermost unfolded region holding `line`. Returns whether anything folded.
@@ -212,12 +220,17 @@ impl Folding {
             .filter(|r| !self.folded.contains(&r.start_line))
             .max_by_key(|r| r.start_line)
             .map(|r| r.start_line);
-        inner.is_some_and(|l| self.folded.insert(l))
+        let changed = inner.is_some_and(|l| self.folded.insert(l));
+        if changed {
+            self.refresh();
+        }
+        changed
     }
 
     /// Unfolds the region starting on `line`, or else the innermost folded one holding it.
     pub fn unfold_at(&mut self, line: usize) -> bool {
         if self.folded.remove(&line) {
+            self.refresh();
             return true;
         }
         let inner = self
@@ -227,19 +240,29 @@ impl Folding {
             .filter(|r| self.folded.contains(&r.start_line))
             .max_by_key(|r| r.start_line)
             .map(|r| r.start_line);
-        inner.is_some_and(|l| self.folded.remove(&l))
+        let changed = inner.is_some_and(|l| self.folded.remove(&l));
+        if changed {
+            self.refresh();
+        }
+        changed
     }
 
     pub fn fold_all(&mut self) {
         self.folded = self.regions.iter().map(|r| r.start_line).collect();
+        self.refresh();
     }
 
     pub fn unfold_all(&mut self) {
         self.folded.clear();
+        self.refresh();
     }
 
-    /// The hidden char ranges, outermost folds only, sorted.
-    pub fn hidden(&self) -> Vec<(usize, usize)> {
+    /// The hidden char ranges, outermost folds only, sorted (shared, not copied).
+    pub fn hidden(&self) -> &Hidden {
+        &self.hidden
+    }
+
+    fn refresh(&mut self) {
         let mut out: Vec<(usize, usize)> = Vec::new();
         for r in &self.regions {
             if !self.folded.contains(&r.start_line) {
@@ -250,7 +273,9 @@ impl Folding {
             }
             out.push((r.hide_from, r.hide_to));
         }
-        out
+        if *out != *self.hidden {
+            self.hidden = out.into();
+        }
     }
 
     /// Unfolds whatever hides `pos` (a caret or a find match must be seen). Returns whether
@@ -265,6 +290,9 @@ impl Folding {
             .collect();
         for l in &hiding {
             self.folded.remove(l);
+        }
+        if !hiding.is_empty() {
+            self.refresh();
         }
         !hiding.is_empty()
     }
@@ -299,6 +327,7 @@ impl Folding {
             }
         }
         self.folded = kept;
+        self.refresh();
     }
 }
 
@@ -306,11 +335,11 @@ impl Folding {
 /// [`PLACEHOLDER`] (all in chars).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DisplayMap {
-    hidden: Vec<(usize, usize)>,
+    hidden: Hidden,
 }
 
 impl DisplayMap {
-    pub fn new(hidden: Vec<(usize, usize)>) -> Self {
+    pub fn new(hidden: Hidden) -> Self {
         Self { hidden }
     }
 
@@ -327,7 +356,7 @@ impl DisplayMap {
     pub fn to_display(&self, pos: usize) -> usize {
         let ph = Self::placeholder_len() as isize;
         let mut delta = 0isize;
-        for &(from, to) in &self.hidden {
+        for &(from, to) in self.hidden.iter() {
             if pos <= from {
                 break;
             }
@@ -343,7 +372,7 @@ impl DisplayMap {
     pub fn to_buffer(&self, shown: usize) -> usize {
         let ph = Self::placeholder_len();
         let mut delta = 0isize;
-        for &(from, to) in &self.hidden {
+        for &(from, to) in self.hidden.iter() {
             let shown_from = (from as isize - delta) as usize;
             if shown <= shown_from {
                 break;
@@ -373,7 +402,7 @@ impl DisplayMap {
         let chars: Vec<char> = text.chars().collect();
         let mut out = String::with_capacity(text.len());
         let mut at = 0;
-        for &(from, to) in &self.hidden {
+        for &(from, to) in self.hidden.iter() {
             out.extend(&chars[at.min(chars.len())..from.min(chars.len())]);
             out.push_str(PLACEHOLDER);
             at = to;
@@ -438,7 +467,7 @@ mod tests {
         let mut f = Folding::default();
         f.update(text, None);
         assert!(f.fold_at(1));
-        let map = DisplayMap::new(f.hidden());
+        let map = DisplayMap::new(f.hidden().clone());
         assert_eq!(map.display_text(text), "BEGIN … END;\nok");
         // "END" starts at 11 in the buffer and at 8 on screen.
         assert_eq!(map.to_display(11), 8);

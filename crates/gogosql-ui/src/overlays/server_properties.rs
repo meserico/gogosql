@@ -17,8 +17,8 @@ use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
+use gogosql_abstractions::ProviderCapabilities;
 use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor};
-use gogosql_abstractions::{ProviderCapabilities, RowLimitPlacement};
 use gogosql_data::Session;
 use gogosql_data::admin::AdminView;
 use std::sync::Arc;
@@ -77,11 +77,7 @@ pub fn facts(session: &Session) -> Vec<(String, String)> {
     let unknown = || t("Server_Unknown");
     let info = session.server_info();
     let ddl = dialect.ddl();
-    let limit = match dialect.row_limit_placement() {
-        RowLimitPlacement::TrailingLimit => "LIMIT n",
-        RowLimitPlacement::TrailingFetchFirst => "FETCH FIRST n ROWS ONLY",
-        RowLimitPlacement::LeadingTop => "TOP (n)",
-    };
+    let limit = dialect.row_limit_placement().syntax();
     let yes_no = |b: bool| if b { t("Common_Yes") } else { t("Common_No") };
     vec![
         (

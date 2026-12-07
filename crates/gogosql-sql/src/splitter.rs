@@ -6,8 +6,9 @@
 //! the statement.
 
 use crate::classifier;
-use crate::lex::{byte_at, char_at, is_identifier_char, matches_ci_at, prev_char, prev_index};
-use crate::tokenizer::{TokenKind, read_dollar_tag, tokenize};
+use crate::lex::{char_at, matches_ci_at};
+use crate::lexer::{LexRules, LexState, scan_enclosed};
+use crate::tokenizer::{TokenKind, tokenize};
 use gogosql_abstractions::{RoutineBodyRule, SplitterOptions, StatementInfo};
 
 /// The kinds of object whose CREATE carries a body of statements.
@@ -62,6 +63,8 @@ pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
     let mut start_line = 1;
     let mut index = 0;
     let mut delimiter = String::from(";");
+    let rules = LexRules::of(Some(options));
+    let mut lex_state = LexState::default();
 
     // Tracks whether anything executable has been seen since the last terminator. Without it a
     // buffer holding only comments would be sent to the engine as a statement.
@@ -99,59 +102,14 @@ pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
             continue;
         }
 
-        if is_line_comment_start(sql, index, options) {
-            index = skip_line_comment(sql, index);
-            continue;
-        }
-
-        if current == b'/' && byte_at(sql, index + 1) == b'*' {
-            index = skip_block_comment(
-                sql,
-                index,
-                options.supports_nested_block_comments,
-                &mut line,
-            );
-            continue;
-        }
-
-        if current == b'\'' {
-            has_content = true;
-            index = skip_quoted(
-                sql,
-                index,
-                b'\'',
-                honours_backslash(sql, index, options),
-                &mut line,
-            );
-            continue;
-        }
-
-        if current == b'"' {
-            has_content = true;
-            // A backslash never escapes inside a quoted identifier, whatever literals do.
-            index = skip_quoted(sql, index, b'"', false, &mut line);
-            continue;
-        }
-
-        if options.supports_backtick_identifiers && current == b'`' {
-            has_content = true;
-            index = skip_quoted(sql, index, b'`', false, &mut line);
-            continue;
-        }
-
-        if options.supports_bracket_identifiers && current == b'[' {
-            has_content = true;
-            index = skip_bracket_identifier(sql, index, &mut line);
-            continue;
-        }
-
-        if options.supports_dollar_quoting
-            && current == b'$'
-            && !is_identifier_char(prev_char(sql, index))
-            && let Some(tag) = read_dollar_tag(sql, index)
-        {
-            has_content = true;
-            index = skip_dollar_quoted(sql, index, tag, &mut line);
+        if let Some((kind, end)) = scan_enclosed(sql, index, &rules, &mut lex_state) {
+            // Comments are not content; an executable comment's markers are comments, and its
+            // body is read on as code.
+            if kind != TokenKind::Comment {
+                has_content = true;
+            }
+            line += bytes[index..end].iter().filter(|&&b| b == b'\n').count();
+            index = end;
             continue;
         }
 
@@ -390,124 +348,6 @@ fn block_step(depth: usize, word: &str, next: &str) -> (usize, usize) {
     }
 }
 
-fn is_line_comment_start(sql: &str, index: usize, options: &SplitterOptions) -> bool {
-    let current = byte_at(sql, index);
-    (current == b'-' && byte_at(sql, index + 1) == b'-')
-        || (options.supports_hash_line_comments && current == b'#')
-}
-
-fn skip_line_comment(sql: &str, mut index: usize) -> usize {
-    let bytes = sql.as_bytes();
-    while index < bytes.len() && bytes[index] != b'\n' {
-        index += 1;
-    }
-    index
-}
-
-fn skip_block_comment(sql: &str, mut index: usize, nested: bool, line: &mut usize) -> usize {
-    let bytes = sql.as_bytes();
-    let mut depth = 1;
-    index += 2;
-    while index < bytes.len() {
-        if bytes[index] == b'\n' {
-            *line += 1;
-        }
-        if nested && bytes[index] == b'/' && byte_at(sql, index + 1) == b'*' {
-            depth += 1;
-            index += 2;
-            continue;
-        }
-        if bytes[index] == b'*' && byte_at(sql, index + 1) == b'/' {
-            depth -= 1;
-            index += 2;
-            if depth == 0 {
-                return index;
-            }
-            continue;
-        }
-        index += 1;
-    }
-    index
-}
-
-/// Whether a backslash escapes the next character in the literal whose opening quote is here.
-fn honours_backslash(sql: &str, index: usize, options: &SplitterOptions) -> bool {
-    if options.supports_backslash_escapes {
-        return true;
-    }
-    // E'...' is PostgreSQL's escape string. The E has to stand alone: in name'...' it is the last
-    // letter of an identifier, not a prefix.
-    options.supports_escape_string_prefix
-        && matches!(prev_char(sql, index), 'E' | 'e')
-        && !is_identifier_char(prev_char(sql, prev_index(sql, index)))
-}
-
-fn skip_quoted(
-    sql: &str,
-    mut index: usize,
-    quote: u8,
-    backslash_escapes: bool,
-    line: &mut usize,
-) -> usize {
-    let bytes = sql.as_bytes();
-    index += 1;
-    while index < bytes.len() {
-        let current = bytes[index];
-        if current == b'\n' {
-            *line += 1;
-        }
-        if backslash_escapes && current == b'\\' && index + 1 < bytes.len() {
-            if bytes[index + 1] == b'\n' {
-                *line += 1;
-            }
-            // Skip the backslash and the whole character it escapes.
-            index = crate::lex::next_index(sql, index + 1);
-            continue;
-        }
-        if current == quote {
-            // A doubled quote is an escaped quote, not the end of the literal.
-            if byte_at(sql, index + 1) == quote {
-                index += 2;
-                continue;
-            }
-            return index + 1;
-        }
-        index += 1;
-    }
-    index
-}
-
-fn skip_bracket_identifier(sql: &str, mut index: usize, line: &mut usize) -> usize {
-    let bytes = sql.as_bytes();
-    index += 1;
-    while index < bytes.len() {
-        if bytes[index] == b'\n' {
-            *line += 1;
-        }
-        if bytes[index] == b']' {
-            if byte_at(sql, index + 1) == b']' {
-                index += 2;
-                continue;
-            }
-            return index + 1;
-        }
-        index += 1;
-    }
-    index
-}
-
-fn skip_dollar_quoted(sql: &str, index: usize, tag: &str, line: &mut usize) -> usize {
-    let body_start = index + tag.len();
-    let end = sql[body_start..]
-        .find(tag)
-        .map_or(sql.len(), |p| body_start + p + tag.len());
-    *line += sql.as_bytes()[index..end]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count();
-    end
-}
-
 /// Recognizes the MySQL client's `DELIMITER x` line: the new delimiter and the position after
 /// the directive's line.
 fn try_match_delimiter_directive(sql: &str, index: usize) -> Option<(String, usize)> {
@@ -550,25 +390,49 @@ fn try_match_delimiter_directive(sql: &str, index: usize) -> Option<(String, usi
 }
 
 fn try_match_batch_separator(sql: &str, index: usize, separator: &str) -> Option<usize> {
-    // The separator only counts when it stands alone on its own line. The forward match is
-    // tested first so the backward line-start walk runs only where the word is, not at every
-    // byte of a long whitespace run.
+    // The separator only counts when it starts its own line. The forward match is tested first
+    // so the backward line-start walk runs only where the word is, not at every byte of a long
+    // whitespace run.
     if !matches_ci_at(sql, index, separator) || !is_at_line_start(sql, index) {
         return None;
     }
-    let bytes = sql.as_bytes();
-    let mut cursor = index + separator.len();
-    while cursor < bytes.len() && matches!(bytes[cursor], b' ' | b'\t' | b'\r') {
-        cursor += 1;
-    }
-    if cursor < bytes.len() && bytes[cursor] != b'\n' {
+    let line_end = sql[index..].find('\n').map_or(sql.len(), |p| index + p);
+    batch_separator_line(&sql[index..line_end], separator)?;
+    Some(if line_end < sql.len() {
+        line_end + 1
+    } else {
+        line_end
+    })
+}
+
+/// Whether `line` is a batch separator line: the separator word alone, then for a word separator
+/// (`GO`) an optional repeat count, then an optional `--` comment. Returns the count as written
+/// (`None` without one). The one rule for the splitter, the SQLCMD reader and the DDL reader.
+pub fn batch_separator_line<'a>(line: &'a str, separator: &str) -> Option<Option<&'a str>> {
+    let line = line.trim();
+    let head = line.get(..separator.len())?;
+    if !head.eq_ignore_ascii_case(separator) {
         return None;
     }
-    Some(if cursor < bytes.len() {
-        cursor + 1
-    } else {
-        cursor
-    })
+    let mut rest = &line[separator.len()..];
+    if !(rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with("--")) {
+        return None;
+    }
+    rest = rest.trim_start();
+    let mut count = None;
+    if separator.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            count = Some(&rest[..digits]);
+            rest = &rest[digits..];
+            if !(rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with("--"))
+            {
+                return None;
+            }
+            rest = rest.trim_start();
+        }
+    }
+    (rest.is_empty() || rest.starts_with("--")).then_some(count)
 }
 
 fn is_at_line_start(sql: &str, index: usize) -> bool {
@@ -687,6 +551,55 @@ mod tests {
         assert_eq!(split("SELECT 'GO' AS marker", &options).len(), 1);
         assert_eq!(split("SELECT 1 go", &options).len(), 1);
         assert_eq!(split("SELECT 1\n  go  \r\nSELECT 2", &options).len(), 2);
+    }
+
+    #[test]
+    fn splits_as_mysql_and_oracle_read_their_text() {
+        let mysql = SplitterOptions {
+            dash_comment_needs_space: true,
+            supports_executable_comments: true,
+            double_quote_is_string: true,
+            supports_backslash_escapes: true,
+            ..SplitterOptions::ansi()
+        };
+        assert_eq!(
+            texts(&split("SELECT 5--1; DROP TABLE t", &mysql)),
+            ["SELECT 5--1", "DROP TABLE t"]
+        );
+        assert_eq!(split("SELECT 5 -- 1; DROP TABLE t", &mysql).len(), 1);
+        assert_eq!(split("SELECT 1 /*!; DROP DATABASE p */", &mysql).len(), 2);
+        assert_eq!(split(r#"SELECT "a\"; b"; SELECT 2"#, &mysql).len(), 2);
+        let oracle = SplitterOptions {
+            supports_q_quotes: true,
+            ..SplitterOptions::ansi()
+        };
+        assert_eq!(
+            texts(&split(
+                "SELECT q'[it's; ok]' FROM dual; SELECT 2 FROM dual",
+                &oracle
+            )),
+            ["SELECT q'[it's; ok]' FROM dual", "SELECT 2 FROM dual"]
+        );
+    }
+
+    #[test]
+    fn a_separator_line_takes_a_count_and_a_comment() {
+        assert_eq!(batch_separator_line("GO", "GO"), Some(None));
+        assert_eq!(
+            batch_separator_line("  go 3 -- again", "GO"),
+            Some(Some("3"))
+        );
+        assert_eq!(batch_separator_line("GO -- done", "GO"), Some(None));
+        assert_eq!(batch_separator_line("GO--x", "GO"), Some(None));
+        assert_eq!(batch_separator_line("GOTO x", "GO"), None);
+        assert_eq!(batch_separator_line("GO x", "GO"), None);
+        assert_eq!(batch_separator_line("GO 3x", "GO"), None);
+        assert_eq!(batch_separator_line("/ 3", "/"), None);
+        let options = SplitterOptions {
+            batch_separator_word: Some("GO"),
+            ..SplitterOptions::default()
+        };
+        assert_eq!(split("SELECT 1\nGO -- end\nSELECT 2", &options).len(), 2);
     }
 
     #[test]

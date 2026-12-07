@@ -29,7 +29,8 @@ be used entirely from the keyboard and with a screen reader.
     (100 ms). Progress bars keep moving. Animations run only while something changes: an idle
     window draws nothing.
   - **Interface scale** from 0.75 to 2.0.
-  - **Editor font file**: a `.ttf`/`.otf` font for the SQL editor.
+  - **Editor font file**: a `.ttf`/`.otf` font for the SQL editor (read in the background, at
+    most 64 MiB; the editor uses it as soon as it is read).
   - **Explorer layout**: Default, Unified, Grouped, Selector, Columns, Tabs (also in the View
     menu).
 - **Notes:** Preferences > General holds the interface **Language**.
@@ -71,7 +72,8 @@ Every main command can be rebound, starting from a preset.
     to edit a cell, Delete for rows). Rebinding them never changes the SQL editor's keys that
     share the same default, and the other way round.
   - Each command shows its key; click it and **Press keys…** to record a new one, or **Reset**
-    to go back to the default. A command can be left **(none)**.
+    to go back to the default. A command can be left **(none)**. The key pressed while
+    recording is only recorded: it does not also run its current command.
   - Menus show the keys in force.
   - When one shortcut contains another (Ctrl+Alt+L and Ctrl+L), the one with more modifiers
     wins: Ctrl+Alt+L locks, it never runs Explain.
@@ -87,7 +89,8 @@ Programs of your own, started from the editor with the connection and the text i
   - **Add tool**, then **Name**, **Program**, **Arguments (one per line)** and **Working
     folder**. The program is started directly, never through a shell. In the arguments
     `${connection}`, `${provider}`, `${host}`, `${port}`, `${database}`, `${user}`,
-    `${selection}` (the selection, or the whole text), `${text}` and `${file}` are replaced.
+    `${selection}` (the selection, or the whole text), `${text}` and `${file}` are replaced, in
+    one pass: a value that itself contains `${…}` is passed as written.
     Passwords are never offered.
   - **Send the selection to standard input** writes the selection to the program.
   - **Output**: **SQL editor** (a new editor with the output), **Grid (CSV)** (a window with the
@@ -95,21 +98,28 @@ Programs of your own, started from the editor with the connection and the text i
     and **Copy all** copies it as tab-separated text) or **Notification**.
 - **Notes:** a program running longer than 300 s is stopped. Output beyond 16 MiB is cut, with
   "[Output cut at 16 MiB]" at its end; the program still runs to its end. **Remove tool** deletes
-  one.
+  one. A program that exits while a process it started still holds its output open is
+  reported 2 seconds after it exits, with the output read by then.
 
 ## Packs
 
 - **Where:** Preferences > **Extensions**: **Export pack…** and **Import pack…**.
 - **How:** a pack is a `*.gogosql-pack.json` file with the external tools, the editor templates
   and the user reports. Importing merges by name: an item with the same name is replaced, the
-  others are added ("3 items imported."). A file that is not a pack is refused with "The file
+  others are added ("3 items imported."). The file is written and read in the background. A
+  file that is not a pack is refused with "The file
   is not a GoGoSql extension pack.".
 
 ## Export and import of settings
 
 - **Where:** Preferences, footer: **Export settings…** and **Import settings…**.
-- **How:** the settings go to a JSON file. Imported settings show in the window and are kept
-  only when you save.
+- **How:** the settings go to a JSON file, written and read in the background. Imported
+  settings show in the window and are kept only when you save. Security settings that the file
+  would change are held back and listed under "The file also changes these security settings.
+  They were not applied:": **MCP server (mode, powers, remote access, allowed connections)**,
+  **Assistant provider and address (where the API key is sent)**, **External tools (programs
+  the app starts)** and **Lock PIN**. **Apply them too** takes them from the file; **Keep mine**
+  leaves the current values.
 
 ## Keyboard navigation
 

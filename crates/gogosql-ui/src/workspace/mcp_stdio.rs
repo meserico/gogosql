@@ -78,7 +78,8 @@ impl StdioOptions {
             );
         }
         if let Some(n) = self.max_rows {
-            s.max_rows = n;
+            // Narrow only: the command line never raises the cap of the preferences.
+            s.max_rows = n.clamp(1, prefs.max_rows.max(1));
         }
         if !self.connections.is_empty() {
             s.allowed_connections = if prefs.allowed_connections.is_empty() {
@@ -374,5 +375,10 @@ mod tests {
                 .any(|c| c == "Prod" || c == "Dev")
         );
         assert!(StdioOptions::parse(["--bogus".to_string()]).is_err());
+        let huge = StdioOptions {
+            max_rows: Some(100_000_000),
+            ..StdioOptions::default()
+        };
+        assert_eq!(huge.effective(&prefs).max_rows, prefs.max_rows);
     }
 }

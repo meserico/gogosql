@@ -70,9 +70,13 @@ Reaches a database server through an SSH host.
 - **Engines:** network engines (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle).
 - **Notes:** a SQL Server named instance (`host\instance`) cannot be tunnelled; use `host,port`.
 - **Connect timeout:** MySQL/MariaDB and Oracle give up on a server that does not answer after
-  15 seconds, rather than waiting for the system's TCP timeout. Oracle's host, port and service
-  (or SID) are sent as a full connect descriptor with `CONNECT_TIMEOUT=15`; a bad port or role in
-  the form is reported as `GGS-ORA-0005`, a call that ran past its timeout as `GGS-ORA-0003`.
+  15 seconds, rather than waiting for the system's TCP timeout. On MySQL/MariaDB the bound also
+  covers the handshake (a port that accepts the connection but never greets, such as an HTTPS
+  port or a tunnel whose far end is down) and is lifted once connected, so queries are bounded
+  only by the statement timeout. Oracle's host, port and service (or SID) are sent as a full
+  connect descriptor with `CONNECT_TIMEOUT=15`; a bad port or role in the form, or a host or
+  service holding parentheses, `=` or spaces, is reported as `GGS-ORA-0005`, a call that ran past
+  its timeout as `GGS-ORA-0003`.
 
 ## SOCKS proxy
 
@@ -199,7 +203,9 @@ Statements that change every row are flagged while you type and again before the
   a read and is not flagged. Quoted names are not read as words: `[where]` on engines that
   quote with brackets (SQL Server, SQLite), `` `where` `` on engines that quote with backticks; a
   backslash-escaped quote (`'it\'s'`) stays inside its literal where the engine honours
-  backslash escapes.
+  backslash escapes. The statement is read with the engine's own SQL tokenizer, so a WHERE
+  inside a comment (`--`, `/* */`, nested comments, MySQL's `# …`) or a literal (dollar-quoted
+  `$$…$$` included) does not count: `DELETE FROM orders # WHERE id = 5` is flagged.
 
 ## History safety and privacy mode
 
@@ -220,7 +226,8 @@ Keeps secrets out of the query history and hides connection details on screen.
     distinguishable; masks the host, port, user name, server, data source, DSN, service name
     and database fields (and the name) in the connection editor; hides the database name in
     server properties; and masks the hosts, ports and user names of open connections inside
-    messages. A **Privacy** badge shows in the status bar.
+    messages. Inside messages a value is masked only where it stands as a whole word, so a port
+    such as `1` or a database named `db` does not mask the same letters inside other words. A **Privacy** badge shows in the status bar.
 
 ## ODBC connections
 

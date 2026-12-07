@@ -47,7 +47,8 @@ struct Job {
 struct ExportRequest {
     name: String,
     manifest: Manifest,
-    wasm: Arc<Vec<u8>>,
+    /// The module file: read (or taken from [`modules`]) by the export worker.
+    wasm: std::path::PathBuf,
     format: gogosql_plugins::ExportFormatSpec,
     columns: Vec<String>,
     rows: Vec<serde_json::Value>,
@@ -292,20 +293,9 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
             }
         }
     }
-    let wasm = match std::fs::read(&path) {
-        Ok(w) => w,
-        Err(e) => {
-            state.notify_simple(
-                NotificationSeverity::Error,
-                "Plugins_Failed",
-                Some("Tools_FailedText"),
-                &[manifest.name.clone(), e.to_string()],
-            );
-            return;
-        }
-    };
+    // The module is read by the worker (or taken from the cache), never on the UI thread.
     if let Entry::Export(id) = &entry {
-        start_export(state, &manifest, wasm, id, context.grid.as_deref());
+        start_export(state, &manifest, path, id, context.grid.as_deref());
         return;
     }
     let has = |p| manifest.has(p);
@@ -326,13 +316,15 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
     std::thread::Builder::new()
         .name(format!("plugin {}", manifest.id))
         .spawn(move || {
-            let result = gogosql_plugins::host::run(
-                &wasm,
-                &run_manifest,
-                &run_entry,
-                invocation,
-                Limits::default(),
-            );
+            let result = modules::load(&path).and_then(|(wasm, _)| {
+                gogosql_plugins::host::run(
+                    &wasm,
+                    &run_manifest,
+                    &run_entry,
+                    invocation,
+                    Limits::default(),
+                )
+            });
             let _ = tx.send(result);
             ctx.request_repaint();
         })
@@ -385,7 +377,7 @@ fn ui_fn(ctx: egui::Context, plugin: String) -> gogosql_plugins::UiFn {
 fn start_export(
     state: &mut AppState,
     manifest: &Manifest,
-    wasm: Vec<u8>,
+    wasm: std::path::PathBuf,
     format: &str,
     grid: Option<&str>,
 ) {
@@ -420,7 +412,7 @@ fn start_export(
     let request = Box::new(ExportRequest {
         name: manifest.name.clone(),
         manifest: manifest.clone(),
-        wasm: Arc::new(wasm),
+        wasm,
         format: spec.clone(),
         columns,
         rows,
@@ -480,10 +472,11 @@ fn spawn_export(ctx: &egui::Context, request: Box<ExportRequest>, path: std::pat
 
 fn write_export(request: &ExportRequest, path: &std::path::Path) -> Result<Effects, String> {
     use std::io::Write;
+    let (wasm, _) = modules::load(&request.wasm)?;
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
     let mut out = gogosql_plugins::LimitedWriter::new(std::io::BufWriter::new(file), request.limit);
     let effects = gogosql_plugins::export_grid(
-        &request.wasm,
+        &wasm,
         &request.manifest,
         &request.format.id,
         &request.columns,
@@ -603,29 +596,51 @@ pub fn dialog_ui(
                 });
             }
             Item::Table { columns, rows } => {
-                egui::ScrollArea::both()
-                    .id_salt(("plugin_table", salt, i))
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new(("plugin_grid", salt, i))
+                // Virtualized: only the visible rows are laid out, whatever the plugin sends.
+                let width = columns
+                    .len()
+                    .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+                if width == 0 {
+                    continue;
+                }
+                let height = ui.text_style_height(&egui::TextStyle::Body) + 4.0;
+                ui.push_id(("plugin_table", salt, i), |ui| {
+                    egui::ScrollArea::horizontal().show(ui, |ui| {
+                        egui_extras::TableBuilder::new(ui)
                             .striped(true)
-                            .show(ui, |ui| {
-                                for c in columns.iter() {
-                                    ui.strong(c.as_str());
+                            .max_scroll_height(240.0)
+                            .columns(
+                                egui_extras::Column::auto().at_least(40.0).resizable(true),
+                                width,
+                            )
+                            .header(height, |mut row| {
+                                for c in 0..width {
+                                    row.col(|ui| {
+                                        ui.strong(columns.get(c).map_or("", String::as_str));
+                                    });
                                 }
-                                ui.end_row();
-                                for row in rows.iter() {
-                                    for cell in row {
-                                        match cell {
-                                            serde_json::Value::String(s) => ui.label(s.as_str()),
-                                            serde_json::Value::Null => ui.weak("NULL"),
-                                            other => ui.label(other.to_string()),
-                                        };
+                            })
+                            .body(|body| {
+                                body.rows(height, rows.len(), |mut row| {
+                                    let cells = &rows[row.index()];
+                                    for c in 0..width {
+                                        row.col(|ui| match cells.get(c) {
+                                            Some(serde_json::Value::String(s)) => {
+                                                ui.label(s.as_str());
+                                            }
+                                            Some(serde_json::Value::Null) => {
+                                                ui.weak("NULL");
+                                            }
+                                            Some(other) => {
+                                                ui.label(other.to_string());
+                                            }
+                                            None => {}
+                                        });
                                     }
-                                    ui.end_row();
-                                }
+                                });
                             });
                     });
+                });
             }
             Item::Separator => {
                 ui.separator();
@@ -885,6 +900,8 @@ pub fn menu(ui: &mut egui::Ui, state: &mut AppState) {
 #[derive(Default)]
 pub struct PluginsView {
     dialog: Option<crate::file_dialogs::PendingDialog>,
+    /// The module being read, validated and copied off the UI thread.
+    install: Option<super::file_job::FileJob<Result<gogosql_plugins::PreparedInstall, String>>>,
     message: Option<String>,
 }
 
@@ -979,6 +996,9 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
             });
         }
         if let Some(id) = remove {
+            if let Some(p) = store.get(&id) {
+                modules::forget(&p.path);
+            }
             if let Err(e) = store.remove(&id) {
                 view.message = Some(e);
             }
@@ -988,7 +1008,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
     });
     if ui
         .add_enabled(
-            view.dialog.is_none(),
+            view.dialog.is_none() && view.install.is_none(),
             egui::Button::new(t("Plugins_Install")),
         )
         .clicked()
@@ -1004,13 +1024,26 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
     if let Some(answer) = answer {
         view.dialog = None;
         if let Some(path) = answer {
-            view.message = Some(with_store(state, |store| match store.install(&path) {
-                Ok(m) => tf_strings("Plugins_Installed", &[m.name]),
-                Err(e) => e,
+            let dir = with_store(state, |store| store.dir().to_path_buf());
+            view.install = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
+                PluginStore::prepare_install(&dir, &path)
             }));
         }
     } else if view.dialog.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+    if let Some(done) = view.install.as_ref().and_then(|j| j.poll()) {
+        view.install = None;
+        view.message = Some(
+            match done.and_then(|prepared| {
+                // The old module (an update) is dropped from the cache: the next run reads the copy.
+                modules::forget(&prepared.target);
+                with_store(state, |store| store.register(prepared))
+            }) {
+                Ok(m) => tf_strings("Plugins_Installed", &[m.name]),
+                Err(e) => e,
+            },
+        );
     }
     if let Some(m) = &view.message {
         crate::widgets::hint(ui, m.clone());
@@ -1044,26 +1077,83 @@ fn intern_extension(ext: &str) -> &'static [&'static str] {
     leaked
 }
 
-/// A plugin's module and whether it streams, read once per file version: opening the export
-/// wizard again does not read every plugin from disk again.
-fn cached_wasm(path: &std::path::Path) -> Option<(Arc<Vec<u8>>, bool)> {
-    type Entry = (
-        std::path::PathBuf,
-        Option<std::time::SystemTime>,
-        Arc<Vec<u8>>,
-        bool,
-    );
-    static CACHE: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
-    let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-    let mut cache = CACHE.lock();
-    if let Some(e) = cache.iter().find(|e| e.0 == path && e.1 == modified) {
-        return Some((e.2.clone(), e.3));
+/// **Proxy** (GoF) over the plugin modules on disk: each is read once, off the UI thread, and
+/// kept with whether it streams until an install replaces the file ([`forget`]).
+mod modules {
+    use parking_lot::Mutex;
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    type Module = (Arc<Vec<u8>>, bool);
+
+    #[derive(Default)]
+    struct Cache {
+        loaded: HashMap<PathBuf, Module>,
+        loading: HashSet<PathBuf>,
     }
-    let wasm = Arc::new(std::fs::read(path).ok()?);
-    let streaming = gogosql_plugins::host::supports_streaming(&wasm);
-    cache.retain(|e| e.0 != path);
-    cache.push((path.to_path_buf(), modified, wasm.clone(), streaming));
-    Some((wasm, streaming))
+
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+
+    fn with<R>(f: impl FnOnce(&mut Cache) -> R) -> R {
+        f(CACHE.lock().get_or_insert_with(Cache::default))
+    }
+
+    /// The module, read now if it is not cached. Called only off the UI thread.
+    pub fn load(path: &Path) -> Result<Module, String> {
+        if let Some(m) = with(|c| c.loaded.get(path).cloned()) {
+            return Ok(m);
+        }
+        let wasm = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+        let module = wasm.map(|w| {
+            let streaming = gogosql_plugins::host::supports_streaming(&w);
+            (Arc::new(w), streaming)
+        });
+        with(|c| {
+            c.loading.remove(path);
+            if let Ok(m) = &module {
+                c.loaded.insert(path.to_path_buf(), m.clone());
+            }
+        });
+        module
+    }
+
+    /// The module if it is cached; otherwise a background read starts and `None` comes back
+    /// (the interface repaints when it is ready). For the UI thread.
+    pub fn cached(ctx: &egui::Context, path: &Path) -> Option<Module> {
+        let start = with(|c| {
+            if let Some(m) = c.loaded.get(path) {
+                return Err(m.clone());
+            }
+            Ok(c.loading.insert(path.to_path_buf()))
+        });
+        match start {
+            Err(m) => Some(m),
+            Ok(false) => None,
+            Ok(true) => {
+                let (ctx, path) = (ctx.clone(), path.to_path_buf());
+                let spawned = std::thread::Builder::new()
+                    .name("plugin module".into())
+                    .spawn(move || {
+                        if let Err(e) = load(&path) {
+                            tracing::warn!(target: "gogosql_ui", "Plugin module: {e}");
+                        }
+                        ctx.request_repaint();
+                    });
+                if spawned.is_err() {
+                    with(|c| c.loading.clear());
+                }
+                None
+            }
+        }
+    }
+
+    /// Drops a module whose file was replaced or removed.
+    pub fn forget(path: &Path) {
+        with(|c| {
+            c.loaded.remove(path);
+        });
+    }
 }
 
 /// The id an export format of a plugin has in the export wizard.
@@ -1098,7 +1188,7 @@ pub fn export_formats(state: &AppState) -> Vec<Arc<dyn gogosql_transfer::format:
             if !m.has(Permission::Export) || m.export_formats.is_empty() {
                 continue;
             }
-            let Some((wasm, streaming)) = cached_wasm(&p.path) else {
+            let Some((wasm, streaming)) = modules::cached(&state.ctx, &p.path) else {
                 continue;
             };
             for f in &m.export_formats {

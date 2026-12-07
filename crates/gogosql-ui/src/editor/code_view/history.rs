@@ -55,9 +55,20 @@ struct Step {
 pub struct History {
     undo: Vec<Step>,
     redo: Vec<Step>,
+    /// The text both stacks hold (removed plus inserted), kept under [`MAX_BYTES`].
+    bytes: usize,
 }
 
 const LIMIT: usize = 500;
+/// The most text the stacks keep: a format or a Replace all over a large script stores about
+/// the whole buffer twice per step, so the oldest steps go first past this.
+const MAX_BYTES: usize = 64 * 1024 * 1024;
+
+impl Step {
+    fn bytes(&self) -> usize {
+        self.diff.removed.len() + self.diff.inserted.len()
+    }
+}
 const MERGE_SECONDS: f64 = 1.0;
 
 impl History {
@@ -73,7 +84,7 @@ impl History {
         time: f64,
     ) -> Option<Diff> {
         let diff = diff(old, new)?;
-        self.redo.clear();
+        self.bytes -= self.redo.drain(..).map(|s| s.bytes()).sum::<usize>();
         if typing
             && diff.removed.is_empty()
             && let Some(last) = self.undo.last_mut()
@@ -83,20 +94,29 @@ impl History {
             && !diff.inserted.contains(char::is_whitespace)
         {
             last.diff.inserted.push_str(&diff.inserted);
+            self.bytes += diff.inserted.len();
             last.after = after;
             last.time = time;
             return Some(diff);
         }
-        self.undo.push(Step {
+        let step = Step {
             diff: diff.clone(),
             before,
             after,
             time,
             typing,
-        });
-        if self.undo.len() > LIMIT {
-            self.undo.remove(0);
+        };
+        self.bytes += step.bytes();
+        self.undo.push(step);
+        // Past the step count or the size, the oldest steps go (the newest always stays).
+        let mut drop = 0;
+        while self.undo.len() - drop > 1
+            && (self.undo.len() - drop > LIMIT || self.bytes > MAX_BYTES)
+        {
+            self.bytes -= self.undo[drop].bytes();
+            drop += 1;
         }
+        self.undo.drain(..drop);
         Some(diff)
     }
 
@@ -187,6 +207,26 @@ mod tests {
         // A new edit clears what could be redone.
         h.record("ab", "abc", at(2), at(3), false, 5.0);
         assert!(!h.can_redo());
+    }
+
+    #[test]
+    fn the_stacks_are_bounded_by_size() {
+        let mut h = History::default();
+        let big = "x".repeat(MAX_BYTES / 4);
+        let mut text = String::new();
+        for i in 0..8 {
+            let new = if i % 2 == 0 {
+                big.clone()
+            } else {
+                String::new()
+            };
+            h.record(&text, &new, at(0), at(0), false, i as f64 * 10.0);
+            text = new;
+        }
+        assert!(h.bytes <= MAX_BYTES, "{}", h.bytes);
+        assert!(h.undo.len() < 8);
+        let expected: usize = h.undo.iter().map(Step::bytes).sum();
+        assert_eq!(h.bytes, expected);
     }
 
     #[test]

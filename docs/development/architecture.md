@@ -12,7 +12,7 @@ Dependencies go downward: a crate uses only those listed above it.
 | Crate | Role |
 |---|---|
 | `gogosql-abstractions` | Plain data and small traits shared by every crate: values, results, metadata nodes, table definitions, errors (`GgsError`, codes `GGS-xxx-nnnn`), cancellation, task context, transfer types, history entries, settings |
-| `gogosql-sql` | SQL without a server: the `Dialect` trait, tokenizer, splitter, classifier, formatter, completion scope, name resolution, DDL generation, the MCP statement guard |
+| `gogosql-sql` | SQL without a server: the `Dialect` trait, the lexer (the one owner of every engine's quoting and comment rules), tokenizer, splitter, classifier, formatter, completion scope, name resolution, DDL generation, the MCP statement guard |
 | `gogosql-core` | Event bus, notifications, background tasks, error reporter, app paths, logging |
 | `gogosql-persistence` | JSON stores and the secret store (system keychain) |
 | `gogosql-localization` | The strings, in English, Italian, Spanish, French and German (`resources/*.json`, embedded at compile time) |

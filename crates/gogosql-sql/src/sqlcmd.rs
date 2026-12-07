@@ -294,21 +294,18 @@ fn expand_into(
                 });
             }
         }
-        // GO [n]
-        let mut words = trimmed.split_whitespace();
-        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("GO")) {
+        // GO [n] [-- comment]
+        if let Some(count) = crate::splitter::batch_separator_line(trimmed, "GO") {
             // A count past the bound (even one too long for an integer) is refused, never cut.
-            let count = match words.next() {
-                Some(n) if n.bytes().all(|b| b.is_ascii_digit()) => match n.parse::<usize>() {
+            let count = match count {
+                Some(n) => match n.parse::<usize>() {
                     Ok(n) if n <= MAX_REPEAT => n.max(1),
                     _ => return Err(SqlcmdError::RepeatTooLarge { line: line_no }),
                 },
-                _ => 1,
+                None => 1,
             };
-            if words.next().is_none() {
-                push_batch(out, batch, count);
-                continue;
-            }
+            push_batch(out, batch, count);
+            continue;
         }
         batch.push_str(&substitute(raw, &out.variables, line_no)?);
         batch.push('\n');

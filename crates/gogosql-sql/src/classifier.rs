@@ -3,7 +3,7 @@
 //! Decides what a statement does from its words, never from what the driver returned, and
 //! whether it may run on a read-only connection.
 
-use crate::tokenizer::{Token, TokenKind, tokenize};
+use crate::tokenizer::{Token, TokenKind, tokenize, tokenize_checked};
 use gogosql_abstractions::{SplitterOptions, StatementKind};
 
 const QUERY_KEYWORDS: &[&str] = &[
@@ -117,7 +117,32 @@ pub fn classify(statement: &str, options: Option<&SplitterOptions>) -> Statement
 }
 
 /// Whether a statement may run on a read-only connection.
+///
+/// Fail closed on the lexing: a statement with an unterminated string, comment or quote is
+/// refused, and where a session setting can change how the server reads quotes (see
+/// [`crate::lexer::readings`]) the text is split and checked under every reading.
 pub fn is_read_only_safe(
+    statement: &str,
+    kind: StatementKind,
+    options: Option<&SplitterOptions>,
+) -> bool {
+    let Some(options) = options else {
+        return tokenize_checked(statement, None).1 && reading_is_safe(statement, kind, None);
+    };
+    let readings = crate::lexer::readings(options);
+    if readings.len() == 1 {
+        return tokenize_checked(statement, Some(options)).1
+            && reading_is_safe(statement, kind, Some(options));
+    }
+    readings.iter().all(|reading| {
+        tokenize_checked(statement, Some(reading)).1
+            && crate::splitter::split(statement, reading)
+                .iter()
+                .all(|s| reading_is_safe(&s.text, s.kind, Some(reading)))
+    })
+}
+
+fn reading_is_safe(
     statement: &str,
     kind: StatementKind,
     options: Option<&SplitterOptions>,
@@ -133,8 +158,16 @@ pub fn is_read_only_safe(
     }
 
     match kind {
-        // PRAGMA name = value changes the database; PRAGMA name or name(arg) only reads.
-        StatementKind::Query => !(keyword == "PRAGMA" && tokens.iter().any(|t| t.text == "=")),
+        // A PRAGMA reads only when the shared rule knows it as a read (fail closed).
+        StatementKind::Query => {
+            keyword != "PRAGMA"
+                || tokens
+                    .iter()
+                    .position(|t| {
+                        t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("PRAGMA")
+                    })
+                    .is_some_and(|at| crate::pragma::is_read(&tokens, at))
+        }
         // BEGIN READ WRITE and START TRANSACTION READ WRITE override a session's read-only
         // default on PostgreSQL and MySQL.
         StatementKind::TransactionControl => !tokens
@@ -418,6 +451,66 @@ mod tests {
         let sql = "SELECT $$ DROP TABLE t $$";
         assert!(is_read_only_safe(sql, classify(sql, Some(&pg)), Some(&pg)));
         assert!(!is_read_only_safe(sql, classify(sql, None), None));
+    }
+
+    #[test]
+    fn read_only_lexes_mysql_and_oracle_as_their_servers() {
+        let mysql = SplitterOptions {
+            supports_backtick_identifiers: true,
+            supports_backslash_escapes: true,
+            supports_hash_line_comments: true,
+            dash_comment_needs_space: true,
+            supports_executable_comments: true,
+            double_quote_is_string: true,
+            backslash_depends_on_session: true,
+            double_quote_depends_on_session: true,
+            ..SplitterOptions::ansi()
+        };
+        let oracle = SplitterOptions {
+            supports_q_quotes: true,
+            supports_plsql_blocks: true,
+            ..SplitterOptions::ansi()
+        };
+        let all_safe = |sql: &str, options: &SplitterOptions| {
+            crate::splitter::split(sql, options)
+                .iter()
+                .all(|s| is_read_only_safe(&s.text, s.kind, Some(options)))
+                && is_read_only_safe(sql, classify(sql, Some(options)), Some(options))
+        };
+        for sql in [
+            "SELECT 5--1; DROP TABLE t",
+            "SELECT 1 /*!; DROP DATABASE prod */",
+            "SELECT 1 /*!50100 ; DROP DATABASE prod */",
+            r#"SELECT "\"", 1; GRANT ALL ON *.* TO x; SELECT "\"""#,
+            "SELECT 'unterminated",
+        ] {
+            assert!(!all_safe(sql, &mysql), "{sql}");
+        }
+        assert!(all_safe("SELECT 5 -- ; DROP TABLE t", &mysql));
+        assert!(all_safe(r#"SELECT "it's" FROM t"#, &mysql));
+        assert!(!all_safe(
+            "SELECT q'[ ' ]'; DELETE FROM t; ']' FROM dual",
+            &oracle
+        ));
+        assert!(all_safe(
+            "SELECT q'[it's; DELETE FROM t]' FROM dual",
+            &oracle
+        ));
+    }
+
+    #[test]
+    fn pragma_call_forms_that_set_are_writes() {
+        for sql in [
+            "PRAGMA writable_schema(1)",
+            "PRAGMA foreign_keys(0)",
+            "PRAGMA journal_mode(DELETE)",
+            "PRAGMA optimize",
+            "PRAGMA wal_checkpoint",
+        ] {
+            assert!(!safe(sql), "{sql}");
+        }
+        assert!(safe("PRAGMA foreign_keys"));
+        assert!(safe("PRAGMA table_info(t)"));
     }
 
     #[test]

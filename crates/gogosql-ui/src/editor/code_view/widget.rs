@@ -54,7 +54,7 @@ struct LayoutKey {
     style: u64,
     wrap: u32,
     pixels_per_point: u32,
-    hidden: Vec<(usize, usize)>,
+    hidden: super::folding::Hidden,
 }
 
 /// The galley of the shown text, kept across frames.
@@ -333,7 +333,7 @@ impl CodeView {
                 style: params.style_key,
                 wrap: wrap_width.to_bits(),
                 pixels_per_point: ui.ctx().pixels_per_point().to_bits(),
-                hidden: view.folding.hidden(),
+                hidden: view.folding.hidden().clone(),
             };
             let probe = ui.fonts_mut(|f| {
                 f.layout_no_wrap(" ".to_owned(), probe_font.clone(), Color32::PLACEHOLDER)
@@ -442,14 +442,13 @@ impl CodeView {
                     self.cursors.clamp(lines.char_count());
                     // A caret never hides inside a fold.
                     let mut revealed = false;
-                    for s in self.cursors.all().to_vec() {
+                    for s in self.cursors.all() {
                         revealed |= self.folding.reveal(s.head);
                         revealed |= self.folding.reveal(s.anchor);
                     }
                     // Folding may have changed through the gutter or a shortcut as well: lay out
                     // whenever the shown text is not the one laid out.
-                    let hidden = self.folding.hidden();
-                    if changed || revealed || hidden != map.hidden() {
+                    if changed || revealed || **self.folding.hidden() != *map.hidden() {
                         let (g, m) = layout(self, ui, text);
                         galley = g;
                         map = m;

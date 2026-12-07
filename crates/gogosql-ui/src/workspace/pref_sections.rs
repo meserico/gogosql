@@ -26,6 +26,10 @@ pub struct PrefView {
     capturing: Option<&'static str>,
     message: Option<String>,
     dialog: Option<crate::file_dialogs::PendingDialog>,
+    /// The settings file being read or written off the UI thread.
+    file_job: Option<super::file_job::FileJob<SettingsIo>>,
+    /// The guarded settings an imported file would change, waiting for the user's answer.
+    held: Option<HeldImport>,
     extensions: super::extensions::ExtensionsView,
     plugins: super::plugins::PluginsView,
 }
@@ -490,8 +494,9 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
     });
     // Capturing: the next key pressed becomes the binding; Escape cancels, Backspace unbinds.
     if let Some(id) = view.capturing {
-        let pressed = ui.input(|i| {
-            i.events.iter().find_map(|e| match e {
+        // The key is taken out of the queue, so Ctrl+N or Ctrl+W bind instead of acting.
+        let pressed = ui.input_mut(|i| {
+            let found = i.events.iter().find_map(|e| match e {
                 egui::Event::Key {
                     key,
                     pressed: true,
@@ -499,7 +504,11 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
                     ..
                 } => Some((*key, *modifiers)),
                 _ => None,
-            })
+            });
+            if let Some((key, modifiers)) = found {
+                i.consume_key(modifiers, key);
+            }
+            found
         });
         if let Some((key, modifiers)) = pressed {
             match key {
@@ -670,10 +679,111 @@ fn assistant(
     });
 }
 
+/// The largest settings file an import reads.
+const SETTINGS_FILE_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// What a settings file job reports.
+enum SettingsIo {
+    Exported(Result<(), String>),
+    Imported(Result<Box<UserSettings>, String>),
+}
+
+/// A security-relevant setting that a settings file never changes on its own: the import holds
+/// it back and lists it, and the user decides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// MCP mode, powers, remote access, port and allow-list.
+    McpServer,
+    /// The assistant's provider and address (where the API key is sent).
+    AssistantAddress,
+    /// External tools: programs the app starts.
+    ExternalTools,
+    /// The lock PIN.
+    Pin,
+}
+
+impl Guarded {
+    pub const ALL: [Guarded; 4] = [
+        Guarded::McpServer,
+        Guarded::AssistantAddress,
+        Guarded::ExternalTools,
+        Guarded::Pin,
+    ];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Guarded::McpServer => "Settings_ImportGuardMcp",
+            Guarded::AssistantAddress => "Settings_ImportGuardAi",
+            Guarded::ExternalTools => "Settings_ImportGuardTools",
+            Guarded::Pin => "Settings_ImportGuardPin",
+        }
+    }
+
+    fn differs(self, a: &UserSettings, b: &UserSettings) -> bool {
+        match self {
+            Guarded::McpServer => a.ext.mcp != b.ext.mcp,
+            Guarded::AssistantAddress => {
+                a.ext.ai.base_url != b.ext.ai.base_url || a.ext.ai.provider != b.ext.ai.provider
+            }
+            Guarded::ExternalTools => a.ext.external_tools != b.ext.external_tools,
+            Guarded::Pin => a.ext.lock_pin_hash != b.ext.lock_pin_hash,
+        }
+    }
+
+    /// Copies this setting from `from` into `into`.
+    fn copy(self, from: &UserSettings, into: &mut UserSettings) {
+        match self {
+            Guarded::McpServer => into.ext.mcp = from.ext.mcp.clone(),
+            Guarded::AssistantAddress => {
+                into.ext.ai.base_url = from.ext.ai.base_url.clone();
+                into.ext.ai.provider = from.ext.ai.provider;
+            }
+            Guarded::ExternalTools => into.ext.external_tools = from.ext.external_tools.clone(),
+            Guarded::Pin => into.ext.lock_pin_hash = from.ext.lock_pin_hash.clone(),
+        }
+    }
+}
+
+/// An import whose guarded settings wait for the user.
+pub struct HeldImport {
+    file: Box<UserSettings>,
+    pub guarded: Vec<Guarded>,
+}
+
+/// The one rule of a settings import: everything in the file applies, except the guarded
+/// settings, which keep the current values and are returned for the user to decide on.
+pub fn imported_from(
+    file: UserSettings,
+    current: &UserSettings,
+) -> (UserSettings, Option<HeldImport>) {
+    let guarded: Vec<Guarded> = Guarded::ALL
+        .into_iter()
+        .filter(|g| g.differs(&file, current))
+        .collect();
+    let mut applied = file.clone();
+    for g in &guarded {
+        g.copy(current, &mut applied);
+    }
+    let held = (!guarded.is_empty()).then(|| HeldImport {
+        file: Box::new(file),
+        guarded,
+    });
+    (applied, held)
+}
+
+impl HeldImport {
+    /// Applies the held settings too (the user agreed).
+    pub fn apply(&self, into: &mut UserSettings) {
+        for g in &self.guarded {
+            g.copy(&self.file, into);
+        }
+    }
+}
+
 /// The Export and Import buttons of the footer, and the pick-up of their file dialogs.
 pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView) {
     {
-        let idle = view.dialog.is_none();
+        let idle = view.dialog.is_none() && view.file_job.is_none();
         let json_filter = || vec![("JSON".to_string(), vec!["json".to_string()])];
         if ui
             .add_enabled(idle, egui::Button::new(t("Settings_Export")))
@@ -699,7 +809,8 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
             ));
         }
     }
-    // The dialogs run on their own thread; the answer is picked up here.
+    // The dialogs run on their own thread; the answer is picked up here, and the file itself
+    // is read or written by a job off the UI thread.
     let answer = view
         .dialog
         .as_ref()
@@ -709,25 +820,22 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
         match (purpose, answer) {
             (DialogPurpose::Other(tag), Some(path)) if tag == "settings_export" => {
                 let json = serde_json::to_string_pretty(edited).unwrap_or_default();
-                view.message = Some(match std::fs::write(&path, json) {
-                    Ok(()) => t("Settings_Exported"),
-                    Err(e) => e.to_string(),
-                });
+                view.file_job = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
+                    SettingsIo::Exported(std::fs::write(&path, json).map_err(|e| e.to_string()))
+                }));
             }
             (DialogPurpose::Other(tag), Some(path)) if tag == "settings_import" => {
-                match std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| {
-                        serde_json::from_str::<UserSettings>(&s).map_err(|e| e.to_string())
-                    }) {
-                    Ok(mut s) => {
-                        // The PIN is not taken from a file.
-                        s.ext.lock_pin_hash = edited.ext.lock_pin_hash.clone();
-                        *edited = s;
-                        view.message = Some(t("Settings_Imported"));
-                    }
-                    Err(e) => view.message = Some(e),
-                }
+                view.file_job = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
+                    SettingsIo::Imported(
+                        crate::results::file_io::read_limited(&path, SETTINGS_FILE_LIMIT)
+                            .map_err(|e| crate::results::file_io::error_text(&e))
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<UserSettings>(&bytes)
+                                    .map(Box::new)
+                                    .map_err(|e| e.to_string())
+                            }),
+                    )
+                }));
             }
             _ => {}
         }
@@ -735,7 +843,78 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(200));
     }
+    if let Some(done) = view.file_job.as_ref().and_then(|j| j.poll()) {
+        view.file_job = None;
+        view.message = Some(match done {
+            SettingsIo::Exported(Ok(())) => t("Settings_Exported"),
+            SettingsIo::Imported(Ok(file)) => {
+                let (applied, held) = imported_from(*file, edited);
+                *edited = applied;
+                view.held = held;
+                t("Settings_Imported")
+            }
+            SettingsIo::Exported(Err(e)) | SettingsIo::Imported(Err(e)) => e,
+        });
+    }
+    if let Some(held) = &view.held {
+        let mut answer = None;
+        card(ui, None, |ui| {
+            ui.label(RichText::new(t("Settings_ImportHeldTitle")).strong());
+            for g in &held.guarded {
+                ui.label(format!("• {}", t(g.label_key())));
+            }
+            ui.horizontal(|ui| {
+                if ui.button(t("Settings_ImportApplyHeld")).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button(t("Settings_ImportKeepHeld")).clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if let Some(apply) = answer {
+            if apply {
+                held.apply(edited);
+            }
+            view.held = None;
+        }
+    }
     if let Some(m) = &view.message {
         crate::widgets::hint(ui, m.clone());
+    }
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::{Guarded, imported_from};
+    use gogosql_abstractions::{McpMode, UserSettings};
+
+    #[test]
+    fn an_import_holds_back_the_guarded_settings() {
+        let current = UserSettings::default();
+        let mut file = UserSettings {
+            result_row_limit: current.result_row_limit + 7,
+            ..UserSettings::default()
+        };
+        file.ext.mcp.set_mode(McpMode::Administrator);
+        file.ext.mcp.allow_remote = true;
+        file.ext.ai.base_url = "https://elsewhere.example".into();
+        file.ext.external_tools.push(Default::default());
+        file.ext.lock_pin_hash = "hash".into();
+        let (applied, held) = imported_from(file.clone(), &current);
+        // Ordinary preferences apply at once.
+        assert_eq!(applied.result_row_limit, file.result_row_limit);
+        // Guarded ones keep the current values until the user agrees.
+        assert_eq!(applied.ext.mcp, current.ext.mcp);
+        assert_eq!(applied.ext.ai.base_url, current.ext.ai.base_url);
+        assert!(applied.ext.external_tools.is_empty());
+        assert!(applied.ext.lock_pin_hash.is_empty());
+        let held = held.expect("guarded settings are listed");
+        assert_eq!(held.guarded, Guarded::ALL.to_vec());
+        let mut agreed = applied.clone();
+        held.apply(&mut agreed);
+        assert_eq!(agreed, file);
+        // A file with nothing guarded asks nothing.
+        assert!(imported_from(current.clone(), &current).1.is_none());
     }
 }

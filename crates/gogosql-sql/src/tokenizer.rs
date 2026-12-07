@@ -5,7 +5,8 @@
 //! the input exactly, which is what lets the formatter and the highlighter work on tokens without
 //! ever losing a character the user typed.
 
-use crate::lex::{byte_at, char_at, is_identifier_char, next_index, prev_char};
+use crate::lex::{byte_at, char_at};
+use crate::lexer::{LexRules, LexState, scan_enclosed};
 use gogosql_abstractions::SplitterOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -42,11 +43,19 @@ const MULTI_CHARACTER_OPERATORS: &[&str] = &[
 /// that is what the editor did before it knew about dialects, and neither is valid anything else
 /// in ANSI SQL.
 pub fn tokenize<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Token<'a>> {
-    let brackets = options.is_none_or(|o| o.supports_bracket_identifiers);
-    let backticks = options.is_none_or(|o| o.supports_backtick_identifiers);
-    let hash_comments = options.is_some_and(|o| o.supports_hash_line_comments);
-    let nested = options.is_some_and(|o| o.supports_nested_block_comments);
-    let dollar_quotes = options.is_some_and(|o| o.supports_dollar_quoting);
+    tokenize_checked(sql, options).0
+}
+
+/// [`tokenize`], and whether every comment, string and quote was closed. A fail-closed reader
+/// (the MCP guard, the read-only check) refuses text that is not complete, since the server
+/// may read an unterminated construct differently.
+pub fn tokenize_checked<'a>(
+    sql: &'a str,
+    options: Option<&SplitterOptions>,
+) -> (Vec<Token<'a>>, bool) {
+    let rules = LexRules::of(options);
+    let mut state = LexState::default();
+    let hash_comments = rules.hash_comments;
 
     let mut tokens = Vec::new();
     let mut index = 0;
@@ -63,7 +72,6 @@ pub fn tokenize<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Toke
     while index < len {
         let start = index;
         let current = char_at(sql, index).unwrap_or('\0');
-        let next = byte_at(sql, index + 1);
 
         if current.is_whitespace() {
             while let Some(c) = char_at(sql, index) {
@@ -76,51 +84,11 @@ pub fn tokenize<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Toke
             continue;
         }
 
-        if current == '-' && next == b'-' {
-            index = scan_to_end_of_line(sql, index);
-            push(TokenKind::Comment, start, index);
-            continue;
-        }
-
-        if hash_comments && current == '#' {
-            // MySQL's line comment. Anywhere else # belongs to a name: SQL Server's #temp.
-            index = scan_to_end_of_line(sql, index);
-            push(TokenKind::Comment, start, index);
-            continue;
-        }
-
-        if current == '/' && next == b'*' {
-            index = scan_block_comment(sql, index, nested);
-            push(TokenKind::Comment, start, index);
-            continue;
-        }
-
-        if current == '\'' {
-            index = scan_quoted(sql, index, b'\'', honours_backslash(sql, index, options));
-            push(TokenKind::Literal, start, index);
-            continue;
-        }
-
-        if current == '"' || (backticks && current == '`') {
-            index = scan_quoted(sql, index, current as u8, false);
-            push(TokenKind::QuotedIdentifier, start, index);
-            continue;
-        }
-
-        if brackets && current == '[' {
-            index = scan_bracketed(sql, index);
-            push(TokenKind::QuotedIdentifier, start, index);
-            continue;
-        }
-
-        if dollar_quotes
-            && current == '$'
-            && let Some(after_body) = try_scan_dollar_quoted(sql, index)
-        {
+        if let Some((kind, end)) = scan_enclosed(sql, index, &rules, &mut state) {
             // A $$ body is a literal: the formatter must not reflow it, and the read-only
             // check must not read the code of a function as the statement itself.
-            index = after_body;
-            push(TokenKind::Literal, start, index);
+            index = end;
+            push(kind, start, index);
             continue;
         }
 
@@ -138,25 +106,26 @@ pub fn tokenize<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Toke
         if is_word_char(current) && !(hash_comments && current == '#') {
             index = scan_word(sql, index, hash_comments);
 
-            // U&'x' (Unicode escape string): the '&' is part of the prefix.
-            if index == start + 1 && matches!(current, 'U' | 'u') && sql[index..].starts_with("&'")
-            {
-                index = scan_quoted(
-                    sql,
-                    index + 1,
-                    b'\'',
-                    honours_backslash(sql, index + 1, options),
-                );
-                push(TokenKind::Literal, start, index);
-                continue;
-            }
-
             // A one- or two-letter prefix glued to a string is part of the literal: N'x', E'x',
-            // X'FF', B'1', U&'x'. Taken apart, the formatter put a space between them, and on
-            // SQL Server N 'x' is a column called N with an alias.
-            if byte_at(sql, index) == b'\'' && is_literal_prefix(&sql[start..index]) {
-                index = scan_quoted(sql, index, b'\'', honours_backslash(sql, index, options));
-                push(TokenKind::Literal, start, index);
+            // X'FF', B'1', U&'x', Oracle's q'[x]'. Taken apart, the formatter put a space between
+            // them, and on SQL Server N 'x' is a column called N with an alias.
+            let quote = if index == start + 1
+                && matches!(current, 'U' | 'u')
+                && sql[index..].starts_with("&'")
+            {
+                Some(index + 1)
+            } else if byte_at(sql, index) == b'\''
+                && is_literal_prefix(&sql[start..index], rules.q_quotes)
+            {
+                Some(index)
+            } else {
+                None
+            };
+            if let Some(quote) = quote
+                && let Some((kind, end)) = scan_enclosed(sql, quote, &rules, &mut state)
+            {
+                index = end;
+                push(kind, start, index);
                 continue;
             }
 
@@ -175,18 +144,20 @@ pub fn tokenize<'a>(sql: &'a str, options: Option<&SplitterOptions>) -> Vec<Toke
         push(TokenKind::Punctuation, start, index);
     }
 
-    tokens
+    let complete = state.is_complete();
+    (tokens, complete)
 }
 
 pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$' | '@' | '#')
 }
 
-fn is_literal_prefix(word: &str) -> bool {
-    matches!(
-        word.to_ascii_uppercase().as_str(),
-        "N" | "E" | "X" | "B" | "U&" | "_UTF8MB4" | "_UTF8"
-    )
+fn is_literal_prefix(word: &str, q_quotes: bool) -> bool {
+    match word.to_ascii_uppercase().as_str() {
+        "N" | "E" | "X" | "B" | "_UTF8MB4" | "_UTF8" => true,
+        "Q" | "NQ" => q_quotes,
+        _ => false,
+    }
 }
 
 fn scan_word(sql: &str, mut index: usize, hash_comments: bool) -> usize {
@@ -209,122 +180,6 @@ fn scan_word(sql: &str, mut index: usize, hash_comments: bool) -> usize {
         index += c.len_utf8();
     }
     index
-}
-
-fn honours_backslash(sql: &str, quote: usize, options: Option<&SplitterOptions>) -> bool {
-    let Some(options) = options else {
-        return false;
-    };
-    if options.supports_backslash_escapes {
-        return true;
-    }
-    options.supports_escape_string_prefix
-        && matches!(prev_char(sql, quote), 'E' | 'e')
-        && !is_identifier_char(prev_char(sql, quote - 1))
-}
-
-fn scan_to_end_of_line(sql: &str, mut index: usize) -> usize {
-    let bytes = sql.as_bytes();
-    while index < bytes.len() && bytes[index] != b'\n' && bytes[index] != b'\r' {
-        index += 1;
-    }
-    index
-}
-
-fn scan_block_comment(sql: &str, mut index: usize, nested: bool) -> usize {
-    let bytes = sql.as_bytes();
-    let mut depth = 1;
-    index += 2;
-    while index < bytes.len() {
-        if nested && bytes[index] == b'/' && byte_at(sql, index + 1) == b'*' {
-            depth += 1;
-            index += 2;
-            continue;
-        }
-        if bytes[index] == b'*' && byte_at(sql, index + 1) == b'/' {
-            depth -= 1;
-            index += 2;
-            if depth == 0 {
-                return index;
-            }
-            continue;
-        }
-        index += 1;
-    }
-    bytes.len()
-}
-
-fn scan_quoted(sql: &str, mut index: usize, quote: u8, backslash_escapes: bool) -> usize {
-    let bytes = sql.as_bytes();
-    index += 1;
-    while index < bytes.len() {
-        if backslash_escapes && bytes[index] == b'\\' && index + 1 < bytes.len() {
-            // Skip the backslash and the whole character it escapes.
-            index = next_index(sql, index + 1);
-            continue;
-        }
-        if bytes[index] == quote {
-            // A doubled quote is the escape every supported engine uses, so it stays inside.
-            if byte_at(sql, index + 1) == quote {
-                index += 2;
-                continue;
-            }
-            return index + 1;
-        }
-        index += 1;
-    }
-    // An unterminated literal is a broken statement; the rest of the text is kept as it is so
-    // formatting never deletes what the user typed.
-    bytes.len()
-}
-
-fn scan_bracketed(sql: &str, mut index: usize) -> usize {
-    let bytes = sql.as_bytes();
-    index += 1;
-    while index < bytes.len() {
-        if bytes[index] == b']' {
-            if byte_at(sql, index + 1) == b']' {
-                index += 2;
-                continue;
-            }
-            return index + 1;
-        }
-        index += 1;
-    }
-    bytes.len()
-}
-
-/// Reads a `$tag$` at `index`; `None` when no tag stands there. Shared with the splitter.
-pub(crate) fn read_dollar_tag(sql: &str, index: usize) -> Option<&str> {
-    let mut cursor = index + 1;
-    // A tag cannot start with a digit: $1 is a positional parameter, not the start of a body.
-    if byte_at(sql, cursor).is_ascii_digit() {
-        return None;
-    }
-    while let Some(c) = char_at(sql, cursor) {
-        if !(c.is_alphanumeric() || c == '_') {
-            break;
-        }
-        cursor += c.len_utf8();
-    }
-    if byte_at(sql, cursor) != b'$' {
-        return None;
-    }
-    Some(&sql[index..=cursor])
-}
-
-fn try_scan_dollar_quoted(sql: &str, index: usize) -> Option<usize> {
-    // Not after a name character: in a$b$ the dollars belong to the name.
-    if index > 0 && is_identifier_char(prev_char(sql, index)) {
-        return None;
-    }
-    let tag = read_dollar_tag(sql, index)?;
-    let body_start = index + tag.len();
-    Some(
-        sql[body_start..]
-            .find(tag)
-            .map_or(sql.len(), |p| body_start + p + tag.len()),
-    )
 }
 
 #[cfg(test)]
@@ -485,5 +340,41 @@ mod tests {
         assert_eq!(tokens[0], (TokenKind::Comment, "/* a /* b */ c */".into()));
         let tokens = kinds("/* a /* b */ c */x", None);
         assert_eq!(tokens[0], (TokenKind::Comment, "/* a /* b */".into()));
+    }
+
+    #[test]
+    fn reads_mysql_and_oracle_literals_whole() {
+        let mysql = SplitterOptions {
+            dash_comment_needs_space: true,
+            supports_executable_comments: true,
+            double_quote_is_string: true,
+            supports_backslash_escapes: true,
+            ..SplitterOptions::ansi()
+        };
+        let (tokens, complete) =
+            tokenize_checked("SELECT 1 /*!50100 DROP */ \"a\\\"b\"", Some(&mysql));
+        assert!(complete);
+        let seen: Vec<_> = tokens
+            .iter()
+            .filter(|t| t.is_significant())
+            .map(|t| (t.kind, t.text))
+            .collect();
+        assert_eq!(
+            seen,
+            vec![
+                (TokenKind::Word, "SELECT"),
+                (TokenKind::Word, "1"),
+                (TokenKind::Word, "DROP"),
+                (TokenKind::Literal, "\"a\\\"b\""),
+            ]
+        );
+        let oracle = SplitterOptions {
+            supports_q_quotes: true,
+            ..SplitterOptions::ansi()
+        };
+        let tokens = kinds("x := q'[a'b]' || nq'{c}'", Some(&oracle));
+        assert_eq!(tokens[4], (TokenKind::Literal, "q'[a'b]'".into()));
+        assert_eq!(tokens[8], (TokenKind::Literal, "nq'{c}'".into()));
+        assert!(!tokenize_checked("SELECT 'a", None).1);
     }
 }

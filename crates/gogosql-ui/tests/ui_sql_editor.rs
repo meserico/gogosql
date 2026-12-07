@@ -308,3 +308,18 @@ fn an_unchanged_text_reuses_its_layout_and_an_edit_or_undo_lays_out_again() {
         "undo, made in place, lays out again"
     );
 }
+
+#[test]
+fn find_replace_and_go_to_line_fields_have_names() {
+    use gogosql_ui::commands::EditorAction;
+    let mut h = harness("select 1\nselect 2");
+    settle(&mut h);
+    h.state_mut().apply(EditorAction::Replace);
+    settle(&mut h);
+    h.get_by_role_and_label(Role::TextInput, "Find");
+    h.get_by_role_and_label(Role::TextInput, "Replace with");
+    h.state_mut().apply(EditorAction::GoToLine);
+    settle(&mut h);
+    // Named through its label ("Line (1–2):"), linked to the field.
+    h.get_by(|n| n.role() == Role::TextInput && n.label().is_some_and(|l| l.contains("Line (1")));
+}

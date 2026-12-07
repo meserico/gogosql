@@ -184,18 +184,29 @@ pub fn matching_bracket(
     caret: usize,
     options: Option<&SplitterOptions>,
 ) -> Option<(usize, usize)> {
-    let brackets: Vec<(usize, char)> = tokenize(text, options)
+    bracket_partner(&bracket_tokens(text, options), caret)
+}
+
+/// The round brackets of a text outside strings and comments, in order: tokenized once per
+/// change of the text, then searched on every caret move by [`bracket_partner`].
+pub fn bracket_tokens(text: &str, options: Option<&SplitterOptions>) -> Vec<(usize, char)> {
+    tokenize(text, options)
         .into_iter()
         .filter(|t| t.kind == TokenKind::Punctuation && matches!(t.text, "(" | ")"))
         .map(|t| (t.start, t.text.chars().next().unwrap_or('(')))
-        .collect();
-    let at = brackets
-        .iter()
-        .position(|(b, _)| *b + 1 == caret)
-        .or_else(|| brackets.iter().position(|(b, _)| *b == caret))?;
+        .collect()
+}
+
+/// The bracket next to the caret in a list from [`bracket_tokens`], and its partner.
+pub fn bracket_partner(brackets: &[(usize, char)], caret: usize) -> Option<(usize, usize)> {
+    let find = |at: usize| brackets.binary_search_by_key(&at, |(b, _)| *b).ok();
+    let at = caret
+        .checked_sub(1)
+        .and_then(find)
+        .or_else(|| find(caret))?;
     let (pos, ch) = brackets[at];
+    let mut depth = 0i32;
     if ch == '(' {
-        let mut depth = 0i32;
         for &(p, c) in &brackets[at..] {
             depth += if c == '(' { 1 } else { -1 };
             if depth == 0 {
@@ -203,7 +214,6 @@ pub fn matching_bracket(
             }
         }
     } else {
-        let mut depth = 0i32;
         for &(p, c) in brackets[..=at].iter().rev() {
             depth += if c == ')' { 1 } else { -1 };
             if depth == 0 {

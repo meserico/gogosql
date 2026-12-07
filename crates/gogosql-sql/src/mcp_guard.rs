@@ -14,7 +14,7 @@
 //! never panics: malformed input is classified as needing every power.
 
 use crate::splitter::split;
-use crate::tokenizer::{Token, TokenKind, tokenize};
+use crate::tokenizer::{Token, TokenKind, tokenize, tokenize_checked};
 use gogosql_abstractions::{McpPower as P, McpPowers, SplitterOptions};
 
 /// The engine whose rules apply.
@@ -151,6 +151,27 @@ pub(crate) fn classify_unguarded(
     options: &SplitterOptions,
 ) -> Requirement {
     let mut req = Requirement::default();
+    // Fail closed on the lexing itself: every reading the server could make (a session setting
+    // can switch backslash escapes or `"` strings) is classified and the needs are added up, and
+    // a text with an unterminated string, comment or quote is refused outright, since the server
+    // may end it elsewhere.
+    for reading in crate::lexer::readings(options) {
+        if !tokenize_checked(sql, Some(&reading)).1 {
+            req.unrecognised
+                .get_or_insert_with(|| sql.chars().take(40).collect());
+            return req;
+        }
+        classify_reading(sql, engine, &reading, &mut req);
+    }
+    req
+}
+
+fn classify_reading(
+    sql: &str,
+    engine: McpEngine,
+    options: &SplitterOptions,
+    req: &mut Requirement,
+) {
     for statement in split(sql, options) {
         let tokens: Vec<Token> = tokenize(&statement.text, Some(options))
             .into_iter()
@@ -173,11 +194,10 @@ pub(crate) fn classify_unguarded(
             engine,
             tokens: &tokens,
             words: &words,
-            req: &mut req,
+            req,
         }
         .run();
     }
-    req
 }
 
 struct Statement<'a, 'r> {
@@ -575,11 +595,7 @@ impl<'a> Statement<'a, '_> {
     }
 
     fn pragma(&mut self, i: usize) {
-        let name = self.w(i + 1).rsplit('.').next().unwrap_or("").to_string();
-        let assigns = self.punct(i + 2, "=");
-        let call = self.punct(i + 2, "(");
-        let read = !assigns && (!call || PRAGMA_READS.contains(&name.as_str()));
-        if read {
+        if crate::pragma::is_read(self.tokens, i) {
             self.req.need(&[P::ReadMetadata]);
         } else if self.engine == McpEngine::Sqlite {
             self.req.need(&[P::LitePragmaWrite]);
@@ -1099,28 +1115,6 @@ const SP_READS: &[&str] = &[
     "sp_table_privileges",
     "sp_column_privileges",
     "sp_datatype_info",
-];
-
-const PRAGMA_READS: &[&str] = &[
-    "TABLE_INFO",
-    "TABLE_XINFO",
-    "INDEX_LIST",
-    "INDEX_INFO",
-    "INDEX_XINFO",
-    "FOREIGN_KEY_LIST",
-    "FOREIGN_KEY_CHECK",
-    "INTEGRITY_CHECK",
-    "QUICK_CHECK",
-    "FUNCTION_LIST",
-    "MODULE_LIST",
-    "PRAGMA_LIST",
-    "COLLATION_LIST",
-    "DATABASE_LIST",
-    "TABLE_LIST",
-    "STORAGE_INFO",
-    "SHOW_TABLES",
-    "SHOW_TABLES_EXPANDED",
-    "SHOW",
 ];
 
 /// Built-in functions, keywords followed by a bracket and type names: calling these never needs

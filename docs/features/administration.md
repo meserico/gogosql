@@ -176,7 +176,8 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **Where:** Database > Server Properties.
 - **How:** three tabs. General: read-only facts about the connection: product, version, engine,
   database, environment tag, read-only flag, and what the engine supports (numbered columns,
-  column types offered, quoted names, statement terminator, row limit syntax). Variables: the
+  column types offered, quoted names, statement terminator, row limit syntax: `WHERE ROWNUM <= n`
+  on Oracle before 12c). Variables: the
   server variables, editable (see Server variables). Sizes: Database sizes and Table sizes, with
   Filter databases and tables and Refresh now. Each tab is read the first time it opens.
   Closing the dialog stops reads still running; a failed read shows its coded error in the tab.

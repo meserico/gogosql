@@ -24,12 +24,18 @@ fn options(engine: McpEngine) -> SplitterOptions {
             supports_hash_line_comments: true,
             routine_bodies: RoutineBodyRule::BeginEnd,
             supports_delimiter_directive: true,
+            dash_comment_needs_space: true,
+            supports_executable_comments: true,
+            double_quote_is_string: true,
+            backslash_depends_on_session: true,
+            double_quote_depends_on_session: true,
             ..ansi
         },
         McpEngine::Oracle => SplitterOptions {
             batch_separator_word: Some("/"),
             routine_bodies: RoutineBodyRule::UntilBatchSeparator,
             supports_plsql_blocks: true,
+            supports_q_quotes: true,
             ..ansi
         },
         McpEngine::Sqlite => SplitterOptions {
@@ -870,4 +876,100 @@ fn exec_reads_a_quoted_procedure_name() {
         "EXEC [master]..[xp_cmdshell] 'dir'",
         P::MsXpCmdshell,
     );
+}
+
+/// Every lexing vector where the server reads code that a careless lexer takes for a comment or
+/// a string: each must be refused in read-only mode.
+#[test]
+fn mysql_text_is_lexed_as_the_server_reads_it() {
+    // `--` without a space is minus minus: the DROP runs.
+    needs(MySql, "SELECT 5--1; DROP TABLE t", P::Drop);
+    refused(MySql, ReadOnly, "SELECT 5--1; DROP TABLE t");
+    // `-- ` with a space is a comment.
+    lacks(MySql, "SELECT 5 -- ; DROP TABLE t", P::Drop);
+    // Executable comments are code, versioned or not, MySQL or MariaDB.
+    needs(
+        MySql,
+        "SELECT 1 /*! , LOAD_FILE('/etc/passwd') */",
+        P::Files,
+    );
+    needs(MySql, "SELECT 1 /*!; DROP DATABASE prod */", P::Drop);
+    needs(MySql, "SELECT 1 /*!50100 ; DROP DATABASE prod */", P::Drop);
+    needs(
+        MySql,
+        "SELECT 1 /*M!100100 ; DROP DATABASE prod */",
+        P::Drop,
+    );
+    refused(MySql, ReadOnly, "SELECT 1 /*!; DROP DATABASE prod */");
+    // A plain comment stays a comment.
+    lacks(MySql, "SELECT 1 /* ; DROP DATABASE prod */", P::Drop);
+    // `"` is a string with backslash escapes: the GRANT is a statement of its own.
+    needs(
+        MySql,
+        r#"SELECT "\"", 1; GRANT ALL ON *.* TO x; SELECT "\"""#,
+        P::Security,
+    );
+    refused(
+        MySql,
+        ReadOnly,
+        r#"SELECT "\"", 1; GRANT ALL ON *.* TO x; SELECT "\"""#,
+    );
+    // The other way round (ANSI_QUOTES, NO_BACKSLASH_ESCAPES): checked too.
+    refused(MySql, ReadOnly, r#"SELECT 'a\'; DROP TABLE t; SELECT ''"#);
+    // Unterminated text is refused outright.
+    assert!(req(MySql, "SELECT 'abc").unrecognised.is_some());
+    assert!(
+        req(MySql, "SELECT 1 /*! DROP TABLE t")
+            .unrecognised
+            .is_some()
+    );
+    ok(MySql, ReadOnly, r#"SELECT "it's", `a b` FROM t -- note"#);
+}
+
+#[test]
+fn oracle_q_quotes_hide_nothing() {
+    let r = req(Oracle, "SELECT q'[ ' ]', evil_fn(1), ']' FROM dual");
+    assert!(r.powers.has(P::ExecuteFunctions));
+    assert_eq!(r.functions, vec!["EVIL_FN".to_string()]);
+    // `mcp_exec` checks every function listed for autonomous transactions.
+    for sql in [
+        "SELECT q'{ ' }', evil_fn(1), '}' FROM dual",
+        "SELECT Q'( ' )', evil_fn(1), ')' FROM dual",
+        "SELECT q'< ' >', evil_fn(1), '>' FROM dual",
+        "SELECT nq'! ' !', evil_fn(1), '!' FROM dual",
+    ] {
+        assert!(
+            req(Oracle, sql).functions.contains(&"EVIL_FN".to_string()),
+            "{sql}"
+        );
+    }
+    // A quote and a `;` inside the body stay inside.
+    ok(Oracle, ReadOnly, "SELECT q'[it's; ok]' FROM dual");
+    lacks(Oracle, "SELECT q'[x'; DROP TABLE t; ']' FROM dual", P::Drop);
+}
+
+#[test]
+fn only_known_pragmas_are_reads() {
+    for sql in [
+        "PRAGMA optimize",
+        "PRAGMA incremental_vacuum",
+        "PRAGMA wal_checkpoint",
+        "PRAGMA shrink_memory",
+        "PRAGMA writable_schema(1)",
+    ] {
+        needs(Sqlite, sql, P::LitePragmaWrite);
+        refused(Sqlite, ReadOnly, sql);
+    }
+    for sql in [
+        "PRAGMA force_checkpoint",
+        "PRAGMA enable_profiling",
+        "PRAGMA disable_optimizer",
+        "PRAGMA enable_checkpoint_on_shutdown",
+    ] {
+        needs(DuckDb, sql, P::ServerConfig);
+        refused(DuckDb, ReadOnly, sql);
+    }
+    ok(Sqlite, ReadOnly, "PRAGMA user_version");
+    ok(DuckDb, ReadOnly, "PRAGMA database_size");
+    ok(DuckDb, ReadOnly, "PRAGMA version");
 }

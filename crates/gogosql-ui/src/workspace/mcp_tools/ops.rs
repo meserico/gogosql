@@ -105,9 +105,11 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
                 .history
                 .search(&c.arg("filter"), limit)
                 .map_err(|e| e.to_string())?;
+            let allowed = c.connection_filter();
             Ok(Json::Array(
                 entries
                     .into_iter()
+                    .filter(|e| allowed(Some(e.connection_id), &e.connection_name))
                     .map(|e| serde_json::to_value(e).unwrap_or_default())
                     .collect(),
             ))
@@ -118,6 +120,14 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
                 .library()
                 .map(|l| l.bookmarks.load())
                 .unwrap_or_default();
+            let allowed = c.connection_filter();
+            let bookmarks: Vec<_> = bookmarks
+                .into_iter()
+                .filter(|b| {
+                    (b.connection_id.is_none() && b.connection_name.is_empty())
+                        || allowed(b.connection_id, &b.connection_name)
+                })
+                .collect();
             Ok(json!({
                 "bookmarks": bookmarks,
                 "snippets": crate::editor::snippets::SNIPPETS.iter().map(|s| json!({"label": s.label, "body": s.body})).collect::<Vec<_>>(),
@@ -129,6 +139,7 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
                 .library()
                 .ok_or("Work sessions are not available here.")?;
             let sessions = lib.work.load();
+            let allowed = c.connection_filter();
             Ok(Json::Array(
                 sessions
                     .sessions
@@ -138,7 +149,12 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
                             "id": w.id.to_string(),
                             "name": w.name,
                             "active": sessions.active == Some(w.id),
-                            "connectionIds": w.connection_ids,
+                            "connectionIds": w
+                                .connection_ids
+                                .iter()
+                                .filter(|id| allowed(Some(**id), ""))
+                                .map(|id| id.to_string())
+                                .collect::<Vec<_>>(),
                             "documents": w.documents.len(),
                             "updated": w.updated,
                         })
@@ -719,7 +735,17 @@ fn export_query(c: &Ctx) -> Result<Json, String> {
     if !req.is_read() {
         return Err("Refused: export_query only exports reads.".into());
     }
-    let path = std::path::PathBuf::from(c.arg("path"));
+    let path = export_path(&c.arg("path"))?;
+    // A file write is a write: the user sees the path and whether it is replaced.
+    let what = if path.exists() {
+        format!(
+            "Export to {} (replaces the existing file)\n\n{sql}",
+            path.display()
+        )
+    } else {
+        format!("Export to {} (new file)\n\n{sql}", path.display())
+    };
+    c.approve_file(&s, &what)?;
     let service = gogosql_transfer::TransferService::new(std::sync::Arc::new(
         gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
     ));
@@ -752,6 +778,49 @@ fn export_query(c: &Ctx) -> Result<Json, String> {
         )
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(json!({"path": path.display().to_string(), "rows": result.row_count}))
+}
+
+/// The path policy of `export_query`: absolute, no `..`, a file name with an extension the
+/// export writes (`.csv`, `.json`, `.txt`), never a hidden file nor a file inside a hidden
+/// folder of the home folder (`~/.ssh`, `~/.config`).
+fn export_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    use std::path::Component;
+    let path = std::path::PathBuf::from(raw);
+    if !path.is_absolute() {
+        return Err("Refused: the export path must be absolute.".into());
+    }
+    if path.components().any(|c| c == Component::ParentDir) {
+        return Err("Refused: the export path may not contain '..'.".into());
+    }
+    let hidden = |p: &std::path::Path| {
+        p.components()
+            .any(|c| matches!(c, Component::Normal(n) if n.to_string_lossy().starts_with('.')))
+    };
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(std::env::var_os)
+        .map(std::path::PathBuf::from);
+    let in_home_hidden = home
+        .as_deref()
+        .and_then(|h| path.parent()?.strip_prefix(h).ok())
+        .is_some_and(hidden);
+    let file_hidden = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with('.'));
+    if in_home_hidden || file_hidden {
+        return Err(
+            "Refused: the export may not write hidden files or into hidden folders of the home folder."
+                .into(),
+        );
+    }
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if !matches!(ext.as_str(), "csv" | "json" | "txt") {
+        return Err("Refused: the export file must end in .csv, .json or .txt.".into());
+    }
+    Ok(path)
 }
 
 /// The app's import service (`gogosql_transfer::TransferService`): the CSV reader, column
@@ -1163,7 +1232,13 @@ fn kill(c: &Ctx) -> Result<Json, String> {
         _ => {}
     }
     let id = c.arg("id");
-    c.approve_write(&s, &format!("KILL {id}"))?;
+    // The exact statement the engine runs is what the user approves; an id the provider
+    // rejects is refused before anyone is asked.
+    let statement = s
+        .provider()
+        .kill_session_sql(&id)
+        .ok_or("This engine cannot end that session (the id is not valid here).")?;
+    c.approve_write(&s, &statement)?;
     s.kill_session(&id).map_err(|e| e.to_string())?;
     Ok(json!({"killed": id}))
 }

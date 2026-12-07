@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod connection_form;
 pub mod extensions;
+pub mod file_job;
 pub mod keyboard;
 pub mod keymap;
 pub mod mcp;
@@ -275,9 +276,33 @@ fn redact_with(
     let mut out = text.to_string();
     for v in values {
         if out.contains(v) {
-            out = out.replace(v, PRIVACY_MASK);
+            out = replace_whole(&out, v, PRIVACY_MASK);
         }
     }
+    out
+}
+
+/// `text` with each occurrence of `value` that stands on its own (no letter, digit or `_` right
+/// before or after it) replaced: a port "1" or a database "db" is masked where it is quoted,
+/// not inside every word that contains it.
+fn replace_whole(text: &str, value: &str, mask: &str) -> String {
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (at, _) in text.match_indices(value) {
+        if at < last {
+            continue;
+        }
+        let before = text[..at].chars().next_back();
+        let after = text[at + value.len()..].chars().next();
+        if word(before) || word(after) {
+            continue;
+        }
+        out.push_str(&text[last..at]);
+        out.push_str(mask);
+        last = at + value.len();
+    }
+    out.push_str(&text[last..]);
     out
 }
 
@@ -341,5 +366,17 @@ mod privacy_tests {
         let out = redact_with(&d, text, true);
         assert!(!out.contains("alice") && !out.contains("example") && !out.contains("5432"));
         assert!(!out.contains("prod"));
+    }
+
+    #[test]
+    fn short_values_are_masked_only_as_whole_words() {
+        let mut d = descriptor();
+        d.display_name = "db".into();
+        d.parameters.insert("Port".into(), "1".into());
+        let out = redact_with(&d, "database db on port 1 (v1.15)", true);
+        assert_eq!(
+            out,
+            format!("database {PRIVACY_MASK} on port {PRIVACY_MASK} (v1.15)")
+        );
     }
 }

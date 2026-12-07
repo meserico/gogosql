@@ -514,8 +514,6 @@ pub fn add_cursor_vertical(
     })
 }
 
-/// Shift+Tab: removes one indentation level (a tab, or up to `width` leading spaces) from
-/// every line touched by a selection. `None` when no line is indented.
 /// Tab over a selection of several lines: one indent at the start of every line the
 /// selections touch; the selections grow with their lines.
 pub fn indent(text: &str, cursors: &Cursors, width: usize, spaces: bool) -> (String, Cursors) {
@@ -569,6 +567,8 @@ pub fn indent(text: &str, cursors: &Cursors, width: usize, spaces: bool) -> (Str
     (out, moved)
 }
 
+/// Shift+Tab: removes one indentation level (a tab, or up to `width` leading spaces) from
+/// every line touched by a selection. `None` when no line is indented.
 pub fn outdent(text: &str, cursors: &Cursors, width: usize) -> Option<(String, Cursors)> {
     let chars: Vec<char> = text.chars().collect();
     let lines = Lines::new(&chars);

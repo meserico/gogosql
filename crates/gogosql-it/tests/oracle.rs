@@ -828,3 +828,37 @@ fn connect_with_an_empty_service_name() {
     );
     s.close();
 }
+
+/// `q'[…]'` is one literal: a function call written after a quote inside it is still seen, so
+/// read-only mode refuses it (and the autonomous-transaction check would see it too).
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn mcp_q_quotes_hide_no_function() {
+    use gogosql_abstractions::{CancellationToken, McpMode};
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let s = session();
+    let t = table(&s, "mcp_qquote");
+    let read_only = |sql: &str| {
+        run_checked(
+            &s,
+            sql,
+            McpGrant {
+                powers: McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        "SELECT q'[ ' ]', app.evil_fn(1), ']' FROM dual",
+        "SELECT q'{ ' }', evil_fn(1), '}' FROM dual",
+        "SELECT nq'! ' !', evil_fn(1), '!' FROM dual",
+    ] {
+        let refused = read_only(sql).unwrap_err();
+        assert!(!refused.is_empty(), "{sql}");
+    }
+    let read = read_only(&format!("SELECT q'[it's; ok]' AS v, name FROM {t}")).expect("a read");
+    assert!(!read.is_empty());
+}

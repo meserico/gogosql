@@ -98,15 +98,18 @@ impl DdlGenerator for MySqlDdlGenerator {
         {
             // Stated either way: both engines default to VIRTUAL, but saying so keeps the script
             // from depending on it.
+            // The nullability follows the storage keyword: MODIFY COLUMN replaces the whole
+            // definition, so leaving it out would make a NOT NULL column nullable.
             Some(expression) => format!(
-                "{} {} GENERATED ALWAYS AS ({expression}) {}",
+                "{} {} GENERATED ALWAYS AS ({expression}) {}{}",
                 dialect.quote_identifier(&column.name),
                 column.type_name,
                 if column.is_computed_stored {
                     "STORED"
                 } else {
                     "VIRTUAL"
-                }
+                },
+                if column.is_nullable { "" } else { " NOT NULL" }
             ),
             None => {
                 let mut clause = ansi::column_clause(self, dialect, column);
@@ -391,6 +394,7 @@ mod tests {
         column.engine_attributes = Some("STORED GENERATED".into());
         column.computed_expression = Some("upper(`x`)".into());
         column.is_computed_stored = true;
+        column.is_nullable = false;
         let mut statements = Vec::new();
         let mut limitations = Vec::new();
         MySqlDdlGenerator.append_alter_column(
@@ -403,7 +407,7 @@ mod tests {
         );
         assert!(limitations.is_empty());
         assert!(
-            statements[0].contains("GENERATED ALWAYS AS (upper(`x`)) STORED"),
+            statements[0].contains("GENERATED ALWAYS AS (upper(`x`)) STORED NOT NULL"),
             "{statements:?}"
         );
     }

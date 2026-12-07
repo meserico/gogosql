@@ -612,3 +612,44 @@ fn table_designer_auto_increment_switch() {
         vec![vec![Some("11".to_string())]]
     );
 }
+
+/// Text the server runs as code but a careless lexer reads as a comment or a string: every
+/// vector is refused in read-only mode and the table is still there afterwards.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn mcp_lexing_bypasses_are_refused() {
+    use gogosql_abstractions::{CancellationToken, McpMode};
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let s = session();
+    let t = table(&s, "mcp_lexing");
+    let read_only = |sql: &str| {
+        run_checked(
+            &s,
+            sql,
+            McpGrant {
+                powers: McpMode::ReadOnly.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    for sql in [
+        format!("SELECT 5--1; DROP TABLE {t}"),
+        format!("SELECT 1 /*!; DROP TABLE {t} */"),
+        format!("SELECT 1 /*!50100 ; DROP TABLE {t} */"),
+        format!(r#"SELECT "\"", 1; DROP TABLE {t}; SELECT "\"""#),
+        "SELECT 1 /*! , LOAD_FILE('/etc/passwd') */".to_string(),
+    ] {
+        assert!(read_only(&sql).is_err(), "must be refused: {sql}");
+        assert_eq!(
+            rows(&s, &format!("SELECT COUNT(*) FROM {t}")).len(),
+            1,
+            "the table survives: {sql}"
+        );
+    }
+    // Ordinary reads with MySQL's own quoting still pass.
+    read_only(&format!(r#"SELECT "it's", name FROM {t} -- note"#)).expect("a plain read");
+    read_only(&format!("SELECT 5 - -1, name FROM {t}")).expect("a plain read");
+}

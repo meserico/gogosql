@@ -20,16 +20,19 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 ROOT = Path(__file__).resolve().parent.parent
 ENGINES = ["postgres", "mssql", "mysql", "oracle", "odbc"]
 
-# Optional older servers, beside the engines above: old-server engine -> (its provider folder, the
-# provider files whose version-gated catalogue code it checks). A old-server engine runs only when one
-# of those files (or its own test file) changes, or when it is named; then all of its tests run,
-# since each of those files feeds several areas. Nothing shared (the lock file, the data layer)
-# selects it, and it is not in the default run.
-OLD_SERVER_ENGINES: Dict[str, Tuple[str, List[str]]] = {
+# Optional extra servers of a provider, beside the engines above (an older version, or a sibling
+# engine the same provider serves): extra engine -> (its provider folder, the provider files whose
+# server-specific code it checks). An extra engine runs only when one of those files (or its own
+# test file) changes, or when it is named; then all of its tests run, since each of those files
+# feeds several areas. Nothing shared (the lock file, the data layer) selects it, and it is not in
+# the default run.
+EXTRA_SERVER_ENGINES: Dict[str, Tuple[str, List[str]]] = {
     # PostgreSQL 9.6: no pg_sequence, no identity or generated columns (catalog.rs gates them).
     "postgres96": ("postgresql", ["catalog.rs", "ddl.rs", "scripter.rs"]),
+    # MariaDB: its own plan statements (plan.rs) and dialect (dialect.rs).
+    "mariadb": ("mysql", ["plan.rs", "dialect.rs"]),
 }
-ALL_ENGINES = ENGINES + list(OLD_SERVER_ENGINES)
+ALL_ENGINES = ENGINES + list(EXTRA_SERVER_ENGINES)
 
 # Area -> the test names it owns (fnmatch patterns, matched against the test function's name).
 AREAS: Dict[str, List[str]] = {
@@ -132,6 +135,8 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-sql/src/splitter.rs", ["*"]),
     ("crates/gogosql-sql/src/tokenizer.rs", ["*"]),
     ("crates/gogosql-sql/src/lex.rs", ["*"]),
+    ("crates/gogosql-sql/src/lexer.rs", ["*"]),
+    ("crates/gogosql-sql/src/pragma.rs", ["mcp"]),
     ("crates/gogosql-sql/src/classifier.rs", ["*"]),
     ("crates/gogosql-sql/src/ddl.rs", ["ddl", "schema_compare", "transfer"]),
     ("crates/gogosql-sql/src/ddl_reader.rs", ["ddl", "schema_compare"]),
@@ -197,9 +202,9 @@ def classify(path: str, selection: Selection) -> None:
         name = parts[-1]
         if engine is not None:
             _add(selection, [engine], PROVIDER_FILES.get(name, ["*"]))
-        for old, (folder, files) in OLD_SERVER_ENGINES.items():
+        for extra, (folder, files) in EXTRA_SERVER_ENGINES.items():
             if parts[2] == folder and name in files:
-                _add(selection, [old], ["*"])
+                _add(selection, [extra], ["*"])
         return
     # An engine's own integration test file: all of that engine.
     match = re.fullmatch(r"crates/gogosql-it/tests/(\w+)\.rs", path)
@@ -254,8 +259,8 @@ def ui_test_file(stem: str) -> Path:
 
 def ui_tests(engine: str, areas: Optional[Set[str]]) -> Dict[str, List[str]]:
     """The live tests of crates/gogosql-ui to run for `engine`, by test target (the file stem):
-    those named after the engine, in the files of `areas` (every file when None). A old-server engine
-    has none."""
+    those named after the engine, in the files of `areas` (every file when None). An extra-server
+    engine has none."""
     prefix = UI_ENGINE_PREFIX.get(engine)
     if prefix is None:
         return {}

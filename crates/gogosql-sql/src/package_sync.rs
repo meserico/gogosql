@@ -1,13 +1,11 @@
 //! Oracle package specification ↔ body synchronisation: every procedure and function the
 //! specification declares and the body does not implement gets a stub in the body.
 
+use crate::lex::unquote_identifier;
+use crate::tokenizer::{Token, TokenKind, tokenize};
+use gogosql_abstractions::SplitterOptions;
 use regex::Regex;
 use std::sync::LazyLock;
-
-static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?is)\b(PROCEDURE|FUNCTION)\s+([A-Za-z_][\w$#]*|\x22[^\x22]+\x22)([^;]*?);")
-        .expect("valid pattern")
-});
 
 /// A subprogram declared by a specification: its kind, name and full heading.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,28 +15,86 @@ pub struct Subprogram {
     pub heading: String,
 }
 
-/// The procedures and functions declared in `spec`.
-pub fn declarations(spec: &str) -> Vec<Subprogram> {
-    DECLARATION
-        .captures_iter(spec)
-        .map(|c| Subprogram {
-            is_function: c[1].eq_ignore_ascii_case("FUNCTION"),
-            name: c[2].to_string(),
-            heading: format!("{} {}{}", c[1].to_uppercase(), &c[2], c[3].trim_end()),
-        })
+/// Oracle's lexical rules: comments, strings and `q'[…]'` are never read as headers.
+fn significant(text: &str) -> Vec<Token<'_>> {
+    static ORACLE: LazyLock<SplitterOptions> = LazyLock::new(|| SplitterOptions {
+        supports_q_quotes: true,
+        ..SplitterOptions::ansi()
+    });
+    tokenize(text, Some(&ORACLE))
+        .into_iter()
+        .filter(Token::is_significant)
         .collect()
 }
 
-fn implemented(body: &str, name: &str) -> bool {
-    let pattern = format!(r"(?i)\b(PROCEDURE|FUNCTION)\s+{}\b", regex::escape(name));
-    Regex::new(&pattern).is_ok_and(|r| r.is_match(body))
+/// `PROCEDURE name` / `FUNCTION name` at `i`: whether it is a function, and the name token.
+fn subprogram_at<'t, 'a>(tokens: &'t [Token<'a>], i: usize) -> Option<(bool, &'t Token<'a>)> {
+    let kind = tokens.get(i).filter(|t| t.kind == TokenKind::Word)?;
+    let is_function = if kind.text.eq_ignore_ascii_case("FUNCTION") {
+        true
+    } else if kind.text.eq_ignore_ascii_case("PROCEDURE") {
+        false
+    } else {
+        return None;
+    };
+    let name = tokens
+        .get(i + 1)
+        .filter(|t| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdentifier))?;
+    Some((is_function, name))
+}
+
+/// The name Oracle stores: a quoted name as written, any other in upper case.
+fn stored_name(token_text: &str) -> String {
+    if token_text.starts_with('"') {
+        unquote_identifier(token_text).into_owned()
+    } else {
+        token_text.to_uppercase()
+    }
+}
+
+/// The procedures and functions declared in `spec`.
+pub fn declarations(spec: &str) -> Vec<Subprogram> {
+    let tokens = significant(spec);
+    let mut out = Vec::new();
+    for i in 0..tokens.len() {
+        let Some((is_function, name)) = subprogram_at(&tokens, i) else {
+            continue;
+        };
+        let Some(end) = tokens[i + 2..]
+            .iter()
+            .find(|t| t.kind == TokenKind::Punctuation && t.text == ";")
+        else {
+            continue;
+        };
+        let after_name = name.start + name.text.len();
+        out.push(Subprogram {
+            is_function,
+            name: name.text.to_string(),
+            heading: format!(
+                "{} {}{}",
+                tokens[i].text.to_uppercase(),
+                name.text,
+                spec[after_name..end.start].trim_end()
+            ),
+        });
+    }
+    out
+}
+
+/// The names (as Oracle stores them) of the subprograms `body` implements.
+fn implemented(body: &str) -> std::collections::HashSet<String> {
+    let tokens = significant(body);
+    (0..tokens.len())
+        .filter_map(|i| subprogram_at(&tokens, i).map(|(_, name)| stored_name(name.text)))
+        .collect()
 }
 
 /// The names declared in `spec` that `body` does not implement.
 pub fn missing(spec: &str, body: &str) -> Vec<Subprogram> {
+    let implemented = implemented(body);
     declarations(spec)
         .into_iter()
-        .filter(|d| !implemented(body, &d.name))
+        .filter(|d| !implemented.contains(&stored_name(&d.name)))
         .collect()
 }
 
@@ -85,5 +141,17 @@ mod tests {
         let synced = sync_body("p", spec, body);
         assert!(synced.contains("FUNCTION b RETURN NUMBER IS"));
         assert!(synced.trim_end().ends_with("END p;"));
+    }
+
+    #[test]
+    fn quoted_names_are_found_and_comments_ignored() {
+        let spec = "CREATE OR REPLACE PACKAGE p AS\n  PROCEDURE \"My Proc\";\n  -- FUNCTION old_f;\n  FUNCTION f RETURN NUMBER; /* PROCEDURE gone; */\nEND p;";
+        let body = "CREATE OR REPLACE PACKAGE BODY p AS\n  PROCEDURE \"My Proc\" IS BEGIN NULL; END;\n  -- FUNCTION f\nEND p;";
+        let names: Vec<String> = missing(spec, body).into_iter().map(|d| d.name).collect();
+        assert_eq!(names, ["f"]);
+        let synced = sync_body("p", spec, body);
+        assert_eq!(synced.matches("\"My Proc\"").count(), 1, "{synced}");
+        // Synced twice, nothing more is added.
+        assert_eq!(sync_body("p", spec, &synced), synced);
     }
 }

@@ -47,6 +47,16 @@ impl MySqlDialect {
                 // their own, as BEGIN … END with semicolons inside; both are understood.
                 routine_bodies: RoutineBodyRule::BeginEnd,
                 supports_delimiter_directive: true,
+                // Read exactly as the server does, or the MCP guard and the read-only check could
+                // miss code the server runs: `5--1` is a subtraction, `/*! … */` is code, and
+                // `"…"` is a string with backslash escapes (unless ANSI_QUOTES, which the session
+                // can switch on: fail-closed checks read the text both ways, and likewise for
+                // NO_BACKSLASH_ESCAPES).
+                dash_comment_needs_space: true,
+                supports_executable_comments: true,
+                double_quote_is_string: true,
+                backslash_depends_on_session: true,
+                double_quote_depends_on_session: true,
                 ..SplitterOptions::ansi()
             },
             ddl: MySqlDdlGenerator::new(),
@@ -86,6 +96,15 @@ impl MySqlDialect {
     pub fn is_mariadb(&self) -> bool {
         self.mariadb
     }
+}
+
+/// Whether a session's dialect is one of MariaDB's (the provider hands out only the shared
+/// instances above, so their address tells them apart without a downcast).
+pub fn is_mariadb_dialect(dialect: &dyn Dialect) -> bool {
+    let address = dialect as *const dyn Dialect;
+    [&*MARIADB, &*MARIADB_NO_BACKSLASH]
+        .iter()
+        .any(|instance| std::ptr::addr_eq(address, Arc::as_ptr(instance)))
 }
 
 pub const KEYWORDS: &[&str] = &[
@@ -419,7 +438,9 @@ impl HeaderLexer<'_> {
                     Some(end) => self.at += end + 2,
                     None => return,
                 }
-            } else if trimmed.starts_with("--") || trimmed.starts_with('#') {
+            } else if crate::params::starts_dash_comment(trimmed.as_bytes())
+                || trimmed.starts_with('#')
+            {
                 match trimmed.find('\n') {
                     Some(end) => self.at += end + 1,
                     None => self.at = self.text.len(),

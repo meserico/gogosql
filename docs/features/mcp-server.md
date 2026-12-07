@@ -35,7 +35,8 @@ keychain); each opens on first use and closes when the agent ends the process.
   widens them: a connection must be allowed by both.
 - **`--allow-writes`** keeps the powers that write. Without it they are dropped from the mode:
   nobody is there to approve a statement, so starting with the flag is the approval.
-- **`--max-rows N`** replaces the row cap of the preferences.
+- **`--max-rows N`** lowers the row cap of the preferences; a larger number keeps the cap of
+  the preferences.
 - With the mode set to **Disabled** the process exits with an error.
 - `GOGOSQL_DATA_DIR` picks another profile folder, as for the app. Logs go to standard error
   and the log file; standard output carries only protocol messages.
@@ -79,7 +80,12 @@ is a windowed program, and it still uses the pipes of the agent that starts it.
 
 With a mode chosen, the app listens on `http://127.0.0.1:7431/mcp` (the port can be changed).
 Every request must carry the access token as `Authorization: Bearer <token>`: **Copy access
-token** in the preferences copies it; it is kept in the system keychain. Requests from web pages
+token** in the preferences copies the token the running server holds (the button is disabled
+while the server is off); it is kept in the system keychain. The keychain is read once, in the
+background, when the server is turned on. A token that is missing is created and stored; a
+keychain that cannot be read leaves the stored token as it is, keeps the server off with
+"The MCP access token could not be read from the system keychain…" (`GGS-MCP-0003`) and tries
+again every 10 seconds. A port retry reuses the token in hand without reading the keychain. Requests from web pages
 of other sites are refused. **Accept connections from other computers** listens on every network
 interface; leave it off unless you need it. Switching it waits for the old listener to close
 before opening the new one, and a port still held elsewhere is tried again every second.
@@ -117,7 +123,7 @@ The destructive commands of each engine are separate powers, off except in Admin
 | SQL Server | DROP DATABASE, SHUTDOWN, DBCC commands that change things, xp_cmdshell, sp_configure / RECONFIGURE, BACKUP / RESTORE |
 | MySQL, MariaDB | DROP DATABASE / SCHEMA, SET GLOBAL / PERSIST, LOAD DATA, FLUSH, KILL |
 | Oracle | DROP USER … CASCADE, PURGE, FLASHBACK, ALTER SYSTEM, SHUTDOWN / STARTUP |
-| SQLite | ATTACH / DETACH, VACUUM INTO, PRAGMA statements that write |
+| SQLite | ATTACH / DETACH, VACUUM INTO, PRAGMA statements that write or act (any PRAGMA not on the known read-only list) |
 | DuckDB | ATTACH / DETACH, COPY … TO, INSTALL / LOAD of extensions, EXPORT DATABASE |
 | ODBC | statements GoGoSql cannot recognise |
 
@@ -147,7 +153,20 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   modify data, `EXPLAIN ANALYZE`, `SELECT … INTO`, `INTO OUTFILE`, file-reading functions,
   sequences, comments and string literals are all classified correctly. A statement it does not
   recognise is refused, and a refusal names the missing power. Input it cannot read at all
-  (a lone bracket, a statement cut short) is refused as well.
+  (a lone bracket, a statement cut short, an unterminated string, comment or quote) is refused
+  as well.
+- **Text is read as the server reads it.** One lexer owns the rules of every engine: on MySQL and
+  MariaDB `--` is a comment only when a space follows it (`5--1` is a subtraction), `/*! … */`,
+  `/*!50100 … */` and `/*M! … */` are executable comments whose body is classified as code, and
+  `"…"` is a string with backslash escapes; Oracle's `q'[…]'` / `nq'{…}'` quoting is one literal
+  with any delimiter; PostgreSQL's `E'…'` and `$tag$` bodies are literals. Where a session setting
+  can change the reading (`ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` on MySQL), the text is
+  classified under every reading and needs the powers of all of them.
+- **PRAGMA is a read only when it is known to be one.** SQLite and DuckDB pragmas that only report
+  a value (`PRAGMA user_version`, `table_info(t)`, `database_size`…) are metadata reads; any other
+  (`optimize`, `wal_checkpoint`, `force_checkpoint`, `foreign_keys(0)`, `= value`, a name it does
+  not know) needs the PRAGMA-writing or server-configuration power. The read-only connection check
+  uses the same rule.
 - **Functions are read by their real name.** A call is classified by its unquoted, schema-aware
   name, so `"pg_read_file"(…)`, `` `load_file`(…) `` and `pg_catalog."pg_read_file"(…)` need the
   same powers as the bare names. A built-in name counts as built-in only unqualified or qualified
@@ -219,14 +238,14 @@ An agent sees only the tools whose powers are granted, and each call is checked 
 | `classify_sql` | metadata | the powers a SQL text needs, and whether it would run |
 | `apply_ddl` | the powers of each statement | the table designer: preview, then apply |
 | `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply |
-| `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused |
+| `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused. The path must be absolute, without `..`, not a hidden file nor inside a hidden folder of the home folder (`~/.ssh`), and end in `.csv`, `.json` or `.txt`; the user approves the file (the window says whether it replaces an existing one) |
 | `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview, then apply |
 | `schema_compare` | metadata | compares two schemas and returns the synchronisation script, without running it |
 | `data_compare` | read data | compares two tables by key, with numeric tolerance and ignored columns; counts, sample keys and the synchronisation script, without running it |
 | `transfer_table` | read data, INSERT (and TRUNCATE, CREATE, DROP, UPDATE, MERGE by option) | copies a table between connections, also between engines; preview, then apply |
 | `admin_view` | metadata | server variables, sizes, locks, users and roles, log, jobs, expensive queries, waits |
-| `list_sessions`, `kill_session` | metadata, session management | the activity monitor |
+| `list_sessions`, `kill_session` | metadata, session management | the activity monitor; the approval window shows the exact statement the engine runs, and an id the engine rejects is refused before asking |
 | `backup`, `restore` | backup and restore (restore also DROP, CREATE, INSERT) | preview, then apply |
 | `grant` | security | GRANT and REVOKE; preview, then apply |
-| `query_history`, `saved_queries`, `work_sessions` | read data, metadata | the app's history, saved queries and snippets, workspaces |
+| `query_history`, `saved_queries`, `work_sessions` | read data, metadata | the app's history, saved queries and snippets, workspaces, limited to the connections the allow-list (and `--connection`) lets through |
 | `er_diagram` | metadata | an ER diagram of a schema, as SVG |
