@@ -13,7 +13,7 @@ use gogosql_data::cancel::{CancelWatch, timeout_error};
 use gogosql_data::{
     CancelHandle, CommandOptions, DriverColumn, DriverConnection, DriverResult, Parameter,
 };
-use odbc_api::handles::{AsStatementRef, DataType, Statement, slice_to_cow_utf8};
+use odbc_api::handles::{AsStatementRef, DataType, Statement, StatementRef, slice_to_cow_utf8};
 use odbc_api::parameter::InputParameter;
 use odbc_api::{Bit, Connection, ConnectionOptions, Cursor, CursorRow, IntoParameter};
 use parking_lot::Mutex;
@@ -498,26 +498,65 @@ impl OdbcConnection {
             .map(|(_, value)| to_parameter(value))
             .collect();
         let mut statement = self.published_statement(options)?;
-        if let Some(mut cursor) = statement
+        let first = statement
             .execute(sql, bound.as_slice())
-            .map_err(map_error)?
-        {
-            // A procedure or a driver that accepts batches can answer with several result sets.
-            loop {
-                on_result(self.read_result_set(&mut cursor, options, cancel)?);
-                match cursor.more_results().map_err(map_error)? {
-                    Some(next) => cursor = next,
-                    None => break,
-                }
+            .map_err(map_error)?;
+        // The cursor's statement is taken back without closing it: the results that follow
+        // are walked below, from the first.
+        let _ = first.map(odbc_api::CursorImpl::into_stmt);
+        each_result(statement.as_stmt_ref(), &mut |result| {
+            match result {
+                Next::Rows(cursor) => on_result(self.read_result_set(cursor, options, cancel)?),
+                Next::Count(count) => on_result(DriverResult::Affected(count)),
             }
+            Ok(true)
+        })
+    }
+}
+
+/// One result of an executed statement: a row set to read, or the count of a statement that
+/// returned none.
+enum Next<'c, 's> {
+    Rows(&'c mut odbc_api::CursorImpl<StatementRef<'s>>),
+    Count(i64),
+}
+
+/// Walks every result of an executed statement in order, through `SQLMoreResults`: **Iterator**
+/// (GoF) over row sets and row counts. A row set may come after a count (a procedure's UPDATE
+/// then SELECT) or a count after a row set, and an error a later statement raises surfaces on the
+/// move to it, so stopping at the first result lost rows and hid failures. `visit` returns
+/// `false` to stop early; rows left unread are discarded by the move to the next result.
+fn each_result(
+    mut statement: StatementRef<'_>,
+    visit: &mut dyn FnMut(Next<'_, '_>) -> GgsResult<bool>,
+) -> GgsResult<()> {
+    loop {
+        let columns = statement
+            .num_result_cols()
+            .into_result(&statement)
+            .map_err(map_error)?;
+        let go_on = if columns > 0 {
+            // SAFETY: the statement has an open result set with columns.
+            let mut cursor = unsafe { odbc_api::CursorImpl::new(statement) };
+            let go_on = visit(Next::Rows(&mut cursor));
+            // Taken back without closing the cursor, which would discard the later results.
+            statement = cursor.into_stmt();
+            go_on?
+        } else {
+            let count = statement
+                .row_count()
+                .into_result(&statement)
+                .map_err(map_error)?;
+            visit(Next::Count(i64::try_from(count).unwrap_or(-1).max(-1)))?
+        };
+        if !go_on {
             return Ok(());
         }
-        // No result set: what the statement changed, or -1 where the driver does not say.
-        let affected = statement.row_count().map_err(map_error)?;
-        on_result(DriverResult::Affected(
-            affected.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
-        ));
-        Ok(())
+        // SAFETY: no buffers are bound; every result is read through `get_data`.
+        match unsafe { statement.more_results() } {
+            odbc_api::handles::SqlResult::NoData => return Ok(()),
+            other => other.into_result(&statement).map_err(map_error)?,
+        }
     }
 }
 
@@ -901,22 +940,27 @@ impl DriverConnection for OdbcConnection {
             .collect();
         self.bounded(options.timeout_seconds, cancel, |this| {
             let mut statement = this.published_statement(options)?;
-            let Some(mut cursor) = statement
+            let first = statement
                 .execute(sql, bound.as_slice())
-                .map_err(map_error)?
-            else {
-                return on_batch(&[], Vec::new());
-            };
-            let (columns, types) = describe_result(&mut cursor)?;
+                .map_err(map_error)?;
+            let _ = first.map(odbc_api::CursorImpl::into_stmt);
+            // The first row set is streamed; the results around it are still walked, so an
+            // error a later statement raises is reported rather than lost.
             let mut batcher = gogosql_data::RowBatcher::new(batch_size, on_batch);
-            read_rows(
-                &mut cursor,
-                &types,
-                options.max_rows,
-                cancel,
-                &mut |values| batcher.push(&columns, values),
-            )?;
-            batcher.finish(&columns)
+            let mut streamed: Option<Vec<DriverColumn>> = None;
+            each_result(statement.as_stmt_ref(), &mut |result| {
+                if let Next::Rows(cursor) = result
+                    && streamed.is_none()
+                {
+                    let (columns, types) = describe_result(cursor)?;
+                    read_rows(cursor, &types, options.max_rows, cancel, &mut |values| {
+                        batcher.push(&columns, values)
+                    })?;
+                    streamed = Some(columns);
+                }
+                Ok(true)
+            })?;
+            batcher.finish(streamed.as_deref().unwrap_or_default())
         })
     }
 

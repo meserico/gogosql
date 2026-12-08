@@ -91,6 +91,7 @@ fn sqlite_rebuild_with_a_failing_unique_index_rolls_back() {
     // A constraint change rebuilds; the new UNIQUE index meets the duplicate and fails.
     modified.constraints[0].expression = "a > -1".into();
     modified.indexes.push(IndexDefinition {
+        included_columns: Vec::new(),
         owner: Default::default(),
         name: "ux_a".into(),
         original_name: None,
@@ -98,7 +99,9 @@ fn sqlite_rebuild_with_a_failing_unique_index_rolls_back() {
         columns: vec![IndexColumn {
             name: "a".into(),
             is_descending: false,
+            ..Default::default()
         }],
+        ..Default::default()
     });
     let dialect = s.dialect();
     let script = dialect

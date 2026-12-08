@@ -225,6 +225,40 @@ fn calls_unknown_function(upper: &str) -> bool {
     false
 }
 
+/// Whether a statement is DDL that may change a table's key (the cached key sizes are then
+/// forgotten).
+pub fn changes_schema(sql: &str) -> bool {
+    first_word(sql).is_some_and(|w| {
+        ["ALTER", "CREATE", "DROP", "RENAME"]
+            .iter()
+            .any(|k| w.eq_ignore_ascii_case(k))
+    })
+}
+
+/// The first word of a statement, past leading space and comments.
+fn first_word(sql: &str) -> Option<&str> {
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b if b.is_ascii_whitespace() => i += 1,
+            b'-' if starts_dash_comment(&bytes[i..]) => i = skip_line(bytes, i),
+            b'#' => i = skip_line(bytes, i),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = sql[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |p| i + 2 + p + 2);
+            }
+            _ => break,
+        }
+    }
+    let rest = &sql[i..];
+    let end = rest
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
+}
+
 /// Whether the text holds one statement, a trailing semicolon aside.
 pub fn is_single_statement(sql: &str) -> bool {
     let bytes = sql.as_bytes();
@@ -260,6 +294,16 @@ pub(crate) fn starts_dash_comment(rest: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ddl_is_recognised_past_comments() {
+        assert!(changes_schema("ALTER TABLE t DROP PRIMARY KEY"));
+        assert!(changes_schema("  /* x */ -- y\n drop table t"));
+        assert!(changes_schema("# note\nRENAME TABLE a TO b"));
+        assert!(!changes_schema("SELECT 1"));
+        assert!(!changes_schema("ALTERNATE"));
+        assert!(!changes_schema(""));
+    }
 
     #[test]
     fn bound_names_become_positional_markers() {

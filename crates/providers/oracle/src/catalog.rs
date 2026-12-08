@@ -349,15 +349,18 @@ impl OracleCatalog {
             let column = IndexColumn {
                 name: col(r, 2),
                 is_descending: col(r, 3).eq_ignore_ascii_case("DESC"),
+                ..Default::default()
             };
             match indexes.iter_mut().find(|i| i.name == index_name) {
                 Some(index) => index.columns.push(column),
                 None => indexes.push(IndexDefinition {
+                    included_columns: Vec::new(),
                     owner: Some(col(r, 6)).filter(|o| o.as_str() != owner),
                     original_name: Some(index_name.clone()),
                     name: index_name,
                     is_unique: col(r, 1).eq_ignore_ascii_case("UNIQUE"),
                     columns: vec![column],
+                    ..Default::default()
                 }),
             }
         }
@@ -449,8 +452,8 @@ pub fn read_design_column(row: &[Value]) -> ColumnDefinition {
     column.is_computed_stored = false;
     column.identity = is_identity.then(|| ColumnIdentity {
         always: col(row, 11) == "ALWAYS",
-        seed: identity_option(&options, "START WITH"),
-        increment: identity_option(&options, "INCREMENT BY"),
+        seed: identity_option(&options, "START WITH").map(i128::from),
+        increment: identity_option(&options, "INCREMENT BY").map(i128::from),
     });
     column.is_primary_key = int(row.get(7)) == Some(1);
     // The column's place in the key, which is not its place in the table.

@@ -1,9 +1,10 @@
 //! Adapter: the `postgres` crate behind [`DriverConnection`].
 
 use crate::params;
-use crate::value::{PgParam, Raw, decode, kind_of, simple_text, type_name};
+use crate::value::{PgParam, Raw, decode, has_binary_decoder, kind_of, simple_text, type_name};
 use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, ServerInfo, Value};
 use gogosql_data::cancel::{CancelWatch, timeout_error};
+use gogosql_data::messages::MessageLog;
 use gogosql_data::{
     CancelHandle, ColumnOrigin, CommandOptions, DriverColumn, DriverConnection, DriverResult,
     Parameter,
@@ -33,13 +34,51 @@ struct RelationColumn {
     is_generated: bool,
 }
 
+/// How one statement's result is read (see [`PgConnection::prepare_reading`]).
+enum Reading {
+    Prepared(Prepared),
+    /// Through the simple protocol, as text, with the parameters written in as literals.
+    Simple(String),
+}
+
+/// A prepared statement and the result columns as the user's statement describes them (a column
+/// the server renders as text keeps its own type name).
+struct Prepared {
+    statement: Statement,
+    columns: Vec<DriverColumn>,
+    /// The text sent, against which the server reports error positions.
+    text: String,
+    /// The statement was wrapped so some columns are rendered as text: positions the server
+    /// reports point into the wrapper, not into what the user wrote, and are dropped.
+    rendered: bool,
+}
+
+impl Prepared {
+    fn error(&self, error: &postgres::Error) -> GgsError {
+        match map_error(error, Some(&self.text)) {
+            GgsError::Database {
+                message,
+                sql_state,
+                engine_code,
+                ..
+            } if self.rendered => GgsError::Database {
+                message,
+                sql_state,
+                engine_code,
+                position: None,
+            },
+            other => other,
+        }
+    }
+}
+
 /// Relations whose columns are remembered per connection before the cache starts again.
 const RELATION_CACHE_LIMIT: usize = 1024;
 
 /// One open PostgreSQL connection.
 pub struct PgConnection {
     client: Client,
-    notices: Arc<Mutex<Vec<String>>>,
+    notices: Arc<Mutex<MessageLog>>,
     tls: MakeTlsConnector,
     /// Result identity per relation oid; `None` caches "not a relation we can describe".
     /// Bounded at [`RELATION_CACHE_LIMIT`] entries.
@@ -65,9 +104,7 @@ pub(crate) fn read_server_version(client: &mut Client) -> GgsResult<i32> {
 pub(crate) fn parse_server_version(text: &str) -> GgsResult<i32> {
     match text.trim().parse::<i32>() {
         Ok(version) if version > 0 => Ok(version),
-        _ => Err(GgsError::database(format!(
-            "the server reported an unreadable server_version_num ({text:?})"
-        ))),
+        _ => Err(crate::errors::unreadable_server_version(text)),
     }
 }
 
@@ -81,7 +118,7 @@ fn money_scale_of(text: &str) -> u32 {
 impl PgConnection {
     pub(crate) fn new(
         client: Client,
-        notices: Arc<Mutex<Vec<String>>>,
+        notices: Arc<Mutex<MessageLog>>,
         tls: MakeTlsConnector,
         read_only: bool,
         server_version: i32,
@@ -115,6 +152,59 @@ impl PgConnection {
         Ok(money_scale_of(&text))
     }
 
+    /// Prepares a statement for reading. A result whose types the binary decoder reads goes
+    /// through the extended protocol as it is; one holding any other type (`record`,
+    /// `regclass`, `point`…) is wrapped so the server renders those columns as text, or, when
+    /// the statement cannot be wrapped, read whole through the simple protocol as text. Raw
+    /// binary bytes are never shown as a value.
+    fn prepare_reading(
+        &mut self,
+        sql: &str,
+        text: &str,
+        names: &[String],
+        values: &[PgParam],
+    ) -> Result<Reading, postgres::Error> {
+        let statement = self.client.prepare(text)?;
+        let columns: Vec<DriverColumn> = statement
+            .columns()
+            .iter()
+            .map(|c| DriverColumn::new(c.name(), type_name(c.type_()), kind_of(c.type_())))
+            .collect();
+        if statement
+            .columns()
+            .iter()
+            .all(|c| has_binary_decoder(c.type_()))
+        {
+            return Ok(Reading::Prepared(Prepared {
+                statement,
+                columns,
+                text: text.to_string(),
+                rendered: false,
+            }));
+        }
+        let shape: Vec<(&str, bool)> = statement
+            .columns()
+            .iter()
+            .map(|c| (c.name(), !has_binary_decoder(c.type_())))
+            .collect();
+        if let Some(wrapped) = params::text_rendering(text, &shape) {
+            match self.client.prepare(&wrapped) {
+                Ok(statement) => {
+                    return Ok(Reading::Prepared(Prepared {
+                        statement,
+                        columns,
+                        text: wrapped,
+                        rendered: true,
+                    }));
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "a result could not be wrapped to be read as text");
+                }
+            }
+        }
+        Ok(Reading::Simple(params::inline_named(sql, names, values)))
+    }
+
     fn run_inner(
         &mut self,
         sql: &str,
@@ -128,14 +218,15 @@ impl PgConnection {
         let values: Vec<PgParam> = parameters.iter().map(|(_, v)| PgParam(v.clone())).collect();
         let remap = |error: GgsError| remap_position(error, &replacements);
 
-        match self.client.prepare(&text) {
-            Ok(statement) => {
+        match self.prepare_reading(sql, &text, &names, &values) {
+            Ok(Reading::Prepared(prepared)) => {
                 on_result(
-                    self.run_prepared(&statement, &values, &text, options, cancel)
+                    self.run_prepared(&prepared, &values, options, cancel)
                         .map_err(remap)?,
                 );
                 Ok(())
             }
+            Ok(Reading::Simple(inlined)) => self.run_simple(&inlined, options, cancel, on_result),
             // A batch of several statements cannot be prepared; the simple protocol runs it whole
             // and returns one outcome per statement, at the price of untyped (text) values.
             //
@@ -152,12 +243,17 @@ impl PgConnection {
         }
     }
 
-    /// Fills in where each result column comes from.
+    /// Fills in where each result column comes from, when the caller asked for it
+    /// ([`CommandOptions::describe_source`]): it costs a catalogue read per new relation.
     fn with_origins(
         &mut self,
         statement: &Statement,
         mut columns: Vec<DriverColumn>,
+        options: &CommandOptions,
     ) -> Vec<DriverColumn> {
+        if !options.describe_source {
+            return columns;
+        }
         let origins: Vec<(Option<u32>, Option<i16>)> = statement
             .columns()
             .iter()
@@ -167,6 +263,31 @@ impl PgConnection {
             column.origin = self.origin(oid, attnum);
         }
         columns
+    }
+
+    /// Runs a text through the simple protocol and hands its first result over in batches.
+    fn stream_simple(
+        &mut self,
+        sql: &str,
+        options: &CommandOptions,
+        batch_size: usize,
+        cancel: &CancellationToken,
+        on_batch: &mut gogosql_data::RowBatchSink<'_>,
+    ) -> GgsResult<()> {
+        let mut first = None;
+        self.run_simple(sql, options, cancel, &mut |r| {
+            if first.is_none()
+                && let DriverResult::Rows { columns, rows, .. } = r
+            {
+                first = Some((columns, rows));
+            }
+        })?;
+        match first {
+            Some((columns, rows)) => {
+                gogosql_data::hand_over_in_batches(&columns, rows, batch_size, cancel, on_batch)
+            }
+            None => on_batch(&[], Vec::new()),
+        }
     }
 
     /// [`DriverConnection::stream_rows`]: a single statement is read row by row through the
@@ -187,38 +308,24 @@ impl PgConnection {
         let values: Vec<PgParam> = parameters.iter().map(|(_, v)| PgParam(v.clone())).collect();
         // As in `run_inner`: positions go back to the text the user wrote.
         let remap = |error: GgsError| remap_position(error, &replacements);
-        let statement = match self.client.prepare(&text) {
-            Ok(statement) => statement,
+        let prepared = match self.prepare_reading(sql, &text, &names, &values) {
+            Ok(Reading::Prepared(prepared)) => prepared,
+            Ok(Reading::Simple(inlined)) => {
+                return self.stream_simple(&inlined, options, batch_size, cancel, on_batch);
+            }
             Err(error) if parameters.is_empty() && is_multiple_commands(&error) => {
-                let mut first = None;
-                self.run_simple(sql, options, cancel, &mut |r| {
-                    if first.is_none()
-                        && let DriverResult::Rows { columns, rows, .. } = r
-                    {
-                        first = Some((columns, rows));
-                    }
-                })?;
-                return match first {
-                    Some((columns, rows)) => gogosql_data::hand_over_in_batches(
-                        &columns, rows, batch_size, cancel, on_batch,
-                    ),
-                    None => on_batch(&[], Vec::new()),
-                };
+                return self.stream_simple(sql, options, batch_size, cancel, on_batch);
             }
             Err(error) => return Err(remap(map_error(&error, Some(&text)))),
         };
-        let columns: Vec<DriverColumn> = statement
-            .columns()
-            .iter()
-            .map(|c| DriverColumn::new(c.name(), type_name(c.type_()), kind_of(c.type_())))
-            .collect();
-        if columns.is_empty() {
-            self.run_prepared(&statement, &values, &text, options, cancel)
+        if prepared.columns.is_empty() {
+            self.run_prepared(&prepared, &values, options, cancel)
                 .map_err(remap)?;
             return on_batch(&[], Vec::new());
         }
-        let columns = self.with_origins(&statement, columns);
-        let types: Vec<postgres::types::Type> = statement
+        let columns = self.with_origins(&prepared.statement, prepared.columns.clone(), options);
+        let types: Vec<postgres::types::Type> = prepared
+            .statement
             .columns()
             .iter()
             .map(|c| c.type_().clone())
@@ -227,11 +334,11 @@ impl PgConnection {
         let token = self.client.cancel_token();
         let mut iter = self
             .client
-            .query_raw(&statement, values.iter())
-            .map_err(|e| remap(map_error(&e, Some(&text))))?;
+            .query_raw(&prepared.statement, values.iter())
+            .map_err(|e| remap(prepared.error(&e)))?;
         let mut batcher = gogosql_data::RowBatcher::new(batch_size, on_batch);
         let mut read = 0usize;
-        while let Some(row) = iter.next().map_err(|e| remap(map_error(&e, Some(&text))))? {
+        while let Some(row) = iter.next().map_err(|e| remap(prepared.error(&e)))? {
             if options.max_rows > 0 && read >= options.max_rows {
                 // As in `run_prepared`: stop the server sending rows nobody will write.
                 if !options.in_transaction
@@ -260,24 +367,18 @@ impl PgConnection {
 
     fn run_prepared(
         &mut self,
-        statement: &Statement,
+        prepared: &Prepared,
         values: &[PgParam],
-        sql: &str,
         options: &CommandOptions,
         cancel: &CancellationToken,
     ) -> GgsResult<DriverResult> {
-        let columns: Vec<DriverColumn> = statement
-            .columns()
-            .iter()
-            .map(|c| DriverColumn::new(c.name(), type_name(c.type_()), kind_of(c.type_())))
-            .collect();
-
-        if columns.is_empty() {
+        let statement = &prepared.statement;
+        if prepared.columns.is_empty() {
             let mut rows = self
                 .client
                 .query_raw(statement, values.iter())
-                .map_err(|e| map_error(&e, Some(sql)))?;
-            while rows.next().map_err(|e| map_error(&e, Some(sql)))?.is_some() {}
+                .map_err(|e| prepared.error(&e))?;
+            while rows.next().map_err(|e| prepared.error(&e))?.is_some() {}
             let affected = rows
                 .rows_affected()
                 .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
@@ -286,7 +387,7 @@ impl PgConnection {
             return Ok(DriverResult::Affected(affected));
         }
 
-        let columns = self.with_origins(statement, columns);
+        let columns = self.with_origins(statement, prepared.columns.clone(), options);
         let types: Vec<postgres::types::Type> = statement
             .columns()
             .iter()
@@ -298,17 +399,17 @@ impl PgConnection {
         let mut iter = self
             .client
             .query_raw(statement, values.iter())
-            .map_err(|e| map_error(&e, Some(sql)))?;
+            .map_err(|e| prepared.error(&e))?;
         let mut rows = Vec::new();
         let mut truncated = false;
-        while let Some(row) = iter.next().map_err(|e| map_error(&e, Some(sql)))? {
+        while let Some(row) = iter.next().map_err(|e| prepared.error(&e))? {
             if options.max_rows > 0 && rows.len() >= options.max_rows {
                 // One row past the limit proves there were more; the rest are not read into memory.
                 // A plain read outside a transaction is also cancelled, so the server stops
                 // sending what nobody will look at; inside a transaction a cancel would abort it.
                 truncated = true;
                 if !options.in_transaction
-                    && params::is_plain_read(sql)
+                    && params::is_plain_read(&prepared.text)
                     && token.cancel_query(self.tls.clone()).is_ok()
                 {
                     // Read on until the statement ends (normally with the cancel's 57014, which
@@ -334,7 +435,7 @@ impl PgConnection {
             columns,
             rows,
             truncated,
-            describes_source: true,
+            describes_source: options.describe_source,
         })
     }
 
@@ -531,14 +632,7 @@ impl DriverConnection for PgConnection {
     ) -> GgsResult<()> {
         cancel.check()?;
         if self.read_only && params::defeats_read_only(sql) {
-            return Err(GgsError::Database {
-                message:
-                    "This connection is read-only; a statement that would allow writes is not run."
-                        .into(),
-                sql_state: Some("25006".into()),
-                engine_code: Some("25006".into()),
-                position: None,
-            });
+            return Err(crate::errors::read_only_refused());
         }
         self.notices.lock().clear();
         let token = self.client.cancel_token();
@@ -548,7 +642,7 @@ impl DriverConnection for PgConnection {
         });
         let outcome = self.run_inner(sql, parameters, options, cancel, on_result);
         let timed_out = watch.finish(cancel);
-        let messages = std::mem::take(&mut *self.notices.lock());
+        let messages = self.notices.lock().take(crate::errors::more_messages_note);
         messages.into_iter().for_each(on_message);
         match outcome {
             Ok(()) => Ok(()),
@@ -569,14 +663,7 @@ impl DriverConnection for PgConnection {
     ) -> GgsResult<()> {
         cancel.check()?;
         if self.read_only && params::defeats_read_only(sql) {
-            return Err(GgsError::Database {
-                message:
-                    "This connection is read-only; a statement that would allow writes is not run."
-                        .into(),
-                sql_state: Some("25006".into()),
-                engine_code: Some("25006".into()),
-                position: None,
-            });
+            return Err(crate::errors::read_only_refused());
         }
         self.notices.lock().clear();
         let token = self.client.cancel_token();

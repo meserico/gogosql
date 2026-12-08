@@ -95,7 +95,7 @@ Reaches a database server through an SSH host.
   only by the statement timeout. Oracle's host, port and service (or SID) are sent as a full
   connect descriptor with `CONNECT_TIMEOUT=15`; a bad port or role in the form, or a host or
   service holding parentheses, `=` or spaces, is reported as `GGS-ORA-0005`, a call that ran past
-  its timeout as `GGS-ORA-0003`. On Oracle the statement timeout bounds the whole command, every fetch of a large read included: once it passes, the call is broken off and reported as timed out with the connection kept; the client's own call timeout, a little longer, only catches a round trip that never answers (and then the connection must be reopened). A PL/SQL block that fails while its result sets are read is rolled back outside a transaction; with an Oracle Client older than 12.1 its implicit result sets are not read.
+  its timeout as `GGS-ORA-0003`. On Oracle the statement timeout bounds the whole command, every fetch of a large read included: once it passes, the call is broken off and reported as timed out with the connection kept; the client's own call timeout, a little longer, only catches a round trip that never answers (and then the connection must be reopened). A PL/SQL block that fails while its result sets are read is rolled back outside a transaction; with an Oracle Client older than 12.1 its implicit result sets are not read. A `SELECT … FOR UPDATE` run outside a transaction that fails, is stopped or times out while its rows are fetched is rolled back as well, so the rows it locked are released at once.
 
 ## SOCKS proxy
 
@@ -125,7 +125,11 @@ Client certificates and a custom certificate authority for encrypted connections
 - **Notes:** with **Authentication** set to **Entra ID service principal (certificate)**
   (SQL Server), the access token is requested with a 15-second limit and Cancel stops waiting
   for it; it is kept for the session and renewed before it expires, so a reconnect after Stop or
-  a timeout in a long session signs in with a valid token.
+  a timeout in a long session signs in with a valid token. The **Entra ID authority** must be an
+  `https://` address ("The Entra ID authority must be an https:// address", `GGS-MSSQL-0005`),
+  so the signed sign-in request never travels in clear text. A PostgreSQL **Port** that is not a
+  number from 1 to 65535 is refused ("'…' is not a port number (1 to 65535).", `GGS-PG-0006`)
+  instead of connecting to 5432.
 
 ## Password source
 
@@ -140,7 +144,8 @@ Where the password comes from.
     inside the **ODBC connection string** is kept the same way: it is taken out of the text in
     the connections file, stored in the keychain and put back when the connection is read. A
     file saved by an earlier version with the password in the string is rewritten on the first
-    start. A string that cannot be parsed but names a password (`pwd=` or `password=`) is
+    start, once the keychain has taken the password; while passwords are not remembered, or the
+    keychain refuses, the file is left as it was and nothing is lost. A string that cannot be parsed but names a password (`pwd=` or `password=`) is
     kept whole in the keychain, and the file keeps it empty.
   - **Ask every time**: asked at each connect; used for that connection only, never saved.
     A password typed in the connection editor is used by **Test** and **Connect** and dropped
@@ -318,6 +323,13 @@ Reaches any engine that has an ODBC driver when GoGoSql has no native provider f
     The designer leaves such a key alone when the design keeps it; changing or removing it is
     reported ("A foreign key to "…" has no name, so it cannot be changed or dropped here; it is
     left as it is.") rather than written as a drop by name.
+  - Every result of a command is read in order (`SQLMoreResults`): a procedure or batch that
+    returns a row count before or after its row sets shows each of them, and an error a later
+    statement raises fails the command instead of being lost. An export streams the first row
+    set and still reads the results after it, so such an error is reported there too.
+  - An index part on an expression is read with the expression the driver reports and written
+    back as such; an index with a part the driver cannot spell, or with a filter condition, is
+    kept read-only in the designer with the reason, never dropped or rebuilt narrower.
   - The server version is the driver's `SQL_DBMS_VER`. Through an Oracle driver, a server older
     than 12c gets `WHERE ROWNUM <= n` in previews (the rule the native Oracle provider uses) and
     pages capped by the row limit; statements written for Oracle carry no `;`.

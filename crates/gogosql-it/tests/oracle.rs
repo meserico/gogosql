@@ -1041,3 +1041,53 @@ fn transfer_long_blob_literal_runs_as_plsql() {
     let tail: String = bytes[69_996..].iter().map(|b| format!("{b:02X}")).collect();
     assert_eq!(r[0][1].as_deref(), Some(tail.as_str()));
 }
+
+/// Native JSON (21c) and VECTOR (23ai) columns are read as their text, not a failed query.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn connect_json_and_vector_are_read_as_text() {
+    let s = session();
+    try_raw(&s, "DROP TABLE it_json_vector PURGE");
+    exec_raw(
+        &s,
+        "CREATE TABLE it_json_vector (id NUMBER(5) PRIMARY KEY, doc JSON, v VECTOR(3, FLOAT32))",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO it_json_vector VALUES (1, JSON('{\"a\":1}'), TO_VECTOR('[1,2,3]'))",
+    );
+    let r = rows(&s, "SELECT id, doc, v FROM it_json_vector");
+    assert_eq!(r.len(), 1);
+    let doc = r[0][1].clone().unwrap_or_default();
+    assert!(doc.contains("\"a\"") && doc.contains('1'), "{doc}");
+    let vector = r[0][2].clone().unwrap_or_default();
+    assert!(vector.starts_with('[') && vector.contains('2'), "{vector}");
+}
+
+/// A `SELECT ... FOR UPDATE` that fails while fetching, outside a transaction, leaves no row
+/// locked behind it.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn connect_failed_locking_read_releases_its_locks() {
+    let s = session();
+    try_raw(&s, "DROP TABLE it_lock_release PURGE");
+    exec_raw(
+        &s,
+        "CREATE TABLE it_lock_release (id NUMBER(5) PRIMARY KEY)",
+    );
+    exec_raw(
+        &s,
+        "INSERT INTO it_lock_release SELECT LEVEL FROM dual CONNECT BY LEVEL <= 3",
+    );
+    let failed = exec_result(
+        &s,
+        "SELECT id, 1 / (id - 3) FROM it_lock_release ORDER BY id FOR UPDATE",
+    );
+    assert!(failed.is_err(), "the division by zero must fail the read");
+    let other = session();
+    let locked = exec_result(
+        &other,
+        "SELECT id FROM it_lock_release WHERE id = 1 FOR UPDATE NOWAIT",
+    );
+    assert!(locked.is_ok(), "row 1 is still locked: {locked:?}");
+}

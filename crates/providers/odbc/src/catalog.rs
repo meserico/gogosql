@@ -197,7 +197,7 @@ pub fn read_table_definition(
         &schema,
         &node.name,
     )?;
-    let columns = columns
+    let columns: Vec<ColumnDefinition> = columns
         .into_iter()
         .map(|c| {
             let ordinal = key.iter().position(|k| *k == c.name);
@@ -210,9 +210,14 @@ pub fn read_table_definition(
             column
         })
         .collect();
+    let names: Vec<String> = columns
+        .iter()
+        .map(|c: &ColumnDefinition| c.name.clone())
+        .collect();
     let indexes = group_indexes(
         crate::ffi::statistics(native, &catalog, &schema, &node.name)?,
         &key,
+        &names,
     );
     let cursor = native
         .preallocate()
@@ -318,28 +323,59 @@ pub fn group_foreign_keys(
         .collect()
 }
 
-pub fn group_indexes(rows: Vec<crate::ffi::StatisticsRow>, key: &[String]) -> Vec<IndexDefinition> {
+pub fn group_indexes(
+    rows: Vec<crate::ffi::StatisticsRow>,
+    key: &[String],
+    table_columns: &[String],
+) -> Vec<IndexDefinition> {
     let mut grouped: Vec<(IndexDefinition, Vec<i16>)> = Vec::new();
     for row in rows {
+        // The ODBC rule: a part on an expression reports the expression's text as its column,
+        // or nothing when the driver cannot spell it.
+        let unknown = row.column.trim().is_empty();
+        let expression =
+            (!unknown && !table_columns.contains(&row.column)).then(|| row.column.clone());
         let column = IndexColumn {
             name: row.column,
             is_descending: row.is_descending,
+            expression,
+            ..Default::default()
         };
-        match grouped.iter_mut().find(|(i, _)| i.name == row.index_name) {
-            Some((index, ordinals)) => {
+        let reason = if unknown {
+            Some(UNDESCRIBED_PART)
+        } else if row.filter.is_some() {
+            Some(FILTERED)
+        } else {
+            None
+        };
+        let index = match grouped
+            .iter_mut()
+            .position(|(i, _)| i.name == row.index_name)
+        {
+            Some(at) => {
+                let (index, ordinals) = &mut grouped[at];
                 index.columns.push(column);
                 ordinals.push(row.ordinal);
+                index
             }
-            None => grouped.push((
-                IndexDefinition {
-                    owner: Default::default(),
-                    original_name: Some(row.index_name.clone()),
-                    name: row.index_name,
-                    is_unique: row.is_unique,
-                    columns: vec![column],
-                },
-                vec![row.ordinal],
-            )),
+            None => {
+                grouped.push((
+                    IndexDefinition {
+                        original_name: Some(row.index_name.clone()),
+                        name: row.index_name,
+                        is_unique: row.is_unique,
+                        columns: vec![column],
+                        ..Default::default()
+                    },
+                    vec![row.ordinal],
+                ));
+                &mut grouped.last_mut().expect("just pushed").0
+            }
+        };
+        if let Some(reason) = reason {
+            index
+                .read_only_reason
+                .get_or_insert_with(|| reason.to_string());
         }
     }
     grouped
@@ -359,6 +395,11 @@ pub fn group_indexes(rows: Vec<crate::ffi::StatisticsRow>, key: &[String]) -> Ve
         })
         .collect()
 }
+
+/// The reason an index with a part the driver cannot spell is kept as it is.
+pub const UNDESCRIBED_PART: &str = "Ddl_IndexPartUndescribed";
+/// The reason a filtered (partial) index is kept as it is: the design has no WHERE clause.
+pub const FILTERED: &str = "Ddl_IndexFilterKept";
 
 /// A table or view node, with its id, name and annotation.
 pub fn relation_node(

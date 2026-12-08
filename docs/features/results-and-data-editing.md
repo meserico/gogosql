@@ -51,7 +51,8 @@ Read more of a result than the row limit allowed.
     database's read lock and block every other writer of the file. Each page prepares the query
     again, steps past the rows already shown and reads the next ones, so a page reflects the
     data as it is when it is read: rows written in between can shift what the next page shows.
-  - DuckDB: the query runs in streaming mode and its chunks are read as asked.
+  - DuckDB: the query runs in streaming mode and its chunks are read as asked. `TIME_NS`
+    values are shown with their nanoseconds.
   - MySQL and MariaDB: the rows the server is still sending are read as asked. A query that
     fails is reported with its error and is not run a second time.
   - ODBC: the statement's cursor stays open and is fetched further.
@@ -252,9 +253,18 @@ Results of a single table edit in place; changes are held as pending until appli
   Table names are compared exactly as the engine reports them: a join of `"Orders"` and
   `orders` (two tables on a case-sensitive engine) is read-only. A key counts only when the
   result holds all of it: selecting one column of a two-column primary key leaves the result
-  read-only ("no key"), on every engine that edits results (PostgreSQL, SQL Server, Oracle, SQLite from its table
+  read-only ("no key"). The table a column comes from is asked of the engine only for a result
+  shown in the grid, never for an export, a catalogue read or another internal query. On SQL
+  Server a description the engine could not give (a lock wait, say) is asked again on the next
+  run, and the description is never skipped because of a transaction that is not really open:
+  the driver follows the transaction the server reports. On PostgreSQL a value of a type read
+  through its text form (`record`, `regclass` and the other `reg*` types, `point` and the other
+  geometric types, `tsvector`, `pg_lsn`, an extension's type) is shown as PostgreSQL writes it,
+  never as raw bytes. On Oracle a native `JSON` (21c) or `VECTOR` (23ai) column is read as its
+  text, and a value with no text at all (a nested `CURSOR(…)`) shows its type, `(REF CURSOR)`. The key rule applies on every engine that edits results (PostgreSQL, SQL Server, Oracle, SQLite from its table
   information, MySQL/MariaDB from `information_schema` read once per table on a side
-  connection, ODBC from the driver's primary keys). A key column selected twice still counts
+  connection, where each table's key size is read again after five minutes and at once after
+  the session runs `ALTER`, `CREATE`, `DROP` or `RENAME`, ODBC from the driver's primary keys). A key column selected twice still counts
   once. On MySQL/MariaDB the side connection is opened when first needed and closed after a minute without a lookup; when the server refuses it
   (an account allowed a single connection), it is not tried again for a minute. On SQL Server
   the table information is asked after the statement with a 10-second lock timeout (or the

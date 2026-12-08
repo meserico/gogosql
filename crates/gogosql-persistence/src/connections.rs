@@ -60,29 +60,54 @@ impl ConnectionStore {
     }
 
     /// Every saved connection, with its secrets restored from the secret store.
+    ///
+    /// A file from before connection-string passwords were kept apart still holds them; they
+    /// are moved to the secret store here, under the same lock as a save (so no save in between
+    /// is overwritten), and only once the store has taken every one of them: when passwords are
+    /// not remembered, or the store refuses, the entry stays in the file as it was.
     pub fn load(&self) -> GgsResult<Vec<ConnectionDescriptor>> {
-        // Read under the same lock as a save, so a load never meets the file half-way through
-        // being moved into place.
         let stored = {
             let _gate = self.gate.lock();
-            self.read_file()?
-        };
-        let mut loaded = Vec::with_capacity(stored.len());
-        for entry in stored {
-            // A file from before connection-string passwords were kept apart still holds them:
-            // saving the entry again moves them to the secret store.
-            let migrate = entry.parameters.iter().any(|(name, value)| {
-                is_connection_string_name(name)
-                    && (split_connection_string_secrets(value).is_some()
-                        || is_unparsed_secret_connection_string(value))
-            });
-            let descriptor = self.restore_secrets(entry);
-            if migrate && let Err(error) = self.save(&descriptor) {
+            let mut stored = self.read_file()?;
+            let keep = self.settings.current().remember_passwords && self.secrets.is_available();
+            let mut migrated = false;
+            if keep {
+                for entry in &mut stored {
+                    migrated |= self.migrate_string_secrets(entry);
+                }
+            }
+            if migrated && let Err(error) = self.write_file(&stored) {
                 tracing::warn!(target: "gogosql_persistence", "A connection string password could not be moved out of the connections file: {error}");
             }
-            loaded.push(descriptor);
+            stored
+        };
+        Ok(stored
+            .into_iter()
+            .map(|entry| self.restore_secrets(entry))
+            .collect())
+    }
+
+    /// Moves the connection-string passwords still in `entry` to the secret store. The entry
+    /// changes only when the store took every one; `true` when it changed.
+    fn migrate_string_secrets(&self, entry: &mut StoredConnection) -> bool {
+        let mut parameters = entry.parameters.clone();
+        let taken = take_string_secrets(&mut parameters);
+        if taken.is_empty() {
+            return false;
         }
-        Ok(loaded)
+        for (name, secret) in &taken {
+            if let Err(error) = self.secrets.set(&secret_key(entry.id, name), secret) {
+                tracing::warn!(target: "gogosql_persistence", "A connection string password stays in the connections file: the secret store refused it: {error}");
+                return false;
+            }
+        }
+        entry.parameters = parameters;
+        for (name, _) in taken {
+            if !entry.connection_string_secrets.contains(&name) {
+                entry.connection_string_secrets.push(name);
+            }
+        }
+        true
     }
 
     /// Saves (adds or replaces) a connection.
@@ -117,28 +142,10 @@ impl ConnectionStore {
         // The password pairs of a connection string, each under `<parameter>#<key>`.
         let mut parameters = descriptor.parameters.clone();
         let mut string_secrets = Vec::new();
-        for (name, value) in parameters
-            .iter_mut()
-            .filter(|(name, _)| is_connection_string_name(name))
-        {
-            // A string that cannot be parsed but names a password cannot have the pair cut out:
-            // the whole text goes to the secret store and the file keeps it empty.
-            if is_unparsed_secret_connection_string(value) {
-                let entry = format!("{name}#{WHOLE_CONNECTION_STRING}");
-                keep_secret(&secret_key(descriptor.id, &entry), Some(value));
-                value.clear();
-                if keep {
-                    string_secrets.push(entry);
-                }
-            } else if let Some((kept, taken)) = split_connection_string_secrets(value) {
-                *value = kept;
-                for (key, secret) in taken {
-                    let entry = format!("{name}#{key}");
-                    keep_secret(&secret_key(descriptor.id, &entry), Some(&secret));
-                    if keep {
-                        string_secrets.push(entry);
-                    }
-                }
+        for (entry, secret) in take_string_secrets(&mut parameters) {
+            keep_secret(&secret_key(descriptor.id, &entry), Some(&secret));
+            if keep {
+                string_secrets.push(entry);
             }
         }
 
@@ -271,6 +278,33 @@ pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
 
 fn secret_key(id: uuid::Uuid, parameter: &str) -> String {
     format!("connection/{}/{parameter}", id.simple())
+}
+
+/// Takes the passwords out of every connection-string parameter of `parameters`: each pair
+/// (`Pwd`, `Password`) is cut out of the text, and a string that cannot be parsed but names a
+/// password is taken whole (the text is left empty). Returns `(<parameter>#<key>, secret)` per
+/// password taken; the one rule save and the load-time migration share.
+fn take_string_secrets(parameters: &mut BTreeMap<String, String>) -> Vec<(String, String)> {
+    let mut taken = Vec::new();
+    for (name, value) in parameters
+        .iter_mut()
+        .filter(|(name, _)| is_connection_string_name(name))
+    {
+        if is_unparsed_secret_connection_string(value) {
+            taken.push((
+                format!("{name}#{WHOLE_CONNECTION_STRING}"),
+                std::mem::take(value),
+            ));
+        } else if let Some((kept, pairs)) = split_connection_string_secrets(value) {
+            *value = kept;
+            taken.extend(
+                pairs
+                    .into_iter()
+                    .map(|(key, secret)| (format!("{name}#{key}"), secret)),
+            );
+        }
+    }
+    taken
 }
 
 /// One connection as it appears in the file: PascalCase names and the environment as a number,
@@ -535,6 +569,50 @@ mod tests {
         let text = std::fs::read_to_string(file(&f)).unwrap();
         assert!(!text.contains("hunter2"), "{text}");
         assert!(s.load().unwrap()[0].parameters["ConnectionString"].contains("hunter2"));
+    }
+
+    fn write_earlier_file(f: &Fixture) {
+        f.paths.ensure_created().unwrap();
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(
+            file(f),
+            format!(
+                "[{{\"Id\": \"{id}\", \"ProviderId\": \"odbc\", \"Parameters\": {{ \"ConnectionString\": \"Dsn=d;Pwd=hunter2\" }} }}]"
+            ),
+        )
+        .unwrap();
+    }
+
+    /// Audit cycle 18: with passwords not remembered, the migration leaves the file alone.
+    #[test]
+    fn the_migration_keeps_the_password_when_passwords_are_not_remembered() {
+        let f = fixture();
+        write_earlier_file(&f);
+        let mut settings = f.settings.current();
+        settings.remember_passwords = false;
+        f.settings.save(settings).unwrap();
+        let s = store(&f, f.secrets.clone());
+        assert!(s.load().unwrap()[0].parameters["ConnectionString"].contains("hunter2"));
+        assert!(
+            std::fs::read_to_string(file(&f))
+                .unwrap()
+                .contains("hunter2")
+        );
+        assert!(f.secrets.keys().is_empty());
+    }
+
+    /// Audit cycle 18: a secret store that refuses leaves the password in the file.
+    #[test]
+    fn the_migration_keeps_the_password_when_the_store_refuses() {
+        let f = fixture();
+        write_earlier_file(&f);
+        let s = store(&f, Arc::new(Refusing));
+        assert!(s.load().unwrap()[0].parameters["ConnectionString"].contains("hunter2"));
+        assert!(
+            std::fs::read_to_string(file(&f))
+                .unwrap()
+                .contains("hunter2")
+        );
     }
 
     #[test]

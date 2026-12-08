@@ -25,12 +25,12 @@ pub struct SettingsStore {
     /// could not be read.
     file: JsonFile,
     current: RwLock<UserSettings>,
-    /// Held for a whole [`Self::load`] or [`Self::save`], subscribers' calls included, and
-    /// counting the changes: the changes are ordered, so the settings made current last are the
+    /// Held for a whole [`Self::load`] or [`Self::save`], subscribers' calls included: the
+    /// changes are ordered, so the settings made current last are the
     /// ones written last and the ones subscribers hear last. Two saves at once never leave the
     /// file, [`Self::current`] and the subscribers disagreeing. A listener must therefore not
     /// load or save the settings itself.
-    save_gate: Mutex<u64>,
+    save_gate: Mutex<()>,
     listeners: Arc<Mutex<Listeners>>,
 }
 
@@ -39,7 +39,7 @@ impl SettingsStore {
         Self {
             file: JsonFile::new(paths.user_data_dir().join(FILE_NAME)),
             current: RwLock::new(UserSettings::default()),
-            save_gate: Mutex::new(0),
+            save_gate: Mutex::new(()),
             listeners: Arc::new(Mutex::new(Listeners::default())),
         }
     }
@@ -48,7 +48,7 @@ impl SettingsStore {
     /// defaults in place instead of stopping the application from starting; a damaged one is set
     /// aside, and one that could not be opened is not saved over (see [`JsonFile`]).
     pub fn load(&self) -> UserSettings {
-        let mut sequence = self.save_gate.lock();
+        let _gate = self.save_gate.lock();
         let loaded = match self.file.read() {
             Some(bytes) => match serde_json::from_slice::<serde_json::Value>(strip_bom(&bytes))
                 .and_then(|value| {
@@ -64,7 +64,6 @@ impl SettingsStore {
             None => UserSettings::default(),
         };
         *self.current.write() = loaded.clone();
-        *sequence += 1;
         self.raise(&loaded);
         loaded
     }
@@ -82,9 +81,8 @@ impl SettingsStore {
     /// Makes `settings` current and writes them. The new settings are current even when the
     /// write fails; subscribers hear only of a save that landed.
     pub fn save(&self, settings: UserSettings) -> GgsResult<()> {
-        let mut sequence = self.save_gate.lock();
+        let _gate = self.save_gate.lock();
         *self.current.write() = settings.clone();
-        *sequence += 1;
         self.file.save_pascal(&settings, &[])?;
         // Still under the gate: a later save cannot be heard before this one.
         self.raise(&settings);

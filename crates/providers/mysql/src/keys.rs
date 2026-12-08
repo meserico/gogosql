@@ -17,11 +17,18 @@ use std::time::{Duration, Instant};
 /// Tables remembered before the cache starts again.
 const CACHE_LIMIT: usize = 1024;
 
+/// How long a size is trusted: another session may change a table's key at any time. This
+/// session's own DDL forgets every size at once ([`KeySizes::forget`]).
+const SIZE_LIFETIME: Duration = Duration::from_secs(300);
+
 /// How long a refused side connection is remembered before the next attempt, so an account
 /// limited to one connection is not logged into again (and refused again) on every result.
 const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 type TableKey = (String, String);
+
+/// A table's key size (`None` when it has none or it could not be read) and when it was read.
+type CachedSize = (Option<usize>, Instant);
 
 /// How long the side connection may stay idle before it is closed, so a session does not hold
 /// a second server connection (one of the account's `max_user_connections`) for its whole life.
@@ -79,7 +86,7 @@ fn spawn_idle_closer(side: std::sync::Weak<Mutex<Side>>) {
 #[derive(Clone)]
 pub(crate) struct KeySizes {
     opts: Opts,
-    cache: Arc<Mutex<HashMap<TableKey, Option<usize>>>>,
+    cache: Arc<Mutex<HashMap<TableKey, CachedSize>>>,
     side: Arc<Mutex<Side>>,
 }
 
@@ -109,7 +116,11 @@ impl KeySizes {
             let cache = self.cache.lock();
             tables
                 .into_iter()
-                .filter(|t| !cache.contains_key(t))
+                .filter(|t| {
+                    cache
+                        .get(t)
+                        .is_none_or(|(_, read_at)| read_at.elapsed() >= SIZE_LIFETIME)
+                })
                 .collect()
         };
         if !missing.is_empty() {
@@ -120,7 +131,8 @@ impl KeySizes {
             if cache.len() + found.len() > CACHE_LIMIT {
                 cache.clear();
             }
-            cache.extend(found);
+            let now = Instant::now();
+            cache.extend(found.into_iter().map(|(table, size)| (table, (size, now))));
         }
         let cache = self.cache.lock();
         for origin in columns.iter_mut().filter_map(|c| c.origin.as_mut()) {
@@ -130,10 +142,14 @@ impl KeySizes {
             if let Some(schema) = &origin.schema {
                 origin.key_columns = cache
                     .get(&(schema.clone(), origin.table.clone()))
-                    .copied()
-                    .flatten();
+                    .and_then(|(size, _)| *size);
             }
         }
+    }
+
+    /// Forgets every size: this session ran DDL, which may have changed a key.
+    pub(crate) fn forget(&self) {
+        self.cache.lock().clear();
     }
 
     /// Reads the key size of each table on the side connection, opening it when needed. A
@@ -193,6 +209,16 @@ impl KeySizes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forget_clears_every_size() {
+        let keys = KeySizes::new(Opts::default());
+        keys.cache
+            .lock()
+            .insert(("db".into(), "t".into()), (Some(2), Instant::now()));
+        keys.forget();
+        assert!(keys.cache.lock().is_empty());
+    }
 
     #[test]
     fn the_side_connection_is_closed_only_after_being_idle() {

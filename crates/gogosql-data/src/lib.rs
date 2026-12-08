@@ -17,6 +17,7 @@ pub mod information_schema;
 pub mod jobs;
 pub mod manager;
 pub mod mcp_exec;
+pub mod messages;
 pub mod monitor;
 pub mod plan;
 pub mod prerequisites;

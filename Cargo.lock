@@ -1872,8 +1872,6 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 [[package]]
 name = "duckdb"
 version = "1.20001.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb19e64a2117302336d7e1cc85156b04e7cc2e6fbd974df918cf3b90d35e9f05"
 dependencies = [
  "arrow",
  "cast",
@@ -2875,6 +2873,7 @@ dependencies = [
  "chrono",
  "gogosql-abstractions",
  "gogosql-data",
+ "gogosql-localization",
  "gogosql-provider-duckdb",
  "gogosql-provider-mysql",
  "gogosql-provider-odbc",
@@ -3002,6 +3001,7 @@ dependencies = [
  "chrono",
  "gogosql-abstractions",
  "gogosql-data",
+ "gogosql-localization",
  "gogosql-sql",
  "native-tls",
  "parking_lot",
@@ -3037,6 +3037,7 @@ dependencies = [
  "futures-util",
  "gogosql-abstractions",
  "gogosql-data",
+ "gogosql-localization",
  "gogosql-sql",
  "p12-keystore",
  "parking_lot",
@@ -4759,8 +4760,6 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 [[package]]
 name = "oracle"
 version = "0.6.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3db40fe6e4df881b683691ade5ef1f7b1afd52aefa115581f7b92855524d7ec0"
 dependencies = [
  "cc",
  "chrono",

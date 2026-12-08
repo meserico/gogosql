@@ -437,9 +437,10 @@ impl DatabaseProvider for FakeProvider {
         &self,
         _server: &ServerInfo,
         _connection: &mut dyn DriverConnection,
-    ) -> Arc<dyn Dialect> {
+        _limits: crate::provider::PlanLimits<'_>,
+    ) -> GgsResult<Arc<dyn Dialect>> {
         self.server.dialect_reads.fetch_add(1, Ordering::SeqCst);
-        Arc::new(TestDialect)
+        Ok(Arc::new(TestDialect))
     }
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {
         Vec::new()

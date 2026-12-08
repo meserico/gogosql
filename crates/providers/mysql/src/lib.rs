@@ -312,16 +312,18 @@ impl DatabaseProvider for MySqlProvider {
         &self,
         server: &ServerInfo,
         connection: &mut dyn DriverConnection,
-    ) -> Arc<dyn Dialect> {
+        limits: gogosql_data::provider::PlanLimits<'_>,
+    ) -> gogosql_abstractions::GgsResult<Arc<dyn Dialect>> {
         // One round trip: the mode (backslash escapes) and the time zone (zoned values outside
-        // the TIMESTAMP range).
-        let row = connection
+        // the TIMESTAMP range), within the session's cancel and timeout.
+        let row = limits
             .query(
+                connection,
                 "SELECT @@SESSION.sql_mode, @@session.time_zone, @@system_time_zone",
-                &[],
-            )
-            .ok()
-            .and_then(|(_, rows)| rows.into_iter().next())
+            )?
+            .1
+            .into_iter()
+            .next()
             .unwrap_or_default();
         let text = |i: usize| row.get(i).and_then(|v| v.to_invariant_string());
         let no_backslash =
@@ -329,7 +331,11 @@ impl DatabaseProvider for MySqlProvider {
         let zone = text(1)
             .map(|session| dialect::SessionZone::parse(&session, &text(2).unwrap_or_default()))
             .unwrap_or_default();
-        MySqlDialect::for_session(is_mariadb(server), !no_backslash, zone)
+        Ok(MySqlDialect::for_session(
+            is_mariadb(server),
+            !no_backslash,
+            zone,
+        ))
     }
 
     /// `SET sql_mode` and `SET time_zone` (in any of their spellings: `SESSION`, `@@`, several

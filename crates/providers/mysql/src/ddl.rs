@@ -486,11 +486,13 @@ mod tests {
             "RENAME TABLE `db2`.`person` TO `db2`.`u`;"
         );
         let index = IndexDefinition {
+            included_columns: Vec::new(),
             owner: Default::default(),
             name: "ix".into(),
             original_name: None,
             is_unique: false,
             columns: vec![],
+            ..Default::default()
         };
         assert_eq!(
             d.ddl().drop_index_statement(d.as_ref(), &original, &index),

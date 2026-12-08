@@ -1010,3 +1010,74 @@ fn cursor_manual_commit_sees_writes_past_the_first_word() {
         )],
     );
 }
+
+/// Audit cycle 18: types without a binary decoder are rendered by the server as text, never shown
+/// as raw wire bytes; with and without parameters, and through a statement that cannot be wrapped.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn connect_types_without_a_binary_decoder_read_as_text() {
+    let s = session();
+    let got = rows(
+        &s,
+        "SELECT 'pg_class'::regclass, ROW(1, 'a'), point(1, 2), \
+         'a fat cat'::tsvector, '16/B374D848'::pg_lsn, 7 AS plain",
+    );
+    assert_eq!(
+        got[0],
+        vec![
+            Some("pg_class".to_string()),
+            Some("(1,a)".to_string()),
+            Some("(1,2)".to_string()),
+            Some("'a' 'cat' 'fat'".to_string()),
+            Some("16/B374D848".to_string()),
+            Some("7".to_string()),
+        ]
+    );
+    // A FETCH cannot be wrapped: it is read through text as a whole.
+    exec_raw(&s, "BEGIN");
+    exec_raw(
+        &s,
+        "DECLARE ggs_types CURSOR FOR SELECT 'pg_type'::regclass, ARRAY[point(0, 1)]",
+    );
+    let fetched = rows(&s, "FETCH NEXT FROM ggs_types");
+    exec_raw(&s, "ROLLBACK");
+    assert_eq!(
+        fetched[0],
+        vec![Some("pg_type".to_string()), Some("{\"(0,1)\"}".to_string())]
+    );
+    // With a parameter, through the extended protocol.
+    let none = CancellationToken::none();
+    let mut conn = provider()
+        .connect(
+            &gogosql_abstractions::ConnectionDescriptor {
+                id: uuid::Uuid::new_v4(),
+                display_name: "it".into(),
+                provider_id: provider().id(),
+                parameters: parameters()
+                    .into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect(),
+                environment: Default::default(),
+                is_read_only: false,
+            },
+            &none,
+        )
+        .expect("connect");
+    let (_, values) = conn
+        .query(
+            "SELECT @name::regclass, @n + 1",
+            &[
+                (
+                    "@name".into(),
+                    gogosql_abstractions::Value::Text("pg_proc".into()),
+                ),
+                ("@n".into(), gogosql_abstractions::Value::Int(41)),
+            ],
+        )
+        .expect("query");
+    assert_eq!(
+        values[0][0],
+        gogosql_abstractions::Value::Text("pg_proc".into())
+    );
+    assert_eq!(values[0][1], gogosql_abstractions::Value::Int(42));
+}

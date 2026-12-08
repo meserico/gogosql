@@ -671,6 +671,8 @@
   "Ddl_GeneratedColumnChangeUnsupported": "La colonna \"{0}\" è generata da un'espressione, che qui non può essere riscritta; modificala con uno script.",
   "Ddl_IdentityChangeUnsupported": "La colonna \"{0}\" cambia identità (auto-incremento), che qui non può essere modificata; modificala con uno script.",
   "Ddl_IndexNeedsColumns": "L'indice \"{0}\" non indicizza nessuna colonna.",
+  "Ddl_IndexPartUndescribed": "L'indice \"{0}\" ha una parte che il driver non descrive: resta com'è e qui non si può modificare.",
+  "Ddl_IndexFilterKept": "L'indice \"{0}\" ha una condizione di filtro che il designer non sa esprimere: resta com'è e qui non si può modificare.",
   "Ddl_IndexUnknownColumn": "L'indice \"{0}\" nomina \"{1}\", che la tabella non ha.",
   "Ddl_IndexRewrittenFromDesign": "L'indice \"{0}\" viene ricreato dalla sua struttura, che non riporta la clausola WHERE, le espressioni o le collation.",
   "Ddl_NotNullColumnNeedsDefault": "La colonna «{0}» non ammette NULL ma non ha un valore predefinito: aggiungerla a una tabella che ha già righe fallirà.",
@@ -2515,6 +2517,7 @@
   "DataError_KeepAliveNoThread": "Le connessioni inattive non possono essere mantenute attive: il sistema ha rifiutato un thread ({0})",
   "DataError_SideWorkNeedsCommit": "Questo database esiste solo in questa connessione, quindi la copia deve usarla: esegui prima il commit o il rollback della transazione aperta",
   "DataError_AtomicScriptNeedsCommit": "Questo script usa una transazione propria e viene annullato per intero se fallisce: esegui prima il commit o il rollback della transazione aperta",
+  "DataError_MissingParameters": "Nessun valore fornito per i parametri: {0}",
   "Debugger_Error_NoThread": "Il debugger non è riuscito ad avviare un thread: {0}",
   "Debugger_Error_AttachTimeout": "La sessione del database non si è ricollegata a {0}:{1} entro due minuti.",
   "Debugger_Remediation_CallbackHost": "Imposta GOGOSQL_DEBUG_CALLBACK_HOST su un indirizzo di questo computer raggiungibile dal server, e GOGOSQL_DEBUG_BIND_ADDRESS se l'ascolto deve usare un'altra interfaccia.",
@@ -2713,5 +2716,15 @@
   "Package_CompileFailed": "La compilazione non è riuscita: vedi il registro della finestra di applicazione.",
   "Script_NotText": "Lo script non è testo UTF-8 o UTF-16 (byte non valido all'offset {0}): salvalo come UTF-8 e riprova.",
   "Sequence_ZeroIncrement": "L'incremento non può essere 0.",
-  "Admin_DropSkipped": "Saltati, questo motore non può eliminarli da qui: {0}"
+  "Admin_DropSkipped": "Saltati, questo motore non può eliminarli da qui: {0}",
+  "Messages_MoreNotKept": "Altri {0} messaggi del server non sono stati conservati.",
+  "Messages_MoreRowCounts": "Altre {0} istruzioni hanno modificato {1} righe; i loro conteggi non sono elencati uno per uno.",
+  "Messages_MssqlSessionReset": "La connessione è stata reimpostata dopo un comando annullato o scaduto. Il database corrente è stato mantenuto, ma le impostazioni di sessione (opzioni SET) e le tabelle temporanee sono andate perse.",
+  "Error_MssqlConnectTimeout": "Non è stato possibile connettersi a {0} entro {1} secondi.",
+  "Error_MssqlUnreadableResult": "Il driver SQL Server non riesce a leggere questo risultato ({0}). Converti la colonna sql_variant, ad es. CAST(colonna AS nvarchar(4000)).",
+  "Error_MssqlTransactionLost": "La connessione è stata reimpostata dopo un comando annullato o scaduto e il server ha annullato la transazione aperta. Nulla di quella transazione è stato confermato.",
+  "Error_MssqlEntraAuthorityNotHttps": "L'autorità Entra ID deve essere un indirizzo https://: {0}",
+  "Error_PgReadOnlyRefused": "Questa connessione è di sola lettura; un'istruzione che consentirebbe scritture non viene eseguita.",
+  "Error_PgServerVersionUnreadable": "Il server ha indicato una versione illeggibile: {0}",
+  "Error_InvalidPort": "'{0}' non è un numero di porta (da 1 a 65535)."
 }

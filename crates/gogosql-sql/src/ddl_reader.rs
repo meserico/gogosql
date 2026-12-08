@@ -110,6 +110,7 @@ fn name_list(tokens: &[Tok]) -> Option<(Vec<IndexColumn>, usize)> {
         columns.push(IndexColumn {
             name,
             is_descending: descending,
+            ..Default::default()
         });
     }
     Some((columns, close + 1))
@@ -356,6 +357,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             }
         } else if t.is("UNIQUE") {
             table.indexes.push(IndexDefinition {
+                included_columns: Vec::new(),
                 owner: Default::default(),
                 name: format!("uq_{}_{}", table.name, name),
                 original_name: None,
@@ -363,7 +365,9 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
                 columns: vec![IndexColumn {
                     name: name.clone(),
                     is_descending: false,
+                    ..Default::default()
                 }],
+                ..Default::default()
             });
             i += 1;
         } else if t.is("COMMENT") {
@@ -472,11 +476,13 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
                     )
                 });
                 table.indexes.push(IndexDefinition {
+                    included_columns: Vec::new(),
                     owner: Default::default(),
                     name,
                     original_name: None,
                     is_unique: unique,
                     columns: cols,
+                    ..Default::default()
                 });
             }
         } else if first.is("CHECK")
@@ -530,11 +536,13 @@ fn read_create_index(tokens: &[Tok], tables: &mut [TableDefinition]) -> bool {
         return false;
     };
     target.indexes.push(IndexDefinition {
+        included_columns: Vec::new(),
         owner: Default::default(),
         name,
         original_name: None,
         is_unique: unique,
         columns: cols,
+        ..Default::default()
     });
     true
 }

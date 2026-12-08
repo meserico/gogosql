@@ -306,11 +306,13 @@ impl SqliteCatalogReader {
             let index = text_at(row, 0);
             if stored.last().is_none_or(|s| s.name != index) {
                 indexes.push(gogosql_abstractions::IndexDefinition {
+                    included_columns: Vec::new(),
                     owner: Default::default(),
                     original_name: Some(index.clone()),
                     name: index.clone(),
                     is_unique: int_at(row, 1) != 0,
                     columns: Vec::new(),
+                    ..Default::default()
                 });
                 stored.push(gogosql_abstractions::StoredIndex {
                     name: index,
@@ -330,6 +332,7 @@ impl SqliteCatalogReader {
                 Some(column) => definition.columns.push(gogosql_abstractions::IndexColumn {
                     name: column,
                     is_descending: int_at(row, 3) != 0,
+                    ..Default::default()
                 }),
                 // An expression has no column name: only the statement says what it is.
                 None => statement.described_exactly = false,
@@ -551,9 +554,10 @@ impl CatalogReader for SqliteCatalogReader {
             }
         }
 
-        // Kept so that a rebuild of the table (to change a constraint) can recreate them.
+        // Kept so that a rebuild of the table (to change a constraint) can recreate them. A
+        // trigger's tbl_name is spelled as its ON clause wrote it, and table names ignore case.
         let (_, trigger_rows) = conn.query(
-            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = $p0 \
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = $p0 COLLATE NOCASE \
              AND sql IS NOT NULL ORDER BY name",
             &[param("$p0", &node.name)],
         )?;

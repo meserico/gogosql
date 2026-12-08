@@ -54,104 +54,128 @@ pub fn tokenize_checked<'a>(
     sql: &'a str,
     options: Option<&SplitterOptions>,
 ) -> (Vec<Token<'a>>, bool) {
-    let rules = LexRules::of(options);
-    let mut state = LexState::default();
-    let hash_comments = rules.hash_comments;
+    let mut tokens = Tokens::new(sql, options);
+    let list: Vec<Token<'a>> = tokens.by_ref().collect();
+    // `UESCAPE` picks another escape character for `U&` text: refused rather than modelled.
+    let complete = tokens.state.is_complete()
+        && !crate::lexer::has_ambiguous_characters(sql)
+        && !list
+            .iter()
+            .any(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("UESCAPE"));
+    (list, complete)
+}
 
-    let mut tokens = Vec::new();
-    let mut index = 0;
-    let len = sql.len();
+/// **Iterator** (GoF): the tokens of `sql`, one at a time, so a reader that needs only the
+/// first few (the leading keyword of a multi-megabyte INSERT) stops there without lexing or
+/// storing the rest.
+pub struct Tokens<'a> {
+    sql: &'a str,
+    rules: LexRules,
+    state: LexState,
+    hash_comments: bool,
+    index: usize,
+}
 
-    let mut push = |kind: TokenKind, start: usize, end: usize| {
-        tokens.push(Token {
+impl<'a> Tokens<'a> {
+    pub fn new(sql: &'a str, options: Option<&SplitterOptions>) -> Self {
+        let rules = LexRules::of(options);
+        let hash_comments = rules.hash_comments;
+        Self {
+            sql,
+            rules,
+            state: LexState::default(),
+            hash_comments,
+            index: 0,
+        }
+    }
+
+    fn emit(&self, kind: TokenKind, start: usize) -> Token<'a> {
+        Token {
             kind,
-            text: &sql[start..end],
+            text: &self.sql[start..self.index],
             start,
-        })
-    };
+        }
+    }
+}
 
-    while index < len {
-        let start = index;
-        let current = char_at(sql, index).unwrap_or('\0');
+impl<'a> Iterator for Tokens<'a> {
+    type Item = Token<'a>;
+
+    fn next(&mut self) -> Option<Token<'a>> {
+        if self.index >= self.sql.len() {
+            return None;
+        }
+        let start = self.index;
+        let current = char_at(self.sql, self.index).unwrap_or('\0');
 
         if current.is_whitespace() {
-            while let Some(c) = char_at(sql, index) {
+            while let Some(c) = char_at(self.sql, self.index) {
                 if !c.is_whitespace() {
                     break;
                 }
-                index += c.len_utf8();
+                self.index += c.len_utf8();
             }
-            push(TokenKind::Whitespace, start, index);
-            continue;
+            return Some(self.emit(TokenKind::Whitespace, start));
         }
 
-        if let Some((kind, end)) = scan_enclosed(sql, index, &rules, &mut state) {
+        if let Some((kind, end)) = scan_enclosed(self.sql, self.index, &self.rules, &mut self.state)
+        {
             // A $$ body is a literal: the formatter must not reflow it, and the read-only
             // check must not read the code of a function as the statement itself.
-            index = end;
-            push(kind, start, index);
-            continue;
+            self.index = end;
+            return Some(self.emit(kind, start));
         }
 
         // A bind parameter: ':' glued to a name. A ':' anywhere else is punctuation, so PL/SQL's
         // `x := 1` and PostgreSQL's `a::int` keep their operators whole.
         if current == ':'
-            && char_at(sql, index + 1).is_some_and(|c| c.is_alphabetic() || c == '_')
-            && !sql[..index].ends_with(':')
+            && char_at(self.sql, self.index + 1).is_some_and(|c| c.is_alphabetic() || c == '_')
+            && !self.sql[..self.index].ends_with(':')
         {
-            index = scan_word(sql, index + 1, hash_comments);
-            push(TokenKind::Word, start, index);
-            continue;
+            self.index = scan_word(self.sql, self.index + 1, self.hash_comments);
+            return Some(self.emit(TokenKind::Word, start));
         }
 
-        if is_word_char(current) && !(hash_comments && current == '#') {
-            index = scan_word(sql, index, hash_comments);
+        if is_word_char(current) && !(self.hash_comments && current == '#') {
+            self.index = scan_word(self.sql, self.index, self.hash_comments);
 
             // A one- or two-letter prefix glued to a string is part of the literal: N'x', E'x',
             // X'FF', B'1', U&'x', Oracle's q'[x]'. Taken apart, the formatter put a space between
             // them, and on SQL Server N 'x' is a column called N with an alias.
-            let quote = if index == start + 1
+            let quote = if self.index == start + 1
                 && matches!(current, 'U' | 'u')
-                && (sql[index..].starts_with("&'") || sql[index..].starts_with("&\""))
+                && (self.sql[self.index..].starts_with("&'")
+                    || self.sql[self.index..].starts_with("&\""))
             {
-                Some(index + 1)
-            } else if byte_at(sql, index) == b'\''
-                && is_literal_prefix(&sql[start..index], rules.q_quotes)
+                Some(self.index + 1)
+            } else if byte_at(self.sql, self.index) == b'\''
+                && is_literal_prefix(&self.sql[start..self.index], self.rules.q_quotes)
             {
-                Some(index)
+                Some(self.index)
             } else {
                 None
             };
             if let Some(quote) = quote
-                && let Some((kind, end)) = scan_enclosed(sql, quote, &rules, &mut state)
+                && let Some((kind, end)) =
+                    scan_enclosed(self.sql, quote, &self.rules, &mut self.state)
             {
-                index = end;
-                push(kind, start, index);
-                continue;
+                self.index = end;
+                return Some(self.emit(kind, start));
             }
 
-            push(TokenKind::Word, start, index);
-            continue;
+            return Some(self.emit(TokenKind::Word, start));
         }
 
         let length = MULTI_CHARACTER_OPERATORS
             .iter()
-            .find(|op| sql.as_bytes()[index..].starts_with(op.as_bytes()))
+            .find(|op| self.sql.as_bytes()[self.index..].starts_with(op.as_bytes()))
             .map_or_else(
-                || char_at(sql, index).map_or(1, char::len_utf8),
+                || char_at(self.sql, self.index).map_or(1, char::len_utf8),
                 |op| op.len(),
             );
-        index += length;
-        push(TokenKind::Punctuation, start, index);
+        self.index += length;
+        Some(self.emit(TokenKind::Punctuation, start))
     }
-
-    // `UESCAPE` picks another escape character for `U&` text: refused rather than modelled.
-    let complete = state.is_complete()
-        && !crate::lexer::has_ambiguous_characters(sql)
-        && !tokens
-            .iter()
-            .any(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case("UESCAPE"));
-    (tokens, complete)
 }
 
 /// The tokens a fail-closed check reads: [`tokenize`]'s significant tokens, with a number glued

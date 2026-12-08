@@ -180,7 +180,7 @@ impl Endpoint {
             server
         };
 
-        Ok(Self {
+        let endpoint = Self {
             host: server,
             // With a port the instance is reached directly, so the browser is not asked.
             instance: if use_port { None } else { instance },
@@ -235,7 +235,11 @@ impl Endpoint {
                 "" => None,
                 text => Some(crate::credentials::parse_fingerprint(text)?),
             },
-        })
+        };
+        if let Some(entra) = &endpoint.entra {
+            crate::credentials::checked_authority(&entra.authority)?;
+        }
+        Ok(endpoint)
     }
 
     /// `host[\instance][,port]`, the usual SQL Server data-source form.

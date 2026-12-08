@@ -306,6 +306,7 @@ mod tests {
         original
             .indexes
             .push(gogosql_abstractions::IndexDefinition {
+                included_columns: Vec::new(),
                 owner: Some("DBA_IDX".into()),
                 name: "IX_NAME".into(),
                 original_name: Some("IX_NAME".into()),
@@ -313,7 +314,9 @@ mod tests {
                 columns: vec![gogosql_abstractions::IndexColumn {
                     name: "name".into(),
                     is_descending: false,
+                    ..Default::default()
                 }],
+                ..Default::default()
             });
         let mut modified = original.clone();
         modified.indexes[0].is_unique = true;

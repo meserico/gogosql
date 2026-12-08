@@ -671,6 +671,8 @@
   "Ddl_GeneratedColumnChangeUnsupported": "Die Spalte „{0}“ wird aus einem Ausdruck erzeugt, der hier nicht neu formuliert werden kann; ändern Sie sie mit einem Skript.",
   "Ddl_IdentityChangeUnsupported": "Die Spalte „{0}“ ändert ihre Identität (Autoinkrement), was hier nicht geändert werden kann; ändern Sie sie mit einem Skript.",
   "Ddl_IndexNeedsColumns": "Der Index \"{0}\" indiziert keine Spalte.",
+  "Ddl_IndexPartUndescribed": "Der Index \"{0}\" hat einen Teil, den der Treiber nicht beschreibt: Er bleibt unverändert und kann hier nicht geändert werden.",
+  "Ddl_IndexFilterKept": "Der Index \"{0}\" hat eine Filterbedingung, die der Designer nicht ausdrücken kann: Er bleibt unverändert und kann hier nicht geändert werden.",
   "Ddl_IndexUnknownColumn": "Der Index \"{0}\" nennt \"{1}\", was die Tabelle nicht hat.",
   "Ddl_IndexRewrittenFromDesign": "Der Index \"{0}\" wird aus seinem Entwurf neu erstellt, der seine WHERE-Klausel, Ausdrücke oder Sortierungen weglässt.",
   "Ddl_NotNullColumnNeedsDefault": "Die Spalte „{0}“ lässt kein NULL zu, hat aber keinen Standardwert: Sie einer bereits gefüllten Tabelle hinzuzufügen schlägt fehl.",
@@ -2515,6 +2517,7 @@
   "DataError_KeepAliveNoThread": "Inaktive Verbindungen können nicht offen gehalten werden: Das System hat einen Thread verweigert ({0})",
   "DataError_SideWorkNeedsCommit": "Diese Datenbank existiert nur in dieser Verbindung, daher muss die Kopie sie verwenden: offene Transaktion zuerst bestätigen oder zurücksetzen",
   "DataError_AtomicScriptNeedsCommit": "Dieses Skript läuft in einer eigenen Transaktion und wird bei einem Fehler ganz zurückgenommen: offene Transaktion zuerst bestätigen oder zurücksetzen",
+  "DataError_MissingParameters": "Für die Parameter wurde kein Wert angegeben: {0}",
   "Debugger_Error_NoThread": "Der Debugger konnte keinen Thread starten: {0}",
   "Debugger_Error_AttachTimeout": "Die Datenbanksitzung hat sich nicht innerhalb von zwei Minuten mit {0}:{1} verbunden.",
   "Debugger_Remediation_CallbackHost": "Setzen Sie GOGOSQL_DEBUG_CALLBACK_HOST auf eine Adresse dieses Computers, die der Server erreicht, und GOGOSQL_DEBUG_BIND_ADDRESS, wenn eine andere Schnittstelle lauschen soll.",
@@ -2713,5 +2716,15 @@
   "Package_CompileFailed": "Die Kompilierung ist fehlgeschlagen: siehe Protokoll des Anwenden-Dialogs.",
   "Script_NotText": "Das Skript ist kein UTF-8- oder UTF-16-Text (ungültiges Byte an Position {0}): Speichern Sie es als UTF-8 und versuchen Sie es erneut.",
   "Sequence_ZeroIncrement": "Das Inkrement darf nicht 0 sein.",
-  "Admin_DropSkipped": "Übersprungen, diese Engine kann sie hier nicht löschen: {0}"
+  "Admin_DropSkipped": "Übersprungen, diese Engine kann sie hier nicht löschen: {0}",
+  "Messages_MoreNotKept": "{0} weitere Servermeldungen wurden nicht behalten.",
+  "Messages_MoreRowCounts": "{0} weitere Anweisungen haben {1} Zeilen geändert; ihre Zählungen werden nicht einzeln aufgeführt.",
+  "Messages_MssqlSessionReset": "Die Verbindung wurde nach einem abgebrochenen oder abgelaufenen Befehl zurückgesetzt. Die aktuelle Datenbank blieb erhalten, Sitzungseinstellungen (SET-Optionen) und temporäre Tabellen gingen verloren.",
+  "Error_MssqlConnectTimeout": "Eine Verbindung zu {0} konnte nicht innerhalb von {1} Sekunden hergestellt werden.",
+  "Error_MssqlUnreadableResult": "Der SQL-Server-Treiber kann dieses Ergebnis nicht lesen ({0}). Wandeln Sie die sql_variant-Spalte um, z. B. CAST(spalte AS nvarchar(4000)).",
+  "Error_MssqlTransactionLost": "Die Verbindung wurde nach einem abgebrochenen oder abgelaufenen Befehl zurückgesetzt, und der Server hat die offene Transaktion zurückgerollt. Nichts aus dieser Transaktion wurde festgeschrieben.",
+  "Error_MssqlEntraAuthorityNotHttps": "Die Entra-ID-Autorität muss eine https://-Adresse sein: {0}",
+  "Error_PgReadOnlyRefused": "Diese Verbindung ist schreibgeschützt; eine Anweisung, die Schreibzugriffe erlauben würde, wird nicht ausgeführt.",
+  "Error_PgServerVersionUnreadable": "Der Server hat eine nicht lesbare Version gemeldet: {0}",
+  "Error_InvalidPort": "„{0}“ ist keine Portnummer (1 bis 65535)."
 }

@@ -671,6 +671,8 @@
   "Ddl_GeneratedColumnChangeUnsupported": "La columna \"{0}\" se genera a partir de una expresión que aquí no se puede reescribir; modifícala con un script.",
   "Ddl_IdentityChangeUnsupported": "La columna \"{0}\" cambia su identidad (autoincremento), que aquí no se puede modificar; cámbiala con un script.",
   "Ddl_IndexNeedsColumns": "El índice \"{0}\" no indexa ninguna columna.",
+  "Ddl_IndexPartUndescribed": "El índice \"{0}\" tiene una parte que el controlador no describe: se conserva tal cual y aquí no se puede cambiar.",
+  "Ddl_IndexFilterKept": "El índice \"{0}\" tiene una condición de filtro que el diseñador no puede expresar: se conserva tal cual y aquí no se puede cambiar.",
   "Ddl_IndexUnknownColumn": "El índice \"{0}\" nombra \"{1}\", que la tabla no tiene.",
   "Ddl_IndexRewrittenFromDesign": "El índice \"{0}\" se vuelve a crear desde su diseño, que omite su cláusula WHERE, expresiones o intercalaciones.",
   "Ddl_NotNullColumnNeedsDefault": "La columna «{0}» no admite NULL pero no tiene valor predeterminado: añadirla a una tabla con filas fallará.",
@@ -2515,6 +2517,7 @@
   "DataError_KeepAliveNoThread": "Las conexiones inactivas no se pueden mantener activas: el sistema rechazó un hilo ({0})",
   "DataError_SideWorkNeedsCommit": "Esta base de datos solo existe en esta conexión, así que la copia debe usarla: confirme o revierta antes la transacción abierta",
   "DataError_AtomicScriptNeedsCommit": "Este script usa su propia transacción y se deshace entero si falla: confirme o revierta antes la transacción abierta",
+  "DataError_MissingParameters": "No se proporcionó ningún valor para los parámetros: {0}",
   "Debugger_Error_NoThread": "El depurador no pudo iniciar un hilo: {0}",
   "Debugger_Error_AttachTimeout": "La sesión de la base de datos no se volvió a conectar a {0}:{1} en dos minutos.",
   "Debugger_Remediation_CallbackHost": "Define GOGOSQL_DEBUG_CALLBACK_HOST con una dirección de este equipo que el servidor pueda alcanzar, y GOGOSQL_DEBUG_BIND_ADDRESS si la escucha debe usar otra interfaz.",
@@ -2713,5 +2716,15 @@
   "Package_CompileFailed": "La compilación falló: vea el registro del diálogo de aplicación.",
   "Script_NotText": "El script no es texto UTF-8 ni UTF-16 (byte no válido en el desplazamiento {0}): guárdelo como UTF-8 e inténtelo de nuevo.",
   "Sequence_ZeroIncrement": "El incremento no puede ser 0.",
-  "Admin_DropSkipped": "Omitidos, este motor no puede eliminarlos aquí: {0}"
+  "Admin_DropSkipped": "Omitidos, este motor no puede eliminarlos aquí: {0}",
+  "Messages_MoreNotKept": "No se conservaron {0} mensajes más del servidor.",
+  "Messages_MoreRowCounts": "{0} instrucciones más cambiaron {1} filas; sus recuentos no se listan uno a uno.",
+  "Messages_MssqlSessionReset": "La conexión se restableció tras un comando cancelado o agotado. Se mantuvo la base de datos actual, pero se perdieron los ajustes de sesión (opciones SET) y las tablas temporales.",
+  "Error_MssqlConnectTimeout": "No se pudo establecer una conexión con {0} en {1} segundos.",
+  "Error_MssqlUnreadableResult": "El controlador de SQL Server no puede leer este resultado ({0}). Convierta la columna sql_variant, p. ej. CAST(columna AS nvarchar(4000)).",
+  "Error_MssqlTransactionLost": "La conexión se restableció tras un comando cancelado o agotado y el servidor revirtió la transacción abierta. No se confirmó nada de esa transacción.",
+  "Error_MssqlEntraAuthorityNotHttps": "La autoridad de Entra ID debe ser una dirección https://: {0}",
+  "Error_PgReadOnlyRefused": "Esta conexión es de solo lectura; no se ejecuta una instrucción que permitiría escrituras.",
+  "Error_PgServerVersionUnreadable": "El servidor informó una versión que no se puede leer: {0}",
+  "Error_InvalidPort": "'{0}' no es un número de puerto (de 1 a 65535)."
 }

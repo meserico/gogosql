@@ -1769,3 +1769,109 @@ fn every_connection_has_its_own_database_and_drops_its_cursor_on_another_command
     let conn = DuckDbConnection::open_in_memory().unwrap();
     assert!(!conn.keeps_cursor_across_commands());
 }
+
+/// TIME_NS cells, which the driver crate cannot hand over as values, are read with their
+/// nanoseconds, from a real database file, on every path that reads rows.
+#[test]
+fn time_ns_values_are_read_on_a_real_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ns.duckdb");
+    let mut conn = DuckDbConnection::open(path.to_str().unwrap(), false).unwrap();
+    run_all(
+        &mut conn,
+        &[
+            "CREATE TABLE t (id INTEGER, t_at TIME_NS)",
+            "INSERT INTO t VALUES (1, '12:00:00.123456789'), (2, NULL)",
+        ],
+    );
+    let (columns, rows) = conn
+        .query("SELECT '12:00:00.123456789'::TIME_NS AS at, 7 AS n", &[])
+        .unwrap();
+    assert_eq!(columns[0].engine_type_name, "TIME_NS");
+    assert_eq!(
+        rows[0][0],
+        Value::Time(chrono::NaiveTime::from_hms_nano_opt(12, 0, 0, 123_456_789).unwrap())
+    );
+    assert_eq!(rows[0][1], Value::Int(7));
+    let cursor = conn
+        .open_row_cursor(
+            "SELECT t_at FROM t ORDER BY id",
+            &CommandOptions::default(),
+            &CancellationToken::none(),
+        )
+        .unwrap()
+        .unwrap();
+    let (_, rows, _) = rows_of(&cursor);
+    assert_eq!(
+        rows[0][0],
+        Value::Time(chrono::NaiveTime::from_hms_nano_opt(12, 0, 0, 123_456_789).unwrap())
+    );
+    assert_eq!(rows[1][0], Value::Null);
+    let mut streamed = Vec::new();
+    conn.stream_rows(
+        "SELECT t_at FROM t ORDER BY id",
+        &[],
+        &CommandOptions::default(),
+        10,
+        &CancellationToken::none(),
+        &mut |_, rows| {
+            streamed.extend(rows);
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(streamed.len(), 2);
+}
+
+/// A generated column is read with its expression and survives a rebuild of its table, and of
+/// a table referencing it, as a generated column.
+#[test]
+fn generated_columns_survive_a_rebuild() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("gen.duckdb");
+    let mut conn = DuckDbConnection::open(path.to_str().unwrap(), false).unwrap();
+    run_all(
+        &mut conn,
+        &[
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY, a INTEGER, twice INTEGER AS (a * 2))",
+            "CREATE TABLE child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), \
+             b INTEGER, plus INTEGER GENERATED ALWAYS AS (b + 1) VIRTUAL)",
+            "INSERT INTO parent (id, a) VALUES (1, 10)",
+            "INSERT INTO child (id, parent_id, b) VALUES (1, 1, 5)",
+        ],
+    );
+    let parent = load(&mut conn, "parent");
+    let twice = parent.columns.iter().find(|c| c.name == "twice").unwrap();
+    assert!(twice.computed_expression.is_some(), "{twice:?}");
+    assert!(!twice.is_computed_stored);
+    assert!(twice.default_expression.is_none());
+    let script = DuckDbDialect::instance().ddl().generate_alter(
+        DuckDbDialect::instance().as_ref(),
+        &parent,
+        &add_unique(&parent, "a"),
+    );
+    apply(&mut conn, &script);
+    run_all(
+        &mut conn,
+        &[
+            "INSERT INTO parent (id, a) VALUES (2, 21)",
+            "UPDATE child SET b = 41",
+        ],
+    );
+    assert_eq!(
+        conn.query_strings("SELECT twice FROM parent WHERE id = 2", &[])
+            .unwrap(),
+        ["42"]
+    );
+    assert_eq!(
+        conn.query_strings("SELECT plus FROM child", &[]).unwrap(),
+        ["42"]
+    );
+    let reloaded = load(&mut conn, "parent");
+    assert!(
+        reloaded
+            .columns
+            .iter()
+            .any(|c| c.name == "twice" && c.computed_expression.is_some())
+    );
+}

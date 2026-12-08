@@ -57,13 +57,16 @@ pub trait DatabaseProvider: Send + Sync {
     /// The dialect to use for this connection, where the session's own settings matter as well
     /// as the server (MySQL `sql_mode` with `NO_BACKSLASH_ESCAPES` changes how strings are read).
     /// Sessions should call this after `server_info`; the default asks `dialect_for_server`.
-    /// (Additive: added by the MySQL provider.)
+    /// (Additive: added by the MySQL provider.) Every statement it sends goes through `limits`
+    /// ([`PlanLimits::query`]), so the read is bounded by the session's cancel and a timeout; a
+    /// read that fails is an error, so the session keeps the dialect it has.
     fn dialect_for_connection(
         &self,
         server: &ServerInfo,
         _connection: &mut dyn DriverConnection,
-    ) -> Arc<dyn Dialect> {
-        self.dialect_for_server(server)
+        _limits: PlanLimits<'_>,
+    ) -> GgsResult<Arc<dyn Dialect>> {
+        Ok(self.dialect_for_server(server))
     }
     fn catalog(&self) -> Arc<dyn CatalogReader>;
     fn scripter(&self) -> Arc<dyn ObjectScripter>;
@@ -243,7 +246,8 @@ pub trait ObjectScripter: Send + Sync {
     ) -> GgsResult<Option<String>>;
 }
 
-/// The limits a plan request runs under: the user's Stop and the command timeout. A reader
+/// The limits a plan request (or a read of the session's dialect) runs under: the user's Stop
+/// and the command timeout. A reader
 /// sends every statement through [`PlanLimits::run`] (or [`PlanLimits::query`]), so the driver's
 /// own guard around [`DriverConnection::run`] (a **Decorator** over each server call) bounds
 /// EXPLAIN exactly as it bounds a query.

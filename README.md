@@ -130,7 +130,7 @@ rules and screenshots are in [docs/development/releasing.md](docs/development/re
 | `crates/gogosql-ui` | The interface |
 | `crates/gogosql-app` | The `gogosql` executable |
 | `crates/gogosql-it` | Integration tests against real servers |
-| `crates/vendor` | Patched copies of three dependencies (`tiberius`, `egui_dock`, `mysql`) |
+| `crates/vendor` | Patched copies of five dependencies (`tiberius`, `egui_dock`, `mysql`, `oracle`, `duckdb`) |
 | `assets`, `installer` | Icons, installer and AppImage files |
 | `dev`, `scripts` | Development databases and integration tests (Python scripts) |
 | `docs` | Feature descriptions, roadmap, architecture and plugin API ([index](docs/README.md)) |

@@ -16,7 +16,7 @@ server. The map from files and test names to areas is in `scripts/it_areas.py`, 
 `scripts/test_it_areas.py` tests it (`python -m unittest discover scripts`, also run by
 `gogosql-cmd.py check`): every live test must belong to an area and to an engine, and every
 source file of the crates that talk to a server (`gogosql-data`, `gogosql-sql`,
-`gogosql-providers`, `gogosql-tunnel`, `gogosql-transfer`, the vendored `mysql` and `tiberius`
+`gogosql-providers`, `gogosql-tunnel`, `gogosql-transfer`, the vendored `mysql`, `oracle` and `tiberius`
 drivers) must select some area or be listed in `SERVER_NEUTRAL`. A change to a vendored driver
 runs every area of its engines (`mysql` also runs `mariadb`). The downloaded Oracle Instant Client
 is unpacked keeping its library symlinks, and the SQL Server TLS key lives in an owner-only

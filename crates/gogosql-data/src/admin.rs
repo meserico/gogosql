@@ -1272,12 +1272,10 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
     lines.push("Rename a column".into());
     let rename = match engine {
         Engine::SqlServer => format!(
-            "EXEC sp_rename {}, 'new_name', 'COLUMN';",
-            standard_literal(&format!(
-                "{}.{}",
-                qualified_text_of(table),
-                first.map_or("column_name", |c| c.name.as_str())
-            ))
+            "EXEC sp_rename {}, N'new_name', 'COLUMN';",
+            // Quoted parts in a Unicode literal: a name with a dot or outside the code page
+            // still names the right object.
+            gogosql_sql::unicode_literal(d, &format!("{t}.{col}"))
         ),
         _ => format!(
             "ALTER TABLE {t} RENAME COLUMN {col} TO {};",
@@ -1327,8 +1325,8 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
     lines.push("Rename the table".into());
     let rename_table = match engine {
         Engine::SqlServer => format!(
-            "EXEC sp_rename {}, 'new_table_name';",
-            standard_literal(&qualified_text_of(table))
+            "EXEC sp_rename {}, N'new_table_name';",
+            gogosql_sql::unicode_literal(d, &t)
         ),
         Engine::MySql => format!(
             "RENAME TABLE {t} TO {};",
@@ -1343,13 +1341,6 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
     // Every line goes through the one commenting rule: a name holding a line break cannot
     // end the comment and leave live SQL behind it.
     commented_out(&lines.join("\n")) + "\n"
-}
-
-fn qualified_text_of(table: &TableDefinition) -> String {
-    match &table.schema_name {
-        Some(s) if !s.is_empty() => format!("{s}.{}", table.name),
-        _ => table.name.clone(),
-    }
 }
 
 /// A sequence as the sequence editor describes it.
@@ -3540,7 +3531,7 @@ mod tests {
         }
         let sql_server = alter_script_template(Engine::SqlServer, &TestDialect, &table);
         assert!(
-            sql_server.contains("EXEC sp_rename 'O''Brien."),
+            sql_server.contains("EXEC sp_rename N'") && sql_server.contains("O''Brien"),
             "{sql_server}"
         );
     }

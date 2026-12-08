@@ -347,6 +347,7 @@ fn table_designer_through_the_catalogue() {
         .columns
         .push(ColumnDefinition::new("extra", "VARCHAR(255)"));
     modified.indexes.push(IndexDefinition {
+        included_columns: Vec::new(),
         owner: Default::default(),
         name: "design_uq_name".into(),
         original_name: None,
@@ -354,7 +355,9 @@ fn table_designer_through_the_catalogue() {
         columns: vec![IndexColumn {
             name: "name".into(),
             is_descending: false,
+            ..Default::default()
         }],
+        ..Default::default()
     });
     let mut check = TableConstraintDefinition::check("design_ck_name", "name <> 'x'");
     check.original_name = None;
@@ -446,4 +449,47 @@ fn data_editor_partial_composite_key_is_not_editable() {
     let s = session();
     exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
     partial_composite_key_scenario(&s, "it.ck_part", "DROP TABLE IF EXISTS it.ck_part");
+}
+
+/// Every result of a command is read in order, through `SQLMoreResults`: a row set after a count,
+/// a count after a row set, and the error a later statement raises.
+#[test]
+#[ignore = "needs an ODBC driver and server (GOGOSQL_IT_ODBC)"]
+fn connect_every_result_of_a_command_is_read() {
+    use gogosql_data::{CommandOptions, DriverResult};
+    let s = session();
+    let t = table(&s, "multi");
+    let run = |sql: &str| {
+        s.with_connection(|c| {
+            c.run(
+                sql,
+                &[],
+                &CommandOptions::default(),
+                &CancellationToken::none(),
+            )
+        })
+    };
+    let shape = |results: Vec<DriverResult>| -> Vec<String> {
+        results
+            .into_iter()
+            .map(|r| match r {
+                DriverResult::Rows { rows, .. } => format!("rows {}", rows.len()),
+                DriverResult::Affected(n) => format!("count {n}"),
+            })
+            .collect()
+    };
+    let (results, _) = run(&format!(
+        "UPDATE {t} SET qty = qty + 1 WHERE id = 1; SELECT id FROM {t} ORDER BY id"
+    ))
+    .expect("update then select");
+    assert_eq!(shape(results), ["count 1", "rows 3"]);
+    let (results, _) = run(&format!(
+        "SELECT id FROM {t} ORDER BY id; UPDATE {t} SET qty = qty + 1 WHERE id = 2"
+    ))
+    .expect("select then update");
+    assert_eq!(shape(results), ["rows 3", "count 1"]);
+    let failed = run(&format!(
+        "UPDATE {t} SET qty = 0 WHERE id = 3; INSERT INTO {t} VALUES (1, 'dup', 1, 'z')"
+    ));
+    assert!(failed.is_err(), "the duplicate key must be reported");
 }

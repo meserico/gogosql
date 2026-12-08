@@ -29,6 +29,33 @@ pub struct Replacement {
 /// [`rewrite_named`], also returning where each replacement sits, so an error position the
 /// server reports against the rewritten text can be carried back to what the user wrote.
 pub fn rewrite_named_mapped(sql: &str, names: &[String]) -> (String, Vec<Replacement>) {
+    rewrite_named_with(sql, names, |index| format!("${}", index + 1))
+}
+
+/// Writes every bound `@name` as the literal of its value (`NULL`, or the text PostgreSQL's input
+/// function reads back), for the simple protocol, which takes no parameters.
+pub fn inline_named(sql: &str, names: &[String], values: &[crate::value::PgParam]) -> String {
+    use gogosql_sql::Dialect;
+    let dialect = crate::dialect::PostgreSqlDialect::instance();
+    rewrite_named_with(sql, names, |index| {
+        match values
+            .get(index)
+            .and_then(|v| crate::value::parameter_text(&v.0))
+        {
+            Some(text) => dialect.escape_literal(&text),
+            None => "NULL".to_string(),
+        }
+    })
+    .0
+}
+
+/// The one scan both rewrites share: every `@name` naming a bound parameter (outside strings,
+/// quoted identifiers, comments and dollar-quoted bodies) becomes `replace(index)`.
+fn rewrite_named_with(
+    sql: &str,
+    names: &[String],
+    replace: impl Fn(usize) -> String,
+) -> (String, Vec<Replacement>) {
     let mut replacements = Vec::new();
     if names.is_empty() {
         return (sql.to_string(), replacements);
@@ -62,7 +89,7 @@ pub fn rewrite_named_mapped(sql: &str, names: &[String]) -> (String, Vec<Replace
         let end = start + 1 + word.len();
         out.push_str(&sql[copied..start]);
         let out_start = out.len();
-        out.push_str(&format!("${}", index + 1));
+        out.push_str(&replace(index));
         replacements.push(Replacement {
             out_start,
             out_end: out.len(),
@@ -73,6 +100,54 @@ pub fn rewrite_named_mapped(sql: &str, names: &[String]) -> (String, Vec<Replace
     }
     out.push_str(&sql[copied..]);
     (out, replacements)
+}
+
+/// The name of the common table expression [`text_rendering`] wraps a statement in.
+const TEXT_RENDERING_CTE: &str = "ggs_text";
+
+/// A statement whose result holds types the binary decoder cannot read, rewritten so the server
+/// renders those columns as text: `WITH ggs_text(c1, …) AS (<statement>) SELECT c1 AS "a",
+/// c2::text AS "b" … FROM ggs_text`. The other columns keep their type (and where they come
+/// from). `columns` gives each column's name and whether it must become text. `None` when the
+/// statement cannot stand inside a WITH (a FETCH, SHOW, CALL, MERGE…): the caller reads it
+/// through the simple protocol instead.
+pub fn text_rendering(sql: &str, columns: &[(&str, bool)]) -> Option<String> {
+    let significant: Vec<gogosql_sql::Token<'_>> = tokens(sql)
+        .into_iter()
+        .filter(|t| t.is_significant())
+        .collect();
+    let first = significant.first()?;
+    let wrappable = [
+        "SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE",
+    ]
+    .iter()
+    .any(|w| first.text.eq_ignore_ascii_case(w));
+    if !wrappable || columns.is_empty() {
+        return None;
+    }
+    // A trailing semicolon would end the statement inside the parentheses.
+    let body = match significant.last() {
+        Some(last) if last.text == ";" => &sql[..last.start],
+        _ => sql,
+    };
+    let aliases: Vec<String> = (1..=columns.len()).map(|i| format!("c{i}")).collect();
+    let select: Vec<String> = columns
+        .iter()
+        .zip(&aliases)
+        .map(|((name, as_text), alias)| {
+            let name = format!("\"{}\"", name.replace('"', "\"\""));
+            if *as_text {
+                format!("{alias}::text AS {name}")
+            } else {
+                format!("{alias} AS {name}")
+            }
+        })
+        .collect();
+    Some(format!(
+        "WITH {TEXT_RENDERING_CTE}({}) AS (\n{body}\n) SELECT {} FROM {TEXT_RENDERING_CTE}",
+        aliases.join(", "),
+        select.join(", ")
+    ))
 }
 
 /// Carries a byte offset in the rewritten text back to the original one; an offset inside a
@@ -299,6 +374,40 @@ mod tests {
         assert_eq!(
             rewrite_named(r"SELECT 'a\', @p0", &names),
             r"SELECT 'a\', $1"
+        );
+    }
+
+    #[test]
+    fn undecodable_columns_are_rendered_as_text_by_the_server() {
+        let wrapped = text_rendering(
+            "SELECT oid::regclass, relname FROM pg_class; -- done",
+            &[("oid", true), ("rel\"name", false)],
+        )
+        .unwrap();
+        assert_eq!(
+            wrapped,
+            "WITH ggs_text(c1, c2) AS (\nSELECT oid::regclass, relname FROM pg_class\n) \
+             SELECT c1::text AS \"oid\", c2 AS \"rel\"\"name\" FROM ggs_text"
+        );
+        assert!(text_rendering("FETCH FORWARD 10 FROM c", &[("a", true)]).is_none());
+        assert!(text_rendering("SHOW search_path", &[("a", true)]).is_none());
+        assert!(text_rendering("INSERT INTO t VALUES (1) RETURNING p", &[("p", true)]).is_some());
+    }
+
+    #[test]
+    fn parameters_are_inlined_as_literals_for_the_simple_protocol() {
+        use gogosql_abstractions::Value;
+        let names = vec!["@a".to_string(), "@b".to_string()];
+        assert_eq!(
+            inline_named(
+                "SELECT @a, '@a', @b",
+                &names,
+                &[
+                    crate::value::PgParam(Value::Text("it's".into())),
+                    crate::value::PgParam(Value::Null)
+                ]
+            ),
+            "SELECT 'it''s', '@a', NULL"
         );
     }
 

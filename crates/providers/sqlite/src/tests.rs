@@ -215,7 +215,49 @@ fn values_round_trip_by_storage_class() {
 #[test]
 fn a_missing_parameter_is_refused() {
     let mut conn = open();
-    assert!(conn.query("SELECT @nothing", &[]).is_err());
+    match conn.query("SELECT @nothing", &[]) {
+        Err(gogosql_abstractions::GgsError::Detailed(detail)) => {
+            assert_eq!(detail.code.as_deref(), Some("GGS-SES-0011"));
+            assert_eq!(detail.message_key, "DataError_MissingParameters");
+            assert_eq!(detail.message_arguments[0], "@nothing");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_rebuild_keeps_a_trigger_whose_on_clause_spells_the_table_in_another_case() {
+    use gogosql_data::DriverConnection;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.db");
+    let mut conn =
+        SqliteConnection::open(path.to_str().unwrap(), OpenMode::ReadWriteCreate).unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE Orders (id INTEGER PRIMARY KEY, qty INT CONSTRAINT ck CHECK (qty > 0));
+         CREATE TABLE audit (n INT);
+         CREATE TRIGGER orders_ins AFTER INSERT ON orders BEGIN INSERT INTO audit VALUES (NEW.qty); END;",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "Orders", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    assert_eq!(original.triggers.len(), 1);
+    let mut modified = original.clone();
+    modified.constraints[0].expression = "qty > 1".into();
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    run(&mut conn, "INSERT INTO Orders (qty) VALUES (4)");
+    assert_eq!(
+        conn.query_strings("SELECT n FROM audit", &[]).unwrap(),
+        ["4"]
+    );
 }
 
 #[test]
@@ -2182,4 +2224,37 @@ fn a_private_in_memory_uri_lives_inside_its_connection() {
         SqliteProvider
             .database_is_per_connection(&descriptor(&[("DataSource", "file::memory:")], false))
     );
+}
+
+/// A stream waits for a lock held by another connection no longer than the command timeout,
+/// as a command does, instead of the default 30 seconds.
+#[test]
+fn a_stream_waits_for_a_lock_no_longer_than_the_command_timeout() {
+    use gogosql_data::DriverConnection;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lock.db");
+    let path = path.to_str().unwrap();
+    let mut holder = SqliteConnection::open(path, OpenMode::ReadWriteCreate).unwrap();
+    run(
+        &mut holder,
+        "CREATE TABLE t (n INT); INSERT INTO t VALUES (1);",
+    );
+    run(&mut holder, "BEGIN EXCLUSIVE; INSERT INTO t VALUES (2);");
+    let mut reader = SqliteConnection::open(path, OpenMode::ReadWriteCreate).unwrap();
+    let options = CommandOptions {
+        timeout_seconds: 1,
+        ..CommandOptions::default()
+    };
+    let started = std::time::Instant::now();
+    let outcome = reader.stream_rows(
+        "SELECT n FROM t",
+        &[],
+        &options,
+        10,
+        &CancellationToken::none(),
+        &mut |_, _| Ok(()),
+    );
+    assert!(outcome.is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    holder.rollback().unwrap();
 }

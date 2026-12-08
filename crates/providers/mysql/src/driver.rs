@@ -111,12 +111,15 @@ impl MySqlConnection {
         let timed_out = watch.finish(cancel);
         match outcome {
             Ok((rows, exhausted)) => {
-                if exhausted || self.killed.load(Ordering::SeqCst) {
-                    // Exhausted, or a kill that arrived after the read stopped the query anyway.
+                // Exhausted, or a kill that arrived after the read stopped the query anyway:
+                // either way no row follows, and the result says so (no "Load more" offered
+                // for a cursor that is gone).
+                let ended = exhausted || self.killed.load(Ordering::SeqCst);
+                if ended {
                     drop(self.session.take_cursor());
                     self.absorb_late_kill();
                 }
-                Ok(Some((rows, exhausted)))
+                Ok(Some((rows, ended)))
             }
             Err(error) => {
                 drop(self.session.take_cursor());
@@ -142,6 +145,9 @@ impl MySqlConnection {
         stream: Option<gogosql_data::RowBatcher<'_>>,
     ) -> GgsResult<u16> {
         let interrupt = self.interrupter();
+        if params::changes_schema(sql) {
+            self.key_sizes.forget();
+        }
         let keys = self.key_sizes.clone();
         if parameters.is_empty() {
             let result = self

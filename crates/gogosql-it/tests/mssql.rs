@@ -132,7 +132,9 @@ fn cursor_reconnect_keeps_database() {
     };
     assert_eq!(rows[0][0].to_invariant_string().as_deref(), Some("it"));
     assert!(
-        messages.iter().any(|m| m.contains("session settings")),
+        messages
+            .iter()
+            .any(|m| *m == gogosql_localization::tr("Messages_MssqlSessionReset")),
         "{messages:?}"
     );
 }
@@ -1150,4 +1152,145 @@ fn cursor_manual_commit_sees_writes_past_the_first_word() {
             format!("SELECT 1\nUPDATE {t} SET name = 'hidden' WHERE id = 1"),
         ],
     );
+}
+
+/// Audit cycle 18: an index's INCLUDE columns are read, scripted and survive a design round trip
+/// (an unchanged design writes nothing; the scripted CREATE recreates the same index).
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn table_designer_index_include_round_trip() {
+    let s = session();
+    table(&s, "included");
+    exec_raw(
+        &s,
+        "CREATE INDEX ix_included_name ON dbo.included (name DESC) INCLUDE (qty, code)",
+    );
+    let n = node(&s, "included");
+    s.invalidate(None);
+    let definition = s
+        .table_definition(&n)
+        .expect("table definition")
+        .expect("a definition");
+    let index = definition
+        .indexes
+        .iter()
+        .find(|i| i.name.eq_ignore_ascii_case("ix_included_name"))
+        .expect("the index is read");
+    assert_eq!(index.columns.len(), 1);
+    assert!(index.columns[0].is_descending);
+    assert_eq!(
+        index.included_columns,
+        vec!["qty".to_string(), "code".to_string()]
+    );
+    let dialect = s.dialect();
+    assert!(
+        dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), &definition, &definition.clone())
+            .statements
+            .is_empty()
+    );
+    let script = s
+        .script(&n, gogosql_abstractions::ScriptKind::Create)
+        .expect("script")
+        .expect("a script");
+    assert!(
+        script.contains("INCLUDE ([qty], [code])"),
+        "the script keeps the included columns: {script}"
+    );
+    // Recreated from its own script, the index includes the same columns.
+    exec_raw(&s, "DROP TABLE dbo.included");
+    for statement in script.split(";\n").filter(|t| !t.trim().is_empty()) {
+        exec_raw(&s, statement);
+    }
+    s.invalidate(None);
+    let again = s
+        .table_definition(&node(&s, "included"))
+        .expect("table definition")
+        .expect("a definition");
+    assert_eq!(again.indexes, definition.indexes);
+}
+
+/// Audit cycle 18: running through a server cursor (which passes `in_transaction` without any
+/// transaction) leaves results editable, and a later Stop does not report a lost transaction.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn cursor_does_not_invent_a_transaction() {
+    let s = session();
+    let t = table(&s, "cursor_flag");
+    let descriptor = gogosql_abstractions::ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: "it".into(),
+        provider_id: provider().id(),
+        parameters: parameters("it")
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        environment: Default::default(),
+        is_read_only: false,
+    };
+    let none = gogosql_abstractions::CancellationToken::none();
+    let mut conn = provider().connect(&descriptor, &none).expect("connect");
+    let options = gogosql_data::CommandOptions {
+        in_transaction: true,
+        describe_source: true,
+        ..Default::default()
+    };
+    conn.run(&format!("SELECT id FROM {t}"), &[], &options, &none)
+        .expect("run");
+    let grid = gogosql_data::CommandOptions {
+        describe_source: true,
+        ..Default::default()
+    };
+    let (results, _) = conn
+        .run(&format!("SELECT id, name FROM {t}"), &[], &grid, &none)
+        .expect("run");
+    let described = results.iter().any(|r| {
+        matches!(r, gogosql_data::DriverResult::Rows { columns, .. }
+            if columns.iter().all(|c| c.origin.is_some()))
+    });
+    assert!(described, "the result is still described: {results:?}");
+}
+
+/// Audit cycle 18: a decimal(38,0) identity whose seed is past 64 bits is read whole and
+/// scripted back with the same seed.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn table_designer_wide_identity_seed_round_trip() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.wide_identity");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.wide_identity (id decimal(38,0) IDENTITY(10000000000000000000, 5) \
+         PRIMARY KEY, name nvarchar(10))",
+    );
+    let read = |s: &Session| {
+        s.invalidate(None);
+        s.table_definition(&node(s, "wide_identity"))
+            .expect("table definition")
+            .expect("a definition")
+    };
+    let definition = read(&s);
+    let identity = definition.columns[0].identity.clone().expect("an identity");
+    assert_eq!(identity.seed, Some(10_000_000_000_000_000_000));
+    assert_eq!(identity.increment, Some(5));
+    let script = s
+        .script(
+            &node(&s, "wide_identity"),
+            gogosql_abstractions::ScriptKind::Create,
+        )
+        .expect("script")
+        .expect("a script");
+    assert!(
+        script.contains("IDENTITY(10000000000000000000, 5)"),
+        "{script}"
+    );
+    exec_raw(&s, "DROP TABLE dbo.wide_identity");
+    for statement in script.split(";\n").filter(|t| !t.trim().is_empty()) {
+        exec_raw(&s, statement);
+    }
+    assert_eq!(read(&s).columns[0].identity, Some(identity));
+    exec_raw(&s, "INSERT INTO dbo.wide_identity (name) VALUES (N'a')");
+    let got = rows(&s, "SELECT CAST(id AS nvarchar(40)) FROM dbo.wide_identity");
+    assert_eq!(got[0][0].as_deref(), Some("10000000000000000000"));
 }

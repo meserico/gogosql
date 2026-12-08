@@ -164,3 +164,12 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: MCP server and grid, coverage pass (cycle 17)](2026-12-08-c17-mcp-grid-coverage.md) | 0 | 3 | 1 | Fixed |
 | [Interface: results, workbench, widgets, coverage pass (cycle 17)](2026-12-08-c17-results-workbench-coverage.md) | 1 | 6 | 13 | Fixed |
 | [DDL generation, core and persistence, coverage pass (cycle 17)](2026-12-08-c17-ddl-core-persistence.md) | 0 | 1 | 4 | Fixed |
+
+## Cycle 18 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Regressions from cycles 15 to 17 in data, SQL and persistence (cycle 18)](2026-12-08-c18-core-regressions.md) | 0 | 2 | 5 | Fixed |
+| [Providers: PostgreSQL and SQL Server (cycle 18)](2026-12-08-c18-postgresql-sqlserver.md) | 1 | 6 | 6 | Fixed |
+| [Providers: MySQL, Oracle and ODBC (cycle 18)](2026-12-08-c18-mysql-oracle-odbc.md) | 1 | 4 | 3 | Fixed |
+| [Providers: DuckDB and SQLite (cycle 18)](2026-12-08-c18-duckdb-sqlite.md) | 1 | 2 | 2 | Fixed |

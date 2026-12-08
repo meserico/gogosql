@@ -639,7 +639,14 @@ fn live_checked_routine_replace_keeps_the_routine_when_the_body_is_refused() {
     let provider = MySqlProvider::new();
     let mut conn = live();
     let info = conn.server_info().unwrap();
-    let dialect = provider.dialect_for_connection(&info, conn.as_mut());
+    let none = gogosql_abstractions::CancellationToken::none();
+    let dialect = provider
+        .dialect_for_connection(
+            &info,
+            conn.as_mut(),
+            gogosql_data::provider::PlanLimits::new(&none, 0),
+        )
+        .unwrap();
     conn.execute("DROP FUNCTION IF EXISTS ggs_rust_double", &[])
         .unwrap();
     conn.execute(

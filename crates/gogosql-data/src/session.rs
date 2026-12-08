@@ -64,7 +64,7 @@ impl std::ops::DerefMut for Gate<'_> {
 impl Drop for Gate<'_> {
     fn drop(&mut self) {
         if let Some(conn) = self.guard.as_mut() {
-            self.session.refresh_dialect(conn.as_mut(), None);
+            self.session.refresh_dialect_under_lifetime(conn.as_mut());
         }
         self.session.activity.touch();
     }
@@ -101,6 +101,10 @@ const CLOSE_WAIT: Duration = Duration::from_secs(5);
 /// rollback, grid writes, opening over an old connection) waits for a busy connection before
 /// giving up with an error instead of hanging the caller for ever.
 const GATE_WAIT: Duration = Duration::from_secs(30);
+
+/// The longest a re-read of the session's dialect may take, so a hung connection never holds
+/// the gate past it.
+const DIALECT_READ_TIMEOUT_SECONDS: u32 = 10;
 
 /// How long a keep-alive ping may take before the connection counts as dead.
 const PING_TIMEOUT_SECONDS: u32 = 5;
@@ -290,6 +294,8 @@ pub struct Session {
     pub(crate) completion_cache: Mutex<CompletionCache>,
     /// The connection died under the session: the next use reopens it transparently.
     reopen_on_use: AtomicBool,
+    /// A dialect re-read that failed (cancelled, timed out): the next use reads it again.
+    dialect_stale: AtomicBool,
     /// A transaction was pending when the connection died: the next use reports, once, that it
     /// was rolled back, instead of reopening silently.
     lost_transaction: AtomicBool,
@@ -398,6 +404,7 @@ impl Session {
             listeners: RwLock::new(Vec::new()),
             completion_cache: Mutex::new(CompletionCache::default()),
             reopen_on_use: AtomicBool::new(false),
+            dialect_stale: AtomicBool::new(false),
             lost_transaction: AtomicBool::new(false),
             reconnected: AtomicBool::new(false),
             tunnel: Mutex::new(None),
@@ -525,7 +532,14 @@ impl Session {
             }
             let info = conn.server_info()?;
             // Some engines need to ask the live connection (MySQL's sql_mode) to know their dialect.
-            let dialect = self.provider.dialect_for_connection(&info, conn.as_mut());
+            let dialect = self
+                .provider
+                .dialect_for_connection(
+                    &info,
+                    conn.as_mut(),
+                    crate::provider::PlanLimits::new(cancel, DIALECT_READ_TIMEOUT_SECONDS),
+                )
+                .unwrap_or_else(|_| self.provider.dialect_for_server(&info));
             Ok((conn, info, dialect, effective))
         })();
 
@@ -1117,7 +1131,7 @@ impl Session {
         // A change the server reported while the batch stopped (a cancel, a lost statement) is
         // still followed: the next run starts from the session's real state.
         if let Some(conn) = gate.as_mut() {
-            self.follow_dialect(conn.as_mut(), &mut dialect, None);
+            self.follow_dialect(conn.as_mut(), &mut dialect, None, cancel);
         }
         match outcome {
             Ok(failed) => {
@@ -1148,21 +1162,35 @@ impl Session {
         conn: &mut dyn DriverConnection,
         dialect: &mut Arc<dyn Dialect>,
         sql: Option<&str>,
+        cancel: &CancellationToken,
     ) {
         // Both asked: the report is cleared even when the text already says so.
         let reported = conn.take_session_variables_changed();
         let typed = sql.is_some_and(|s| self.provider.statement_changes_dialect(s));
-        if !(reported || typed) {
+        let stale = self.dialect_stale.swap(false, Ordering::SeqCst);
+        if !(reported || typed || stale) {
             return;
         }
         let Some(info) = self.server_info() else {
             return;
         };
-        let fresh = self.provider.dialect_for_connection(&info, conn);
+        // Bounded by `cancel` and a timeout; a connection that died is not asked at all. A read
+        // that fails keeps the snapshot and is tried again at the next use.
+        let limits = crate::provider::PlanLimits::new(cancel, DIALECT_READ_TIMEOUT_SECONDS);
+        let fresh = if conn.is_alive() && !cancel.is_cancelled() {
+            self.provider.dialect_for_connection(&info, conn, limits)
+        } else {
+            Err(GgsError::Cancelled)
+        };
         // Reading the variables reports nothing new.
         conn.take_session_variables_changed();
-        *self.dialect.write() = fresh.clone();
-        *dialect = fresh;
+        match fresh {
+            Ok(fresh) => {
+                *self.dialect.write() = fresh.clone();
+                *dialect = fresh;
+            }
+            Err(_) => self.dialect_stale.store(true, Ordering::SeqCst),
+        }
     }
 
     /// Returns whether a statement failed (so the caller checks the connection is still alive).
@@ -1240,7 +1268,7 @@ impl Session {
             );
             // Whatever its outcome, a statement that changed the session variables the dialect
             // was read from has the next one run with the dialect read again.
-            self.follow_dialect(conn, dialect, Some(&statement.text));
+            self.follow_dialect(conn, dialect, Some(&statement.text), cancel);
             let failed = failed?;
             if !failed {
                 self.track_transaction(dialect.as_ref(), statement);
@@ -1445,7 +1473,7 @@ impl Session {
         let outcome = conn.run(&statement.text, &[], &options, cancel);
         // Whatever its outcome, a statement that set a variable the dialect depends on has the
         // next one built with the dialect read again.
-        self.refresh_dialect(conn, Some(&statement.text));
+        self.refresh_dialect(conn, Some(&statement.text), cancel);
         let (results, _) = outcome?;
         self.track_transaction(dialect, statement);
         Ok(results)
@@ -1900,7 +1928,7 @@ impl Session {
         if closed.native {
             conn.close_row_cursor();
             self.end_cursor_transaction_if_idle(conn, true);
-            self.refresh_dialect(conn, None);
+            self.refresh_dialect_under_lifetime(conn);
             return;
         }
         let options = CommandOptions {
@@ -1916,7 +1944,7 @@ impl Session {
             )
             .is_ok();
         self.end_cursor_transaction_if_idle(conn, ok);
-        self.refresh_dialect(conn, None);
+        self.refresh_dialect_under_lifetime(conn);
     }
 
     /// Reads the session's dialect again when the server reported a change of the variables it
@@ -1924,9 +1952,21 @@ impl Session {
     /// end or closed (the server's last report waited while the result was open), after each
     /// MCP statement, and whenever the gate is released ([`Gate`]'s drop), so every path that
     /// ran SQL on the connection leaves the dialect current.
-    fn refresh_dialect(&self, conn: &mut dyn DriverConnection, sql: Option<&str>) {
+    fn refresh_dialect(
+        &self,
+        conn: &mut dyn DriverConnection,
+        sql: Option<&str>,
+        cancel: &CancellationToken,
+    ) {
         let mut dialect = self.dialect();
-        self.follow_dialect(conn, &mut dialect, sql);
+        self.follow_dialect(conn, &mut dialect, sql, cancel);
+    }
+
+    /// [`Session::refresh_dialect`] where no command's token applies (the gate's release, a
+    /// cursor closed): the session's lifetime (a close) and the timeout bound it.
+    fn refresh_dialect_under_lifetime(&self, conn: &mut dyn DriverConnection) {
+        let lifetime = self.lifetime.lock().clone();
+        self.refresh_dialect(conn, None, &lifetime);
     }
 
     /// Closes every open cursor: a new run, a write, or the end of a transaction.
@@ -1952,7 +1992,7 @@ impl Session {
                 .is_ok();
         }
         self.end_cursor_transaction_if_idle(conn, ok);
-        self.refresh_dialect(conn, None);
+        self.refresh_dialect_under_lifetime(conn);
     }
 
     /// Ends the transaction begun only for cursors once none is left: committed (it only read),

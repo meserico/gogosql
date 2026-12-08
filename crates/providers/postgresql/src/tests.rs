@@ -100,13 +100,34 @@ fn a_read_only_connection_is_pushed_down_to_the_engine() {
     let provider = PostgreSqlProvider::new();
     let mut d = descriptor(&provider);
     d.is_read_only = true;
-    let config = PostgreSqlProvider::build_config(&d);
+    let config = PostgreSqlProvider::build_config(&d).unwrap();
     assert_eq!(
         config.get_options(),
         Some("-c default_transaction_read_only=on")
     );
     d.is_read_only = false;
-    assert_eq!(PostgreSqlProvider::build_config(&d).get_options(), None);
+    assert_eq!(
+        PostgreSqlProvider::build_config(&d).unwrap().get_options(),
+        None
+    );
+}
+
+#[test]
+fn an_invalid_port_is_refused_instead_of_replaced() {
+    let provider = PostgreSqlProvider::new();
+    let mut d = descriptor(&provider);
+    d.parameters.insert(PORT_PARAMETER.into(), "54x32".into());
+    let Err(gogosql_abstractions::GgsError::Detailed(detail)) =
+        PostgreSqlProvider::build_config(&d)
+    else {
+        panic!("an invalid port must be refused");
+    };
+    assert_eq!(detail.code.as_deref(), Some("GGS-PG-0006"));
+    d.parameters.insert(PORT_PARAMETER.into(), " 6543 ".into());
+    assert_eq!(
+        PostgreSqlProvider::build_config(&d).unwrap().get_ports(),
+        &[6543]
+    );
 }
 
 #[test]

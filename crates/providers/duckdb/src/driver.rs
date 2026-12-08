@@ -411,26 +411,30 @@ fn timestamp_from_micros(micros: i64) -> Option<NaiveDateTime> {
     DateTime::<Utc>::from_timestamp_micros(micros).map(|d| d.naive_utc())
 }
 
-/// A TIME read as microseconds since midnight. DuckDB's range ends at `24:00:00` (exactly one
+/// A TIME read as nanoseconds since midnight. DuckDB's range ends at `24:00:00` (exactly one
 /// day), which no `NaiveTime` holds, so it is kept as that text rather than folded to midnight;
 /// any other value outside a day is shown as its raw count.
-fn time_value(micros: i64) -> Value {
-    const DAY: i64 = 86_400_000_000;
-    match micros {
+fn time_value(nanos: i64) -> Value {
+    const DAY: i64 = 86_400_000_000_000;
+    match nanos {
         DAY => Value::Text("24:00:00".to_string()),
-        0..DAY => {
-            time_from_micros(micros).map_or_else(|| Value::Text(micros.to_string()), Value::Time)
-        }
-        _ => Value::Text(micros.to_string()),
+        0..DAY => NaiveTime::from_num_seconds_from_midnight_opt(
+            (nanos / 1_000_000_000) as u32,
+            (nanos % 1_000_000_000) as u32,
+        )
+        .map_or_else(|| Value::Text(nanos.to_string()), Value::Time),
+        _ => Value::Text(nanos.to_string()),
     }
 }
 
-/// Microseconds since midnight (within one day) as a time.
-fn time_from_micros(micros: i64) -> Option<NaiveTime> {
-    NaiveTime::from_num_seconds_from_midnight_opt(
-        (micros / 1_000_000) as u32,
-        ((micros % 1_000_000) * 1000) as u32,
-    )
+/// A count of `unit` as nanoseconds, so a TIME_NS keeps its last three digits.
+fn to_nanos(unit: TimeUnit, value: i64) -> i64 {
+    match unit {
+        TimeUnit::Second => value.saturating_mul(1_000_000_000),
+        TimeUnit::Millisecond => value.saturating_mul(1_000_000),
+        TimeUnit::Microsecond => value.saturating_mul(1_000),
+        TimeUnit::Nanosecond => value,
+    }
 }
 
 /// A UUID as DuckDB stores it in a HUGEINT: the top bit flipped so that UUIDs sort as text.
@@ -483,7 +487,7 @@ pub fn convert(value: ValueRef<'_>, id: LogicalTypeId) -> Value {
                 None => Value::Text(days.to_string()),
             }
         }
-        ValueRef::Time64(unit, v) => time_value(unit.to_micros(v)),
+        ValueRef::Time64(unit, v) => time_value(to_nanos(unit, v)),
         ValueRef::Interval {
             months,
             days,
@@ -568,7 +572,7 @@ fn convert_owned(value: &DuckValue) -> Value {
         DuckValue::Date32(days) => epoch_date()
             .checked_add_signed(ChronoDuration::days(i64::from(*days)))
             .map_or_else(|| Value::Text(days.to_string()), Value::Date),
-        DuckValue::Time64(unit, v) => time_value(unit.to_micros(*v)),
+        DuckValue::Time64(unit, v) => time_value(to_nanos(*unit, *v)),
         DuckValue::Interval {
             months,
             days,
@@ -632,10 +636,7 @@ fn ordered_parameters(
     if missing.is_empty() {
         Ok(values)
     } else {
-        Err(GgsError::database(format!(
-            "Values were not supplied for the parameters: {}",
-            missing.join(", ")
-        )))
+        Err(gogosql_data::errors::missing_parameters(&missing))
     }
 }
 

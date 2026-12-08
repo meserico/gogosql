@@ -83,7 +83,11 @@ error card that links back to the statement.
 - **How:**
   - A `-- title: Monthly totals` comment above a statement names its result tab.
   - A messages tab lays out only the lines in view (each on one line, the whole message on
-    hover), so a batch printing tens of thousands of messages stays smooth.
+    hover), so a batch printing tens of thousands of messages stays smooth. A command keeps
+    at most 10,000 server messages (PostgreSQL notices, SQL Server PRINT and informational
+    errors) and ends with "N more server messages were not kept."; on SQL Server at most 10,000
+    row counts are listed one by one, the rest added up in "N more statements changed M rows;
+    their counts are not listed one by one."
   - "Pin: keep this result on the next run" keeps a tab when the script runs again.
   - "Run in a new results tab" keeps all current tabs and adds the new results beside them.
   - An error card has "Go to the statement (line N)".
@@ -103,6 +107,9 @@ Scripts can hold placeholders that are filled in before the statement reaches th
   - The values belong to the text the window was opened for: when the text changes while the
     window is open, Run finds the placeholders again and a new one gets its own row before
     anything runs; a placeholder without a value never reaches the engine.
+  - On SQLite and DuckDB, which bind parameters by name, a statement that still names one
+    without a value is refused before it runs ("No value was supplied for the parameters: …",
+    `GGS-SES-0011`).
 - **Notes:** placeholders inside strings, comments and quoted identifiers are left alone, and so
   are array slice bounds (`arr[1:n]`, `arr[:n]`).
 
@@ -344,7 +351,9 @@ Listen to PostgreSQL notification channels and send notifications.
 - **Engines:** PostgreSQL.
 - **Notes:** listening uses a connection of its own, so the session stays free for queries.
   The newest 10,000 notifications are kept; older ones are discarded and counted beside
-  **Clear**. Notify sends the channel and payload as parameters (`pg_notify`), so any payload,
+  **Clear**. Notifications are taken in rounds of at most a quarter of a second (or 1,000
+  notifications), so a channel that never falls silent still shows them as they come and Stop
+  listening still takes effect. Notify sends the channel and payload as parameters (`pg_notify`), so any payload,
   quotes and backslashes included, arrives exactly as typed.
 
 ## Client statistics

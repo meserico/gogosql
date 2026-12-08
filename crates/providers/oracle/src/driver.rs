@@ -74,11 +74,7 @@ impl OracleConnection {
                 // The statement ran but reading what it handed back (a PL/SQL block's implicit
                 // results) failed: outside a transaction its work is rolled back, so the error
                 // leaves nothing pending for the next statement to commit unseen.
-                let autocommit = !self.in_transaction && !options.in_transaction;
-                if executed && autocommit && failure.error.dpi_code() != Some(CALL_TIMEOUT_DPI_CODE)
-                {
-                    let _ = connection.rollback();
-                }
+                self.undo_failed(sql, options, executed, failure.breaks_connection());
                 return Err(self.failure(failure, cancel));
             }
         };
@@ -87,11 +83,33 @@ impl OracleConnection {
         // rows are already read). A caller that says a transaction is open
         // (`CommandOptions::in_transaction`: a `SET TRANSACTION` it ends itself, the user's
         // pending work) is never committed behind its back.
-        if !self.in_transaction && !options.in_transaction && (!was_query || locks_rows(sql)) {
+        if self.autocommits(options) && (!was_query || locks_rows(sql)) {
             connection.commit().map_err(translate)?;
         }
         Ok(results)
     }
+
+    /// Whether a command runs outside any transaction, so it is final on its own.
+    fn autocommits(&self, options: &CommandOptions) -> bool {
+        !self.in_transaction && !options.in_transaction
+    }
+
+    /// The one owner of what a failed command leaves behind outside a transaction: work it did
+    /// before failing, or the row locks a `SELECT ... FOR UPDATE` took on the rows it fetched
+    /// before an error, Stop or the deadline broke it. Both are rolled back, so nothing stays
+    /// pending (or locked) for a later statement to commit unseen.
+    fn undo_failed(&self, sql: &str, options: &CommandOptions, executed: bool, broken: bool) {
+        if must_roll_back(self.autocommits(options), executed, locks_rows(sql), broken) {
+            let _ = self.connection.rollback();
+        }
+    }
+}
+
+/// Whether a failed command is rolled back (see [`OracleConnection::undo_failed`]): outside a
+/// transaction, when it ran or may hold row locks, and the connection survived (after a call
+/// timeout it is unusable and the server rolls back as it drops it).
+pub fn must_roll_back(autocommit: bool, executed: bool, locks_rows: bool, broken: bool) -> bool {
+    autocommit && !broken && (executed || locks_rows)
 }
 
 impl OracleConnection {
@@ -125,12 +143,13 @@ impl OracleConnection {
     /// connection unusable, so it is marked broken; a break by the command's deadline is the
     /// shared timeout error; any other break is a cancellation.
     fn failure(&mut self, failure: Failure, cancel: &CancellationToken) -> GgsError {
+        let broken = failure.breaks_connection();
         let Failure {
             error,
             timed_out,
             timeout_seconds,
         } = failure;
-        if error.dpi_code() == Some(CALL_TIMEOUT_DPI_CODE) {
+        if broken {
             self.broken = true;
             self.in_transaction = false;
             call_timeout(&error.to_string())
@@ -151,6 +170,13 @@ struct Failure {
     error: oracle::Error,
     timed_out: bool,
     timeout_seconds: u32,
+}
+
+impl Failure {
+    /// A call timeout (DPI-1067), after which the connection cannot be used.
+    fn breaks_connection(&self) -> bool {
+        self.error.dpi_code() == Some(CALL_TIMEOUT_DPI_CODE)
+    }
 }
 
 /// How much longer than the command's own deadline ODPI-C's call timeout waits: the deadline
@@ -619,8 +645,31 @@ fn to_value(value: &SqlValue<'_>, kind: ValueKind) -> Value {
         ValueKind::Bool => value.get::<bool>().map(Value::Bool),
         _ => value.get::<String>().map(Value::Text),
     };
-    // A type the driver cannot hand over as asked (an object, a BFILE) is still shown as text.
-    converted.unwrap_or_else(|_| Value::Text(value.to_string()))
+    // A type the driver cannot hand over as asked (an object, a BFILE) is still shown as text;
+    // one that has no text at all (a nested REF CURSOR) shows its type, never the driver's error.
+    converted.unwrap_or_else(|_| unreadable(value))
+}
+
+/// The text of a value the driver could not convert as asked: its own text where it has one,
+/// else its type in parentheses (`(REF CURSOR)`).
+fn unreadable(value: &SqlValue<'_>) -> Value {
+    if let Ok(OracleType::RefCursor) = value.oracle_type() {
+        return Value::Text(type_placeholder(&OracleType::RefCursor));
+    }
+    match value.get::<String>() {
+        Ok(text) => Value::Text(text),
+        Err(_) => Value::Text(
+            value
+                .oracle_type()
+                .map(type_placeholder)
+                .unwrap_or_else(|_| "(?)".into()),
+        ),
+    }
+}
+
+/// `(TYPE)`: what a cell shows for a value that has no text.
+pub fn type_placeholder(oracle_type: &OracleType) -> String {
+    format!("({oracle_type})")
 }
 
 /// An INTERVAL DAY TO SECOND as a value. One longer than microseconds can count (about 292,000
@@ -786,12 +835,17 @@ impl DriverConnection for OracleConnection {
             }
             Ok(())
         });
-        outcome.map_err(|error| self.failure(error, cancel))?;
+        if let Err(failure) = outcome {
+            self.undo_failed(sql, options, false, failure.breaks_connection());
+            return Err(self.failure(failure, cancel));
+        }
         if let Some(error) = refused {
+            // Stopped between rows: the rows read so far may be locked.
+            self.undo_failed(sql, options, false, false);
             return Err(error);
         }
         // As in `execute`: a locking read outside a transaction would hold its locks forever.
-        if !self.in_transaction && !options.in_transaction && locks_rows(sql) {
+        if self.autocommits(options) && locks_rows(sql) {
             connection.commit().map_err(translate)?;
         }
         batcher.finish(&columns)
@@ -990,6 +1044,25 @@ mod tests {
         assert!(locks_rows("SELECT * FROM t FOR UPDATE"));
         assert!(locks_rows("select *\nfrom t\nfor  update nowait"));
         assert!(!locks_rows("SELECT update_count FROM t"));
+    }
+
+    #[test]
+    fn a_failed_locking_read_is_rolled_back_outside_a_transaction() {
+        // A SELECT ... FOR UPDATE stopped mid-fetch never "executed" as DML, yet holds locks.
+        assert!(must_roll_back(true, false, true, false));
+        assert!(must_roll_back(true, true, false, false));
+        assert!(!must_roll_back(true, false, false, false));
+        // The user's transaction is never ended behind their back.
+        assert!(!must_roll_back(false, true, true, false));
+        // After a call timeout the connection is gone.
+        assert!(!must_roll_back(true, true, true, true));
+    }
+
+    #[test]
+    fn a_value_without_text_shows_its_type() {
+        assert_eq!(type_placeholder(&OracleType::RefCursor), "(REF CURSOR)");
+        assert_eq!(kind_of(&OracleType::Json), ValueKind::Text);
+        assert_eq!(kind_of(&OracleType::Vector), ValueKind::Text);
     }
 
     #[test]

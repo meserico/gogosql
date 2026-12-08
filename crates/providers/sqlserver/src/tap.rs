@@ -13,6 +13,7 @@
 //! on a third. The tap listens to those three exact targets only: the ROW and COLMETADATA events
 //! of the token stream are never enabled, so no row is ever rendered for it.
 
+use gogosql_data::messages::MessageLog;
 use parking_lot::Mutex;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -46,20 +47,96 @@ pub enum ContextChange {
     TransactionEnded,
 }
 
-/// The shared log the subscriber writes to and the driver reads.
+/// The most row counts listed one by one for a batch; the rest are added up into one note.
+pub const COUNT_LIMIT: usize = gogosql_data::messages::MESSAGE_LIMIT;
+
+/// What one batch produced, folded as its events arrive so memory stays bounded whatever the
+/// batch prints or counts.
+#[derive(Debug, Default)]
+struct TapState {
+    outcomes: Vec<Outcome>,
+    counts: usize,
+    /// Row counts past [`COUNT_LIMIT`]: how many statements, and how many rows they changed.
+    folded: (u64, u64),
+    messages: MessageLog,
+    open_result: bool,
+    database: Option<Option<String>>,
+    transaction: Option<bool>,
+}
+
+/// A finished batch as the tap saw it.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct TapSummary {
+    /// Result set `n` or a row count, in the order the batch produced them.
+    pub outcomes: Vec<Outcome>,
+    /// The engine's messages, ending with a note for any that were only counted.
+    pub messages: Vec<String>,
+    /// The last database change: `Some(None)` when its name was not readable.
+    pub database: Option<Option<String>>,
+    /// Whether the outermost transaction was open after the last change the batch reported.
+    pub transaction: Option<bool>,
+}
+
+/// **Observer** (GoF): the log the subscriber reports into and the driver reads. After result
+/// set `n` starts, the first DONE with a count closes it (that count is the number of rows it
+/// returned); every other counted DONE is a statement that changed rows.
 #[derive(Clone, Default)]
-pub struct TapLog(Arc<Mutex<Vec<TapEvent>>>);
+pub struct TapLog(Arc<Mutex<TapState>>);
 
 impl TapLog {
     pub fn push(&self, event: TapEvent) {
-        self.0.lock().push(event);
+        let mut state = self.0.lock();
+        match event {
+            TapEvent::Info(text) => state.messages.push(text),
+            TapEvent::ResultStart(index) => {
+                state.outcomes.push(Outcome::Rows(index));
+                state.open_result = true;
+            }
+            TapEvent::Done(Some(count)) => {
+                if state.open_result {
+                    state.open_result = false;
+                } else if state.counts < COUNT_LIMIT {
+                    state.counts += 1;
+                    state.outcomes.push(Outcome::Affected(count));
+                } else {
+                    state.folded.0 += 1;
+                    state.folded.1 = state.folded.1.saturating_add(count);
+                }
+            }
+            TapEvent::Done(None) => state.open_result = false,
+            TapEvent::Context(ContextChange::Database(name)) => state.database = Some(name),
+            TapEvent::Context(ContextChange::TransactionBegun) => state.transaction = Some(true),
+            TapEvent::Context(ContextChange::TransactionEnded) => state.transaction = Some(false),
+        }
     }
-    pub fn take(&self) -> Vec<TapEvent> {
-        std::mem::take(&mut *self.0.lock())
+
+    /// What the batch produced; the log starts again empty.
+    pub fn take(&self) -> TapSummary {
+        let mut state = std::mem::take(&mut *self.0.lock());
+        let mut messages = state.messages.take(more_messages_note);
+        let (statements, rows) = state.folded;
+        if statements > 0 {
+            messages.push(gogosql_localization::trf(
+                "Messages_MoreRowCounts",
+                &[statements.to_string(), rows.to_string()],
+            ));
+        }
+        TapSummary {
+            outcomes: state.outcomes,
+            messages,
+            database: state.database,
+            transaction: state.transaction,
+        }
     }
+
     pub fn clear(&self) {
-        self.0.lock().clear();
+        *self.0.lock() = TapState::default();
     }
+}
+
+/// The note that ends a batch's messages when some were only counted.
+pub fn more_messages_note(dropped: u64) -> String {
+    gogosql_localization::trf("Messages_MoreNotKept", &[dropped.to_string()])
 }
 
 /// The subscriber. It records only tiberius' token events and ignores everything else, so the
@@ -204,37 +281,6 @@ pub enum Outcome {
     Affected(u64),
 }
 
-/// Reads the tap's events back into the order of the batch's outcomes, and its messages.
-///
-/// After result set `n` starts, the first DONE with a count closes it (that count is the number
-/// of rows it returned); every other counted DONE is a statement that changed rows.
-pub fn interpret(events: &[TapEvent]) -> (Vec<Outcome>, Vec<String>) {
-    let mut outcomes = Vec::new();
-    let mut messages = Vec::new();
-    let mut open_result = false;
-    for event in events {
-        match event {
-            TapEvent::Info(text) => messages.push(text.clone()),
-            TapEvent::ResultStart(index) => {
-                outcomes.push(Outcome::Rows(*index));
-                open_result = true;
-            }
-            TapEvent::Done(Some(count)) => {
-                if open_result {
-                    open_result = false;
-                } else {
-                    outcomes.push(Outcome::Affected(*count));
-                }
-            }
-            TapEvent::Done(None) => {
-                open_result = false;
-            }
-            TapEvent::Context(_) => {}
-        }
-    }
-    (outcomes, messages)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,7 +314,8 @@ mod tests {
 
     #[test]
     fn counts_are_told_apart_from_result_sets() {
-        let events = vec![
+        let log = TapLog::default();
+        for event in [
             TapEvent::Done(Some(2)),
             TapEvent::Info("printed".into()),
             TapEvent::ResultStart(0),
@@ -276,10 +323,12 @@ mod tests {
             TapEvent::Done(Some(4)),
             TapEvent::ResultStart(1),
             TapEvent::Done(Some(0)),
-        ];
-        let (outcomes, messages) = interpret(&events);
+        ] {
+            log.push(event);
+        }
+        let summary = log.take();
         assert_eq!(
-            outcomes,
+            summary.outcomes,
             vec![
                 Outcome::Affected(2),
                 Outcome::Rows(0),
@@ -287,7 +336,26 @@ mod tests {
                 Outcome::Rows(1)
             ]
         );
-        assert_eq!(messages, vec!["printed".to_string()]);
+        assert_eq!(summary.messages, vec!["printed".to_string()]);
+        assert_eq!(log.take(), TapSummary::default());
+    }
+
+    #[test]
+    fn a_batch_that_prints_and_counts_without_end_stays_bounded() {
+        let _culture = gogosql_localization::test_culture("en");
+        let log = TapLog::default();
+        for _ in 0..COUNT_LIMIT + 5 {
+            log.push(TapEvent::Done(Some(2)));
+            log.push(TapEvent::Info("line".into()));
+        }
+        log.push(TapEvent::Context(ContextChange::TransactionBegun));
+        log.push(TapEvent::Context(ContextChange::TransactionEnded));
+        let summary = log.take();
+        assert_eq!(summary.outcomes.len(), COUNT_LIMIT);
+        assert_eq!(summary.messages.len(), COUNT_LIMIT + 2);
+        assert!(summary.messages[COUNT_LIMIT].contains('5'));
+        assert!(summary.messages[COUNT_LIMIT + 1].contains("10"));
+        assert_eq!(summary.transaction, Some(false));
     }
 
     #[test]
@@ -305,17 +373,19 @@ mod tests {
             tracing::event!(target: "tiberius::tds::done", Level::TRACE, has_count = false, rows = 0u64);
             tracing::event!(target: "somewhere_else", Level::INFO, "ignored");
         });
+        let summary = log.take();
         assert_eq!(
-            log.take(),
+            summary.messages,
             vec![
-                TapEvent::Info("from the server".into()),
-                TapEvent::Info("Commit transaction".into()),
-                TapEvent::Info("Database change from 'a' to 'prod'".into()),
-                TapEvent::Context(ContextChange::TransactionBegun),
-                TapEvent::Done(Some(5)),
-                TapEvent::Done(None)
+                "from the server".to_string(),
+                "Commit transaction".to_string(),
+                "Database change from 'a' to 'prod'".to_string(),
             ]
         );
+        // A PRINT never passes for a context change; the token does.
+        assert_eq!(summary.database, None);
+        assert_eq!(summary.transaction, Some(true));
+        assert_eq!(summary.outcomes, vec![Outcome::Affected(5)]);
     }
 
     /// A value whose Debug rendering records that it ran.
@@ -337,6 +407,6 @@ mod tests {
             tracing::event!(target: "tiberius::tds::stream::token", Level::TRACE, message = ?row);
         });
         assert!(!rendered.load(std::sync::atomic::Ordering::SeqCst));
-        assert!(log.take().is_empty());
+        assert_eq!(log.take(), TapSummary::default());
     }
 }

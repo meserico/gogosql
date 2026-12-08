@@ -7,6 +7,10 @@ use gogosql_abstractions::{ProviderId, RowLimitPlacement, SplitterOptions};
 
 pub(crate) const KEYWORDS: &[&str] = &[
     "SELECT",
+    "IF",
+    "ONLY",
+    "LATERAL",
+    "TEMP",
     "FROM",
     "WHERE",
     "GROUP",

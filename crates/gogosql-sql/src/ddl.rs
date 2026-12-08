@@ -705,9 +705,20 @@ pub fn indexes_match(left: &IndexDefinition, right: &IndexDefinition) -> bool {
     left.name.eq_ignore_ascii_case(&right.name)
         && left.is_unique == right.is_unique
         && left.columns.len() == right.columns.len()
+        && left.kind == right.kind
+        && opt_eq_ci(left.parser.as_deref(), right.parser.as_deref())
         && left.columns.iter().zip(&right.columns).all(|(a, b)| {
-            a.name.eq_ignore_ascii_case(&b.name) && a.is_descending == b.is_descending
+            a.name.eq_ignore_ascii_case(&b.name)
+                && a.is_descending == b.is_descending
+                && a.prefix_length == b.prefix_length
+                && a.expression == b.expression
         })
+        && left.included_columns.len() == right.included_columns.len()
+        && left
+            .included_columns
+            .iter()
+            .zip(&right.included_columns)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
 }
 
 /// For each designed column, the existing column it was loaded from (`None`: a new column).
@@ -838,11 +849,20 @@ pub fn describes_index(
     table: &TableDefinition,
     limitations: &mut Vec<DdlLimitation>,
 ) -> bool {
+    // An index read with a part nobody described is kept as it is, never rebuilt narrower.
+    if let Some(reason) = &index.read_only_reason {
+        limitations.push(DdlLimitation::new(reason, &[&index.name]));
+        return false;
+    }
     if index.name.trim().is_empty() || index.columns.is_empty() {
         limitations.push(DdlLimitation::new("Ddl_IndexNeedsColumns", &[&index.name]));
         return false;
     }
-    if let Some(column) = index.columns.iter().find(|c| !has_column(table, &c.name)) {
+    if let Some(column) = index
+        .columns
+        .iter()
+        .find(|c| c.expression.is_none() && !has_column(table, &c.name))
+    {
         limitations.push(DdlLimitation::new(
             "Ddl_IndexUnknownColumn",
             &[&index.name, &column.name],
@@ -1548,6 +1568,20 @@ pub mod ansi {
         }
     }
 
+    /// One key part: `"col"`, `"col"(10)` for a prefix, or `(expression)`, then `DESC`.
+    fn index_part(dialect: &dyn Dialect, part: &gogosql_abstractions::IndexColumn) -> String {
+        let key = match (&part.expression, part.prefix_length) {
+            (Some(expression), _) => format!("({expression})"),
+            (None, Some(length)) => format!("{}({length})", dialect.quote_identifier(&part.name)),
+            (None, None) => dialect.quote_identifier(&part.name),
+        };
+        if part.is_descending {
+            format!("{key} DESC")
+        } else {
+            key
+        }
+    }
+
     pub fn create_index_statement<G: DdlGenerator + ?Sized>(
         g: &G,
         dialect: &dyn Dialect,
@@ -1557,17 +1591,33 @@ pub mod ansi {
         let columns: Vec<String> = index
             .columns
             .iter()
-            .map(|c| {
-                format!(
-                    "{}{}",
-                    dialect.quote_identifier(&c.name),
-                    if c.is_descending { " DESC" } else { "" }
-                )
-            })
+            .map(|c| index_part(dialect, c))
             .collect();
+        // Columns stored beside the key (SQL Server, PostgreSQL 11+) follow as INCLUDE.
+        let included = if index.included_columns.is_empty() {
+            String::new()
+        } else {
+            let names: Vec<String> = index
+                .included_columns
+                .iter()
+                .map(|c| dialect.quote_identifier(c))
+                .collect();
+            format!(" INCLUDE ({})", names.join(", "))
+        };
+        // A full-text index may name its parser (MySQL), after the column list.
+        let parser = index
+            .parser
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| format!(" WITH PARSER {}", dialect.quote_identifier(p.trim())))
+            .unwrap_or_default();
+        let kind = match (index.kind.keyword(), index.is_unique) {
+            ("", true) => "UNIQUE ".to_string(),
+            ("", false) => String::new(),
+            (keyword, _) => format!("{keyword} "),
+        };
         format!(
-            "CREATE {}INDEX {} ON {} ({});",
-            if index.is_unique { "UNIQUE " } else { "" },
+            "CREATE {kind}INDEX {} ON {} ({}){included}{parser};",
             // An index another schema owns (Oracle) is created back in that schema.
             match index.owner.as_deref() {
                 Some(owner) => dialect.qualified_name(Some(owner), &index.name),
@@ -2201,6 +2251,7 @@ mod tests {
 
     fn index(name: &str, unique: bool, columns: &[(&str, bool)]) -> IndexDefinition {
         IndexDefinition {
+            included_columns: Vec::new(),
             owner: Default::default(),
             name: name.into(),
             original_name: Some(name.into()),
@@ -2210,8 +2261,10 @@ mod tests {
                 .map(|(n, d)| IndexColumn {
                     name: (*n).into(),
                     is_descending: *d,
+                    ..Default::default()
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 
@@ -2403,6 +2456,7 @@ mod tests {
         t.indexes[0].columns = vec![IndexColumn {
             name: "nowhere".into(),
             is_descending: false,
+            ..Default::default()
         }];
         let script = generator().generate_create(&dialect(), &t);
         assert!(!script.to_script().contains("nowhere"));
@@ -2425,6 +2479,51 @@ mod tests {
         assert_eq!(statements.len(), 2);
         assert_eq!(statements[0], "DROP INDEX \"ix_t_a\";");
         assert!(statements[1].starts_with("CREATE INDEX \"ix_t_a\""));
+    }
+
+    #[test]
+    fn index_kinds_prefixes_expressions_and_parsers_are_written_back() {
+        let mut t = indexed();
+        t.indexes[0].is_unique = false;
+        t.indexes[0].kind = gogosql_abstractions::IndexKind::FullText;
+        t.indexes[0].parser = Some("ngram".into());
+        t.indexes[0].columns[0].prefix_length = Some(10);
+        t.indexes[0].columns[1] = IndexColumn {
+            name: "lower(a)".into(),
+            expression: Some("lower(a)".into()),
+            ..Default::default()
+        };
+        let script = generator().generate_create(&dialect(), &t).to_script();
+        assert!(
+            script.contains(
+                "CREATE FULLTEXT INDEX \"ix_t_a\" ON \"t\" (\"a\"(10), (lower(a))) WITH PARSER \"ngram\";"
+            ),
+            "{script}"
+        );
+        // Kind, parser, prefix and expression are part of what makes an index the same.
+        let mut other = t.clone();
+        other.indexes[0].columns[0].prefix_length = Some(5);
+        assert!(!indexes_match(&t.indexes[0], &other.indexes[0]));
+        assert!(indexes_match(&t.indexes[0], &t.indexes[0].clone()));
+    }
+
+    #[test]
+    fn a_read_only_index_is_kept_and_reported_never_rebuilt() {
+        let mut original = indexed();
+        original.indexes[0].read_only_reason = Some("Ddl_IndexPartUndescribed".into());
+        let mut modified = original.clone();
+        // Unchanged: nothing to do.
+        assert!(
+            generator()
+                .generate_alter(&dialect(), &original, &modified)
+                .statements
+                .is_empty()
+        );
+        // Changed: reported, and neither dropped nor rebuilt.
+        modified.indexes[0].is_unique = false;
+        let script = generator().generate_alter(&dialect(), &original, &modified);
+        assert!(script.statements.is_empty(), "{:?}", script.statements);
+        assert_eq!(keys(&script), ["Ddl_IndexPartUndescribed"]);
     }
 
     #[test]

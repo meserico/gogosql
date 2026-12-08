@@ -20,7 +20,7 @@ use egui::{Margin, RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnDefinition, ForeignKeyAction,
     ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch, IndexColumn, IndexDefinition,
-    InferredColumnType, MetadataNode, TableDefinition, TableStorage,
+    IndexKind, InferredColumnType, MetadataNode, TableDefinition, TableStorage,
 };
 use gogosql_data::Session;
 use gogosql_sql::{DdlGenerator, Dialect};
@@ -159,8 +159,40 @@ pub struct IndexRow {
     pub name: String,
     pub original_name: Option<String>,
     pub is_unique: bool,
-    /// The index's columns in order, each with its descending flag.
-    pub columns: Vec<(ColumnRef, bool)>,
+    /// The index's parts in order.
+    pub columns: Vec<IndexPart>,
+    /// Columns stored beside the key (`INCLUDE`), kept as read so saving the design never
+    /// recreates the index without them.
+    pub included_columns: Vec<String>,
+    /// FULLTEXT or SPATIAL (MySQL), kept as read and shown beside the name.
+    pub kind: IndexKind,
+    /// The parser of a full-text index, kept as read.
+    pub parser: Option<String>,
+    /// Why the index cannot be written back (a part the driver does not describe): it is shown
+    /// read-only with this reason and left as it is.
+    pub read_only_reason: Option<String>,
+}
+
+/// One part of an index row: a column (or an expression kept as read) and how it is keyed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IndexPart {
+    pub column: ColumnRef,
+    pub descending: bool,
+    /// The leading characters the key holds (MySQL `name(10)`), kept as read.
+    pub prefix_length: Option<u32>,
+    /// An expression part's text, kept as read; shown instead of a column choice.
+    pub expression: Option<String>,
+}
+
+impl IndexPart {
+    fn column(column: ColumnRef) -> Self {
+        Self {
+            column,
+            descending: false,
+            prefix_length: None,
+            expression: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -311,6 +343,7 @@ impl TableDesign {
                 .indexes
                 .iter()
                 .map(|i| IndexRow {
+                    included_columns: i.included_columns.clone(),
                     owner: i.owner.clone(),
                     name: i.name.clone(),
                     original_name: i.original_name.clone().or_else(|| Some(i.name.clone())),
@@ -318,8 +351,16 @@ impl TableDesign {
                     columns: i
                         .columns
                         .iter()
-                        .map(|c| (design.column_ref(&c.name), c.is_descending))
+                        .map(|c| IndexPart {
+                            column: design.column_ref(&c.name),
+                            descending: c.is_descending,
+                            prefix_length: c.prefix_length,
+                            expression: c.expression.clone(),
+                        })
                         .collect(),
+                    kind: i.kind,
+                    parser: i.parser.clone(),
+                    read_only_reason: i.read_only_reason.clone(),
                 })
                 .collect();
             design.foreign_keys = original
@@ -458,7 +499,7 @@ impl TableDesign {
             .column_choices()
             .into_iter()
             .take(1)
-            .map(|c| (c, false))
+            .map(IndexPart::column)
             .collect();
         self.indexes.push(IndexRow {
             owner: None,
@@ -466,6 +507,10 @@ impl TableDesign {
             original_name: None,
             is_unique: false,
             columns,
+            included_columns: Vec::new(),
+            kind: IndexKind::Plain,
+            parser: None,
+            read_only_reason: None,
         });
     }
 
@@ -501,7 +546,7 @@ impl TableDesign {
         // goes too (one still being filled in, empty before, is kept).
         self.indexes.retain_mut(|i| {
             let before = i.columns.len();
-            i.columns.retain(|(c, _)| *c != gone);
+            i.columns.retain(|part| part.column != gone);
             before == 0 || !i.columns.is_empty()
         });
         self.foreign_keys.retain_mut(|f| {
@@ -571,6 +616,7 @@ impl TableDesign {
                 .indexes
                 .iter()
                 .map(|i| IndexDefinition {
+                    included_columns: i.included_columns.clone(),
                     owner: i.owner.clone(),
                     name: i.name.trim().to_string(),
                     original_name: i.original_name.clone(),
@@ -578,11 +624,19 @@ impl TableDesign {
                     columns: i
                         .columns
                         .iter()
-                        .map(|(n, d)| IndexColumn {
-                            name: self.ref_name(n).to_string(),
-                            is_descending: *d,
+                        .map(|part| IndexColumn {
+                            name: match &part.expression {
+                                Some(expression) => expression.clone(),
+                                None => self.ref_name(&part.column).to_string(),
+                            },
+                            is_descending: part.descending,
+                            prefix_length: part.prefix_length,
+                            expression: part.expression.clone(),
                         })
                         .collect(),
+                    kind: i.kind,
+                    parser: i.parser.clone(),
+                    read_only_reason: i.read_only_reason.clone(),
                 })
                 .collect(),
             foreign_keys: self
@@ -1405,7 +1459,7 @@ impl TableDesignerDocument {
         false
     }
 
-    fn indexes_ui(design: &mut TableDesign, ui: &mut Ui) -> bool {
+    pub fn indexes_ui(design: &mut TableDesign, ui: &mut Ui) -> bool {
         let p = Palette::of(ui.ctx());
         let choices = design.column_choices();
         let first = design.first_column();
@@ -1419,6 +1473,11 @@ impl TableDesignerDocument {
         for (index, row) in design.indexes.iter_mut().enumerate() {
             widgets::card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                // An index that cannot be written back is shown as read, with the reason; only
+                // removing it stays possible.
+                if let Some(reason) = &row.read_only_reason {
+                    ui.label(RichText::new(tf(reason, &[&row.name])).color(p.muted));
+                }
                 ui.horizontal(|ui| {
                     ui.label(t("Designer_IndexName"));
                     changed |= widgets::name_field(
@@ -1426,9 +1485,18 @@ impl TableDesignerDocument {
                         t("Designer_IndexName"),
                     )
                     .changed();
-                    changed |= ui
-                        .checkbox(&mut row.is_unique, t("Designer_Unique"))
-                        .changed();
+                    let locked = row.read_only_reason.is_some();
+                    if row.kind == IndexKind::Plain {
+                        changed |= ui
+                            .add_enabled(
+                                !locked,
+                                egui::Checkbox::new(&mut row.is_unique, t("Designer_Unique")),
+                            )
+                            .changed();
+                    } else {
+                        // FULLTEXT / SPATIAL: SQL keywords, kept as read.
+                        ui.label(RichText::new(row.kind.keyword()).strong());
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(IconButton::new(icons::DELETE, t("Designer_RemoveIndex")).danger())
@@ -1441,43 +1509,58 @@ impl TableDesignerDocument {
                 let mut remove_column = None;
                 let mut moved = None;
                 let count = row.columns.len();
-                for (ci, (column, descending)) in row.columns.iter_mut().enumerate() {
+                let locked = row.read_only_reason.is_some();
+                for (ci, part) in row.columns.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.add_space(16.0);
-                        changed |= widgets::combo(
-                            ui,
-                            ("ix_col", index, ci),
-                            t("Detail_Column"),
-                            column,
-                            &choices,
-                            180.0,
-                            &label,
-                        );
-                        changed |= ui.checkbox(descending, t("Designer_Descending")).changed();
-                        if ui
-                            .add(
-                                IconButton::new(icons::ARROW_UP, t("Designer_MoveUp"))
-                                    .enabled(ci > 0),
-                            )
-                            .clicked()
-                        {
-                            moved = Some((ci, ci - 1));
-                        }
-                        if ui
-                            .add(
-                                IconButton::new(icons::ARROW_DOWN, t("Designer_MoveDown"))
-                                    .enabled(ci + 1 < count),
-                            )
-                            .clicked()
-                        {
-                            moved = Some((ci, ci + 1));
-                        }
-                        if ui
-                            .add(IconButton::new(icons::CLOSE, t("Designer_RemoveColumn")))
-                            .clicked()
-                        {
-                            remove_column = Some(ci);
-                        }
+                        ui.add_enabled_ui(!locked, |ui| {
+                            ui.add_space(16.0);
+                            match &part.expression {
+                                Some(expression) => {
+                                    ui.label(RichText::new(format!("({expression})")).monospace());
+                                }
+                                None => {
+                                    changed |= widgets::combo(
+                                        ui,
+                                        ("ix_col", index, ci),
+                                        t("Detail_Column"),
+                                        &mut part.column,
+                                        &choices,
+                                        180.0,
+                                        &label,
+                                    );
+                                }
+                            }
+                            if let Some(length) = part.prefix_length {
+                                ui.label(format!("({length})"));
+                            }
+                            changed |= ui
+                                .checkbox(&mut part.descending, t("Designer_Descending"))
+                                .changed();
+                            if ui
+                                .add(
+                                    IconButton::new(icons::ARROW_UP, t("Designer_MoveUp"))
+                                        .enabled(ci > 0),
+                                )
+                                .clicked()
+                            {
+                                moved = Some((ci, ci - 1));
+                            }
+                            if ui
+                                .add(
+                                    IconButton::new(icons::ARROW_DOWN, t("Designer_MoveDown"))
+                                        .enabled(ci + 1 < count),
+                                )
+                                .clicked()
+                            {
+                                moved = Some((ci, ci + 1));
+                            }
+                            if ui
+                                .add(IconButton::new(icons::CLOSE, t("Designer_RemoveColumn")))
+                                .clicked()
+                            {
+                                remove_column = Some(ci);
+                            }
+                        });
                     });
                 }
                 // The order of an index is part of it: (a, b) and (b, a) serve different queries.
@@ -1489,11 +1572,12 @@ impl TableDesignerDocument {
                     row.columns.remove(ci);
                     changed = true;
                 }
-                if ui
-                    .small_button(format!("{}  {}", icons::PLUS, t("Designer_AddIndexColumn")))
-                    .clicked()
+                if !locked
+                    && ui
+                        .small_button(format!("{}  {}", icons::PLUS, t("Designer_AddIndexColumn")))
+                        .clicked()
                 {
-                    row.columns.push((first.clone(), false));
+                    row.columns.push(IndexPart::column(first.clone()));
                     changed = true;
                 }
             });
@@ -2096,6 +2180,29 @@ mod tests {
     }
 
     #[test]
+    fn index_kinds_prefixes_expressions_and_read_only_indexes_survive_the_design() {
+        let mut table = original();
+        table.indexes[0].original_name = Some(table.indexes[0].name.clone());
+        table.indexes[0].kind = IndexKind::FullText;
+        table.indexes[0].parser = Some("ngram".into());
+        table.indexes[0].columns[0].prefix_length = Some(8);
+        table.indexes.push(IndexDefinition {
+            name: "ix_expr".into(),
+            original_name: Some("ix_expr".into()),
+            columns: vec![IndexColumn {
+                name: "lower(note)".into(),
+                expression: Some("lower(note)".into()),
+                ..Default::default()
+            }],
+            read_only_reason: Some("Ddl_IndexPartUndescribed".into()),
+            ..Default::default()
+        });
+        let design = TableDesign::new(Some(table.clone()), None);
+        let read = design.to_definition();
+        assert_eq!(read.indexes, table.indexes);
+    }
+
+    #[test]
     fn a_new_table_only_opened_is_not_unsaved_work() {
         let mut design = TableDesign::new(None, None);
         design.add_column("INTEGER".into());
@@ -2122,6 +2229,7 @@ mod tests {
                 ColumnDefinition::new("note", "TEXT"),
             ],
             indexes: vec![IndexDefinition {
+                included_columns: Vec::new(),
                 owner: Default::default(),
                 name: "ix_customer".into(),
                 original_name: None,
@@ -2129,7 +2237,9 @@ mod tests {
                 columns: vec![IndexColumn {
                     name: "customer".into(),
                     is_descending: false,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             foreign_keys: vec![ForeignKeyDefinition {
                 deferral: Default::default(),

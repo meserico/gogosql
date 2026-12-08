@@ -174,9 +174,8 @@ fn classify_by_top_level(
 /// The first word of the statement, past comments and whitespace as the dialect's lexer reads
 /// them (MySQL `#` comments, nested block comments…).
 fn read_leading_keyword<'a>(text: &'a str, options: Option<&SplitterOptions>) -> &'a str {
-    let Some(token) = tokenize(text, options)
-        .into_iter()
-        .find(Token::is_significant)
+    // Lexed lazily: only up to the first significant token, however long the statement.
+    let Some(token) = crate::tokenizer::Tokens::new(text, options).find(Token::is_significant)
     else {
         return "";
     };

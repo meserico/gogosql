@@ -1590,6 +1590,31 @@ fn every_use_of_the_connection_follows_a_reported_dialect_change() {
     assert_eq!(reads(), before + 1);
 }
 
+/// Audit cycle 18: a dialect re-read stopped by the command's cancel keeps the snapshot and is
+/// made at the next use, never replaced by a default.
+#[test]
+fn a_cancelled_dialect_read_is_retried_at_the_next_use() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let reads = || provider.server.dialect_reads.load(Ordering::SeqCst);
+    let before = reads();
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    s.with_connection(|conn| {
+        provider
+            .server
+            .session_variables_changed
+            .store(true, Ordering::SeqCst);
+        let mut dialect = s.dialect();
+        s.follow_dialect(conn, &mut dialect, None, &cancelled);
+        Ok(())
+    })
+    .unwrap();
+    // Not read under the cancelled token; read once the gate was released under the lifetime.
+    assert_eq!(reads(), before + 1);
+    assert!(!s.dialect_stale.load(Ordering::SeqCst));
+}
+
 /// Audit cycle 16: Explain analyze of a write in manual-commit mode opens the transaction first
 /// and leaves it pending, as running the statement does.
 #[test]

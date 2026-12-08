@@ -6,12 +6,13 @@
 //! type, defaults, triggers).
 
 use gogosql_abstractions::{
-    ColumnDefinition, ColumnIdentity, ConnectionDescriptor, GgsResult, IndexDefinition,
-    MetadataNode, MetadataNodeKind, ObjectDetail, RoutineDefinition, TableDefinition, Value,
+    ColumnDefinition, ColumnIdentity, ConnectionDescriptor, GgsResult, IndexColumn,
+    IndexDefinition, IndexKind, MetadataNode, MetadataNodeKind, ObjectDetail, RoutineDefinition,
+    TableDefinition, Value,
 };
 use gogosql_data::information_schema::{
-    self as schema, IndexRow, InformationSchemaHooks, TypeSource, folder, group_indexes, int,
-    query_rows, text, text_or_empty,
+    self as schema, InformationSchemaHooks, TypeSource, folder, int, query_rows, text,
+    text_or_empty,
 };
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
@@ -71,10 +72,11 @@ impl InformationSchemaHooks for MySqlHooks {
         .into()
     }
 
-    /// Indexes from the statistics view, where MySQL keeps them. PRIMARY goes with the key. An
-    /// index with any prefix part or functional (expression) part is left out whole: the
-    /// designer cannot state either, and keeping only its plain columns would let a save
-    /// rebuild it narrower than it is. Left out, it is neither shown nor touched.
+    /// Indexes from the statistics view, where MySQL keeps them; PRIMARY goes with the key.
+    /// Every kind is read whole, so the designer, compare and copy write it back as it is: a
+    /// prefix part keeps its length (`name(10)`), a functional part its expression (MySQL 8,
+    /// `expression`; MariaDB has none), a FULLTEXT or SPATIAL index its kind and a full-text
+    /// parser its name (only `SHOW CREATE TABLE` states it).
     fn read_indexes(
         &self,
         conn: &mut dyn DriverConnection,
@@ -82,28 +84,43 @@ impl InformationSchemaHooks for MySqlHooks {
         schema: &str,
         name: &str,
     ) -> GgsResult<Vec<IndexDefinition>> {
-        let sql = format!(
-            "SELECT index_name, non_unique, column_name, collation\n\
-             FROM information_schema.statistics\n\
-             WHERE table_schema = {0} AND table_name = {1}\n  \
-               AND index_name <> 'PRIMARY'\n  \
-               AND index_name NOT IN (SELECT index_name FROM information_schema.statistics\n    \
-                 WHERE table_schema = {0} AND table_name = {1}\n      \
-                   AND (column_name IS NULL OR sub_part IS NOT NULL))\n\
-             ORDER BY index_name, seq_in_index",
-            self.parameter_name(dialect, 0),
-            self.parameter_name(dialect, 1)
-        );
-        let rows = query_rows(self, conn, dialect, &sql, &[txt(schema), txt(name)])?;
-        Ok(group_indexes(rows.iter().filter_map(|r| {
-            Some(IndexRow {
-                index: text(r, 0)?,
-                is_unique: int(r, 1) == Some(0),
-                column: text(r, 2)?,
-                // The catalogue spells the direction as the collation of the entry: D descending.
-                is_descending: text(r, 3).is_some_and(|c| c.eq_ignore_ascii_case("D")),
-            })
-        })))
+        let sql = |expression: &str| {
+            format!(
+                "SELECT index_name, non_unique, column_name, collation, sub_part, index_type, \
+                 {expression}\n\
+                 FROM information_schema.statistics\n\
+                 WHERE table_schema = {} AND table_name = {} AND index_name <> 'PRIMARY'\n\
+                 ORDER BY index_name, seq_in_index",
+                self.parameter_name(dialect, 0),
+                self.parameter_name(dialect, 1)
+            )
+        };
+        let args = [txt(schema), txt(name)];
+        let rows = match query_rows(self, conn, dialect, &sql("expression"), &args) {
+            Ok(rows) => rows,
+            // No `expression` column (MariaDB, MySQL before 8.0.13): no functional parts either.
+            Err(_) => query_rows(self, conn, dialect, &sql("NULL"), &args)?,
+        };
+        let mut indexes = index_definitions(&rows);
+        if indexes.iter().any(|i| i.kind == IndexKind::FullText) {
+            // The statement is the second column of SHOW CREATE TABLE's one row.
+            let statement = conn
+                .query(
+                    &format!(
+                        "SHOW CREATE TABLE {}",
+                        dialect.qualified_name(Some(schema), name)
+                    ),
+                    &[],
+                )
+                .ok()
+                .and_then(|(_, rows)| rows.into_iter().next())
+                .and_then(|row| text(&row, 1))
+                .unwrap_or_default();
+            for index in indexes.iter_mut().filter(|i| i.kind == IndexKind::FullText) {
+                index.parser = fulltext_parser(&statement, &index.name);
+            }
+        }
+        Ok(indexes)
     }
 
     fn read_source(
@@ -132,6 +149,62 @@ impl InformationSchemaHooks for MySqlHooks {
         )?;
         Ok(rows.first().and_then(|r| text(r, 0)))
     }
+}
+
+/// One definition per index from statistics rows (name, non_unique, column, collation, sub_part,
+/// index_type, expression), ordered by index and position.
+pub fn index_definitions(rows: &[Vec<Value>]) -> Vec<IndexDefinition> {
+    let mut indexes: Vec<IndexDefinition> = Vec::new();
+    for r in rows {
+        let Some(index) = text(r, 0) else { continue };
+        let expression = text(r, 6).filter(|e| !e.trim().is_empty());
+        let Some(column_name) = text(r, 2).or_else(|| expression.clone()) else {
+            continue;
+        };
+        let part = IndexColumn {
+            name: column_name,
+            // The catalogue spells the direction as the collation of the entry: D descending.
+            is_descending: text(r, 3).is_some_and(|c| c.eq_ignore_ascii_case("D")),
+            prefix_length: int(r, 4).and_then(|n| u32::try_from(n).ok()),
+            expression,
+        };
+        match indexes.iter_mut().find(|i| i.name == index) {
+            Some(existing) => existing.columns.push(part),
+            None => indexes.push(IndexDefinition {
+                original_name: Some(index.clone()),
+                name: index,
+                is_unique: int(r, 1) == Some(0),
+                kind: match text(r, 5).unwrap_or_default().to_ascii_uppercase().as_str() {
+                    "FULLTEXT" => IndexKind::FullText,
+                    "SPATIAL" => IndexKind::Spatial,
+                    _ => IndexKind::Plain,
+                },
+                columns: vec![part],
+                ..Default::default()
+            }),
+        }
+    }
+    // MySQL reports the whole geometry of a SPATIAL key as a 32-byte prefix it does not accept
+    // back: the key is always the whole column.
+    for index in indexes.iter_mut().filter(|i| i.kind == IndexKind::Spatial) {
+        for part in &mut index.columns {
+            part.prefix_length = None;
+        }
+    }
+    indexes
+}
+
+/// The parser a full-text index names in `SHOW CREATE TABLE`
+/// (`FULLTEXT KEY `ft` (`body`) /*!50100 WITH PARSER `ngram` */`).
+pub fn fulltext_parser(create_table: &str, index: &str) -> Option<String> {
+    let key = format!("KEY `{}`", index.replace('`', "``"));
+    let line = create_table
+        .lines()
+        .find(|l| l.contains("FULLTEXT") && l.contains(&key))?;
+    let rest = &line[line.find("WITH PARSER")? + "WITH PARSER".len()..];
+    let name = rest.trim_start().strip_prefix('`')?;
+    let end = name.find('`')?;
+    Some(name[..end].to_string())
 }
 
 fn txt(value: &str) -> Value {
@@ -453,6 +526,63 @@ mod tests {
             .iter()
             .map(|v| v.map_or(Value::Null, |s| Value::Text(s.to_string())))
             .collect()
+    }
+
+    #[test]
+    fn indexes_are_read_with_kind_prefix_and_expression() {
+        let rows = vec![
+            row(&[
+                Some("ft"),
+                Some("1"),
+                Some("body"),
+                None,
+                None,
+                Some("FULLTEXT"),
+                None,
+            ]),
+            row(&[
+                Some("ix"),
+                Some("0"),
+                Some("name"),
+                Some("A"),
+                Some("10"),
+                Some("BTREE"),
+                None,
+            ]),
+            row(&[
+                Some("ix"),
+                Some("0"),
+                None,
+                Some("D"),
+                None,
+                Some("BTREE"),
+                Some("lower(`code`)"),
+            ]),
+            row(&[
+                Some("sp"),
+                Some("1"),
+                Some("g"),
+                Some("A"),
+                Some("32"),
+                Some("SPATIAL"),
+                None,
+            ]),
+        ];
+        let indexes = index_definitions(&rows);
+        assert_eq!(indexes[0].kind, IndexKind::FullText);
+        assert!(!indexes[0].is_unique);
+        assert!(indexes[1].is_unique);
+        assert_eq!(indexes[1].columns[0].prefix_length, Some(10));
+        assert_eq!(
+            indexes[1].columns[1].expression.as_deref(),
+            Some("lower(`code`)")
+        );
+        assert!(indexes[1].columns[1].is_descending);
+        assert_eq!(indexes[2].kind, IndexKind::Spatial);
+        assert_eq!(indexes[2].columns[0].prefix_length, None);
+        let create = "CREATE TABLE `t` (\n  `body` text,\n  FULLTEXT KEY `ft` (`body`) /*!50100 WITH PARSER `ngram` */ \n) ENGINE=InnoDB";
+        assert_eq!(fulltext_parser(create, "ft").as_deref(), Some("ngram"));
+        assert_eq!(fulltext_parser(create, "other"), None);
     }
 
     #[test]

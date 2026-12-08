@@ -671,6 +671,8 @@
   "Ddl_GeneratedColumnChangeUnsupported": "La colonne « {0} » est générée par une expression qui ne peut pas être réécrite ici ; modifiez-la avec un script.",
   "Ddl_IdentityChangeUnsupported": "La colonne « {0} » change d'identité (auto-incrément), ce qui ne peut pas être modifié ici ; modifiez-la avec un script.",
   "Ddl_IndexNeedsColumns": "L'index « {0} » n'indexe aucune colonne.",
+  "Ddl_IndexPartUndescribed": "L'index « {0} » a une partie que le pilote ne décrit pas : il est conservé tel quel et ne peut pas être modifié ici.",
+  "Ddl_IndexFilterKept": "L'index « {0} » a une condition de filtre que le concepteur ne peut pas exprimer : il est conservé tel quel et ne peut pas être modifié ici.",
   "Ddl_IndexUnknownColumn": "L'index « {0} » nomme « {1} », que la table n'a pas.",
   "Ddl_IndexRewrittenFromDesign": "L'index « {0} » est recréé à partir de sa conception, qui omet sa clause WHERE, ses expressions ou ses collations.",
   "Ddl_NotNullColumnNeedsDefault": "La colonne « {0} » n'accepte pas NULL mais n'a pas de valeur par défaut : l'ajouter à une table déjà remplie échouera.",
@@ -2515,6 +2517,7 @@
   "DataError_KeepAliveNoThread": "Les connexions inactives ne peuvent pas être maintenues : le système a refusé un thread ({0})",
   "DataError_SideWorkNeedsCommit": "Cette base n'existe que dans cette connexion, la copie doit donc l'utiliser : validez ou annulez d'abord la transaction ouverte",
   "DataError_AtomicScriptNeedsCommit": "Ce script utilise sa propre transaction et est annulé entièrement en cas d'échec : validez ou annulez d'abord la transaction ouverte",
+  "DataError_MissingParameters": "Aucune valeur n'a été fournie pour les paramètres : {0}",
   "Debugger_Error_NoThread": "Le débogueur n'a pas pu démarrer de thread : {0}",
   "Debugger_Error_AttachTimeout": "La session de la base ne s'est pas reconnectée à {0}:{1} en deux minutes.",
   "Debugger_Remediation_CallbackHost": "Définissez GOGOSQL_DEBUG_CALLBACK_HOST sur une adresse de cet ordinateur que le serveur peut joindre, et GOGOSQL_DEBUG_BIND_ADDRESS si l'écoute doit utiliser une autre interface.",
@@ -2713,5 +2716,15 @@
   "Package_CompileFailed": "La compilation a échoué : voir le journal de la boîte d'application.",
   "Script_NotText": "Le script n'est pas du texte UTF-8 ou UTF-16 (octet invalide à la position {0}) : enregistrez-le en UTF-8 et réessayez.",
   "Sequence_ZeroIncrement": "L'incrément ne peut pas être 0.",
-  "Admin_DropSkipped": "Ignorés, ce moteur ne peut pas les supprimer ici : {0}"
+  "Admin_DropSkipped": "Ignorés, ce moteur ne peut pas les supprimer ici : {0}",
+  "Messages_MoreNotKept": "{0} autres messages du serveur n'ont pas été conservés.",
+  "Messages_MoreRowCounts": "{0} autres instructions ont modifié {1} lignes ; leurs nombres ne sont pas listés un par un.",
+  "Messages_MssqlSessionReset": "La connexion a été réinitialisée après une commande annulée ou expirée. La base de données courante a été conservée, mais les réglages de session (options SET) et les tables temporaires ont été perdus.",
+  "Error_MssqlConnectTimeout": "Impossible d'établir une connexion à {0} en {1} secondes.",
+  "Error_MssqlUnreadableResult": "Le pilote SQL Server ne peut pas lire ce résultat ({0}). Convertissez la colonne sql_variant, par ex. CAST(colonne AS nvarchar(4000)).",
+  "Error_MssqlTransactionLost": "La connexion a été réinitialisée après une commande annulée ou expirée, et le serveur a annulé la transaction ouverte. Rien de cette transaction n'a été validé.",
+  "Error_MssqlEntraAuthorityNotHttps": "L'autorité Entra ID doit être une adresse https:// : {0}",
+  "Error_PgReadOnlyRefused": "Cette connexion est en lecture seule ; une instruction qui permettrait des écritures n'est pas exécutée.",
+  "Error_PgServerVersionUnreadable": "Le serveur a indiqué une version illisible : {0}",
+  "Error_InvalidPort": "« {0} » n'est pas un numéro de port (de 1 à 65535)."
 }

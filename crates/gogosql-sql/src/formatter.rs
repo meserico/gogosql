@@ -47,6 +47,20 @@ const LINE_BREAK_BEFORE: &[&str] = &[
 /// Words after which the next word names a table.
 const NAME_INTRODUCERS: &[&str] = &["FROM", "JOIN", "INTO", "UPDATE", "TABLE"];
 
+/// Keywords that may stand between [`NAME_INTRODUCERS`] and the name (`DROP TABLE IF EXISTS`,
+/// `FROM ONLY t`, `SELECT … INTO TEMP t`, `JOIN LATERAL`, `UPDATE STATISTICS`): still keywords.
+const NAME_PREFIX_KEYWORDS: &[&str] = &[
+    "IF",
+    "ONLY",
+    "LATERAL",
+    "TEMP",
+    "TEMPORARY",
+    "UNLOGGED",
+    "OUTFILE",
+    "DUMPFILE",
+    "STATISTICS",
+];
+
 const INDENTED_BREAK_BEFORE: &[&str] = &["AND", "OR", "ON"];
 
 /// How keywords are written.
@@ -226,12 +240,15 @@ fn format_statement(
 
         // A word right after FROM, JOIN, INTO, UPDATE or TABLE is a name, whatever the keyword
         // list says: table names are case-sensitive on some engines (MySQL on Linux).
-        let names_a_table = previous.as_ref().is_some_and(|before| {
-            before.kind == TokenKind::Word
-                && NAME_INTRODUCERS
-                    .iter()
-                    .any(|w| w.eq_ignore_ascii_case(before.text))
-        });
+        let names_a_table = !NAME_PREFIX_KEYWORDS
+            .iter()
+            .any(|w| w.eq_ignore_ascii_case(token.text))
+            && previous.as_ref().is_some_and(|before| {
+                before.kind == TokenKind::Word
+                    && NAME_INTRODUCERS
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case(before.text))
+            });
         let glued = !had_space
             && previous.as_ref().is_some_and(|before| {
                 token.text == "."
@@ -396,6 +413,30 @@ mod tests {
         );
         assert!(out.contains("FROM Returning"), "{out}");
         assert!(out.contains("JOIN Fetch"), "{out}");
+    }
+
+    /// Audit cycle 18: keywords that follow a name introducer stay keywords.
+    #[test]
+    fn keywords_after_a_name_introducer_are_still_upper_cased() {
+        let d = TestDialect::mysql();
+        let keywords = d.keywords();
+        let is_keyword = |w: &str| keywords.iter().any(|k| k.eq_ignore_ascii_case(w));
+        for (sql, word) in [
+            ("drop table if exists t", "if"),
+            ("select * from only t", "only"),
+            ("select * from t join lateral f on 1 = 1", "lateral"),
+            ("select a into temp t from u", "temp"),
+        ] {
+            let out = format(sql, &d);
+            // Cased as any keyword would be: the name rule leaves it alone.
+            let expected = if is_keyword(word) {
+                word.to_uppercase()
+            } else {
+                word.to_string()
+            };
+            assert!(out.contains(&format!(" {expected} ")), "{sql} -> {out}");
+        }
+        assert!(NAME_PREFIX_KEYWORDS.iter().any(|w| is_keyword(w)));
     }
 
     fn fmt(sql: &str) -> String {

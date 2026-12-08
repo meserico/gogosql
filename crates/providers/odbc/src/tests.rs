@@ -490,6 +490,7 @@ fn statistics_rows_group_into_indexes_without_the_key() {
         ordinal,
         column: column.into(),
         is_descending: column == "b",
+        filter: None,
     };
     let indexes = catalog::group_indexes(
         vec![
@@ -499,6 +500,7 @@ fn statistics_rows_group_into_indexes_without_the_key() {
             row("uq_c", true, 1, "c"),
         ],
         &["id".to_string()],
+        &["id", "a", "b", "c"].map(String::from),
     );
     assert_eq!(indexes.len(), 2, "{indexes:?}");
     assert_eq!(indexes[0].name, "ix_ab");
@@ -762,4 +764,50 @@ fn an_unnamed_foreign_key_is_never_dropped_by_name() {
     );
     assert_eq!(script.limitations.len(), 1, "{:?}", script.limitations);
     assert_eq!(script.limitations[0].message_key, "Ddl_ForeignKeyUnnamed");
+}
+
+/// An expression part is read with its text; one the driver cannot spell, or a filter, keeps
+/// the whole index as it is (read-only, with the reason), never dropped or rebuilt narrower.
+#[test]
+fn expression_and_filtered_indexes_are_kept() {
+    let row = |name: &str, ordinal: &str, column: Option<&str>, filter: Option<&str>| {
+        vec![
+            Some("0".to_string()),
+            Some(name.to_string()),
+            Some("3".to_string()),
+            Some(ordinal.to_string()),
+            column.map(str::to_string),
+            Some("A".to_string()),
+            filter.map(str::to_string),
+        ]
+    };
+    let rows = vec![
+        // The table statistics row.
+        vec![None, None, Some("0".into()), None, None, None, None],
+        row("ux_email", "1", None, None),
+        row("ux_email", "2", Some("tenant"), None),
+        row("ix_lower", "1", Some("lower(code)"), None),
+        row("ix_active", "1", Some("code"), Some("active = 1")),
+        row("ix_plain", "1", Some("code"), None),
+    ];
+    let read = ffi::index_rows(rows);
+    assert_eq!(read.len(), 5);
+    let columns = ["tenant", "code"].map(String::from);
+    let indexes = catalog::group_indexes(read, &[], &columns);
+    let by = |n: &str| indexes.iter().find(|i| i.name == n).unwrap();
+    assert_eq!(by("ux_email").columns.len(), 2);
+    assert_eq!(
+        by("ux_email").read_only_reason.as_deref(),
+        Some(catalog::UNDESCRIBED_PART)
+    );
+    assert_eq!(
+        by("ix_lower").columns[0].expression.as_deref(),
+        Some("lower(code)")
+    );
+    assert!(by("ix_lower").read_only_reason.is_none());
+    assert_eq!(
+        by("ix_active").read_only_reason.as_deref(),
+        Some(catalog::FILTERED)
+    );
+    assert!(by("ix_plain").read_only_reason.is_none());
 }

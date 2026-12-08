@@ -175,13 +175,14 @@ fn decode_value(ty: &Type, raw: &[u8], money_scale: u32) -> Option<Value> {
         Type::INT2 => Value::Int(i64::from(be_i16(raw, 0)?)),
         Type::INT4 => Value::Int(i64::from(be_i32(raw, 0)?)),
         Type::INT8 => Value::Int(be_i64(raw, 0)?),
-        Type::OID | Type::XID | Type::CID | Type::REGPROC => Value::Int(i64::from(be_u32(raw, 0)?)),
+        Type::OID | Type::XID | Type::CID => Value::Int(i64::from(be_u32(raw, 0)?)),
         Type::FLOAT4 => Value::from_f32(f32::from_be_bytes(raw.get(0..4)?.try_into().ok()?)),
         Type::FLOAT8 => Value::Float(f64::from_be_bytes(raw.get(0..8)?.try_into().ok()?)),
         Type::NUMERIC => decode_numeric(raw)?,
         Type::MONEY => Value::Decimal(money_text(be_i64(raw, 0)?, money_scale)),
         Type::BYTEA => Value::Bytes(raw.to_vec()),
-        Type::CHAR => Value::Text((*raw.first()? as char).to_string()),
+        // `"char"` is one byte of the database encoding, read like any other text.
+        Type::CHAR => return text(raw.get(..1)?),
         Type::DATE => {
             let days = be_i32(raw, 0)?;
             match days {
@@ -249,6 +250,56 @@ fn decode_value(ty: &Type, raw: &[u8], money_scale: u32) -> Option<Value> {
         }
         _ => return None,
     })
+}
+
+/// Whether [`decode`] reads every value of this type from the binary wire format, its elements
+/// and fields included. A result holding any other type (`record`, `regclass`, `point`,
+/// `tsvector`, `pg_lsn`, an extension's type…) is read through text instead (see
+/// `crate::params::text_rendering`), so the server renders it and no binary bytes are shown.
+pub fn has_binary_decoder(ty: &Type) -> bool {
+    match ty.kind() {
+        Kind::Domain(inner) | Kind::Array(inner) | Kind::Range(inner) => has_binary_decoder(inner),
+        Kind::Composite(fields) => fields.iter().all(|f| has_binary_decoder(f.type_())),
+        Kind::Enum(_) => true,
+        Kind::Simple => matches!(
+            *ty,
+            Type::BOOL
+                | Type::INT2
+                | Type::INT4
+                | Type::INT8
+                | Type::OID
+                | Type::XID
+                | Type::CID
+                | Type::FLOAT4
+                | Type::FLOAT8
+                | Type::NUMERIC
+                | Type::MONEY
+                | Type::BYTEA
+                | Type::CHAR
+                | Type::DATE
+                | Type::TIME
+                | Type::TIMETZ
+                | Type::TIMESTAMP
+                | Type::TIMESTAMPTZ
+                | Type::INTERVAL
+                | Type::UUID
+                | Type::JSONB
+                | Type::INET
+                | Type::CIDR
+                | Type::MACADDR
+                | Type::MACADDR8
+                | Type::BIT
+                | Type::VARBIT
+                | Type::TEXT
+                | Type::VARCHAR
+                | Type::BPCHAR
+                | Type::NAME
+                | Type::UNKNOWN
+                | Type::JSON
+                | Type::XML
+        ),
+        _ => false,
+    }
 }
 
 fn time_from_micros(us: i64) -> Option<NaiveTime> {
@@ -708,6 +759,26 @@ mod tests {
             decode(&Type::TEXT_ARRAY, Some(&raw)),
             Value::Text("[0:2]={a,NULL,\"b c\"}".into())
         );
+    }
+
+    #[test]
+    fn types_without_a_binary_decoder_are_read_as_text() {
+        assert!(has_binary_decoder(&Type::INT4_ARRAY));
+        assert!(has_binary_decoder(&Type::TSTZ_RANGE));
+        for ty in [
+            Type::RECORD,
+            Type::REGPROC,
+            Type::REGCLASS,
+            Type::POINT,
+            Type::TS_VECTOR,
+            Type::PG_LSN,
+            Type::REGCLASS_ARRAY,
+            Type::RECORD_ARRAY,
+        ] {
+            assert!(!has_binary_decoder(&ty), "{ty}");
+        }
+        // `"char"` is text of the database encoding, not a Latin-1 code point.
+        assert_eq!(decode(&Type::CHAR, Some(b"a")), Value::Text("a".into()));
     }
 
     #[test]

@@ -224,21 +224,56 @@ impl SqliteConnection {
         }
     }
 
-    /// Reads from the open cursor under a cancel watch; the cursor is closed once exhausted or
-    /// failed.
+    /// Runs `call` with the engine bounded the same way for every entry point: **Decorator**
+    /// (GoF). A lock held elsewhere is waited for no longer than the command timeout (the
+    /// default busy timeout otherwise), Stop and the timeout interrupt the engine, an
+    /// interrupted run is reported as cancelled or timed out, and a foreign-key setting an
+    /// interrupted script left switched is put back once no transaction is open.
+    fn guarded<T>(
+        &mut self,
+        timeout_seconds: u32,
+        cancel: &CancellationToken,
+        call: impl FnOnce(&mut Self) -> GgsResult<T>,
+    ) -> GgsResult<T> {
+        cancel.check()?;
+        if timeout_seconds > 0 {
+            self.connection
+                .busy_timeout(Duration::from_secs(u64::from(timeout_seconds)))
+                .map_err(map_error)?;
+        }
+        let handle = Arc::new(self.connection.get_interrupt_handle());
+        // The busy timeout bounds only waiting for a lock; the watch bounds the whole run.
+        let watch = CancelWatch::start(cancel, timeout_seconds, move || handle.interrupt());
+        let outcome = call(self);
+        let timed_out = watch.finish(cancel);
+        self.settle_foreign_keys();
+        if timeout_seconds > 0 {
+            let _ = self.connection.busy_timeout(DEFAULT_BUSY_TIMEOUT);
+        }
+        match outcome {
+            Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
+            Err(_) if timed_out => Err(timeout_error(timeout_seconds)),
+            other => other,
+        }
+    }
+
+    /// Reads from the open cursor under [`Self::guarded`]; the cursor is closed once exhausted
+    /// or failed.
     fn read_cursor(
         &mut self,
         limit: usize,
         timeout_seconds: u32,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<(Vec<Vec<Value>>, bool)>> {
-        let Some(cursor) = self.cursor.as_mut() else {
+        if self.cursor.is_none() {
             return Ok(None);
-        };
-        let handle = Arc::new(self.connection.get_interrupt_handle());
-        let watch = CancelWatch::start(cancel, timeout_seconds, move || handle.interrupt());
-        let outcome = cursor.read(&self.connection, limit, cancel);
-        let timed_out = watch.finish(cancel);
+        }
+        let outcome = self.guarded(timeout_seconds, cancel, |this| {
+            let Some(cursor) = this.cursor.as_mut() else {
+                return Ok((Vec::new(), true));
+            };
+            cursor.read(&this.connection, limit, cancel)
+        });
         match outcome {
             Ok((rows, exhausted)) => {
                 if exhausted {
@@ -248,13 +283,7 @@ impl SqliteConnection {
             }
             Err(error) => {
                 self.cursor = None;
-                Err(if cancel.is_cancelled() {
-                    GgsError::Cancelled
-                } else if timed_out {
-                    timeout_error(timeout_seconds)
-                } else {
-                    error
-                })
+                Err(error)
             }
         }
     }
@@ -615,10 +644,7 @@ fn bind_parameters(stmt: &mut rusqlite::Statement<'_>, params: &[Parameter]) -> 
     if missing.is_empty() {
         Ok(())
     } else {
-        Err(GgsError::database(format!(
-            "Values were not supplied for the parameters: {}",
-            missing.join(", ")
-        )))
+        Err(gogosql_data::errors::missing_parameters(&missing))
     }
 }
 
@@ -677,26 +703,9 @@ impl DriverConnection for SqliteConnection {
         on_result: &mut dyn FnMut(DriverResult),
         _on_message: &mut dyn FnMut(String),
     ) -> GgsResult<()> {
-        cancel.check()?;
-        if options.timeout_seconds > 0 {
-            self.connection
-                .busy_timeout(Duration::from_secs(u64::from(options.timeout_seconds)))
-                .map_err(map_error)?;
-        }
-        let handle = Arc::new(self.connection.get_interrupt_handle());
-        // The busy timeout bounds only waiting for a lock; the watch bounds the whole run.
-        let watch = CancelWatch::start(cancel, options.timeout_seconds, move || handle.interrupt());
-        let outcome = self.run_batch(sql, params, options, on_result);
-        let timed_out = watch.finish(cancel);
-        self.settle_foreign_keys();
-        if options.timeout_seconds > 0 {
-            let _ = self.connection.busy_timeout(DEFAULT_BUSY_TIMEOUT);
-        }
-        match outcome {
-            Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
-            Err(_) if timed_out => Err(timeout_error(options.timeout_seconds)),
-            other => other,
-        }
+        self.guarded(options.timeout_seconds, cancel, |this| {
+            this.run_batch(sql, params, options, on_result)
+        })
     }
 
     fn stream_rows(
@@ -708,16 +717,9 @@ impl DriverConnection for SqliteConnection {
         cancel: &CancellationToken,
         on_batch: &mut RowBatchSink<'_>,
     ) -> GgsResult<()> {
-        cancel.check()?;
-        let handle = Arc::new(self.connection.get_interrupt_handle());
-        let watch = CancelWatch::start(cancel, options.timeout_seconds, move || handle.interrupt());
-        let outcome = self.stream_batch(sql, params, options, batch_size, cancel, on_batch);
-        let timed_out = watch.finish(cancel);
-        match outcome {
-            Err(_) if cancel.is_cancelled() => Err(GgsError::Cancelled),
-            Err(_) if timed_out => Err(timeout_error(options.timeout_seconds)),
-            other => other,
-        }
+        self.guarded(options.timeout_seconds, cancel, |this| {
+            this.stream_batch(sql, params, options, batch_size, cancel, on_batch)
+        })
     }
 
     /// Pages are read on a fresh statement each time (see [`SqliteCursor`]), so a kept result

@@ -75,3 +75,7 @@ tiberius = { path = "crates/vendor/tiberius" }
 egui_dock = { path = "crates/vendor/egui_dock" }
 # mysql with timeouts that can change on a live connection: see crates/vendor/mysql/README.md.
 mysql = { path = "crates/vendor/mysql" }
+# oracle reading JSON and VECTOR columns as text: see crates/vendor/oracle/README.md.
+oracle = { path = "crates/vendor/oracle" }
+# duckdb reading TIME_NS columns: see crates/vendor/duckdb/README.md.
+duckdb = { path = "crates/vendor/duckdb" }

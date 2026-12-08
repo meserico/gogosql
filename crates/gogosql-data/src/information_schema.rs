@@ -160,6 +160,18 @@ pub trait InformationSchemaHooks: Send + Sync {
         Ok(Default::default())
     }
 
+    /// The table's columns for the designer; an engine whose information schema leaves
+    /// something out (generation expressions, say) completes them here.
+    fn read_design_columns(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        schema: &str,
+        name: &str,
+    ) -> GgsResult<Vec<ColumnDefinition>> {
+        read_design_columns(self, conn, dialect, schema, name)
+    }
+
     /// The table's foreign keys for the designer.
     fn read_foreign_keys(
         &self,
@@ -858,7 +870,7 @@ pub fn table_definition<H: InformationSchemaHooks + ?Sized>(
         return Ok(None);
     }
     let schema = node.schema_name.clone().unwrap_or_default();
-    let columns = read_design_columns(hooks, conn, dialect, &schema, &node.name)?;
+    let columns = hooks.read_design_columns(conn, dialect, &schema, &node.name)?;
     // An engine that cannot describe the table says so, and the designer refuses to open rather
     // than showing an empty design that would generate a destructive script.
     if columns.is_empty() {
@@ -1127,17 +1139,20 @@ pub fn group_indexes(rows: impl IntoIterator<Item = IndexRow>) -> Vec<IndexDefin
         let column = IndexColumn {
             name: row.column,
             is_descending: row.is_descending,
+            ..Default::default()
         };
         match indexes.iter_mut().find(|i| i.name == row.index) {
             Some(index) => index.columns.push(column),
             // Loaded from the table, so editing the name is a rename rather than a drop of the
             // index and a new one beside it.
             None => indexes.push(IndexDefinition {
+                included_columns: Vec::new(),
                 owner: Default::default(),
                 original_name: Some(row.index.clone()),
                 name: row.index,
                 is_unique: row.is_unique,
                 columns: vec![column],
+                ..Default::default()
             }),
         }
     }

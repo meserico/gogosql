@@ -25,7 +25,7 @@ Dependencies go downward: a crate uses only those listed above it.
 | `gogosql-ui` | The interface |
 | `gogosql-app` | The `gogosql` executable: the window, or the MCP server with `--mcp-stdio` |
 | `gogosql-it` | Integration tests against real servers (`scripts/integration-tests.py`) |
-| `vendor/*` | Patched copies of `egui_dock` and `tiberius` |
+| `vendor/*` | Patched copies of `egui_dock`, `tiberius`, `mysql`, `oracle` and `duckdb` |
 
 ## Design patterns
 

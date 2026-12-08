@@ -374,6 +374,7 @@ pub fn designer(session: &Session, node: &MetadataNode, p: &str, unique_as_index
         modified
             .indexes
             .push(gogosql_abstractions::IndexDefinition {
+                included_columns: Vec::new(),
                 owner: Default::default(),
                 name: n("uq_name"),
                 original_name: None,
@@ -382,8 +383,10 @@ pub fn designer(session: &Session, node: &MetadataNode, p: &str, unique_as_index
                     .map(|c| gogosql_abstractions::IndexColumn {
                         name: column(c),
                         is_descending: false,
+                        ..Default::default()
                     })
                     .to_vec(),
+                ..Default::default()
             });
     } else {
         let mut unique =

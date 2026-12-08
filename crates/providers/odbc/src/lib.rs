@@ -194,12 +194,13 @@ impl DatabaseProvider for OdbcProvider {
         &self,
         server: &gogosql_abstractions::ServerInfo,
         connection: &mut dyn DriverConnection,
-    ) -> Arc<dyn Dialect> {
+        _limits: gogosql_data::provider::PlanLimits<'_>,
+    ) -> gogosql_abstractions::GgsResult<Arc<dyn Dialect>> {
         let Some(odbc) = connection
             .as_any_mut()
             .and_then(|a| a.downcast_mut::<OdbcConnection>())
         else {
-            return self.dialect_for_server(server);
+            return Ok(self.dialect_for_server(server));
         };
         let name = odbc
             .native()
@@ -207,7 +208,9 @@ impl DatabaseProvider for OdbcProvider {
             .unwrap_or_default();
         let quote = odbc.native().identifier_quote_char().ok().flatten();
         let version = odbc.dbms_version();
-        Arc::new(OdbcDialect::for_dbms_version(&name, &version, quote))
+        Ok(Arc::new(OdbcDialect::for_dbms_version(
+            &name, &version, quote,
+        )))
     }
 
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {

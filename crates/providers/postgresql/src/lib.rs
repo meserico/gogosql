@@ -103,17 +103,21 @@ impl PostgreSqlProvider {
     }
 
     /// The driver configuration a descriptor describes (without TLS, which `connect` adds).
-    pub fn build_config(descriptor: &ConnectionDescriptor) -> postgres::Config {
+    /// An invalid port is an error, never a silent connection to 5432.
+    pub fn build_config(descriptor: &ConnectionDescriptor) -> GgsResult<postgres::Config> {
+        let port_text = descriptor.parameter(PORT_PARAMETER, "5432");
+        let port = match port_text.trim() {
+            "" => 5432,
+            text => text
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p > 0)
+                .ok_or_else(|| errors::invalid_port(text))?,
+        };
         let mut config = postgres::Config::new();
         config
             .host(&descriptor.parameter(HOST_PARAMETER, "localhost"))
-            .port(
-                descriptor
-                    .parameter(PORT_PARAMETER, "5432")
-                    .trim()
-                    .parse()
-                    .unwrap_or(5432),
-            )
+            .port(port)
             .dbname(&descriptor.parameter(DATABASE_PARAMETER, "postgres"))
             .user(&descriptor.parameter(USERNAME_PARAMETER, ""))
             .application_name("GoGoSql")
@@ -132,7 +136,7 @@ impl PostgreSqlProvider {
             // (BEGIN READ WRITE, SET default_transaction_read_only, …) is refused by the driver.
             config.options("-c default_transaction_read_only=on");
         }
-        config
+        Ok(config)
     }
 }
 
@@ -223,8 +227,8 @@ impl DatabaseProvider for PostgreSqlProvider {
         cancel.check()?;
         let mode = SslMode::parse(&descriptor.parameter(SSL_MODE_PARAMETER, "Prefer"));
         let tls = tls_connector(mode, &TlsFiles::from_descriptor(descriptor))?;
-        let notices = Arc::new(Mutex::new(Vec::new()));
-        let mut config = Self::build_config(descriptor);
+        let notices = Arc::new(Mutex::new(gogosql_data::messages::MessageLog::default()));
+        let mut config = Self::build_config(descriptor)?;
         let sink = notices.clone();
         config.notice_callback(move |notice| {
             sink.lock()
@@ -269,8 +273,8 @@ impl DatabaseProvider for PostgreSqlProvider {
             "SELECT pid, usename AS user_name, datname AS database_name, application_name, \
                     client_addr::text AS client_address, state, backend_start, xact_start, query_start, \
                     wait_event_type, wait_event, query \
-             FROM pg_catalog.pg_stat_activity \
-             WHERE backend_type = 'client backend' \
+             FROM pg_catalog.pg_stat_activity a \
+             WHERE COALESCE(pg_catalog.to_jsonb(a) ->> 'backend_type', 'client backend') = 'client backend' \
              ORDER BY backend_start",
         )
     }

@@ -202,6 +202,8 @@ pub struct StatisticsRow {
     pub ordinal: i16,
     pub column: String,
     pub is_descending: bool,
+    /// The index's filter condition (`WHERE …`), where the driver reports one.
+    pub filter: Option<String>,
 }
 
 fn succeeded(ret: SqlReturn) -> bool {
@@ -222,7 +224,7 @@ fn length(text: &[text::Unit]) -> i16 {
 }
 
 /// The index columns of `table` (catalogue and schema as the driver names them; empty for
-/// none), in index and key order. Table statistics rows and unnamed rows are left out.
+/// none), in index and key order, without table statistics rows ([`index_rows`]).
 pub fn statistics(
     connection: &Connection<'_>,
     catalog: &str,
@@ -256,15 +258,21 @@ pub fn statistics(
     // SAFETY: the statement now has an open result set, which is what a cursor wraps.
     let cursor = unsafe { CursorImpl::new(statement) };
     // NON_UNIQUE, INDEX_NAME, TYPE, ORDINAL_POSITION, COLUMN_NAME, ASC_OR_DESC.
-    let rows = catalogue_rows(cursor, &[4, 6, 7, 8, 9, 10])?;
-    Ok(rows
-        .into_iter()
+    let rows = catalogue_rows(cursor, &[4, 6, 7, 8, 9, 10, 13])?;
+    Ok(index_rows(rows))
+}
+
+/// The index rows of `SQLStatistics` (fields 4, 6, 7, 8, 9, 10 and 13), without the table
+/// statistics row and unnamed rows. A part's column may be empty (an expression the driver cannot
+/// spell) or an expression's text, and an index may carry a filter: the catalogue decides what
+/// each means ([`crate::catalog::group_indexes`]).
+pub fn index_rows(rows: Vec<Vec<Option<String>>>) -> Vec<StatisticsRow> {
+    rows.into_iter()
         .filter_map(|row| {
-            let [non_unique, index_name, kind, ordinal, column, order] =
-                <[Option<String>; 6]>::try_from(row).ok()?;
-            let (index_name, column) = (index_name.unwrap_or_default(), column.unwrap_or_default());
-            let kind = number(&kind).unwrap_or(-1);
-            if kind == i64::from(SQL_TABLE_STAT) || index_name.is_empty() || column.is_empty() {
+            let [non_unique, index_name, kind, ordinal, column, order, filter] =
+                <[Option<String>; 7]>::try_from(row).ok()?;
+            let index_name = index_name.unwrap_or_default();
+            if number(&kind).unwrap_or(-1) == i64::from(SQL_TABLE_STAT) || index_name.is_empty() {
                 return None;
             }
             Some(StatisticsRow {
@@ -276,11 +284,12 @@ pub fn statistics(
                 ordinal: number(&ordinal)
                     .and_then(|n| i16::try_from(n).ok())
                     .unwrap_or(0),
-                column,
+                column: column.unwrap_or_default(),
                 is_descending: order.is_some_and(|o| o.trim().eq_ignore_ascii_case("D")),
+                filter: filter.filter(|f| !f.trim().is_empty()),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// A catalogue field holding a number, as text.

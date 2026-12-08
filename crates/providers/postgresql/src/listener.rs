@@ -32,6 +32,11 @@ enum Order {
 /// channel cannot grow the list without limit.
 pub const MAX_NOTIFICATIONS: usize = 10_000;
 
+/// The longest one round of waiting for notifications lasts before orders are served.
+const ROUND: Duration = Duration::from_millis(250);
+/// The most notifications taken in one round.
+const ROUND_LIMIT: usize = 1_000;
+
 /// What the listening thread shares with the UI.
 #[derive(Default)]
 pub struct ListenerShared {
@@ -102,7 +107,7 @@ impl PgListener {
     ) -> GgsResult<Self> {
         let mode = SslMode::parse(&descriptor.parameter(SSL_MODE_PARAMETER, "Prefer"));
         let tls = tls_connector(mode, &TlsFiles::from_descriptor(descriptor))?;
-        let mut config = PostgreSqlProvider::build_config(descriptor);
+        let mut config = PostgreSqlProvider::build_config(descriptor)?;
         config.application_name("GoGoSql (LISTEN)");
         let client = config.connect(tls).map_err(|e| map_error(&e, None))?;
         let shared = Arc::new(Mutex::new(ListenerShared::default()));
@@ -180,9 +185,15 @@ fn run(
         let mut arrived = Vec::new();
         let mut failed = None;
         {
+            // One bounded round: a channel that never falls silent still yields to the UI and to
+            // LISTEN / UNLISTEN orders (and to the listener being dropped) every round.
+            let round = std::time::Instant::now();
             let mut notes = client.notifications();
-            let mut iter = notes.timeout_iter(Duration::from_millis(250));
+            let mut iter = notes.timeout_iter(ROUND);
             loop {
+                if arrived.len() >= ROUND_LIMIT || round.elapsed() >= ROUND {
+                    break;
+                }
                 match iter.next() {
                     Ok(Some(n)) => arrived.push(PgNotification {
                         received: chrono::Local::now(),

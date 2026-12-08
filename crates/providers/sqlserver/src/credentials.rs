@@ -200,6 +200,25 @@ pub fn pin_check(expected: [u8; 32]) -> tiberius::ServerCertificateCheck {
 
 // ---- Entra ID -------------------------------------------------------------------------------
 
+/// The authority as given, refused unless it is an `https://` address: the signed client
+/// assertion it receives can be replayed for its lifetime, so it never travels in clear text.
+pub fn checked_authority(authority: &str) -> GgsResult<String> {
+    let authority = authority.trim();
+    if authority
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        Ok(authority.to_string())
+    } else {
+        Err(gogosql_abstractions::GgsError::detailed(
+            gogosql_abstractions::ErrorDetail::new("Error_MssqlEntraAuthorityNotHttps")
+                .arg(authority)
+                .code("GGS-MSSQL-0005")
+                .technical(format!("the Entra ID authority {authority:?} is not https")),
+        ))
+    }
+}
+
 pub fn token_endpoint(authority: &str, tenant: &str) -> String {
     format!(
         "{}/{}/oauth2/v2.0/token",
@@ -372,6 +391,15 @@ pub fn acquire_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_entra_authority_must_be_https() {
+        assert!(checked_authority(" https://login.microsoftonline.com ").is_ok());
+        assert!(checked_authority("HTTPS://login.example").is_ok());
+        assert!(checked_authority("http://login.example").is_err());
+        assert!(checked_authority("login.example").is_err());
+        assert!(checked_authority("").is_err());
+    }
 
     #[test]
     fn fingerprints_parse_in_any_common_spelling() {

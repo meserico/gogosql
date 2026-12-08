@@ -916,3 +916,68 @@ fn connect_dialect_follows_session_variables_set_in_a_procedure() {
     exec_raw(&s, "SET SESSION time_zone = '+00:00'");
     try_raw(&s, "DROP PROCEDURE IF EXISTS it.c15_zone");
 }
+
+/// FULLTEXT (with its parser), SPATIAL, prefix and functional indexes are read whole and written
+/// back by the generator: a table created from the definition has the same indexes, and an
+/// unchanged design needs no statement.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn table_designer_index_kinds_round_trip() {
+    use gogosql_abstractions::IndexKind;
+    let s = session();
+    for t in ["ix_kinds", "ix_kinds_copy"] {
+        exec_raw(&s, &format!("DROP TABLE IF EXISTS it.{t}"));
+    }
+    exec_raw(
+        &s,
+        "CREATE TABLE it.ix_kinds (id int PRIMARY KEY, body text, title varchar(200), \
+         g point NOT NULL SRID 0, code varchar(20), \
+         FULLTEXT INDEX ft_body (body) WITH PARSER ngram, SPATIAL INDEX sp_g (g), \
+         INDEX ix_title (title(10)), INDEX ix_lower ((lower(code)) DESC, id))",
+    );
+    s.invalidate(None);
+    let read = |name: &str| s.table_definition(&node(&s, name)).unwrap().unwrap();
+    let def = read("ix_kinds");
+    let by = |d: &gogosql_abstractions::TableDefinition, n: &str| {
+        d.indexes
+            .iter()
+            .find(|i| i.name == n)
+            .unwrap_or_else(|| panic!("{n} missing: {:?}", d.indexes))
+            .clone()
+    };
+    let ft = by(&def, "ft_body");
+    assert_eq!(ft.kind, IndexKind::FullText);
+    assert_eq!(ft.parser.as_deref(), Some("ngram"));
+    assert_eq!(by(&def, "sp_g").kind, IndexKind::Spatial);
+    assert_eq!(by(&def, "ix_title").columns[0].prefix_length, Some(10));
+    let lower = by(&def, "ix_lower");
+    assert!(lower.columns[0].expression.is_some(), "{lower:?}");
+    assert!(lower.columns[0].is_descending);
+    // Unchanged: nothing to run.
+    let dialect = s.dialect();
+    let ddl = dialect.ddl();
+    assert!(
+        !ddl.generate_alter(dialect.as_ref(), &def, &def)
+            .has_statements(),
+        "an unchanged design must need no statement"
+    );
+    // Copied: the generator writes every index back as it was.
+    let mut copy = def.clone();
+    copy.name = "ix_kinds_copy".into();
+    for index in &mut copy.indexes {
+        index.name = format!("{}_c", index.name);
+        index.original_name = None;
+    }
+    let script = ddl.generate_create(dialect.as_ref(), &copy);
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        exec_raw(&s, statement);
+    }
+    s.invalidate(None);
+    let back = read("ix_kinds_copy");
+    for index in &copy.indexes {
+        let mut got = by(&back, &index.name);
+        got.original_name = None;
+        assert_eq!(&got, index);
+    }
+}

@@ -4,8 +4,9 @@
 pub struct ColumnIdentity {
     /// The engine always supplies the value and refuses one from the user.
     pub always: bool,
-    pub seed: Option<i64>,
-    pub increment: Option<i64>,
+    /// Wide enough for every engine's identity: SQL Server allows a decimal(38,0) one.
+    pub seed: Option<i128>,
+    pub increment: Option<i128>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,10 +48,38 @@ impl ColumnDefinition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// One part of an index key: a column, or an expression the engine keeps verbatim.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IndexColumn {
+    /// The column, or the expression's text for an expression part.
     pub name: String,
     pub is_descending: bool,
+    /// The leading characters (or bytes) of the column the key holds (MySQL `name(10)`).
+    pub prefix_length: Option<u32>,
+    /// The expression of an expression part (`lower(email)`), written back as `(expression)`.
+    pub expression: Option<String>,
+}
+
+/// What an index is beside a plain (B-tree or the engine's default) index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum IndexKind {
+    #[default]
+    Plain,
+    /// A full-text index (MySQL `FULLTEXT`).
+    FullText,
+    /// A spatial index (MySQL `SPATIAL`).
+    Spatial,
+}
+
+impl IndexKind {
+    /// The keyword before `INDEX` in `CREATE … INDEX`; empty for a plain index.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Plain => "",
+            Self::FullText => "FULLTEXT",
+            Self::Spatial => "SPATIAL",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -62,6 +91,16 @@ pub struct IndexDefinition {
     pub original_name: Option<String>,
     pub is_unique: bool,
     pub columns: Vec<IndexColumn>,
+    /// Columns stored in the index beside its key (`INCLUDE (…)`), in index order; empty for an
+    /// engine or index without them.
+    pub included_columns: Vec<String>,
+    pub kind: IndexKind,
+    /// The parser of a full-text index (MySQL `WITH PARSER ngram`).
+    pub parser: Option<String>,
+    /// Why the index cannot be written back from this definition (a part the driver does not
+    /// describe), as a localization key taking the index name; `Some` keeps it as it is: shown,
+    /// never recreated, and reported instead of being dropped silently.
+    pub read_only_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]

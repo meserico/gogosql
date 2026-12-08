@@ -532,60 +532,51 @@ pub fn read_information_schema_routine(
     // `data_type` says only USER-DEFINED or ARRAY for enums, composites and arrays.
     let return_type = postgresql_type_expression(TypeSource::RoutineReturn);
     let parameter_type = postgresql_type_expression(TypeSource::Parameter);
-    // One overload, by its specific name (`name_oid`); the oid is on nodes the tree made, and
-    // otherwise found from the identity arguments the annotation shows.
-    let oid = match node.attributes.get("oid").filter(|o| !o.is_empty()) {
-        Some(oid) => Some(oid.clone()),
-        None => match node
-            .annotation
-            .as_deref()
-            .and_then(|a| a.strip_prefix('('))
-            .and_then(|a| a.strip_suffix(')'))
-        {
-            Some(arguments) => query(
-                conn,
-                "SELECT p.oid::text FROM pg_catalog.pg_proc p \
-                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-                 WHERE n.nspname = @p0 AND p.proname = @p1 \
-                   AND pg_catalog.pg_get_function_identity_arguments(p.oid) = @p2",
-                &[&schema, &node.name, arguments],
-            )?
-            .first()
-            .map(|r| r.text(0)),
-            None => None,
-        },
+    // One overload, by its specific name (`name_oid`): the oid is on nodes the tree made, and
+    // otherwise found from the identity arguments the annotation shows. Without either, the
+    // overload with the lowest oid stands for the name: the parameters of several overloads
+    // are never merged into one list.
+    let arguments = node
+        .annotation
+        .as_deref()
+        .and_then(|a| a.strip_prefix('('))
+        .and_then(|a| a.strip_suffix(')'));
+    let oid = match (
+        node.attributes.get("oid").filter(|o| !o.is_empty()),
+        arguments,
+    ) {
+        (Some(oid), _) => Some(oid.clone()),
+        (None, Some(arguments)) => query(
+            conn,
+            "SELECT p.oid::text FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = @p0 AND p.proname = @p1 \
+               AND pg_catalog.pg_get_function_identity_arguments(p.oid) = @p2",
+            &[&schema, &node.name, arguments],
+        )?
+        .first()
+        .map(|r| r.text(0)),
+        (None, None) => query(
+            conn,
+            "SELECT p.oid::text FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = @p0 AND p.proname = @p1 ORDER BY p.oid LIMIT 1",
+            &[&schema, &node.name],
+        )?
+        .first()
+        .map(|r| r.text(0)),
     };
-    if let Some(oid) = oid {
-        let specific = format!("{}_{oid}", node.name);
-        let routines = query(
-            conn,
-            &format!(
-                "SELECT routine_type, {return_type} FROM information_schema.routines \
-                 WHERE specific_schema = @p0 AND specific_name = @p1"
-            ),
-            &[&schema, &specific],
-        )?;
-        let Some(first) = routines.first() else {
-            return Ok(None);
-        };
-        let parameters = query(
-            conn,
-            &format!(
-                "SELECT parameter_name, {parameter_type}, parameter_mode, ordinal_position \
-                 FROM information_schema.parameters \
-                 WHERE specific_schema = @p0 AND specific_name = @p1 ORDER BY ordinal_position"
-            ),
-            &[&schema, &specific],
-        )?;
-        return Ok(Some(routine_from_rows(node, schema, first, &parameters)));
-    }
+    let Some(oid) = oid else {
+        return Ok(None);
+    };
+    let specific = format!("{}_{oid}", node.name);
     let routines = query(
         conn,
         &format!(
             "SELECT routine_type, {return_type} FROM information_schema.routines \
-             WHERE routine_schema = @p0 AND routine_name = @p1"
+             WHERE specific_schema = @p0 AND specific_name = @p1"
         ),
-        &[&schema, &node.name],
+        &[&schema, &specific],
     )?;
     let Some(first) = routines.first() else {
         return Ok(None);
@@ -595,12 +586,9 @@ pub fn read_information_schema_routine(
         &format!(
             "SELECT parameter_name, {parameter_type}, parameter_mode, ordinal_position \
              FROM information_schema.parameters \
-             WHERE specific_schema = @p0 AND specific_name IN ( \
-                 SELECT specific_name FROM information_schema.routines \
-                 WHERE routine_schema = @p0 AND routine_name = @p1) \
-             ORDER BY ordinal_position"
+             WHERE specific_schema = @p0 AND specific_name = @p1 ORDER BY ordinal_position"
         ),
-        &[&schema, &node.name],
+        &[&schema, &specific],
     )?;
     Ok(Some(routine_from_rows(node, schema, first, &parameters)))
 }
@@ -755,8 +743,8 @@ pub fn column_from_row(row: &Row) -> ColumnDefinition {
     column.computed_expression = computed;
     column.identity = matches!(identity.as_str(), "a" | "d").then(|| ColumnIdentity {
         always: identity == "a",
-        seed: row.int(7),
-        increment: row.int(8),
+        seed: row.int(7).map(i128::from),
+        increment: row.int(8).map(i128::from),
     });
     // The key's own order, not the columns': PRIMARY KEY (b, a) is not (a, b).
     column.is_primary_key = !row.is_null(4);

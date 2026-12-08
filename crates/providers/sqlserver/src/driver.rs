@@ -15,7 +15,7 @@
 //! transaction was rolled back, so a later COMMIT cannot succeed by doing nothing.
 
 use crate::provider::EntraSignIn;
-use crate::tap::{ContextChange, Outcome, TapEvent, TapLog, TdsTap, interpret};
+use crate::tap::{Outcome, TapEvent, TapLog, TapSummary, TdsTap};
 use crate::values;
 use futures_util::TryStreamExt;
 use gogosql_abstractions::{
@@ -61,7 +61,9 @@ pub struct SqlServerConnection {
     /// SHOWPLAN, FMTONLY, NOEXEC or PARSEONLY is on: statements are described, not run, and a
     /// description of their result would itself come back as a plan.
     statements_not_executed: bool,
-    /// A transaction is open on the server, as its ENVCHANGE tokens (or the caller) said.
+    /// A transaction is open on the server. Owned by the server's own reports alone: the
+    /// transaction ENVCHANGE tokens of every batch and `@@TRANCOUNT` when it is asked
+    /// ([`Self::note_transaction`]), never the caller's idea of it.
     transaction_open: bool,
     /// The wire was dropped while a transaction was open: the server rolled it back.
     transaction_lost: bool,
@@ -118,16 +120,7 @@ impl SqlServerConnection {
         });
         match opened {
             None => Err(GgsError::Cancelled),
-            Some(Err(_)) => Err(GgsError::Database {
-                message: format!(
-                    "A connection to {} could not be made within {} seconds.",
-                    self.config.get_addr(),
-                    CONNECT_TIMEOUT.as_secs()
-                ),
-                sql_state: None,
-                engine_code: Some("-2".into()),
-                position: None,
-            }),
+            Some(Err(_)) => Err(connect_timeout_error(&self.config.get_addr().to_string())),
             Some(Ok(result)) => {
                 let (client, socket) = result.map_err(translate)?;
                 self.client = Some(client);
@@ -144,6 +137,11 @@ impl SqlServerConnection {
             self.connect(cancel)?;
         }
         Ok(())
+    }
+
+    /// What the server said about its transaction: the one place the flag is set.
+    fn note_transaction(&mut self, open: bool) {
+        self.transaction_open = open;
     }
 
     /// Forgets the client after a failure that leaves the wire in an unknown state.
@@ -200,9 +198,6 @@ impl SqlServerConnection {
         if std::mem::take(&mut self.transaction_lost) {
             return Err(transaction_lost_error());
         }
-        if options.in_transaction {
-            self.transaction_open = true;
-        }
         self.ensure_connected(cancel)?;
         let reset_notice = std::mem::take(&mut self.session_reset).then(session_reset_notice);
         let (text, binds) = rewrite_parameters(sql, params);
@@ -257,29 +252,27 @@ impl SqlServerConnection {
                     .cloned()
                     .or_else(|| panic.downcast_ref::<&str>().map(|s| s.to_string()))
                     .unwrap_or_default();
-                return Err(GgsError::other(format!(
-                    "The SQL Server driver cannot read this result ({detail}). A sql_variant \
-                     column must be converted, e.g. CAST(column AS nvarchar(4000))."
-                )));
+                return Err(unreadable_result_error(&detail));
             }
         };
         // Context changes are read first, so a transaction begun by this very batch is known to
         // be lost when the batch is cut off below.
-        let events = self.tap.take();
+        let TapSummary {
+            outcomes,
+            mut messages,
+            database,
+            transaction,
+        } = self.tap.take();
+        if let Some(open) = transaction {
+            self.note_transaction(open);
+        }
         let mut database_unknown = false;
-        for event in &events {
-            match event {
-                TapEvent::Context(ContextChange::Database(name)) => {
-                    self.describe_cache.clear();
-                    // A reconnect after Stop or a timeout must land in the same database.
-                    match name {
-                        Some(name) => self.config.database(name),
-                        None => database_unknown = true,
-                    }
-                }
-                TapEvent::Context(ContextChange::TransactionBegun) => self.transaction_open = true,
-                TapEvent::Context(ContextChange::TransactionEnded) => self.transaction_open = false,
-                _ => {}
+        if let Some(name) = database {
+            self.describe_cache.clear();
+            // A reconnect after Stop or a timeout must land in the same database.
+            match name {
+                Some(name) => self.config.database(name),
+                None => database_unknown = true,
             }
         }
 
@@ -315,7 +308,6 @@ impl SqlServerConnection {
         if database_unknown {
             self.refresh_database();
         }
-        let (outcomes, mut messages) = interpret(&events);
         if let Some(notice) = reset_notice {
             messages.insert(0, notice);
         }
@@ -370,7 +362,7 @@ impl SqlServerConnection {
             && failure.is_none()
             && params.is_empty()
             && !self.statements_not_executed
-            && !options.in_transaction
+            && options.describe_source
             && !self.transaction_open
             && wants_description(sql)
             && !cancel.is_cancelled()
@@ -412,11 +404,14 @@ impl SqlServerConnection {
             // A Stop is not an answer: try again next time.
             return described;
         }
-        if self.describe_cache.len() >= DESCRIBE_CACHE_LIMIT {
-            self.describe_cache.clear();
+        // Only an answer is kept: a lock timeout or another failure may not happen next time.
+        if described.is_some() {
+            if self.describe_cache.len() >= DESCRIBE_CACHE_LIMIT {
+                self.describe_cache.clear();
+            }
+            self.describe_cache
+                .insert(sql.to_string(), described.clone());
         }
-        self.describe_cache
-            .insert(sql.to_string(), described.clone());
         described
     }
 
@@ -1106,9 +1101,11 @@ impl DriverConnection for SqlServerConnection {
                             .and_then(|t| t.trim().parse::<i64>().ok())
                             .unwrap_or(0)
                     };
+                    let open = number(0) > 0;
+                    self.note_transaction(open);
                     gogosql_data::ServerTransaction {
                         implicit_mode: number(1) != 0,
-                        open: Some(number(0) > 0),
+                        open: Some(open),
                     }
                 }),
         )
@@ -1164,22 +1161,42 @@ fn quote_savepoint(name: &str) -> String {
 }
 
 /// What the first command after a dropped connection reports when a transaction was open.
-fn transaction_lost_error() -> GgsError {
-    GgsError::Database {
-        message: "The connection was reset after a cancelled or timed-out command, and the server rolled back the \
-                  open transaction. Nothing from that transaction was committed."
-            .into(),
-        sql_state: None,
-        engine_code: Some("-2".into()),
-        position: None,
-    }
+pub fn transaction_lost_error() -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_MssqlTransactionLost")
+            .code("GGS-MSSQL-0004")
+            .technical("the connection was reset and the server rolled back the open transaction"),
+    )
+}
+
+/// The login did not finish within [`CONNECT_TIMEOUT`].
+pub fn connect_timeout_error(address: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_MssqlConnectTimeout")
+            .arg(address)
+            .arg(CONNECT_TIMEOUT.as_secs())
+            .code("GGS-MSSQL-0002")
+            .technical(format!(
+                "no connection to {address} within {} seconds",
+                CONNECT_TIMEOUT.as_secs()
+            )),
+    )
+}
+
+/// The driver gave up decoding a result (it panics on some column types, `sql_variant` above
+/// all).
+pub fn unreadable_result_error(detail: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_MssqlUnreadableResult")
+            .arg(detail)
+            .code("GGS-MSSQL-0003")
+            .technical(format!("the driver cannot read this result ({detail})")),
+    )
 }
 
 /// What the first command after a dropped connection reports when no transaction was open.
 fn session_reset_notice() -> String {
-    "The connection was reset after a cancelled or timed-out command. The current database was kept, \
-     but session settings (SET options) and temporary tables were lost."
-        .into()
+    gogosql_localization::trf::<&str>("Messages_MssqlSessionReset", &[])
 }
 
 /// A detail for a failure that happens before the engine is reached.

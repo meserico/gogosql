@@ -454,6 +454,7 @@ mod tests {
         let d = SqlServerDialect::instance();
         let mut original = sample();
         original.indexes.push(IndexDefinition {
+            included_columns: Vec::new(),
             owner: Default::default(),
             name: "ix_t_a".into(),
             original_name: Some("ix_t_a".into()),
@@ -461,7 +462,9 @@ mod tests {
             columns: vec![IndexColumn {
                 name: "name".into(),
                 is_descending: false,
+                ..Default::default()
             }],
+            ..Default::default()
         });
         original.name = "t".into();
         let mut without = original.clone();
@@ -471,6 +474,71 @@ mod tests {
             script.statements,
             vec!["DROP INDEX [ix_t_a] ON [t];".to_string()]
         );
+    }
+
+    #[test]
+    fn an_identity_seed_past_64_bits_is_written_whole() {
+        let d = SqlServerDialect::instance();
+        let mut id = ColumnDefinition::new("id", "decimal(38,0)");
+        id.is_nullable = false;
+        id.identity = Some(ColumnIdentity {
+            always: true,
+            seed: Some(10_000_000_000_000_000_000),
+            increment: Some(-2),
+        });
+        let table = TableDefinition {
+            name: "t".into(),
+            columns: vec![id],
+            ..Default::default()
+        };
+        let script = d.ddl().generate_create(d.as_ref(), &table).to_script();
+        assert!(
+            script.contains("IDENTITY(10000000000000000000, -2)"),
+            "{script}"
+        );
+    }
+
+    #[test]
+    fn an_index_keeps_its_included_columns() {
+        let d = SqlServerDialect::instance();
+        let mut table = sample();
+        table.name = "t".into();
+        table.indexes.push(IndexDefinition {
+            included_columns: vec!["id".into()],
+            owner: Default::default(),
+            name: "ix_t_name".into(),
+            original_name: None,
+            is_unique: false,
+            columns: vec![IndexColumn {
+                name: "name".into(),
+                is_descending: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let script = d.ddl().generate_create(d.as_ref(), &table).to_script();
+        assert!(
+            script.contains("CREATE INDEX [ix_t_name] ON [t] ([name] DESC) INCLUDE ([id]);"),
+            "{script}"
+        );
+        // A design that changes nothing leaves the index alone; dropping an included column
+        // recreates it.
+        let mut original = table.clone();
+        original.indexes[0].original_name = Some("ix_t_name".into());
+        let same = original.clone();
+        assert!(
+            d.ddl()
+                .generate_alter(d.as_ref(), &original, &same)
+                .statements
+                .is_empty()
+        );
+        let mut narrower = original.clone();
+        narrower.indexes[0].included_columns.clear();
+        let alter = d
+            .ddl()
+            .generate_alter(d.as_ref(), &original, &narrower)
+            .to_script();
+        assert!(alter.contains("DROP INDEX [ix_t_name] ON [t];"), "{alter}");
     }
 
     #[test]

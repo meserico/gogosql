@@ -21,6 +21,40 @@ pub fn pg_cron_name_taken(name: &str, message: &str) -> GgsError {
     )
 }
 
+/// A statement that would lift a read-only connection's guard, refused before it is sent.
+pub fn read_only_refused() -> GgsError {
+    let mut detail = ErrorDetail::new("Error_PgReadOnlyRefused")
+        .code("GGS-PG-0004")
+        .technical("a statement that would allow writes on a read-only connection was refused");
+    detail.sql_state = Some("25006".into());
+    GgsError::detailed(detail)
+}
+
+/// The server answered `server_version_num` with something that is not a version.
+pub fn unreadable_server_version(text: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_PgServerVersionUnreadable")
+            .arg(text)
+            .code("GGS-PG-0005")
+            .technical(format!("unreadable server_version_num ({text:?})")),
+    )
+}
+
+/// The port of the connection form is not a number between 1 and 65535.
+pub fn invalid_port(text: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_InvalidPort")
+            .arg(text)
+            .code("GGS-PG-0006")
+            .technical(format!("invalid port {text:?}")),
+    )
+}
+
+/// The note that ends a command's messages when some were only counted.
+pub fn more_messages_note(dropped: u64) -> String {
+    gogosql_localization::trf("Messages_MoreNotKept", &[dropped.to_string()])
+}
+
 /// The engine's link of the error-translation chain.
 pub fn translator() -> Arc<dyn ExceptionTranslator> {
     Arc::new(DbExceptionTranslator::engine("GGS-PG-0001", remediation))

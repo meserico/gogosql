@@ -21,5 +21,6 @@ gogosql-provider-odbc.workspace = true
 gogosql-provider-sqlite.workspace = true
 gogosql-provider-duckdb.workspace = true
 uuid.workspace = true
+gogosql-localization.workspace = true
 chrono.workspace = true
 tempfile.workspace = true

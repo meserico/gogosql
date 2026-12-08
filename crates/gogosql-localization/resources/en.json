@@ -671,6 +671,8 @@
   "Ddl_GeneratedColumnChangeUnsupported": "Column \"{0}\" is generated from an expression, which cannot be restated here; change it with a script.",
   "Ddl_IdentityChangeUnsupported": "Column \"{0}\" changes its identity (auto-increment), which cannot be altered here; change it with a script.",
   "Ddl_IndexNeedsColumns": "The index \"{0}\" indexes no column.",
+  "Ddl_IndexPartUndescribed": "The index \"{0}\" has a part the driver does not describe, so it is kept as it is and cannot be changed here.",
+  "Ddl_IndexFilterKept": "The index \"{0}\" has a filter condition the designer cannot state, so it is kept as it is and cannot be changed here.",
   "Ddl_IndexUnknownColumn": "The index \"{0}\" names \"{1}\", which the table does not have.",
   "Ddl_IndexRewrittenFromDesign": "The index \"{0}\" is created again from its design, which leaves out its WHERE clause, expressions or collations.",
   "Ddl_NotNullColumnNeedsDefault": "Column '{0}' rejects nulls but has no default, so adding it to a table that already has rows will fail.",
@@ -2515,6 +2517,7 @@
   "DataError_KeepAliveNoThread": "Idle connections cannot be kept alive: the system refused a thread ({0})",
   "DataError_SideWorkNeedsCommit": "This database lives only in this connection, so the copy must run on it: commit or roll back the open transaction first",
   "DataError_AtomicScriptNeedsCommit": "This script runs in a transaction of its own and is undone whole if it fails: commit or roll back the open transaction first",
+  "DataError_MissingParameters": "No value was supplied for the parameters: {0}",
   "Debugger_Error_NoThread": "The debugger could not start a thread: {0}",
   "Debugger_Error_AttachTimeout": "The database session did not connect back to {0}:{1} within two minutes.",
   "Debugger_Remediation_CallbackHost": "Set GOGOSQL_DEBUG_CALLBACK_HOST to an address of this computer that the server can reach, and GOGOSQL_DEBUG_BIND_ADDRESS if the listener must use another interface.",
@@ -2713,5 +2716,15 @@
   "Package_CompileFailed": "The compile run failed: see the apply dialog's log.",
   "Script_NotText": "The script is not UTF-8 or UTF-16 text (invalid byte at offset {0}): save it as UTF-8 and try again.",
   "Sequence_ZeroIncrement": "The increment cannot be 0.",
-  "Admin_DropSkipped": "Skipped, this engine cannot drop them here: {0}"
+  "Admin_DropSkipped": "Skipped, this engine cannot drop them here: {0}",
+  "Messages_MoreNotKept": "{0} more server messages were not kept.",
+  "Messages_MoreRowCounts": "{0} more statements changed {1} rows; their counts are not listed one by one.",
+  "Messages_MssqlSessionReset": "The connection was reset after a cancelled or timed-out command. The current database was kept, but session settings (SET options) and temporary tables were lost.",
+  "Error_MssqlConnectTimeout": "A connection to {0} could not be made within {1} seconds.",
+  "Error_MssqlUnreadableResult": "The SQL Server driver cannot read this result ({0}). Convert a sql_variant column, e.g. CAST(column AS nvarchar(4000)).",
+  "Error_MssqlTransactionLost": "The connection was reset after a cancelled or timed-out command, and the server rolled back the open transaction. Nothing from that transaction was committed.",
+  "Error_MssqlEntraAuthorityNotHttps": "The Entra ID authority must be an https:// address: {0}",
+  "Error_PgReadOnlyRefused": "This connection is read-only; a statement that would allow writes is not run.",
+  "Error_PgServerVersionUnreadable": "The server reported a version that cannot be read: {0}",
+  "Error_InvalidPort": "'{0}' is not a port number (1 to 65535)."
 }

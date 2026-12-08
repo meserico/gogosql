@@ -60,6 +60,17 @@ pub fn atomic_script_needs_commit() -> GgsError {
     raise(error("DataError_AtomicScriptNeedsCommit", "GGS-SES-0010"))
 }
 
+/// A statement names parameters no value was supplied for: raised by every driver that binds
+/// parameters by name, so the message is the same on each engine.
+pub fn missing_parameters(names: &[String]) -> GgsError {
+    let list = names.join(", ");
+    raise(
+        error("DataError_MissingParameters", "GGS-SES-0011")
+            .arg(&list)
+            .technical(format!("no value supplied for the parameters: {list}")),
+    )
+}
+
 /// The system refused the thread that keeps idle connections alive.
 pub fn keep_alive_no_thread(reason: impl std::fmt::Display) -> GgsError {
     let reason = reason.to_string();

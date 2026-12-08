@@ -1,8 +1,8 @@
 //! Reads the DuckDB catalogue through the standard information schema.
 
 use gogosql_abstractions::{
-    ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode, MetadataNodeKind,
-    StoredIndex, TableConstraintDefinition, TableDependents, Value,
+    ColumnDefinition, ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
+    MetadataNodeKind, StoredIndex, TableConstraintDefinition, TableDependents, Value,
 };
 use gogosql_data::DriverConnection;
 use gogosql_data::information_schema::{
@@ -121,6 +121,41 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
                 })
             })
             .collect())
+    }
+
+    /// The information schema shows a generated column as an ordinary one, so its expression is
+    /// read from the CREATE TABLE statement `duckdb_tables()` keeps: without it a rebuild would
+    /// write the column back as a plain one holding its last values. DuckDB generates on read
+    /// only (VIRTUAL).
+    fn read_design_columns(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        schema: &str,
+        name: &str,
+    ) -> GgsResult<Vec<ColumnDefinition>> {
+        let mut columns = gogosql_data::information_schema::read_design_columns(
+            self, conn, dialect, schema, name,
+        )?;
+        let Some(created) = read_table_sql(self, conn, dialect, schema, name)? else {
+            return Ok(columns);
+        };
+        let stored = gogosql_sql::ddl_reader::read_stored_table(
+            &created,
+            Some(crate::DuckDbDialect::instance().splitter_options()),
+        );
+        for column in &mut columns {
+            if let Some((expression, is_stored)) = stored
+                .column(&column.name)
+                .and_then(|c| c.generated.clone())
+            {
+                column.computed_expression = Some(expression);
+                column.is_computed_stored = is_stored;
+                // A generated column takes no default; whatever the schema showed is its rule.
+                column.default_expression = None;
+            }
+        }
+        Ok(columns)
     }
 
     /// The tables whose foreign keys reference this one: DuckDB can neither drop such a table
@@ -301,11 +336,13 @@ fn read_stored_indexes(
             let sql = text(r, 2)?;
             let parsed = index_columns(&sql);
             let index = IndexDefinition {
+                included_columns: Vec::new(),
                 owner: Default::default(),
                 original_name: Some(name.clone()),
                 name: name.clone(),
                 is_unique: matches!(r.get(1), Some(Value::Bool(true))),
                 columns: parsed.clone().unwrap_or_default(),
+                ..Default::default()
             };
             let stored = StoredIndex {
                 name,
@@ -341,6 +378,31 @@ pub fn read_view_sql(
                     .unwrap_or_else(|| "main".to_string()),
             ),
             Value::Text(node.name.clone()),
+        ],
+    )?;
+    Ok(rows.first().and_then(|r| text(r, 0)))
+}
+
+/// The statement a table was created with, as `duckdb_tables()` keeps it.
+fn read_table_sql(
+    hooks: &DuckDbCatalogHooks,
+    conn: &mut dyn DriverConnection,
+    dialect: &dyn Dialect,
+    schema: &str,
+    name: &str,
+) -> GgsResult<Option<String>> {
+    let rows = query_rows(
+        hooks,
+        conn,
+        dialect,
+        &format!(
+            "SELECT sql\nFROM duckdb_tables()\nWHERE schema_name = {} AND table_name = {} AND database_name = current_database()",
+            hooks.parameter_name(dialect, 0),
+            hooks.parameter_name(dialect, 1)
+        ),
+        &[
+            Value::Text(schema.to_string()),
+            Value::Text(name.to_string()),
         ],
     )?;
     Ok(rows.first().and_then(|r| text(r, 0)))
@@ -428,6 +490,7 @@ pub fn index_columns(sql: &str) -> Option<Vec<IndexColumn>> {
         columns.push(IndexColumn {
             name,
             is_descending,
+            ..Default::default()
         });
     }
     (!columns.is_empty()).then_some(columns)

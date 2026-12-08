@@ -183,6 +183,11 @@ RULES: List[Tuple[str, List[str]]] = [
 VENDOR_ENGINES: Dict[str, List[str]] = {
     "tiberius": ["mssql"],
     "mysql": ["mysql", "mariadb"],
+    "oracle": ["oracle"],
+    # A local engine and the interface's docking: no server is involved, their own unit and
+    # interface tests cover them.
+    "duckdb": [],
+    "egui_dock": [],
 }
 
 # Files of server-affecting code that no rule maps on purpose, since nothing in them reaches a
@@ -191,6 +196,7 @@ VENDOR_ENGINES: Dict[str, List[str]] = {
 SERVER_NEUTRAL: List[str] = [
     "crates/gogosql-data/src/completion.rs",
     "crates/gogosql-data/src/testing.rs",
+    "crates/gogosql-data/src/messages.rs",
     "crates/gogosql-sql/src/completion.rs",
     "crates/gogosql-sql/src/directives.rs",
     "crates/gogosql-sql/src/formatter.rs",

@@ -60,6 +60,13 @@ class ProviderFiles(unittest.TestCase):
         self.assertEqual(it_areas.ui_tests("mariadb", None), {})
 
 
+class VendoredCrates(unittest.TestCase):
+    def test_every_vendored_crate_is_mapped(self):
+        folders = sorted(d.name for d in (it_areas.ROOT / "crates" / "vendor").iterdir() if d.is_dir())
+        unmapped = [f for f in folders if f not in it_areas.VENDOR_ENGINES]
+        self.assertEqual(unmapped, [], "add these to it_areas.VENDOR_ENGINES")
+
+
 class Rules(unittest.TestCase):
     def test_first_matching_rule_wins(self):
         # schema_compare.rs is matched before the wider gogosql-ui/src/admin/* rule.

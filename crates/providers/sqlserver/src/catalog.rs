@@ -272,11 +272,11 @@ impl SqlServerCatalog {
             };
             // The column's description, kept as the `MS_Description` extended property.
             column.comment = text(row.get(5)).filter(|c| !c.trim().is_empty());
-            let seed = int(row.get(1));
-            column.identity = seed.map(|seed| ColumnIdentity {
+            // Seed and step are read whole: a decimal(38,0) identity's go past 64 bits.
+            column.identity = text(row.get(1)).map(|seed| ColumnIdentity {
                 always: true,
-                seed: Some(seed),
-                increment: int(row.get(2)),
+                seed: identity_number(&seed),
+                increment: text(row.get(2)).and_then(|step| identity_number(&step)),
             });
             let expression = text(row.get(3));
             column.is_computed_stored = flag(row.get(4));
@@ -337,31 +337,27 @@ impl SqlServerCatalog {
         })))
     }
 
-    /// Indexes from SQL Server's own catalogue. The index behind a primary key or a unique
-    /// constraint is left out (it belongs to the constraint and is dropped with it); so are
-    /// indexes with included columns or a filter, so one is not silently recreated without them.
+    /// Indexes from SQL Server's own catalogue, with the columns they include beside the key.
+    /// The index behind a primary key or a unique constraint is left out (it belongs to the
+    /// constraint and is dropped with it); so is a filtered index, so one is not silently
+    /// recreated without its filter.
     fn indexes(
         conn: &mut dyn DriverConnection,
         schema: &str,
         name: &str,
     ) -> GgsResult<Vec<IndexDefinition>> {
         let (_, rows) = conn.query(
-            "SELECT i.name, i.is_unique, c.name, ic.is_descending_key \
+            "SELECT i.name, i.is_unique, c.name, ic.is_descending_key, ic.is_included_column \
              FROM sys.indexes i \
              JOIN sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
              JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
              WHERE i.object_id = OBJECT_ID(QUOTENAME(@p0) + '.' + QUOTENAME(@p1)) \
                AND i.is_primary_key = 0 AND i.is_unique_constraint = 0 AND i.is_hypothetical = 0 \
-               AND i.type IN (1, 2) AND i.has_filter = 0 AND ic.is_included_column = 0 AND i.name IS NOT NULL \
-             ORDER BY i.name, ic.key_ordinal",
+               AND i.type IN (1, 2) AND i.has_filter = 0 AND i.name IS NOT NULL \
+             ORDER BY i.name, ic.is_included_column, ic.key_ordinal, ic.index_column_id",
             &[("@p0".into(), s(schema)), ("@p1".into(), s(name))],
         )?;
-        Ok(group_indexes(rows.iter().map(|r| IndexRow {
-            index: col(r, 0),
-            is_unique: flag(r.get(1)),
-            column: col(r, 2),
-            is_descending: flag(r.get(3)),
-        })))
+        Ok(indexes_from_rows(&rows))
     }
 
     /// CHECK constraints from `sys.check_constraints`, UNIQUE ones from `sys.key_constraints`
@@ -474,6 +470,38 @@ fn declared_type(row: &[Value]) -> DeclaredType {
         numeric_scale: int(row.get(6)),
         datetime_precision: int(row.get(7)),
     }
+}
+
+/// Index rows (name, unique, column, descending, included), ordered by index with its key
+/// columns first, into definitions: the included columns go to `included_columns`.
+pub fn indexes_from_rows(rows: &[Vec<Value>]) -> Vec<IndexDefinition> {
+    let (included, key): (Vec<&Vec<Value>>, Vec<&Vec<Value>>) =
+        rows.iter().partition(|r| flag(r.get(4)));
+    let mut indexes = group_indexes(key.iter().map(|r| IndexRow {
+        index: col(r, 0),
+        is_unique: flag(r.get(1)),
+        column: col(r, 2),
+        is_descending: flag(r.get(3)),
+    }));
+    for row in included {
+        let index = col(row, 0);
+        if let Some(definition) = indexes.iter_mut().find(|i| i.name == index) {
+            definition.included_columns.push(col(row, 2));
+        }
+    }
+    indexes
+}
+
+/// An identity's seed or step as `sys.identity_columns` writes it (`10000000000000000000`, or
+/// with a zero fraction for a decimal identity).
+pub fn identity_number(text: &str) -> Option<i128> {
+    let text = text.trim();
+    let whole = match text.split_once('.') {
+        Some((whole, fraction)) if fraction.bytes().all(|b| b == b'0') => whole,
+        Some(_) => return None,
+        None => text,
+    };
+    whole.parse().ok()
 }
 
 /// The number SQL Server records a referential action as.
@@ -773,6 +801,44 @@ mod tests {
             v(scale),
             v(dt),
         ]
+    }
+
+    #[test]
+    fn identity_seeds_past_64_bits_are_read_whole() {
+        assert_eq!(
+            identity_number("10000000000000000000"),
+            Some(10_000_000_000_000_000_000)
+        );
+        assert_eq!(identity_number(" -5.000 "), Some(-5));
+        assert_eq!(identity_number("1.5"), None);
+    }
+
+    #[test]
+    fn included_columns_are_kept_apart_from_the_key() {
+        let r = |index: &str, column: &str, descending: bool, included: bool| {
+            vec![
+                Value::Text(index.into()),
+                Value::Bool(false),
+                Value::Text(column.into()),
+                Value::Bool(descending),
+                Value::Bool(included),
+            ]
+        };
+        let indexes = indexes_from_rows(&[
+            r("ix_a", "a", false, false),
+            r("ix_a", "b", true, false),
+            r("ix_a", "c", false, true),
+            r("ix_a", "d", false, true),
+            r("ix_b", "b", false, false),
+        ]);
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0].columns.len(), 2);
+        assert!(indexes[0].columns[1].is_descending);
+        assert_eq!(
+            indexes[0].included_columns,
+            vec!["c".to_string(), "d".to_string()]
+        );
+        assert!(indexes[1].included_columns.is_empty());
     }
 
     #[test]
