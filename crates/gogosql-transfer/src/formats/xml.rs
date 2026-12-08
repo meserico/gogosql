@@ -86,6 +86,7 @@ impl DataFormat for XmlDataFormat {
             row,
             names: Vec::new(),
             element_names: Vec::new(),
+            name_attributes: Vec::new(),
             rows_written: 0,
         }))
     }
@@ -218,7 +219,7 @@ impl XmlSource {
         let input = self
             .input
             .take()
-            .ok_or_else(|| invalid_operation("The file was already read."))?;
+            .ok_or_else(|| not_supported("The file was already read."))?;
         let mut names: Vec<String> = Vec::new();
         let mut records = XmlRecords::new(BufReader::with_capacity(1 << 16, input));
         let index = &mut self.index;
@@ -312,6 +313,8 @@ struct XmlSink {
     row: String,
     names: Vec<String>,
     element_names: Vec<String>,
+    /// Each column's ` name="…"` attribute, escaped once, when its element name differs.
+    name_attributes: Vec<Option<String>>,
     rows_written: usize,
 }
 
@@ -319,7 +322,9 @@ impl XmlSink {
     fn break_line(&self, out: &mut String, level: usize) {
         if self.indent {
             out.push_str(XML_NEW_LINE);
-            out.push_str(&"  ".repeat(level));
+            for _ in 0..level {
+                out.push_str("  ");
+            }
         }
     }
 }
@@ -328,6 +333,19 @@ impl DataSink for XmlSink {
     fn start(&mut self, schema: &DataSchema, _cancel: &CancellationToken) -> GgsResult<()> {
         self.names = schema.names();
         self.element_names = self.names.iter().map(|n| to_element_name(n)).collect();
+        self.name_attributes = self
+            .names
+            .iter()
+            .zip(&self.element_names)
+            .map(|(name, element)| {
+                (element != name).then(|| {
+                    let mut attribute = format!(" {ORIGINAL_NAME_ATTRIBUTE}=\"");
+                    xml_escape_attribute(&xml_sanitize(name), &mut attribute);
+                    attribute.push('"');
+                    attribute
+                })
+            })
+            .collect();
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>");
         self.break_line(&mut out, 0);
         out.push('<');
@@ -355,12 +373,8 @@ impl DataSink for XmlSink {
                 self.break_line(&mut out, 2);
                 out.push('<');
                 out.push_str(element);
-                if *element != self.names[i] {
-                    out.push(' ');
-                    out.push_str(ORIGINAL_NAME_ATTRIBUTE);
-                    out.push_str("=\"");
-                    xml_escape_attribute(&xml_sanitize(&self.names[i]), &mut out);
-                    out.push('"');
+                if let Some(attribute) = &self.name_attributes[i] {
+                    out.push_str(attribute);
                 }
                 // A missing value is written as an empty element, which reads back as null.
                 match row.get(i) {

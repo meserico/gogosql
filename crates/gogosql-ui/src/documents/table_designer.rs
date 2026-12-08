@@ -1478,14 +1478,17 @@ impl TableDesignerDocument {
                 if let Some(reason) = &row.read_only_reason {
                     ui.label(RichText::new(tf(reason, &[&row.name])).color(p.muted));
                 }
+                let locked = row.read_only_reason.is_some();
                 ui.horizontal(|ui| {
                     ui.label(t("Designer_IndexName"));
                     changed |= widgets::name_field(
-                        ui.add(egui::TextEdit::singleline(&mut row.name).desired_width(200.0)),
+                        ui.add_enabled(
+                            !locked,
+                            egui::TextEdit::singleline(&mut row.name).desired_width(200.0),
+                        ),
                         t("Designer_IndexName"),
                     )
                     .changed();
-                    let locked = row.read_only_reason.is_some();
                     if row.kind == IndexKind::Plain {
                         changed |= ui
                             .add_enabled(
@@ -1509,7 +1512,6 @@ impl TableDesignerDocument {
                 let mut remove_column = None;
                 let mut moved = None;
                 let count = row.columns.len();
-                let locked = row.read_only_reason.is_some();
                 for (ci, part) in row.columns.iter_mut().enumerate() {
                     ui.horizontal(|ui| {
                         ui.add_enabled_ui(!locked, |ui| {

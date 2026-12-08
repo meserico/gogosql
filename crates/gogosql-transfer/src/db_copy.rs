@@ -104,18 +104,39 @@ pub enum TypeFamily {
 /// The numeric arguments of a type name, kept in their positions. An argument that is not a
 /// number (Oracle's `*` in `NUMBER(*, 0)`, "the largest precision") stands for 38, the widest
 /// precision every engine's exact decimal accepts: dropping it shifted the scale into the
-/// precision slot, so `NUMBER(*, 0)` read as a one-digit number.
+/// precision slot, so `NUMBER(*, 0)` read as a one-digit number. A negative scale (Oracle's
+/// `NUMBER(10, -2)`, rounded to hundreds) holds whole numbers with that many more digits, so it
+/// is read as precision `p + |s|` and scale 0: dropping it made the type look narrower than its
+/// values. A word that is no number at all (`VARCHAR(MAX)`) gives no arguments.
 fn args_of(type_name: &str) -> Vec<u32> {
-    match (type_name.find('('), type_name.rfind(')')) {
-        (Some(a), Some(b)) if b > a => type_name[a + 1..b]
-            .split(',')
-            .filter_map(|p| {
-                let word = p.split_whitespace().next()?;
-                Some(if word == "*" { 38 } else { word.parse().ok()? })
-            })
-            .collect(),
-        _ => Vec::new(),
+    let (Some(a), Some(b)) = (type_name.find('('), type_name.rfind(')')) else {
+        return Vec::new();
+    };
+    if b <= a {
+        return Vec::new();
     }
+    let mut args: Vec<i64> = Vec::new();
+    for part in type_name[a + 1..b].split(',') {
+        let Some(word) = part.split_whitespace().next() else {
+            continue;
+        };
+        match word {
+            "*" => args.push(38),
+            _ => match word.parse::<i64>() {
+                Ok(n) => args.push(n),
+                Err(_) => return Vec::new(),
+            },
+        }
+    }
+    if let [p, s] = args.as_mut_slice()
+        && *s < 0
+    {
+        *p += -*s;
+        *s = 0;
+    }
+    args.into_iter()
+        .map(|n| u32::try_from(n).unwrap_or(0))
+        .collect()
 }
 
 /// The family of a type name read without knowing its engine (generated data, generic sources).
@@ -804,8 +825,6 @@ fn copy_rows(
         200
     };
     let batch = options.batch_size.max(1);
-    let mut written = 0u64;
-
     // One block of rows, in its own transaction on the copy's connection. The token also stops
     // a write that waits on a lock in the target.
     let write_block = |block: &[Vec<Value>]| -> GgsResult<()> {
@@ -891,20 +910,10 @@ fn copy_rows(
         target.run(cancel, |c| c.execute(&identity.on, &[]))?;
     }
     // The source is read on a private connection, a batch at a time, so a large table is never
-    // held in memory whole and the target (possibly the same session) stays free for the writes.
-    // **Producer–consumer**: the writes run on their own thread, one batch in flight. A driver
-    // may call back from inside its own async runtime (SQL Server's does), where another
-    // driver's blocking client (PostgreSQL's) cannot run; the reader also keeps going while the
-    // target writes.
-    let outcome = std::thread::scope(|scope| -> GgsResult<()> {
-        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Vec<Value>>>(1);
-        let writer = scope.spawn(move || -> GgsResult<()> {
-            for rows in receiver {
-                write_block(&rows)?;
-            }
-            Ok(())
-        });
-        let read = (|| -> GgsResult<()> {
+    // held in memory whole and the target (possibly the same session) stays free for the writes
+    // ([`pump_blocks`]).
+    let (written, outcome) = pump_blocks(
+        &mut |send| {
             let mut reader = source.open_private_connection(cancel)?;
             reader.stream_rows(
                 &select,
@@ -917,24 +926,13 @@ fn copy_rows(
                     if rows.is_empty() {
                         return Ok(());
                     }
-                    let count = rows.len() as u64;
-                    // A closed channel means the writer stopped on an error, reported below.
-                    sender
-                        .send(rows)
-                        .map_err(|_| GgsError::from(TransferError::TargetStopped))?;
-                    written += count;
-                    progress(written);
-                    Ok(())
+                    send(rows)
                 },
             )
-        })();
-        drop(sender);
-        let wrote = writer
-            .join()
-            .unwrap_or_else(|_| Err(TransferError::TargetStopped.into()));
-        // The writer's own error explains a read that stopped because of it.
-        wrote.and(read)
-    });
+        },
+        &write_block,
+        progress,
+    );
     if let Some(identity) = &identity
         && let Err(e) = target.run(&CancellationToken::none(), |c| {
             c.execute(&identity.off, &[])
@@ -944,6 +942,53 @@ fn copy_rows(
     }
     outcome?;
     Ok(written)
+}
+
+/// A sender of one block of rows to the writer of [`pump_blocks`].
+type SendBlock<'a> = dyn FnMut(Vec<Vec<Value>>) -> GgsResult<()> + 'a;
+
+/// Moves blocks of rows from `read` to `write_block`, which runs on a thread of its own with one
+/// block in flight. **Producer–consumer**: a driver may call back from inside its own async
+/// runtime (SQL Server's does), where another driver's blocking client (PostgreSQL's) cannot run;
+/// the reader also keeps going while the target writes.
+///
+/// Returns the rows committed (counted by the writer once each block's write ends, so neither
+/// the progress nor the result ever counts rows still waiting) and the outcome: the writer's own
+/// error first, since it explains a read that stopped because of it.
+fn pump_blocks(
+    read: &mut dyn FnMut(&mut SendBlock<'_>) -> GgsResult<()>,
+    write_block: &(dyn Fn(&[Vec<Value>]) -> GgsResult<()> + Sync),
+    progress: &mut dyn FnMut(u64),
+) -> (u64, GgsResult<()>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let committed = AtomicU64::new(0);
+    let outcome = std::thread::scope(|scope| -> GgsResult<()> {
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<Vec<Value>>>(1);
+        let committed = &committed;
+        let writer = scope.spawn(move || -> GgsResult<()> {
+            for rows in receiver {
+                write_block(&rows)?;
+                committed.fetch_add(rows.len() as u64, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        let read = read(&mut |rows| {
+            // A closed channel means the writer stopped on an error, reported below.
+            sender
+                .send(rows)
+                .map_err(|_| GgsError::from(TransferError::TargetStopped))?;
+            progress(committed.load(Ordering::Relaxed));
+            Ok(())
+        });
+        drop(sender);
+        let wrote = writer
+            .join()
+            .unwrap_or_else(|_| Err(TransferError::TargetStopped.into()));
+        wrote.and(read)
+    });
+    let written = committed.into_inner();
+    progress(written);
+    (written, outcome)
 }
 
 fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
@@ -956,6 +1001,58 @@ fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copy_progress_counts_only_the_rows_committed() {
+        let block = |n: usize| vec![vec![Value::Null]; n];
+        // The second block fails in the target: its rows and the third's never count.
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let write = |_: &[Vec<Value>]| -> GgsResult<()> {
+            match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                1 => Err(GgsError::Other("refused".into())),
+                _ => Ok(()),
+            }
+        };
+        let mut seen = Vec::new();
+        let (written, outcome) = pump_blocks(
+            &mut |send| {
+                for n in [3, 4, 5] {
+                    send(block(n))?;
+                }
+                Ok(())
+            },
+            &write,
+            &mut |n| seen.push(n),
+        );
+        assert!(matches!(outcome, Err(GgsError::Other(_))));
+        assert_eq!(written, 3);
+        assert!(seen.iter().all(|&n| n <= 3), "{seen:?}");
+        assert_eq!(seen.last(), Some(&3));
+
+        let mut seen = Vec::new();
+        let (written, outcome) = pump_blocks(
+            &mut |send| send(block(2)).and_then(|()| send(block(2))),
+            &|_| Ok(()),
+            &mut |n| seen.push(n),
+        );
+        assert!(outcome.is_ok());
+        assert_eq!(written, 4);
+        assert_eq!(seen.last(), Some(&4));
+    }
+
+    #[test]
+    fn a_negative_scale_widens_the_whole_number() {
+        // NUMBER(10, -2) holds twelve-digit whole numbers: wider than INT.
+        assert_eq!(
+            family_of_engine("NUMBER(10, -2)", Engine::Oracle),
+            TypeFamily::BigInt
+        );
+        assert_eq!(
+            family_of_engine("NUMBER(30,-5)", Engine::Oracle),
+            TypeFamily::Decimal(35, 0)
+        );
+        assert_eq!(args_of("varchar(max)"), Vec::<u32>::new());
+    }
 
     #[test]
     fn oracle_star_precision_keeps_its_scale() {

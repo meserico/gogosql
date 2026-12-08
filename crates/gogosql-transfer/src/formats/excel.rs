@@ -376,7 +376,7 @@ impl ExcelSink {
 
     fn add_rows(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
         if !self.started {
-            return Err(invalid_operation(
+            return Err(not_supported(
                 "Rows were written before the table they belong to was started.",
             ));
         }
@@ -470,7 +470,7 @@ impl ExcelSink {
         let mut output = self
             .output
             .take()
-            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+            .ok_or_else(|| not_supported("The file was already completed."))?;
         file.seek(SeekFrom::Start(0)).map_err(io_error)?;
         std::io::copy(&mut file, &mut output).map_err(io_error)?;
         output.flush().map_err(io_error)

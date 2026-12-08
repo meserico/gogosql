@@ -123,6 +123,85 @@ impl<T> Drop for CellJob<T> {
     }
 }
 
+/// The one owner of a background [`CellJob`] and of what it was started for: the job lives only
+/// while the view that shows it asks for it, for the same key.
+///
+/// [`JobSlot::poll`] with a key that no longer matches (the view, the columns, the find text or
+/// options changed) drops the job, and so cancels it. A job that nobody polled during a frame
+/// (its find bar, panel or menu closed) is dropped by [`JobSlot::sweep`], which the grid calls
+/// once at the end of every frame.
+pub struct JobSlot<K, T> {
+    running: std::cell::RefCell<Option<(K, CellJob<T>)>>,
+    /// Whether the job was started or polled since the last sweep.
+    wanted: std::cell::Cell<bool>,
+}
+
+impl<K, T> Default for JobSlot<K, T> {
+    fn default() -> Self {
+        Self {
+            running: std::cell::RefCell::new(None),
+            wanted: std::cell::Cell::new(false),
+        }
+    }
+}
+
+/// What [`JobSlot::poll`] found.
+pub enum JobPoll<T> {
+    /// No job runs for this key (none was started, or the one running was for another key and
+    /// is now cancelled).
+    Idle,
+    /// The job for this key is still working.
+    Running,
+    /// The job for this key finished; the slot is empty again.
+    Done(T),
+}
+
+impl<K, T: Send + 'static> JobSlot<K, T> {
+    /// Starts `job` for `key`, cancelling the one running.
+    pub fn start(&self, key: K, job: CellJob<T>) {
+        *self.running.borrow_mut() = Some((key, job));
+        self.wanted.set(true);
+    }
+
+    /// The job's state for what the caller needs now, `same` telling whether the running job's
+    /// key still stands for it. A job whose key no longer matches is cancelled.
+    pub fn poll(&self, same: impl FnOnce(&K) -> bool) -> JobPoll<T> {
+        let mut running = self.running.borrow_mut();
+        let Some((key, job)) = running.as_ref() else {
+            return JobPoll::Idle;
+        };
+        if !same(key) {
+            *running = None;
+            return JobPoll::Idle;
+        }
+        self.wanted.set(true);
+        match job.poll() {
+            Some(out) => {
+                *running = None;
+                JobPoll::Done(out)
+            }
+            None => JobPoll::Running,
+        }
+    }
+
+    /// Whether a job is running.
+    pub fn is_running(&self) -> bool {
+        self.running.borrow().is_some()
+    }
+
+    /// Cancels the running job.
+    pub fn cancel(&self) {
+        *self.running.borrow_mut() = None;
+    }
+
+    /// End of frame: a job nobody started or polled since the last sweep is cancelled.
+    pub fn sweep(&self) {
+        if !self.wanted.replace(false) {
+            self.cancel();
+        }
+    }
+}
+
 /// Aggregates of a large selection being computed.
 pub type RunningAggregates = CellJob<Aggregates>;
 

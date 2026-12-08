@@ -112,6 +112,8 @@ enum Storage {
     Decimal {
         scale: usize,
     },
+    /// A calendar date: days since 1970-01-01 (Parquet's DATE), so a date reads back as a date.
+    Date,
     /// `utc` marks instants (a zoned source column), written as adjusted to UTC.
     Timestamp {
         utc: bool,
@@ -129,7 +131,8 @@ fn storage_for(kind: ValueKind, decimal_scale: usize) -> Storage {
         ValueKind::Decimal => Storage::Decimal {
             scale: decimal_scale,
         },
-        ValueKind::Date | ValueKind::DateTime => Storage::Timestamp { utc: false },
+        ValueKind::Date => Storage::Date,
+        ValueKind::DateTime => Storage::Timestamp { utc: false },
         ValueKind::DateTimeTz => Storage::Timestamp { utc: true },
         ValueKind::Bytes => Storage::Binary,
         ValueKind::Text | ValueKind::Time | ValueKind::Uuid | ValueKind::Interval => Storage::Text,
@@ -231,6 +234,20 @@ fn to_timestamp(value: &Value) -> Option<NaiveDateTime> {
     }
 }
 
+/// The days since 1970-01-01 of a date, or of a text spelling one.
+fn to_date32(value: &Value) -> Option<i32> {
+    let date = match value {
+        Value::Date(d) => *d,
+        Value::Text(t) => NaiveDate::parse_from_str(t.trim(), "%Y-%m-%d").ok()?,
+        _ => return None,
+    };
+    i32::try_from(
+        date.signed_duration_since(NaiveDate::from_ymd_opt(1970, 1, 1)?)
+            .num_days(),
+    )
+    .ok()
+}
+
 fn accepts(storage: Storage, value: &Value) -> bool {
     match storage {
         // Only values the type holds exactly: 2 is not a boolean, and 1.5 is not an integer,
@@ -248,6 +265,7 @@ fn accepts(storage: Storage, value: &Value) -> bool {
         Storage::Double => to_f64(value).is_some(),
         Storage::Decimal { scale } => to_unscaled(value, scale).is_some(),
         Storage::Timestamp { .. } => to_timestamp(value).is_some(),
+        Storage::Date => to_date32(value).is_some(),
         Storage::Binary => matches!(value, Value::Bytes(_)),
         Storage::Text => true,
     }
@@ -274,6 +292,9 @@ fn schema_field(name: &str, storage: Storage) -> parquet::errors::Result<Type> {
                 is_adjusted_to_u_t_c: utc,
                 unit: TimeUnit::MICROS(Default::default()),
             })),
+        Storage::Date => Type::primitive_type_builder(name, PhysicalType::INT32)
+            .with_logical_type(Some(LogicalType::Date))
+            .with_converted_type(ConvertedType::DATE),
         Storage::Binary => Type::primitive_type_builder(name, PhysicalType::BYTE_ARRAY),
         Storage::Text => Type::primitive_type_builder(name, PhysicalType::BYTE_ARRAY)
             .with_logical_type(Some(LogicalType::String))
@@ -430,6 +451,11 @@ fn write_row_group<W: Write + Send>(
                 w.write_batch(&data, Some(&defs), None)
                     .map_err(parquet_error)?;
             }
+            (ColumnWriter::Int32ColumnWriter(w), Storage::Date) => {
+                let data: Vec<i32> = exact(&values, name, to_date32)?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
+            }
             (ColumnWriter::DoubleColumnWriter(w), Storage::Double) => {
                 let data: Vec<f64> = exact(&values, name, to_f64)?;
                 w.write_batch(&data, Some(&defs), None)
@@ -460,9 +486,7 @@ fn write_row_group<W: Write + Send>(
                     .map_err(parquet_error)?;
             }
             _ => {
-                return Err(invalid_operation(
-                    "The column plan does not match its writer.",
-                ));
+                return Err(not_supported("The column plan does not match its writer."));
             }
         }
         column.close().map_err(parquet_error)?;
@@ -530,7 +554,7 @@ impl DataSink for ParquetSink {
         let mut output = self
             .output
             .take()
-            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+            .ok_or_else(|| not_supported("The file was already completed."))?;
         self.write_file(&plan, &mut output, cancel)?;
         self.spool = None;
         output.flush().map_err(io_error)
@@ -709,7 +733,11 @@ fn decimal_text(bytes: &[u8], scale: i32) -> Option<String> {
 
 fn scaled_text(value: i128, scale: i32) -> String {
     let negative = value < 0;
-    let digits = value.unsigned_abs().to_string();
+    let mut digits = value.unsigned_abs().to_string();
+    // A negative scale counts tens: 123 at scale -2 is 12300.
+    if scale < 0 && value != 0 {
+        digits.extend(std::iter::repeat_n('0', scale.unsigned_abs() as usize));
+    }
     let scale = scale.max(0) as usize;
     let text = if scale == 0 {
         digits
@@ -973,7 +1001,7 @@ impl ParquetSource {
         let input = self
             .input
             .take()
-            .ok_or_else(|| invalid_operation("The file was already read."))?;
+            .ok_or_else(|| not_supported("The file was already read."))?;
         let chunks = SeekableChunks::new(input).map_err(io_error)?;
         let reader = SerializedFileReader::new(chunks).map_err(parquet_error)?;
         let descriptor = reader.metadata().file_metadata().schema_descr_ptr();
@@ -1147,6 +1175,10 @@ mod tests {
         assert_eq!(to_unscaled(&Value::Text("abc".into()), 2), None);
         assert_eq!(scaled_text(1250, 2), "12.50");
         assert_eq!(scaled_text(-5, 2), "-0.05");
+        // A negative scale counts tens.
+        assert_eq!(scaled_text(123, -2), "12300");
+        assert_eq!(scaled_text(-7, -1), "-70");
+        assert_eq!(scaled_text(0, -3), "0");
         assert_eq!(
             decimal_text(&(-325i128).to_be_bytes(), 2).as_deref(),
             Some("-3.25")

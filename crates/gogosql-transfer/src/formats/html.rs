@@ -3,7 +3,7 @@
 
 use crate::colors::ExportColors;
 use crate::format::*;
-use crate::text::{NEW_LINE, format_value};
+use crate::text::{NEW_LINE, NULL_DISPLAY, format_value};
 use gogosql_abstractions::{
     CancellationToken, DataRow, DataSchema, FormatId, FormatOptions, GgsResult, Value,
 };
@@ -116,17 +116,22 @@ impl DataSink for HtmlSink {
             let mut line = String::from("<tr>");
             for i in 0..self.columns {
                 match row.get(i) {
-                    None | Some(Value::Null) => line.push_str("<td class=\"null\">NULL</td>"),
+                    None | Some(Value::Null) => {
+                        line.push_str("<td class=\"null\">");
+                        line.push_str(NULL_DISPLAY);
+                        line.push_str("</td>");
+                    }
                     Some(v) => {
                         let class = if self.numeric.get(i).copied().unwrap_or(false) {
                             " class=\"n\""
                         } else {
                             ""
                         };
-                        line.push_str(&format!(
-                            "<td{class}>{}</td>",
-                            escape_html(&format_value(v))
-                        ));
+                        line.push_str("<td");
+                        line.push_str(class);
+                        line.push('>');
+                        line.push_str(&escape_html(&format_value(v)));
+                        line.push_str("</td>");
                     }
                 }
             }

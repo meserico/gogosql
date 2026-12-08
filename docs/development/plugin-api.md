@@ -59,7 +59,9 @@ format. The plugin receives them as a JSON object keyed by id, booleans as JSON 
 others as strings: in the streaming header, or from `export_settings()`.
 
 `id`, command ids and format ids use `A-Z a-z 0-9 . - _` (max 64). Commands require the `commands`
-permission, export formats the `export` permission. Unknown permissions are rejected.
+permission, export formats the `export` permission. Unknown permissions are rejected. Every command and
+export format needs a non-blank `title`, and every export format a non-empty `extension` of
+letters and digits (without the dot): it names the exported file.
 
 | Permission     | Grants                                                                     |
 |----------------|----------------------------------------------------------------------------|
@@ -209,3 +211,19 @@ installed).
 
 Any language that compiles to a plain WebAssembly module (no WASI imports) works: AssemblyScript,
 Zig, C with `--target=wasm32 -nostdlib`, hand-written WAT.
+
+## Errors
+
+Every plugin failure the user sees carries a code and a localized message, from one type,
+`PluginError` (`crates/gogosql-plugins/src/errors.rs`):
+
+| Codes | What failed |
+|---|---|
+| `GGS-PLG-0001`–`0011` | the manifest: JSON, missing manifest, ids, reserved id, name, permissions, titles, repeated ids, extension, settings, an id another module already uses |
+| `GGS-PLG-0020`–`0022` | the module: not valid WebAssembly, a forbidden import, a missing export |
+| `GGS-PLG-0030`–`0041` | a run: stopped, time limit, fuel, output limit, too many queries, a failure status (with the last log line), a trap, no grid, no `grid.read`, export size limit, an invalid or too large dialog |
+| `GGS-PLG-0050` | a plugin file that could not be read or written |
+| `GGS-PLG-0051` | the plugin settings (enabled plugins, consents) could not be saved |
+
+A dialog the plugin describes badly is not a run failure: `ui_show` answers `{"error": "..."}` and
+the plugin goes on.

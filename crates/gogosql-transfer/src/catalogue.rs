@@ -49,12 +49,13 @@ pub fn export_catalogue(
         MetadataNodeKind::View | MetadataNodeKind::MaterializedView => 1,
         _ => 2,
     };
-    found.sort_by(|a, b| {
-        let schema = |n: &MetadataNode| n.schema_name.clone().unwrap_or_default().to_lowercase();
-        schema(a)
-            .cmp(&schema(b))
-            .then(rank(a.kind).cmp(&rank(b.kind)))
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    // Each key is built once per object, not once per comparison.
+    found.sort_by_cached_key(|n| {
+        (
+            n.schema_name.as_deref().unwrap_or_default().to_lowercase(),
+            rank(n.kind),
+            n.name.to_lowercase(),
+        )
     });
     Ok(found)
 }

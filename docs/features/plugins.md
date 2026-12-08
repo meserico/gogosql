@@ -30,7 +30,7 @@ see [the plugin API](../development/plugin-api.md).
     (the manager shows a spinner until then); an install's swap of files and a removal run in
     the background too. Choices (enabled, consents, refusals, the export limit) are saved on the
     background writer; a save that fails is reported as "The plugin choices could not be saved."
-    (`GGS-PLG-0001`) with the system's message, so a refusal is never silently forgotten. An
+    (`GGS-PLG-0051`) with the system's message, so a refusal is never silently forgotten. An
     answer given while an install holds the store is reported with "The plugin store is busy
     (loading or installing); try again in a moment."
 

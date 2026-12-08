@@ -8,6 +8,10 @@ use std::collections::HashSet;
 /// The platform's own line break, so the files read naturally on each system.
 pub const NEW_LINE: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 
+/// How a missing value is shown by the formats written for people to read (the HTML and
+/// Markdown tables), so it never looks like an empty text.
+pub const NULL_DISPLAY: &str = "NULL";
+
 /// Formats a value for a text file. One spelling whatever the machine (a dot as the decimal
 /// separator, no digit grouping) is deliberate: a file whose numbers and dates depend on the
 /// machine that produced it cannot be read back reliably anywhere else. Timestamps are written as

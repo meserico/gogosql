@@ -1271,6 +1271,7 @@ impl ResultGrid {
             }
             super::grid_tools::GridMode::Chart => self.show_chart_view(ui, state, &mut events),
         }
+        self.sweep_jobs();
         events
     }
 

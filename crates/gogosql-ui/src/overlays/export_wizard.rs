@@ -1647,7 +1647,11 @@ fn many_summary(result: &ExportBatchResult) -> Notification {
             )
         })
         .map(|i| match &i.error {
-            Some(e) => format!("{} ({e})", i.source.display_name()),
+            Some(e) => format!(
+                "{} ({})",
+                i.source.display_name(),
+                crate::workbench::query::failure_text(e)
+            ),
             None => i.source.display_name().to_string(),
         })
         .collect();
@@ -1698,7 +1702,14 @@ fn script_summary(result: &ExportScriptResult) -> Notification {
             .items
             .iter()
             .filter(|i| i.outcome != ExportItemOutcome::Exported)
-            .map(|i| format!("{} ({})", i.node.name, i.error.clone().unwrap_or_default()))
+            .map(|i| match &i.error {
+                Some(e) => format!(
+                    "{} ({})",
+                    i.node.name,
+                    crate::workbench::query::failure_text(e)
+                ),
+                None => i.node.name.clone(),
+            })
             .collect();
         Notification::new(
             "Transfer_ExportManyIssuesTitle",

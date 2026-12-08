@@ -887,3 +887,121 @@ fn an_import_leaves_out_the_columns_the_engine_computes() {
         .unwrap();
     assert_eq!(schema.names(), vec!["a", "b"]);
 }
+
+#[test]
+fn an_object_failing_half_way_leaves_no_entry_and_the_archive_reads() {
+    let db = setup();
+    let path = Temp::file(".zip");
+    // The third row overflows at run time, after rows were already streamed into the entry.
+    let failing = ExportSource::Query {
+        sql: "SELECT id, CASE WHEN id = 3 THEN abs(-9223372036854775807 - 1) ELSE id END AS v \
+              FROM people ORDER BY id"
+            .into(),
+        display_name: "broken".into(),
+    };
+    let mut request = batch(
+        ExportLayout::FilePerObjectInZip,
+        &path.0,
+        csv(),
+        vec![table("people"), failing, table("pets")],
+    );
+    request.batch_size = 1;
+    request.error_policy = ExportErrorPolicy::Continue;
+    let result = service()
+        .export_many(&db, &request, &NullTaskContext, &c())
+        .unwrap();
+    let outcomes: Vec<_> = result.items.iter().map(|i| i.outcome).collect();
+    assert_eq!(
+        outcomes,
+        [
+            ExportItemOutcome::Exported,
+            ExportItemOutcome::Failed,
+            ExportItemOutcome::Exported
+        ]
+    );
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path.0).unwrap()).unwrap();
+    let mut names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    names.sort();
+    assert_eq!(names, ["people.csv", "pets.csv"]);
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut archive.by_name("pets.csv").unwrap(), &mut text).unwrap();
+    assert!(text.contains("Rex") && text.contains("Tom"));
+}
+
+#[test]
+fn script_data_leaves_out_computed_columns_of_a_table_known_by_its_text() {
+    let db = setup();
+    db.execute(
+        "CREATE TABLE sums (a INTEGER, b INTEGER, total INTEGER GENERATED ALWAYS AS (a + b));
+         INSERT INTO sums (a, b) VALUES (2, 3);",
+    );
+    let path = Temp::file(".sql");
+    let mut request =
+        ExportScriptRequest::new(vec![node("sums", MetadataNodeKind::Table)], &path.0);
+    request.include_data = true;
+    let result = service()
+        .export_script(&db, &request, &NullTaskContext, &c())
+        .unwrap();
+    assert_eq!(result.row_count(), 1);
+    let script = std::fs::read_to_string(&path.0).unwrap();
+    let copy = TestDatabase::new();
+    copy.execute(&script);
+    assert_eq!(
+        scalar(&copy, "SELECT total FROM sums").as_deref(),
+        Some("5")
+    );
+}
+
+#[test]
+fn a_table_whose_rows_cannot_be_read_is_recorded_and_the_script_goes_on() {
+    let db = setup();
+    // Its definition reads (by name), its rows do not (the qualified name points nowhere).
+    let mut broken = node("people", MetadataNodeKind::Table);
+    broken.qualified_name = Some("\"no_such_table\"".into());
+    let path = Temp::file(".sql");
+    let mut request =
+        ExportScriptRequest::new(vec![broken, node("pets", MetadataNodeKind::Table)], &path.0);
+    request.include_data = true;
+    let result = service()
+        .export_script(&db, &request, &NullTaskContext, &c())
+        .unwrap();
+    assert_eq!(result.items[0].outcome, ExportItemOutcome::Failed);
+    assert!(result.items[0].error.is_some());
+    assert_eq!(result.items[1].outcome, ExportItemOutcome::Exported);
+    assert_eq!(result.items[1].row_count, 2);
+    let script = std::fs::read_to_string(&path.0).unwrap();
+    assert!(script.contains("-- No data for people"));
+    let copy = TestDatabase::new();
+    copy.execute(&script);
+    assert_eq!(
+        scalar(&copy, "SELECT count(*) FROM pets").as_deref(),
+        Some("2")
+    );
+    assert_eq!(
+        scalar(&copy, "SELECT count(*) FROM people").as_deref(),
+        Some("0")
+    );
+}
+
+#[test]
+fn an_object_of_a_kind_never_scripted_carries_a_coded_reason() {
+    let db = setup();
+    let path = Temp::file(".sql");
+    let request = ExportScriptRequest::new(
+        vec![
+            node("people", MetadataNodeKind::Table),
+            node("people_seq", MetadataNodeKind::Sequence),
+        ],
+        &path.0,
+    );
+    let result = service()
+        .export_script(&db, &request, &NullTaskContext, &c())
+        .unwrap();
+    match result.items[1].error.as_ref() {
+        Some(GgsError::Detailed(d)) => {
+            assert_eq!(d.code.as_deref(), Some("GGS-TRF-0037"));
+            assert_eq!(d.message_key, "Error_ScriptKindNotScripted");
+        }
+        other => panic!("{other:?}"),
+    }
+}

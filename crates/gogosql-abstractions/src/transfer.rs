@@ -266,13 +266,14 @@ pub struct ColumnMapping {
     pub source_index: usize,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExportItemResult {
     pub source: ExportSource,
     pub outcome: ExportItemOutcome,
     pub row_count: u64,
     pub file_name: Option<String>,
-    pub error: Option<String>,
+    /// Why the object was not exported: coded and localized.
+    pub error: Option<crate::GgsError>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

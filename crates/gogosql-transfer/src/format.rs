@@ -258,13 +258,9 @@ pub trait DataFormat: Send + Sync {
     }
 }
 
-/// The error a format raises for something it does not do.
+/// The error a format raises for something it does not do, or cannot do in its state or with
+/// the input it was given: the one generic transfer failure (`GGS-TRF-0100`).
 pub fn not_supported(message: impl Into<String>) -> GgsError {
-    crate::errors::TransferError::Failed(message.into()).into()
-}
-
-/// The error raised for an operation in the wrong state or with unusable input.
-pub fn invalid_operation(message: impl Into<String>) -> GgsError {
     crate::errors::TransferError::Failed(message.into()).into()
 }
 

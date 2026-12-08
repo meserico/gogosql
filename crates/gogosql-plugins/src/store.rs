@@ -1,6 +1,7 @@
 //! Installed plugins on disk: `<dir>/<id>.wasm` and `<dir>/plugins.json` with the state the
 //! user chose (enabled, and the connections the plugin may query).
 
+use crate::errors::PluginError;
 use crate::manifest::{MANIFEST_SECTION, Manifest, custom_section};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -109,7 +110,7 @@ pub struct PluginStore {
     dir: PathBuf,
     pub plugins: Vec<Installed>,
     /// Plugins that failed to load, with the reason.
-    pub broken: Vec<(String, String)>,
+    pub broken: Vec<(String, PluginError)>,
     /// Stored states no loaded module claimed (a module that failed to load, or whose files are
     /// briefly missing): written back unchanged by [`Self::snapshot`], so saving another
     /// plugin's state never drops their consents and limits. Removing or reinstalling the
@@ -138,7 +139,7 @@ pub fn fingerprint(wasm: &[u8], manifest: &Manifest) -> String {
 
 /// The manifest of a module: its custom section, else a `.json` file beside it
 /// (`plugin.wasm` + `plugin.json`).
-pub fn read_manifest(wasm: &[u8], path: Option<&Path>) -> Result<Manifest, String> {
+pub fn read_manifest(wasm: &[u8], path: Option<&Path>) -> Result<Manifest, PluginError> {
     if let Some(bytes) = custom_section(wasm, MANIFEST_SECTION) {
         return Manifest::parse(&String::from_utf8_lossy(bytes));
     }
@@ -147,9 +148,7 @@ pub fn read_manifest(wasm: &[u8], path: Option<&Path>) -> Result<Manifest, Strin
     {
         return Manifest::parse(&text);
     }
-    Err(format!(
-        "no manifest: neither a '{MANIFEST_SECTION}' custom section nor a .json file beside the module"
-    ))
+    Err(PluginError::ManifestMissing)
 }
 
 impl PluginStore {
@@ -190,7 +189,7 @@ impl PluginStore {
         paths.sort();
         for path in paths {
             let loaded = std::fs::read(&path)
-                .map_err(|e| e.to_string())
+                .map_err(PluginError::from)
                 .and_then(|wasm| {
                     read_manifest(&wasm, Some(&path)).map(|m| {
                         let hash = fingerprint(&wasm, &m);
@@ -218,10 +217,10 @@ impl PluginStore {
                             .unwrap_or_default()
                             .to_string_lossy()
                             .into(),
-                        format!(
-                            "the id '{}' is already used by {first}; this module is not loaded",
-                            manifest.id
-                        ),
+                        PluginError::IdTaken {
+                            id: manifest.id.clone(),
+                            kept: first,
+                        },
                     ));
                 }
                 Ok((manifest, hash)) => {
@@ -273,7 +272,7 @@ impl PluginStore {
     /// Installs (or replaces) a module, validated first; it starts disabled so the user reviews
     /// its permissions before it runs. A different build of an installed plugin is a new
     /// plugin: its consents are asked again.
-    pub fn install(&mut self, source: &Path) -> Result<Manifest, String> {
+    pub fn install(&mut self, source: &Path) -> Result<Manifest, PluginError> {
         let prepared = Self::prepare_install(&self.dir, source)?;
         self.register(prepared)
     }
@@ -281,21 +280,21 @@ impl PluginStore {
     /// The file work of an install (read, validate, copy beside its manifest under staged
     /// names), done without the store so it can run off the interface thread;
     /// [`Self::register`] swaps the copies in.
-    pub fn prepare_install(dir: &Path, source: &Path) -> Result<PreparedInstall, String> {
-        let wasm = std::fs::read(source).map_err(|e| e.to_string())?;
+    pub fn prepare_install(dir: &Path, source: &Path) -> Result<PreparedInstall, PluginError> {
+        let wasm = std::fs::read(source).map_err(PluginError::from)?;
         let manifest = read_manifest(&wasm, Some(source))?;
         crate::host::validate(&wasm, &manifest)?;
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(dir).map_err(PluginError::from)?;
         let target = dir.join(format!("{}.wasm", manifest.id));
         let staged_module = dir.join(format!("{}.wasm.{STAGED_EXTENSION}", manifest.id));
         let staged_manifest = dir.join(format!("{}.json.{STAGED_EXTENSION}", manifest.id));
         // The manifest is written beside the copy too, so a sidecar manifest survives.
-        gogosql_persistence::write_atomic(&staged_module, &wasm).map_err(|e| e.to_string())?;
+        gogosql_persistence::write_atomic(&staged_module, &wasm).map_err(PluginError::from)?;
         gogosql_persistence::write_atomic(
             &staged_manifest,
             &serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(PluginError::from)?;
         let hash = fingerprint(&wasm, &manifest);
         Ok(PreparedInstall {
             manifest,
@@ -311,7 +310,7 @@ impl PluginStore {
     /// moment the app stops at, the next start finds either the old build with its state or a
     /// build whose fingerprint does not match the saved one, which loads disabled without
     /// consents.
-    pub fn register(&mut self, prepared: PreparedInstall) -> Result<Manifest, String> {
+    pub fn register(&mut self, prepared: PreparedInstall) -> Result<Manifest, PluginError> {
         let PreparedInstall {
             manifest,
             target,
@@ -327,7 +326,7 @@ impl PluginStore {
         // Disabled first, and saved, while the old files are still in place.
         if let Some(old) = self.get_mut(&manifest.id) {
             old.state.enabled = false;
-            self.save().map_err(|e| e.to_string())?;
+            self.save().map_err(PluginError::from)?;
         }
         let mut state =
             PluginState::for_module(previous.as_ref().map(|p| &p.state), &manifest.id, &hash);
@@ -341,10 +340,10 @@ impl PluginStore {
             state,
             path: target.clone(),
         });
-        self.save().map_err(|e| e.to_string())?;
+        self.save().map_err(PluginError::from)?;
         std::fs::rename(&staged_manifest, target.with_extension("json"))
-            .map_err(|e| e.to_string())?;
-        std::fs::rename(&staged_module, &target).map_err(|e| e.to_string())?;
+            .map_err(PluginError::from)?;
+        std::fs::rename(&staged_module, &target).map_err(PluginError::from)?;
         // A previous copy of the same plugin under another file name (dropped in by hand) would
         // otherwise be loaded first at the next start and the new one listed as broken.
         if let Some(old) = previous
@@ -356,14 +355,14 @@ impl PluginStore {
         Ok(manifest)
     }
 
-    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+    pub fn remove(&mut self, id: &str) -> Result<(), PluginError> {
         if let Some(p) = self.plugins.iter().find(|p| p.manifest.id == id) {
             let _ = std::fs::remove_file(&p.path);
             let _ = std::fs::remove_file(p.path.with_extension("json"));
         }
         self.plugins.retain(|p| p.manifest.id != id);
         self.orphans.retain(|s| s.id != id);
-        self.save().map_err(|e| e.to_string())
+        self.save().map_err(PluginError::from)
     }
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
@@ -518,11 +517,9 @@ mod tests {
         let wasm = src.path().join("bare.wasm");
         std::fs::write(&wasm, wat::parse_str(MODULE).unwrap()).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        assert!(
-            PluginStore::open(dir.path())
-                .install(&wasm)
-                .unwrap_err()
-                .contains("no manifest")
+        assert_eq!(
+            PluginStore::open(dir.path()).install(&wasm).unwrap_err(),
+            crate::PluginError::ManifestMissing
         );
     }
 
@@ -544,7 +541,7 @@ mod tests {
         assert_eq!(store.broken.len(), 1);
         assert_eq!(store.broken[0].0, "b.wasm");
         assert!(
-            store.broken[0].1.contains("demo.twin"),
+            store.broken[0].1.to_string().contains("demo.twin"),
             "{:?}",
             store.broken
         );

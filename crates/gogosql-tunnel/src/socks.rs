@@ -38,6 +38,10 @@ pub async fn connect(proxy: &ProxyOptions, host: &str, port: u16) -> Result<TcpS
             s.read_exact(&mut r)
                 .await
                 .map_err(|e| err(&e.to_string()))?;
+            // RFC 1929: the sub-negotiation answers with its version, 1.
+            if r[0] != 1 {
+                return Err(err("bad reply"));
+            }
             if r[1] != 0 {
                 return Err(err("authentication refused"));
             }
@@ -50,6 +54,9 @@ pub async fn connect(proxy: &ProxyOptions, host: &str, port: u16) -> Result<TcpS
     s.read_exact(&mut head)
         .await
         .map_err(|e| err(&e.to_string()))?;
+    if head[0] != 5 {
+        return Err(err("bad reply"));
+    }
     if head[1] != 0 {
         return Err(err(&format!(
             "the proxy refused {host}:{port} (code {})",
@@ -102,7 +109,39 @@ fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::connect_request;
+    use super::{connect, connect_request};
+    use gogosql_abstractions::connection_options::ProxyOptions;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A peer answering the greeting correctly and the CONNECT with `reply`.
+    async fn refused_with(reply: [u8; 4]) -> Result<(), String> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            s.read_exact(&mut greeting).await.unwrap();
+            s.write_all(&[5, 0]).await.unwrap();
+            let mut request = [0u8; 10];
+            s.read_exact(&mut request).await.unwrap();
+            s.write_all(&reply).await.unwrap();
+            s.write_all(&[0; 6]).await.unwrap();
+        });
+        let proxy = ProxyOptions {
+            host: "127.0.0.1".into(),
+            port,
+            user: String::new(),
+            password: String::new(),
+        };
+        connect(&proxy, "10.0.0.5", 1).await.map(|_| ())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reply_of_another_protocol_version_is_refused() {
+        let err = refused_with([4, 0, 0, 1]).await.unwrap_err();
+        assert!(err.contains("bad reply"), "{err}");
+        assert!(refused_with([5, 0, 0, 1]).await.is_ok());
+    }
 
     #[test]
     fn ip_literals_are_sent_as_addresses() {

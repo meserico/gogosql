@@ -62,6 +62,7 @@ impl DataFormat for JsonDataFormat {
             schema: None,
             index: HashMap::new(),
             row_limit: context.row_limit,
+            records_read: 0,
         }))
     }
     fn create_sink(
@@ -571,6 +572,17 @@ struct JsonSource {
     /// A preview reads only this many rows, so only they are scanned for column names: the
     /// whole of a multi-gigabyte file is not read to show twenty rows.
     row_limit: Option<usize>,
+    /// Records handed out so far, to name one in an error.
+    records_read: u64,
+}
+
+/// The members of a record: every record is an object of named values. An array or a lone value
+/// has no names to map onto columns, and reading it as an empty row would lose it silently.
+fn members_of(record: Json, number: u64) -> GgsResult<Vec<(String, Json)>> {
+    match record {
+        Json::Object(members) => Ok(members),
+        _ => Err(TransferError::JsonRecordNotObject(number).into()),
+    }
 }
 
 impl JsonSource {
@@ -583,7 +595,7 @@ impl JsonSource {
         let input = self
             .input
             .take()
-            .ok_or_else(|| invalid_operation("The file was already read."))?;
+            .ok_or_else(|| not_supported("The file was already read."))?;
         let mut reader = BufReader::with_capacity(1 << 16, input);
 
         // The column order follows first appearance across every record: a later object may
@@ -596,12 +608,10 @@ impl JsonSource {
         {
             check(cancel)?;
             scanned += 1;
-            if let Json::Object(members) = record {
-                for (key, _) in members {
-                    if !self.index.contains_key(&key) {
-                        self.index.insert(key.clone(), names.len());
-                        names.push(key);
-                    }
+            for (key, _) in members_of(record, scanned as u64)? {
+                if !self.index.contains_key(&key) {
+                    self.index.insert(key.clone(), names.len());
+                    names.push(key);
                 }
             }
         }
@@ -638,13 +648,12 @@ impl DataSource for JsonSource {
         let mut rows = Vec::new();
         while let Some(record) = records.next_record()? {
             check(cancel)?;
+            self.records_read += 1;
             let mut row = vec![Value::Null; width];
             // A later duplicate property wins, as it does in a dictionary.
-            if let Json::Object(members) = record {
-                for (key, value) in &members {
-                    if let Some(&at) = self.index.get(key) {
-                        row[at] = to_value(value);
-                    }
+            for (key, value) in &members_of(record, self.records_read)? {
+                if let Some(&at) = self.index.get(key) {
+                    row[at] = to_value(value);
                 }
             }
             rows.push(row);
@@ -683,8 +692,14 @@ pub(crate) fn json_value(value: &Value, out: &mut String) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Int(i) => out.push_str(&i.to_string()),
-        Value::UInt(u) => out.push_str(&u.to_string()),
+        Value::Int(i) => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{i}");
+        }
+        Value::UInt(u) => {
+            use std::fmt::Write as _;
+            let _ = write!(out, "{u}");
+        }
         // JSON has no NaN or infinity; they are written as the text every JSON library uses.
         Value::Float(f) if f.is_finite() => out.push_str(&format_double(*f)),
         Value::Float(f) => escape_string(&format_double(*f), out),
@@ -704,6 +719,7 @@ struct JsonSink {
     indented: bool,
     columns: Vec<String>,
     rows_written: usize,
+    buffer: String,
 }
 
 impl JsonSink {
@@ -717,18 +733,15 @@ impl JsonSink {
             indented: !as_lines && option_flag(options, INDENT_SETTING, true),
             columns: Vec::new(),
             rows_written: 0,
+            buffer: String::new(),
         }
     }
 
-    fn object(&self, row: &DataRow) -> String {
-        let mut out = String::new();
-        let (open_indent, member_indent) = if self.indented {
-            (NEW_LINE.to_string() + "  ", "    ")
-        } else {
-            (String::new(), "")
-        };
+    /// Appends one row's object to `out`.
+    fn object(&self, row: &DataRow, out: &mut String) {
         if self.indented {
-            out.push_str(&open_indent);
+            out.push_str(NEW_LINE);
+            out.push_str("  ");
         }
         out.push('{');
         for (i, name) in self.columns.iter().enumerate() {
@@ -737,21 +750,20 @@ impl JsonSink {
             }
             if self.indented {
                 out.push_str(NEW_LINE);
-                out.push_str(member_indent);
+                out.push_str("    ");
             }
-            escape_string(name, &mut out);
+            escape_string(name, out);
             out.push(':');
             if self.indented {
                 out.push(' ');
             }
-            json_value(row.get(i).unwrap_or(&Value::Null), &mut out);
+            json_value(row.get(i).unwrap_or(&Value::Null), out);
         }
         if self.indented && !self.columns.is_empty() {
             out.push_str(NEW_LINE);
             out.push_str("  ");
         }
         out.push('}');
-        out
     }
 }
 
@@ -765,19 +777,22 @@ impl DataSink for JsonSink {
     }
 
     fn write(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
+        // One buffer for the batch, reused row after row.
+        let mut text = std::mem::take(&mut self.buffer);
         for row in rows {
             check(cancel)?;
-            let mut text = String::new();
+            text.clear();
             if !self.as_lines && self.rows_written > 0 {
                 text.push(',');
             }
-            text.push_str(&self.object(row));
+            self.object(row, &mut text);
             if self.as_lines {
                 text.push('\n');
             }
             self.writer.write_all(text.as_bytes()).map_err(io_error)?;
             self.rows_written += 1;
         }
+        self.buffer = text;
         Ok(())
     }
 
@@ -809,6 +824,27 @@ mod tests {
             });
         }
         Ok(out)
+    }
+
+    #[test]
+    fn a_record_that_is_not_an_object_is_refused_by_number() {
+        for text in [r#"[[1, "a"], [2, "b"]]"#, r#"[{"a": 1}, 5]"#] {
+            let mut source = JsonDataFormat
+                .open_source(
+                    Box::new(std::io::Cursor::new(text.as_bytes().to_vec())),
+                    &JsonDataFormat.create_options(),
+                    &TransferContext::none(),
+                )
+                .unwrap();
+            let error = source.read_schema(&CancellationToken::new()).unwrap_err();
+            match error {
+                gogosql_abstractions::GgsError::Detailed(d) => {
+                    assert_eq!(d.code.as_deref(), Some("GGS-TRF-0034"));
+                    assert_eq!(d.message_key, "Error_JsonRecordNotObject");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     #[test]

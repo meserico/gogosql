@@ -181,3 +181,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Providers: Oracle and MySQL dialects, DDL and plans, coverage pass (cycle 19)](2026-12-08-c19-oracle-mysql-coverage.md) | 0 | 1 | 1 | Fixed |
 | [Providers: ODBC catalogue, FFI and dialect, coverage pass (cycle 19)](2026-12-08-c19-odbc-coverage.md) | 0 | 2 | 3 | Fixed |
 | [Transfer: regressions from cycles 15 to 18 (cycle 19)](2026-12-08-c19-transfer-regressions.md) | 0 | 1 | 5 | Fixed |
+
+## Cycle 20 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: regressions from cycles 16 to 19 (cycle 20)](2026-12-08-c20-ui-regressions.md) | 0 | 2 | 2 | Fixed |
+| [Transfer formats, tunnels and plugins, coverage pass (cycle 20)](2026-12-08-c20-transfer-plugins-coverage.md) | 1 | 2 | 9 | Fixed |
+| [Transfer service, coverage pass (cycle 20)](2026-12-08-c20-transfer-service-coverage.md) | 0 | 2 | 4 | Fixed |

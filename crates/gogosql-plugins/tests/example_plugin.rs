@@ -142,7 +142,7 @@ fn the_example_plugin_runs_its_command_and_export_in_the_sandbox() {
         },
     )
     .unwrap_err();
-    assert!(err.contains("fuel"), "{err}");
+    assert_eq!(err, gogosql_plugins::PluginError::OutOfFuel);
 
     // Without the grid.read permission the export cannot read the grid.
     let restricted = Manifest {
@@ -244,7 +244,10 @@ fn a_module_with_a_forbidden_import_is_refused() {
     )
     .unwrap();
     let err = host::validate(&wasm, &Manifest::default()).unwrap_err();
-    assert!(err.contains("env::system"), "{err}");
+    assert_eq!(
+        err,
+        gogosql_plugins::PluginError::ForbiddenImport("env::system".into())
+    );
     // Instantiating it anyway fails too: the linker offers no such function.
     assert!(
         host::run(

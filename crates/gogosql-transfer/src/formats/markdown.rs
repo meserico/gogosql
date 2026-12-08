@@ -5,7 +5,7 @@
 //! back something different from what went in. This format exists to be read by people.
 
 use crate::format::*;
-use crate::text::{NEW_LINE, format_value};
+use crate::text::{NEW_LINE, NULL_DISPLAY, format_value};
 use gogosql_abstractions::{
     CancellationToken, DataRow, DataSchema, FormatId, FormatOptions, GgsResult, Value,
 };
@@ -93,7 +93,7 @@ impl DataSink for MarkdownSink {
             check(cancel)?;
             let cells: Vec<String> = (0..self.columns)
                 .map(|i| match row.get(i) {
-                    None | Some(Value::Null) => String::new(),
+                    None | Some(Value::Null) => NULL_DISPLAY.to_string(),
                     Some(v) => escape(&format_value(v)),
                 })
                 .collect();
@@ -110,7 +110,49 @@ impl DataSink for MarkdownSink {
 
 #[cfg(test)]
 mod tests {
-    use super::escape;
+    use super::*;
+    use gogosql_abstractions::DataColumn;
+
+    #[test]
+    fn a_missing_value_is_shown_as_null_not_as_empty_text() {
+        let schema = DataSchema {
+            columns: vec![DataColumn {
+                name: "a".into(),
+                kind: gogosql_abstractions::ValueKind::Text,
+                is_nullable: true,
+            }],
+        };
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        struct Shared(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let cancel = CancellationToken::new();
+        let mut sink = MarkdownDataFormat
+            .create_sink(
+                Box::new(Shared(buffer.clone())),
+                &FormatOptions::default(),
+                &TransferContext::none(),
+            )
+            .unwrap();
+        sink.start(&schema, &cancel).unwrap();
+        sink.write(
+            &[vec![Value::Null], vec![Value::Text(String::new())]],
+            &cancel,
+        )
+        .unwrap();
+        sink.complete(&cancel).unwrap();
+        let text = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[2], "| NULL |");
+        assert_eq!(lines[3], "|  |");
+    }
 
     #[test]
     fn backslashes_are_escaped_before_pipes() {

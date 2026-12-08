@@ -34,6 +34,7 @@
 //! obtained from `gogosql_alloc` and filled, or a negative code: `-1` permission not declared,
 //! `-2` nothing available (no grid, no editor, no connection), `-3` refused (no consent).
 
+use crate::errors::PluginError;
 use crate::manifest::{Manifest, Permission};
 use gogosql_abstractions::CancellationToken;
 use std::sync::{LazyLock, Mutex};
@@ -105,6 +106,9 @@ impl std::fmt::Display for Yield {
 
 impl wasmi::errors::HostError for Yield {}
 
+/// A run ended by the host (stopped, past a limit) carries its reason through the interpreter.
+impl wasmi::errors::HostError for PluginError {}
+
 /// What the host hands to one call. A `None` is "not available"; it is only ever filled for
 /// permissions the manifest declares (the caller decides consent for queries).
 #[derive(Default)]
@@ -158,10 +162,10 @@ struct HostState {
 impl HostState {
     /// Starts a call's budgets: its deadline, its fuel (the first slice goes to `store`), its
     /// query count.
-    fn begin_call(store: &mut Store<HostState>) -> Result<(), String> {
+    fn begin_call(store: &mut Store<HostState>) -> Result<(), PluginError> {
         let limits = store.data().limits;
         let slice = limits.fuel.min(FUEL_SLICE);
-        store.set_fuel(slice).map_err(|e| e.to_string())?;
+        store.set_fuel(slice).map_err(|e| describe(&e))?;
         let state = store.data_mut();
         state.fuel_left = limits.fuel - slice;
         state.deadline = Instant::now() + limits.time;
@@ -170,11 +174,11 @@ impl HostState {
     }
 
     /// Why the call must end now, if it must: stopped by the user or past its deadline.
-    fn interrupted(&self) -> Option<&'static str> {
+    fn interrupted(&self) -> Option<PluginError> {
         if self.invocation.cancel.is_cancelled() {
-            Some(STOPPED)
+            Some(PluginError::Stopped)
         } else if Instant::now() > self.deadline {
-            Some("time limit exceeded")
+            Some(PluginError::TimeLimit)
         } else {
             None
         }
@@ -197,7 +201,7 @@ const MODULE_CACHE_SIZE: usize = 8;
 /// The module of `wasm`, compiled once: **Proxy** (GoF) over `Module::new`, with a small cache
 /// of the latest modules, most recent last. A hit is told by the bytes themselves, never by a
 /// hash a crafted module could collide with.
-fn compile(wasm: &[u8]) -> Result<Module, String> {
+fn compile(wasm: &[u8]) -> Result<Module, PluginError> {
     /// A module's bytes and what they compiled to.
     type Compiled = (Box<[u8]>, Module);
     static CACHE: LazyLock<Mutex<Vec<Compiled>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -208,7 +212,8 @@ fn compile(wasm: &[u8]) -> Result<Module, String> {
         cache.push(hit);
         return Ok(module);
     }
-    let module = Module::new(engine(), wasm).map_err(|e| e.to_string())?;
+    let module =
+        Module::new(engine(), wasm).map_err(|e| PluginError::ModuleInvalid(e.to_string()))?;
     if cache.len() >= MODULE_CACHE_SIZE {
         cache.remove(0);
     }
@@ -224,15 +229,15 @@ fn exports_all(module: &Module, names: &[&str]) -> bool {
 
 /// Checks a module before it is installed: it must compile, import nothing but the host
 /// functions and export the ABI the manifest needs.
-pub fn validate(wasm: &[u8], manifest: &Manifest) -> Result<(), String> {
+pub fn validate(wasm: &[u8], manifest: &Manifest) -> Result<(), PluginError> {
     let module = compile(wasm)?;
     for import in module.imports() {
         if import.module() != "gogosql" || !HOST_FUNCTIONS.contains(&import.name()) {
-            return Err(format!(
-                "the module imports {}::{}, which GoGoSql does not offer",
+            return Err(PluginError::ForbiddenImport(format!(
+                "{}::{}",
                 import.module(),
                 import.name()
-            ));
+            )));
         }
     }
     let exports: Vec<&str> = module.exports().map(|e| e.name()).collect();
@@ -246,7 +251,7 @@ pub fn validate(wasm: &[u8], manifest: &Manifest) -> Result<(), String> {
     }
     for n in needed {
         if !exports.contains(&n) {
-            return Err(format!("the module does not export {n}"));
+            return Err(PluginError::MissingExport(n.to_string()));
         }
     }
     Ok(())
@@ -298,6 +303,25 @@ fn read_text(caller: &Caller<'_, HostState>, ptr: i32, len: i32) -> Result<Strin
     Ok(String::from_utf8_lossy(&read(caller, ptr, len)?).into_owned())
 }
 
+/// At most `chars` characters of a text the host only keeps the start of: no more than the
+/// bytes they can take are copied out of guest memory, however long the text says it is.
+fn read_text_prefix(
+    caller: &Caller<'_, HostState>,
+    ptr: i32,
+    len: i32,
+    chars: usize,
+) -> Result<String, Error> {
+    let max = i32::try_from(chars.saturating_mul(4)).unwrap_or(i32::MAX);
+    let len = (len as u32).min(max as u32) as i32;
+    let text = read_text(caller, ptr, len)?;
+    Ok(text.chars().take(chars).collect())
+}
+
+/// Counts `len` bytes against the output limit before they are copied out of guest memory.
+fn reserve_output(caller: &mut Caller<'_, HostState>, len: i32) -> Result<(), Error> {
+    add_output(caller.data_mut(), len as u32 as usize)
+}
+
 /// Copies `bytes` into memory the guest allocates, answering the packed pointer and length.
 fn give(caller: &mut Caller<'_, HostState>, bytes: &[u8]) -> Result<i64, Error> {
     let len = i32::try_from(bytes.len()).map_err(|_| Error::new("answer too large"))?;
@@ -319,7 +343,7 @@ fn give(caller: &mut Caller<'_, HostState>, bytes: &[u8]) -> Result<i64, Error> 
 fn check(caller: &Caller<'_, HostState>, permission: Option<Permission>) -> Result<bool, Error> {
     let state = caller.data();
     if let Some(why) = state.interrupted() {
-        return Err(Error::new(why));
+        return Err(Error::host(why));
     }
     Ok(permission.is_none_or(|p| state.permissions.contains(&p)))
 }
@@ -328,7 +352,7 @@ fn check(caller: &Caller<'_, HostState>, permission: Option<Permission>) -> Resu
 fn add_output(state: &mut HostState, more: usize) -> Result<(), Error> {
     let used = state.output_used.saturating_add(more);
     if used > state.limits.output {
-        return Err(Error::new("output limit exceeded"));
+        return Err(Error::host(PluginError::OutputLimit));
     }
     state.output_used = used;
     Ok(())
@@ -345,13 +369,9 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
             if caller.data().effects.log.len() >= 1000 {
                 return Ok(());
             }
-            let text = read_text(&caller, ptr, len)?;
+            let text = read_text_prefix(&caller, ptr, len, 4000)?;
             let mut caller = caller;
-            caller
-                .data_mut()
-                .effects
-                .log
-                .push(text.chars().take(4000).collect());
+            caller.data_mut().effects.log.push(text);
             Ok(())
         },
     )?;
@@ -363,13 +383,9 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
             if caller.data().effects.notifications.len() >= 10 {
                 return Ok(());
             }
-            let text = read_text(&caller, ptr, len)?;
+            let text = read_text_prefix(&caller, ptr, len, 1000)?;
             let mut caller = caller;
-            caller
-                .data_mut()
-                .effects
-                .notifications
-                .push(text.chars().take(1000).collect());
+            caller.data_mut().effects.notifications.push(text);
             Ok(())
         },
     )?;
@@ -415,8 +431,8 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
             if !check(&caller, Some(Permission::EditorWrite))? {
                 return Ok(DENIED as i32);
             }
+            reserve_output(&mut caller, len)?;
             let text = read_text(&caller, ptr, len)?;
-            add_output(caller.data_mut(), text.len())?;
             caller.data_mut().effects.editor_inserts.push(text);
             Ok(0)
         },
@@ -428,8 +444,8 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
             if !check(&caller, Some(Permission::Export))? {
                 return Ok(DENIED as i32);
             }
+            reserve_output(&mut caller, len)?;
             let bytes = read(&caller, ptr, len)?;
-            add_output(caller.data_mut(), bytes.len())?;
             caller.data_mut().effects.output.extend_from_slice(&bytes);
             Ok(0)
         },
@@ -477,7 +493,7 @@ fn instantiate(
     manifest: &Manifest,
     invocation: Invocation,
     limits: Limits,
-) -> Result<(Store<HostState>, Instance), String> {
+) -> Result<(Store<HostState>, Instance), PluginError> {
     let engine = engine();
     let state = HostState {
         permissions: manifest.permissions.clone(),
@@ -499,7 +515,7 @@ fn instantiate(
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.store_limits);
     HostState::begin_call(&mut store)?;
-    let linker = linker(engine).map_err(|e| e.to_string())?;
+    let linker = linker(engine).map_err(|e| describe(&e))?;
     let instance = linker
         .instantiate_and_start(&mut store, module)
         .map_err(|e| describe(&e))?;
@@ -511,19 +527,19 @@ fn hand_over(
     store: &mut Store<HostState>,
     instance: &Instance,
     bytes: &[u8],
-) -> Result<(i32, i32), String> {
-    let len = i32::try_from(bytes.len()).map_err(|_| "the data is too large".to_string())?;
+) -> Result<(i32, i32), PluginError> {
+    let len = i32::try_from(bytes.len()).map_err(|_| PluginError::OutputLimit)?;
     let alloc = instance
         .get_typed_func::<i32, i32>(&*store, "gogosql_alloc")
-        .map_err(|_| "the plugin exports no gogosql_alloc".to_string())?;
+        .map_err(|_| PluginError::MissingExport("gogosql_alloc".into()))?;
     let ptr = alloc.call(&mut *store, len).map_err(|e| describe(&e))?;
     let mem = instance
         .get_memory(&*store, "memory")
-        .ok_or("the plugin exports no memory")?;
+        .ok_or_else(|| PluginError::MissingExport("memory".into()))?;
     let start = ptr as u32 as usize;
     mem.data_mut(&mut *store)
         .get_mut(start..start.saturating_add(bytes.len()))
-        .ok_or("gogosql_alloc returned memory out of bounds")?
+        .ok_or_else(|| PluginError::Trap("gogosql_alloc returned memory out of bounds".into()))?
         .copy_from_slice(bytes);
     Ok((ptr, len))
 }
@@ -536,7 +552,7 @@ fn drive<P: WasmParams>(
     instance: &Instance,
     func: TypedFunc<P, i32>,
     params: P,
-) -> Result<i32, String> {
+) -> Result<i32, PluginError> {
     let mut call = func
         .call_resumable(&mut *store, params)
         .map_err(|e| describe(&e))?;
@@ -545,15 +561,15 @@ fn drive<P: WasmParams>(
             TypedResumableCall::Finished(status) => return Ok(status),
             TypedResumableCall::OutOfFuel(out) => {
                 if let Some(why) = store.data().interrupted() {
-                    return Err(why.into());
+                    return Err(why);
                 }
                 let left = store.data().fuel_left;
                 let slice = left.min(FUEL_SLICE.max(out.required_fuel()));
                 if slice == 0 || slice < out.required_fuel() {
-                    return Err("the plugin ran out of its computation budget (fuel)".into());
+                    return Err(PluginError::OutOfFuel);
                 }
                 store.data_mut().fuel_left = left - slice;
-                store.set_fuel(slice).map_err(|e| e.to_string())?;
+                store.set_fuel(slice).map_err(|e| describe(&e))?;
                 call = out.resume(&mut *store).map_err(|e| describe(&e))?;
                 continue;
             }
@@ -568,10 +584,7 @@ fn drive<P: WasmParams>(
                 let state = store.data_mut();
                 state.queries += 1;
                 if state.queries > state.limits.queries {
-                    return Err(format!(
-                        "the plugin ran more than {} queries in one call",
-                        state.limits.queries
-                    ));
+                    return Err(PluginError::TooManyQueries(state.limits.queries));
                 }
                 let remaining = state.deadline.saturating_duration_since(Instant::now());
                 let cancel = state.invocation.cancel.clone();
@@ -586,12 +599,12 @@ fn drive<P: WasmParams>(
                 };
                 store.data_mut().invocation.query = run;
                 if let Some(why) = store.data().interrupted() {
-                    return Err(why.into());
+                    return Err(why);
                 }
                 Some(answer)
             }
             Yield::Ui(json) => match crate::ui::Dialog::parse(json) {
-                Err(e) => Some(serde_json::json!({ "error": e }).to_string()),
+                Err(e) => Some(serde_json::json!({ "error": e.to_string() }).to_string()),
                 Ok(dialog) => {
                     let started = Instant::now();
                     let mut show = store.data_mut().invocation.ui.take();
@@ -600,7 +613,7 @@ fn drive<P: WasmParams>(
                     // The plugin's clock stood still while the user answered.
                     store.data_mut().deadline += started.elapsed();
                     if store.data().invocation.cancel.is_cancelled() {
-                        return Err(STOPPED.into());
+                        return Err(PluginError::Stopped);
                     }
                     answer.map(|a| serde_json::to_string(&a).unwrap_or_default())
                 }
@@ -656,15 +669,11 @@ fn run_with_deadline(
     result
 }
 
-fn failure(status: i32, effects: &Effects) -> String {
-    format!(
-        "the plugin failed (status {status}){}",
-        effects
-            .log
-            .last()
-            .map(|l| format!(": {l}"))
-            .unwrap_or_default()
-    )
+fn failure(status: i32, effects: &Effects) -> PluginError {
+    PluginError::Failed {
+        status,
+        log: effects.log.last().cloned().unwrap_or_default(),
+    }
 }
 
 /// Runs one entry point of a plugin and returns what it produced. Traps, an exhausted fuel
@@ -675,7 +684,7 @@ pub fn run(
     entry: &Entry,
     invocation: Invocation,
     limits: Limits,
-) -> Result<Effects, String> {
+) -> Result<Effects, PluginError> {
     let module = compile(wasm)?;
     // A module with only the streaming ABI exports a grid in one batch.
     if let Entry::Export(format) = entry
@@ -686,7 +695,7 @@ pub fn run(
             .grid
             .as_deref()
             .and_then(|g| serde_json::from_str(g).ok())
-            .ok_or("no grid to export")?;
+            .ok_or(PluginError::NoGrid)?;
         let columns: Vec<String> = grid["columns"]
             .as_array()
             .map(|c| {
@@ -722,13 +731,13 @@ pub fn run(
     };
     let func = instance
         .get_typed_func::<(i32, i32), i32>(&store, export)
-        .map_err(|_| format!("the plugin exports no {export}"))?;
+        .map_err(|_| PluginError::MissingExport(export.to_string()))?;
     // The id is handed over in memory the plugin allocates, like every other text.
     let (ptr, len) = hand_over(&mut store, &instance, id.as_bytes())?;
     let status = drive(&mut store, &instance, func, (ptr, len))?;
     let state = store.into_data();
     if let Some(why) = state.interrupted() {
-        return Err(why.into());
+        return Err(why);
     }
     if status != 0 {
         return Err(failure(status, &state.effects));
@@ -757,7 +766,7 @@ impl ExportStream {
         settings: &serde_json::Value,
         limits: Limits,
         cancel: CancellationToken,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PluginError> {
         Self::start(
             &compile(wasm)?,
             manifest,
@@ -777,9 +786,9 @@ impl ExportStream {
         settings: &serde_json::Value,
         limits: Limits,
         cancel: CancellationToken,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, PluginError> {
         if !manifest.has(Permission::GridRead) {
-            return Err("the plugin does not declare the grid.read permission".into());
+            return Err(PluginError::GridReadMissing);
         }
         let invocation = Invocation {
             export_settings: Some(settings.to_string()),
@@ -803,26 +812,26 @@ impl ExportStream {
     }
 
     /// Hands one batch (a JSON array of row arrays); answers the bytes written meanwhile.
-    pub fn rows(&mut self, rows_json: &str) -> Result<Vec<u8>, String> {
+    pub fn rows(&mut self, rows_json: &str) -> Result<Vec<u8>, PluginError> {
         self.call("gogosql_export_rows", Some(rows_json.as_bytes()))
     }
 
     /// Ends the export; answers the last bytes and what else the plugin produced.
-    pub fn end(mut self) -> Result<Effects, String> {
+    pub fn end(mut self) -> Result<Effects, PluginError> {
         let output = self.call("gogosql_export_end", None)?;
         let mut effects = self.store.into_data().effects;
         effects.output = output;
         Ok(effects)
     }
 
-    fn call(&mut self, export: &str, payload: Option<&[u8]>) -> Result<Vec<u8>, String> {
+    fn call(&mut self, export: &str, payload: Option<&[u8]>) -> Result<Vec<u8>, PluginError> {
         HostState::begin_call(&mut self.store)?;
         let status = match payload {
             Some(bytes) => {
                 let func = self
                     .instance
                     .get_typed_func::<(i32, i32), i32>(&self.store, export)
-                    .map_err(|_| format!("the plugin exports no {export}"))?;
+                    .map_err(|_| PluginError::MissingExport(export.to_string()))?;
                 let (ptr, len) = hand_over(&mut self.store, &self.instance, bytes)?;
                 drive(&mut self.store, &self.instance, func, (ptr, len))?
             }
@@ -830,12 +839,12 @@ impl ExportStream {
                 let func = self
                     .instance
                     .get_typed_func::<(), i32>(&self.store, export)
-                    .map_err(|_| format!("the plugin exports no {export}"))?;
+                    .map_err(|_| PluginError::MissingExport(export.to_string()))?;
                 drive(&mut self.store, &self.instance, func, ())?
             }
         };
         if let Some(why) = self.store.data().interrupted() {
-            return Err(why.into());
+            return Err(why);
         }
         if status != 0 {
             return Err(failure(status, &self.store.data().effects));
@@ -874,16 +883,13 @@ impl<W: std::io::Write> LimitedWriter<W> {
     }
 
     /// Writes all of `bytes`, or fails without writing when they would pass the limit.
-    pub fn put(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub fn put(&mut self, bytes: &[u8]) -> Result<(), PluginError> {
         if let Some(limit) = self.limit
             && self.written + bytes.len() as u64 > limit
         {
-            return Err(format!(
-                "the export exceeds its size limit of {} MiB",
-                limit.div_ceil(1024 * 1024)
-            ));
+            return Err(PluginError::ExportTooLarge(limit.div_ceil(1024 * 1024)));
         }
-        self.inner.write_all(bytes).map_err(|e| e.to_string())?;
+        self.inner.write_all(bytes)?;
         self.written += bytes.len() as u64;
         Ok(())
     }
@@ -906,7 +912,7 @@ pub fn export_grid<W: std::io::Write>(
     limits: Limits,
     cancel: &CancellationToken,
     out: &mut LimitedWriter<W>,
-) -> Result<Effects, String> {
+) -> Result<Effects, PluginError> {
     let module = compile(wasm)?;
     if exports_all(&module, &STREAM_EXPORTS) {
         let mut stream = ExportStream::start(
@@ -920,7 +926,8 @@ pub fn export_grid<W: std::io::Write>(
         )?;
         for batch in rows.chunks(EXPORT_BATCH) {
             // Serialized straight from the borrowed rows: no copy of the batch.
-            let json = serde_json::to_string(batch).map_err(|e| e.to_string())?;
+            let json =
+                serde_json::to_string(batch).map_err(|e| PluginError::Trap(e.to_string()))?;
             out.put(&stream.rows(&json)?)?;
         }
         if rows.is_empty() {
@@ -947,12 +954,17 @@ pub fn export_grid<W: std::io::Write>(
     Ok(effects)
 }
 
-fn describe(e: &Error) -> String {
+/// **Chain of Responsibility** (GoF) over an interpreter error: a reason the host gave (stopped,
+/// a limit) is passed on as it is, then an exhausted fuel budget, then anything else is a trap.
+fn describe(e: &Error) -> PluginError {
+    if let Some(reason) = e.downcast_ref::<PluginError>() {
+        return reason.clone();
+    }
     let text = e.to_string();
     if text.to_ascii_lowercase().contains("fuel") {
-        "the plugin ran out of its computation budget (fuel)".into()
+        PluginError::OutOfFuel
     } else {
-        text
+        PluginError::Trap(text)
     }
 }
 
@@ -1049,7 +1061,45 @@ mod tests {
             Limits::default(),
         )
         .unwrap_err();
-        assert!(!err.is_empty());
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn long_texts_are_cut_and_output_is_counted_before_the_copy() {
+        let wasm = wat::parse_str(
+            r#"(module
+                (import "gogosql" "log" (func $log (param i32 i32)))
+                (import "gogosql" "output_write" (func $out (param i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (func (export "gogosql_alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "gogosql_command") (param i32 i32) (result i32)
+                    (call $log (i32.const 0) (i32.const 65536))
+                    (drop (call $out (i32.const 0) (i32.const 65536)))
+                    (i32.const 0)))"#,
+        )
+        .unwrap();
+        let m = manifest(&[Permission::Export]);
+        let effects = run(
+            &wasm,
+            &m,
+            &Entry::Command("x".into()),
+            Invocation::default(),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(effects.log[0].chars().count(), 4000);
+        let err = run(
+            &wasm,
+            &m,
+            &Entry::Command("x".into()),
+            Invocation::default(),
+            Limits {
+                output: 10,
+                ..Limits::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("output limit"), "{err}");
     }
 
     #[test]
@@ -1075,7 +1125,7 @@ mod tests {
             Limits::default(),
         )
         .unwrap_err();
-        assert!(err.contains("status 7"), "{err}");
+        assert!(err.to_string().contains("status 7"), "{err}");
         // grid_json answers DENIED (-1): the command returns 1.
         let err = run(
             &wasm(),
@@ -1085,7 +1135,7 @@ mod tests {
             Limits::default(),
         )
         .unwrap_err();
-        assert!(err.contains("status 1"), "{err}");
+        assert!(err.to_string().contains("status 1"), "{err}");
     }
 
     #[test]
@@ -1111,7 +1161,7 @@ mod tests {
         };
         let started = Instant::now();
         let err = run(&wasm, &m, &Entry::Command("c".into()), invocation, limits).unwrap_err();
-        assert!(err.contains("time limit"), "{err}");
+        assert!(err.to_string().contains("time limit"), "{err}");
         assert!(saw.recv().unwrap(), "the query's token was not cancelled");
         assert!(started.elapsed() < Duration::from_secs(4));
     }
@@ -1141,7 +1191,7 @@ mod tests {
             limits,
         )
         .unwrap_err();
-        assert_eq!(err, STOPPED);
+        assert_eq!(err, PluginError::Stopped);
         assert!(started.elapsed() < Duration::from_secs(10));
     }
 
@@ -1160,7 +1210,7 @@ mod tests {
             ..Limits::default()
         };
         let err = run(&wasm, &m, &Entry::Command("c".into()), invocation, limits).unwrap_err();
-        assert!(err.contains("queries"), "{err}");
+        assert!(err.to_string().contains("queries"), "{err}");
     }
 
     #[test]
@@ -1178,7 +1228,7 @@ mod tests {
             limits,
         )
         .unwrap_err();
-        assert!(err.contains("fuel"), "{err}");
+        assert!(err.to_string().contains("fuel"), "{err}");
     }
 
     #[test]
@@ -1192,6 +1242,7 @@ mod tests {
         assert!(
             validate(&wasi, &manifest(&[]))
                 .unwrap_err()
+                .to_string()
                 .contains("wasi")
         );
         assert!(validate(&wasm(), &manifest(&[])).is_ok());
@@ -1406,6 +1457,6 @@ mod tests {
             &mut out,
         )
         .unwrap_err();
-        assert!(err.contains("size limit"), "{err}");
+        assert!(err.to_string().contains("size limit"), "{err}");
     }
 }

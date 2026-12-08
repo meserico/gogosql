@@ -549,6 +549,38 @@ fn parquet_keeps_zoned_timestamps_as_instants() {
 }
 
 #[test]
+fn parquet_keeps_dates_as_dates() {
+    use chrono::NaiveDate;
+    let format = ParquetDataFormat;
+    let schema = DataSchema {
+        columns: vec![DataColumn {
+            name: "d".into(),
+            kind: ValueKind::Date,
+            is_nullable: true,
+        }],
+    };
+    let before = NaiveDate::from_ymd_opt(1960, 2, 29).unwrap();
+    let after = NaiveDate::from_ymd_opt(2024, 3, 10).unwrap();
+    let file = TempFile::new(&format);
+    write_with(
+        &format,
+        &file.0,
+        &format.create_options(),
+        &schema,
+        &[
+            vec![Value::Date(before)],
+            vec![Value::Null],
+            vec![Value::Date(after)],
+        ],
+    );
+    let (read_schema, rows) = read(&format, &file.0, None).unwrap();
+    assert_eq!(read_schema.columns[0].kind, ValueKind::Date);
+    assert_eq!(rows[0][0], Value::Date(before));
+    assert_eq!(rows[1][0], Value::Null);
+    assert_eq!(rows[2][0], Value::Date(after));
+}
+
+#[test]
 fn excel_keeps_dates_it_cannot_hold_as_text_and_avoids_reserved_sheet_names() {
     use chrono::NaiveDate;
     let format = ExcelDataFormat;

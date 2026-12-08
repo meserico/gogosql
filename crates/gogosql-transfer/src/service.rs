@@ -27,7 +27,7 @@ use gogosql_data::{CommandOptions, DriverColumn, DriverConnection, DriverResult}
 use gogosql_sql::Dialect;
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -126,7 +126,7 @@ impl ExportBatchRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExportBatchResult {
     pub items: Vec<ExportItemResult>,
     pub destination_path: PathBuf,
@@ -192,15 +192,16 @@ impl ExportScriptRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ScriptedObjectResult {
     pub node: MetadataNode,
     pub outcome: ExportItemOutcome,
     pub row_count: u64,
-    pub error: Option<String>,
+    /// Why the object, its DROP or its rows are not in the script: coded and localized.
+    pub error: Option<GgsError>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct ExportScriptResult {
     pub items: Vec<ScriptedObjectResult>,
     pub destination_path: PathBuf,
@@ -453,22 +454,20 @@ impl TransferService {
             .objects
             .iter()
             .enumerate()
-            .map(
-                |(i, node)| match plan.failures.iter().find(|(f, _)| *f == i) {
-                    Some((_, reason)) => ScriptedObjectResult {
-                        node: node.clone(),
-                        outcome: ExportItemOutcome::Failed,
-                        row_count: 0,
-                        error: Some(reason.clone()),
-                    },
-                    None => ScriptedObjectResult {
-                        node: node.clone(),
-                        outcome: ExportItemOutcome::Exported,
-                        row_count: plan.rows.get(&i).copied().unwrap_or(0),
-                        error: None,
-                    },
+            .map(|(i, node)| match plan.failure_of(i) {
+                Some(reason) => ScriptedObjectResult {
+                    node: node.clone(),
+                    outcome: ExportItemOutcome::Failed,
+                    row_count: 0,
+                    error: Some(reason.clone()),
                 },
-            )
+                None => ScriptedObjectResult {
+                    node: node.clone(),
+                    outcome: ExportItemOutcome::Exported,
+                    row_count: plan.rows.get(&i).copied().unwrap_or(0),
+                    error: None,
+                },
+            })
             .collect();
         Ok(ExportScriptResult {
             items,
@@ -1108,7 +1107,6 @@ pub(crate) fn schema_of(columns: &[DriverColumn], unique_names: bool) -> DataSch
     }
 }
 
-/// Moves rows to a writer a batch at a time; returns the number moved.
 /// A row handed to [`copy_rows`]: owned rows are moved into the batch, borrowed ones copied.
 trait IntoRow {
     fn into_row(self, width: usize) -> DataRow;
@@ -1129,6 +1127,7 @@ impl IntoRow for &Vec<Value> {
     }
 }
 
+/// Moves rows to a writer a batch at a time; returns the number moved.
 fn copy_rows<R: IntoRow>(
     rows: impl IntoIterator<Item = R>,
     width: usize,
@@ -1173,22 +1172,51 @@ fn export_to_file(
     cancel: &CancellationToken,
 ) -> GgsResult<u64> {
     write_file(destination, |output| {
-        let mut sink = format.create_sink(output, options, context)?;
-        let sink = std::cell::RefCell::new(&mut sink);
-        let count = stream_query(
+        export_rows(
             conn,
-            &build_export_sql(source),
-            max_rows,
+            source,
+            format,
+            options,
+            context,
+            output,
             batch_size,
-            true,
-            cancel,
-            &mut |schema| sink.borrow_mut().start(schema, cancel),
-            &mut |b| sink.borrow_mut().write(b, cancel),
+            max_rows,
             report_rows,
-        )?;
-        sink.into_inner().complete(cancel)?;
-        Ok(count)
+            cancel,
+        )
     })
+}
+
+/// Streams the rows of one source through a format's sink into `output`; the sink, and with it
+/// `output`, is closed before this returns. Returns the number of rows written.
+#[allow(clippy::too_many_arguments)]
+fn export_rows(
+    conn: &mut dyn DriverConnection,
+    source: &ExportSource,
+    format: &dyn DataFormat,
+    options: &FormatOptions,
+    context: &TransferContext,
+    output: crate::format::Output,
+    batch_size: usize,
+    max_rows: usize,
+    report_rows: &mut dyn FnMut(u64),
+    cancel: &CancellationToken,
+) -> GgsResult<u64> {
+    let mut sink = format.create_sink(output, options, context)?;
+    let sink = std::cell::RefCell::new(&mut sink);
+    let count = stream_query(
+        conn,
+        &build_export_sql(source),
+        max_rows,
+        batch_size,
+        true,
+        cancel,
+        &mut |schema| sink.borrow_mut().start(schema, cancel),
+        &mut |b| sink.borrow_mut().write(b, cancel),
+        report_rows,
+    )?;
+    sink.into_inner().complete(cancel)?;
+    Ok(count)
 }
 
 /// Reports that an object of an export of several is under way; returns what reports its rows.
@@ -1252,7 +1280,7 @@ fn item(
     outcome: ExportItemOutcome,
     rows: u64,
     name: &str,
-    error: Option<String>,
+    error: Option<GgsError>,
 ) -> ExportItemResult {
     ExportItemResult {
         source: source.clone(),
@@ -1318,7 +1346,7 @@ fn export_to_folder(
                     ExportItemOutcome::Failed,
                     0,
                     &names[index],
-                    Some(e.to_string()),
+                    Some(e),
                 ));
                 if request.error_policy == ExportErrorPolicy::Stop {
                     for (later, source) in request.sources.iter().enumerate().skip(index + 1) {
@@ -1338,13 +1366,44 @@ fn export_to_folder(
     Ok(items)
 }
 
+/// The archive being written, shared between the export and the sink writing its current entry.
+type SharedArchive = Arc<std::sync::Mutex<zip::ZipWriter<BufWriter<File>>>>;
+
+/// The entry of an archive being written, as the output a format's sink writes into.
+/// **Adapter** (GoF): a sink takes an owned writer; this one forwards to the archive's open entry
+/// and gives the archive back once the sink is dropped.
+struct ArchiveEntry(SharedArchive);
+
+impl ArchiveEntry {
+    fn archive(
+        &self,
+    ) -> std::io::Result<std::sync::MutexGuard<'_, zip::ZipWriter<BufWriter<File>>>> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("the archive being written was abandoned"))
+    }
+}
+
+impl Write for ArchiveEntry {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.archive()?.write(buf)
+    }
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.archive()?.write_all(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.archive()?.flush()
+    }
+}
+
 /// Exports each object to a file of its own inside a ZIP archive.
 ///
-/// Each file is written whole before it goes into the archive: an entry cannot be taken back out
-/// of an archive being created, so one that failed half-way would otherwise stay in it, cut short.
-/// The archive itself is built beside the destination and takes its name only once it is
-/// finished. An object that fails with the Stop policy abandons the whole archive, since an
-/// archive is one result.
+/// Each object streams straight into its entry, nothing staged on disk or in memory. An entry
+/// that fails half-way is taken back out of the archive ([`zip::ZipWriter::abort_file`] rewinds
+/// to where it began, and the file is cut at the end of the archive once finished), so a
+/// failed object leaves nothing cut short behind. The archive itself is built beside the
+/// destination and takes its name only once it is finished. An object that fails with the Stop
+/// policy abandons the whole archive, since an archive is one result.
 fn export_to_archive(
     endpoint: &dyn TransferEndpoint,
     conn: &mut dyn DriverConnection,
@@ -1356,65 +1415,73 @@ fn export_to_archive(
 
     let names = file_names_for(&request.sources, request.format.as_ref());
     let temporary_archive = partial_path_for(&request.destination_path);
-    let work_folder =
-        std::env::temp_dir().join(format!("gogosql-export-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&work_folder)?;
     let count = request.sources.len();
     let mut items = Vec::with_capacity(count);
 
     let result = (|| -> GgsResult<()> {
         let file = File::create_new(&temporary_archive)?;
-        let mut archive = zip::ZipWriter::new(BufWriter::new(file));
+        let archive: SharedArchive = Arc::new(std::sync::Mutex::new(zip::ZipWriter::new(
+            BufWriter::with_capacity(1 << 16, file),
+        )));
         let entry_options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .large_file(true);
         for (index, source) in request.sources.iter().enumerate() {
-            let path = work_folder.join(&names[index]);
+            archive
+                .lock()
+                .map_err(io_error)?
+                .start_file(names[index].as_str(), entry_options)
+                .map_err(io_error)?;
             let mut reporter = report_object(context, index, count, source);
-            let rows = match export_to_file(
+            let exported = export_rows(
                 conn,
                 source,
                 request.format.as_ref(),
                 &request.options,
                 &transfer_context_for(endpoint, source),
-                &path,
+                Box::new(ArchiveEntry(archive.clone())),
                 request.batch_size,
                 request.max_rows,
                 &mut reporter,
                 cancel,
-            ) {
-                Ok(rows) => rows,
+            );
+            match exported {
+                Ok(rows) => items.push(item(
+                    source,
+                    ExportItemOutcome::Exported,
+                    rows,
+                    &names[index],
+                    None,
+                )),
                 Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
                 Err(e) if request.error_policy == ExportErrorPolicy::Continue => {
+                    archive
+                        .lock()
+                        .map_err(io_error)?
+                        .abort_file()
+                        .map_err(io_error)?;
                     items.push(item(
                         source,
                         ExportItemOutcome::Failed,
                         0,
                         &names[index],
-                        Some(e.to_string()),
+                        Some(e),
                     ));
-                    continue;
                 }
                 Err(e) => return Err(e),
-            };
-            archive
-                .start_file(names[index].as_str(), entry_options)
-                .map_err(io_error)?;
-            let mut content = File::open(&path)?;
-            std::io::copy(&mut content, &mut archive)?;
-            drop(content);
-            try_delete(&path);
-            items.push(item(
-                source,
-                ExportItemOutcome::Exported,
-                rows,
-                &names[index],
-                None,
-            ));
+            }
         }
-        let mut finished = archive.finish().map_err(io_error)?;
-        finished.flush()?;
-        drop(finished);
+        let archive = Arc::try_unwrap(archive)
+            .map_err(|_| io_error("the archive is still being written"))?
+            .into_inner()
+            .map_err(io_error)?;
+        let finished = archive.finish().map_err(io_error)?;
+        let mut file = finished.into_inner().map_err(|e| io_error(e.error()))?;
+        // An entry taken back out was rewound over, not erased: whatever it wrote past the end
+        // of the finished archive would hide the archive's directory from its readers.
+        let end = std::io::Seek::stream_position(&mut file)?;
+        file.set_len(end)?;
+        drop(file);
         if items
             .iter()
             .any(|i| i.outcome == ExportItemOutcome::Exported)
@@ -1427,7 +1494,6 @@ fn export_to_archive(
         Ok(())
     })();
 
-    let _ = std::fs::remove_dir_all(&work_folder);
     if let Err(e) = result {
         try_delete(&temporary_archive);
         return Err(e);
@@ -2055,8 +2121,25 @@ struct ScriptPlan {
     tables: Vec<PlannedTable>,
     views: Vec<PlannedDefinition>,
     routines: Vec<PlannedDefinition>,
-    failures: Vec<(usize, String)>,
+    /// The objects not wholly in the script, each once, with the first reason found.
+    failures: Vec<(usize, GgsError)>,
     rows: HashMap<usize, u64>,
+}
+
+impl ScriptPlan {
+    fn failure_of(&self, index: usize) -> Option<&GgsError> {
+        self.failures
+            .iter()
+            .find_map(|(i, e)| (*i == index).then_some(e))
+    }
+}
+
+/// Records that the object at `index` is not wholly in the script; an object already recorded
+/// keeps its first reason, so it counts once.
+fn record_failure(failures: &mut Vec<(usize, GgsError)>, index: usize, error: GgsError) {
+    if !failures.iter().any(|(i, _)| *i == index) {
+        failures.push((index, error));
+    }
 }
 
 fn name_of(node: &MetadataNode) -> String {
@@ -2106,7 +2189,7 @@ fn plan_script(
                 node.name.clone(),
             ],
         );
-        let outcome = (|| -> GgsResult<Option<String>> {
+        let outcome = (|| -> GgsResult<()> {
             match node.kind {
                 MetadataNodeKind::Table => {
                     // The table is written from its design, as the designer writes it, so that its
@@ -2118,22 +2201,20 @@ fn plan_script(
                         None
                     };
                     if definition.is_none() && text.is_none() {
-                        return Ok(Some("The engine gave no definition for it.".into()));
+                        return Err(TransferError::ScriptNoDefinition.into());
                     }
                     tables.push(PlannedTable {
                         index,
                         definition,
                         text,
                     });
-                    Ok(None)
+                    Ok(())
                 }
                 MetadataNodeKind::View
                 | MetadataNodeKind::MaterializedView
                 | MetadataNodeKind::Procedure
                 | MetadataNodeKind::Function => match script_create(endpoint, conn, node)? {
-                    None => Ok(Some(
-                        "This engine does not script objects of this kind.".into(),
-                    )),
+                    None => Err(TransferError::ScriptKindUnsupported.into()),
                     Some(text) => {
                         let planned = PlannedDefinition { index, text };
                         if matches!(
@@ -2144,19 +2225,18 @@ fn plan_script(
                         } else {
                             views.push(planned);
                         }
-                        Ok(None)
+                        Ok(())
                     }
                 },
-                _ => Ok(Some("Objects of this kind are not scripted.".into())),
+                _ => Err(TransferError::ScriptKindNotScripted.into()),
             }
         })();
         match outcome {
-            Ok(None) => {}
-            Ok(Some(reason)) => plan.failures.push((index, reason)),
+            Ok(()) => {}
             Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
             // One object that cannot be read is said in the script and the result, and the rest of
             // the script is still written.
-            Err(e) => plan.failures.push((index, e.to_string())),
+            Err(e) => record_failure(&mut plan.failures, index, e),
         }
     }
 
@@ -2319,6 +2399,128 @@ fn order_by_dependencies<T>(items: Vec<T>, dependencies: &[Vec<usize>]) -> Vec<T
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
+/// What the script's INSERTs of one table read and write. **The one rule** for which columns a
+/// script fills is the shared insertable rule: [`crate::insertable::insertable_columns`] on the
+/// table's design, or the same rule read from the catalogue
+/// ([`crate::insertable::TargetColumns`]) for a table known only by its CREATE text, so neither
+/// path writes a computed, generated or rowversion column.
+struct TableData {
+    /// The table the rows are read from.
+    source: String,
+    /// The table the statements insert into, each part quoted on its own.
+    target: String,
+    /// The columns read, quoted, or `*` when nothing narrower is known.
+    select_list: String,
+    /// The clause an "always" identity among those columns needs.
+    overriding: Option<&'static str>,
+    /// The switch that lets explicit identity values in, when an identity column is written.
+    identity: Option<gogosql_data::admin::IdentityInsert>,
+}
+
+impl TableData {
+    fn plan(
+        conn: &mut dyn DriverConnection,
+        admin: &gogosql_data::admin::EngineAdmin,
+        engine: gogosql_data::admin::Engine,
+        dialect: &dyn Dialect,
+        node: &MetadataNode,
+        definition: Option<&TableDefinition>,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Self> {
+        let source = node
+            .qualified_name
+            .clone()
+            .unwrap_or_else(|| dialect.quote_identifier(&node.name));
+        // Each part quoted on its own, so a dot inside a name is not taken for a separator.
+        let target = match node.schema_name.as_deref() {
+            Some(s) if !s.is_empty() => format!(
+                "{}.{}",
+                dialect.quote_identifier(s),
+                dialect.quote_identifier(&node.name)
+            ),
+            _ => dialect.quote_identifier(&node.name),
+        };
+        let identity = admin.identity_insert(dialect, &target);
+        let (columns, overriding, writes_identity) = match definition {
+            Some(design) => {
+                let insertable = crate::insertable::insertable_columns(design, engine);
+                let writes_identity = insertable.columns.iter().any(|c| c.identity.is_some());
+                let columns: Vec<String> =
+                    insertable.columns.iter().map(|c| c.name.clone()).collect();
+                (columns, insertable.overriding, writes_identity)
+            }
+            None => {
+                let (shape, _) = query(
+                    conn,
+                    &format!("SELECT * FROM {source} WHERE 1 = 0"),
+                    0,
+                    cancel,
+                )?;
+                let target_columns = crate::insertable::TargetColumns::read(
+                    conn,
+                    engine,
+                    dialect,
+                    &crate::insertable::TargetTable {
+                        database: None,
+                        schema: node.schema_name.as_deref().filter(|s| !s.is_empty()),
+                        table: &node.name,
+                    },
+                    cancel,
+                )?;
+                let (keep, overriding) =
+                    target_columns.split(engine, shape.iter().map(|c| c.name.as_str()));
+                let columns: Vec<String> = shape
+                    .into_iter()
+                    .zip(keep)
+                    .filter_map(|(c, keep)| keep.then_some(c.name))
+                    .collect();
+                let writes_identity = match &identity {
+                    Some(identity) => {
+                        let identities = identity_columns(conn, &identity.probe, cancel)?;
+                        columns
+                            .iter()
+                            .any(|c| identities.iter().any(|i| i.eq_ignore_ascii_case(c)))
+                    }
+                    None => false,
+                };
+                (columns, overriding, writes_identity)
+            }
+        };
+        let select_list = if columns.is_empty() {
+            "*".to_string()
+        } else {
+            columns
+                .iter()
+                .map(|c| dialect.quote_identifier(c))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Ok(Self {
+            source,
+            target,
+            select_list,
+            overriding,
+            identity: identity.filter(|_| writes_identity),
+        })
+    }
+}
+
+/// The identity columns an [`gogosql_data::admin::IdentityInsert`] probe names; a probe the
+/// server cannot answer means none, a cancel or a lost connection stops the caller.
+fn identity_columns(
+    conn: &mut dyn DriverConnection,
+    probe: &str,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<String>> {
+    cancel.check()?;
+    match conn.query_strings(probe, &[]) {
+        Ok(names) => Ok(names),
+        Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
+        Err(e) if e.is_connection_lost() => Err(e),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 /// Writes the script the plan describes.
 fn write_script(
     file: File,
@@ -2385,7 +2587,7 @@ fn write_script(
             &format!(
                 "-- Not in this script: {}: {}{NEW_LINE}",
                 crate::text::comment_text(&name_of(&objects[*index])),
-                crate::text::comment_text(reason)
+                crate::text::comment_text(&reason.to_string())
             ),
         )?;
     }
@@ -2406,10 +2608,25 @@ fn write_script(
             .collect();
         for index in drop_order {
             let node = &objects[index];
-            if endpoint.can_script(node, ScriptKind::Drop)
-                && let Some(drop) = endpoint.script(conn, node, ScriptKind::Drop)?
-            {
-                put(&mut writer, &format!("{}{after_statement}", drop.trim()))?;
+            if !endpoint.can_script(node, ScriptKind::Drop) {
+                continue;
+            }
+            match endpoint.script(conn, node, ScriptKind::Drop) {
+                Ok(Some(drop)) => put(&mut writer, &format!("{}{after_statement}", drop.trim()))?,
+                Ok(None) => {}
+                Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+                // As for a definition: said in the script and the result, and the rest written.
+                Err(e) => {
+                    put(
+                        &mut writer,
+                        &format!(
+                            "-- No DROP for {}: {}{NEW_LINE}",
+                            crate::text::comment_text(&name_of(node)),
+                            crate::text::comment_text(&e.to_string())
+                        ),
+                    )?;
+                    record_failure(&mut plan.failures, index, e);
+                }
             }
         }
     }
@@ -2473,17 +2690,13 @@ fn write_script(
         section(&mut writer, "Data")?;
         writer.flush()?;
         // The statements are written by the SQL format itself, straight into the same file through
-        // a second handle that shares its position; the script goes on after it.
-        let format = SqlInsertDataFormat;
-        let output = Box::new(data_file);
-        let mut sink = crate::formats::sql_insert::SqlInsertSink::new(
-            output,
-            &format.create_options(),
-            dialect.clone(),
-            None,
-            true,
-        );
+        // a second handle that shares its position; the script goes on after it. Each table gets
+        // a sink of its own, so a table whose rows cannot be read is cut back out of the file
+        // (to where its rows began) and the next one starts clean.
+        let mut data_file = data_file;
+        let options = SqlInsertDataFormat.create_options();
         let admin = gogosql_data::admin::for_provider(&dialect.provider_id());
+        let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
         let count = plan.tables.len();
         for (position, table) in plan.tables.iter().enumerate() {
             let node = &objects[table.index];
@@ -2497,79 +2710,81 @@ fn write_script(
                     node.name.clone(),
                 ],
             );
-            let source = node
-                .qualified_name
-                .clone()
-                .unwrap_or_else(|| dialect.quote_identifier(&node.name));
-            // Each part quoted on its own, so a dot inside a name is not taken for a separator.
-            let target = match node.schema_name.as_deref() {
-                Some(s) if !s.is_empty() => format!(
-                    "{}.{}",
-                    dialect.quote_identifier(s),
-                    dialect.quote_identifier(&node.name)
-                ),
-                _ => dialect.quote_identifier(&node.name),
-            };
-            // A table created with an identity column takes the script's explicit key values only
-            // once the engine is asked to.
-            let identity = table
-                .definition
-                .as_ref()
-                .filter(|d| d.columns.iter().any(|c| c.identity.is_some()))
-                .and_then(|_| admin.identity_insert(dialect.as_ref(), &target));
-            if let Some(identity) = &identity {
-                sink.statement(&identity.on)?;
+            let start = data_file.stream_position()?;
+            let written = (|| -> GgsResult<u64> {
+                let data = TableData::plan(
+                    conn,
+                    &admin,
+                    engine,
+                    dialect.as_ref(),
+                    node,
+                    table.definition.as_ref(),
+                    cancel,
+                )?;
+                let mut sink = crate::formats::sql_insert::SqlInsertSink::new(
+                    Box::new(data_file.try_clone()?),
+                    &options,
+                    dialect.clone(),
+                    None,
+                    true,
+                );
+                sink.set_overriding(data.overriding);
+                if let Some(identity) = &data.identity {
+                    sink.statement(&identity.on)?;
+                }
+                let shared = std::cell::RefCell::new(&mut sink);
+                // The table's own column names (not made unique): the statements insert into
+                // those columns.
+                let written = stream_query(
+                    conn,
+                    &format!("SELECT {} FROM {}", data.select_list, data.source),
+                    request.max_rows,
+                    request.batch_size,
+                    false,
+                    cancel,
+                    &mut |schema| {
+                        MultiTableDataSink::begin_table(
+                            &mut **shared.borrow_mut(),
+                            TableName {
+                                display: &node.name,
+                                quoted: Some(&data.target),
+                            },
+                            schema,
+                            cancel,
+                        )
+                    },
+                    &mut |b| MultiTableDataSink::write(&mut **shared.borrow_mut(), b, cancel),
+                    &mut |_| {},
+                )?;
+                MultiTableDataSink::end_table(&mut sink, cancel)?;
+                if let Some(identity) = &data.identity {
+                    sink.statement(&identity.off)?;
+                }
+                MultiTableDataSink::complete(&mut sink, cancel)?;
+                Ok(written)
+            })();
+            match written {
+                Ok(written) => {
+                    plan.rows.insert(table.index, written);
+                }
+                Err(GgsError::Cancelled) => return Err(GgsError::Cancelled),
+                // The sink is gone (and flushed what it held): the table's half-written rows are
+                // cut off, the reason said in their place, and the next table goes on.
+                Err(e) => {
+                    data_file.set_len(start)?;
+                    data_file.seek(SeekFrom::Start(start))?;
+                    data_file.write_all(
+                        format!(
+                            "-- No data for {}: {}{NEW_LINE}{NEW_LINE}",
+                            crate::text::comment_text(&name_of(node)),
+                            crate::text::comment_text(&e.to_string())
+                        )
+                        .as_bytes(),
+                    )?;
+                    record_failure(&mut plan.failures, table.index, e);
+                }
             }
-            // Only the columns that take a value: computed, generated and rowversion columns
-            // are left out, and an "always" identity is written with the engine's override
-            // clause (or left out where there is none). Without a definition, every column.
-            let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
-            let insertable = table
-                .definition
-                .as_ref()
-                .map(|d| crate::insertable::insertable_columns(d, engine));
-            let select_list = match &insertable {
-                Some(i) if !i.columns.is_empty() => i
-                    .columns
-                    .iter()
-                    .map(|c| dialect.quote_identifier(&c.name))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                _ => "*".to_string(),
-            };
-            sink.set_overriding(insertable.as_ref().and_then(|i| i.overriding));
-            let shared = std::cell::RefCell::new(&mut sink);
-            // The table's own column names (not made unique): the statements insert into those
-            // columns.
-            let written = stream_query(
-                conn,
-                &format!("SELECT {select_list} FROM {source}"),
-                request.max_rows,
-                request.batch_size,
-                false,
-                cancel,
-                &mut |schema| {
-                    MultiTableDataSink::begin_table(
-                        &mut **shared.borrow_mut(),
-                        TableName {
-                            display: &node.name,
-                            quoted: Some(&target),
-                        },
-                        schema,
-                        cancel,
-                    )
-                },
-                &mut |b| MultiTableDataSink::write(&mut **shared.borrow_mut(), b, cancel),
-                &mut |_| {},
-            )?;
-            MultiTableDataSink::end_table(&mut sink, cancel)?;
-            if let Some(identity) = &identity {
-                sink.statement(&identity.off)?;
-            }
-            plan.rows.insert(table.index, written);
         }
-        MultiTableDataSink::complete(&mut sink, cancel)?;
-        drop(sink);
         // SQL Server wants a view or a routine to start a batch of its own.
         if !terminator.is_empty() {
             put(&mut writer, separator.trim_start())?;

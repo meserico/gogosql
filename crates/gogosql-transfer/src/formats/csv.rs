@@ -109,7 +109,7 @@ impl CsvSource {
             let input = self
                 .input
                 .take()
-                .ok_or_else(|| invalid_operation("The file was already read."))?;
+                .ok_or_else(|| not_supported("The file was already read."))?;
             let stream = self.encoding.reader(input).map_err(io_error)?;
             self.reader = Some(
                 csv::ReaderBuilder::new()

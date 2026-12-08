@@ -58,6 +58,8 @@ pub enum TransferError {
     ParquetRepeatedColumns,
     /// A Parquet row group says it has more rows than its columns hold.
     ParquetRowGroupDamaged(usize),
+    /// A JSON record (1-based) is not an object, so it has no named columns to map.
+    JsonRecordNotObject(u64),
     /// Rows could not be buffered to a temporary file.
     SpoolFailed(String),
     /// The format (its display-name key) is only written, never read.
@@ -71,6 +73,14 @@ pub enum TransferError {
     },
     /// A value cannot be stored in the Parquet column chosen for it without changing it.
     ParquetValueLossy { column: String, value: String },
+    /// A table of a structure script for which the engine gave neither a design nor a CREATE
+    /// statement.
+    ScriptNoDefinition,
+    /// The engine cannot write the definition of an object of this kind (a view or a routine).
+    ScriptKindUnsupported,
+    /// Objects of this kind (a sequence, a trigger, an index…) are never put in a structure
+    /// script.
+    ScriptKindNotScripted,
     /// Anything else that stops a transfer: the technical detail is shown as the argument.
     Failed(String),
 }
@@ -133,6 +143,9 @@ impl From<TransferError> for GgsError {
             E::ParquetRowGroupDamaged(group) => {
                 detail("GGS-TRF-0027", "Error_ParquetRowGroupDamaged").arg(group)
             }
+            E::JsonRecordNotObject(record) => {
+                detail("GGS-TRF-0034", "Error_JsonRecordNotObject").arg(record)
+            }
             E::SpoolFailed(d) => detail("GGS-TRF-0028", "Error_TransferSpoolFailed").technical(d),
             E::WriteOnlyFormat(format) => {
                 detail("GGS-TRF-0029", "Error_FormatWriteOnly").arg(format)
@@ -150,6 +163,12 @@ impl From<TransferError> for GgsError {
             E::UpsertKeyNotWritable(column) => {
                 detail("GGS-TRF-0033", "Error_UpsertKeyNotWritable").arg(column)
             }
+            E::ScriptNoDefinition => detail("GGS-TRF-0035", "Error_ScriptNoDefinition")
+                .technical("The engine gave no definition for it."),
+            E::ScriptKindUnsupported => detail("GGS-TRF-0036", "Error_ScriptKindUnsupported")
+                .technical("This engine does not script objects of this kind."),
+            E::ScriptKindNotScripted => detail("GGS-TRF-0037", "Error_ScriptKindNotScripted")
+                .technical("Objects of this kind are not scripted."),
             E::Failed(d) => detail("GGS-TRF-0100", "Error_TransferFailed")
                 .arg(&d)
                 .technical(d),

@@ -112,11 +112,12 @@ pub struct Answer {
 impl Dialog {
     /// Parses a plugin's description: bounded in size, tables cut to [`MAX_TABLE_ROWS`], and a
     /// dialog without buttons gets an OK one so it can be answered.
-    pub fn parse(json: &str) -> Result<Self, String> {
+    pub fn parse(json: &str) -> Result<Self, crate::PluginError> {
         if json.len() > MAX_DIALOG_BYTES {
-            return Err("the dialog description is too large".into());
+            return Err(crate::PluginError::DialogTooLarge);
         }
-        let mut dialog: Dialog = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        let mut dialog: Dialog = serde_json::from_str(json)
+            .map_err(|e| crate::PluginError::DialogInvalid(e.to_string()))?;
         for item in &mut dialog.items {
             if let Item::Table { rows, .. } = item {
                 rows.truncate(MAX_TABLE_ROWS);

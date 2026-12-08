@@ -1,6 +1,7 @@
 //! The plugin manifest: who the plugin is, what it offers and the capabilities it asks for. A
 //! capability not declared here is refused at run time, whatever the module imports.
 
+use crate::errors::PluginError;
 use serde::{Deserialize, Serialize};
 
 /// The name of the WebAssembly custom section that carries the manifest JSON.
@@ -132,8 +133,9 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    pub fn parse(json: &str) -> Result<Self, String> {
-        let m: Manifest = serde_json::from_str(json).map_err(|e| format!("manifest: {e}"))?;
+    pub fn parse(json: &str) -> Result<Self, PluginError> {
+        let m: Manifest =
+            serde_json::from_str(json).map_err(|e| PluginError::ManifestJson(e.to_string()))?;
         m.validate()?;
         Ok(m)
     }
@@ -143,7 +145,7 @@ impl Manifest {
     }
 
     /// Ids are file names and menu keys: kept to a safe alphabet.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), PluginError> {
         let ok_id = |s: &str| {
             !s.is_empty()
                 && s.len() <= 64
@@ -151,7 +153,7 @@ impl Manifest {
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
         };
         if !ok_id(&self.id) {
-            return Err(format!("manifest: invalid id '{}'", self.id));
+            return Err(PluginError::InvalidId(self.id.clone()));
         }
         // The module is stored as `<id>.wasm` beside `<id>.json`: the id the store's own state
         // file takes is reserved (in any case, for case-insensitive file systems).
@@ -159,35 +161,42 @@ impl Manifest {
         if self.id.eq_ignore_ascii_case(crate::store::STATE_STEM)
             || gogosql_abstractions::file_names::is_reserved_device_name(&self.id)
         {
-            return Err(format!("manifest: the id '{}' is reserved", self.id));
+            return Err(PluginError::ReservedId(self.id.clone()));
         }
         if self.name.trim().is_empty() {
-            return Err("manifest: the name is missing".into());
+            return Err(PluginError::NameMissing);
         }
         if !self.commands.is_empty() && !self.has(Permission::Commands) {
-            return Err("manifest: commands need the 'commands' permission".into());
+            return Err(PluginError::PermissionMissing("commands"));
         }
         if !self.export_formats.is_empty() && !self.has(Permission::Export) {
-            return Err("manifest: export formats need the 'export' permission".into());
+            return Err(PluginError::PermissionMissing("export"));
         }
         // Two commands or formats with one id would collide in the menus and the palette.
         for (i, c) in self.commands.iter().enumerate() {
             if !ok_id(&c.id) {
-                return Err(format!("manifest: invalid command id '{}'", c.id));
+                return Err(PluginError::InvalidId(c.id.clone()));
+            }
+            if c.title.trim().is_empty() {
+                return Err(PluginError::TitleMissing(c.id.clone()));
             }
             if self.commands[..i].iter().any(|o| o.id == c.id) {
-                return Err(format!("manifest: the command id '{}' is repeated", c.id));
+                return Err(PluginError::DuplicateId(c.id.clone()));
             }
         }
         for (i, f) in self.export_formats.iter().enumerate() {
             if self.export_formats[..i].iter().any(|o| o.id == f.id) {
-                return Err(format!(
-                    "manifest: the export format id '{}' is repeated",
-                    f.id
-                ));
+                return Err(PluginError::DuplicateId(f.id.clone()));
             }
-            if !ok_id(&f.id) || !f.extension.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Err(format!("manifest: invalid export format '{}'", f.id));
+            if !ok_id(&f.id) {
+                return Err(PluginError::InvalidId(f.id.clone()));
+            }
+            // The extension names the exported file: without one the file has none.
+            if f.extension.is_empty() || !f.extension.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err(PluginError::InvalidExtension(f.id.clone()));
+            }
+            if f.title.trim().is_empty() {
+                return Err(PluginError::TitleMissing(f.id.clone()));
             }
             for (i, setting) in f.settings.iter().enumerate() {
                 let bad = !ok_id(&setting.id)
@@ -205,10 +214,10 @@ impl Manifest {
                         SettingKind::Text => false,
                     };
                 if bad {
-                    return Err(format!(
-                        "manifest: invalid setting '{}' of export format '{}'",
-                        setting.id, f.id
-                    ));
+                    return Err(PluginError::InvalidSetting {
+                        format: f.id.clone(),
+                        setting: setting.id.clone(),
+                    });
                 }
             }
         }
@@ -302,6 +311,19 @@ mod tests {
         let m = Manifest::parse(ok).unwrap();
         assert!(m.has(Permission::EditorWrite) && !m.has(Permission::Query));
         assert!(Manifest::parse(r#"{"id":"../x","name":"n"}"#).is_err());
+        // Titles and an extension are required: they name menu entries and the exported file.
+        assert!(
+            Manifest::parse(r#"{"id":"a","name":"n","permissions":["commands"],"commands":[{"id":"c","title":" "}]}"#)
+                .is_err()
+        );
+        assert!(
+            Manifest::parse(r#"{"id":"a","name":"n","permissions":["export"],"exportFormats":[{"id":"f","title":"F","extension":""}]}"#)
+                .is_err()
+        );
+        assert!(
+            Manifest::parse(r#"{"id":"a","name":"n","permissions":["export"],"exportFormats":[{"id":"f","title":"","extension":"txt"}]}"#)
+                .is_err()
+        );
         assert!(Manifest::parse(r#"{"id":"Plugins","name":"n"}"#).is_err());
         assert!(
             Manifest::parse(r#"{"id":"a","name":"n","commands":[{"id":"c","title":"t"}]}"#)

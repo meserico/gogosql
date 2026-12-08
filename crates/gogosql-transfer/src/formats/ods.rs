@@ -32,8 +32,9 @@ const SPREADSHEET_MEDIA_TYPE: &str = "application/vnd.oasis.opendocument.spreads
 const MAXIMUM_ROWS: usize = super::SHEET_MAX_ROWS;
 /// The most columns a sheet holds.
 const MAXIMUM_COLUMNS: usize = super::SHEET_MAX_COLUMNS;
-/// The most bytes of text repeated cells may expand one row to: a long value repeated across
-/// cells is copied for each one, so the column limit alone does not bound the memory. Rows are
+/// The most bytes of text expansion may add to one row: a long value repeated across cells is
+/// copied for each one, and a `<text:s text:c="n"/>` stands for `n` spaces, so neither the
+/// column limit nor the file size bounds the memory. Rows are
 /// handed out one at a time, so only a row is ever held: repeated rows need no budget.
 const MAXIMUM_ROW_BYTES: usize = 1 << 28;
 
@@ -327,10 +328,13 @@ impl<R: std::io::BufRead> OdsReader<R> {
                                 // Runs of spaces are stored as an element with a count, because
                                 // XML collapses whitespace; reading only the text would squeeze
                                 // "a   b" into "ab".
-                                b"s" => text.extend(std::iter::repeat_n(
-                                    ' ',
-                                    repeat_count(attribute(start, "c", at)?, 10_000),
-                                )),
+                                // Charged like repeated cells: a few bytes of XML stand
+                                // for thousands of spaces.
+                                b"s" => {
+                                    let count = repeat_count(attribute(start, "c", at)?, 10_000);
+                                    self.budget.charge(count)?;
+                                    text.extend(std::iter::repeat_n(' ', count));
+                                }
                                 b"tab" => text.push('\t'),
                                 b"line-break" => text.push('\n'),
                                 _ => {}
@@ -665,7 +669,7 @@ struct OdsSink {
     columns: usize,
     /// Rows written to the current sheet, header included, checked against the sheet's limit.
     rows: usize,
-    /// Reused for each row, so writing allocates per row rather than per cell.
+    /// Reused for each row, so the row's markup is not allocated anew.
     buffer: String,
 }
 
@@ -814,7 +818,7 @@ impl OdsSink {
 
     fn add_rows(&mut self, rows: &[DataRow], cancel: &CancellationToken) -> GgsResult<()> {
         if self.sheet == SheetState::None {
-            return Err(invalid_operation(
+            return Err(not_supported(
                 "Rows were written before the table they belong to was started.",
             ));
         }
@@ -850,19 +854,18 @@ impl OdsSink {
         let archive = self
             .archive
             .take()
-            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+            .ok_or_else(|| not_supported("The file was already completed."))?;
         let mut file = archive.finish().map_err(io_error)?;
         let mut output = self
             .output
             .take()
-            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+            .ok_or_else(|| not_supported("The file was already completed."))?;
         file.seek(std::io::SeekFrom::Start(0)).map_err(io_error)?;
         std::io::copy(&mut file, &mut output).map_err(io_error)?;
         output.flush().map_err(io_error)
     }
 }
 
-/// Writes one line of a cell as an ODF paragraph.
 /// The typed value of a cell: numbers, dates, times and booleans are stored as such, so the
 /// spreadsheet sorts, sums and aligns them as it does the Excel export's. A number a double
 /// cannot hold exactly stays text, by the same rule as the Excel export.
@@ -937,55 +940,50 @@ fn time_of_duration(value: String) -> String {
     parse().unwrap_or(value)
 }
 
+/// Writes one line of a cell as an ODF paragraph, straight into `out`.
 fn paragraph(line: &str, out: &mut String) {
-    let chars: Vec<char> = line.chars().collect();
-    let mut literal = String::new();
-    let mut inner = String::new();
-    let flush = |literal: &mut String, inner: &mut String| {
-        if !literal.is_empty() {
-            xml_escape_text(literal, inner);
-            literal.clear();
-        }
-    };
-    let mut index = 0;
-    while index < chars.len() {
-        let c = chars[index];
-        if c == '\t' {
-            flush(&mut literal, &mut inner);
-            inner.push_str("<text:tab />");
-            index += 1;
-            continue;
-        }
-        if c != ' ' {
-            literal.push(c);
-            index += 1;
-            continue;
-        }
-        let mut end = index;
-        while end < chars.len() && chars[end] == ' ' {
-            end += 1;
-        }
-        let count = end - index;
-        let interior =
-            index > 0 && end < chars.len() && chars[index - 1] != '\t' && chars[end] != '\t';
-        // A single space between two words survives as it is; any other run — several spaces, or
-        // one at either end of the line or beside a tab — would be collapsed.
-        if count == 1 && interior {
-            literal.push(' ');
-        } else {
-            flush(&mut literal, &mut inner);
-            inner.push_str(&format!("<text:s text:c=\"{count}\" />"));
-        }
-        index = end;
-    }
-    flush(&mut literal, &mut inner);
-    if inner.is_empty() {
+    if line.is_empty() {
         out.push_str("<text:p />");
-    } else {
-        out.push_str("<text:p>");
-        out.push_str(&inner);
-        out.push_str("</text:p>");
+        return;
     }
+    out.push_str("<text:p>");
+    let bytes = line.as_bytes();
+    // The start of the text not yet written.
+    let mut literal = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\t' => {
+                xml_escape_text(&line[literal..index], out);
+                out.push_str("<text:tab />");
+                index += 1;
+                literal = index;
+            }
+            b' ' => {
+                let mut end = index;
+                while end < bytes.len() && bytes[end] == b' ' {
+                    end += 1;
+                }
+                let count = end - index;
+                let interior = index > 0
+                    && end < bytes.len()
+                    && bytes[index - 1] != b'\t'
+                    && bytes[end] != b'\t';
+                // A single space between two words survives as it is; any other run (several
+                // spaces, or one at either end of the line or beside a tab) would be collapsed.
+                if !(count == 1 && interior) {
+                    xml_escape_text(&line[literal..index], out);
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "<text:s text:c=\"{count}\" />");
+                    literal = end;
+                }
+                index = end;
+            }
+            _ => index += 1,
+        }
+    }
+    xml_escape_text(&line[literal..], out);
+    out.push_str("</text:p>");
 }
 
 impl DataSink for OdsSink {
@@ -1142,6 +1140,35 @@ mod tests {
             r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row><table:table-cell table:number-columns-repeated="16000"><text:p>{value}</text:p></table:table-cell></table:table-row></table:table></r>"#
         );
         assert!(read_rows(doc.as_bytes(), None, MAXIMUM_ROWS).is_err());
+    }
+
+    #[test]
+    fn runs_of_spaces_count_against_the_row_budget() {
+        // 30,000 elements of 25 bytes describe 300 MB of spaces: refused, not allocated.
+        let spaces = r#"<text:s text:c="10000"/>"#.repeat(30_000);
+        let doc = format!(
+            r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row><table:table-cell><text:p>{spaces}</text:p></table:table-cell></table:table-row></table:table></r>"#
+        );
+        assert!(read_rows(doc.as_bytes(), None, MAXIMUM_ROWS).is_err());
+        // A few runs read as spaces.
+        let doc = r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row><table:table-cell><text:p>a<text:s text:c="3"/>b</text:p></table:table-cell></table:table-row></table:table></r>"#;
+        let rows = read_rows(doc.as_bytes(), None, MAXIMUM_ROWS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows[0][0], "a   b");
+    }
+
+    #[test]
+    fn paragraphs_keep_spaces_and_tabs() {
+        let mut out = String::new();
+        paragraph(" a  b\tc d<", &mut out);
+        assert_eq!(
+            out,
+            r#"<text:p><text:s text:c="1" />a<text:s text:c="2" />b<text:tab />c d&lt;</text:p>"#
+        );
+        out.clear();
+        paragraph("", &mut out);
+        assert_eq!(out, "<text:p />");
     }
 
     #[test]

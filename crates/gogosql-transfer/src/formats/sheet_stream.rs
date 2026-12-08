@@ -7,7 +7,7 @@
 //! thread and hands over the header, then the rows, through a bounded channel. Dropping the
 //! source stops the thread at its next row.
 
-use crate::format::{check, invalid_operation};
+use crate::format::{check, not_supported};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, GgsResult, Value, ValueKind,
 };
@@ -64,7 +64,7 @@ impl SheetStream {
             Err(e) => {
                 // No thread, no rows: the failure is the first thing the source reads.
                 let (sender, receiver) = sync_channel(1);
-                let _ = sender.send(Err(invalid_operation(e.to_string())));
+                let _ = sender.send(Err(not_supported(e.to_string())));
                 receiver
             }
         };
@@ -85,7 +85,7 @@ impl SheetStream {
             Ok(Ok(Item::Row(_))) => {
                 // Nothing after this is read: a later batch must not wait on the reader.
                 self.finished = true;
-                return Err(invalid_operation("The sheet sent rows before its columns."));
+                return Err(not_supported("The sheet sent rows before its columns."));
             }
             Ok(Err(e)) => {
                 self.finished = true;
@@ -149,7 +149,7 @@ mod tests {
         let mut stream = SheetStream::spawn(|out| {
             out.columns(vec!["a".into(), "b".into()]);
             out.row(vec![Value::Text("1".into())]);
-            Err(invalid_operation("broken"))
+            Err(not_supported("broken"))
         });
         let cancel = CancellationToken::new();
         assert_eq!(stream.schema().unwrap().columns.len(), 2);

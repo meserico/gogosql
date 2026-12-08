@@ -23,7 +23,9 @@ use egui::RichText;
 use gogosql_abstractions::{CancellationToken, NotificationSeverity};
 use gogosql_data::Session;
 use gogosql_plugins::ui::{Answer, Dialog, Item, Placement};
-use gogosql_plugins::{Effects, Entry, Invocation, Limits, Manifest, Permission, PluginStore};
+use gogosql_plugins::{
+    Effects, Entry, Invocation, Limits, Manifest, Permission, PluginError, PluginStore,
+};
 use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -52,7 +54,7 @@ struct Job {
     name: String,
     /// The file an export is written to.
     file: Option<std::path::PathBuf>,
-    receiver: Receiver<Result<Effects, String>>,
+    receiver: Receiver<Result<Effects, PluginError>>,
     cancel: CancellationToken,
 }
 
@@ -192,11 +194,7 @@ fn save_store(state: &AppState, store: &PluginStore) {
     let snapshot = store.snapshot();
     state.stores.write_file("plugin store", move || {
         snapshot.write().map_err(|e| {
-            gogosql_abstractions::GgsError::detailed(
-                gogosql_abstractions::ErrorDetail::new("Plugins_SaveFailed")
-                    .code("GGS-PLG-0001")
-                    .technical(e.to_string()),
-            )
+            gogosql_abstractions::GgsError::from(PluginError::SaveFailed(e.to_string()))
         })
     });
 }
@@ -588,14 +586,19 @@ fn spawn_export(
     }
 }
 
+/// A plugin failure as the coded, localized text a view shows inline.
+fn plugin_error_text(error: PluginError) -> String {
+    crate::results::file_io::error_text(&gogosql_abstractions::GgsError::from(error))
+}
+
 fn write_export(
     request: &ExportRequest,
     path: &std::path::Path,
     cancel: &CancellationToken,
-) -> Result<Effects, String> {
+) -> Result<Effects, PluginError> {
     use std::io::Write;
     let (wasm, _) = modules::load(&request.wasm)?;
-    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let file = std::fs::File::create(path)?;
     let mut out = gogosql_plugins::LimitedWriter::new(std::io::BufWriter::new(file), request.limit);
     let effects = gogosql_plugins::export_grid(
         &wasm,
@@ -608,7 +611,7 @@ fn write_export(
         cancel,
         &mut out,
     )?;
-    out.into_inner().flush().map_err(|e| e.to_string())?;
+    out.into_inner().flush()?;
     Ok(effects)
 }
 
@@ -980,7 +983,7 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) -> Vec<String> {
     });
     for (name, file, result) in finished {
         match result {
-            Err(error) if error == gogosql_plugins::host::STOPPED => state.notify_simple(
+            Err(PluginError::Stopped) => state.notify_simple(
                 NotificationSeverity::Information,
                 "Plugins_Message",
                 Some("Plugins_Stopped"),
@@ -990,7 +993,7 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) -> Vec<String> {
                 NotificationSeverity::Error,
                 "Plugins_Failed",
                 Some("Tools_FailedText"),
-                &[name, error.chars().take(500).collect()],
+                &[name, plugin_error_text(error).chars().take(500).collect()],
             ),
             Ok(effects) => {
                 for n in effects.notifications {
@@ -1088,7 +1091,8 @@ pub fn menu(ui: &mut egui::Ui, state: &mut AppState) {
 pub struct PluginsView {
     dialog: Option<crate::file_dialogs::PendingDialog>,
     /// The module being read, validated and copied off the UI thread.
-    install: Option<super::file_job::FileJob<Result<gogosql_plugins::PreparedInstall, String>>>,
+    install:
+        Option<super::file_job::FileJob<Result<gogosql_plugins::PreparedInstall, PluginError>>>,
     /// The store's own file work (an install's swap, a removal), with the message it ends with.
     store_job: Option<super::file_job::FileJob<String>>,
     message: Option<String>,
@@ -1120,7 +1124,10 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
     let mut remove = None;
     let loaded = with_store(state, |store| {
         for (id, error) in &store.broken {
-            ui.colored_label(ui.visuals().error_fg_color, format!("{id}: {error}"));
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                format!("{id}: {}", plugin_error_text(error.clone())),
+            );
         }
         let accordion = crate::accordion::Accordion::new("plugins");
         for p in &mut store.plugins {
@@ -1211,7 +1218,11 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
             if let Some(p) = store.get(&id) {
                 modules::forget(&p.path);
             }
-            store.remove(&id).err().unwrap_or_default()
+            store
+                .remove(&id)
+                .err()
+                .map(plugin_error_text)
+                .unwrap_or_default()
         });
     }
     if ui
@@ -1244,7 +1255,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
     if let Some(done) = super::file_job::take_finished(&mut view.install) {
-        match done.and_then(|done| done) {
+        match done.and_then(|done| done.map_err(plugin_error_text)) {
             Ok(prepared) => {
                 // The swap renames files and saves the store: off the UI thread too.
                 view.store_job = store_job(ui.ctx(), move |store| {
@@ -1253,7 +1264,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
                     modules::forget(&prepared.target);
                     match store.register(prepared) {
                         Ok(m) => tf_strings("Plugins_Installed", &[m.name]),
-                        Err(e) => e,
+                        Err(e) => plugin_error_text(e),
                     }
                 });
                 if view.store_job.is_none() {
@@ -1301,6 +1312,7 @@ fn intern_extension(ext: &str) -> &'static [&'static str] {
 /// **Proxy** (GoF) over the plugin modules on disk: each is read once, off the UI thread, and
 /// kept with whether it streams until an install replaces the file ([`forget`]).
 mod modules {
+    use gogosql_plugins::PluginError;
     use parking_lot::Mutex;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -1324,7 +1336,7 @@ mod modules {
     }
 
     /// The module, read now if it is not cached. Called only off the UI thread.
-    pub fn load(path: &Path) -> Result<Module, String> {
+    pub fn load(path: &Path) -> Result<Module, PluginError> {
         let generation = match with(|c| {
             c.loaded
                 .get(path)
@@ -1334,7 +1346,8 @@ mod modules {
             Ok(m) => return Ok(m),
             Err(generation) => generation,
         };
-        let wasm = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
+        let wasm =
+            std::fs::read(path).map_err(|e| PluginError::Io(format!("{}: {e}", path.display())));
         let module = wasm.map(|w| {
             let streaming = gogosql_plugins::host::supports_streaming(&w);
             (Arc::new(w), streaming)
@@ -1462,8 +1475,8 @@ struct PluginSink {
 }
 
 impl PluginSink {
-    fn fail(&self, e: String) -> gogosql_abstractions::GgsError {
-        gogosql_abstractions::GgsError::Other(format!("{}: {e}", self.manifest.name))
+    fn fail(&self, e: PluginError) -> gogosql_abstractions::GgsError {
+        gogosql_abstractions::GgsError::from(e)
     }
     fn emit(&mut self, bytes: &[u8]) -> gogosql_abstractions::GgsResult<()> {
         use std::io::Write;
@@ -1471,10 +1484,7 @@ impl PluginSink {
         if let Some(limit) = self.limit
             && self.written > limit
         {
-            return Err(self.fail(format!(
-                "the export exceeds its size limit of {} MiB",
-                limit.div_ceil(1024 * 1024)
-            )));
+            return Err(self.fail(PluginError::ExportTooLarge(limit.div_ceil(1024 * 1024))));
         }
         self.output
             .write_all(bytes)
@@ -1513,8 +1523,7 @@ impl gogosql_transfer::format::DataSink for PluginSink {
         if let Some(stream) = self.stream.as_mut() {
             let out = stream
                 .rows(&rows_json(rows).to_string())
-                .map_err(|e| e.to_string());
-            let out = out.map_err(|e| self.fail(e))?;
+                .map_err(|e| self.fail(e))?;
             return self.emit(&out);
         }
         let room = ROW_LIMIT.saturating_sub(self.rows.len());

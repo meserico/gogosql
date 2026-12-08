@@ -80,6 +80,12 @@ fn index_cards_show_kinds_prefixes_expressions_and_read_only_reasons() {
         .map(|n| n.accesskit_node().is_disabled())
         .collect();
     assert_eq!(unique, [false, true]);
+    // Its name cannot be edited either (a rename would never be written).
+    let names: Vec<bool> = h
+        .query_all_by_role_and_label(egui::accesskit::Role::TextInput, "Index name")
+        .map(|n| n.accesskit_node().is_disabled())
+        .collect();
+    assert_eq!(names, [false, false, false, true]);
     // Removing stays possible for the read-only index (the last card).
     h.get_all_by_label("Remove index").last().unwrap().click();
     h.run_steps(2);

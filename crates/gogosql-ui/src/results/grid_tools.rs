@@ -209,7 +209,7 @@ impl FindReplace {
 /// The one rule saying whether a cell matches the find text, used by the painted marks, Find,
 /// Replace and Replace All, in the frame or on a background thread. Text is matched where it
 /// lies: a cell is never copied or lowercased whole.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Matcher<'a> {
     needle: &'a str,
     /// `needle` lowercased.
@@ -298,15 +298,35 @@ fn contains_ci(text: &str, lower: &str) -> bool {
     })
 }
 
-/// Top values of a large view being counted.
-type TopValuesJob = aggregates::CellJob<Vec<(Value, usize)>>;
-
-/// A Find or Replace All scanning a large view on a background thread.
-enum FindRun {
+/// What a background Find or Replace All hands back.
+enum FindOut {
     /// The flat index (view row × visible column) of the next match.
-    Next(aggregates::CellJob<Option<usize>>),
+    Next(Option<usize>),
     /// Every matching cell.
-    ReplaceAll(aggregates::CellJob<Vec<(usize, usize)>>),
+    ReplaceAll(Vec<(usize, usize)>),
+}
+
+/// What a background Find or Replace All was started for: the view, the column layout its
+/// flat indexes are read against, the match rule, and the replacement it will write (Replace
+/// All only). Any of them changing makes its answer wrong, so the job is cancelled.
+struct FindKey {
+    generation: u64,
+    visible: Arc<[usize]>,
+    matcher: OwnedMatcher,
+    replacement: Option<String>,
+}
+
+impl FindKey {
+    /// Whether the key still stands for the grid's current view and find settings.
+    fn holds(&self, generation: u64, visible: &Arc<[usize]>, find: &FindReplace) -> bool {
+        self.generation == generation
+            && (Arc::ptr_eq(&self.visible, visible) || self.visible == *visible)
+            && self.matcher.get() == find.matcher()
+            && self
+                .replacement
+                .as_ref()
+                .is_none_or(|r| *r == find.replacement)
+    }
 }
 
 /// The flat cell index (view row × visible column) of the first match walking from `start`.
@@ -479,10 +499,10 @@ pub struct GridTools {
     find_matches: std::cell::RefCell<FindCache>,
     /// The "Top values" submenu's values, for the column and view they were counted over.
     top_values: std::cell::RefCell<Option<((usize, u64), TopValues)>>,
-    /// Top values of a large view being counted in the background, and for what.
-    top_values_running: std::cell::RefCell<Option<((usize, u64), TopValuesJob)>>,
-    /// A Find or Replace All over a large view, and the view generation it scans.
-    find_running: Option<(u64, FindRun)>,
+    /// Top values of a large view being counted in the background, for (column, view).
+    top_values_running: aggregates::JobSlot<(usize, u64), Vec<(Value, usize)>>,
+    /// A Find or Replace All over a large view, and what it scans for.
+    find_running: aggregates::JobSlot<FindKey, FindOut>,
     /// The clipboard being read in the background, and what its text is for.
     clipboard_read: Option<(Pending<Option<String>>, ClipboardUse)>,
     pub formats: HashMap<usize, ColumnFormat>,
@@ -494,7 +514,7 @@ pub struct GridTools {
     /// The grouping panel's groups and what they were computed for.
     groups: Option<(GroupsKey, Arc<Vec<Group>>)>,
     /// Groups of a large view being counted in the background, and for what.
-    groups_running: Option<(GroupsKey, aggregates::CellJob<Vec<Group>>)>,
+    groups_running: aggregates::JobSlot<GroupsKey, Vec<Group>>,
     history: History,
     pub chart: Option<ChartState>,
     /// Foreign-key description text per column: key value → description.
@@ -683,7 +703,11 @@ pub fn top_values(
             .1 += 1;
     }
     let mut all: Vec<(&Value, usize)> = counts.into_values().collect();
-    all.sort_by_key(|v| std::cmp::Reverse(v.1));
+    // Most frequent first; equal counts in value order, so the cut at 30 is the same every run.
+    all.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| super::grid::compare_values(a.0, b.0))
+    });
     all.truncate(30);
     all.into_iter().map(|(v, n)| (v.clone(), n)).collect()
 }
@@ -1011,20 +1035,20 @@ impl ResultGrid {
         {
             return Some(values.clone());
         }
-        let mut running = self.tools.top_values_running.borrow_mut();
-        let values = match running.as_ref() {
-            Some((k, job)) if *k == key => job.poll()?,
-            _ if self.view.len() > aggregates::INLINE_CELLS => {
+        use aggregates::JobPoll;
+        let values = match self.tools.top_values_running.poll(|k| *k == key) {
+            JobPoll::Running => return None,
+            JobPoll::Done(values) => values,
+            JobPoll::Idle if self.view.len() > aggregates::INLINE_CELLS => {
                 let source = self.cell_source(self.view.clone(), vec![column]);
                 let job = aggregates::CellJob::spawn(source, ctx, move |s, stop| {
                     top_values(s, &s.view_rows, column, stop)
                 });
-                *running = Some((key, job));
+                self.tools.top_values_running.start(key, job);
                 return None;
             }
-            _ => top_values(self, &self.view, column, &Default::default()),
+            JobPoll::Idle => top_values(self, &self.view, column, &Default::default()),
         };
-        *running = None;
         let values = Arc::new(values);
         *self.tools.top_values.borrow_mut() = Some((key, values.clone()));
         Some(values)
@@ -1033,26 +1057,33 @@ impl ResultGrid {
     /// The grouping panel's groups, computed again only when the grouping columns or the view
     /// change; a large view on a background thread (`None` until it is done).
     fn groups(&mut self, ctx: &egui::Context) -> Option<Arc<Vec<Group>>> {
-        let key = (self.tools.group_columns.clone(), self.view_generation);
-        if let Some((cached, groups)) = &self.tools.groups
-            && *cached == key
+        let generation = self.view_generation;
+        let columns = &self.tools.group_columns;
+        if let Some(((cached, g), groups)) = &self.tools.groups
+            && cached == columns
+            && *g == generation
         {
             return Some(groups.clone());
         }
-        let cells = self.view.len().saturating_mul(key.0.len());
-        let groups = match &self.tools.groups_running {
-            Some((k, job)) if *k == key => job.poll()?,
-            _ if cells > aggregates::INLINE_CELLS => {
-                let source = self.cell_source(self.view.clone(), key.0.clone());
+        use aggregates::JobPoll;
+        let same = |k: &GroupsKey| k.0 == *columns && k.1 == generation;
+        let cells = self.view.len().saturating_mul(columns.len());
+        let groups = match self.tools.groups_running.poll(same) {
+            JobPoll::Running => return None,
+            JobPoll::Done(groups) => groups,
+            JobPoll::Idle if cells > aggregates::INLINE_CELLS => {
+                let source = self.cell_source(self.view.clone(), columns.clone());
                 let job = aggregates::CellJob::spawn(source, ctx, |s, stop| {
                     group_rows(s, &s.view_rows, &s.columns, stop)
                 });
-                self.tools.groups_running = Some((key, job));
+                self.tools
+                    .groups_running
+                    .start((columns.clone(), generation), job);
                 return None;
             }
-            _ => group_rows(self, &self.view, &key.0, &Default::default()),
+            JobPoll::Idle => group_rows(self, &self.view, columns, &Default::default()),
         };
-        self.tools.groups_running = None;
+        let key = (self.tools.group_columns.clone(), generation);
         let groups = Arc::new(groups);
         self.tools.groups = Some((key, groups.clone()));
         Some(groups)
@@ -1699,7 +1730,25 @@ impl ResultGrid {
 
     /// Whether a Find or Replace All is scanning in the background.
     pub fn find_running(&self) -> bool {
-        self.tools.find_running.is_some()
+        self.tools.find_running.is_running()
+    }
+
+    /// The key of a background scan started now; `replacement` only for Replace All.
+    fn find_key(&self, visible: Arc<[usize]>, replacement: bool) -> FindKey {
+        FindKey {
+            generation: self.view_generation,
+            visible,
+            matcher: OwnedMatcher::of(self.tools.find.matcher()),
+            replacement: replacement.then(|| self.tools.find.replacement.clone()),
+        }
+    }
+
+    /// End of frame: cancels the background jobs of a find bar, grouping panel or Top values
+    /// menu that was not drawn this frame ([`aggregates::JobSlot::sweep`]).
+    pub fn sweep_jobs(&self) {
+        self.tools.find_running.sweep();
+        self.tools.groups_running.sweep();
+        self.tools.top_values_running.sweep();
     }
 
     /// Moves to the next (or previous) match, walking the cells from the current one and
@@ -1708,7 +1757,7 @@ impl ResultGrid {
     /// ([`ResultGrid::poll_find`] takes the answer).
     fn find_next(&mut self, forward: bool, ctx: &egui::Context) {
         self.refresh_find();
-        self.tools.find_running = None;
+        self.tools.find_running.cancel();
         let visible = self.visible_columns();
         let width = visible.len();
         let total = self.view.len() * width;
@@ -1729,10 +1778,11 @@ impl ResultGrid {
             (Some(i), false) => (i + total - 1) % total,
         };
         if total > aggregates::INLINE_CELLS {
-            let matcher = OwnedMatcher::of(self.tools.find.matcher());
+            let key = self.find_key(visible.clone(), false);
+            let matcher = key.matcher.clone();
             let source = self.cell_source(self.view.clone(), visible.to_vec());
             let job = aggregates::CellJob::spawn(source, ctx, move |s, stop| {
-                scan_next(
+                FindOut::Next(scan_next(
                     s,
                     &s.view_rows,
                     &s.columns,
@@ -1740,9 +1790,9 @@ impl ResultGrid {
                     forward,
                     matcher.get(),
                     stop,
-                )
+                ))
             });
-            self.tools.find_running = Some((self.view_generation, FindRun::Next(job)));
+            self.tools.find_running.start(key, job);
             return;
         }
         let found = scan_next(
@@ -1777,26 +1827,23 @@ impl ResultGrid {
         });
     }
 
-    /// Takes the answer of a background Find or Replace All. One that scanned a view that has
-    /// changed since is dropped (the user runs it again).
+    /// Takes the answer of a background Find or Replace All. One started for another view,
+    /// column layout, find text, options or replacement is cancelled (the user runs it again).
     pub fn poll_find(&mut self) {
-        let Some((generation, run)) = &self.tools.find_running else {
+        self.refresh_find();
+        let visible = self.visible_columns();
+        let generation = self.view_generation;
+        let find = &self.tools.find;
+        let aggregates::JobPoll::Done(out) = self
+            .tools
+            .find_running
+            .poll(|k| k.holds(generation, &visible, find))
+        else {
             return;
         };
-        if *generation != self.view_generation {
-            self.tools.find_running = None;
-            return;
-        }
-        match run {
-            FindRun::Next(job) => {
-                let Some(found) = job.poll() else { return };
-                self.tools.find_running = None;
-                let visible = self.visible_columns();
-                self.go_to_match(found, &visible);
-            }
-            FindRun::ReplaceAll(job) => {
-                let Some(matches) = job.poll() else { return };
-                self.tools.find_running = None;
+        match out {
+            FindOut::Next(found) => self.go_to_match(found, &visible),
+            FindOut::ReplaceAll(matches) => {
                 let targets: Vec<(usize, usize)> = matches
                     .into_iter()
                     .filter(|&(r, c)| self.can_edit_cell(r, c))
@@ -1825,19 +1872,20 @@ impl ResultGrid {
 
     fn replace(&mut self, all: bool, ctx: &egui::Context) {
         self.refresh_find();
-        self.tools.find_running = None;
+        self.tools.find_running.cancel();
         let target = |grid: &Self, r: usize, c: usize| {
             grid.can_edit_cell(r, c) && grid.tools.find.matcher().matches(grid.value(r, c))
         };
         let targets: Vec<(usize, usize)> = if all {
             let visible = self.visible_columns();
             if self.view.len() * visible.len() > aggregates::INLINE_CELLS {
-                let matcher = OwnedMatcher::of(self.tools.find.matcher());
+                let key = self.find_key(visible.clone(), true);
+                let matcher = key.matcher.clone();
                 let source = self.cell_source(self.view.clone(), visible.to_vec());
                 let job = aggregates::CellJob::spawn(source, ctx, move |s, stop| {
-                    scan_all(s, &s.view_rows, &s.columns, matcher.get(), stop)
+                    FindOut::ReplaceAll(scan_all(s, &s.view_rows, &s.columns, matcher.get(), stop))
                 });
-                self.tools.find_running = Some((self.view_generation, FindRun::ReplaceAll(job)));
+                self.tools.find_running.start(key, job);
                 return;
             }
             // Only the matching writable cells are kept: no list of every cell is built.
@@ -1964,6 +2012,7 @@ impl ResultGrid {
                     .clicked()
                 {
                     self.tools.find.open = false;
+                    self.tools.find_running.cancel();
                 }
             });
         });
@@ -3989,6 +4038,104 @@ mod tests {
         key.columns.push("other".into());
         key.referenced_columns.push("missing".into());
         assert_eq!(g.referencing_filter(dialect.as_ref(), 0, &key), None);
+    }
+
+    /// A large one-column grid whose last row holds "needle", editable.
+    fn large_needle_grid() -> ResultGrid {
+        let last = aggregates::INLINE_CELLS + 9;
+        let rows = (0..=last)
+            .map(|i| {
+                vec![Value::Text(if i == last {
+                    "needle".into()
+                } else {
+                    format!("r{i}")
+                })]
+            })
+            .collect();
+        let mut g = super::super::grid::tests_support::grid_of(rows);
+        g.result.identity = gogosql_abstractions::ResultIdentity {
+            reason: gogosql_abstractions::ResultEditability::Editable,
+            key_ordinals: vec![0],
+            writable_ordinals: vec![0],
+            ..Default::default()
+        };
+        g.rebuild_view();
+        g
+    }
+
+    #[test]
+    fn a_background_find_is_cancelled_when_what_it_scans_for_changes() {
+        let ctx = egui::Context::default();
+        let mut g = large_needle_grid();
+        g.tools.find.needle = "needle".into();
+        g.tools.find.replacement = "x".into();
+
+        // The needle changes while Replace All scans: nothing is written.
+        g.replace(true, &ctx);
+        assert!(g.find_running());
+        g.tools.find.needle = "r1".into();
+        g.poll_find();
+        assert!(!g.find_running(), "a new needle cancels the scan");
+
+        // The replacement changes: cancelled too.
+        g.tools.find.needle = "needle".into();
+        g.replace(true, &ctx);
+        g.tools.find.replacement = "y".into();
+        g.poll_find();
+        assert!(!g.find_running());
+
+        // The column layout changes under a Find: its index would point elsewhere.
+        g.refresh_find();
+        let key = g.find_key(g.visible_columns(), false);
+        let generation = g.view_generation;
+        assert!(key.holds(generation, &g.visible_columns(), &g.tools.find));
+        let other: Arc<[usize]> = vec![1, 0].into();
+        assert!(!key.holds(generation, &other, &g.tools.find));
+
+        // Nobody polls it in a frame (the bar closed): the sweep cancels it.
+        g.find_next(true, &ctx);
+        g.sweep_jobs();
+        assert!(g.find_running(), "kept for the frame that started it");
+        g.sweep_jobs();
+        assert!(!g.find_running());
+
+        assert_eq!(g.changes.len(), 0, "no stale replacement was written");
+        assert_eq!(g.tools.find.current, None);
+    }
+
+    #[test]
+    fn grouping_and_top_values_jobs_end_with_their_panel_or_menu() {
+        let ctx = egui::Context::default();
+        let mut g = large_needle_grid();
+        assert!(g.top_values_cached(0, &ctx).is_none());
+        assert!(g.tools.top_values_running.is_running());
+        g.tools.group_columns = vec![0];
+        assert!(g.groups(&ctx).is_none());
+        assert!(g.tools.groups_running.is_running());
+        g.sweep_jobs();
+        g.sweep_jobs();
+        assert!(!g.tools.top_values_running.is_running());
+        assert!(!g.tools.groups_running.is_running());
+    }
+
+    #[test]
+    fn top_values_with_equal_counts_come_in_value_order() {
+        let mut g = super::super::grid::tests_support::grid_of(
+            ["c", "a", "b", "a", "c", "b", "d"]
+                .iter()
+                .map(|s| vec![Value::Text((*s).into())])
+                .collect(),
+        );
+        g.rebuild_view();
+        let top = top_values(&g, &g.view, 0, &Default::default());
+        let order: Vec<&Value> = top.iter().map(|(v, _)| v).collect();
+        assert_eq!(
+            order,
+            ["a", "b", "c", "d"]
+                .map(|s| Value::Text(s.into()))
+                .iter()
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

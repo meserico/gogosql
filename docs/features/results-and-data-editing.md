@@ -183,7 +183,10 @@ Group the rows by one or more columns with counts and percentages.
   writes that one. Find next and previous walk the cells from the current match and stop at the
   next one. Cells are matched where they lie, never copied or lowercased whole. On a view of
   more than 50,000 cells, Find, Replace All, "Grouping" and "Top values" run in the background
-  (a progress bar shows meanwhile) and the window stays responsive. A replacement that empties a
+  (a progress bar shows meanwhile) and the window stays responsive. Such a run stops when what
+  it was for changes (the rows, the columns shown, the find text or options, the replacement)
+  or when its find bar, panel or menu closes; nothing it found is then applied. "Top values"
+  lists the most frequent values first, equal counts in value order. A replacement that empties a
   text writes an empty text, never NULL.
 
 ## Value viewer

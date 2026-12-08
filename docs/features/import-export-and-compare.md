@@ -20,6 +20,8 @@ confirm; transfers and comparisons run in the background with a live log.
     rows per statement, target table…).
   - Several objects: one file per object in a folder, one file per object in a ZIP archive, or
     every object in one file (a sheet per object in a workbook, a block per object in a script).
+    Each object streams straight into its archive entry, with nothing staged on disk; an object
+    that fails part-way is taken back out of the archive.
   - File name template with `{table} {connection} {date} {time} {timestamp}`. For several
     objects the destination is a folder or archive: `{table}` expands to nothing there, the
     other variables as usual. `{table}` is the object's `schema.name` (dots become `_`) and is
@@ -48,10 +50,15 @@ confirm; transfers and comparisons run in the background with a live log.
   column. Its INSERTs leave out the columns the engine computes (computed and generated
   columns, SQL Server `rowversion`); an identity generated `ALWAYS` keeps its values with
   `OVERRIDING SYSTEM VALUE` on PostgreSQL and is left out (numbered anew) on Oracle, which has
-  no such clause. Tables, views and routines are ordered by what they use: each definition is
-  read once for the names it mentions, so a schema of thousands of views is ordered at once.
+  no such clause. The same rule holds for a table the engine gives only as CREATE text: its
+  columns are then read from the catalogue. Tables, views and routines are ordered by what they
+  use: each definition is read once for the names it mentions, so a schema of thousands of views
+  is ordered at once. An object that cannot be scripted (its definition, its DROP or its rows)
+  is named with its reason in a `--` comment where it would have been, and in the summary with a
+  coded, translated reason; the rest of the script is still written, and a table whose rows fail
+  half-way keeps none of them in the script.
   The rows of a SQL INSERT statement are separated by the same line ending as the rest of the
-  file, and a Markdown cell escapes backslashes before pipes. Fixed-width widths are whole numbers kept between 1 and 65535 (a width that is not a
+  file, and a Markdown cell escapes backslashes before pipes. The HTML and Markdown tables show a missing value as `NULL` (the HTML one in muted italics), so it never looks like empty text. Fixed-width widths are whole numbers kept between 1 and 65535 (a width that is not a
   number, such as `1O`, is refused and named); columns past the declared widths are measured
   from the data (the rows wait in a temporary file, not in memory) and are bounded the same way,
   longer values being cut, and more widths than columns is refused. CSV and fixed-width text
@@ -159,6 +166,11 @@ confirm; transfers and comparisons run in the background with a live log.
     ends, cancelled or failed. A new table the import created is dropped again when the import
     fails or is cancelled. Each value is converted for the type of its own target column, found
     by its exact name first (`ID` and `id` may be two columns).
+  - Every JSON record must be an object of named values: an array or a lone value has no names
+    to map, so the read stops with `GGS-TRF-0034` naming the record rather than importing it as
+    an empty row. A LibreOffice Calc row expanded past 256 MB by repeated cells or by runs of
+    spaces (`text:s`) is refused (`GGS-TRF-0020`). Parquet writes date columns as dates (its
+    DATE type), and a decimal with a negative scale reads as its whole value.
   - Files are read as a stream: JSON and XML hold one record at a time, Parquet reads the
     columns of a row group together a batch of rows at a time (and the preview stops at its
     rows),
@@ -208,7 +220,7 @@ Copies tables from one connection to another, of the same engine or a different 
     on it (`GGS-SES-0009`).
   - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
     are read a batch at a time while the previous batch is written, so a large table is never
-    held whole; a time with an offset copied to MySQL is stored as that instant in the session's
+    held whole; the progress counts only the rows already committed in the target. A time with an offset copied to MySQL is stored as that instant in the session's
     time zone, converted with that zone's rules at the value's own date (daylight saving time
     included): by the server inside the `TIMESTAMP` range, and outside it (before 1970 or after
     2038) by GoGoSql with the session's zone, read when the connection opens and again, before the next statement, after a `SET time_zone` (or `SET sql_mode`) changes it, a change made inside a stored procedure included (the server reports it through session-state tracking). A zone the client

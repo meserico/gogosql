@@ -170,7 +170,7 @@ impl DataSource for FixedWidthSource {
         let input = self
             .input
             .take()
-            .ok_or_else(|| invalid_operation("The file was already read."))?;
+            .ok_or_else(|| not_supported("The file was already read."))?;
         self.reader = Some(BufReader::new(
             self.encoding.reader(input).map_err(io_error)?,
         ));
@@ -342,7 +342,7 @@ impl DataSink for FixedWidthSink {
             let mut writer = BufWriter::new(
                 self.output
                     .take()
-                    .ok_or_else(|| invalid_operation("Already started."))?,
+                    .ok_or_else(|| not_supported("Already started."))?,
             );
             writer
                 .write_all(self.encoding.preamble())
@@ -395,7 +395,7 @@ impl DataSink for FixedWidthSink {
         let output = self
             .output
             .take()
-            .ok_or_else(|| invalid_operation("The file was already completed."))?;
+            .ok_or_else(|| not_supported("The file was already completed."))?;
         let mut writer = BufWriter::new(output);
         writer
             .write_all(self.encoding.preamble())
