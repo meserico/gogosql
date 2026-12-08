@@ -38,9 +38,6 @@ Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and p
 | macOS Apple Silicon and Intel | signed and notarized dmg, one per architecture |
 
 The application id is `com.meserico.gogosql` (macOS bundle, Linux desktop entry and window).
-The macOS signing needs four organization secrets: `APPLE_CERTIFICATE_P12` (base64),
-`APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID` and `APPLE_GOGOSQL_PASSWORD` (an app-specific
-password); the signing identity and team id are read from the certificate.
 
 Each build job runs `gogosql-cmd.py ci-env <platform>` first: it takes the version from
 `Cargo.toml` and fails when the pushed tag names another one, and fetches the verified
