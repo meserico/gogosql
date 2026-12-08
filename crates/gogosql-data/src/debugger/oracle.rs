@@ -36,6 +36,9 @@ pub const PEER_ADDRESS_ENV: &str = "GOGOSQL_DEBUG_PEER_ADDRESS";
 
 /// How long the listener waits for the target session to attach.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest a write to the target session, or a reply to a command, may take. The wait for a
+/// stop has no limit (a breakpoint may be hours away) and is ended by the interrupt handle.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct OracleDebugger;
 
@@ -256,6 +259,8 @@ pub struct OracleProbe {
     pub debug_grant: bool,
     /// The error of a probing `CONNECT_TCP` to a closed port (`None`: not probed).
     pub connect_error: Option<String>,
+    /// The host the server calls back (this client), the only one the ACL hint grants.
+    pub callback_host: String,
     pub debug_compiled: bool,
 }
 
@@ -298,7 +303,8 @@ pub fn oracle_readiness(p: &OracleProbe) -> DebugReadiness {
             return missing(
                 "Debugger_OracleNoAcl",
                 format!(
-                    "BEGIN\n  DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(host => '*',\n    ace => xs$ace_type(privilege_list => xs$name_list('jdwp'),\n      principal_name => '{}', principal_type => xs_acl.ptype_db));\nEND;",
+                    "BEGIN\n  DBMS_NETWORK_ACL_ADMIN.APPEND_HOST_ACE(host => '{}',\n    ace => xs$ace_type(privilege_list => xs$name_list('jdwp'),\n      principal_name => '{}', principal_type => xs_acl.ptype_db));\nEND;",
+                    p.callback_host.replace('\'', "''"),
                     p.user.replace('\'', "''")
                 ),
             );
@@ -343,6 +349,7 @@ impl RoutineDebugger for OracleDebugger {
             user: text(&first_row(conn, "SELECT USER FROM dual")?, 0).unwrap_or_default(),
             owner: owner.clone(),
             name: name.clone(),
+            callback_host: self.target_identity(conn)?,
             ..OracleProbe::default()
         };
         p.object_type = conn
@@ -577,7 +584,12 @@ impl OracleProtocol {
     fn run_until_stop(&mut self) -> GgsResult<DebugLocation> {
         self.client()?.resume()?;
         loop {
-            let (_, events) = self.client()?.next_events()?;
+            // Waiting for the next stop has no limit; every command keeps the reply timeout.
+            let client = self.client()?;
+            client.set_read_timeout(None)?;
+            let events = client.next_events();
+            client.set_read_timeout(Some(REPLY_TIMEOUT))?;
+            let (_, events) = events?;
             let mut stop = None;
             for event in events {
                 match event {
@@ -769,7 +781,17 @@ impl DebugProtocol for OracleProtocol {
             .set_nonblocking(false)
             .map_err(errors::debugger_protocol)?;
         let _ = stream.set_nodelay(true);
+        stream
+            .set_write_timeout(Some(REPLY_TIMEOUT))
+            .and_then(|()| stream.set_read_timeout(Some(REPLY_TIMEOUT)))
+            .map_err(errors::debugger_protocol)?;
         *self.socket.lock() = stream.try_clone().ok();
+        // A Stop pressed after the accept but before the socket was stored found nothing to
+        // shut down: honour it now.
+        if self.cancelled.load(Ordering::SeqCst) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return Err(ended());
+        }
         let mut client = Client::open(stream)?;
         // The VM start arrives first, the session suspended.
         let (_, events) = client.next_events()?;
@@ -1074,10 +1096,15 @@ mod tests {
         assert!(h.contains("DEBUG ANY PROCEDURE"));
         let (k, h) = key(&OracleProbe {
             connect_error: Some("ORA-24247: network access denied".into()),
+            callback_host: "10.0.0.5".into(),
             ..base.clone()
         });
         assert_eq!(k, "Debugger_OracleNoAcl");
         assert!(h.contains("APPEND_HOST_ACE") && h.contains("'jdwp'"));
+        assert!(
+            h.contains("host => '10.0.0.5'") && !h.contains("'*'"),
+            "{h}"
+        );
         // A refused connection to the closed port means the ACL let it through.
         assert_eq!(
             oracle_readiness(&OracleProbe {

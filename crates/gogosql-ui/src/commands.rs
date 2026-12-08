@@ -175,8 +175,13 @@ pub enum AppCommand {
 
     // ---- editor ------------------------------------------------------------------------------
     Execute(ExecuteScope),
-    /// Runs without asking about unapplied grid edits (the user already said to discard them).
-    ExecuteForced(ExecuteScope),
+    /// Runs the SQL editor `document` without asking about unapplied grid edits (the user
+    /// already said to discard them, confirmed the run, or its SQLCMD expansion finished). It
+    /// names its editor: by the time it is handled another editor may be the active one.
+    ExecuteForced {
+        document: crate::documents::DocumentId,
+        scope: ExecuteScope,
+    },
     CancelExecution,
     Explain,
     Format,
@@ -304,7 +309,7 @@ impl AppCommand {
             Self::OpenDataEditor { .. } => "OpenDataEditor",
             Self::SelectExplorerSession(_) => "SelectExplorerSession",
             Self::Execute(_) => "Execute",
-            Self::ExecuteForced(_) => "ExecuteForced",
+            Self::ExecuteForced { .. } => "ExecuteForced",
             Self::CancelExecution => "CancelExecution",
             Self::Explain => "Explain",
             Self::Format => "Format",

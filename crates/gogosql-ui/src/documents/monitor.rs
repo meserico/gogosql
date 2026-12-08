@@ -24,8 +24,7 @@ use std::time::{Duration, Instant};
 
 /// Rows read per connection.
 const MONITOR_ROWS: usize = 1000;
-/// Refresh choices, in seconds (0: by hand).
-const EVERY: [u64; 7] = [0, 2, 5, 10, 30, 60, 300];
+use super::dashboard::{EVERY, refresh_label};
 
 /// What differs in one result compared with the baseline (the first connection's).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -67,8 +66,11 @@ pub fn differences(base: &ResultSet, other: &ResultSet, by_key: bool) -> Differe
     }
     let base_rows = &base.rows.rows;
     let other_rows = &other.rows.rows;
-    let key = |row: &[gogosql_abstractions::Value]| row.first().map(display).unwrap_or_default();
-    let mut index: HashMap<String, VecDeque<usize>> = HashMap::new();
+    // Full values, never the grid's display text: that one cuts binary values short and shows
+    // NULL and '' alike, and the monitor exists to tell such values apart.
+    let text = |v: &gogosql_abstractions::Value| v.to_invariant_string();
+    let key = |row: &[gogosql_abstractions::Value]| row.first().and_then(text);
+    let mut index: HashMap<Option<String>, VecDeque<usize>> = HashMap::new();
     if by_key {
         for (i, r) in base_rows.iter().enumerate() {
             index.entry(key(r)).or_default().push_back(i);
@@ -91,7 +93,7 @@ pub fn differences(base: &ResultSet, other: &ResultSet, by_key: bool) -> Differe
         matched += 1;
         for (c, value) in row.iter().enumerate() {
             if let Some(Some(bc)) = column_in_base.get(c)
-                && base_row.get(*bc).map(display) != Some(display(value))
+                && base_row.get(*bc).map(text) != Some(text(value))
             {
                 out.cells.insert((r, c));
             }
@@ -156,11 +158,7 @@ impl MonitorDocument {
         let mut doc = Self::new(id, None);
         doc.sql = sql;
         doc.awaiting = connection_ids;
-        doc.refresh_seconds = if EVERY.contains(&refresh_seconds) {
-            refresh_seconds
-        } else {
-            0
-        };
+        doc.refresh_seconds = super::dashboard::known_interval(refresh_seconds);
         doc.by_key = by_key;
         doc
     }
@@ -327,13 +325,7 @@ impl MonitorDocument {
                 &mut secs,
                 &EVERY,
                 80.0,
-                |s| {
-                    if *s == 0 {
-                        t("Dashboard_Manual").to_string()
-                    } else {
-                        tf("Common_SecondsShort", &[s])
-                    }
-                },
+                |s| refresh_label(*s),
             );
             self.refresh_seconds = secs;
             if secs > 0 {
@@ -525,20 +517,16 @@ impl Document for MonitorDocument {
         }
         self.toolbar(ui, state);
         let label = ui.label(RichText::new(t("Monitor_Query")).size(12.0).color(p.muted));
-        let editor = ui
-            .add(
-                egui::TextEdit::multiline(&mut self.sql)
-                    .code_editor()
-                    .hint_text("SELECT count(*) AS sessions FROM …")
-                    .desired_rows(3)
-                    .desired_width(f32::INFINITY),
-            )
-            .labelled_by(label.id);
-        if editor.has_focus()
-            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter))
-        {
-            self.run_all(state);
-        }
+        ui.add(
+            egui::TextEdit::multiline(&mut self.sql)
+                .code_editor()
+                .hint_text("SELECT count(*) AS sessions FROM …")
+                .desired_rows(3)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label.id);
+        // The run shortcuts (Execute, Execute current…) reach the monitor through the shell as
+        // `AppCommand::Execute`, see [`Document::execute`].
         ui.add_space(6.0);
         if self.lanes.is_empty() {
             widgets::placeholder(ui, t("Monitor_PickConnections"));
@@ -556,6 +544,11 @@ impl Document for MonitorDocument {
                     }
                 });
             });
+    }
+
+    fn execute(&mut self, state: &mut AppState) -> bool {
+        self.run_all(state);
+        true
     }
 
     fn on_close(&mut self, _state: &mut AppState) {
@@ -580,6 +573,31 @@ impl Document for MonitorDocument {
 mod tests {
     use super::*;
     use gogosql_abstractions::{ResultColumn, RowStore, StatementInfo, Value, ValueKind};
+
+    #[test]
+    fn full_values_are_compared_and_null_is_not_empty_text() {
+        let long = |last: u8| {
+            let mut b = vec![0u8; 100];
+            b[99] = last;
+            Value::Bytes(b)
+        };
+        let base = set(&["id", "v"], vec![vec![Value::Int(1), long(1)]]);
+        let other = set(&["id", "v"], vec![vec![Value::Int(1), long(2)]]);
+        assert!(differences(&base, &other, false).cells.contains(&(0, 1)));
+
+        let base = set(&["id", "v"], vec![vec![Value::Int(1), Value::Null]]);
+        let other = set(
+            &["id", "v"],
+            vec![vec![Value::Int(1), Value::Text(String::new())]],
+        );
+        assert!(differences(&base, &other, false).cells.contains(&(0, 1)));
+
+        // By key, a NULL key and an empty-text key are two rows.
+        let base = set(&["k"], vec![vec![Value::Null]]);
+        let other = set(&["k"], vec![vec![Value::Text(String::new())]]);
+        let d = differences(&base, &other, true);
+        assert_eq!((d.extra_rows.len(), d.missing_rows), (1, 1));
+    }
 
     fn set(columns: &[&str], rows: Vec<Vec<Value>>) -> ResultSet {
         ResultSet {

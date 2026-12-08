@@ -210,7 +210,8 @@ pub fn apply_limited(
 
             // No terminator: a statement sent through the driver is already one statement, and
             // Oracle rejects a trailing semicolon outright.
-            let rows = conn.execute_with(&built.sql, &params, &command, cancel)?;
+            // The statement's own count: a trigger's counts must not read as a moved row.
+            let rows = conn.execute_counted(&built.sql, &params, &command, cancel)?;
             if options.detect_concurrent_changes
                 && change.kind != RowChangeKind::Insert
                 && rows == 0

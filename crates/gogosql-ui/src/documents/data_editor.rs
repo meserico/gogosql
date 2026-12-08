@@ -13,9 +13,8 @@ use crate::theme::Palette;
 use crate::widgets::{self, AccentButton, IconButton};
 use egui::{Id, Key, Margin, RichText, Ui};
 use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionOptions, ExecutionRequest,
-    MetadataNode, RowChangeResult, RowLimitPlacement, StatementInfo, StatementKind,
-    StatementResult,
+    BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionRequest, MetadataNode,
+    RowChangeResult, RowLimitPlacement, StatementInfo, StatementKind, StatementResult,
 };
 use gogosql_data::Session;
 use parking_lot::Mutex;
@@ -349,10 +348,7 @@ impl DataEditorDocument {
         let request = ExecutionRequest {
             repeats: Vec::new(),
             statements: vec![statement],
-            options: ExecutionOptions {
-                max_rows,
-                ..Default::default()
-            },
+            options: crate::workbench::query::read_options(state, max_rows),
         };
         let collector: Arc<Mutex<Vec<StatementResult>>> = Arc::default();
         let sink = collector.clone();

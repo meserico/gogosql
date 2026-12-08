@@ -79,7 +79,8 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
     when that connection is not open it says "This tile runs on <name>, which is not connected"
     and never falls back to another one.
   - A table tile shows its first 200 rows.
-  - Refresh: By hand or every N seconds; Pause / Resume.
+  - Refresh: By hand or every 2 s … 5 min; Pause / Resume. A dashboard file with another
+    interval opens refreshed by hand.
   - A single-value tile keeps its recent values and draws them as a sparkline, which makes it a
     live monitor.
   - Variables: "Add variable" puts a drop-down above the tiles. Each has a Name, "Written as"
@@ -105,12 +106,14 @@ highlighted.
   - "Connections (N)" lists the open connections; tick the ones to compare. The first is the
     baseline ("Baseline: the others are compared with this one").
   - Type the query in "Query run on every connection" and press "Run on every connection" (or
-    Ctrl+Enter); "Every" refreshes it on its own (By hand, 2 s … 5 min), with Pause / Resume.
+    any run shortcut: F5, Ctrl+Enter…, as set in the keyboard preferences); "Every" refreshes it
+    on its own (By hand, 2 s … 5 min, the same choices as dashboards), with Pause / Resume.
   - Each connection gets a column with its rows. Cells, rows and columns that differ from the
     baseline are highlighted, and the header says "Same as the baseline" or "N differences"
     (with the baseline's rows missing). Columns are matched by name; rows by position, or by
     their first column with "Match rows by first column" (rows sharing a first-column value
-    are paired in order, each baseline row used once).
+    are paired in order, each baseline row used once). Values are compared in full: binary
+    values to their last byte, and NULL never equals empty text.
 - **Notes:** up to 1000 rows are read per connection; the cells are formatted once when a
   result arrives and only the rows on screen are drawn. Dashboards and monitors are kept by
   work sessions; a restored monitor adds each connection's column once that connection opens.

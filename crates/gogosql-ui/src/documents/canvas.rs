@@ -231,7 +231,7 @@ pub fn collect_tables_counted(
                 .is_some_and(|s| rules.same(s, schema))
         });
     }
-    found.sort_by_key(|n| n.name.to_lowercase());
+    found.sort_by_cached_key(|n| n.name.to_lowercase());
     Ok((found, walk.skipped))
 }
 

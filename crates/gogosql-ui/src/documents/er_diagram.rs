@@ -44,6 +44,18 @@ pub const MAX_TABLES: usize = 150;
 /// The most foreign-key hops "Depth" reaches around the picked tables.
 pub const MAX_DEPTH: usize = 5;
 
+/// The name a screen reader says for each header colour of [`crate::theme::ER_HEADER_SWATCHES`],
+/// in the same order (the array length ties the two together).
+const SWATCH_KEYS: [&str; crate::theme::ER_HEADER_SWATCHES.len()] = [
+    "Er_Swatch_Lavender",
+    "Er_Swatch_Blue",
+    "Er_Swatch_Green",
+    "Er_Swatch_Yellow",
+    "Er_Swatch_Red",
+    "Er_Swatch_Orange",
+    "Er_Swatch_Grey",
+];
+
 const WIDTH: f32 = 230.0;
 pub(crate) const HEADER: f32 = 30.0;
 pub(crate) const ROW: f32 = 19.0;
@@ -1874,8 +1886,14 @@ impl ErDiagramDocument {
             response.context_menu(|ui| {
                 ui.label(RichText::new(t("Er_Color")).size(12.0));
                 ui.horizontal(|ui| {
-                    for c in crate::theme::ER_HEADER_SWATCHES {
+                    for (c, name) in crate::theme::ER_HEADER_SWATCHES
+                        .into_iter()
+                        .zip(SWATCH_KEYS)
+                    {
                         let (r, resp) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::click());
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, t(name))
+                        });
                         ui.painter()
                             .rect_filled(r, CornerRadius::same(4), crate::theme::rgb(c));
                         if resp.clicked() {

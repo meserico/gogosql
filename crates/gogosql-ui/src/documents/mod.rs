@@ -21,6 +21,7 @@ pub mod query_store;
 pub mod reports;
 pub mod routine_debugger;
 pub mod snapshot;
+pub mod source_editing;
 pub mod sql_editor;
 pub mod table_designer;
 pub mod trigger_editor;
@@ -88,6 +89,13 @@ pub trait Document {
     /// act on it.
     fn as_sql_editor(&mut self) -> Option<&mut sql_editor::SqlEditorDocument> {
         None
+    }
+
+    /// A run shortcut or the Execute menu (`AppCommand::Execute`) reached a document that is not
+    /// a SQL editor: a document that runs something (a monitor) runs it and returns `true`.
+    /// **Command** pattern: the shell's execute gestures stay in `gestures.rs`, whatever runs.
+    fn execute(&mut self, _state: &mut AppState) -> bool {
+        false
     }
 
     /// The routine debugger behind this document, when it is one; the debugger's commands
@@ -176,6 +184,61 @@ pub fn unique_name<S: AsRef<str>>(taken: &[S], prefix: &str, start: usize) -> St
             return candidate;
         }
         ordinal += 1;
+    }
+}
+
+/// Test helpers shared by the document tests: a throwaway state, and work that runs until it
+/// is cancelled and says so.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use crate::state::AppState;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    pub fn state(dir: &std::path::Path) -> AppState {
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir);
+        let stores = crate::stores::Stores::open(&paths, gogosql_providers::registry());
+        AppState::new(egui::Context::default(), paths, stores)
+    }
+
+    /// Work that waits for its cancellation, and the flag it raises when cancelled.
+    #[allow(clippy::type_complexity)]
+    pub fn until_cancelled<T: Send + 'static>() -> (
+        Arc<AtomicBool>,
+        impl FnOnce(
+            &dyn gogosql_abstractions::TaskContext,
+            &gogosql_abstractions::CancellationToken,
+        ) -> gogosql_abstractions::GgsResult<T>
+        + Send
+        + 'static,
+    ) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let raised = flag.clone();
+        (
+            flag,
+            move |_: &dyn gogosql_abstractions::TaskContext,
+                  cancel: &gogosql_abstractions::CancellationToken| {
+                let start = Instant::now();
+                while !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                raised.store(cancel.is_cancelled(), Ordering::Release);
+                Err(gogosql_abstractions::GgsError::Cancelled)
+            },
+        )
+    }
+
+    /// Waits up to two seconds for `flag`.
+    pub fn raised(flag: &AtomicBool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if flag.load(Ordering::Acquire) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
     }
 }
 

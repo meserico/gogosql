@@ -212,6 +212,8 @@ Creates a table or changes an existing one, and applies the change directly.
   read with the engine's comment rules: a header inside a comment (`--`, `/* */`, MySQL `#`), a
   string, or further down the body is never taken for the name, and a body that does not open
   with a header is saved in place, so nothing is dropped unless the rename is certain.
+  After a save the parameters are read again; if that read fails, the form keeps the previous
+  parameters and an error notification says the definition could not be read.
 
 ## Routine debugger
 
@@ -245,13 +247,24 @@ Steps through a stored routine line by line.
     (its resolved addresses; for a server on this computer, such as a local container, any
     address of this computer) is accepted; others are closed and the wait goes on.
     `GOGOSQL_DEBUG_PEER_ADDRESS` (comma-separated) replaces the allowed addresses, and with a
-    TNS alias, whose host is unknown, any peer is accepted.
+    TNS alias, whose host is unknown, any peer is accepted. When the ACL is missing, the
+    suggested fix grants `jdwp` to that callback address only. Commands to the attached session
+    wait at most 30 seconds for an answer (the wait for the next stop has no limit), so closing
+    the debugger never hangs on a vanished server; Stop is honoured even while the session is
+    attaching.
   - MySQL / MariaDB and SQL Server: an emulated debugger that runs the body statement by statement
     on one session; calls to other routines run whole, and unsupported constructs are reported
     with their line. The statements really run: their changes are real, and Stop leaves them
     half done. Stop ends a run that is continuing toward a breakpoint at the next statement,
     also in a loop that never reaches one. A cursor is read whole when it is opened; one returning more than 100,000 rows
-    stops the run with an error rather than ending its loop early.
+    stops the run with an error rather than ending its loop early. On SQL Server each statement
+    runs as a batch of its own, and `@@ROWCOUNT`, `ROWCOUNT_BIG()`, `@@ERROR` and
+    `SCOPE_IDENTITY()` are read right after every statement of the routine and carried to the
+    next ones, so they answer as in the routine. The result keeps at most 10,000 rows over at
+    most 100 result sets, and 10,000 server messages, for the whole run; what is left out is
+    counted ("{0} more result rows of the run were not kept."). A routine the debugger cannot run
+    names the line of the first unsupported construct, with the routine's text on that line.
+    A schema or database whose name holds a dot is found as well.
 - **Notes:** when something is missing, the debugger shows the exact statements to run. Errors
   are shown with their code (`GGS-DBG-…`).
 

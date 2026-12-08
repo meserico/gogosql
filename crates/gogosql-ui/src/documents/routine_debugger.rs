@@ -905,14 +905,14 @@ impl RoutineDebuggerDocument {
                             }
                         }
                         _ => {
-                            let shown = variable.value.clone().unwrap_or_else(|| "NULL".into());
+                            let shown = variable.value.as_deref().unwrap_or("NULL");
                             let color = if variable.value.is_none() {
                                 p.null_text
                             } else {
                                 p.foreground
                             };
                             let response = ui.add(
-                                egui::Label::new(RichText::new(&shown).monospace().color(color))
+                                egui::Label::new(RichText::new(shown).monospace().color(color))
                                     .sense(Sense::click()),
                             );
                             if paused && !variable.is_const && response.double_clicked() {
@@ -1012,8 +1012,20 @@ impl Document for RoutineDebuggerDocument {
     }
 
     fn on_session_closed(&mut self, session_id: uuid::Uuid) {
-        if session_id == self.session.id() {
-            self.stage = Some(Stage::Parameters);
+        // Only a live session goes back to the form: a definition still being read is read
+        // again (its stage restarts), or the tab would say "cannot read" for good.
+        if session_id != self.session.id() {
+            return;
+        }
+        match self.stage.take() {
+            Some(Stage::Loading(pending)) => {
+                if let Some(pending) = pending {
+                    pending.cancel();
+                }
+                self.stage = Some(Stage::Loading(None));
+            }
+            Some(Stage::Debugging(_)) => self.stage = Some(Stage::Parameters),
+            other => self.stage = other,
         }
     }
 
@@ -1100,6 +1112,36 @@ impl Document for RoutineDebuggerDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn debugger(provider: &str) -> RoutineDebuggerDocument {
+        let registry = gogosql_providers::registry();
+        let id = gogosql_abstractions::ProviderId::new(provider);
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "d".into(),
+            provider_id: id.clone(),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = Arc::new(Session::new(
+            registry.get_required(&id).expect("provider"),
+            descriptor,
+        ));
+        let node = MetadataNode::new("f", "f", MetadataNodeKind::Function);
+        RoutineDebuggerDocument::new(1, session, node)
+    }
+
+    #[test]
+    fn a_session_closed_while_loading_reads_the_routine_again() {
+        let mut doc = debugger("postgresql");
+        let session = doc.session.id();
+        doc.on_session_closed(session);
+        assert!(matches!(doc.stage, Some(Stage::Loading(None))));
+        doc.stage = Some(Stage::Parameters);
+        doc.on_session_closed(session);
+        assert!(matches!(doc.stage, Some(Stage::Parameters)));
+    }
 
     #[test]
     fn breakpoints_toggle_per_routine_and_empty_routines_are_forgotten() {

@@ -516,6 +516,9 @@ impl ReportsDocument {
             let remembered =
                 prefs::read(|p| p.report_params.get(&report.id).cloned()).unwrap_or_default();
             self.prompt = Some((report.clone(), ParamPrompt::new(names, &remembered)));
+            // What ran before belongs to the report picked before: it stops and goes, so it is
+            // never shown, exported or loaded further as this one.
+            self.stop();
             self.selected = Some(report);
             return;
         }
@@ -523,17 +526,24 @@ impl ReportsDocument {
         self.start(report, sql, REPORT_ROWS, state);
     }
 
+    /// Stops the run in progress and forgets the result shown: the one place a result stops
+    /// belonging to what is selected (another report, another connection).
+    fn stop(&mut self) {
+        if let Some(p) = self.pending.take() {
+            p.cancel();
+        }
+        self.shown = None;
+        self.chart = None;
+        self.error = None;
+        self.ran_sql = None;
+    }
+
     fn start(&mut self, report: Report, sql: String, rows: usize, state: &AppState) {
         let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
             self.error = Some(t("Execution_NoConnection").to_string());
             return;
         };
-        if let Some(p) = self.pending.take() {
-            p.cancel();
-        }
-        self.error = None;
-        self.shown = None;
-        self.chart = None;
+        self.stop();
         self.pending = Some(query::run(state, session, &sql, rows, "Reports_Running"));
         self.ran_sql = Some(sql);
         self.selected = Some(report);
@@ -852,14 +862,8 @@ impl Document for ReportsDocument {
             if let Some(s) = chosen {
                 // What was run or is running belongs to the other connection: it stops, and
                 // nothing of it is shown, exported or loaded further under this one.
-                if let Some(p) = self.pending.take() {
-                    p.cancel();
-                }
+                self.stop();
                 self.session = Some(s);
-                self.shown = None;
-                self.chart = None;
-                self.error = None;
-                self.ran_sql = None;
             }
             widgets::toolbar_separator(ui);
             if ui
@@ -1095,6 +1099,53 @@ mod tests {
             view: "grid".into(),
             chart: String::new(),
         }
+    }
+
+    #[test]
+    fn picking_a_report_with_parameters_stops_the_run_and_forgets_the_result() {
+        use crate::documents::test_support::{raised, state, until_cancelled};
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "r".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("sqlite"),
+            parameters: [(
+                "DataSource".to_string(),
+                dir.path().join("r.db").to_string_lossy().into_owned(),
+            )]
+            .into_iter()
+            .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = state
+            .connections
+            .connect(&descriptor, &Default::default())
+            .expect("sqlite opens");
+        let mut doc = ReportsDocument::new(1, Some(session));
+        // The report picked before is still running, and an older result is on screen.
+        let (cancelled, work) = until_cancelled::<Vec<StatementResult>>();
+        doc.pending = Some(state.spawn(
+            gogosql_abstractions::BackgroundTaskDescriptor::new("Reports_Running"),
+            work,
+        ));
+        doc.shown = Some(Shown::Value("42".into()));
+        doc.ran_sql = Some("select 42".into());
+        let report = Report {
+            id: "p".into(),
+            name: "With parameter".into(),
+            folder: String::new(),
+            sql: "select :n".into(),
+            view: "value".into(),
+            chart: String::new(),
+            user: true,
+        };
+        doc.run(report, &state);
+        assert!(doc.prompt.is_some(), "the values window opens");
+        assert!(doc.pending.is_none() && doc.shown.is_none() && doc.ran_sql.is_none());
+        assert!(raised(&cancelled), "the earlier run was cancelled");
+        assert_eq!(doc.selected.as_ref().map(|r| r.id.as_str()), Some("p"));
     }
 
     #[test]

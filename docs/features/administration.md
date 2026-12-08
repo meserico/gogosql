@@ -20,6 +20,7 @@ session when needed.
     `pg_stat_database` — blocks read and rows written; `SHOW GLOBAL STATUS`; the SQL Server
     session, performance-counter and file-statistics views; `v$session` and `v$sysstat`) and are
     sampled on every refresh whatever the tab, so the history is there when the tab is opened.
+    The monitor's own sampling query is not counted as an active session.
     The charts are drawn only while the monitor is on screen.
   - **Sessions:** the server's sessions; Filter sessions… narrows the list.
   - **Locks and blocking**, **Expensive queries**, **Waits:** the engine's views of the same

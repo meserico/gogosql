@@ -797,13 +797,24 @@ impl GoGoSqlApp {
                 self.open(Box::new(DataEditorDocument::new(id, session, node)));
             }
             AppCommand::SelectExplorerSession(id) => self.state.explorer_session = Some(id),
-            AppCommand::Execute(scope) | AppCommand::ExecuteForced(scope) => {
-                let force = matches!(command, AppCommand::ExecuteForced(_));
+            AppCommand::Execute(scope) => {
                 if let Some(id) = self.active_document
                     && let Some(doc) = docking::document_mut(&mut self.dock, id)
+                {
+                    match doc.as_sql_editor() {
+                        Some(editor) => editor.execute(scope, false, &mut self.state),
+                        None => {
+                            doc.execute(&mut self.state);
+                        }
+                    }
+                }
+            }
+            // Only the editor the run belongs to, whichever is active now.
+            AppCommand::ExecuteForced { document, scope } => {
+                if let Some(doc) = docking::document_mut(&mut self.dock, document)
                     && let Some(editor) = doc.as_sql_editor()
                 {
-                    editor.execute(scope, force, &mut self.state);
+                    editor.execute(scope, true, &mut self.state);
                 }
             }
             AppCommand::Debugger(action) => {

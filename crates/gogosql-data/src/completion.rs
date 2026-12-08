@@ -36,6 +36,8 @@ struct Relations {
     by_name: HashMap<String, Vec<usize>>,
     /// The lower-cased schemas the walk met.
     schemas: HashSet<String>,
+    /// The same schemas as the catalogue spells them, in the order met.
+    schema_names: Vec<String>,
     /// Whether the walk saw every relation (no budget or depth cut).
     complete: bool,
 }
@@ -44,16 +46,20 @@ impl Relations {
     fn new(nodes: Vec<MetadataNode>, complete: bool) -> Self {
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::with_capacity(nodes.len());
         let mut schemas = HashSet::new();
+        let mut schema_names = Vec::new();
         for (i, node) in nodes.iter().enumerate() {
             by_name.entry(node.name.to_lowercase()).or_default().push(i);
-            if let Some(schema) = &node.schema_name {
-                schemas.insert(schema.to_lowercase());
+            if let Some(schema) = &node.schema_name
+                && schemas.insert(schema.to_lowercase())
+            {
+                schema_names.push(schema.clone());
             }
         }
         Self {
             nodes,
             by_name,
             schemas,
+            schema_names,
             complete,
         }
     }
@@ -103,6 +109,27 @@ pub fn complete(
                     .filter(|c| starts_with_ci(&c.text, &prefix))
                     .cloned(),
             );
+            // `hr.` names a schema unless the statement made it an alias: its relations.
+            if !sources
+                .iter()
+                .any(|s| s.alias.eq_ignore_ascii_case(qualifier))
+            {
+                let relations = objects(session)?;
+                if relations.schemas.contains(&qualifier.to_lowercase()) {
+                    matched.extend(
+                        relations
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                n.schema_name
+                                    .as_deref()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(qualifier))
+                                    && starts_with_ci(&n.name, &prefix)
+                            })
+                            .map(relation_item),
+                    );
+                }
+            }
         }
         _ => unqualified(session, &sources, &prefix, &mut matched)?,
     }
@@ -147,17 +174,24 @@ fn unqualified(
     }
 
     let relations = objects(session)?;
-    for node in relations
-        .nodes
-        .iter()
-        .filter(|n| starts_with_ci(&n.name, prefix))
-    {
-        items.push(CompletionItem {
-            text: node.name.clone(),
-            kind: CompletionItemKind::Table,
-            detail: node.schema_name.clone(),
-        });
-    }
+    items.extend(
+        relations
+            .nodes
+            .iter()
+            .filter(|n| starts_with_ci(&n.name, prefix))
+            .map(relation_item),
+    );
+    items.extend(
+        relations
+            .schema_names
+            .iter()
+            .filter(|s| starts_with_ci(s, prefix))
+            .map(|s| CompletionItem {
+                text: s.clone(),
+                kind: CompletionItemKind::Schema,
+                detail: None,
+            }),
+    );
 
     for keyword in session.dialect().keywords() {
         if starts_with_ci(keyword, prefix) {
@@ -169,6 +203,44 @@ fn unqualified(
         }
     }
     Ok(())
+}
+
+/// A table, view or materialized view as a proposal.
+fn relation_item(node: &MetadataNode) -> CompletionItem {
+    CompletionItem {
+        text: node.name.clone(),
+        kind: CompletionItemKind::Table,
+        detail: node.schema_name.clone(),
+    }
+}
+
+/// The columns of a relation, read from its properties (`Detail_Columns`: name, then type),
+/// which every engine describes for tables, views and materialized views alike; the table
+/// designer's definition exists for tables only, so views used to offer no column at all.
+fn relation_columns(session: &Session, node: &MetadataNode) -> GgsResult<Vec<CompletionItem>> {
+    Ok(session
+        .detail(node)?
+        .and_then(|d| {
+            d.tables
+                .into_iter()
+                .find(|t| t.title_key == "Detail_Columns")
+        })
+        .map(|table| {
+            table
+                .rows
+                .into_iter()
+                .filter_map(|row| {
+                    let mut cells = row.into_iter();
+                    let text = cells.next().filter(|n| !n.is_empty())?;
+                    Some(CompletionItem {
+                        text,
+                        kind: CompletionItemKind::Column,
+                        detail: cells.next().filter(|t| !t.is_empty()),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 fn columns_of(
@@ -203,20 +275,7 @@ fn columns_of(
         return Ok(Arc::from(Vec::new()));
     };
 
-    let columns: Arc<[CompletionItem]> = session
-        .table_definition(node)?
-        .map(|definition| {
-            definition
-                .columns
-                .into_iter()
-                .map(|c| CompletionItem {
-                    text: c.name,
-                    kind: CompletionItemKind::Column,
-                    detail: Some(c.type_name),
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| Arc::from(Vec::new()));
+    let columns: Arc<[CompletionItem]> = relation_columns(session, node)?.into();
 
     session
         .completion_cache
@@ -477,6 +536,39 @@ mod tests {
         assert!(left.iter().any(|i| i.text == "city"));
         assert!(!left.iter().any(|i| i.text == "nickname"));
         assert!(right.iter().any(|i| i.text == "nickname"));
+    }
+
+    #[test]
+    fn a_view_offers_its_columns() {
+        let s = open();
+        let cols: Vec<String> = complete_at(&s, "SELECT v.| FROM pet_names v")
+            .into_iter()
+            .filter(|i| i.kind == CompletionItemKind::Column)
+            .map(|i| i.text)
+            .collect();
+        assert_eq!(cols, vec!["nickname"]);
+    }
+
+    #[test]
+    fn schemas_are_offered_and_a_schema_qualifier_lists_its_relations() {
+        let s = open();
+        assert!(
+            complete_at(&s, "SELECT * FROM ma|")
+                .iter()
+                .any(|i| i.text == "main" && i.kind == CompletionItemKind::Schema)
+        );
+        let tables: Vec<String> = complete_at(&s, "SELECT * FROM main.pe|")
+            .into_iter()
+            .filter(|i| i.kind == CompletionItemKind::Table)
+            .map(|i| i.text)
+            .collect();
+        assert_eq!(tables, vec!["people", "pet_names", "pets"]);
+        // An alias called like the schema wins.
+        assert!(
+            complete_at(&s, "SELECT main.| FROM people main")
+                .iter()
+                .all(|i| i.kind == CompletionItemKind::Column)
+        );
     }
 
     #[test]

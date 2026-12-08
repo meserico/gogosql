@@ -69,6 +69,48 @@ enum SavedIo {
     Deleted,
 }
 
+/// A saved-query file operation, queued so none the user asked for is dropped while another
+/// runs (**Command** pattern (GoF): each one carries what it needs and runs on its own).
+enum SavedOp {
+    /// Writes `text`; an existing file only when `overwrite`.
+    Write {
+        path: PathBuf,
+        text: String,
+        overwrite: bool,
+    },
+    Read(PathBuf),
+    Delete(PathBuf),
+}
+
+impl SavedOp {
+    /// Runs the operation (on a background thread).
+    fn run(self) -> GgsResult<SavedIo> {
+        match self {
+            Self::Write {
+                path,
+                text,
+                overwrite,
+            } => {
+                if !overwrite && path.exists() {
+                    return Ok(SavedIo::Exists(path));
+                }
+                path.parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|_| gogosql_persistence::write_atomic(&path, text.as_bytes()))
+                    .map_err(|e| saved_file_error(&path, e))?;
+                Ok(SavedIo::Saved)
+            }
+            Self::Read(path) => std::fs::read_to_string(&path)
+                .map(SavedIo::Read)
+                .map_err(|e| saved_file_error(&path, e)),
+            Self::Delete(path) => {
+                std::fs::remove_file(&path).map_err(|e| saved_file_error(&path, e))?;
+                Ok(SavedIo::Deleted)
+            }
+        }
+    }
+}
+
 /// The file a saved-query name stands for inside `dir`: `/` or `\` separate folders, and the
 /// file always ends in `.sql` (added unless the name already ends so), since the panel lists
 /// only `.sql` files. `None` for a name with anything but plain parts (a
@@ -193,12 +235,30 @@ impl Studio {
         }
     }
 
-    /// Another session: the hover cards read from the old catalogue no longer apply.
+    /// Another session, database or schema: everything read from the old catalogue no longer
+    /// applies. The hover cards are forgotten, and the lookups still running (hover, Ctrl+click,
+    /// Expand `*`, JOIN suggestions, name checks) are cancelled and dropped, so none of them
+    /// opens or inserts an object of the old catalogue against the new one.
     pub(super) fn forget_session_caches(&mut self) {
         self.hover_cache.clear();
         self.hover_order.clear();
-        self.hover_pending = None;
         self.hover_word.clear();
+        if let Some((_, pending)) = self.hover_pending.take() {
+            pending.cancel();
+        }
+        if let Some(pending) = self.ctrl_click.take() {
+            pending.cancel();
+        }
+        if let Some(pending) = self.expand.take() {
+            pending.cancel();
+        }
+        if let Some(pending) = self.joins.take() {
+            pending.cancel();
+        }
+        if let Some(pending) = self.unknown_pending.take() {
+            pending.cancel();
+        }
+        self.join_items = None;
     }
 }
 
@@ -243,6 +303,8 @@ pub(super) struct Studio {
     saved_listing: Option<Pending<Vec<(PathBuf, String)>>>,
     /// A saved-query file being written, read or deleted in the background.
     saved_io: Option<Pending<SavedIo>>,
+    /// Saved-query operations waiting for the one running, in the order they were asked for.
+    saved_queue: std::collections::VecDeque<SavedOp>,
     save_name: String,
     pub diagnostics: Vec<Diagnostic>,
     /// `diagnostics` or `unknown` changed since the editor's copy was made.
@@ -440,12 +502,7 @@ fn expand_star(
             for c in &def.columns {
                 let col = dialect.quote_identifier(&c.name);
                 columns.push(if qualify {
-                    let a = if alias.is_empty() {
-                        name.clone()
-                    } else {
-                        alias.clone()
-                    };
-                    format!("{a}.{col}")
+                    format!("{}.{col}", qualifier(dialect.as_ref(), name, alias))
                 } else {
                     col
                 });
@@ -456,6 +513,17 @@ fn expand_star(
         return Ok(None);
     }
     Ok(Some((at, at + 1, columns.join(",\n       "))))
+}
+
+/// What names a table of the statement in front of a column: its alias as the user wrote it,
+/// or else its name quoted by the dialect (a name with a space or capitals would not parse, or
+/// would fold to another name, bare).
+fn qualifier(dialect: &dyn Dialect, name: &str, alias: &str) -> String {
+    if alias.is_empty() {
+        dialect.quote_identifier(name)
+    } else {
+        alias.to_string()
+    }
 }
 
 /// JOIN clauses the foreign keys of the statement's tables suggest.
@@ -474,11 +542,7 @@ fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<S
         let Some((_, def)) = definition(session, schema.as_deref(), name)? else {
             continue;
         };
-        let from = if alias.is_empty() {
-            name.clone()
-        } else {
-            alias.clone()
-        };
+        let from = qualifier(dialect.as_ref(), name, alias);
         for fk in &def.foreign_keys {
             let target = fk.referenced_table.clone();
             let short: String = target
@@ -1290,7 +1354,7 @@ impl SqlEditorDocument {
             match outcome {
                 Ok(script) => {
                     self.studio.sqlcmd_ready = Some((key, script));
-                    state.send(AppCommand::ExecuteForced(key.0));
+                    state.send(self.forced_run(key.0));
                 }
                 Err(e) => {
                     let detail = state.report(&e, "Editor_SqlcmdFailed");
@@ -1917,42 +1981,51 @@ impl SqlEditorDocument {
 
     /// Reads a saved-query file into the editor, or deletes it, in the background.
     fn saved_file_op(&mut self, path: PathBuf, delete: bool, state: &mut AppState) {
-        if self.studio.saved_io.is_some() {
-            return;
-        }
-        let descriptor = BackgroundTaskDescriptor::new("Saved_Working")
-            .category(BackgroundTaskCategory::General);
-        self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| {
-            if delete {
-                std::fs::remove_file(&path).map_err(|e| saved_file_error(&path, e))?;
-                Ok(SavedIo::Deleted)
-            } else {
-                std::fs::read_to_string(&path)
-                    .map(SavedIo::Read)
-                    .map_err(|e| saved_file_error(&path, e))
-            }
-        }));
+        let op = if delete {
+            SavedOp::Delete(path)
+        } else {
+            SavedOp::Read(path)
+        };
+        self.queue_saved_op(op, state);
     }
 
     /// Writes the editor's text as a saved query in the background; an existing file is
-    /// replaced only when `overwrite` (otherwise the user is asked first).
+    /// replaced only when `overwrite` (otherwise the user is asked first). The text is the one
+    /// in the editor now, even when the write waits behind another operation.
     fn save_query(&mut self, path: PathBuf, overwrite: bool, state: &mut AppState) {
+        let text = self.editor.text().to_string();
+        self.queue_saved_op(
+            SavedOp::Write {
+                path,
+                text,
+                overwrite,
+            },
+            state,
+        );
+    }
+
+    /// Starts `op`, or queues it behind the operation running: every operation the user asked
+    /// for (a confirmed Delete or Overwrite included) runs, one at a time, in order.
+    fn queue_saved_op(&mut self, op: SavedOp, state: &mut AppState) {
+        self.studio.saved_queue.push_back(op);
+        self.start_next_saved_op(state);
+    }
+
+    /// Starts the next queued saved-query operation when none is running.
+    fn start_next_saved_op(&mut self, state: &mut AppState) {
         if self.studio.saved_io.is_some() {
             return;
         }
-        let text = self.editor.text().to_string();
-        let descriptor = BackgroundTaskDescriptor::new("Task_WritingFile")
-            .category(BackgroundTaskCategory::General);
-        self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| {
-            if !overwrite && path.exists() {
-                return Ok(SavedIo::Exists(path));
-            }
-            path.parent()
-                .map_or(Ok(()), std::fs::create_dir_all)
-                .and_then(|_| gogosql_persistence::write_atomic(&path, text.as_bytes()))
-                .map_err(|e| saved_file_error(&path, e))?;
-            Ok(SavedIo::Saved)
-        }));
+        let Some(op) = self.studio.saved_queue.pop_front() else {
+            return;
+        };
+        let key = match op {
+            SavedOp::Write { .. } => "Task_WritingFile",
+            SavedOp::Read(_) | SavedOp::Delete(_) => "Saved_Working",
+        };
+        let descriptor =
+            BackgroundTaskDescriptor::new(key).category(BackgroundTaskCategory::General);
+        self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| op.run()));
     }
 
     /// The saved-queries folder listing and file operations, when they finish.
@@ -1963,6 +2036,8 @@ impl SqlEditorDocument {
         let Some(outcome) = take_finished(&mut self.studio.saved_io) else {
             return;
         };
+        // The next queued operation starts as soon as this one is done.
+        self.start_next_saved_op(state);
         match outcome {
             Ok(SavedIo::Exists(path)) => {
                 let name = path
@@ -2159,7 +2234,9 @@ impl SqlEditorDocument {
             },
         )
         .response
-        .on_hover_text(t("Editor_More"));
+        .on_hover_text(t("Editor_More"))
+        // The button shows a glyph only: its name is said, not the glyph.
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, t("Editor_More")));
         if ui
             .add(
                 IconButton::new(
@@ -2298,6 +2375,60 @@ pub(super) fn locate_statement(text: &str, offset: usize, statement: &str) -> us
         .map(|(i, _)| i)
         .min_by_key(|i| i.abs_diff(offset))
         .unwrap_or(offset)
+}
+
+#[cfg(test)]
+mod saved_op_tests {
+    use super::{SavedIo, SavedOp};
+
+    #[test]
+    fn saved_operations_write_refuse_to_overwrite_read_and_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q").join("a.sql");
+        let write = |text: &str, overwrite| SavedOp::Write {
+            path: path.clone(),
+            text: text.into(),
+            overwrite,
+        };
+        assert!(matches!(write("select 1", false).run(), Ok(SavedIo::Saved)));
+        assert!(matches!(
+            write("select 2", false).run(),
+            Ok(SavedIo::Exists(_))
+        ));
+        assert!(matches!(write("select 2", true).run(), Ok(SavedIo::Saved)));
+        assert!(
+            matches!(SavedOp::Read(path.clone()).run(), Ok(SavedIo::Read(t)) if t == "select 2")
+        );
+        assert!(matches!(
+            SavedOp::Delete(path.clone()).run(),
+            Ok(SavedIo::Deleted)
+        ));
+        assert!(SavedOp::Read(path).run().is_err());
+    }
+}
+
+#[cfg(test)]
+mod qualifier_tests {
+    use super::qualifier;
+
+    #[test]
+    fn a_table_without_an_alias_is_quoted_by_the_dialect() {
+        let providers = gogosql_providers::all();
+        let dialect = providers
+            .iter()
+            .find(|p| p.id().as_str() == "postgresql")
+            .expect("postgresql provider")
+            .dialect();
+        assert_eq!(
+            qualifier(dialect.as_ref(), "Order Lines", ""),
+            dialect.quote_identifier("Order Lines")
+        );
+        assert_eq!(
+            qualifier(dialect.as_ref(), "Order Lines", ""),
+            "\"Order Lines\""
+        );
+        assert_eq!(qualifier(dialect.as_ref(), "Order Lines", "ol"), "ol");
+    }
 }
 
 #[cfg(test)]

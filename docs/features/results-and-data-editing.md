@@ -247,7 +247,10 @@ Results of a single table edit in place; changes are held as pending until appli
     are written.". A file read ("Load from file…") or a clipboard read ("Paste as new rows") that
     lands meanwhile waits for the apply to end and is then used on the same row. Only the
     changes the apply sent become the rows; anything else stays pending.
-- **Notes:** a row changed or deleted by someone else since it was read is not overwritten. The
+- **Notes:** each UPDATE or DELETE must change exactly one row, counted for the statement
+  itself: rows a trigger writes (an audit table, say) do not count, so a table with such a
+  trigger stays editable; on SQL Server the count is the server's `@@ROWCOUNT` right after the
+  statement. A row changed or deleted by someone else since it was read is not overwritten. The
   grid says why a result is read-only (computed columns, several tables, no key, read-only
   connection, or a driver that did not report which table the rows came from). On ODBC a result
   is editable when the driver names each column's base table and column. When the engine names

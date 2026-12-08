@@ -535,25 +535,17 @@ pub fn pdf_document(
             )
             .into_bytes(),
         );
-        objects.push(
-            format!(
-                "<< /Length {} >>\nstream\n{content}\nendstream",
-                content.len() + 1
-            )
-            .into_bytes(),
-        );
+        objects.push(super::pdf_font::stream_object("", content.as_bytes()));
     }
     if let Some(form) = form {
         let [x0, y0, x1, y1] = form.bbox;
-        objects.push(
-            format!(
-                "<< /Type /XObject /Subtype /Form /BBox [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] \
-                 /Resources << {fonts} >> /Length {} >>\nstream\n{}\nendstream",
-                form.content.len() + 1,
-                form.content
-            )
-            .into_bytes(),
-        );
+        objects.push(super::pdf_font::stream_object(
+            &format!(
+                "/Type /XObject /Subtype /Form /BBox [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] \
+                 /Resources << {fonts} >>"
+            ),
+            form.content.as_bytes(),
+        ));
     }
     objects.extend(font_objects);
     let mut out = b"%PDF-1.4\n".to_vec();

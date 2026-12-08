@@ -120,6 +120,9 @@ impl ExceptionTranslator for DetailedErrorTranslator {
     }
 }
 
+/// The code of a failure no link of the chain described (an I/O or driver error).
+pub const STATEMENT_FAILED_CODE: &str = "GGS-DB-0002";
+
 /// Chain of Responsibility over translators, consulted in ascending order.
 #[derive(Clone, Default)]
 pub struct TranslatorChain {
@@ -165,6 +168,7 @@ impl TranslatorChain {
         self.try_translate(error, correlation).unwrap_or_else(|| {
             let mut detail = ErrorDetail::new("Error_StatementFailed")
                 .arg(error.to_string())
+                .code(STATEMENT_FAILED_CODE)
                 .severity(ErrorSeverity::Error)
                 .technical(error.to_string());
             detail.correlation_id = correlation;
@@ -376,6 +380,7 @@ mod tests {
             .translate_statement_failure(&GgsError::other("odd"));
         assert_eq!(d.message_key, "Error_StatementFailed");
         assert_eq!(d.message_arguments, vec!["odd".to_string()]);
+        assert_eq!(d.code.as_deref(), Some(STATEMENT_FAILED_CODE));
     }
 
     #[test]

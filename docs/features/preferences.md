@@ -59,7 +59,8 @@ be used entirely from the keyboard and with a screen reader.
 
 - **Where:** Preferences > Execution.
 - **How:** **Statement timeout (0 = none)** in seconds; **Warn about UPDATE/DELETE without
-  WHERE**. Per-environment safety rules are described in [Connections](connections.md).
+  WHERE**. The timeout bounds every statement you start: editor runs, data editor pages, grid
+  helpers (foreign-key descriptions, Load more) and panels. Per-environment safety rules are described in [Connections](connections.md).
 
 ## Keyboard shortcuts
 

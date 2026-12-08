@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 const KILL: &str = "kill";
 
-/// How many overview samples are kept (two minutes at the default 1-second… 30-second pace).
+/// How many overview samples are kept: ten minutes at the default 5-second pace (four minutes
+/// to an hour over the choices of [`INTERVALS`]).
 pub const HISTORY: usize = 120;
 
 /// What one refresh reads: the tab's rows (`None` for the Overview, which has none) and the

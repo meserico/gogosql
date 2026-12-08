@@ -1,4 +1,4 @@
-use super::parse::{parse_call, parse_routine, tokenize};
+use super::parse::{Parser, parse_call, parse_routine, tokenize};
 use super::*;
 
 const MY_PROC: &str = "CREATE DEFINER=`root`@`%` PROCEDURE `sumto`(IN n INT, OUT total INT)
@@ -394,4 +394,204 @@ END";
         GgsError::Detailed(d) => assert_eq!(d.code.as_deref(), Some("GGS-DBG-0007")),
         other => panic!("{other:?}"),
     }
+}
+
+/// A fake MySQL server serving `proc` as the routine `schema`.`p`, and `big` rows for any
+/// other SELECT; every statement it saw is logged.
+fn mysql_server(
+    schema: &'static str,
+    proc: &'static str,
+    big: usize,
+) -> (
+    std::sync::Arc<crate::testing::FakeServer>,
+    std::sync::Arc<parking_lot::Mutex<Vec<String>>>,
+) {
+    let server = crate::testing::FakeServer::new();
+    let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    server.respond(move |sql, _| {
+        log.lock().push(sql.to_string());
+        let rows = |rows: Vec<Vec<Value>>| DriverResult::Rows {
+            columns: Vec::new(),
+            rows,
+            truncated: false,
+            describes_source: false,
+        };
+        Ok(if sql.contains("information_schema.ROUTINES") {
+            if sql.contains(&format!("ROUTINE_SCHEMA = '{schema}'")) {
+                (
+                    vec![rows(vec![vec![Value::Text("PROCEDURE".into())]])],
+                    vec![],
+                )
+            } else {
+                (vec![rows(Vec::new())], vec![])
+            }
+        } else if sql.starts_with("SHOW CREATE") {
+            (
+                vec![rows(vec![vec![
+                    Value::Text("p".into()),
+                    Value::Text(String::new()),
+                    Value::Text(proc.into()),
+                ]])],
+                vec![],
+            )
+        } else if sql.contains("FROM big") {
+            (
+                vec![rows((0..big).map(|i| vec![Value::Int(i as i64)]).collect())],
+                vec!["note".into()],
+            )
+        } else {
+            (vec![DriverResult::Affected(0)], vec![])
+        })
+    });
+    (server, seen)
+}
+
+#[test]
+fn a_schema_with_a_dot_in_its_name_is_found() {
+    const PROC: &str = "CREATE PROCEDURE `p`()
+BEGIN
+  SELECT 1;
+END";
+    let (server, seen) = mysql_server("my.db", PROC, 0);
+    let debugger = EmulatedDebugger {
+        flavor: Flavor::MySql,
+    };
+    assert_eq!(
+        routine_readings("my.db.p"),
+        vec![
+            ("my".to_string(), "db.p".to_string()),
+            ("my.db".to_string(), "p".to_string())
+        ]
+    );
+    assert!(routine_readings("nodot").is_empty());
+    debugger
+        .prepare(
+            Box::new(crate::testing::FakeConnection { server }),
+            "",
+            "my.db.p",
+            "CALL p();",
+            None,
+        )
+        .unwrap();
+    assert!(
+        seen.lock().iter().any(|s| s == "USE `my.db`"),
+        "{:?}",
+        seen.lock()
+    );
+}
+
+#[test]
+fn the_results_of_a_run_are_bounded_and_the_rest_is_noted() {
+    const PROC: &str = "CREATE PROCEDURE `p`()
+BEGIN
+  SELECT id FROM big;
+  SELECT id FROM big;
+  SELECT id FROM big;
+END";
+    let (server, _) = mysql_server("it", PROC, 6_000);
+    let debugger = EmulatedDebugger {
+        flavor: Flavor::MySql,
+    };
+    let mut protocol = debugger
+        .prepare(
+            Box::new(crate::testing::FakeConnection { server }),
+            "",
+            "it.p",
+            "CALL p();",
+            None,
+        )
+        .unwrap();
+    protocol.wait_for_target().unwrap();
+    assert!(protocol.resume().is_err());
+    let outcome = protocol.take_outcome().unwrap();
+    let kept: usize = outcome.row_sets.iter().map(|(_, rows)| rows.len()).sum();
+    assert_eq!(kept, MAX_KEPT_ROWS);
+    assert_eq!(outcome.messages.iter().filter(|m| *m == "note").count(), 3);
+    assert!(
+        outcome.messages.last().unwrap().contains("8000"),
+        "{:?}",
+        outcome.messages.last()
+    );
+}
+
+#[test]
+fn scope_functions_carry_from_one_batch_to_the_next() {
+    let mut scope = ScopeState::default();
+    scope.record(Value::Int(3), Value::Int(0), Value::Decimal("42".into()));
+    assert_eq!(
+        scope.substitute("IF @@rowcount = 0 OR @@ERROR <> 0 SET @id = scope_identity()"),
+        "IF (3) = 0 OR (0) <> 0 SET @id = CAST(42 AS numeric(38,0))"
+    );
+    // A later statement that inserts nothing keeps the scope's last identity.
+    scope.record(Value::Int(1), Value::Int(0), Value::Null);
+    assert_eq!(scope.identity.as_deref(), Some("42"));
+    assert_eq!(
+        scope.substitute("SELECT ROWCOUNT_BIG()"),
+        "SELECT CAST(1 AS bigint)"
+    );
+}
+
+#[test]
+fn the_unsupported_hint_quotes_the_routine_line() {
+    let source = "CREATE PROCEDURE p AS\nBEGIN\n  BEGIN TRY\n  SELECT 1\n  END TRY\nEND";
+    let e = compile(source, Flavor::SqlServer).unwrap_err();
+    assert_eq!(
+        unsupported_hint(source, &e),
+        format!("{}: BEGIN TRY", e.line)
+    );
+}
+
+#[test]
+fn a_declare_keeps_the_select_on_the_next_line() {
+    let src = "CREATE PROCEDURE p AS\nBEGIN\n  DECLARE @a INT\n  SELECT @a = COUNT(*) FROM t WHERE x = 1\n  SELECT @a AS a\nEND";
+    let routine = parse_routine(src, Flavor::SqlServer).unwrap();
+    let Node::Block { body, .. } = &routine.body[0] else {
+        panic!("{:?}", routine.body);
+    };
+    assert_eq!(body.len(), 3, "{body:?}");
+    let Node::Declare {
+        type_name, default, ..
+    } = &body[0]
+    else {
+        panic!("{:?}", body[0]);
+    };
+    assert_eq!(type_name, "INT");
+    assert!(default.is_none());
+    assert!(
+        matches!(&body[1], Node::Simple { sql, line: 4 } if sql.text.starts_with("SELECT @a = COUNT"))
+    );
+}
+
+#[test]
+fn call_arguments_drop_output_as_a_word() {
+    let args = parse_call(
+        "EXEC p @a = @lastoutput, @b = @x Output, @y OUT",
+        Flavor::SqlServer,
+    );
+    let values: Vec<&str> = args.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(values, ["@lastoutput", "@x", "@y"]);
+}
+
+#[test]
+fn quoted_names_unescape_and_survive_an_unterminated_end() {
+    let p = Parser::new("[a]]b] `x``y` [città", Flavor::MySql);
+    assert_eq!(p.name(0), "a]b");
+    assert_eq!(p.name(1), "x`y");
+    assert_eq!(p.name(2), "città");
+}
+
+#[test]
+fn mysql_double_dash_needs_a_blank_to_start_a_comment() {
+    let src = "SET x = y--1;\nSET z = 2; -- note\nSELECT 1 --";
+    let texts: Vec<&str> = tokenize(src, Flavor::MySql)
+        .iter()
+        .map(|t| &src[t.start..t.end])
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "SET", "x", "=", "y", "-", "-", "1", ";", "SET", "z", "=", "2", ";", "SELECT", "1"
+        ]
+    );
 }

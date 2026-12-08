@@ -47,8 +47,7 @@ pub fn tokenize(src: &str, flavor: Flavor) -> Vec<Tok> {
             i += 1;
         } else if c.is_ascii_whitespace() {
             i += 1;
-        } else if c == b'-' && b.get(i + 1) == Some(&b'-') || (flavor == Flavor::MySql && c == b'#')
-        {
+        } else if starts_line_comment(b, i, flavor) {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
@@ -140,6 +139,20 @@ pub fn tokenize(src: &str, flavor: Flavor) -> Vec<Tok> {
         }
     }
     out
+}
+
+/// Whether a line comment starts at `i`. MySQL needs a blank or a control character (or the end
+/// of the input) after `--`, so `y--1` is `y - -1`; T-SQL takes any `--`; `#` is MySQL only.
+fn starts_line_comment(b: &[u8], i: usize, flavor: Flavor) -> bool {
+    match (b[i], flavor) {
+        (b'#', Flavor::MySql) => true,
+        (b'-', _) if b.get(i + 1) == Some(&b'-') => {
+            flavor == Flavor::SqlServer
+                || b.get(i + 2)
+                    .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+        }
+        _ => false,
+    }
 }
 
 /// A statement of a routine's body.
@@ -406,13 +419,23 @@ impl<'a> Parser<'a> {
         Text { from, to, text }
     }
 
-    /// An identifier's name without its quotes.
+    /// An identifier's name without its quotes, a doubled closing quote read as one. An
+    /// unterminated name (the input ends inside it) keeps everything after its opening quote.
     pub fn name(&self, i: usize) -> String {
         let t = self.text_of(i);
-        match self.toks.get(i).map(|t| t.kind) {
-            Some(TokKind::Quoted) if t.len() >= 2 => t[1..t.len() - 1].to_string(),
-            _ => t.to_string(),
+        if self.toks.get(i).map(|t| t.kind) != Some(TokKind::Quoted) {
+            return t.to_string();
         }
+        let mut chars = t.chars();
+        let close = match chars.next() {
+            Some('[') => ']',
+            Some(open) => open,
+            None => return String::new(),
+        };
+        let body = chars.as_str();
+        let body = body.strip_suffix(close).unwrap_or(body);
+        let doubled: String = [close, close].iter().collect();
+        body.replace(&doubled, &close.to_string())
     }
 
     /// The end of a statement starting at `from`: MySQL ends at `;`; T-SQL at `;`, `END`, `ELSE`
@@ -458,7 +481,6 @@ impl<'a> Parser<'a> {
                             && match first.as_str() {
                                 "INSERT" => matches!(w, "SELECT" | "EXEC" | "EXECUTE"),
                                 "UPDATE" => w == "SET",
-                                "DECLARE" => w == "SELECT",
                                 "WITH" => {
                                     matches!(w, "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "MERGE")
                                 }
@@ -1322,6 +1344,12 @@ pub fn parse_call(call: &str, flavor: Flavor) -> Vec<(Option<String>, String)> {
     ranges
         .into_iter()
         .map(|(a, b)| {
+            // `@x OUTPUT` (or `OUT`) passes a variable: the value is the variable.
+            let b = if exec && b > a + 1 && (p.is(b - 1, "OUTPUT") || p.is(b - 1, "OUT")) {
+                b - 1
+            } else {
+                b
+            };
             if exec && p.toks[a].kind == TokKind::Var && p.punct(a + 1, "=") {
                 (
                     Some(p.text_of(a).to_ascii_lowercase()),
@@ -1330,16 +1358,6 @@ pub fn parse_call(call: &str, flavor: Flavor) -> Vec<(Option<String>, String)> {
             } else {
                 (None, p.text(a, b).text)
             }
-        })
-        .map(|(n, v)| {
-            // `@x OUTPUT` passes a variable: the value is the variable.
-            let v = v
-                .trim()
-                .trim_end_matches("OUTPUT")
-                .trim_end_matches("output")
-                .trim()
-                .to_string();
-            (n, v)
         })
         .collect()
 }

@@ -782,6 +782,38 @@ fn having_operators() -> &'static [FilterOperator] {
     &LIST
 }
 
+/// The catalogue object a statement's source names: first the one with that name under the
+/// engine's identifier `rules` (exact where quoted names are), then, since the reader keeps an
+/// unquoted word as written, one matching whatever the case. A name the catalogue does not
+/// list becomes a table node of its own.
+fn catalogue_node(
+    available: &[MetadataNode],
+    rules: gogosql_sql::identifiers::IdentifierRules,
+    source: &QuerySource,
+) -> MetadataNode {
+    let matching = |same: &dyn Fn(&str, &str) -> bool| {
+        available.iter().find(|n| {
+            same(&n.name, &source.name)
+                && source
+                    .schema_name
+                    .as_deref()
+                    .is_none_or(|s| n.schema_name.as_deref().is_some_and(|ns| same(ns, s)))
+        })
+    };
+    matching(&|a, b| rules.same(a, b))
+        .or_else(|| matching(&|a, b| a.eq_ignore_ascii_case(b)))
+        .cloned()
+        .unwrap_or_else(|| {
+            let mut node = MetadataNode::new(
+                source.name.clone(),
+                source.name.clone(),
+                MetadataNodeKind::Table,
+            );
+            node.schema_name = source.schema_name.clone();
+            node
+        })
+}
+
 /// The builder document.
 pub struct QueryBuilderDocument {
     id: DocumentId,
@@ -898,30 +930,11 @@ impl QueryBuilderDocument {
             sources.push(from.clone());
         }
         sources.extend(read.query.joins.iter().map(|j| j.source.clone()));
+        let rules = self.session.dialect().identifier_rules();
         let found: Vec<(String, MetadataNode)> = sources
             .into_iter()
             .map(|source| {
-                let node = self
-                    .available
-                    .iter()
-                    .find(|n| {
-                        n.name.eq_ignore_ascii_case(&source.name)
-                            && source.schema_name.as_deref().is_none_or(|s| {
-                                n.schema_name
-                                    .as_deref()
-                                    .is_some_and(|ns| ns.eq_ignore_ascii_case(s))
-                            })
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let mut node = MetadataNode::new(
-                            source.name.clone(),
-                            source.name.clone(),
-                            MetadataNodeKind::Table,
-                        );
-                        node.schema_name = source.schema_name.clone();
-                        node
-                    });
+                let node = catalogue_node(&self.available, rules, &source);
                 (source.alias, node)
             })
             .collect();
@@ -938,7 +951,17 @@ impl QueryBuilderDocument {
                 })
                 .collect())
         });
+        // A statement loaded again replaces the one still waiting for its tables; dropping
+        // that one's `Pending` cancels it.
         self.loading = Some((read, pending));
+    }
+
+    /// "Clear": an empty design, and the boxes still being read dropped (their `Pending`
+    /// cancels on drop) so none lands on the cleared canvas.
+    fn clear(&mut self) {
+        self.adding.clear();
+        self.design.clear();
+        self.load_notes.clear();
     }
 
     /// The "Load SQL" dialog.
@@ -1947,8 +1970,7 @@ impl Document for QueryBuilderDocument {
             });
             widgets::toolbar_separator(ui);
             if widgets::button(ui, Some(icons::CLEAR), t("Query_Clear")).clicked() {
-                self.design.clear();
-                self.load_notes.clear();
+                self.clear();
                 changed = true;
             }
             if widgets::button(ui, Some(icons::OPEN), t("Query_LoadSql")).clicked() {
@@ -2106,6 +2128,72 @@ mod tests {
 
     fn node(name: &str) -> MetadataNode {
         MetadataNode::new(name, name, MetadataNodeKind::Table)
+    }
+
+    fn builder(state: &AppState) -> QueryBuilderDocument {
+        let registry = gogosql_providers::registry();
+        let id = gogosql_abstractions::ProviderId::new("postgresql");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "q".into(),
+            provider_id: id.clone(),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = Arc::new(Session::new(
+            registry.get_required(&id).expect("provider"),
+            descriptor,
+        ));
+        QueryBuilderDocument::new(state, 1, session, None)
+    }
+
+    #[test]
+    fn loading_sql_again_cancels_the_first_load_and_clear_cancels_pending_boxes() {
+        use crate::documents::test_support::{raised, state, until_cancelled};
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let mut doc = builder(&state);
+        let (first, work) = until_cancelled::<LoadedTables>();
+        let read =
+            gogosql_sql::query_reader::read("SELECT a FROM t", doc.session.dialect().as_ref())
+                .expect("readable");
+        doc.loading = Some((read, state.spawn(BackgroundTaskDescriptor::new("t"), work)));
+        doc.start_load(&state, "SELECT b FROM u");
+        assert!(raised(&first), "the first load is cancelled");
+
+        let (adding, work) = until_cancelled();
+        doc.adding
+            .push(state.spawn(BackgroundTaskDescriptor::new("t"), work));
+        doc.clear();
+        assert!(doc.adding.is_empty());
+        assert!(raised(&adding), "a box still being read is cancelled");
+    }
+
+    #[test]
+    fn a_loaded_source_matches_the_catalogue_under_the_engine_rule() {
+        let available = vec![node("Orders"), node("orders")];
+        let source = QuerySource {
+            name: "orders".into(),
+            schema_name: None,
+            catalog_name: None,
+            alias: "o".into(),
+        };
+        let exact = gogosql_sql::identifiers::IdentifierRules::EXACT;
+        let found = catalogue_node(&available, exact, &source);
+        assert_eq!(
+            found.id, "orders",
+            "the exact name, not the first case-insensitive one"
+        );
+        let unquoted = QuerySource {
+            name: "ORDERS".into(),
+            ..source
+        };
+        assert_eq!(
+            catalogue_node(&[node("orders")], exact, &unquoted).id,
+            "orders",
+            "an unquoted word still finds its table"
+        );
     }
 
     #[test]

@@ -137,7 +137,10 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
 
 - **Where:** automatic while typing; Ctrl+Space on demand.
 - **How:**
-  - Columns of a table are offered after its alias (`o.` lists the columns of `orders o`). The
+  - Columns of a table, view or materialized view are offered after its alias (`o.` lists the
+    columns of `orders o`) and, unqualified, for what the statement reads from. Schemas are
+    offered by name, and after a schema (`hr.`) its tables and views; an alias spelled like a
+    schema wins. The
     statement around the caret is found with the engine's own comment and string rules, so a
     `;` inside a MySQL `#` comment or a `'it\'s;'` string does not end it.
   - Saved queries with a `-- keyword: name` line expand when you type the name and Tab. The
@@ -150,6 +153,10 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
   - Query > Suggest JOINs proposes JOIN clauses from the foreign keys of the tables in use. Each
     suggested alias differs from the tables and aliases of the statement and from the other
     suggestions (`cus`, then `cus1`, `cus2`…).
+  - With more than one table, Expand * qualifies each column with the table's alias, or with
+    its name quoted for the engine when it has none (`"Order Lines"."id"`); Suggest JOINs does
+    the same. Switching the connection, database or schema drops the lookups still running
+    (Expand *, Suggest JOINs, Ctrl+click, hover cards), so none of them acts on the new one.
 
 ## Hover cards and Ctrl+click
 
@@ -218,7 +225,8 @@ A side panel with the outline of the script and your library of saved queries.
   - Outline: the script's statements and CTEs; it follows the caret, a click jumps there.
   - Saved: `.sql` files kept in folders (`folder/name`); "Save the editor's text", "Insert at the
     caret", Delete (after "Delete the saved query?" is confirmed). The file always ends in `.sql` (`report.2024` is saved as `report.2024.sql`),
-    so every saved query is listed. A click opens the query; a query already open in an editor
+    so every saved query is listed. Saves, inserts and deletes run one at a time in the order
+    asked; one asked while another runs waits for it rather than being dropped. A click opens the query; a query already open in an editor
     is brought to the front instead of opening twice. A `-- keyword: name` line makes the query expand from its name + Tab.
   - Saving under a name that exists asks "Replace the saved query?" first. A name may only hold
     plain folder and file names (no drive, `..` or `:`), so it always stays in the saved
@@ -328,7 +336,8 @@ SQL Server scripts written for sqlcmd run in the editor.
   batch n times, at most 10,000; `GO` and `GO n` may carry a trailing `-- comment`) are expanded on the client before the script runs, as a
   background task ("Expanding the SQLCMD script") because `:r` reads files. The expansion is
   made once per text: the values window or a confirmation on the way reuses it, and editing the
-  text expands it again. `:r` paths are
+  text expands it again. When the expansion ends, the run starts in the editor that asked for
+  it, even if another editor is active by then. `:r` paths are
   relative to the script's folder; a file that includes itself (under any path) or includes
   nested more than 32 deep is refused. Any other directive (`:connect`, `:!!`, a misspelt one)
   is refused rather than sent to the server. Errors carry a code (`GGS-SQLCMD-0001` undefined

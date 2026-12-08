@@ -16,7 +16,7 @@ pub fn overview_query(engine: Engine) -> Option<&'static str> {
     Some(match engine {
         Engine::PostgreSql => {
             "SELECT (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend') AS connections, \
-             (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active') AS active, \
+             (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE backend_type = 'client backend' AND state = 'active' AND pid <> pg_catalog.pg_backend_pid()) AS active, \
              (SELECT sum(xact_commit + xact_rollback) FROM pg_catalog.pg_stat_database) AS transactions, \
              (SELECT sum(blks_read) FROM pg_catalog.pg_stat_database) AS reads, \
              (SELECT sum(tup_inserted + tup_updated + tup_deleted) FROM pg_catalog.pg_stat_database) AS writes"
@@ -26,14 +26,14 @@ pub fn overview_query(engine: Engine) -> Option<&'static str> {
         }
         Engine::SqlServer => {
             "SELECT (SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1) AS connections, \
-             (SELECT COUNT(*) FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id WHERE s.is_user_process = 1) AS active, \
+             (SELECT COUNT(*) FROM sys.dm_exec_requests r JOIN sys.dm_exec_sessions s ON s.session_id = r.session_id WHERE s.is_user_process = 1 AND r.session_id <> @@SPID) AS active, \
              (SELECT SUM(cntr_value) FROM sys.dm_os_performance_counters WHERE RTRIM(counter_name) = 'Transactions/sec' AND RTRIM(instance_name) = '_Total') AS transactions, \
              (SELECT SUM(num_of_reads) FROM sys.dm_io_virtual_file_stats(NULL, NULL)) AS reads, \
              (SELECT SUM(num_of_writes) FROM sys.dm_io_virtual_file_stats(NULL, NULL)) AS writes"
         }
         Engine::Oracle => {
             "SELECT (SELECT COUNT(*) FROM v$session WHERE type = 'USER') AS connections, \
-             (SELECT COUNT(*) FROM v$session WHERE type = 'USER' AND status = 'ACTIVE') AS active, \
+             (SELECT COUNT(*) FROM v$session WHERE type = 'USER' AND status = 'ACTIVE' AND sid <> SYS_CONTEXT('USERENV', 'SID')) AS active, \
              (SELECT SUM(value) FROM v$sysstat WHERE name IN ('user commits', 'user rollbacks')) AS transactions, \
              (SELECT SUM(value) FROM v$sysstat WHERE name = 'physical reads') AS reads, \
              (SELECT SUM(value) FROM v$sysstat WHERE name = 'physical writes') AS writes FROM dual"
@@ -82,11 +82,16 @@ impl Counters {
         }
         let get = |names: &[&str]| names.iter().filter_map(|n| values.get(*n)).sum::<f64>();
         let connections = get(&["connections", "threads_connected"]);
+        // MySQL's `Threads_running` counts the thread reading it; the other engines' queries
+        // leave their own session out already. The sampling session is not activity.
+        let running = values
+            .get("threads_running")
+            .map_or(0.0, |n| (n - 1.0).max(0.0));
         Some(Self {
             connections,
             // MySQL counts its own daemon threads (the event scheduler) in `Threads_running`
             // but not in `Threads_connected`: active sessions never exceed the connections.
-            active: get(&["active", "threads_running"]).min(connections),
+            active: (get(&["active"]) + running).min(connections),
             transactions: get(&["transactions", "com_commit", "com_rollback"]),
             reads: get(&["reads", "innodb_data_reads"]),
             writes: get(&["writes", "innodb_data_writes"]),
@@ -158,14 +163,15 @@ mod tests {
         ];
         let c = Counters::from_rows(&columns, &rows).unwrap();
         assert_eq!(c.connections, 12.0);
-        assert_eq!(c.active, 3.0);
+        // The thread reading the status is not counted.
+        assert_eq!(c.active, 2.0);
         assert_eq!(c.transactions, 42.0);
         assert_eq!(c.reads, 9.0);
         assert!(Counters::from_rows(&columns, &[]).is_none());
         // The event scheduler runs without being connected.
         let daemon = vec![
             vec![s("Threads_connected"), s("1")],
-            vec![s("Threads_running"), s("2")],
+            vec![s("Threads_running"), s("3")],
         ];
         assert_eq!(Counters::from_rows(&columns, &daemon).unwrap().active, 1.0);
     }

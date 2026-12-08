@@ -358,6 +358,26 @@ pub trait DriverConnection: Send {
             .sum())
     }
 
+    /// Runs one data-changing statement the application built (a grid write) and returns the
+    /// rows *that statement* changed, `-1` when the engine does not say. Unlike
+    /// [`DriverConnection::execute_with`], which adds up every count of a batch, the counts of
+    /// work the statement set off (a trigger's own INSERT into an audit table) are not
+    /// included: a one-row UPDATE on a table with such a trigger must read as one row.
+    ///
+    /// The default takes the last count the statement reported: a trigger runs inside the
+    /// statement, so its counts arrive before the statement's own. SQL Server overrides it,
+    /// since its driver cannot tell the two apart from the tokens.
+    fn execute_counted(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<i64> {
+        let (results, _) = self.run(sql, params, options, cancel)?;
+        Ok(own_count(&results))
+    }
+
     /// Convenience: the first column of every row as text (NULLs skipped).
     fn query_strings(&mut self, sql: &str, params: &[Parameter]) -> GgsResult<Vec<String>> {
         let (_, rows) = self.query(sql, params)?;
@@ -376,6 +396,20 @@ pub struct ServerTransaction {
     /// Whether a transaction is open now; `None` when the engine cannot say (MySQL), and the
     /// statements run since the last COMMIT or ROLLBACK decide.
     pub open: Option<bool>,
+}
+
+/// The count of the statement itself among the outcomes of one statement: the last
+/// [`DriverResult::Affected`] (see [`DriverConnection::execute_counted`]); `-1` when there is
+/// none.
+pub fn own_count(results: &[DriverResult]) -> i64 {
+    results
+        .iter()
+        .rev()
+        .find_map(|r| match r {
+            DriverResult::Affected(n) => Some(*n),
+            DriverResult::Rows { .. } => None,
+        })
+        .unwrap_or(-1)
 }
 
 /// The columns and rows of one row set.
@@ -458,5 +492,20 @@ impl<'a> RowBatcher<'a> {
             Vec::with_capacity(self.batch_size.min(4096)),
         );
         (self.on_batch)(columns, batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_own_count_is_the_last_one_reported() {
+        // A trigger's audit INSERT (1) reaches the client before the UPDATE's own count (1).
+        let results = [DriverResult::Affected(1), DriverResult::Affected(1)];
+        assert_eq!(own_count(&results), 1);
+        let results = [DriverResult::Affected(5), DriverResult::Affected(0)];
+        assert_eq!(own_count(&results), 0);
+        assert_eq!(own_count(&[]), -1);
     }
 }

@@ -2817,8 +2817,16 @@ impl ResultGrid {
         let descriptor = BackgroundTaskDescriptor::new("Grid_ReadingDescriptions")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
+        let options = crate::workbench::query::read_options(state, DESCRIPTION_BATCH);
         let pending = state.spawn(descriptor, move |ctx, cancel| {
-            describe(&session, &key, values, chosen, cycle, ctx, cancel)
+            let request = DescribeRequest {
+                key,
+                values,
+                chosen,
+                cycle,
+                options,
+            };
+            describe(&session, request, ctx, cancel)
         });
         self.tools.descriptions_read.push((c, ask, pending));
     }
@@ -3574,17 +3582,32 @@ pub fn sniff_extension(bytes: &[u8]) -> &'static str {
 /// engines accept.
 const DESCRIPTION_BATCH: usize = 1000;
 
+/// What [`describe`] reads: the key's values, the text column chosen before (or the next one,
+/// when `cycle`), and the settings' read options (each batch reads as many rows as it has values).
+struct DescribeRequest {
+    key: ForeignKeyDefinition,
+    values: Vec<Value>,
+    chosen: Option<String>,
+    cycle: bool,
+    options: gogosql_abstractions::ExecutionOptions,
+}
+
 /// Reads the description of each key value: `SELECT key, text FROM referenced WHERE key IN (…)`,
 /// one query per batch of `DESCRIPTION_BATCH` values.
 fn describe(
     session: &Session,
-    key: &ForeignKeyDefinition,
-    values: Vec<Value>,
-    chosen: Option<String>,
-    cycle: bool,
+    request: DescribeRequest,
     ctx: &dyn gogosql_abstractions::TaskContext,
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<HashMap<String, String>> {
+    let DescribeRequest {
+        key,
+        values,
+        chosen,
+        cycle,
+        options,
+    } = request;
+    let key = &key;
     let dialect = session.dialect();
     let mut node = MetadataNode::new(
         format!(
@@ -3648,8 +3671,8 @@ fn describe(
             repeats: Vec::new(),
             statements: dialect.split(&sql),
             options: gogosql_abstractions::ExecutionOptions {
-                max_rows: batch.len(),
-                ..Default::default()
+                max_rows: batch.len().max(1),
+                ..options.clone()
             },
         };
         session.execute(&request, ctx, cancel, &mut |r| {

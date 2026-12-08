@@ -290,7 +290,7 @@ END";
     {
         DebugReadiness::Missing { reason_key, hint } => {
             assert_eq!(reason_key, "Debugger_EmulatedUnsupported");
-            assert!(hint.unwrap_or_default().starts_with("line 3:"));
+            assert!(hint.unwrap_or_default().starts_with("3: "));
         }
         other => panic!("{other:?}"),
     }

@@ -15,6 +15,7 @@ use super::{
 use crate::driver::{CommandOptions, DriverConnection, DriverResult};
 use crate::errors;
 use crate::information_schema::text;
+use crate::messages::MessageLog;
 use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, Value};
 use parse::{Node, Parser, Routine, Text, TokKind, Unsupported};
 use std::collections::{HashMap, HashSet};
@@ -684,6 +685,61 @@ struct OpenCursor {
     next: usize,
 }
 
+/// The most result rows the outcome of one run keeps over all its row sets, and the most row
+/// sets: the routine's SELECTs run in its loops, and each would otherwise be kept.
+pub const MAX_KEPT_ROWS: usize = 10_000;
+pub const MAX_KEPT_SETS: usize = 100;
+
+/// How much of the run's results the outcome holds, and how many rows it left out.
+#[derive(Debug, Default)]
+struct Kept {
+    rows: usize,
+    sets: usize,
+    dropped_rows: u64,
+}
+
+/// The values of the T-SQL functions bound to one batch or scope (`@@ROWCOUNT`,
+/// `ROWCOUNT_BIG()`, `@@ERROR`, `SCOPE_IDENTITY()`). Each step runs as a batch of its own, where
+/// they would answer for the variable prologue, or nothing; they are read right after every
+/// statement of the routine instead, in the same batch, and written into the later steps as
+/// literals: a **Memento** (GoF) of the routine's scope, carried from batch to batch.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScopeState {
+    pub rowcount: i64,
+    pub error: i64,
+    /// The last identity inserted in the routine's scope, as text.
+    pub identity: Option<String>,
+}
+
+impl ScopeState {
+    /// Takes what the functions answered right after a statement of the routine.
+    pub fn record(&mut self, rowcount: Value, error: Value, identity: Value) {
+        let int = |v: Value| crate::information_schema::int(&[v], 0).unwrap_or(0);
+        self.rowcount = int(rowcount);
+        self.error = int(error);
+        // SCOPE_IDENTITY() is the scope's last identity, not only the previous statement's.
+        if let Some(id) = cell_text(&identity) {
+            self.identity = Some(id);
+        }
+    }
+
+    /// `sql` with the scope-bound functions replaced by the values carried here.
+    pub fn substitute(&self, sql: &str) -> String {
+        let identity = match &self.identity {
+            Some(v) => format!("CAST({v} AS numeric(38,0))"),
+            None => "CAST(NULL AS numeric(38,0))".into(),
+        };
+        let mut out = replace_ci(sql, "@@ROWCOUNT", &format!("({})", self.rowcount));
+        out = replace_ci(
+            &out,
+            "ROWCOUNT_BIG()",
+            &format!("CAST({} AS bigint)", self.rowcount),
+        );
+        out = replace_ci(&out, "@@ERROR", &format!("({})", self.error));
+        replace_ci(&out, "SCOPE_IDENTITY()", &identity)
+    }
+}
+
 /// Where one emulated run is.
 struct Run {
     program: Program,
@@ -693,7 +749,12 @@ struct Run {
     values: Vec<Value>,
     cursors: HashMap<usize, OpenCursor>,
     fetch_status: i64,
+    /// T-SQL: what the batch- and scope-bound functions answered after the last statement.
+    scope: ScopeState,
+    /// Result rows (as row sets in `outcome`) and messages of the whole run, bounded.
     outcome: DebugOutcome,
+    messages: MessageLog,
+    kept: Kept,
     returned: Option<Value>,
     finished: bool,
 }
@@ -703,6 +764,8 @@ struct EmulatedProtocol {
     flavor: Flavor,
     routine_id: String,
     routine_name: String,
+    /// The routine's schema (MySQL: its database, made current for the run).
+    schema: String,
     source: String,
     run: Run,
     breakpoints: Vec<i64>,
@@ -764,49 +827,56 @@ impl EmulatedProtocol {
     fn substitute(&self, sql: &str) -> String {
         match self.flavor {
             Flavor::MySql => sql.to_string(),
-            Flavor::SqlServer => replace_ci(
+            Flavor::SqlServer => self.run.scope.substitute(&replace_ci(
                 sql,
                 "@@FETCH_STATUS",
                 &format!("({})", self.run.fetch_status),
-            ),
+            )),
         }
     }
 
-    /// Runs a statement in the routine's context; answers the row sets it returned.
+    /// Runs a statement of the routine in its context; answers the row sets it returned. Its
+    /// effect on the scope-bound T-SQL functions is kept for the later steps.
     fn exec(&mut self, sql: &str) -> GgsResult<Vec<DriverResult>> {
+        self.exec_in_scope(sql, true)
+    }
+
+    /// [`Self::exec`]; `track` is false for a condition or value the emulator evaluates, which
+    /// leaves `@@ROWCOUNT` and the others as the routine's last statement set them.
+    fn exec_in_scope(&mut self, sql: &str, track: bool) -> GgsResult<Vec<DriverResult>> {
         let sql = self.substitute(sql);
         match self.flavor {
             Flavor::MySql => {
                 let (results, messages) = self.exec_raw(&sql)?;
-                self.run.outcome.messages.extend(messages);
+                self.keep_messages(messages);
                 Ok(results)
             }
             Flavor::SqlServer => {
                 let (prologue, live) = self.ms_prologue();
-                let dump = if live.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        ";\nSELECT {};",
-                        live.iter()
-                            .map(|&i| self.run.program.vars[i].sql_name.clone())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                };
-                let (mut results, messages) = self.exec_raw(&format!("{prologue}{sql}{dump}"))?;
-                self.run.outcome.messages.extend(messages);
-                if !live.is_empty() {
-                    let at = results
-                        .iter()
-                        .rposition(|r| matches!(r, DriverResult::Rows { .. }));
-                    if let Some(at) = at
-                        && let DriverResult::Rows { rows, .. } = results.remove(at)
-                        && let Some(row) = rows.into_iter().next()
-                    {
-                        for (k, &i) in live.iter().enumerate() {
-                            self.run.values[i] = row.get(k).cloned().unwrap_or(Value::Null);
-                        }
+                // Read in the statement right after the routine's, where the functions still
+                // answer for it, together with the variables.
+                let mut dump = String::from(";\nSELECT @@ROWCOUNT, @@ERROR, SCOPE_IDENTITY()");
+                for &i in &live {
+                    dump.push_str(", ");
+                    dump.push_str(&self.run.program.vars[i].sql_name);
+                }
+                let (mut results, messages) = self.exec_raw(&format!("{prologue}{sql}{dump};"))?;
+                self.keep_messages(messages);
+                let at = results
+                    .iter()
+                    .rposition(|r| matches!(r, DriverResult::Rows { .. }));
+                if let Some(at) = at
+                    && let DriverResult::Rows { rows, .. } = results.remove(at)
+                    && let Some(row) = rows.into_iter().next()
+                {
+                    let mut cells = row.into_iter();
+                    let mut next = || cells.next().unwrap_or(Value::Null);
+                    let (rowcount, error, identity) = (next(), next(), next());
+                    if track {
+                        self.run.scope.record(rowcount, error, identity);
+                    }
+                    for &i in &live {
+                        self.run.values[i] = next();
                     }
                 }
                 Ok(results)
@@ -816,7 +886,7 @@ impl EmulatedProtocol {
 
     /// The first cell of a `SELECT expr`.
     fn eval(&mut self, expr: &str) -> GgsResult<Value> {
-        let results = self.exec(&format!("SELECT {expr}"))?;
+        let results = self.exec_in_scope(&format!("SELECT {expr}"), false)?;
         Ok(results
             .into_iter()
             .find_map(|r| match r {
@@ -864,8 +934,55 @@ impl EmulatedProtocol {
         }
     }
 
+    /// Keeps a statement's row sets for the outcome, within [`MAX_KEPT_ROWS`] and
+    /// [`MAX_KEPT_SETS`] for the whole run (a SELECT in a loop must not grow it for ever); what
+    /// is left out is counted and noted. Rows are cut before they are turned into text.
     fn keep_rows(&mut self, results: Vec<DriverResult>) {
-        self.run.outcome.row_sets.extend(row_sets(results));
+        let kept = &mut self.run.kept;
+        let sets: Vec<DriverResult> = results
+            .into_iter()
+            .filter_map(|mut r| {
+                let DriverResult::Rows { rows, .. } = &mut r else {
+                    return None;
+                };
+                if kept.sets >= MAX_KEPT_SETS {
+                    kept.dropped_rows += rows.len() as u64;
+                    return None;
+                }
+                let room = MAX_KEPT_ROWS - kept.rows;
+                if rows.len() > room {
+                    kept.dropped_rows += (rows.len() - room) as u64;
+                    rows.truncate(room);
+                }
+                kept.rows += rows.len();
+                kept.sets += 1;
+                Some(r)
+            })
+            .collect();
+        self.run.outcome.row_sets.extend(row_sets(sets));
+    }
+
+    fn keep_messages(&mut self, messages: Vec<String>) {
+        for m in messages {
+            self.run.messages.push(m);
+        }
+    }
+
+    /// The run's outcome so far, with notes of what was not kept.
+    fn take_run_outcome(&mut self) -> DebugOutcome {
+        let mut outcome: DebugOutcome = std::mem::take(&mut self.run.outcome);
+        outcome.messages = self
+            .run
+            .messages
+            .take(|n| gogosql_localization::trf("Messages_MoreNotKept", &[n.to_string()]));
+        let dropped = std::mem::take(&mut self.run.kept.dropped_rows);
+        if dropped > 0 {
+            outcome.messages.push(gogosql_localization::trf(
+                "Debugger_RowsNotKept",
+                &[dropped.to_string()],
+            ));
+        }
+        outcome
     }
 
     /// Runs one step; `pc` moves on.
@@ -989,7 +1106,7 @@ impl EmulatedProtocol {
     /// Ends the run: OUT values copied back, the result rows built.
     fn finish(&mut self) {
         self.run.finished = true;
-        let mut outcome = std::mem::take(&mut self.run.outcome);
+        let mut outcome = self.take_run_outcome();
         let vars = self.run.program.vars.clone();
         let outs: Vec<usize> = (0..vars.len())
             .filter(|&i| {
@@ -1051,7 +1168,7 @@ impl EmulatedProtocol {
 
     fn fail(&mut self, line: Option<i64>, error: GgsError) -> GgsError {
         self.run.finished = true;
-        let mut outcome = std::mem::take(&mut self.run.outcome);
+        let mut outcome = self.take_run_outcome();
         // A coded error already says where; a server's error gets its line.
         let error = match (line, &error) {
             (Some(l), e) if !matches!(e, GgsError::Detailed(_)) => errors::debugger_failed_at(l, e),
@@ -1134,15 +1251,9 @@ impl EmulatedProtocol {
 
     /// Binds the call's arguments to the parameters (T-SQL defaults for missing ones).
     fn bind(&mut self, call_sql: &str) -> GgsResult<()> {
-        if self.flavor == Flavor::MySql {
-            let schema = self
-                .routine_id
-                .split_once('.')
-                .map(|(s, _)| s)
-                .unwrap_or("");
-            if !schema.is_empty() {
-                self.exec_raw(&format!("USE `{}`", schema.replace('`', "``")))?;
-            }
+        if self.flavor == Flavor::MySql && !self.schema.is_empty() {
+            let sql = format!("USE `{}`", self.schema.replace('`', "``"));
+            self.exec_raw(&sql)?;
         }
         let args = parse::parse_call(call_sql, self.flavor);
         let params: Vec<(usize, Var)> = self
@@ -1342,12 +1453,36 @@ fn replace_ci(haystack: &str, needle: &str, with: &str) -> String {
     out
 }
 
-fn split_routine(routine_id: &str) -> GgsResult<(String, String)> {
+/// What follows "the first unsupported construct is at": the line number and the routine's own
+/// text on that line, which needs no translation (the parser's English description of the
+/// construct stays in the logs).
+pub fn unsupported_hint(source: &str, e: &Unsupported) -> String {
+    tracing::debug!("emulated debugger refused line {}: {}", e.line, e.what);
+    let text = usize::try_from(e.line - 1)
+        .ok()
+        .and_then(|i| source.lines().nth(i))
+        .map(str::trim)
+        .unwrap_or_default();
+    format!("{}: {text}", e.line)
+}
+
+/// Every way `schema.name` can be read as a schema and a name, the first dot first. A schema or
+/// routine name may itself hold a dot, so the routine id alone does not say where one ends;
+/// [`EmulatedDebugger::locate`] keeps the reading under which the routine exists.
+pub fn routine_readings(routine_id: &str) -> Vec<(String, String)> {
     routine_id
-        .split_once('.')
-        .map(|(s, n)| (s.to_string(), n.to_string()))
+        .match_indices('.')
+        .map(|(i, _)| (&routine_id[..i], &routine_id[i + 1..]))
         .filter(|(s, n)| !s.is_empty() && !n.is_empty())
-        .ok_or_else(|| errors::debugger_bad_routine_id(routine_id))
+        .map(|(s, n)| (s.to_string(), n.to_string()))
+        .collect()
+}
+
+/// A routine found on the server: its schema, its name and its `CREATE` text.
+struct Located {
+    schema: String,
+    name: String,
+    source: String,
 }
 
 impl EmulatedDebugger {
@@ -1355,17 +1490,17 @@ impl EmulatedDebugger {
     fn definition(
         &self,
         conn: &mut dyn DriverConnection,
-        routine_id: &str,
+        schema: &str,
+        name: &str,
     ) -> GgsResult<Option<String>> {
-        let (schema, name) = split_routine(routine_id)?;
         match self.flavor {
             Flavor::MySql => {
                 let (_, rows) = conn.query(
                     &format!(
                         "SELECT ROUTINE_TYPE FROM information_schema.ROUTINES \
                          WHERE ROUTINE_SCHEMA = {} AND ROUTINE_NAME = {}",
-                        sql_literal(&schema),
-                        sql_literal(&name)
+                        crate::admin::mysql_text_literal(schema),
+                        crate::admin::mysql_text_literal(name)
                     ),
                     &[],
                 )?;
@@ -1375,7 +1510,7 @@ impl EmulatedDebugger {
                 let q = |s: &str| format!("`{}`", s.replace('`', "``"));
                 let row = first_row(
                     conn,
-                    &format!("SHOW CREATE {kind} {}.{}", q(&schema), q(&name)),
+                    &format!("SHOW CREATE {kind} {}.{}", q(schema), q(name)),
                 )?;
                 Ok(text(&row, 2).filter(|s| !s.is_empty()))
             }
@@ -1385,7 +1520,7 @@ impl EmulatedDebugger {
                     conn,
                     &format!(
                         "SELECT OBJECT_DEFINITION(OBJECT_ID(N{}))",
-                        sql_literal(&format!("{}.{}", q(&schema), q(&name)))
+                        sql_literal(&format!("{}.{}", q(schema), q(name)))
                     ),
                 )?;
                 Ok(text(&row, 0).filter(|s| !s.is_empty()))
@@ -1393,11 +1528,37 @@ impl EmulatedDebugger {
         }
     }
 
+    /// The routine `routine_id` names, under the first reading of it as `schema.name` that the
+    /// server has (see [`routine_readings`]); `None` when no reading has a readable source.
+    fn locate(
+        &self,
+        conn: &mut dyn DriverConnection,
+        routine_id: &str,
+    ) -> GgsResult<Option<Located>> {
+        let readings = routine_readings(routine_id);
+        if readings.is_empty() {
+            return Err(errors::debugger_bad_routine_id(routine_id));
+        }
+        for (schema, name) in readings {
+            if let Some(source) = self.definition(conn, &schema, &name)? {
+                return Ok(Some(Located {
+                    schema,
+                    name,
+                    source,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     fn no_source(&self, routine_id: &str) -> DebugReadiness {
         let hint = match self.flavor {
             Flavor::MySql => "GRANT SHOW_ROUTINE ON *.* TO CURRENT_USER;  -- MySQL 8.0.20+".into(),
             Flavor::SqlServer => {
-                let (s, n) = split_routine(routine_id).unwrap_or_default();
+                let (s, n) = routine_readings(routine_id)
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
                 format!(
                     "GRANT VIEW DEFINITION ON OBJECT::[{s}].[{n}] TO <user>;  -- encrypted routines cannot be read"
                 )
@@ -1416,14 +1577,14 @@ impl RoutineDebugger for EmulatedDebugger {
         conn: &mut dyn DriverConnection,
         routine_id: &str,
     ) -> GgsResult<DebugReadiness> {
-        let Some(source) = self.definition(conn, routine_id)? else {
+        let Some(Located { source, .. }) = self.locate(conn, routine_id)? else {
             return Ok(self.no_source(routine_id));
         };
         Ok(match compile(&source, self.flavor) {
             Ok(_) => DebugReadiness::Ready,
             Err(e) => DebugReadiness::Missing {
                 reason_key: "Debugger_EmulatedUnsupported",
-                hint: Some(e.to_string()),
+                hint: Some(unsupported_hint(&source, &e)),
             },
         })
     }
@@ -1448,18 +1609,22 @@ impl RoutineDebugger for EmulatedDebugger {
         call_sql: &str,
         _server_host: Option<&str>,
     ) -> GgsResult<Box<dyn DebugProtocol>> {
-        let source = self
-            .definition(conn.as_mut(), routine_id)?
+        let Located {
+            schema,
+            name,
+            source,
+        } = self
+            .locate(conn.as_mut(), routine_id)?
             .ok_or_else(errors::debugger_source_unreadable)?;
         let program = compile(&source, self.flavor)
             .map_err(|e| errors::debugger_failed_at(e.line, &GgsError::other(e.what)))?;
         let n = program.vars.len();
-        let (_, name) = split_routine(routine_id)?;
         let mut protocol = EmulatedProtocol {
             conn,
             flavor: self.flavor,
             routine_id: routine_id.to_string(),
             routine_name: name,
+            schema,
             source,
             run: Run {
                 program,
@@ -1468,6 +1633,9 @@ impl RoutineDebugger for EmulatedDebugger {
                 values: vec![Value::Null; n],
                 cursors: HashMap::new(),
                 fetch_status: -1,
+                scope: ScopeState::default(),
+                messages: MessageLog::default(),
+                kept: Kept::default(),
                 outcome: DebugOutcome::default(),
                 returned: None,
                 finished: false,

@@ -438,13 +438,7 @@ impl UnicodeFont {
                     num(b[3]),
                     pen.out
                 );
-                procs.push(
-                    format!(
-                        "<< /Length {} >>\nstream\n{body}\nendstream",
-                        body.len() + 1
-                    )
-                    .into_bytes(),
-                );
+                procs.push(stream_object("", body.as_bytes()));
                 widths.push(num(advance));
             }
             let names: String = (0..chunk.len()).map(|i| format!("/g{i}")).collect();
@@ -474,13 +468,7 @@ impl UnicodeFont {
                 .map(|(i, (_, _, text))| (i as u16, text.as_str()))
                 .collect();
             let cmap = unicode_cmap(&texts, 1);
-            objects.push(
-                format!(
-                    "<< /Length {} >>\nstream\n{cmap}\nendstream",
-                    cmap.len() + 1
-                )
-                .into_bytes(),
-            );
+            objects.push(stream_object("", cmap.as_bytes()));
             objects.extend(procs);
         }
         (resources, objects)
@@ -522,7 +510,6 @@ impl UnicodeFont {
         let (cid, descriptor, file_obj, to_unicode) = (first + 1, first + 2, first + 3, first + 4);
         let glyphs: Vec<u16> = used.iter().map(|(_, g)| *g).collect();
         let file = subset(&self.data, self.index, &glyphs).unwrap_or_default();
-        let file_dict = format!("/Length {} /Length1 {}", file.len(), file.len());
         let base = format!("{}+{}", self.role.subset_tag(), self.role.name());
         let (subtype, extra, file_key) = ("CIDFontType2", " /CIDToGIDMap /Identity", "FontFile2");
         let weight = if self.role == FontRole::Bold {
@@ -554,23 +541,14 @@ impl UnicodeFont {
             )
             .into_bytes(),
         ];
-        let mut stream = format!("<< {file_dict} >>\nstream\n").into_bytes();
-        stream.extend_from_slice(&file);
-        stream.extend_from_slice(b"\nendstream");
-        objects.push(stream);
+        objects.push(stream_object(&format!("/Length1 {}", file.len()), &file));
         let texts: BTreeMap<u16, String> = self
             .used
             .iter()
             .map(|(code, (_, text))| (*code, text.clone()))
             .collect();
         let cmap = to_unicode_cmap(&texts);
-        objects.push(
-            format!(
-                "<< /Length {} >>\nstream\n{cmap}\nendstream",
-                cmap.len() + 1
-            )
-            .into_bytes(),
-        );
+        objects.push(stream_object("", cmap.as_bytes()));
         objects
     }
 }
@@ -1018,7 +996,18 @@ fn installed_fonts() -> Vec<PathBuf> {
             }
         }
     }
-    out.sort_by_key(|p| (style_penalty(p), p.clone()));
+    out.sort_by_cached_key(|p| (style_penalty(p), p.clone()));
+    out
+}
+
+/// A PDF stream object: `dict` (entries other than `/Length`) and `data`. `/Length` is the
+/// data's exact byte count: the end-of-line before `endstream` is not part of the stream
+/// (ISO 32000-1, 7.3.8.1). Every stream of the ER diagram's PDF is written here.
+pub fn stream_object(dict: &str, data: &[u8]) -> Vec<u8> {
+    let space = if dict.is_empty() { "" } else { " " };
+    let mut out = format!("<< {dict}{space}/Length {} >>\nstream\n", data.len()).into_bytes();
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\nendstream");
     out
 }
 
@@ -1205,6 +1194,16 @@ fn sfnt(version: u32, tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stream_length_is_the_exact_data_length() {
+        let object = stream_object("/Length1 3", b"abc");
+        assert_eq!(
+            object,
+            b"<< /Length1 3 /Length 3 >>\nstream\nabc\nendstream".to_vec()
+        );
+        assert!(stream_object("", b"").starts_with(b"<< /Length 0 >>"));
+    }
     use super::*;
 
     #[test]

@@ -156,7 +156,10 @@ Where the password comes from.
   - **From a command**: the **Password command** runs in the shell and the first line it prints
     is used (handy for short-lived cloud tokens). It gets no input (a command that prompts fails
     at once), Cancel stops it, and one still running after 120 seconds is stopped with an error
-    (`GGS-CONN-0002`), so a reconnect or the keep-alive never hangs on it. On Windows the
+    (`GGS-CONN-0002`), so a reconnect or the keep-alive never hangs on it. Stopping it stops
+    every process it started as well (its process group on Linux and macOS, its process tree on
+    Windows), and the wait for its output counts against the same 120 seconds, so a helper it
+    left running in the background cannot hold the connect. On Windows the
     command goes to `cmd /C` exactly as typed, so a quoted program path
     (`"C:\Program Files\…\tool.exe" show entry`) works. Backups, restores and
     the native terminal use the password it gave and the connection's tunnel.

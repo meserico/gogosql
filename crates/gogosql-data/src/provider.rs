@@ -171,26 +171,12 @@ pub struct FoundObject {
     pub kind: MetadataNodeKind,
 }
 
-/// The `LIKE` pattern finding `text` anywhere in a name, lowercased, with `!` escaping the
-/// wildcards the user typed (`!` rather than `\`, which MySQL reads inside string literals).
-/// `[` is a wildcard only where `brackets` says so (SQL Server); elsewhere escaping it is an
-/// error (Oracle).
-pub fn contains_pattern(text: &str, brackets: bool) -> String {
-    let mut out = String::from("%");
-    for c in text.trim().to_lowercase().chars() {
-        if matches!(c, '%' | '_' | '!') || (brackets && c == '[') {
-            out.push('!');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
-}
-
 /// Runs a find query whose rows are `(schema, name, kind code)`, the code one of `T` (table),
 /// `V` (view), `M` (materialized view), `P` (procedure) or `F` (function). `{p0}`, `{p1}`, …
 /// in `template` become the engine's parameter references, each bound to the pattern, and
-/// `{limit}` the row cap.
+/// `{limit}` the row cap. The pattern is the lower-cased text escaped by the dialect's rule
+/// ([`crate::text_search::like_contains`]: `[` is a wildcard on SQL Server only), for a
+/// template stating `ESCAPE '!'`.
 pub fn run_find_query(
     conn: &mut dyn DriverConnection,
     dialect: &dyn Dialect,
@@ -198,7 +184,7 @@ pub fn run_find_query(
     text: &str,
     limit: usize,
 ) -> GgsResult<Vec<FoundObject>> {
-    let pattern = contains_pattern(text, template.contains("sys.objects"));
+    let pattern = crate::text_search::like_contains(dialect, &text.trim().to_lowercase());
     let mut sql = template.replace("{limit}", &limit.to_string());
     let mut params = Vec::new();
     let mut index = 0;
@@ -328,18 +314,5 @@ pub trait PlanReader: Send + Sync {
     /// Whether `explain_with` can run the statement and report the real plan.
     fn supports_analyze(&self) -> bool {
         false
-    }
-}
-
-#[cfg(test)]
-mod find_tests {
-    use super::contains_pattern;
-
-    #[test]
-    fn typed_wildcards_are_escaped() {
-        assert_eq!(contains_pattern(" Order_Lines ", false), "%order!_lines%");
-        assert_eq!(contains_pattern("50%!", false), "%50!%!!%");
-        assert_eq!(contains_pattern("[x]", false), "%[x]%");
-        assert_eq!(contains_pattern("[x]", true), "%![x]%");
     }
 }

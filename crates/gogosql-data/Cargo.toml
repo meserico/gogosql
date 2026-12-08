@@ -8,6 +8,7 @@ license.workspace = true
 gogosql-abstractions.workspace = true
 gogosql-sql.workspace = true
 gogosql-tunnel.workspace = true
+gogosql-localization.workspace = true
 parking_lot.workspace = true
 uuid.workspace = true
 chrono.workspace = true

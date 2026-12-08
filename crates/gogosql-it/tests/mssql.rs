@@ -236,6 +236,47 @@ fn data_editor_apply() {
     );
 }
 
+/// A table whose trigger writes rows of its own (no `SET NOCOUNT ON`) is still editable: the
+/// trigger's counts do not read as a moved row.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn grid_edit_with_a_counting_trigger() {
+    use gogosql_abstractions::{RowChange, RowChangeKind, Value};
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.trg_edit");
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.trg_audit");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.trg_audit (id int IDENTITY PRIMARY KEY, note nvarchar(50))",
+    );
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.trg_edit (id int PRIMARY KEY, name nvarchar(20))",
+    );
+    exec_raw(&s, "INSERT INTO dbo.trg_edit VALUES (1, N'a'), (2, N'b')");
+    exec_raw(
+        &s,
+        "CREATE TRIGGER dbo.trg_edit_audit ON dbo.trg_edit AFTER UPDATE AS \
+         BEGIN INSERT INTO dbo.trg_audit (note) VALUES (N'one'), (N'two'); END",
+    );
+    let rs = result_set(&s, "SELECT id, name FROM dbo.trg_edit ORDER BY id");
+    assert!(rs.identity.is_editable(), "{:?}", rs.identity);
+    let change = RowChange {
+        kind: RowChangeKind::Update,
+        original_values: Some(rs.rows.rows[0].clone()),
+        changed_values: std::collections::BTreeMap::from([(1, Value::Text("edited".into()))]),
+        original_is_complete: true,
+    };
+    let outcome = apply_grid(&s, &rs, &[change]).expect("apply");
+    assert_eq!(outcome.affected_rows, 1);
+    let edited = rows(&s, "SELECT name FROM dbo.trg_edit WHERE id = 1");
+    assert_eq!(edited[0][0].as_deref(), Some("edited"));
+    assert_eq!(
+        rows(&s, "SELECT COUNT(*) FROM dbo.trg_audit")[0][0].as_deref(),
+        Some("2")
+    );
+}
+
 /// A result read from another database (`other.dbo.t`) is written back there: the engine names
 /// the catalogue, and a same-named table of the current database is never touched.
 #[test]
@@ -446,10 +487,99 @@ END";
     {
         DebugReadiness::Missing { reason_key, hint } => {
             assert_eq!(reason_key, "Debugger_EmulatedUnsupported");
-            assert!(hint.unwrap_or_default().starts_with("line 3:"));
+            assert!(hint.unwrap_or_default().starts_with("3: "));
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Each step of the emulated run is a batch of its own; `SCOPE_IDENTITY()` and `@@ROWCOUNT`
+/// still answer for the routine's previous statement, as they do on the server.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn emulated_debugger_scope_functions() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.dbg_ident");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.dbg_ident (id int IDENTITY(7, 1) PRIMARY KEY, v int)",
+    );
+    exec_raw(&s, "INSERT INTO dbo.dbg_ident (v) VALUES (1), (2)");
+    exec_raw(
+        &s,
+        "CREATE OR ALTER PROCEDURE dbo.ggs_dbg_scope AS
+BEGIN
+  DECLARE @id numeric(38,0), @n int, @e int
+  INSERT INTO dbo.dbg_ident (v) VALUES (3)
+  SET @id = SCOPE_IDENTITY()
+  UPDATE dbo.dbg_ident SET v = v + 1
+  SET @n = @@ROWCOUNT
+  SET @e = @@ERROR
+  IF @@ROWCOUNT = 1 SELECT @id AS id, @n AS n, @e AS e
+END",
+    );
+    let debugger = provider().debugger().expect("a debugger");
+    let conn = provider()
+        .connect(
+            s.descriptor(),
+            &gogosql_abstractions::CancellationToken::none(),
+        )
+        .unwrap();
+    let mut protocol = debugger
+        .prepare(
+            conn,
+            "",
+            "dbo.ggs_dbg_scope",
+            "EXEC dbo.ggs_dbg_scope;",
+            None,
+        )
+        .unwrap();
+    protocol.wait_for_target().unwrap();
+    assert!(protocol.resume().is_err(), "the run ends");
+    let outcome = protocol.take_outcome().expect("an outcome");
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let (columns, rows) = outcome.row_sets.last().expect("the final SELECT");
+    assert_eq!(columns, &["id", "n", "e"]);
+    assert_eq!(rows[0], vec!["9".to_string(), "3".into(), "0".into()]);
+}
+
+/// A `DECLARE` with no semicolon keeps the `SELECT` on the next line as its own statement.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn emulated_debugger_declare_then_select() {
+    let s = session();
+    exec_raw(
+        &s,
+        "CREATE OR ALTER PROCEDURE dbo.ggs_dbg_declare AS
+BEGIN
+  DECLARE @a int
+  SELECT @a = COUNT(*) FROM sys.objects WHERE object_id = 3
+  SELECT @a AS a
+END",
+    );
+    let debugger = provider().debugger().expect("a debugger");
+    let conn = provider()
+        .connect(
+            s.descriptor(),
+            &gogosql_abstractions::CancellationToken::none(),
+        )
+        .unwrap();
+    let mut protocol = debugger
+        .prepare(
+            conn,
+            "",
+            "dbo.ggs_dbg_declare",
+            "EXEC dbo.ggs_dbg_declare;",
+            None,
+        )
+        .unwrap();
+    protocol.wait_for_target().unwrap();
+    assert!(protocol.resume().is_err(), "the run ends");
+    let outcome = protocol.take_outcome().expect("an outcome");
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let (columns, rows) = outcome.row_sets.last().expect("the final SELECT");
+    assert_eq!(columns, &["a"]);
+    assert_eq!(rows[0], vec!["1".to_string()]);
 }
 
 /// A server forced to encrypt with a self-signed certificate: `GOGOSQL_IT_MSSQL_TLS_PORT`

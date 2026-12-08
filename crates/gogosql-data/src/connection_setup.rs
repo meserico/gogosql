@@ -12,6 +12,7 @@ use gogosql_abstractions::{ConnectionDescriptor, ConnectionParameterKind, GgsErr
 use parking_lot::Mutex;
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// The name of the engine's password parameter, when it has one.
@@ -46,18 +47,59 @@ fn shell_command(command: &str) -> Command {
     c
 }
 
-/// The system shell running `command`.
+/// The system shell running `command`, in a process group of its own so that everything it
+/// starts can be stopped with it ([`kill_tree`]).
 #[cfg(not(windows))]
 fn shell_command(command: &str) -> Command {
+    use std::os::unix::process::CommandExt;
     let mut c = Command::new("sh");
-    c.args(["-c", command]);
+    c.args(["-c", command]).process_group(0);
     c
 }
 
+/// Stops the shell and every process it started: its process group on Unix (the shell leads
+/// it), its process tree on Windows. Killing the shell alone left a compound command's
+/// children running, holding the output pipe open.
+fn kill_tree(child: &mut std::process::Child) {
+    let pid = child.id().to_string();
+    #[cfg(not(windows))]
+    let killer = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    #[cfg(windows)]
+    let killer = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if !killer.is_ok_and(|s| s.success()) {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
+/// Reads a pipe to its end on a helper thread; the bytes arrive on the returned channel.
+fn drain(pipe: Option<Box<dyn Read + Send>>) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        let _ = tx.send(bytes);
+    });
+    rx
+}
+
 /// Runs the password command and returns what it printed (first line, trimmed). It reads no
-/// input (stdin is closed, so a command that prompts fails at once), is stopped when `cancel`
-/// fires or after `timeout`, and its output is read on helper threads so a large output cannot
-/// block it.
+/// input (stdin is closed, so a command that prompts fails at once), is stopped with everything
+/// it started when `cancel` fires or after `timeout`, and its output is read on helper threads
+/// so a large output cannot block it; the wait for that output counts against the same
+/// timeout, since a process the command left behind can keep the pipe open after it exits.
 pub fn run_password_command(
     command: &str,
     cancel: &CancellationToken,
@@ -69,15 +111,6 @@ pub fn run_password_command(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| crate::errors::password_command_failed(&e.to_string()))?;
-    let drain = |pipe: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut bytes);
-            }
-            bytes
-        })
-    };
     let stdout = drain(
         child
             .stdout
@@ -91,29 +124,46 @@ pub fn run_password_command(
             .map(|p| Box::new(p) as Box<dyn Read + Send>),
     );
     let started = Instant::now();
+    let timed_out = || crate::errors::password_command_timed_out(timeout.as_secs());
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(e) => {
-                let _ = child.kill();
+                kill_tree(&mut child);
                 return Err(crate::errors::password_command_failed(&e.to_string()));
             }
         }
         if cancel.is_cancelled() {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tree(&mut child);
             return Err(GgsError::Cancelled);
         }
         if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(crate::errors::password_command_timed_out(timeout.as_secs()));
+            kill_tree(&mut child);
+            return Err(timed_out());
         }
         std::thread::sleep(Duration::from_millis(25));
     };
-    let stdout = stdout.join().unwrap_or_default();
-    let stderr = stderr.join().unwrap_or_default();
+    let mut collect = |rx: &mpsc::Receiver<Vec<u8>>| -> GgsResult<Vec<u8>> {
+        loop {
+            if cancel.is_cancelled() {
+                kill_tree(&mut child);
+                return Err(GgsError::Cancelled);
+            }
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                kill_tree(&mut child);
+                return Err(timed_out());
+            }
+            match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(bytes) => return Ok(bytes),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
+            }
+        }
+    };
+    let stdout = collect(&stdout)?;
+    let stderr = collect(&stderr)?;
     if !status.success() {
         let stderr = String::from_utf8_lossy(&stderr);
         return Err(crate::errors::password_command_failed(&format!(
@@ -294,6 +344,40 @@ mod tests {
         assert!(
             matches!(&error, GgsError::Detailed(d) if d.code.as_deref() == Some("GGS-CONN-0002"))
         );
+    }
+
+    /// A command whose background child keeps the output open after the shell exited is
+    /// still bounded by the timeout, and the child is stopped with it.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_holding_the_output_open_is_stopped() {
+        let started = Instant::now();
+        let error = run_password_command(
+            "sleep 30 & echo secret",
+            &CancellationToken::none(),
+            Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(
+            matches!(&error, GgsError::Detailed(d) if d.code.as_deref() == Some("GGS-CONN-0002"))
+        );
+    }
+
+    /// Stopping a compound command stops the processes it started, not only the shell.
+    #[cfg(unix)]
+    #[test]
+    fn the_whole_process_group_is_stopped() {
+        let marker = std::env::temp_dir().join(format!("ggs-pwcmd-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let command = format!("sleep 1; touch '{}'; sleep 30", marker.display());
+        let _ = run_password_command(
+            &format!("({command}) & wait"),
+            &CancellationToken::none(),
+            Duration::from_millis(300),
+        );
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!marker.exists(), "a child outlived the stop");
     }
 
     #[cfg(unix)]

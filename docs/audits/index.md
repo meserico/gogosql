@@ -189,3 +189,13 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: regressions from cycles 16 to 19 (cycle 20)](2026-12-08-c20-ui-regressions.md) | 0 | 2 | 2 | Fixed |
 | [Transfer formats, tunnels and plugins, coverage pass (cycle 20)](2026-12-08-c20-transfer-plugins-coverage.md) | 1 | 2 | 9 | Fixed |
 | [Transfer service, coverage pass (cycle 20)](2026-12-08-c20-transfer-service-coverage.md) | 0 | 2 | 4 | Fixed |
+
+## Cycle 21 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Data: drivers, completion, debugger, monitor and scripting (cycle 21)](2026-12-08-c21-data.md) | 0 | 4 | 7 | Fixed |
+| [Interface documents: designer, SQL editor, ER diagram, data editor (cycle 21)](2026-12-08-c21-ui-documents.md) | 0 | 2 | 5 | Fixed |
+| [Interface documents: query builder, object editors, debugger tab, coverage pass (cycle 21)](2026-12-08-c21-ui-object-editors.md) | 0 | 0 | 7 | Fixed |
+| [Interface documents: monitor, dashboards, reports, printing, coverage pass (cycle 21)](2026-12-08-c21-ui-monitor-dashboards.md) | 0 | 2 | 6 | Fixed |
+| [Debugger parser, JDWP and Oracle, coverage pass (cycle 21)](2026-12-08-c21-debugger-coverage.md) | 1 | 1 | 5 | Fixed |

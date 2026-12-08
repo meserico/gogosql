@@ -397,6 +397,15 @@ pub struct Client<S: Read + Write> {
     events: VecDeque<Vec<u8>>,
 }
 
+impl Client<std::net::TcpStream> {
+    /// Sets how long a read may wait (`None`: no limit).
+    pub fn set_read_timeout(&self, limit: Option<std::time::Duration>) -> GgsResult<()> {
+        self.stream
+            .set_read_timeout(limit)
+            .map_err(debugger_protocol)
+    }
+}
+
 impl<S: Read + Write> Client<S> {
     /// Exchanges the handshake and reads the id sizes.
     pub fn open(mut stream: S) -> GgsResult<Self> {

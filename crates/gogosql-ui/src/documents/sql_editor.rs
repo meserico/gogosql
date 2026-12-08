@@ -99,7 +99,7 @@ pub fn local_history_due(changed_at: Option<Instant>, now: Instant, idle: Durati
 }
 
 /// The row limits offered by the editor's toolbar besides the preference and a typed value.
-pub const ROW_LIMIT_PRESETS: &[usize] = &[100, 1_000, 10_000, 100_000, 1_000_000];
+pub const ROW_LIMIT_PRESETS: &[usize] = &[100, 1_000, 10_000, 100_000, MAX_GRID_ROWS];
 
 /// The row limit a run uses: the editor's own when set, the preference otherwise.
 pub fn effective_row_limit(own: Option<usize>, preference: usize) -> usize {
@@ -178,7 +178,7 @@ impl SqlEditorDocument {
 
     /// This editor's own row limit (`None`: the preference).
     pub fn with_row_limit(mut self, limit: Option<usize>) -> Self {
-        self.row_limit = limit.map(|l| l.clamp(1, 1_000_000));
+        self.row_limit = limit.map(|l| l.clamp(1, MAX_GRID_ROWS));
         self
     }
 
@@ -339,7 +339,7 @@ impl SqlEditorDocument {
                 t("Grid_DiscardTitle"),
                 t("Grid_DiscardMessage"),
                 t("Grid_DiscardAndRun"),
-                vec![AppCommand::ExecuteForced(scope)],
+                vec![self.forced_run(scope)],
             ))));
             return;
         }
@@ -370,7 +370,7 @@ impl SqlEditorDocument {
             &session,
             &statements,
             scope,
-            AppCommand::ExecuteForced(scope),
+            self.forced_run(scope),
         ) {
             self.awaiting_confirmation();
             return;
@@ -410,6 +410,15 @@ impl SqlEditorDocument {
             rows: 0,
             session,
         });
+    }
+
+    /// The command that runs `scope` again in this editor, forced (see
+    /// [`AppCommand::ExecuteForced`]).
+    pub fn forced_run(&self, scope: ExecuteScope) -> AppCommand {
+        AppCommand::ExecuteForced {
+            document: self.id,
+            scope,
+        }
     }
 
     pub fn cancel(&mut self) {
@@ -750,7 +759,7 @@ impl SqlEditorDocument {
             self.row_limit = limit;
         }
         if let Some(n) = self.row_limit.as_mut() {
-            let r = ui.add(egui::DragValue::new(n).range(1..=1_000_000).speed(10.0));
+            let r = ui.add(egui::DragValue::new(n).range(1..=MAX_GRID_ROWS).speed(10.0));
             let label = name;
             r.widget_info(move || egui::WidgetInfo::labeled(egui::Role::SpinButton, true, label));
         }
@@ -895,7 +904,11 @@ impl SqlEditorDocument {
                 }
             })
             .response
-            .on_hover_text(t("Editor_Snippets"));
+            .on_hover_text(t("Editor_Snippets"))
+            // The button shows a glyph only: its name is said, not the glyph.
+            .widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, t("Editor_Snippets"))
+            });
             if ui
                 .add(IconButton::new(icons::SEARCH, t("Menu_Edit_Find")))
                 .clicked()
@@ -1318,7 +1331,7 @@ mod row_limit_and_history_tests {
         assert_eq!(effective_row_limit(Some(100), 500), 100);
         assert_eq!(effective_row_limit(Some(0), 500), 1);
         assert_eq!(effective_row_limit(None, 0), 1);
-        assert_eq!(effective_row_limit(Some(9_999_999), 500), 1_000_000);
+        assert_eq!(effective_row_limit(Some(9_999_999), 500), MAX_GRID_ROWS);
     }
 
     #[test]

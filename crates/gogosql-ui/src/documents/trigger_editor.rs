@@ -8,10 +8,11 @@
 //! **State** pattern (GoF): the document is loading, then editing; Save hands the statements to
 //! the dialog (**Command**) and the document learns the outcome through a shared flag.
 
+use super::source_editing::{editor_env, format_editor};
 use super::{Document, DocumentId};
 use crate::admin::apply_sql::ApplySql;
 use crate::commands::AppCommand;
-use crate::editor::code_editor::{CodeEditor, EditorEnv, Revision};
+use crate::editor::code_editor::{CodeEditor, Revision};
 use crate::editor::highlight::Keywords;
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -223,11 +224,7 @@ impl TriggerEditorDocument {
     }
 
     fn format(&mut self) {
-        let dialect = self.session.dialect();
-        let laid_out = gogosql_sql::formatter::format(self.editor.text(), dialect.as_ref());
-        if !laid_out.trim().is_empty() {
-            self.editor.replace_text_keep_caret(laid_out);
-        }
+        format_editor(&mut self.editor, self.session.dialect().as_ref());
     }
 }
 
@@ -370,15 +367,12 @@ impl Document for TriggerEditorDocument {
                 }
             });
         let dialect = self.session.dialect();
-        let splitter = dialect.splitter_options().clone();
-        let env = EditorEnv {
-            keywords: &self.keywords,
-            splitter: Some(&splitter),
-            session: Some(self.session.clone()).filter(|s| s.is_open()),
-            show_line_numbers: state.settings.show_line_numbers,
-            font_size: state.settings.editor_font_size,
-            marked_line: None,
-        };
+        let env = editor_env(
+            &self.keywords,
+            Some(dialect.splitter_options()),
+            &self.session,
+            state,
+        );
         let output = self.editor.show(ui, &env);
         for command in output.commands {
             state.send(command);

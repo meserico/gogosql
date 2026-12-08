@@ -129,6 +129,24 @@ pub fn dashboards_dir(user_data_dir: &Path) -> PathBuf {
     user_data_dir.join("dashboards")
 }
 
+/// The refresh choices of dashboards and monitors, in seconds (0: by hand).
+pub const EVERY: [u64; 7] = [0, 2, 5, 10, 30, 60, 300];
+
+/// A refresh choice as the drop-downs show it.
+pub fn refresh_label(seconds: u64) -> String {
+    if seconds == 0 {
+        t("Dashboard_Manual").to_string()
+    } else {
+        tf("Common_SecondsShort", &[&seconds])
+    }
+}
+
+/// A refresh interval read from a file or a work session, as one of [`EVERY`]: an unknown value
+/// becomes "by hand" rather than a pace the drop-down cannot show.
+pub fn known_interval(seconds: u64) -> u64 {
+    if EVERY.contains(&seconds) { seconds } else { 0 }
+}
+
 /// How many rows a table tile shows.
 const TABLE_ROWS: usize = 200;
 
@@ -161,21 +179,22 @@ pub struct DashboardDocument {
     editing: Option<(Option<usize>, TileSpec)>,
     paused: bool,
     variables: Vec<VariableState>,
-    /// The variable being edited: (index, spec, the fixed values one per line).
-    editing_variable: Option<(Option<usize>, VariableSpec, String)>,
+    /// The variable being edited.
+    editing_variable: Option<VariableEditor>,
     /// The file being written in the background, with the spec it holds.
     saving: Option<(Pending<PathBuf>, DashboardSpec)>,
 }
 
 impl DashboardDocument {
     pub fn new(id: DocumentId, spec: Option<DashboardSpec>) -> Self {
-        let spec = spec.unwrap_or_else(|| DashboardSpec {
+        let mut spec = spec.unwrap_or_else(|| DashboardSpec {
             name: t("Dashboard_Untitled").to_string(),
             refresh_seconds: 0,
             tiles: Vec::new(),
             variables: Vec::new(),
             connection: None,
         });
+        spec.refresh_seconds = known_interval(spec.refresh_seconds);
         let tiles = spec.tiles.iter().map(|_| TileState::default()).collect();
         let variables = spec
             .variables
@@ -538,14 +557,13 @@ impl DashboardDocument {
                 .button(format!("{}  {}", icons::PLUS, t("Dashboard_AddVariable")))
                 .clicked()
             {
-                self.editing_variable = Some((
+                self.editing_variable = Some(VariableEditor::new(
                     None,
                     VariableSpec {
                         name: format!("var{}", self.spec.variables.len() + 1),
                         kind: "text".into(),
                         ..Default::default()
                     },
-                    String::new(),
                 ));
             }
         });
@@ -554,16 +572,15 @@ impl DashboardDocument {
         }
         if let Some(i) = edit {
             let spec = self.spec.variables[i].clone();
-            let values = spec.values.join("\n");
-            self.editing_variable = Some((Some(i), spec, values));
+            self.editing_variable = Some(VariableEditor::new(Some(i), spec));
         }
         if let Some(i) = remove {
             self.spec.variables.remove(i);
             self.variables.remove(i);
             // An open editor keeps pointing at the same variable, or closes with it.
-            if let Some((index, ..)) = &mut self.editing_variable {
-                match shift_after_remove(*index, i) {
-                    Some(moved) => *index = moved,
+            if let Some(editor) = &mut self.editing_variable {
+                match shift_after_remove(editor.index, i) {
+                    Some(moved) => editor.index = moved,
                     None => self.editing_variable = None,
                 }
             }
@@ -572,12 +589,17 @@ impl DashboardDocument {
 
     /// The variable editor: name, kind, and its choices (fixed, one per line, or a query).
     fn variable_window(&mut self, ctx: &egui::Context, state: &AppState) {
-        let Some((index, mut spec, mut values)) = self.editing_variable.take() else {
+        let Some(VariableEditor {
+            index,
+            mut spec,
+            mut values,
+            mut from_query,
+        }) = self.editing_variable.take()
+        else {
             return;
         };
         let mut open = true;
         let mut done = false;
-        let mut from_query = !spec.query.trim().is_empty();
         egui::Window::new(t("Dashboard_Variable"))
             .id(Id::unique(("var_edit", self.id)))
             .open(&mut open)
@@ -642,10 +664,11 @@ impl DashboardDocument {
                     done = true;
                 }
             });
-        if !from_query {
-            spec.query.clear();
-        }
         if done {
+            // Only the choice kept on OK counts: switching back and forth keeps the query typed.
+            if !from_query {
+                spec.query.clear();
+            }
             spec.name = spec.name.trim().to_string();
             spec.values = values
                 .lines()
@@ -670,7 +693,12 @@ impl DashboardDocument {
             self.load_variable(i, state);
             self.variable_changed(i, state);
         } else if open {
-            self.editing_variable = Some((index, spec, values));
+            self.editing_variable = Some(VariableEditor {
+                index,
+                spec,
+                values,
+                from_query,
+            });
         }
     }
 
@@ -749,13 +777,7 @@ impl DashboardDocument {
         }
     }
 
-    fn tile_ui(
-        &mut self,
-        ui: &mut Ui,
-        i: usize,
-        size: Vec2,
-        state: &AppState,
-    ) -> Option<TileAction> {
+    fn tile_ui(&mut self, ui: &mut Ui, i: usize, size: Vec2) -> Option<TileAction> {
         let p = Palette::of(ui.ctx());
         let spec = &self.spec.tiles[i];
         let mut action = None;
@@ -901,7 +923,6 @@ impl DashboardDocument {
                     }
                 }
             });
-        let _ = state;
         action
     }
 
@@ -1017,6 +1038,29 @@ fn shift_after_remove(index: Option<usize>, removed: usize) -> Option<Option<usi
     }
 }
 
+/// The variable editor's state between frames.
+struct VariableEditor {
+    /// The variable changed (`None`: a new one).
+    index: Option<usize>,
+    spec: VariableSpec,
+    /// The fixed values, one per line.
+    values: String,
+    /// The choices come from the query (else from the fixed list). Kept apart from the query
+    /// text, so switching to the list and back keeps the query typed until OK.
+    from_query: bool,
+}
+
+impl VariableEditor {
+    fn new(index: Option<usize>, spec: VariableSpec) -> Self {
+        Self {
+            index,
+            values: spec.values.join("\n"),
+            from_query: !spec.query.trim().is_empty(),
+            spec,
+        }
+    }
+}
+
 enum TileAction {
     Refresh,
     Edit,
@@ -1057,7 +1101,6 @@ impl Document for DashboardDocument {
     }
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
-        let p = Palette::of(ui.ctx());
         // A new dashboard takes the active connection once; after that it keeps its own.
         if self.session.is_none()
             && self.spec.connection.is_none()
@@ -1154,24 +1197,15 @@ impl Document for DashboardDocument {
             }
             ui.label(t("Dashboard_Every"));
             let mut secs = self.spec.refresh_seconds;
-            let named = egui::ComboBox::from_id_salt(("dash_every", self.id))
-                .width(80.0)
-                .selected_text(if secs == 0 {
-                    t("Dashboard_Manual").to_string()
-                } else {
-                    tf("Common_SecondsShort", &[&secs])
-                })
-                .show_ui(ui, |ui| {
-                    for s in [0u64, 2, 5, 10, 30, 60, 300] {
-                        let label = if s == 0 {
-                            t("Dashboard_Manual").to_string()
-                        } else {
-                            tf("Common_SecondsShort", &[&s])
-                        };
-                        ui.selectable_value(&mut secs, s, label);
-                    }
-                });
-            crate::widgets::name_combo(&named.response, t("Dashboard_Every"));
+            widgets::combo(
+                ui,
+                ("dash_every", self.id),
+                t("Dashboard_Every"),
+                &mut secs,
+                &EVERY,
+                80.0,
+                |s| refresh_label(*s),
+            );
             self.spec.refresh_seconds = secs;
             if secs > 0 {
                 let (icon, key) = if self.paused {
@@ -1211,12 +1245,12 @@ impl Document for DashboardDocument {
                         let wide = self.spec.tiles[i].wide;
                         let size =
                             Vec2::new(if wide { column * 2.0 + 8.0 } else { column }, height);
-                        if let Some(a) = self.tile_ui(ui, i, size, state) {
+                        if let Some(a) = self.tile_ui(ui, i, size) {
                             actions.push((i, a));
                         }
                         i += 1;
                         if !wide && i < self.spec.tiles.len() && !self.spec.tiles[i].wide {
-                            if let Some(a) = self.tile_ui(ui, i, size, state) {
+                            if let Some(a) = self.tile_ui(ui, i, size) {
                                 actions.push((i, a));
                             }
                             i += 1;
@@ -1224,7 +1258,6 @@ impl Document for DashboardDocument {
                     });
                     ui.add_space(8.0);
                 }
-                let _ = p;
             });
         for (i, action) in actions.into_iter().rev() {
             match action {
@@ -1271,6 +1304,20 @@ impl Document for DashboardDocument {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_unknown_refresh_interval_becomes_by_hand() {
+        assert_eq!(known_interval(30), 30);
+        assert_eq!(known_interval(15), 0);
+        let spec = DashboardSpec {
+            refresh_seconds: 7,
+            ..Default::default()
+        };
+        assert_eq!(
+            DashboardDocument::new(1, Some(spec)).spec.refresh_seconds,
+            0
+        );
+    }
     use super::*;
 
     #[test]

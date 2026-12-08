@@ -291,31 +291,67 @@ impl CatalogReader for FakeCatalog {
         node: &MetadataNode,
     ) -> GgsResult<Vec<MetadataNode>> {
         self.loads.fetch_add(1, Ordering::SeqCst);
-        Ok(match node.kind {
-            MetadataNodeKind::Schema => vec![MetadataNode::folder(
-                format!("{}/tables", node.id),
-                "Metadata_Tables",
-                Some(node.id.clone()),
-            )]
-            .into_iter()
-            .map(|mut f| {
-                f.schema_name = node.schema_name.clone();
-                f
+        let relations: &[(&str, MetadataNodeKind)] = match node.kind {
+            MetadataNodeKind::Schema => {
+                return Ok([("tables", "Metadata_Tables"), ("views", "Metadata_Views")]
+                    .iter()
+                    .map(|(suffix, key)| {
+                        let mut f = MetadataNode::folder(
+                            format!("{}/{suffix}", node.id),
+                            key,
+                            Some(node.id.clone()),
+                        );
+                        f.schema_name = node.schema_name.clone();
+                        f
+                    })
+                    .collect());
+            }
+            MetadataNodeKind::Folder if node.id.ends_with("/views") => {
+                &[("pet_names", MetadataNodeKind::View)]
+            }
+            MetadataNodeKind::Folder => &[
+                ("people", MetadataNodeKind::Table),
+                ("pets", MetadataNodeKind::Table),
+            ],
+            _ => &[],
+        };
+        Ok(relations
+            .iter()
+            .map(|(t, kind)| {
+                let mut n = MetadataNode::new(format!("{}/{t}", node.id), *t, *kind);
+                n.schema_name = Some("main".into());
+                n.parent_id = Some(node.id.clone());
+                n.has_children = true;
+                n
             })
-            .collect(),
-            MetadataNodeKind::Folder => ["people", "pets"]
-                .iter()
-                .map(|t| {
-                    let mut n =
-                        MetadataNode::new(format!("{}/{t}", node.id), *t, MetadataNodeKind::Table);
-                    n.schema_name = Some("main".into());
-                    n.parent_id = Some(node.id.clone());
-                    n.has_children = true;
-                    n
-                })
-                .collect(),
-            _ => vec![],
-        })
+            .collect())
+    }
+    /// The columns of each relation, the view `pet_names` included (name and type).
+    fn detail(
+        &self,
+        _conn: &mut dyn DriverConnection,
+        _dialect: &dyn Dialect,
+        node: &MetadataNode,
+    ) -> GgsResult<Option<gogosql_abstractions::ObjectDetail>> {
+        let cols: &[&str] = match node.name.as_str() {
+            "people" => &["id", "name", "city"],
+            "pets" => &["id", "owner_id", "nickname"],
+            "pet_names" => &["nickname"],
+            _ => return Ok(None),
+        };
+        Ok(Some(gogosql_abstractions::ObjectDetail {
+            node: node.clone(),
+            properties: Vec::new(),
+            tables: vec![gogosql_abstractions::DetailTable {
+                title_key: "Detail_Columns".into(),
+                column_name_keys: vec!["Detail_Column".into(), "Detail_Type".into()],
+                rows: cols
+                    .iter()
+                    .map(|c| vec![c.to_string(), "TEXT".into()])
+                    .collect(),
+            }],
+            source: None,
+        }))
     }
     fn table_definition(
         &self,

@@ -11,9 +11,10 @@
 //! **Template Method** (GoF): [`SaveRun`] owns how a script runs and how its outcome is told;
 //! each editor says which script to write and what to do once it is saved.
 
+use super::source_editing::{editor_env, format_editor};
 use super::{Document, DocumentId};
 use crate::commands::{AppCommand, EditorRequest};
-use crate::editor::code_editor::{CodeEditor, EditorEnv};
+use crate::editor::code_editor::CodeEditor;
 use crate::editor::highlight::Keywords;
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -133,22 +134,6 @@ impl SaveRun {
 
 fn is_production(session: &Session) -> bool {
     session.descriptor().environment == ConnectionEnvironment::Production
-}
-
-fn editor_env<'a>(
-    keywords: &'a Keywords,
-    splitter: Option<&'a gogosql_abstractions::SplitterOptions>,
-    session: &Arc<Session>,
-    state: &AppState,
-) -> EditorEnv<'a> {
-    EditorEnv {
-        keywords,
-        splitter,
-        session: Some(session.clone()).filter(|s| s.is_open()),
-        show_line_numbers: state.settings.show_line_numbers,
-        font_size: state.settings.editor_font_size,
-        marked_line: None,
-    }
 }
 
 /// Points `node` at the object a saved body renamed it to (when the name differs under the
@@ -413,11 +398,7 @@ impl ViewEditorDocument {
     }
 
     fn format(&mut self) {
-        let dialect = self.session.dialect();
-        let laid_out = gogosql_sql::formatter::format(self.editor.text(), dialect.as_ref());
-        if !laid_out.trim().is_empty() {
-            self.editor.replace_text_keep_caret(laid_out);
-        }
+        format_editor(&mut self.editor, self.session.dialect().as_ref());
     }
 }
 
@@ -782,14 +763,46 @@ impl RoutineEditorDocument {
         // The signature may have changed with the body.
         let session = self.session.clone();
         let node = self.node.clone();
-        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
-            .category(BackgroundTaskCategory::Metadata)
-            .owner(session.id().to_string());
-        self.reloading =
-            Some(state.spawn(descriptor, move |_, _| session.routine_definition(&node)));
+        self.start_reload(state, move |_, _| session.routine_definition(&node));
         state.send(AppCommand::InvalidateExplorer {
             session_id: self.session.id(),
         });
+    }
+
+    /// Reads the signature again with `work`. A reload still running is replaced, and
+    /// dropping its [`Pending`] cancels it, so only the newest answer lands.
+    fn start_reload(
+        &mut self,
+        state: &AppState,
+        work: impl FnOnce(
+            &dyn gogosql_abstractions::TaskContext,
+            &gogosql_abstractions::CancellationToken,
+        ) -> gogosql_abstractions::GgsResult<Option<RoutineDefinition>>
+        + Send
+        + 'static,
+    ) {
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(self.session.id().to_string());
+        self.reloading = Some(state.spawn(descriptor, work));
+    }
+
+    /// Takes the reloaded signature once it arrived: the values typed in are kept for the
+    /// parameters still there; a failure keeps the old form and is reported.
+    fn poll_reload(&mut self, state: &AppState) {
+        match take_finished(&mut self.reloading) {
+            Some(Ok(Some(reloaded))) => {
+                let parameters = shown_parameters(&reloaded);
+                self.values = carry_values(&self.parameters, &self.values, &parameters);
+                self.parameters = parameters;
+                self.definition = Some(reloaded);
+                self.call_text = None;
+            }
+            Some(Err(error)) if !error.is_cancelled() => {
+                state.report(&error, "Error_MetadataLoadFailed");
+            }
+            _ => {}
+        }
     }
 
     fn open_call(&mut self, state: &mut AppState, run: bool) {
@@ -948,14 +961,7 @@ impl Document for RoutineEditorDocument {
                 }
             }
         }
-        if let Some(Ok(Some(reloaded))) = take_finished(&mut self.reloading) {
-            // The values already typed in are kept for the parameters that are still there.
-            let parameters = shown_parameters(&reloaded);
-            self.values = carry_values(&self.parameters, &self.values, &parameters);
-            self.parameters = parameters;
-            self.definition = Some(reloaded);
-            self.call_text = None;
-        }
+        self.poll_reload(state);
         if self.loading.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
             widgets::placeholder(ui, t("Metadata_Loading"));
@@ -1076,10 +1082,7 @@ impl Document for RoutineEditorDocument {
             state.send(command);
         }
         if format {
-            let laid_out = gogosql_sql::formatter::format(self.editor.text(), dialect.as_ref());
-            if !laid_out.trim().is_empty() {
-                self.editor.replace_text_keep_caret(laid_out);
-            }
+            format_editor(&mut self.editor, dialect.as_ref());
         }
         if let Some(run) = open_call {
             self.open_call(state, run);
@@ -1249,6 +1252,51 @@ mod tests {
             !sqlite.is_renaming(),
             "SQLite matches names whatever their case"
         );
+    }
+
+    #[test]
+    fn a_new_reload_cancels_the_previous_and_a_failed_one_is_reported() {
+        use crate::documents::test_support::{raised, state, until_cancelled};
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(dir.path());
+        let view = view_editor("postgresql", "f");
+        let node = MetadataNode::new("f", "f", gogosql_abstractions::MetadataNodeKind::Function);
+        let mut routine = RoutineEditorDocument::new(2, view.session.clone(), node);
+        let (first, work) = until_cancelled();
+        routine.start_reload(&state, work);
+        routine.start_reload(&state, |_, _| {
+            Err(gogosql_abstractions::GgsError::other("gone"))
+        });
+        assert!(raised(&first), "the first reload is cancelled");
+        let before = state.notifications.history().len();
+        let start = std::time::Instant::now();
+        while routine.reloading.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+            routine.poll_reload(&state);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(routine.reloading.is_none());
+        assert!(
+            state.notifications.history().len() > before,
+            "the failure is told to the user"
+        );
+    }
+
+    #[test]
+    fn spaces_around_the_view_name_are_no_rename() {
+        let mut editor = view_editor("postgresql", "orders");
+        editor.load("CREATE VIEW orders AS SELECT 1".into());
+        editor.name = " orders ".into();
+        assert!(!editor.is_renaming(), "the save trims the name");
+        assert!(!editor.has_changes());
+        assert!(!editor.can_save());
+    }
+
+    #[test]
+    fn formatting_never_empties_the_text() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let formatted = super::super::source_editing::formatted;
+        assert!(formatted("   ", dialect.as_ref()).is_none());
+        assert!(formatted("select 1", dialect.as_ref()).is_some());
     }
 
     #[test]

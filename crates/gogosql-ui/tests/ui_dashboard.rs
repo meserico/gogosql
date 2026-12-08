@@ -190,3 +190,28 @@ fn a_closed_dashboard_connection_never_moves_to_the_active_one() {
         "the dashboard took the active connection"
     );
 }
+
+/// Switching the variable editor's choices to a fixed list and back keeps the query typed: it is
+/// dropped only when the editor is closed with OK on a fixed list.
+#[test]
+fn toggling_the_choices_keeps_the_query() {
+    let mut h = harness();
+    h.run_steps(3);
+    wait(&mut h, "1007");
+    h.get_by_label("Edit variable m").click();
+    // The window fades in over a few frames.
+    h.run_steps(6);
+    let query = "select 7 union select 8 order by 1";
+    assert!(h.query_all_by_value(query).next().is_some());
+    h.get_by_role_and_label(Role::RadioButton, "Fixed list (one per line)")
+        .click();
+    h.run_steps(6);
+    assert!(h.query_all_by_value(query).next().is_none());
+    h.get_by_role_and_label(Role::RadioButton, "From a query (first column)")
+        .click();
+    h.run_steps(6);
+    assert!(
+        h.query_all_by_value(query).next().is_some(),
+        "the query came back"
+    );
+}

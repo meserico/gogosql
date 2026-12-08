@@ -2,7 +2,8 @@
 //! error in a statement whose parameters were replaced (with non-ASCII text after them) is
 //! underlined in the buffer's own text, never in the rewritten one; a dashboard tile pinned to a
 //! connection that is not open says so instead of running elsewhere; notes added to an ER
-//! diagram count as unsaved work.
+//! diagram count as unsaved work; a forced run (a SQLCMD expansion that finished) starts only in
+//! the editor that asked for it, never in the other editor docked beside it.
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
@@ -15,6 +16,7 @@ use gogosql_ui::documents::dashboard::{DashboardDocument, DashboardSpec, TileSpe
 use gogosql_ui::documents::er_diagram::ErDiagramDocument;
 use gogosql_ui::documents::sql_editor::{SqlEditorDocument, TitleSource};
 use gogosql_ui::state::AppState;
+use gogosql_ui::workbench::EditorOp;
 use std::sync::Arc;
 
 mod common;
@@ -84,7 +86,7 @@ fn editor_harness() -> Harness<'static, EditorScreen> {
                 };
                 doc.ui(ui, app);
                 for command in app.take_commands() {
-                    if let AppCommand::ExecuteForced(scope) = command {
+                    if let AppCommand::ExecuteForced { scope, .. } = command {
                         doc.execute(scope, true, app);
                     }
                 }
@@ -245,4 +247,98 @@ fn a_note_on_the_diagram_is_unsaved_work() {
         h.state().doc.as_ref().unwrap().has_unsaved_work(),
         "a note only a layout file keeps is asked about before the tab closes"
     );
+}
+
+struct TwoEditors {
+    app: Option<AppState>,
+    docs: Vec<SqlEditorDocument>,
+    dir: tempfile::TempDir,
+    /// The documents each forced run named.
+    forced: Vec<gogosql_ui::documents::DocumentId>,
+}
+
+#[test]
+fn a_finished_sqlcmd_expansion_runs_only_its_own_editor() {
+    let screen = TwoEditors {
+        app: None,
+        docs: Vec::new(),
+        dir: tempfile::tempdir().unwrap(),
+        forced: Vec::new(),
+    };
+    let mut h = Harness::builder()
+        .with_size([1400.0, 700.0])
+        .build_ui_state(
+            |ui, s: &mut TwoEditors| {
+                if !common::ready(ui) {
+                    return;
+                }
+                if s.app.is_none() {
+                    let (app, session) = open(ui, s.dir.path());
+                    s.docs = vec![
+                        SqlEditorDocument::new(
+                            1,
+                            TitleSource::Untitled(1),
+                            "SELECT 1 AS a_ran;".into(),
+                            Some(session.clone()),
+                        ),
+                        SqlEditorDocument::new(
+                            2,
+                            TitleSource::Untitled(2),
+                            "INSERT INTO customers VALUES (7);".into(),
+                            Some(session),
+                        ),
+                    ];
+                    s.app = Some(app);
+                }
+                let Some(app) = s.app.as_mut() else { return };
+                // Both editors are drawn (docked side by side) and so both are polled.
+                ui.columns(2, |columns| {
+                    for (doc, ui) in s.docs.iter_mut().zip(columns.iter_mut()) {
+                        doc.ui(ui, app);
+                    }
+                });
+                // The application's routing: a forced run goes to the editor it names.
+                for command in app.take_commands() {
+                    if let AppCommand::ExecuteForced { document, scope } = command {
+                        s.forced.push(document);
+                        if let Some(doc) = s.docs.iter_mut().find(|d| d.id() == document) {
+                            doc.execute(scope, true, app);
+                        }
+                    }
+                }
+            },
+            screen,
+        );
+    h.run_steps(3);
+    // The glyph-only menu buttons of each editor are named for a screen reader.
+    for name in ["Snippets", "More"] {
+        assert_eq!(
+            h.query_all_by_role_and_label(Role::Button, name).count(),
+            2,
+            "{name}"
+        );
+    }
+    {
+        let s = h.state_mut();
+        let app = s.app.as_mut().unwrap();
+        let a = &mut s.docs[0];
+        a.workbench_op(EditorOp::ToggleSqlcmd, app);
+        // The expansion runs in the background; the run starts once it is done.
+        a.execute(ExecuteScope::Script, false, app);
+    }
+    step_until(&mut h, "editor A runs", |h| {
+        h.state().docs[0].status().last_run.is_some()
+    });
+    let s = h.state();
+    assert_eq!(s.forced, vec![1], "the forced run names editor A");
+    assert!(s.docs[1].status().last_run.is_none(), "editor B never ran");
+    let rows: i64 = s.docs[1]
+        .session_ref()
+        .unwrap()
+        .with_connection(|c| c.query("select count(*) from customers", &[]))
+        .ok()
+        .and_then(|(_, rows)| rows.first()?.first()?.to_invariant_string())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(-1);
+    assert_eq!(rows, 0, "editor B's INSERT did not run");
 }

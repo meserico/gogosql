@@ -14,6 +14,8 @@ struct Screen {
     app: Option<AppState>,
     doc: Option<MonitorDocument>,
     dir: tempfile::TempDir,
+    /// Sends the shell's Execute to the monitor on the next frame.
+    execute: bool,
 }
 
 fn connect(
@@ -55,6 +57,7 @@ fn harness() -> Harness<'static, Screen> {
         app: None,
         doc: None,
         dir: tempfile::tempdir().unwrap(),
+        execute: false,
     };
     Harness::builder()
         .with_size([1100.0, 700.0])
@@ -74,6 +77,9 @@ fn harness() -> Harness<'static, Screen> {
                     connect(app, s.dir.path(), "replica", 5);
                     MonitorDocument::new(1, Some(first))
                 });
+                if std::mem::take(&mut s.execute) {
+                    assert!(doc.execute(app), "a monitor runs on Execute");
+                }
                 doc.ui(ui, app);
             },
             screen,
@@ -119,4 +125,19 @@ fn a_monitor_compares_one_query_across_connections() {
         .click();
     h.run_steps(3);
     assert!(h.query_by_label_contains("difference").is_none());
+}
+
+#[test]
+fn the_shell_execute_command_runs_the_monitor() {
+    let mut h = harness();
+    h.run_steps(3);
+    h.get_by_label_contains("Query run on every connection")
+        .click();
+    h.run_steps(1);
+    h.get_by_role(egui::accesskit::Role::MultilineTextInput)
+        .type_text("select 'only-from-execute' as x");
+    h.run_steps(2);
+    assert!(h.query_by_label("only-from-execute").is_none());
+    h.state_mut().execute = true;
+    wait(&mut h, "only-from-execute");
 }

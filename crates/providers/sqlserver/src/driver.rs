@@ -947,6 +947,31 @@ impl DriverConnection for SqlServerConnection {
         }
     }
 
+    /// The statement's own count from `@@ROWCOUNT`, read in the same batch: a trigger's
+    /// statements send counts of their own (DONEINPROC tokens, like the statement's under
+    /// `sp_executesql`), which the tokens alone cannot tell apart, while `@@ROWCOUNT` after the
+    /// statement is the statement's.
+    fn execute_counted(
+        &mut self,
+        sql: &str,
+        params: &[Parameter],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<i64> {
+        let batch = format!("{sql};\nSELECT CAST(@@ROWCOUNT AS bigint) AS ggs_rowcount");
+        let (results, _) = self.run(&batch, params, options, cancel)?;
+        Ok(results
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                DriverResult::Rows { rows, .. } => rows
+                    .first()
+                    .and_then(|row| gogosql_data::information_schema::int(row, 0)),
+                DriverResult::Affected(_) => None,
+            })
+            .unwrap_or(-1))
+    }
+
     /// Hands over the results read before a failing statement, then the failure. The results of
     /// one batch are handed over once the batch has been read: the order of row sets and row
     /// counts is only known from the tap at the end.
