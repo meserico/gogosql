@@ -77,6 +77,9 @@ enum FlatRow {
         depth: usize,
         expanded: bool,
         caption: String,
+        /// The caption laid out once (in the painter's colour) at the scale it was laid out
+        /// for: drawing a row allocates nothing.
+        galley: CaptionGalley,
         /// The schema key and lower-cased name its row count is looked up by.
         count_key: Option<(String, String)>,
     },
@@ -92,6 +95,9 @@ enum FlatRow {
         depth: usize,
     },
 }
+
+/// A row caption's galley, laid out on first draw and kept with the scale it was laid out at.
+type CaptionGalley = std::cell::RefCell<Option<(f32, Arc<egui::Galley>)>>;
 
 /// The height of every row of the tree (fixed, so only the rows in view are laid out).
 const ROW_HEIGHT: f32 = 24.0;
@@ -112,6 +118,10 @@ impl Tree {
         self.errors.clear();
         self.counts.clear();
         for (_, pending) in self.loading.drain() {
+            pending.cancel();
+        }
+        // Counts read before the refresh must not land in the new tree.
+        for (_, pending) in self.counts_loading.drain() {
             pending.cancel();
         }
     }
@@ -545,6 +555,12 @@ impl ExplorerTool {
             self.expanded_connections.insert(wanted);
             self.pending_select = None;
         }
+        // A failed connect or a cancelled password prompt: stop showing "Connecting…".
+        if let Some(wanted) = self.pending_select
+            && !state.is_connecting(wanted)
+        {
+            self.pending_select = None;
+        }
         self.poll_find(state);
         layouts::strategy(state.settings.ext.explorer_layout).show(self, ui, state, &sessions);
     }
@@ -656,56 +672,59 @@ impl ExplorerTool {
     fn view_menu(&mut self, ui: &mut Ui, state: &mut AppState, conn_key: Option<String>) {
         self.poll_prefs(state);
         let mut save = false;
-        ui.menu_button(icons::FILTER, |ui| {
-            let Some(prefs) = self.prefs.as_mut() else {
-                return;
-            };
-            save |= ui
-                .checkbox(&mut prefs.show_counts, t("Explorer_ShowCounts"))
-                .changed();
-            save |= ui
-                .checkbox(&mut prefs.hide_system, t("Explorer_HideSystem"))
-                .changed();
-            ui.checkbox(&mut self.favorites_only, t("Explorer_FavoritesOnly"));
-            if let Some(key) = &conn_key {
-                ui.separator();
-                ui.label(RichText::new(t("Explorer_HiddenPatterns")).size(12.0));
-                // The text belongs to one connection: another connection's menu starts from
-                // that connection's own patterns.
-                if self.hidden_text.0 != *key {
-                    self.hidden_text = (
-                        key.clone(),
-                        prefs
-                            .hidden
-                            .get(key)
-                            .map(|v| v.join(", "))
-                            .unwrap_or_default(),
+        let menu = ui
+            .menu_button(icons::FILTER, |ui| {
+                let Some(prefs) = self.prefs.as_mut() else {
+                    return;
+                };
+                save |= ui
+                    .checkbox(&mut prefs.show_counts, t("Explorer_ShowCounts"))
+                    .changed();
+                save |= ui
+                    .checkbox(&mut prefs.hide_system, t("Explorer_HideSystem"))
+                    .changed();
+                ui.checkbox(&mut self.favorites_only, t("Explorer_FavoritesOnly"));
+                if let Some(key) = &conn_key {
+                    ui.separator();
+                    ui.label(RichText::new(t("Explorer_HiddenPatterns")).size(12.0));
+                    // The text belongs to one connection: another connection's menu starts from
+                    // that connection's own patterns.
+                    if self.hidden_text.0 != *key {
+                        self.hidden_text = (
+                            key.clone(),
+                            prefs
+                                .hidden
+                                .get(key)
+                                .map(|v| v.join(", "))
+                                .unwrap_or_default(),
+                        );
+                    }
+                    let r = crate::widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.hidden_text.1)
+                                .hint_text("tmp_*, *_old")
+                                .desired_width(220.0),
+                        ),
+                        t("Explorer_HiddenPatterns"),
                     );
+                    if r.changed() {
+                        let list: Vec<String> = self
+                            .hidden_text
+                            .1
+                            // Separated as every other name-pattern list is.
+                            .split([',', ';'])
+                            .map(|p| p.trim().to_string())
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        prefs.hidden.insert(key.clone(), list);
+                        save = true;
+                    }
                 }
-                let r = crate::widgets::name_field(
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.hidden_text.1)
-                            .hint_text("tmp_*, *_old")
-                            .desired_width(220.0),
-                    ),
-                    t("Explorer_HiddenPatterns"),
-                );
-                if r.changed() {
-                    let list: Vec<String> = self
-                        .hidden_text
-                        .1
-                        // Separated as every other name-pattern list is.
-                        .split([',', ';'])
-                        .map(|p| p.trim().to_string())
-                        .filter(|p| !p.is_empty())
-                        .collect();
-                    prefs.hidden.insert(key.clone(), list);
-                    save = true;
-                }
-            }
-        })
-        .response
-        .on_hover_text(t("Explorer_ViewOptions"));
+            })
+            .response;
+        // An icon-only button: the glyph is not a name.
+        widgets::accessible_name(&menu, || t("Explorer_ViewOptions").to_string());
+        menu.on_hover_text(t("Explorer_ViewOptions"));
         if save && let Some(prefs) = &self.prefs {
             prefs.save(state);
         }
@@ -1313,6 +1332,7 @@ fn flatten(
             depth,
             expanded,
             caption: node_caption(node),
+            galley: CaptionGalley::default(),
             count_key,
         });
         if !(expanded && node.has_children) {
@@ -1419,6 +1439,7 @@ fn draw_rows(
                 depth,
                 expanded,
                 caption,
+                galley,
                 count_key,
             } => {
                 let draw = RowDraw {
@@ -1426,6 +1447,7 @@ fn draw_rows(
                     depth: *depth,
                     expanded: *expanded,
                     caption,
+                    galley,
                     count_key: count_key.as_ref(),
                 };
                 row_ui(ui, tree, session, &draw, actions, view, to_count);
@@ -1499,7 +1521,7 @@ fn demo_target(
             tree.selected = Some(node.id.clone());
             actions.push(NodeAction::Command(AppCommand::ShowProperties {
                 session: session.clone(),
-                node: node.clone(),
+                node: (**node).clone(),
             }));
         }
         _ => {}
@@ -1520,6 +1542,7 @@ struct RowDraw<'a> {
     depth: usize,
     expanded: bool,
     caption: &'a str,
+    galley: &'a CaptionGalley,
     count_key: Option<&'a (String, String)>,
 }
 
@@ -1537,6 +1560,7 @@ fn row_ui(
         depth,
         expanded,
         caption,
+        galley,
         count_key,
     } = *row;
     let p = Palette::of(ui.ctx());
@@ -1580,11 +1604,24 @@ fn row_ui(
             icon_color,
         );
         x += 20.0;
-        let galley = ui.painter().layout_no_wrap(
-            caption.to_string(),
-            egui::FontId::proportional(13.0),
-            p.foreground,
-        );
+        let ppp = ui.ctx().pixels_per_point();
+        let galley = {
+            let mut slot = galley.borrow_mut();
+            match &*slot {
+                Some((scale, g)) if *scale == ppp => g.clone(),
+                _ => {
+                    // The placeholder colour takes the painter's colour, so a theme change
+                    // needs no new layout.
+                    let g = ui.painter().layout_no_wrap(
+                        caption.to_string(),
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::PLACEHOLDER,
+                    );
+                    *slot = Some((ppp, g.clone()));
+                    g
+                }
+            }
+        };
         let w = galley.size().x;
         ui.painter().galley(
             egui::pos2(x, y - galley.size().y / 2.0),

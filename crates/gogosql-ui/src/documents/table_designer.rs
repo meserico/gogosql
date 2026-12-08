@@ -761,6 +761,61 @@ impl TableDesign {
         (statements, limitations)
     }
 
+    /// Diffs the design against `table`, the table as read again after a script that
+    /// stopped partway: every row, index, key and constraint is matched to what the server has
+    /// now (by the name it was read under, else by the name the design gives it), so what
+    /// already ran is not written again and only what is left stays in the script.
+    pub fn rebase(&mut self, table: TableDefinition, dialect: &dyn Dialect) {
+        let rules = dialect.identifier_rules();
+        let mut taken = vec![false; table.columns.len()];
+        for row in &mut self.columns {
+            let read_as = row.original.original_name.clone();
+            let found = read_as
+                .iter()
+                .chain(std::iter::once(&row.name))
+                .find_map(|name| {
+                    table
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .position(|(i, c)| !taken[i] && rules.same(&c.name, name))
+                });
+            match found {
+                Some(i) => {
+                    taken[i] = true;
+                    let c = &table.columns[i];
+                    row.original = ColumnDefinition {
+                        original_name: Some(c.name.clone()),
+                        ..c.clone()
+                    };
+                }
+                None => row.original.original_name = None,
+            }
+        }
+        let relink = |original: &mut Option<String>, name: &str, names: &[&str]| {
+            let has = |n: &str| names.iter().any(|x| rules.same(x, n));
+            *original = match original.take() {
+                Some(o) if has(&o) => Some(o),
+                _ if has(name.trim()) => Some(name.trim().to_string()),
+                _ => None,
+            };
+        };
+        let names: Vec<&str> = table.indexes.iter().map(|i| i.name.as_str()).collect();
+        for i in &mut self.indexes {
+            relink(&mut i.original_name, &i.name, &names);
+        }
+        let names: Vec<&str> = table.foreign_keys.iter().map(|f| f.name.as_str()).collect();
+        for f in &mut self.foreign_keys {
+            relink(&mut f.original_name, &f.name, &names);
+        }
+        let names: Vec<&str> = table.constraints.iter().map(|c| c.name.as_str()).collect();
+        for c in &mut self.constraints {
+            relink(&mut c.original_name, &c.name, &names);
+        }
+        self.original = Some(table);
+        self.refresh(dialect);
+    }
+
     pub fn has_changes(&self) -> bool {
         match &self.original {
             Some(_) => !self.script.trim().is_empty(),
@@ -833,8 +888,15 @@ pub struct TableDesignerDocument {
     option_kinds: Vec<gogosql_data::admin::TableOptionKind>,
     /// Raised by the Apply dialog once the script ran; the designer then reads the table again.
     applied: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The user's design while the table is read again after an apply that stopped partway:
+    /// once read, the design is diffed against what the server has now ([`TableDesign::rebase`]).
+    rebasing: Option<TableDesign>,
     tab: DesignerTab,
 }
+
+/// The document action the Apply dialog sends back when the script stopped on an error after
+/// statements that stayed applied (DDL that is not transactional).
+const REREAD: &str = "designer-reread";
 
 impl TableDesignerDocument {
     /// Designs an existing table, shown on `tab`; its definition is read in the background.
@@ -863,6 +925,7 @@ impl TableDesignerDocument {
             text_type,
             option_kinds,
             applied: Default::default(),
+            rebasing: None,
             tab,
         }
     }
@@ -899,8 +962,14 @@ impl TableDesignerDocument {
             text_type,
             option_kinds,
             applied: Default::default(),
+            rebasing: None,
             tab: DesignerTab::Structure,
         }
+    }
+
+    /// The script the design writes now (empty while the table is read).
+    pub fn script(&self) -> &str {
+        self.design.as_ref().map_or("", |d| d.script.as_str())
     }
 
     fn text_type(session: &Session) -> String {
@@ -924,11 +993,55 @@ impl TableDesignerDocument {
         let Some(node) = self.node.clone() else {
             return;
         };
+        self.read(state, vec![node]);
+    }
+
+    /// Reads the first of `nodes` the catalogue has; a read in flight is cancelled first, so
+    /// only one runs on the connection.
+    fn read(&mut self, state: &AppState, nodes: Vec<MetadataNode>) {
+        if let Some(previous) = self.loading.take() {
+            previous.cancel();
+        }
         let session = self.session.clone();
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
-        self.loading = Some(state.spawn(descriptor, move |_, _| session.table_definition(&node)));
+        self.loading = Some(state.spawn(descriptor, move |_, cancel| {
+            for node in &nodes {
+                cancel.check()?;
+                if let Some(definition) = session.table_definition(node)? {
+                    return Ok(Some(definition));
+                }
+            }
+            Ok(None)
+        }));
+    }
+
+    /// The script stopped partway and what ran stayed: the table is read again (under the
+    /// name the design gives it, or the one it had if the rename did not run) and the design
+    /// kept, diffed against it, so the next Apply runs only what is left.
+    fn reread_after_partial_apply(&mut self, state: &mut AppState) {
+        let Some(design) = self.design.take() else {
+            return;
+        };
+        self.session.invalidate(None);
+        let dialect = self.session.dialect();
+        let mut nodes = vec![design.target_node(dialect.as_ref())];
+        if let Some(original) = &design.original {
+            let schema = original.schema_name.as_deref();
+            let mut node = MetadataNode::new(
+                original.name.clone(),
+                original.name.clone(),
+                gogosql_abstractions::MetadataNodeKind::Table,
+            );
+            node.schema_name = schema.map(str::to_string);
+            node.qualified_name = Some(dialect.qualified_name(schema, &original.name));
+            nodes.push(node);
+        }
+        nodes.extend(self.node.clone());
+        self.node = nodes.first().cloned();
+        self.rebasing = Some(design);
+        self.read(state, nodes);
     }
 
     fn open_script(&mut self, state: &mut AppState) {
@@ -1625,8 +1738,10 @@ impl Document for TableDesignerDocument {
 
     /// Ctrl+S: the designer saves nothing itself, so it opens the script that would.
     fn on_action(&mut self, action: &str, state: &mut AppState) {
-        if action == "save" {
-            self.open_script(state);
+        match action {
+            "save" => self.open_script(state),
+            REREAD => self.reread_after_partial_apply(state),
+            _ => {}
         }
     }
 
@@ -1656,6 +1771,14 @@ impl Document for TableDesignerDocument {
         }
         if let Some(result) = take_finished(&mut self.loading) {
             match result {
+                Ok(Some(definition)) if self.rebasing.is_some() => {
+                    let dialect = self.session.dialect();
+                    let mut design = self.rebasing.take().unwrap_or_default();
+                    design.rebase(definition, dialect.as_ref());
+                    self.node = Some(design.target_node(dialect.as_ref()));
+                    self.message = Some(t("Designer_PartlyApplied").to_string());
+                    self.design = Some(design);
+                }
                 Ok(Some(definition)) => {
                     let dialect = self.session.dialect();
                     let mut design = TableDesign::new(Some(definition), None);
@@ -1664,6 +1787,11 @@ impl Document for TableDesignerDocument {
                     ));
                     design.refresh(dialect.as_ref());
                     self.design = Some(design);
+                }
+                // The table could not be read again: the design stays as it was.
+                Ok(None) | Err(_) if self.rebasing.is_some() => {
+                    self.design = self.rebasing.take();
+                    self.message = Some(t("Designer_PartlyApplied").to_string());
                 }
                 Ok(None) => self.cannot_read = true,
                 Err(error) => {
@@ -1935,6 +2063,10 @@ impl Document for TableDesignerDocument {
                 )
                 .rollback_on_error(design.script_atomic)
                 .signal(self.applied.clone())
+                .on_partial(vec![AppCommand::DocumentAction {
+                    id: self.id,
+                    action: REREAD,
+                }])
                 .boxed(),
             );
         }
@@ -2101,6 +2233,41 @@ mod tests {
 
     /// PRIMARY KEY (a, b), `a` renamed to `x` one keystroke at a time as the grid does it
     /// (the key order synced after every change): the key stays (x, b).
+    /// A script that stopped after its first statements on MySQL (DDL is not transactional):
+    /// once the table is read again the design is diffed against it, so the next Apply does not
+    /// rename the column a second time and still adds what did not run.
+    #[test]
+    fn a_partly_applied_script_is_not_run_again() {
+        let dialect = gogosql_providers::all()[3].dialect();
+        let mut design = TableDesign::new(Some(original()), None);
+        design.columns[2].name = "remark".into();
+        let added = design.add_column("INT".into());
+        design.columns[added].name = "total".into();
+        design.indexes[0].name = "ix_customer2".into();
+        design.refresh(dialect.as_ref());
+        assert!(design.script.contains("remark"), "{}", design.script);
+        assert!(design.script.contains("total"), "{}", design.script);
+        // The rename ran on the server, the rest did not.
+        let mut read = original();
+        read.columns[2].name = "remark".into();
+        design.rebase(read, dialect.as_ref());
+        assert!(
+            !design.script.to_lowercase().contains("rename column"),
+            "{}",
+            design.script
+        );
+        assert!(!design.script.contains("`note`"), "{}", design.script);
+        assert!(design.script.contains("total"), "{}", design.script);
+        assert!(design.script.contains("ix_customer2"), "{}", design.script);
+        // Once everything ran, nothing is left.
+        let mut read = original();
+        read.columns[2].name = "remark".into();
+        read.columns.push(ColumnDefinition::new("total", "INT"));
+        read.indexes[0].name = "ix_customer2".into();
+        design.rebase(read, dialect.as_ref());
+        assert!(design.script.trim().is_empty(), "{}", design.script);
+    }
+
     #[test]
     fn renaming_a_key_column_keeps_the_key_order() {
         let mut a = ColumnDefinition::new("a", "INTEGER");

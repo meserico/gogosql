@@ -1061,13 +1061,14 @@ impl Session {
         // The gate is held for the whole batch, so nothing else can start a command while it runs.
         let mut gate = self.enter(cancel)?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
-        let dialect = self.dialect();
-        // Running anything closes the cursors kept open by earlier runs.
-        self.close_all_cursors(conn.as_mut(), dialect.as_ref());
+        // Running anything closes the cursors kept open by earlier runs; a change reported as
+        // one closes is followed there, so the batch starts from the dialect read after it.
+        self.close_all_cursors(conn.as_mut(), self.dialect().as_ref());
+        let mut dialect = self.dialect();
         let registration = self.register_cancel(cancel);
         let outcome = self.run_batch(
             conn.as_mut(),
-            dialect.as_ref(),
+            &mut dialect,
             request,
             context,
             cancel,
@@ -1076,15 +1077,10 @@ impl Session {
         if let Some(id) = registration {
             cancel.unregister(id);
         }
-        // A statement that changed what the dialect was read from (MySQL's time zone or
-        // sql_mode) has the connection's dialect read again, whatever the batch's outcome.
-        if request
-            .statements
-            .iter()
-            .any(|s| self.provider.statement_changes_dialect(&s.text))
-            && let (Some(conn), Some(info)) = (gate.as_mut(), self.server_info())
-        {
-            *self.dialect.write() = self.provider.dialect_for_connection(&info, conn.as_mut());
+        // A change the server reported while the batch stopped (a cancel, a lost statement) is
+        // still followed: the next run starts from the session's real state.
+        if let Some(conn) = gate.as_mut() {
+            self.follow_dialect(conn.as_mut(), &mut dialect, None);
         }
         match outcome {
             Ok(failed) => {
@@ -1105,11 +1101,38 @@ impl Session {
         }
     }
 
+    /// **State** (GoF): the dialect a statement runs with is a snapshot of the session's state
+    /// when it starts. After each statement it is read again from the connection when the server
+    /// reported a change of the variables it depends on (MySQL's session-state tracking, which
+    /// sees a `SET time_zone` inside a stored procedure too) or the statement's text sets one;
+    /// the next statement, and every later command, uses the new snapshot.
+    fn follow_dialect(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &mut Arc<dyn Dialect>,
+        sql: Option<&str>,
+    ) {
+        // Both asked: the report is cleared even when the text already says so.
+        let reported = conn.take_session_variables_changed();
+        let typed = sql.is_some_and(|s| self.provider.statement_changes_dialect(s));
+        if !(reported || typed) {
+            return;
+        }
+        let Some(info) = self.server_info() else {
+            return;
+        };
+        let fresh = self.provider.dialect_for_connection(&info, conn);
+        // Reading the variables reports nothing new.
+        conn.take_session_variables_changed();
+        *self.dialect.write() = fresh.clone();
+        *dialect = fresh;
+    }
+
     /// Returns whether a statement failed (so the caller checks the connection is still alive).
     fn run_batch(
         &self,
         conn: &mut dyn DriverConnection,
-        dialect: &dyn Dialect,
+        dialect: &mut Arc<dyn Dialect>,
         request: &ExecutionRequest,
         context: &dyn TaskContext,
         cancel: &CancellationToken,
@@ -1143,7 +1166,7 @@ impl Session {
     fn run_statements(
         &self,
         conn: &mut dyn DriverConnection,
-        dialect: &dyn Dialect,
+        dialect: &mut Arc<dyn Dialect>,
         request: &ExecutionRequest,
         context: &dyn TaskContext,
         cancel: &CancellationToken,
@@ -1164,10 +1187,21 @@ impl Session {
             );
 
             let last = index + 1 == total;
-            let failed =
-                self.execute_statement(conn, dialect, statement, request, last, cancel, on_result)?;
+            let failed = self.execute_statement(
+                conn,
+                dialect.as_ref(),
+                statement,
+                request,
+                last,
+                cancel,
+                on_result,
+            );
+            // Whatever its outcome, a statement that changed the session variables the dialect
+            // was read from has the next one run with the dialect read again.
+            self.follow_dialect(conn, dialect, Some(&statement.text));
+            let failed = failed?;
             if !failed {
-                self.track_transaction(dialect, statement);
+                self.track_transaction(dialect.as_ref(), statement);
                 let every = request.options.commit_every;
                 if every > 0 && (index + 1) % every == 0 {
                     self.commit_batch_part(conn)?;
@@ -1816,6 +1850,7 @@ impl Session {
         if closed.native {
             conn.close_row_cursor();
             self.end_cursor_transaction_if_idle(conn, true);
+            self.follow_dialect_after_cursor(conn);
             return;
         }
         let options = CommandOptions {
@@ -1831,6 +1866,15 @@ impl Session {
             )
             .is_ok();
         self.end_cursor_transaction_if_idle(conn, ok);
+        self.follow_dialect_after_cursor(conn);
+    }
+
+    /// A result read to its end (or closed) delivers the server's last report, which waited
+    /// while the result was open: a session-variable change it carries is followed now, before
+    /// the next statement, never after it.
+    fn follow_dialect_after_cursor(&self, conn: &mut dyn DriverConnection) {
+        let mut dialect = self.dialect();
+        self.follow_dialect(conn, &mut dialect, None);
     }
 
     /// Closes every open cursor: a new run, a write, or the end of a transaction.
@@ -1856,6 +1900,7 @@ impl Session {
                 .is_ok();
         }
         self.end_cursor_transaction_if_idle(conn, ok);
+        self.follow_dialect_after_cursor(conn);
     }
 
     /// Ends the transaction begun only for cursors once none is left: committed (it only read),

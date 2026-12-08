@@ -242,7 +242,7 @@ pub fn health_reports(engine: Engine) -> Vec<Report> {
             builtin(
                 "Reports_Builtin_TablespaceUsage",
                 "Reports_Folder_Storage",
-                "SELECT tablespace_name, ROUND(used_space * 8192 / 1048576) AS used_mb, ROUND(tablespace_size * 8192 / 1048576) AS size_mb, ROUND(used_percent, 1) AS used_percent FROM dba_tablespace_usage_metrics ORDER BY used_percent DESC",
+                "SELECT m.tablespace_name, ROUND(m.used_space * t.block_size / 1048576) AS used_mb, ROUND(m.tablespace_size * t.block_size / 1048576) AS size_mb, ROUND(m.used_percent, 1) AS used_percent FROM dba_tablespace_usage_metrics m JOIN dba_tablespaces t ON t.tablespace_name = m.tablespace_name ORDER BY m.used_percent DESC",
                 "chart",
                 "bar x=TABLESPACE_NAME y=USED_PERCENT",
             ),
@@ -1060,7 +1060,7 @@ impl Document for ReportsDocument {
         if let (Some(limit), Some(report), Some(sql)) =
             (load_more, self.selected.clone(), self.ran_sql.clone())
         {
-            let rows = if limit == 0 { usize::MAX / 2 } else { limit };
+            let rows = super::sql_editor::load_more_rows(limit, state);
             self.start(report, sql, rows, state);
         }
     }

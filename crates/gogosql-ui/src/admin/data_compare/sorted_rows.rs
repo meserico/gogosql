@@ -15,10 +15,10 @@ use std::collections::BinaryHeap;
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 
-/// One key column's value as the comparison orders it: NULL first, then numbers (by value, ties
-/// broken by their text so two spellings stay two values), then any other text by its bytes.
-/// Two parts are equal exactly when their invariant texts are, so a number read as text on one
-/// engine and as an integer on the other still matches.
+/// One key column's value as the comparison orders it: NULL first, then numbers, then any other
+/// text by its bytes. A number is held in its canonical decimal spelling ([`canonical`]), so
+/// `7`, `7.00`, `7e0` and an integer 7 read on another engine are one key, and `-0` is `0`;
+/// numbers order by value, ties (beyond a float's precision) by that spelling.
 #[derive(Debug, Clone)]
 pub(crate) enum KeyPart {
     Null,
@@ -31,7 +31,8 @@ impl KeyPart {
         match v.to_invariant_string() {
             None => Self::Null,
             Some(s) => match numeric(&s) {
-                Some(n) => Self::Number(n, s),
+                // `+ 0.0` makes -0 the same value as 0 for `total_cmp`.
+                Some(n) => Self::Number(n + 0.0, canonical(&s).unwrap_or(s)),
                 None => Self::Text(s),
             },
         }
@@ -52,6 +53,57 @@ fn numeric(s: &str) -> Option<f64> {
         return None;
     }
     s.parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+/// A decimal number's one spelling: no sign on zero, no leading or trailing zeros, no
+/// exponent unless the number is very large or very small (`7.00` → `7`, `-0.0` → `0`,
+/// `1.5E3` → `1500`, `0.0700` → `0.07`). `None` for text that is not a plain decimal.
+pub(crate) fn canonical(s: &str) -> Option<String> {
+    let s = s.trim();
+    let (negative, rest) = match s.as_bytes().first()? {
+        b'-' => (true, &s[1..]),
+        b'+' => (false, &s[1..]),
+        _ => (false, s),
+    };
+    let (mantissa, exponent) = match rest.find(['e', 'E']) {
+        Some(at) => (&rest[..at], rest[at + 1..].parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int.is_empty() && frac.is_empty()
+        || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let digits: String = int.chars().chain(frac.chars()).collect();
+    let mut exponent = exponent.checked_sub(frac.len() as i64)?;
+    let digits = digits.trim_start_matches('0');
+    let trimmed = digits.trim_end_matches('0');
+    exponent += (digits.len() - trimmed.len()) as i64;
+    if trimmed.is_empty() {
+        return Some("0".into());
+    }
+    let sign = if negative { "-" } else { "" };
+    let len = trimmed.len() as i64;
+    Some(if (0..=30).contains(&exponent) {
+        format!("{sign}{trimmed}{}", "0".repeat(exponent as usize))
+    } else if exponent < 0 && -exponent < len {
+        let point = (len + exponent) as usize;
+        format!("{sign}{}.{}", &trimmed[..point], &trimmed[point..])
+    } else if exponent < 0 && -exponent - len <= 30 {
+        format!(
+            "{sign}0.{}{trimmed}",
+            "0".repeat((-exponent - len) as usize)
+        )
+    } else {
+        format!("{sign}{trimmed}e{exponent}")
+    })
+}
+
+/// Whether two values are the same for the comparison: by canonical value for numbers
+/// (`7` against `7.00` is no change), by invariant text otherwise; NULL is only NULL.
+pub(crate) fn same_value(a: &Value, b: &Value) -> bool {
+    KeyPart::of(a) == KeyPart::of(b)
 }
 
 impl Ord for KeyPart {
@@ -388,11 +440,37 @@ mod tests {
         // An integer and the same number read as text are one key; NULL and '' are two.
         assert_eq!(part(Value::Int(7)), part(Value::Text("7".into())));
         assert_ne!(part(Value::Null), part(Value::Text(String::new())));
-        // "1" and "1.0" are equal numbers but different values.
-        assert_ne!(
+        // Spellings of one number are one key, across types.
+        assert_eq!(part(Value::Int(7)), part(Value::Decimal("7.00".into())));
+        assert_eq!(
             part(Value::Text("1".into())),
             part(Value::Text("1.0".into()))
         );
+        assert_eq!(part(Value::Text("-0".into())), part(Value::Int(0)));
+        assert_eq!(part(Value::Text("1.5E3".into())), part(Value::Int(1500)));
+        assert_ne!(
+            part(Value::Text("7".into())),
+            part(Value::Text("7.01".into()))
+        );
+        assert!(same_value(&Value::Int(7), &Value::Decimal("7.00".into())));
+    }
+
+    #[test]
+    fn canonical_spellings() {
+        for (raw, want) in [
+            ("7.00", "7"),
+            ("-0.0", "0"),
+            ("0.0700", "0.07"),
+            ("+12", "12"),
+            ("1e2", "100"),
+            ("-2.5e-3", "-0.0025"),
+            (".5", "0.5"),
+            ("1e40", "1e40"),
+        ] {
+            assert_eq!(canonical(raw).as_deref(), Some(want), "{raw}");
+        }
+        assert_eq!(canonical("abc"), None);
+        assert_eq!(canonical("1.2.3"), None);
     }
 
     #[test]

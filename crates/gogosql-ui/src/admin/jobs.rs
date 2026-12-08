@@ -72,13 +72,13 @@ pub struct JobEditor {
     every: u32,
     unit: IntervalUnit,
     native: String,
-    /// The statements and their shown text, with the spec and scheduler they were built for.
+    /// The statements and their shown text, built again only when a field changed.
     preview: Option<JobPreview>,
+    /// A field changed since the preview was built (set by the widgets' `changed()`).
+    dirty: bool,
 }
 
 struct JobPreview {
-    spec: JobSpec,
-    flavour: JobFlavour,
     statements: Result<Vec<String>, &'static str>,
     shown: String,
 }
@@ -104,6 +104,7 @@ impl JobEditor {
             unit: IntervalUnit::Day,
             native: String::new(),
             preview: None,
+            dirty: true,
             session,
         })
     }
@@ -125,6 +126,7 @@ impl JobEditor {
             native: job.schedule.trim().to_string(),
             original: Some(job),
             preview: None,
+            dirty: true,
         }
     }
 
@@ -160,33 +162,30 @@ impl JobEditor {
         }
     }
 
-    /// Rebuilds the preview when the spec or the scheduler changed.
+    /// Rebuilds the preview when a field changed: nothing is cloned on an idle frame.
     fn refresh_preview(&mut self) {
-        let spec = self.spec();
-        if self
-            .preview
-            .as_ref()
-            .is_some_and(|p| p.spec == spec && p.flavour == self.flavour)
-        {
+        if !self.dirty && self.preview.is_some() {
             return;
         }
+        self.dirty = false;
         let statements = self.statements();
         let shown = statements
             .as_ref()
             .map(|l| l.join(";\n\n"))
             .unwrap_or_default();
-        self.preview = Some(JobPreview {
-            spec,
-            flavour: self.flavour,
-            statements,
-            shown,
-        });
+        self.preview = Some(JobPreview { statements, shown });
     }
 
     /// The statements to run, or the localization key of what is wrong.
     pub fn statements(&self) -> Result<Vec<String>, &'static str> {
         let dialect = self.session.dialect();
         let spec = self.spec();
+        if spec.name.is_empty() {
+            return Err("Jobs_NameRequired");
+        }
+        if spec.body.trim().is_empty() {
+            return Err("Jobs_BodyRequired");
+        }
         if gogosql_data::jobs::name_taken(
             self.flavour,
             &self.session.listed_jobs(),
@@ -329,6 +328,7 @@ impl Overlay for JobEditor {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
+        let mut changed = false;
         ui.horizontal(|ui| {
             ui.label(RichText::new(icons::JOB).size(22.0).color(p.accent));
             ui.label(
@@ -361,9 +361,11 @@ impl Overlay for JobEditor {
                         &flavours,
                         220.0,
                         |f| t(f.label_key()).to_string(),
-                    ) && !self.modes().contains(&self.mode)
-                    {
-                        self.mode = ScheduleMode::Every;
+                    ) {
+                        changed = true;
+                        if !self.modes().contains(&self.mode) {
+                            self.mode = ScheduleMode::Every;
+                        }
                     }
                 } else {
                     ui.label(
@@ -377,16 +379,17 @@ impl Overlay for JobEditor {
                 r.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::TextInput, true, t("Jobs_Name"))
                 });
+                changed |= r.changed();
                 ui.end_row();
 
                 ui.label("");
-                ui.checkbox(&mut self.enabled, t("Jobs_Enabled"));
+                changed |= ui.checkbox(&mut self.enabled, t("Jobs_Enabled")).changed();
                 ui.end_row();
 
                 ui.label(t("Jobs_Schedule"));
                 ui.horizontal(|ui| {
                     let modes = self.modes();
-                    widgets::combo(
+                    changed |= widgets::combo(
                         ui,
                         "job_schedule_mode",
                         t("Jobs_Schedule"),
@@ -405,7 +408,8 @@ impl Overlay for JobEditor {
                                     t("Jobs_Interval"),
                                 )
                             });
-                            widgets::combo(
+                            changed |= r.changed();
+                            changed |= widgets::combo(
                                 ui,
                                 "job_schedule_unit",
                                 t("Jobs_Unit"),
@@ -432,6 +436,7 @@ impl Overlay for JobEditor {
                                     t("Jobs_Schedule"),
                                 )
                             });
+                            changed |= r.changed();
                         }
                         ScheduleMode::Keep => {
                             if let Some(job) = &self.original {
@@ -454,6 +459,7 @@ impl Overlay for JobEditor {
                             t("Jobs_StepDatabase"),
                         )
                     });
+                    changed |= r.changed();
                     ui.end_row();
                 }
 
@@ -469,6 +475,7 @@ impl Overlay for JobEditor {
                             t("Jobs_Description"),
                         )
                     });
+                    changed |= r.changed();
                     ui.end_row();
                 }
             });
@@ -483,7 +490,9 @@ impl Overlay for JobEditor {
         r.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, true, t("Jobs_Body"))
         });
+        changed |= r.changed();
         ui.add_space(6.0);
+        self.dirty |= changed;
         self.refresh_preview();
         let Some(preview) = &self.preview else {
             return OverlayResult::Keep;

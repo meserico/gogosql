@@ -8,17 +8,22 @@ use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
 use crate::theme;
 use egui::{RichText, Ui};
-use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, GgsResult};
+use gogosql_abstractions::{
+    BackgroundTaskCategory, BackgroundTaskDescriptor, CancellationToken, GgsResult,
+};
 use gogosql_data::Session;
 use std::sync::Arc;
 
 type Continuation<T> = Box<dyn FnOnce(T, &mut AppState)>;
+type Work<T> = Box<dyn FnOnce(&CancellationToken) -> GgsResult<T> + Send>;
 
 pub struct LoadThen<T: Send + 'static> {
     title: String,
     pending: Option<Pending<T>>,
     then: Option<Continuation<T>>,
-    work: Option<Box<dyn FnOnce() -> GgsResult<T> + Send>>,
+    /// The read, given the task's token: Cancel, Escape or the dialog closing stop it between
+    /// items and interrupt the query running.
+    work: Option<Work<T>>,
     error: Option<String>,
     session_id: uuid::Uuid,
 }
@@ -27,7 +32,7 @@ impl<T: Send + 'static> LoadThen<T> {
     pub fn new(
         session: &Arc<Session>,
         title: impl Into<String>,
-        work: impl FnOnce() -> GgsResult<T> + Send + 'static,
+        work: impl FnOnce(&CancellationToken) -> GgsResult<T> + Send + 'static,
         then: impl FnOnce(T, &mut AppState) + 'static,
     ) -> Self {
         Self {
@@ -62,7 +67,7 @@ impl<T: Send + 'static> Overlay for LoadThen<T> {
             let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
                 .category(BackgroundTaskCategory::Metadata)
                 .owner(self.session_id.to_string());
-            self.pending = Some(state.spawn(descriptor, move |_, _| work()));
+            self.pending = Some(state.spawn(descriptor, move |_, cancel| work(cancel)));
         }
         ui.label(
             RichText::new(&self.title)

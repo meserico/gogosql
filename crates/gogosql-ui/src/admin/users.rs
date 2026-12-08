@@ -451,6 +451,7 @@ impl UsersAndRoles {
                 masked,
                 statements,
                 masked_statements,
+                &self.password,
             )
         } else {
             ApplySql::new(self.session.clone(), title, real)
@@ -808,7 +809,14 @@ mod password_tests {
                     .arg(format!("syntax error in {}", text.trim())),
             });
         }
-        let failure = format!("failed: {}", prepared[0]);
+        // A driver quoting only a fragment, in the SQL literal's spelling or as typed.
+        results.push(gogosql_abstractions::StatementResult::Error {
+            statement: info(0, &prepared[0]),
+            elapsed: Default::default(),
+            error: gogosql_abstractions::ErrorDetail::new("Er_LinkRefusedReason")
+                .arg("near 'PASSWORD 'Sup3r-secret!'' at line 1"),
+        });
+        let failure = format!("failed: {} / near Sup3r-secret!", prepared[0]);
         let log = dialog.log_of(&results, Some(&failure));
         assert!(!log.contains("Sup3r-secret!"), "{log}");
         for line in log.lines() {

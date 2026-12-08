@@ -62,10 +62,16 @@ confirm; transfers and comparisons run in the background with a live log.
   as the `0001-01-01` placeholder) is written as its ISO text. A table named `History`, a name
   Excel reserves, gets the sheet `History (2)`. LibreOffice Calc cells are typed the same way
   (numbers, dates, times, booleans; a number with more than 15 significant digits stays text).
+  Both sheet formats refuse a table wider than 16,384 columns or taller than 1,048,576 rows
+  instead of writing a file the spreadsheet opens truncated. Every comment of a written script
+  (Structure, Structure and data, the per-table titles of an INSERT script) has its line
+  breaks (CR, LF and the Unicode line separators) replaced, so an object or connection name
+  can never end a comment and become SQL.
   Parquet keeps an integer or boolean column only when every value fits it exactly, decided on
   the decimal digits and never through a floating-point number (1.5, 2 or
   `3.0000000000000001` turn the column to text rather than being rounded, and
-  `9007199254740993` is written as itself); a value that cannot be written unchanged stops the
+  `9007199254740993` is written as itself), and a decimal column of up to 38 digits is written
+  exactly as a Parquet decimal; a value that cannot be written unchanged stops the
   export with an error naming the column and the value; a timestamp with a time zone is stored
   as its instant in UTC and read back as a timestamp with an offset, so importing it into a
   `timestamptz` column gives the same instant whatever the session's time zone. A Parquet export
@@ -82,7 +88,8 @@ confirm; transfers and comparisons run in the background with a live log.
   export's connection is saved but not open, Repeat opens it the usual way (asking for the
   password of an **Ask every time** connection, without opening an editor) and the wizard
   follows once it is open; the list itself is read in the background, and **Remove from the history**
-  and **Clear the history** rewrite the history file in the background too, as does the entry
+  and **Clear the history** rewrite the history file in the background too (Clear the history
+  asks first, "Clear the history?", since it cannot be undone), as does the entry
   each finished export and import adds. With privacy mode on, the connection names in the
   history are masked.
 
@@ -104,7 +111,9 @@ confirm; transfers and comparisons run in the background with a live log.
   - The sheet of an Excel or Calc file is the one named in Sheet name, matched ignoring case
     (`Data` finds `data`), else the first sheet; a Calc file is read once to choose it.
   - Destination: an existing table, or a new table shaped after the file, with column types
-    proposed from the data and an editable CREATE TABLE (Regenerate rebuilds it). The types are
+    proposed from the data and an editable CREATE TABLE (Regenerate rebuilds it). Each file
+    column keeps its own type by position, so two columns whose names differ only by case
+    (`code`, `Code`) get the types chosen for each, also when an import is restored. The types are
     proposed from up to 10,000 rows read in the background with the preview (20 of them are
     shown), so a value that first appears further down still decides the type. Timestamps with
     an offset propose the engine's zoned type (`timestamptz`, `datetimeoffset`,
@@ -117,6 +126,18 @@ confirm; transfers and comparisons run in the background with a live log.
   - Existing rows: add the rows, or replace every row in the table (asks first; stronger warning
     on production).
   - Update if exists (upsert): choose key columns; rows whose key exists are updated.
+  - Columns the target computes itself (computed and generated columns, SQL Server
+    `rowversion`) are not offered on the mapping page and are left out of the import, even
+    when the file names them (a file exported from the same table); an identity generated
+    `ALWAYS` keeps the file's values on PostgreSQL (`OVERRIDING SYSTEM VALUE`, in an upsert
+    too) and is left out on Oracle.
+  - Header names: a blank one becomes `columnN`, and names spelled alike ignoring case get
+    `_2`, `_3`… (CSV, fixed-width text, Excel and Calc alike). The CSV delimiter must be one
+    ASCII character other than a letter, a digit, the quote or a line break, for reading and
+    writing alike (`GGS-TRF-0024`).
+  - Numbers are kept exact: a JSON number of any length (up to 1000 digits on each side of the
+    point) is read as a decimal, never rounded through a double; a JSON escape that is a lone
+    surrogate stops the read with `GGS-TRF-0031`.
   - If a row is rejected: stop at the first failing row, or skip failing rows and report them,
     optionally writing them with the reason to a rejected rows CSV (row number, reason, then the
     mapped file columns, in mapping order). Choosing to skip proposes a name next to the source
@@ -124,7 +145,9 @@ confirm; transfers and comparisons run in the background with a live log.
     shows it. The file is always a new one: an existing file is refused with "already exists and
     was left untouched", unless it was chosen with Browse…, whose dialog asks before replacing
     it; the file being imported is never accepted. An empty file is removed at the end only when
-    the import created it. The file is written as rows are skipped; the result keeps the first
+    the import created it. The wizard compares the two paths as written (`./orders.csv` and
+  `orders.csv` are the same file), and the import compares the resolved files again before it
+  opens anything. The file is written as rows are skipped; the result keeps the first
     1000 reasons and counts the rest. A failure to write the file never hides the import's own
     error. These refusals come before the new table is created and before the statements run
     before the import.
@@ -135,14 +158,18 @@ confirm; transfers and comparisons run in the background with a live log.
     ends, cancelled or failed. A new table the import created is dropped again when the import
     fails or is cancelled. Each value is converted for the type of its own target column, found
     by its exact name first (`ID` and `id` may be two columns).
-  - Files are read as a stream: JSON, XML and Parquet hold one record or one row group at a time,
+  - Files are read as a stream: JSON and XML hold one record at a time, Parquet reads the
+    columns of a row group together a batch of rows at a time (and the preview stops at its
+    rows),
     and Excel and LibreOffice Calc sheets are read row by row in the background (a first pass
     finds the header and the width, a second hands the rows over), for the preview and the
     import alike, so a million-row sheet never sits in memory; the type sample is read once and
     reused by the import. A Parquet file whose row count
-    does not match its columns is refused as damaged. A LibreOffice Calc sheet keeps long runs of
-    empty cells in place, and is refused when its repeated rows and cells would expand to more than
-    50 million extra cells or 1 GB of repeated text.
+    does not match its columns is refused as damaged. A LibreOffice Calc sheet, like an Excel
+    one, starts at its first row and column holding a value (empty rows and columns above and
+    left of the table are a gap, not data or header); it keeps long runs of empty cells in
+    place, streams repeated rows one at a time, and is refused (`GGS-TRF-0020`) only when the
+    repeated cells of one row would expand it to more than 256 MB of text.
   - A target that cannot be read because of a lost connection is reported as such, never taken
     for a table to create. A file dropped on a schema proposes a table named after the file,
     dots included (`sales.2024.csv` gives `sales.2024`).
@@ -169,7 +196,9 @@ Copies tables from one connection to another, of the same engine or a different 
   - Target table: Create, Append, Empty first, or Drop and create (which also works when the
     table is not there yet, on every engine: through ODBC the table is looked for first).
   - Source filter (WHERE), Commit every N rows, Disable foreign-key checks while loading, and
-    Update rows whose key exists (upsert).
+    Update rows whose key exists (upsert). Upserts on every engine (and the Merge data script)
+    are written by one builder; into a PostgreSQL identity generated `ALWAYS` it carries
+    `OVERRIDING SYSTEM VALUE`.
   - The copy writes through a connection of its own to the target, opened from the same
     connection settings for the whole run and closed at its end: its transactions, switched-off
     checks and `IDENTITY_INSERT` never reach the connection the editor uses, nor a transaction
@@ -181,7 +210,7 @@ Copies tables from one connection to another, of the same engine or a different 
     held whole; a time with an offset copied to MySQL is stored as that instant in the session's
     time zone, converted with that zone's rules at the value's own date (daylight saving time
     included): by the server inside the `TIMESTAMP` range, and outside it (before 1970 or after
-    2038) by GoGoSql with the session's zone, read when the connection opens and again after a `SET time_zone` (or `SET sql_mode`) runs in it. Only a zone name
+    2038) by GoGoSql with the session's zone, read when the connection opens and again, before the next statement, after a `SET time_zone` (or `SET sql_mode`) changes it, a change made inside a stored procedure included (the server reports it through session-state tracking). Only a zone name
     the bundled time-zone database does not hold falls back to the zone's current offset.
   - Disable foreign-key checks switches them off before the target is emptied or dropped (so
     Empty first and Drop and create work on a table other tables refer to, on SQLite, MySQL and
@@ -197,13 +226,17 @@ Copies tables from one connection to another, of the same engine or a different 
     Server; into another engine it is copied as binary data.
   - Type translation reads a type as its source engine means it: an Oracle `DATE` holds a time
     and becomes a timestamp, and a SQL Server `timestamp` (`rowversion`) is binary. It keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
-    time, maps unsigned 64-bit integers to `NUMERIC(20, 0)` (DuckDB `UBIGINT` included) and DuckDB `HUGEINT` to `NUMERIC(38, 0)`, a MySQL `BIT(n)` wider than one bit
+    time, maps unsigned 64-bit integers to `NUMERIC(20, 0)` (DuckDB `UBIGINT` included) and DuckDB `HUGEINT` to `NUMERIC(38, 0)`, Oracle `INTEGER` (`NUMBER(*, 0)`) to `NUMERIC(38, 0)` and `NUMBER(*, s)` to `NUMERIC(38, s)`, a MySQL `BIT(n)` wider than one bit
     to the number it holds (`BIGINT`, `NUMERIC(20, 0)` for 64 bits), SQL Server `money` and
     `smallmoney` to exact decimals with four places (`NUMERIC(19, 4)`, `NUMERIC(10, 4)`), keeps the scale of a decimal within its precision, and writes long MySQL text as
     `TEXT` beyond 1024 characters.
 - **Notes:** a read-only target is refused with the same coded error as an import
   (`GGS-RO-0002`). Every error of an import, export or copy carries a `GGS-TRF` code and is
-  shown in the interface language. A production target needs an explicit acknowledgement. Dropped tables open the
+  shown in the interface language. The target's safety rules decide on the copy (it loads rows
+  and, in every mode but Append, creates or drops tables): a blocked one disables Run with the
+  reason, and one whose rules confirm writes (Production by default) needs the acknowledgement,
+  asked again when the target changes. A target that cannot be connected after a drop says so
+  ("The target connection could not be opened…") instead of waiting. Dropped tables open the
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
   the tables' own connection take no drop.
@@ -219,7 +252,13 @@ Copies tables from one connection to another, of the same engine or a different 
   ("N statements run · P%") and Cancel. Copy and Open in editor are disabled for it. In every "run" dialog Open in editor is disabled while the statements run,
   so the run is never cut half-way.
 - **Notes:** not available on read-only connections. The run log keeps the first 500 and the
-  last 2000 lines, with a line saying how many were left out in between.
+  last 2000 lines, with a line saying how many were left out in between. A script file is
+  decoded by the same rule as the SQL editor's: a UTF-8 byte-order mark is dropped, a UTF-16
+  file (with its byte-order mark) is decoded, and anything else must be UTF-8; an invalid byte
+  stops the read with "The script is not UTF-8 or UTF-16 text (invalid byte at offset …)"
+  (`GGS-SCR-0001`), never replacing characters in the data. A `DELIMITER` line inside a string
+  or a comment is not a directive. A run stopped by an error leaves the progress bar where it
+  stopped.
 
 ## Compare schemas
 
@@ -232,7 +271,8 @@ Copies tables from one connection to another, of the same engine or a different 
     any open connection and its schema. From the Database menu both start on the connection in
     front; from the explorer the source is the schema clicked.
   - Ignore: Whitespace, Comments, Case, Column order, Collation, Permissions (grants, revokes
-    and ownership). Whitespace, Case and Column order are on by default. What is ignored makes
+    and ownership). Whitespace, Case and Column order are on by default. Case never applies to
+    string literals: a view filtering on `'Active'` and one on `'active'` are Different. What is ignored makes
     no difference in the status and writes no statement in the script; a different column order,
     when not ignored, marks a table Different without a statement (the target keeps its order).
   - Exclude objects: name patterns separated by commas, with `*` and `?` (`tmp_*, audit_log`),
@@ -248,7 +288,12 @@ Copies tables from one connection to another, of the same engine or a different 
     statements that bring the target in line.
   - Tick the objects to include in the Migration script; "Drop what is only in the target" adds
     the drops. Apply to target, Open in editor or Save script… (a notification says "The
-    migration script was saved"). The object list and the side-by-side DDL lay out only the
+    migration script was saved"). These always use the target the list was compared against:
+    once the Target box or schema shows another one, they are disabled and "The target changed
+    since this comparison: compare again to apply, open or save its script." is shown.
+  - A table only in the source is created without its foreign keys; the keys are added with
+    `ALTER TABLE … ADD` after every table of the script is created, so a key to another new
+    table finds it (a key to the source's own schema points at the target schema). The object list and the side-by-side DDL lay out only the
     lines in view, so thousands of objects or a long routine body stay fast.
 - **Notes:** tables are compared across engines (types translated); other objects are compared by
   their CREATE scripts and only between connections of the same engine. A schema name is
@@ -268,14 +313,19 @@ Copies tables from one connection to another, of the same engine or a different 
   table is taken as typed and split on its dots (`schema.table`, quoted parts kept whole), each
   part quoted for the target engine, so names with spaces or mixed case work. The result
   counts rows to insert, update and delete; tick Insert, Update, Delete to build the sync script,
-  then Apply to target or Open in editor.
+  then Apply to target or Open in editor. Both use the connection and table the rows were
+  compared against: once the Target box or table shows another one they are disabled, with "The
+  target changed since this comparison…". Compare is disabled while a script is being read for
+  a button.
 - **Notes:** the table needs a primary key (`GGS-ADM-0105` otherwise). Both tables are read ordered by the key and
   compared as a streaming sorted merge, so memory stays bounded whatever their size: the rows
   pass through a sort on temporary files with one order of its own (NULL first, then numbers by
   value, then text by its bytes), which settles the engines' differences in NULL placement and
   collation, and a key the engine cannot order by is read unordered and sorted there. A NULL key
   value is its own value (not an empty text) and is found with `IS NULL` in the UPDATE and
-  DELETE statements; a number read as text on one side matches the same number on the other.
+  DELETE statements. Numbers are compared by value in one canonical spelling, keys and other
+  columns alike: `7`, `7.00`, `7e0` and an integer 7 read on another engine are the same key and
+  no UPDATE, and `-0` is `0`.
   The sync script is written to a temporary file as it is produced. Apply to target takes a
   script of any size: one larger than 32 MB is copied to a temporary file the apply dialog runs
   a window at a time (shown as a read-only preview). Open in editor refuses a script larger than
@@ -323,7 +373,9 @@ Collects objects from several connections and deploys them together.
   opens it in the browser. Tables are titled `schema.name`, and each has its own anchor even
   when two names differ only in characters a link cannot hold. A schema without tables is
   refused ("No tables", `GGS-ADM-0104`).
-  The headers are in the interface language; the page is written in the background.
+  The headers are in the interface language; the page is written in the background, to the
+  `docs` folder of the data folder, where only the five newest pages of each schema are kept.
+  Cancel or closing the "working" dialog stops reading the tables.
 
 ## Sample data generator
 
@@ -340,6 +392,10 @@ Collects objects from several connections and deploys them together.
   such as a sequence) is left out, so the rows insert next to existing ones. A text primary key
   and a text column of a unique index or UNIQUE constraint carry a mark made of a token
   drawn for the run and the row number (an e-mail address keeps its domain), cut to the
-  column's size, so they repeat neither within a run nor across runs. The INSERTs are previewed, then run (more than 1 MB of them as a large
-  script, see Run SQL file).
-- **Notes:** not available on read-only connections.
+  column's size, so they repeat neither within a run nor across runs. A number or date column of
+  a unique index or UNIQUE constraint counts on from the largest value the table holds (whole
+  numbers, the integer part of a decimal, days for dates and timestamps), under the same range
+  check as keys. A decimal with no integer digit (`NUMERIC(2,2)`) gets fractions below one. The
+  INSERTs are previewed, then run (more than 1 MB of them as a large script, see Run SQL file).
+- **Notes:** not available on read-only connections; the rows are an import for the safety
+  rules, so a connection that blocks imports refuses them.

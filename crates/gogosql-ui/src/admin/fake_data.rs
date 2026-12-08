@@ -182,9 +182,10 @@ fn unique_text(text: &str, token: &str, row: usize, limit: usize) -> String {
         .collect()
 }
 
-/// A value for `column` in row `row`; an integer key counts on from `key_base` (the largest key
-/// the table already holds), so generated rows never collide with existing ones. A text value
-/// with `unique` set carries that run token (see [`unique_text`]).
+/// A value for `column` in row `row`. With `unique` set (a key, or a column of a unique index or
+/// constraint) a counted column ([`is_counted`]) counts on from `key_base` (the largest value
+/// the table already holds, see [`ordinal`]), so generated rows never collide with each other
+/// or with existing ones, and a text value carries the run token (see [`unique_text`]).
 fn value_for(
     column: &ColumnDefinition,
     row: usize,
@@ -241,12 +242,16 @@ fn value_for(
                 fit(words.join(" "))
             }
         }
+        _ if unique.is_some() && counted_family(family) => {
+            // Within the range: `generate` refuses a count the range cannot hold.
+            let n = key_base
+                .saturating_add(row as i64 + 1)
+                .min(counted_max(column));
+            counted_value(family, n)
+        }
         TypeFamily::SmallInt | TypeFamily::Int | TypeFamily::BigInt => {
             let max = integer_max(&column.type_name);
-            if column.is_primary_key {
-                // Within the range: `generate` refuses a count the range cannot hold.
-                Value::Int(key_base.saturating_add(row as i64 + 1).min(max))
-            } else {
+            {
                 let spread = if family == TypeFamily::SmallInt {
                     1000
                 } else {
@@ -254,6 +259,14 @@ fn value_for(
                 };
                 Value::Int(rng.below(spread.min(max.max(0) as u64 + 1)) as i64)
             }
+        }
+        TypeFamily::Decimal(p, s) if s >= p => {
+            // NUMERIC(p, s) with no integer digit holds only fractions below 10^(p - s).
+            Value::Decimal(format!(
+                "0.{:0width$}",
+                rng.below(10u64.pow(p.clamp(1, 6))),
+                width = s as usize
+            ))
         }
         TypeFamily::Decimal(p, s) => {
             let int_digits = p.saturating_sub(s).clamp(1, 6);
@@ -346,18 +359,104 @@ fn filled_by_database(c: &ColumnDefinition) -> bool {
         || (c.is_primary_key && c.default_expression.is_some())
 }
 
-/// Whether generated values of `c` count up as keys.
-fn is_counted_key(c: &ColumnDefinition) -> bool {
+/// Whether the values of `c` must not repeat: a key, or a column of a unique index or
+/// constraint.
+fn is_unique(def: &TableDefinition, c: &ColumnDefinition) -> bool {
     c.is_primary_key
-        && !filled_by_database(c)
-        && matches!(
-            family_of(&c.type_name),
-            TypeFamily::SmallInt | TypeFamily::Int | TypeFamily::BigInt
-        )
+        || def
+            .indexes
+            .iter()
+            .filter(|i| i.is_unique)
+            .any(|i| i.columns.iter().any(|ic| ic.name == c.name))
+        || def.constraints.iter().any(|k| {
+            k.kind == gogosql_abstractions::TableConstraintKind::Unique
+                && k.columns.contains(&c.name)
+        })
 }
 
-/// The largest value of each counted key column (0 for an empty table), read with one
-/// `SELECT MAX(..)` per column.
+/// The types whose unique values are counted on from the column's largest one.
+fn counted_family(family: TypeFamily) -> bool {
+    matches!(
+        family,
+        TypeFamily::SmallInt
+            | TypeFamily::Int
+            | TypeFamily::BigInt
+            | TypeFamily::Decimal(..)
+            | TypeFamily::Double
+            | TypeFamily::Date
+            | TypeFamily::Timestamp
+            | TypeFamily::TimestampTz
+    )
+}
+
+/// Whether generated values of `c` count up (a unique number or date the database does not
+/// fill itself).
+fn is_counted(def: &TableDefinition, c: &ColumnDefinition) -> bool {
+    !filled_by_database(c) && counted_family(family_of(&c.type_name)) && is_unique(def, c)
+}
+
+/// The first day counted dates start from.
+fn epoch() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(1970, 1, 1).unwrap_or_default()
+}
+
+/// The largest ordinal a counted column can hold: the integer range, the integer digits of a
+/// decimal (or its fraction digits when it has none), the days up to the year 9999.
+fn counted_max(c: &ColumnDefinition) -> i64 {
+    match family_of(&c.type_name) {
+        TypeFamily::Decimal(p, s) => {
+            let digits = if s >= p { p } else { p - s };
+            10i64.saturating_pow(digits.min(18)) - 1
+        }
+        TypeFamily::Double => 1 << 53,
+        TypeFamily::Date | TypeFamily::Timestamp | TypeFamily::TimestampTz => {
+            let last = chrono::NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or_default();
+            (last - epoch()).num_days()
+        }
+        _ => integer_max(&c.type_name),
+    }
+}
+
+/// The value of ordinal `n` of a counted column.
+fn counted_value(family: TypeFamily, n: i64) -> Value {
+    match family {
+        TypeFamily::Decimal(p, s) if s >= p => {
+            Value::Decimal(format!("0.{n:0width$}", width = s as usize))
+        }
+        TypeFamily::Decimal(..) => Value::Decimal(n.to_string()),
+        TypeFamily::Double => Value::Float(n as f64),
+        TypeFamily::Date => Value::Date(epoch() + chrono::Duration::days(n)),
+        TypeFamily::Timestamp | TypeFamily::TimestampTz => Value::DateTime(
+            (epoch() + chrono::Duration::days(n))
+                .and_hms_opt(0, 0, 0)
+                .unwrap_or_default(),
+        ),
+        _ => Value::Int(n),
+    }
+}
+
+/// The ordinal of a column's largest value as text (see [`counted_value`]): the integer part
+/// of a number, the digits of a fraction-only decimal, the day of a date.
+fn ordinal(family: TypeFamily, text: &str) -> Option<i64> {
+    let text = text.trim();
+    match family {
+        TypeFamily::Date | TypeFamily::Timestamp | TypeFamily::TimestampTz => {
+            let day = chrono::NaiveDate::parse_from_str(text.get(..10)?, "%Y-%m-%d").ok()?;
+            Some((day - epoch()).num_days())
+        }
+        TypeFamily::Decimal(p, s) if s >= p => {
+            let fraction = text.split_once('.')?.1;
+            let digits: String = fraction.chars().take(s as usize).collect();
+            format!("{digits:0<width$}", width = s as usize)
+                .parse()
+                .ok()
+        }
+        _ => text.split('.').next()?.parse::<i64>().ok(),
+    }
+}
+
+/// The largest value of each counted column (as its ordinal; 0 for an empty table), read
+/// with one `SELECT MAX(..)` per column.
 fn key_bases(
     session: &Session,
     def: &TableDefinition,
@@ -366,7 +465,7 @@ fn key_bases(
     let d = session.dialect();
     let table = d.qualified_name(def.schema_name.as_deref(), &def.name);
     let mut out = Vec::new();
-    for c in def.columns.iter().filter(|c| is_counted_key(c)) {
+    for c in def.columns.iter().filter(|c| is_counted(def, c)) {
         let sql = format!("SELECT MAX({}) FROM {table}", d.quote_identifier(&c.name));
         let results = session.with_connection_cancellable(cancel, |conn| {
             conn.run(&sql, &[], &CommandOptions::default(), cancel)
@@ -380,12 +479,7 @@ fn key_bases(
             })
             .and_then(|row| row.into_iter().next())
             .and_then(|v| v.to_invariant_string())
-            .and_then(|v| {
-                v.trim()
-                    .split('.')
-                    .next()
-                    .and_then(|n| n.parse::<i64>().ok())
-            })
+            .and_then(|v| ordinal(family_of(&c.type_name), &v))
             .unwrap_or(0);
         out.push((c.name.clone(), max));
     }
@@ -427,8 +521,8 @@ fn generate(
         })
         .collect();
     for (c, base) in cols.iter().zip(&bases) {
-        let max = integer_max(&c.type_name);
-        if is_counted_key(c) && base.saturating_add(count as i64) > max {
+        let max = counted_max(c);
+        if is_counted(def, c) && base.saturating_add(count as i64) > max {
             return Err(GgsError::detailed(
                 gogosql_abstractions::ErrorDetail::new("Admin_FakeKeyRangeFull")
                     .arg(&c.name)
@@ -455,21 +549,10 @@ fn generate(
         })
         .collect();
     let token = run_token(&mut rng);
-    // Text keys and text columns of a unique index or constraint must not repeat.
+    // Keys and columns of a unique index or constraint must not repeat.
     let unique: Vec<Option<&str>> = cols
         .iter()
-        .map(|c| {
-            let listed = def
-                .indexes
-                .iter()
-                .filter(|i| i.is_unique)
-                .any(|i| i.columns.iter().any(|ic| ic.name == c.name))
-                || def.constraints.iter().any(|k| {
-                    k.kind == gogosql_abstractions::TableConstraintKind::Unique
-                        && k.columns.contains(&c.name)
-                });
-            (c.is_primary_key || listed).then_some(token.as_str())
-        })
+        .map(|c| is_unique(def, c).then_some(token.as_str()))
         .collect();
     let mut picked = vec![0usize; parents.len()];
     let head = format!("INSERT INTO {table} ({list}) VALUES (");
@@ -549,6 +632,8 @@ impl Overlay for FakeData {
                         tf("Admin_FakeDataTitle", &[&self.node.name]),
                         script,
                     )
+                    // Generated rows loaded in bulk: an import for the safety rules.
+                    .operation(crate::workspace::safety::Operation::IMPORT)
                     .boxed(),
                 );
                 return OverlayResult::Close;
@@ -707,7 +792,7 @@ mod tests {
             columns: vec![id],
             ..TableDefinition::default()
         };
-        assert!(is_counted_key(&def.columns[0]));
+        assert!(is_counted(&def, &def.columns[0]));
         let script = generate(dialect.as_ref(), &def, 7, &[], &[("id".into(), 120)]).unwrap();
         let keys: Vec<&str> = script.lines().collect();
         assert!(keys[0].contains("VALUES (121)"), "{}", keys[0]);
@@ -744,5 +829,64 @@ mod tests {
             assert!(seen.insert(mail.to_string()), "{line}");
         }
         assert!(unique_text("abcdefgh", "zzzzzz", 3, 4).chars().count() <= 4);
+    }
+
+    #[test]
+    fn fraction_only_decimals_stay_below_one() {
+        let mut rng = Rng::new();
+        for type_name in ["numeric(2,2)", "numeric(2,3)"] {
+            let column = ColumnDefinition::new("ratio", type_name);
+            for row in 0..500 {
+                let Value::Decimal(text) = value_for(&column, row, 0, None, &mut rng) else {
+                    panic!("{type_name} gives a decimal");
+                };
+                let v: f64 = text.parse().unwrap();
+                let limit = if type_name.ends_with("3)") { 0.1 } else { 1.0 };
+                assert!((0.0..limit).contains(&v), "{type_name}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn unique_numbers_and_dates_count_on_from_the_largest() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let def = TableDefinition {
+            name: "t".into(),
+            columns: vec![
+                ColumnDefinition::new("n", "integer"),
+                ColumnDefinition::new("d", "date"),
+                ColumnDefinition::new("r", "numeric(2,2)"),
+            ],
+            constraints: ["n", "d", "r"]
+                .iter()
+                .map(|c| gogosql_abstractions::TableConstraintDefinition {
+                    kind: gogosql_abstractions::TableConstraintKind::Unique,
+                    columns: vec![(*c).into()],
+                    ..Default::default()
+                })
+                .collect(),
+            ..TableDefinition::default()
+        };
+        assert!(def.columns.iter().all(|c| is_counted(&def, c)));
+        let date = family_of("date");
+        let base = ordinal(date, "2020-01-01").unwrap();
+        let bases = [("n".into(), 500), ("d".into(), base), ("r".into(), 10)];
+        let script = generate(dialect.as_ref(), &def, 50, &[], &bases).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for line in script.lines() {
+            let values = line
+                .split("VALUES (")
+                .nth(1)
+                .unwrap()
+                .trim_end_matches(");");
+            assert!(seen.insert(values.to_string()), "{line}");
+        }
+        let first = script.lines().next().unwrap();
+        assert!(first.contains("501"), "{first}");
+        assert!(first.contains("2020-01-02"), "{first}");
+        assert!(first.contains("0.11"), "{first}");
+        // 89 more fractions do not fit in NUMERIC(2,2) past 0.10.
+        assert!(generate(dialect.as_ref(), &def, 90, &[], &bases).is_err());
+        assert_eq!(ordinal(family_of("numeric(2,2)"), "0.5"), Some(50));
     }
 }

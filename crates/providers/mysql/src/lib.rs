@@ -159,7 +159,14 @@ impl MySqlProvider {
             // Affected rows count the rows a statement matched, not only those it changed:
             // an UPDATE that rewrites a row with its own values
             // still says 1, so the grid's save does not mistake it for a lost row.
-            .additional_capabilities(mysql::consts::CapabilityFlags::CLIENT_FOUND_ROWS)
+            //
+            // Session-state tracking: every OK packet says when a tracked session variable
+            // changed (see `connect_live`), so the dialect follows a `SET time_zone` run inside a
+            // stored procedure as well as one typed in the editor.
+            .additional_capabilities(
+                mysql::consts::CapabilityFlags::CLIENT_FOUND_ROWS
+                    | mysql::consts::CapabilityFlags::CLIENT_SESSION_TRACK,
+            )
             .into()
     }
 
@@ -190,8 +197,20 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 pub(crate) fn connect_live(opts: Opts) -> mysql::Result<Conn> {
     let mut conn = Conn::new(opts)?;
     conn.set_timeouts(None, None)?;
+    // The variables the dialect is read from are tracked, so the server reports their changes
+    // in the OK packet of whatever statement made them. A server without session-state tracking
+    // (before MySQL 5.7 / MariaDB 10.2) refuses the SET: the statement-text rule still applies.
+    if let Err(e) = mysql::prelude::Queryable::query_drop(&mut conn, TRACK_DIALECT_VARIABLES) {
+        tracing::debug!(target: "gogosql_mysql", "session-state tracking unavailable: {e}");
+    }
+    // The SET reports itself; the dialect is read after connecting anyway.
+    conn.take_session_variables_changed();
     Ok(conn)
 }
+
+/// Asks the server to report changes of the session variables the dialect depends on.
+pub(crate) const TRACK_DIALECT_VARIABLES: &str =
+    "SET SESSION session_track_system_variables = 'time_zone,sql_mode,character_set_results'";
 
 /// Whether a server banner or product name is MariaDB's.
 pub fn is_mariadb(server: &ServerInfo) -> bool {

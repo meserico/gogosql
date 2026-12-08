@@ -213,6 +213,11 @@ struct ConnInner {
 
     /// Last Ok packet, if any.
     ok_packet: Option<OkPacket<'static>>,
+    /// GoGoSql patch: an OK packet reported, through session-state tracking, that a tracked
+    /// system variable changed since [`Conn::take_session_variables_changed`] was last called.
+    /// Kept apart from `ok_packet`, which every later OK packet (of a result set, of another
+    /// statement of a multi-statement query) replaces.
+    session_variables_changed: bool,
     capability_flags: CapabilityFlags,
     mariadb_ext_capabilities: MariadbCapabilities,
     connection_id: u32,
@@ -240,6 +245,7 @@ impl ConnInner {
             connection_id: 0u32,
             character_set: 0u8,
             ok_packet: None,
+            session_variables_changed: false,
             last_command: 0u8,
             connected: false,
             has_results: false,
@@ -346,6 +352,13 @@ impl Conn {
             .map(|ok| ok.session_state_info())
             .transpose()
             .map(Option::unwrap_or_default)
+    }
+
+    /// GoGoSql patch: whether the server reported (session-state tracking, with
+    /// `CLIENT_SESSION_TRACK` and `session_track_system_variables`) a change of a tracked system
+    /// variable since the last call, inside a stored procedure included; the flag is cleared.
+    pub fn take_session_variables_changed(&mut self) -> bool {
+        std::mem::take(&mut self.0.session_variables_changed)
     }
 
     /// GoGoSql patch: changes the read and write timeouts of the live connection's socket
@@ -651,6 +664,18 @@ impl Conn {
             .parse::<OkPacketDeserializer<T>>(self.0.capability_flags)?
             .into_inner();
         self.0.status_flags = ok.status_flags();
+        if ok
+            .status_flags()
+            .contains(StatusFlags::SERVER_SESSION_STATE_CHANGED)
+            && ok.session_state_info().is_ok_and(|infos| {
+                infos.iter().any(|info| {
+                    info.data_type()
+                        == mysql_common::constants::SessionStateType::SESSION_TRACK_SYSTEM_VARIABLES
+                })
+            })
+        {
+            self.0.session_variables_changed = true;
+        }
         self.0.ok_packet = Some(ok.clone().into_owned());
         Ok(ok)
     }

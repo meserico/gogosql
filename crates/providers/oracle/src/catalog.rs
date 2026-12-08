@@ -399,8 +399,11 @@ pub fn format_oracle_type(row: &[Value]) -> String {
     if type_name == "NUMBER" {
         // An INTEGER column is a NUMBER with no precision and a scale of zero. Reported as a bare
         // NUMBER it would turn into a floating decimal the first time it was restated.
-        if precision.is_none() && scale == Some(0) {
-            return "NUMBER(*, 0)".into();
+        // `NUMBER(*, s)` likewise keeps its scale: dropped, it read as a floating decimal.
+        if precision.is_none()
+            && let Some(scale) = scale
+        {
+            return format!("NUMBER(*, {scale})");
         }
         if let Some(precision) = precision {
             return match scale.unwrap_or(0) {

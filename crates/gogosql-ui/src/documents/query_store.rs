@@ -293,6 +293,14 @@ impl QueryStoreDocument {
         let Some(session) = self.open_session() else {
             return;
         };
+        // The reads started for the query picked before stop: their plans list (or plan)
+        // would otherwise land under this one.
+        for p in [self.plans_pending.take(), self.plan_pending.take()]
+            .into_iter()
+            .flatten()
+        {
+            p.cancel();
+        }
         self.query_id = Some(query_id);
         self.plan_selected = None;
         self.plan = None;
@@ -313,6 +321,9 @@ impl QueryStoreDocument {
         let sql = format!(
             "SELECT CAST(query_plan AS nvarchar(max)) AS query_plan FROM sys.query_store_plan WHERE plan_id = {plan_id}"
         );
+        if let Some(previous) = self.plan_pending.take() {
+            previous.cancel();
+        }
         self.plan_pending = Some(query::run(state, session, &sql, 1, "QueryStore_Reading"));
     }
 

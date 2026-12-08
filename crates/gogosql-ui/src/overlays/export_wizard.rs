@@ -466,6 +466,8 @@ impl ExportModel {
         self.propose_path(format_extension, home);
     }
 
+    /// A path proposed earlier (for the old format's extension, say) is proposed again; one the
+    /// user typed or chose is kept.
     pub fn propose_path(&mut self, format_extension: Option<&str>, home: &std::path::Path) {
         if !self.destination.is_empty() && Some(&self.destination) != self.proposed.as_ref() {
             return;
@@ -626,6 +628,8 @@ pub struct ExportWizard {
     scope: Option<MetadataNode>,
     /// The summary's lines, written once while the summary step is shown.
     summary: Option<Vec<(String, String)>>,
+    /// The summary's line about objects that are gone, written with the summary.
+    summary_missing: Option<String>,
     done: bool,
 }
 
@@ -659,6 +663,7 @@ impl ExportWizard {
             restore: None,
             scope: None,
             summary: None,
+            summary_missing: None,
             done: false,
         };
         wizard.set_session(state, session);
@@ -1269,7 +1274,6 @@ impl ExportWizard {
             }
             self.missing_format = None;
             self.model.format_id = Some(chosen);
-            // A path proposed for the old format's extension is proposed again.
         }
         ui.add_space(6.0);
         wizard::format_settings(
@@ -1568,17 +1572,17 @@ impl ExportWizard {
         }
         if self.summary.is_none() {
             self.summary = Some(self.summary_lines());
-        }
-        wizard::summary(ui, self.summary.as_deref().unwrap_or_default());
-        if !self.model.missing.is_empty() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(tf(
+            self.summary_missing = (!self.model.missing.is_empty()).then(|| {
+                tf(
                     "Wizard_Export_Summary_Missing",
                     &[&self.model.missing.join(", ")],
-                ))
-                .color(p.warning),
-            );
+                )
+            });
+        }
+        wizard::summary(ui, self.summary.as_deref().unwrap_or_default());
+        if let Some(missing) = &self.summary_missing {
+            ui.add_space(6.0);
+            ui.label(RichText::new(missing.as_str()).color(p.warning));
         }
         if self.revealed {
             for key in self.step_errors(STEP_SUMMARY) {
@@ -1790,7 +1794,10 @@ impl Overlay for ExportWizard {
             state.send(crate::commands::AppCommand::SaveExportAsTask(Box::new(
                 gogosql_persistence::scheduler::SavedExport {
                     id: uuid::Uuid::new_v4(),
-                    name: format!("{name} ({})", session.descriptor().display_name),
+                    name: format!(
+                        "{name} ({})",
+                        crate::workspace::connection_name(session.descriptor())
+                    ),
                     entry,
                 },
             )));

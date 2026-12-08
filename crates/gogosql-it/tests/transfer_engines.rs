@@ -195,19 +195,19 @@ fn transfer_oracle_to_postgres_types() {
         &o,
         "CREATE TABLE xfer_ora (id NUMBER(10) PRIMARY KEY, d DATE, ts TIMESTAMP(6), \
          n NUMBER(12,2), nn NUMBER, small NUMBER(4), vc VARCHAR2(30), nvc NVARCHAR2(20), \
-         cl CLOB, bl BLOB, r RAW(16), bd BINARY_DOUBLE)",
+         cl CLOB, bl BLOB, r RAW(16), bd BINARY_DOUBLE, i INTEGER, p NUMBER(*, 2))",
     );
     exec_raw(
         &o,
         "INSERT INTO xfer_ora VALUES (1, TO_DATE('2024-03-05 13:14:15', 'YYYY-MM-DD HH24:MI:SS'), \
          TO_TIMESTAMP('2024-03-05 13:14:15.123456', 'YYYY-MM-DD HH24:MI:SS.FF6'), \
          12345.67, 3.14159, 42, 'hello', N'città', 'a long text', HEXTORAW('DEADBEEF'), \
-         HEXTORAW('0102'), 2.5)",
+         HEXTORAW('0102'), 2.5, 40000, 12.34)",
     );
     exec_raw(
         &o,
         "INSERT INTO xfer_ora VALUES (2, TO_DATE('1999-12-31 23:59:59', 'YYYY-MM-DD HH24:MI:SS'), \
-         NULL, -0.01, 0, -7, '', NULL, NULL, NULL, NULL, -1e10)",
+         NULL, -0.01, 0, -7, '', NULL, NULL, NULL, NULL, -1e10, NULL, NULL)",
     );
     exec_raw(&o, "INSERT INTO xfer_ora (id) VALUES (3)");
     let _ = o.with_connection(|c| c.commit());
@@ -232,12 +232,15 @@ fn transfer_oracle_to_postgres_types() {
             ("bl", "bytea"),
             ("r", "bytea"),
             ("bd", "double precision"),
+            // INTEGER is NUMBER(*, 0): every digit Oracle allows, never a SMALLINT.
+            ("i", "numeric(38,0)"),
+            ("p", "numeric(38,2)"),
         ],
     );
     let select = "SELECT to_char(\"D\", 'YYYY-MM-DD HH24:MI:SS'), \
                   to_char(\"TS\", 'YYYY-MM-DD HH24:MI:SS.US'), \"N\"::text, \"NN\"::float8::text, \
                   \"SMALL\"::text, \"VC\", \"NVC\", \"CL\", encode(\"BL\", 'hex'), \
-                  encode(\"R\", 'hex'), \"BD\"::text FROM it.\"XFER_ORA\" WHERE \"ID\" = ";
+                  encode(\"R\", 'hex'), \"BD\"::text, \"I\"::text, \"P\"::text FROM it.\"XFER_ORA\" WHERE \"ID\" = ";
     expect_row(
         &mut failures,
         &p,
@@ -254,6 +257,8 @@ fn transfer_oracle_to_postgres_types() {
             Some("deadbeef"),
             Some("0102"),
             Some("2.5"),
+            Some("40000"),
+            Some("12.34"),
         ],
     );
     // Oracle stores '' as NULL.
@@ -273,6 +278,8 @@ fn transfer_oracle_to_postgres_types() {
             None,
             None,
             Some("-10000000000"),
+            None,
+            None,
         ],
     );
     expect_row(
@@ -280,7 +287,7 @@ fn transfer_oracle_to_postgres_types() {
         &p,
         &format!("{select}3"),
         &[
-            None, None, None, None, None, None, None, None, None, None, None,
+            None, None, None, None, None, None, None, None, None, None, None, None, None,
         ],
     );
     exec_raw(&p, "DROP TABLE it.\"XFER_ORA\"");

@@ -11,7 +11,6 @@ use crate::format::{check, invalid_operation};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, GgsResult, Value, ValueKind,
 };
-use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// How many rows wait in the pipe at most: enough to keep both sides busy, small enough that
@@ -84,6 +83,8 @@ impl SheetStream {
         let names = match self.receiver.recv() {
             Ok(Ok(Item::Columns(names))) => names,
             Ok(Ok(Item::Row(_))) => {
+                // Nothing after this is read: a later batch must not wait on the reader.
+                self.finished = true;
                 return Err(invalid_operation("The sheet sent rows before its columns."));
             }
             Ok(Err(e)) => {
@@ -137,23 +138,7 @@ impl SheetStream {
     }
 }
 
-/// Header names made unique ignoring case, by suffixing `_2`, `_3`, ...: two headers spelled
-/// alike would key one column over the other.
-pub(crate) fn unique_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut taken = HashSet::new();
-    names
-        .into_iter()
-        .map(|name| {
-            let mut candidate = name.clone();
-            let mut n = 2;
-            while !taken.insert(candidate.to_lowercase()) {
-                candidate = format!("{name}_{n}");
-                n += 1;
-            }
-            candidate
-        })
-        .collect()
-}
+pub(crate) use super::unique_names;
 
 #[cfg(test)]
 mod tests {

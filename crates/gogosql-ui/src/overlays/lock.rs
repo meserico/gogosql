@@ -1,4 +1,5 @@
-//! The lock screen: covers the window until the PIN is typed. Escape does nothing.
+//! The lock screen: covers the window until the PIN is typed. Escape does nothing. The cover
+//! is the dialog's own backdrop ([`Overlay::opaque_backdrop`]), so it is painted under the card.
 
 use super::{Overlay, OverlayResult};
 use crate::i18n::t;
@@ -46,14 +47,6 @@ impl Overlay for LockScreen {
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
-        // Nothing of the workspace shows while locked: an opaque cover under the dialog.
-        let screen = ui.ctx().content_rect();
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::unique("gogosql_lock_cover"),
-            ))
-            .rect_filled(screen, egui::CornerRadius::ZERO, p.workbench);
         ui.vertical_centered(|ui| {
             ui.label(
                 RichText::new(egui_phosphor::regular::LOCK_KEY)
@@ -122,5 +115,10 @@ impl Overlay for LockScreen {
 
     fn cancel(&mut self, _state: &mut AppState) -> bool {
         false
+    }
+
+    /// Nothing of the workspace shows while locked: the backdrop is the opaque cover.
+    fn opaque_backdrop(&self) -> bool {
+        true
     }
 }

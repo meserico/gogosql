@@ -178,7 +178,7 @@ impl PropertiesTool {
             }
             Tab::References if self.references.is_none() && self.references_found.is_none() => {
                 let (s, n) = (session.clone(), node.clone());
-                self.references = Some(state.spawn(descriptor(), move |_, _| {
+                self.references = Some(state.spawn(descriptor(), move |_, cancel| {
                     let own = s.table_definition(&n)?.unwrap_or_default();
                     let pairs = |a: &[String]| a.join(", ");
                     let outgoing = own
@@ -199,8 +199,11 @@ impl PropertiesTool {
                     if let Some(root) =
                         crate::admin::schema_compare::find_container(&s, &container)?
                     {
-                        let tables = crate::admin::explorer_menu::collect_tables(&s, &root)?;
+                        let tables =
+                            crate::admin::explorer_menu::collect_tables(&s, &root, cancel)?;
                         for other in tables.iter().take(500) {
+                            // Dropping the pending (panel closed, other object) stops the loop.
+                            cancel.check()?;
                             let Some(def) = s.table_definition(other)? else {
                                 continue;
                             };

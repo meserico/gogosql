@@ -69,6 +69,64 @@ pub fn always_identity_probe(
     }
 }
 
+/// The query listing the columns of a table the engine computes itself (generated or computed
+/// columns, SQL Server's `rowversion`): an import into an existing table leaves them out, as
+/// [`is_derived`] does from a table definition. A server whose catalogue lacks the columns asked
+/// for fails it, which means none.
+pub fn derived_columns_probe(
+    engine: Engine,
+    d: &dyn Dialect,
+    schema: Option<&str>,
+    table: &str,
+) -> Option<String> {
+    let literal = |text: &str| d.format_literal(&Value::Text(text.to_string()));
+    match engine {
+        Engine::PostgreSql => Some(format!(
+            "SELECT a.attname FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = {}::regclass AND a.attnum > 0 AND a.attgenerated <> '' \
+             AND NOT a.attisdropped",
+            literal(&d.qualified_name(schema, table))
+        )),
+        Engine::SqlServer => Some(format!(
+            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID({}) \
+             AND (is_computed = 1 OR system_type_id = 189)",
+            gogosql_sql::unicode_literal(d, &d.qualified_name(schema, table))
+        )),
+        Engine::MySql => Some(format!(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_schema = {} AND table_name = {} \
+             AND (UPPER(extra) LIKE '%VIRTUAL%' OR UPPER(extra) LIKE '%STORED GENERATED%' \
+             OR UPPER(extra) LIKE '%PERSISTENT%')",
+            schema.map_or_else(|| "DATABASE()".to_string(), literal),
+            literal(table)
+        )),
+        Engine::Oracle => Some(format!(
+            "SELECT column_name FROM all_tab_cols \
+             WHERE owner = {} AND table_name = {} AND virtual_column = 'YES' \
+             AND hidden_column = 'NO'",
+            schema.map_or_else(
+                || "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')".to_string(),
+                literal
+            ),
+            literal(table)
+        )),
+        Engine::Sqlite => Some(format!(
+            "SELECT name FROM pragma_table_xinfo({}{}) WHERE hidden IN (2, 3)",
+            literal(table),
+            schema
+                .map(|s| format!(", {}", literal(s)))
+                .unwrap_or_default()
+        )),
+        Engine::DuckDb => Some(format!(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = {} AND table_schema = {} AND is_generated = 'ALWAYS'",
+            literal(table),
+            schema.map_or_else(|| "current_schema()".to_string(), literal)
+        )),
+        Engine::Generic => None,
+    }
+}
+
 /// The shared rule for "always" identities among the columns an INSERT names (by their target
 /// names): where the engine has [`overriding_clause`] they keep their values and the clause is
 /// returned when one is among them; elsewhere (Oracle) they are left out and numbered anew, as

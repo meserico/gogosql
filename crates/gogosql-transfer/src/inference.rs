@@ -44,6 +44,7 @@ pub fn infer(schema: &DataSchema, rows: &[DataRow]) -> Vec<InferredColumn> {
             // row filled in is treated the same way.
             is_nullable: nullable[index] || types[index].is_none(),
             type_name: None,
+            source_index: Some(index),
         })
         .collect()
 }

@@ -16,9 +16,7 @@ use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
 use egui::{RichText, Ui};
-use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionEnvironment, GgsError,
-};
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, GgsError};
 use gogosql_data::Session;
 use gogosql_data::admin::{BackupOptions, BackupPlan, NativeCommand};
 use parking_lot::Mutex;
@@ -37,6 +35,8 @@ pub struct BackupDialog {
     running: Option<Pending<i32>>,
     finished: Option<Result<i32, String>>,
     acknowledged: bool,
+    /// The safety rules' verdict on a restore, worked out once for the dialog.
+    gate: Option<crate::workspace::safety::Gate>,
     /// The plan and its preview, rebuilt only when the options or the path change.
     plan: Option<CachedPlan>,
 }
@@ -72,6 +72,7 @@ impl BackupDialog {
             running: None,
             finished: None,
             acknowledged: false,
+            gate: None,
             plan: None,
         }
     }
@@ -366,8 +367,21 @@ impl Overlay for BackupDialog {
         ui.horizontal_wrapped(|ui| {
             ui.add_enabled_ui(!busy, |ui| {
                 ui.checkbox(&mut self.options.compressed, t("Admin_BackupCompressed"));
-                ui.checkbox(&mut self.options.schema_only, t("Admin_BackupSchemaOnly"));
-                ui.checkbox(&mut self.options.data_only, t("Admin_BackupDataOnly"));
+                // The two exclude each other: ticking one unticks the other.
+                if ui
+                    .checkbox(&mut self.options.schema_only, t("Admin_BackupSchemaOnly"))
+                    .changed()
+                    && self.options.schema_only
+                {
+                    self.options.data_only = false;
+                }
+                if ui
+                    .checkbox(&mut self.options.data_only, t("Admin_BackupDataOnly"))
+                    .changed()
+                    && self.options.data_only
+                {
+                    self.options.schema_only = false;
+                }
                 ui.checkbox(
                     &mut self.options.clean,
                     if self.restore {
@@ -378,9 +392,6 @@ impl Overlay for BackupDialog {
                 );
             });
         });
-        if self.options.schema_only && self.options.data_only {
-            self.options.data_only = false;
-        }
         self.refresh_plan();
         let has_plan = self.plan.as_ref().is_some_and(|c| c.plan.is_some());
         ui.add_space(8.0);
@@ -399,13 +410,34 @@ impl Overlay for BackupDialog {
             ),
             t("A11y_Preview"),
         );
-        let production = self.session.descriptor().environment == ConnectionEnvironment::Production;
         let read_only = self.session.descriptor().is_read_only;
-        if self.restore && production {
-            ui.checkbox(&mut self.acknowledged, t("Admin_ProductionAck"));
+        // A restore creates objects and loads rows: the safety rules decide on it.
+        let restore = self.restore;
+        let gate = *self.gate.get_or_insert_with(|| {
+            if restore {
+                crate::workspace::safety::gate(
+                    state,
+                    self.session.descriptor(),
+                    crate::workspace::safety::Operation {
+                        structure: true,
+                        import: true,
+                        ..Default::default()
+                    },
+                )
+            } else {
+                crate::workspace::safety::Gate::default()
+            }
+        });
+        if gate.confirm {
+            ui.checkbox(
+                &mut self.acknowledged,
+                crate::workspace::safety::acknowledgement(self.session.descriptor()),
+            );
         }
         if self.restore && read_only {
             ui.label(RichText::new(t("Admin_ReadOnlyBlocked")).color(p.warning));
+        } else if let Some(reason) = gate.refusal_text(self.session.descriptor()) {
+            ui.label(RichText::new(reason).color(p.warning));
         }
         ui.add_space(6.0);
         RunLog::show_shared(&self.log, ui, "backup_log", 220.0);
@@ -429,7 +461,10 @@ impl Overlay for BackupDialog {
             egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let allowed = !self.restore || (!read_only && (!production || self.acknowledged));
+                let allowed = !self.restore
+                    || (!read_only
+                        && gate.refusal.is_none()
+                        && (!gate.confirm || self.acknowledged));
                 let label = if self.restore {
                     t("Admin_Restore")
                 } else {
@@ -491,11 +526,11 @@ pub fn read_script(path: &std::path::Path) -> std::io::Result<ReadScript> {
     std::fs::File::open(path)?
         .take(limit)
         .read_to_end(&mut bytes)?;
-    let text = match String::from_utf8(bytes) {
-        Ok(text) => text,
-        // A preview may end inside a character: what decodes is kept.
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    };
+    // The editor's decoding rule; only a preview's cut last character may be dropped.
+    let mut text = String::with_capacity(bytes.len());
+    let mut decoder = crate::script_files::ScriptDecoder::default();
+    decoder.push(&bytes, &mut text)?;
+    decoder.finish(&mut text, size > limit)?;
     Ok(if size > LARGE_SCRIPT_BYTES as u64 {
         ReadScript::Large {
             path: path.to_path_buf(),
@@ -586,7 +621,13 @@ impl Overlay for RunSqlFile {
                             preview,
                         } => ApplySql::file(self.session.clone(), title, path, size, preview),
                     };
-                    state.send(dialog.continue_on_error(true).boxed());
+                    // A dump creates objects and loads rows: both rules apply to it.
+                    let operation = crate::workspace::safety::Operation {
+                        structure: true,
+                        import: true,
+                        ..Default::default()
+                    };
+                    state.send(dialog.continue_on_error(true).operation(operation).boxed());
                     return OverlayResult::Close;
                 }
                 Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),

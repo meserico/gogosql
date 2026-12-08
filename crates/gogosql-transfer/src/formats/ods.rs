@@ -29,14 +29,13 @@ const TEXT_NAMESPACE: &str = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 const SPREADSHEET_MEDIA_TYPE: &str = "application/vnd.oasis.opendocument.spreadsheet";
 
 /// The most rows a sheet holds; padding rows repeated past it are never materialized.
-const MAXIMUM_ROWS: usize = 1_048_576;
+const MAXIMUM_ROWS: usize = super::SHEET_MAX_ROWS;
 /// The most columns a sheet holds.
-const MAXIMUM_COLUMNS: usize = 16_384;
-/// The most cells repeat counts may expand a sheet to before reading is refused.
-const MAXIMUM_CELLS: usize = 50_000_000;
-/// The most bytes of text repeat counts may expand a sheet to: a long value repeated across
-/// cells is copied for each one, so the cell count alone does not bound the memory.
-const MAXIMUM_TEXT_BYTES: usize = 1 << 30;
+const MAXIMUM_COLUMNS: usize = super::SHEET_MAX_COLUMNS;
+/// The most bytes of text repeated cells may expand one row to: a long value repeated across
+/// cells is copied for each one, so the column limit alone does not bound the memory. Rows are
+/// handed out one at a time, so only a row is ever held: repeated rows need no budget.
+const MAXIMUM_ROW_BYTES: usize = 1 << 28;
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OpenDocumentSpreadsheetFormat;
@@ -257,6 +256,11 @@ impl<R: std::io::BufRead> OdsReader<R> {
             cells.pop();
         }
         if cells.is_empty() {
+            // Empty rows before the first row of values are a gap above the table, as the Excel
+            // reader sees them: the header is the first row holding a value.
+            if self.rows_out == 0 {
+                return Ok(());
+            }
             // Empty rows repeated a million times are how a sheet pads itself to the bottom, so
             // they are held back. Only the ones followed by data are rows of data — a row whose
             // values are all missing — and those are kept.
@@ -269,12 +273,6 @@ impl<R: std::io::BufRead> OdsReader<R> {
         // Identical consecutive rows are stored once with a repeat count, just like cells.
         // Reading only one of them silently drops the rest of an imported table.
         let copies = repeated.min(room - empty);
-        let row_bytes: usize = cells.iter().map(String::len).sum();
-        let extra = copies.saturating_sub(1);
-        self.budget.charge(
-            cells.len().saturating_mul(extra),
-            row_bytes.saturating_mul(extra),
-        )?;
         self.queued_empty = empty;
         self.queued = (copies > 0).then_some((cells, copies));
         Ok(())
@@ -308,7 +306,6 @@ impl<R: std::io::BufRead> OdsReader<R> {
                             self.in_sheet = true;
                             self.rows_out = 0;
                             self.pending_empty = 0;
-                            self.budget = ExpansionBudget::default();
                             return Ok(Some(OdsEvent::Sheet(sheet)));
                         }
                     } else if let Some((_, _, paragraphs)) = self.cell.as_mut() {
@@ -345,6 +342,7 @@ impl<R: std::io::BufRead> OdsReader<R> {
                             MAXIMUM_ROWS,
                         );
                         self.row = Some((Vec::new(), repeated));
+                        self.budget = ExpansionBudget::default();
                         if empty {
                             self.finish_row()?;
                         }
@@ -440,6 +438,9 @@ struct SheetShape {
     /// Its position among the document's sheets.
     index: usize,
     width: usize,
+    /// The first column holding a value in any row: columns before it are a gap at the left of
+    /// the table, left out as the Excel reader does.
+    first_column: usize,
     first_row: Option<Vec<String>>,
 }
 
@@ -467,12 +468,16 @@ fn choose_sheet(
         }
         let mut shape = SheetShape {
             index,
+            first_column: usize::MAX,
             ..Default::default()
         };
         loop {
             match reader.next_event()? {
                 Some(OdsEvent::Row(cells)) => {
                     shape.width = shape.width.max(cells.len());
+                    if let Some(first) = cells.iter().position(|c| !c.is_empty()) {
+                        shape.first_column = shape.first_column.min(first);
+                    }
                     if shape.first_row.is_none() {
                         shape.first_row = Some(cells);
                     }
@@ -481,6 +486,7 @@ fn choose_sheet(
                 Some(OdsEvent::Sheet(_)) => {}
             }
         }
+        shape.first_column = shape.first_column.min(shape.width);
         // The named sheet, or the first when no name was asked for: nothing later changes it.
         if named || wanted.is_empty() {
             return Ok(Some(shape));
@@ -495,6 +501,7 @@ fn choose_sheet(
 fn send_sheet_rows(
     reader: &mut OdsReader<impl std::io::BufRead>,
     index: usize,
+    first_column: usize,
     has_header: bool,
     out: &crate::formats::sheet_stream::RowSender,
 ) -> GgsResult<()> {
@@ -517,6 +524,7 @@ fn send_sheet_rows(
             }
             let row = cells
                 .into_iter()
+                .skip(first_column)
                 .map(|cell| {
                     if cell.is_empty() {
                         Value::Null
@@ -559,41 +567,44 @@ impl OdsRead {
             out.columns(Vec::new());
             return Ok(());
         };
+        let width = shape.width - shape.first_column;
         let columns: Vec<String> = match (&shape.first_row, self.has_header) {
-            (Some(header), true) => (0..shape.width)
-                .map(|i| match header.get(i) {
+            (Some(header), true) => (0..width)
+                .map(|i| match header.get(shape.first_column + i) {
                     Some(name) if !name.is_empty() => name.clone(),
                     _ => format!("column{}", i + 1),
                 })
                 .collect(),
-            _ => (1..=shape.width).map(|i| format!("column{i}")).collect(),
+            _ => (1..=width).map(|i| format!("column{i}")).collect(),
         };
         if !out.columns(unique_names(columns)) || shape.first_row.is_none() {
             return Ok(());
         }
         let entry = archive.by_name("content.xml").map_err(ods_error)?;
         let mut reader = OdsReader::new(BufReader::new(entry), self.max_rows);
-        send_sheet_rows(&mut reader, shape.index, self.has_header, out)
+        send_sheet_rows(
+            &mut reader,
+            shape.index,
+            shape.first_column,
+            self.has_header,
+            out,
+        )
     }
 }
 
-/// What repeat counts have expanded the sheet by so far, in cells and in bytes of text. Repeat
-/// counts multiply: a small file can describe billions of cells, or one long value copied into
-/// thousands of them; reading stops past either budget.
+/// What repeated cells have expanded the row being read by, in bytes of text: a small file can
+/// describe one long value copied into thousands of cells; reading stops past the budget.
 #[derive(Default)]
 struct ExpansionBudget {
-    cells: usize,
     bytes: usize,
 }
 
 impl ExpansionBudget {
-    fn charge(&mut self, cells: usize, bytes: usize) -> GgsResult<()> {
-        self.cells = self.cells.saturating_add(cells);
+    fn charge(&mut self, bytes: usize) -> GgsResult<()> {
         self.bytes = self.bytes.saturating_add(bytes);
-        if self.cells > MAXIMUM_CELLS || self.bytes > MAXIMUM_TEXT_BYTES {
-            return Err(TransferError::SheetExpandsTooMuch {
-                cells: MAXIMUM_CELLS,
-                bytes: MAXIMUM_TEXT_BYTES,
+        if self.bytes > MAXIMUM_ROW_BYTES {
+            return Err(TransferError::RowExpandsTooMuch {
+                bytes: MAXIMUM_ROW_BYTES,
             }
             .into());
         }
@@ -613,7 +624,7 @@ fn push_cells(
         let count = count.min(MAXIMUM_COLUMNS.saturating_sub(cells.len()));
         if count > 1 && !value.is_empty() {
             // The copies beyond the first.
-            budget.charge(count - 1, value.len().saturating_mul(count - 1))?;
+            budget.charge(value.len().saturating_mul(count - 1))?;
         }
         for _ in 0..count {
             cells.push(value.clone());
@@ -652,6 +663,8 @@ struct OdsSink {
     sheet: SheetState,
     taken: HashSet<String>,
     columns: usize,
+    /// Rows written to the current sheet, header included, checked against the sheet's limit.
+    rows: usize,
     /// Reused for each row, so writing allocates per row rather than per cell.
     buffer: String,
 }
@@ -673,6 +686,7 @@ impl OdsSink {
             sheet: SheetState::None,
             taken: HashSet::new(),
             columns: 0,
+            rows: 0,
             buffer: String::new(),
         }
     }
@@ -728,7 +742,9 @@ impl OdsSink {
 
     fn begin(&mut self, table_name: &str, schema: &DataSchema) -> GgsResult<()> {
         self.close_sheet()?;
+        super::check_sheet_columns(schema.columns.len())?;
         self.columns = schema.columns.len();
+        self.rows = 0;
         let name = unique_sheet_name(table_name, &mut self.taken, 0);
         let mut start = String::from("<table:table table:name=\"");
         xml_escape_attribute(&xml_sanitize(&name), &mut start);
@@ -749,6 +765,8 @@ impl OdsSink {
         &mut self,
         cells: impl Iterator<Item = (Option<Typed>, &'a str)>,
     ) -> GgsResult<()> {
+        super::check_sheet_row(self.rows)?;
+        self.rows += 1;
         let mut out = std::mem::take(&mut self.buffer);
         out.clear();
         if self.sheet == SheetState::Empty {
@@ -1082,9 +1100,29 @@ mod tests {
     }
 
     #[test]
-    fn repeat_inflation_is_refused() {
+    fn repeated_rows_stream_without_a_sheet_budget() {
+        // A million identical 1000-cell rows are handed out one at a time: nothing refuses them.
         let doc = r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row table:number-rows-repeated="1000000"><table:table-cell table:number-columns-repeated="1000"><text:p>x</text:p></table:table-cell></table:table-row></table:table></r>"#;
-        assert!(read_rows(doc.as_bytes(), None, MAXIMUM_ROWS).is_err());
+        let rows = read_rows(doc.as_bytes(), None, 5).unwrap().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4].len(), 1000);
+    }
+
+    #[test]
+    fn leading_empty_rows_and_columns_are_a_gap_not_data() {
+        let doc = r#"<r xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><table:table table:name="S"><table:table-row table:number-rows-repeated="2"><table:table-cell/></table:table-row><table:table-row><table:table-cell/><table:table-cell><text:p>id</text:p></table:table-cell><table:table-cell><text:p>name</text:p></table:table-cell></table:table-row><table:table-row><table:table-cell/><table:table-cell><text:p>1</text:p></table:table-cell><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row></table:table></r>"#;
+        let mut reader = OdsReader::new(doc.as_bytes(), MAXIMUM_ROWS);
+        let shape = choose_sheet(&mut reader, "").unwrap().unwrap();
+        assert_eq!(shape.first_column, 1);
+        assert_eq!(shape.width, 3);
+        assert_eq!(
+            shape.first_row.unwrap(),
+            vec![String::new(), "id".into(), "name".into()]
+        );
+        let rows = read_rows(doc.as_bytes(), None, MAXIMUM_ROWS)
+            .unwrap()
+            .unwrap();
+        assert_eq!(rows.len(), 2);
     }
 
     #[test]

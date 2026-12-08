@@ -103,7 +103,26 @@ pub const ROW_LIMIT_PRESETS: &[usize] = &[100, 1_000, 10_000, 100_000, 1_000_000
 
 /// The row limit a run uses: the editor's own when set, the preference otherwise.
 pub fn effective_row_limit(own: Option<usize>, preference: usize) -> usize {
-    own.unwrap_or(preference).clamp(1, 1_000_000)
+    own.unwrap_or(preference).clamp(1, MAX_GRID_ROWS)
+}
+
+/// The most rows a result grid holds in memory; more are written by Export, which streams.
+pub const MAX_GRID_ROWS: usize = 1_000_000;
+
+/// The rows a "Load more" (`limit`) or "Load all" (`0`) reads again, bounded by
+/// [`MAX_GRID_ROWS`]; "Load all" also says where to go for the rest.
+pub fn load_more_rows(limit: usize, state: &mut AppState) -> usize {
+    if limit == 0 {
+        state.notify_simple(
+            gogosql_abstractions::NotificationSeverity::Information,
+            "Grid_LoadAllCapped",
+            Some("Grid_LoadAllCappedDetail"),
+            &[MAX_GRID_ROWS.to_string()],
+        );
+        MAX_GRID_ROWS
+    } else {
+        limit.min(MAX_GRID_ROWS)
+    }
 }
 
 impl SqlEditorDocument {

@@ -208,7 +208,10 @@ fn not_open(item: &CartItem) -> GgsError {
         ErrorDetail::new("Cart_ErrorNotOpen")
             .code("GGS-CART-0001")
             .arg(&item.node.name)
-            .arg(&item.connection_name),
+            .arg(crate::workspace::stored_connection_name(
+                &item.connection_name,
+                &item.connection_id,
+            )),
     )
 }
 
@@ -216,7 +219,7 @@ fn read_only(target: &Session) -> GgsError {
     GgsError::detailed(
         ErrorDetail::new("Cart_ErrorReadOnly")
             .code("GGS-CART-0002")
-            .arg(&target.descriptor().display_name),
+            .arg(crate::workspace::connection_name(target.descriptor())),
     )
 }
 
@@ -390,6 +393,7 @@ fn copy_operation(cart: &Cart) -> Operation {
             .iter()
             .any(|i| i.include_data && i.node.is_relation()),
         scripts: !cart.pre_script.trim().is_empty() || !cart.post_script.trim().is_empty(),
+        data: false,
     }
 }
 
@@ -466,27 +470,47 @@ fn copy_to(
 }
 
 /// The statements that would bring `target`'s tables in line with the cart's.
-fn compare_with(sessions: &[Arc<Session>], cart: &Cart, target: &Session) -> GgsResult<Outcome> {
+/// The target's tables are listed once per container, not once per item, and the loop stops as
+/// soon as the work is cancelled.
+fn compare_with(
+    sessions: &[Arc<Session>],
+    cart: &Cart,
+    target: &Session,
+    cancel: &CancellationToken,
+) -> GgsResult<Outcome> {
     let td = target.dialect();
     let te = Engine::of(&target.provider().id());
     let mut out = Vec::new();
+    let mut listed: std::collections::HashMap<String, Vec<MetadataNode>> =
+        std::collections::HashMap::new();
     for item in cart
         .items
         .iter()
         .filter(|i| i.node.kind == MetadataNodeKind::Table)
     {
+        cancel.check()?;
         let source = session_for(sessions, item)?;
         let Some(def) = source.table_definition(&item.node)? else {
             continue;
         };
         let se = Engine::of(&source.provider().id());
         let container = item.node.schema_name.clone().unwrap_or_default();
-        let existing = match crate::admin::schema_compare::find_container(target, &container)? {
-            Some(root) => crate::admin::explorer_menu::collect_tables(target, &root)?
-                .into_iter()
-                .find(|n| n.name.eq_ignore_ascii_case(&item.node.name)),
-            None => None,
+        let tables = match listed.entry(container) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let tables = match crate::admin::schema_compare::find_container(target, e.key())? {
+                    Some(root) => {
+                        crate::admin::explorer_menu::collect_tables(target, &root, cancel)?
+                    }
+                    None => Vec::new(),
+                };
+                e.insert(tables)
+            }
         };
+        let existing = tables
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(&item.node.name))
+            .cloned();
         let mut wanted = def.clone();
         for c in &mut wanted.columns {
             c.type_name = gogosql_transfer::db_copy::map_type(&c.type_name, se, te);
@@ -618,7 +642,7 @@ impl CartTool {
                     self.log = vec![tf("Cart_ScriptWritten", &[&format_bytes(bytes)])];
                     self.script_file = Some((path, bytes));
                 }
-                Err(error) => self.log = vec![format!("✗ {}", error_text(&error))],
+                Err(error) => self.log = vec![format!("× {}", error_text(&error))],
             }
         }
         if let Some(outcome) = take_finished(&mut self.reading) {
@@ -628,13 +652,13 @@ impl CartTool {
                     title: Some(t("Panel_Cart").to_string()),
                     ..Default::default()
                 })),
-                Err(error) => self.log = vec![format!("✗ {}", error_text(&error))],
+                Err(error) => self.log = vec![format!("× {}", error_text(&error))],
             }
         }
         if let Some(outcome) = take_finished(&mut self.copying) {
             self.log = vec![match outcome {
                 Ok(path) => format!("✓ {}", path.display()),
-                Err(error) => format!("✗ {}", error_text(&error)),
+                Err(error) => format!("× {}", error_text(&error)),
             }];
         }
         if let Some(dialog) = &self.dialog
@@ -801,8 +825,8 @@ impl CartTool {
                 && let Some(target) = target
             {
                 let (s, c) = (sessions.clone(), slot.cart.clone());
-                self.start(state, "Cart_Compare", move |_| {
-                    compare_with(&s, &c, &target)
+                self.start(state, "Cart_Compare", move |cancel| {
+                    compare_with(&s, &c, &target, cancel)
                 });
             }
             if busy {
@@ -826,9 +850,12 @@ impl CartTool {
                                 ui.label(crate::tools::explorer::kind_icon(item.node.kind));
                                 ui.label(RichText::new(&item.node.name).strong());
                                 ui.label(
-                                    RichText::new(&item.connection_name)
-                                        .size(11.5)
-                                        .color(p.muted),
+                                    RichText::new(crate::workspace::stored_connection_name(
+                                        &item.connection_name,
+                                        &item.connection_id,
+                                    ))
+                                    .size(11.5)
+                                    .color(p.muted),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -947,7 +974,7 @@ impl CartTool {
             }
         });
         for line in &self.log {
-            let color = if line.starts_with('✗') {
+            let color = if line.starts_with('×') {
                 p.danger
             } else {
                 p.foreground
@@ -992,7 +1019,6 @@ mod tests {
     fn names_in_comments_cannot_end_the_comment() {
         assert_eq!(comment_safe("plain"), "plain");
         assert_eq!(comment_safe("a\nDROP TABLE x;\r--"), "a DROP TABLE x; --");
-        gogosql_localization::set_culture("en");
         let line = comment_line("Cart_CompareIdentical", "t\ndrop table users");
         assert!(!line.contains('\n'), "{line}");
         assert!(line.starts_with("-- "), "{line}");
@@ -1020,7 +1046,8 @@ mod tests {
             Operation {
                 structure: true,
                 import: false,
-                scripts: false
+                scripts: false,
+                data: false,
             }
         );
         cart.items.push(item(false, true, MetadataNodeKind::Table));

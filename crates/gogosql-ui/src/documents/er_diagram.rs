@@ -721,6 +721,66 @@ impl PendingTable {
         Ok(added)
     }
 
+    /// Diffs the changes still proposed against `table`, the table as read again (after an
+    /// apply that stopped partway on an engine whose DDL is not transactional, or a refresh):
+    /// columns and foreign keys the server already has are no longer proposed, so the next
+    /// Apply runs only what is left. Returns whether anything is left to apply.
+    pub fn rebase(&mut self, dialect: &dyn gogosql_sql::Dialect, table: &TableDefinition) -> bool {
+        let rules = dialect.identifier_rules();
+        let mut original = table.clone();
+        for c in &mut original.columns {
+            c.original_name = Some(c.name.clone());
+        }
+        let mut modified = original.clone();
+        for c in self
+            .modified
+            .columns
+            .iter()
+            .filter(|c| c.original_name.is_none())
+        {
+            if !original
+                .columns
+                .iter()
+                .any(|o| rules.same(&o.name, &c.name))
+            {
+                modified.columns.push(c.clone());
+            }
+        }
+        for f in self
+            .modified
+            .foreign_keys
+            .iter()
+            .filter(|f| f.original_name.is_none())
+        {
+            if !original
+                .foreign_keys
+                .iter()
+                .any(|o| rules.same(&o.name, &f.name))
+            {
+                modified.foreign_keys.push(f.clone());
+            }
+        }
+        let left = modified.columns.len() - original.columns.len() + modified.foreign_keys.len()
+            - original.foreign_keys.len();
+        self.original = original;
+        self.limitations = 0;
+        self.statements.clear();
+        self.changes = 0;
+        if left == 0 {
+            self.modified = self.original.clone();
+            return false;
+        }
+        if self
+            .regenerate(dialect, modified, false, "Er_ColumnNotSupported")
+            .is_err()
+        {
+            self.modified = self.original.clone();
+            return false;
+        }
+        self.changes = left;
+        true
+    }
+
     /// Writes the whole script from the table as read to `modified` and keeps it; refused when
     /// the generator writes nothing or, when `strict`, reports a new limitation.
     fn regenerate(
@@ -1147,8 +1207,32 @@ impl ErDiagramDocument {
                 id: self.id,
                 action: APPLIED,
             }])
+            .on_partial(vec![crate::commands::AppCommand::DocumentAction {
+                id: self.id,
+                action: REREAD,
+            }])
             .boxed(),
         );
+    }
+
+    /// Diffs every pending change against the tables as just read, the one rule after any
+    /// read: what the server already has (an apply that stopped partway on an engine whose DDL
+    /// is not transactional) is no longer proposed, and a table left without changes drops out.
+    fn rebase_pending(&mut self) {
+        let dialect = self.session.dialect();
+        let rules = dialect.identifier_rules();
+        let originals = &self.originals;
+        self.pending.retain_mut(|p| {
+            match originals
+                .iter()
+                .find(|o| table_key(rules, o.schema_name.as_deref(), &o.name) == p.key)
+            {
+                Some(table) => p.rebase(dialect.as_ref(), table),
+                // The table is gone from the read (dropped, or out of scope): its changes
+                // cannot apply.
+                None => false,
+            }
+        });
     }
 
     /// Forgets the pending script and takes the columns it would have added off the boxes.
@@ -1961,6 +2045,9 @@ impl ErDiagramDocument {
 
 /// The document action sent back once the pending script ran clean.
 const APPLIED: &str = "er-applied";
+/// The document action sent back when the script stopped partway after changing the server:
+/// the diagram is read again and the pending changes diffed against it.
+const REREAD: &str = "er-reread";
 
 impl Document for ErDiagramDocument {
     fn id(&self) -> DocumentId {
@@ -1977,6 +2064,10 @@ impl Document for ErDiagramDocument {
             "save" => self.apply_pending(state),
             APPLIED => {
                 self.pending.clear();
+                self.session.invalidate(None);
+                self.load(state);
+            }
+            REREAD => {
                 self.session.invalidate(None);
                 self.load(state);
             }
@@ -2030,6 +2121,7 @@ impl Document for ErDiagramDocument {
             match result {
                 Ok((definitions, left_out)) => {
                     self.originals = definitions.clone();
+                    self.rebase_pending();
                     let definitions: Vec<TableDefinition> = if self.keys_only {
                         definitions.iter().map(keys_only).collect()
                     } else {

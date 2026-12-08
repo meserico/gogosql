@@ -139,3 +139,36 @@ fn the_menu_compares_any_two_connections_with_exclusions() {
         "a table whose columns only moved is Different"
     );
 }
+
+#[test]
+fn apply_follows_the_compared_target_not_the_box() {
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::ComboBox, "Target").click();
+    h.run_steps(2);
+    h.get_by_label("b_db").click();
+    h.run_steps(2);
+    compare(&mut h);
+    let apply = |h: &Harness<'_, Screen>| {
+        h.query(
+            egui_kittest::kittest::by()
+                .role(Role::Button)
+                .predicate(|n| n.label().is_some_and(|l| l.starts_with("Apply to target"))),
+        )
+        .expect("the Apply button")
+        .accesskit_node()
+        .is_disabled()
+    };
+    assert!(!apply(&h), "the compared script can be applied");
+    // Another target chosen after the comparison: nothing may run there.
+    h.get_by_role_and_label(Role::ComboBox, "Target").click();
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "a_db").click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label_contains("The target changed since this comparison")
+            .is_some()
+    );
+    assert!(apply(&h), "Apply still enabled for another target");
+}

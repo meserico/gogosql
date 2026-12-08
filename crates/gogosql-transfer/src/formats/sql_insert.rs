@@ -259,7 +259,7 @@ impl SqlInsertSink {
         if self.several_tables {
             // Each table's statements open with its name, so the script reads as the list of
             // tables it fills.
-            let title = table_name.replace("\r\n", " ").replace(['\r', '\n'], " ");
+            let title = crate::text::comment_text(table_name);
             self.put(&format!("-- {title}{NEW_LINE}"))?;
         }
         Ok(())

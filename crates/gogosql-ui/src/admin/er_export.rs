@@ -126,7 +126,17 @@ fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
             .iter()
             .flat_map(|f| f.columns.iter().map(String::as_str))
             .collect();
+        // Attribute names must be unique in an entity: a name that `ident` makes equal to an
+        // earlier one gets a number, and the real name stays readable in the comment.
+        let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
         for c in &d.columns {
+            let base = ident(&c.name);
+            let mut name = base.clone();
+            let mut n = 2;
+            while !used.insert(name.to_ascii_lowercase()) {
+                name = format!("{base}_{n}");
+                n += 1;
+            }
             let mut keys = Vec::new();
             if c.is_primary_key {
                 keys.push("PK");
@@ -134,10 +144,14 @@ fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
             if fk.iter().any(|f| f.eq_ignore_ascii_case(&c.name)) {
                 keys.push("FK");
             }
+            let comment = if name == c.name {
+                String::new()
+            } else {
+                format!(" \"{}\"", c.name.replace('"', "'"))
+            };
             s.push_str(&format!(
-                "        {} {}{}\n",
+                "        {} {name}{}{comment}\n",
                 type_word(&c.type_name),
-                ident(&c.name),
                 if keys.is_empty() {
                     String::new()
                 } else {
@@ -329,6 +343,28 @@ mod tests {
         let text = puml(name);
         assert!(!text.contains(['"', '{', '}', '\n']), "{text}");
         assert_eq!(text, "odd<U+0022>name<U+007D> <U+007B>x");
+    }
+
+    #[test]
+    fn mermaid_attributes_stay_distinct_and_keep_their_real_name() {
+        use gogosql_abstractions::{ColumnDefinition, TableDefinition};
+        let t = ErTable {
+            definition: TableDefinition {
+                name: "t".into(),
+                columns: vec![
+                    ColumnDefinition::new("a-b", "int"),
+                    ColumnDefinition::new("a_b", "int"),
+                    ColumnDefinition::new("città", "text"),
+                ],
+                ..TableDefinition::default()
+            },
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
+            position: egui::Pos2::ZERO,
+        };
+        let text = TextFormat::Mermaid.render(&[t], &[]);
+        assert!(text.contains(" a_b \"a-b\""), "{text}");
+        assert!(text.contains(" a_b_2 \"a_b\""), "{text}");
+        assert!(text.contains("citt_ \"città\""), "{text}");
     }
 
     #[test]

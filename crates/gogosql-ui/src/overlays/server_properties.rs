@@ -169,6 +169,8 @@ struct ViewRows {
     /// only when the filter or the rows change, never per frame.
     shown: Vec<usize>,
     shown_for: Option<String>,
+    /// The filter as typed when `shown` was last matched (compared before lowering it).
+    shown_typed: Option<String>,
     started: bool,
     failed: Option<String>,
     /// Whether the engine has this view, asked once when the dialog opens.
@@ -186,6 +188,7 @@ impl ViewRows {
             haystacks: Vec::new(),
             shown: Vec::new(),
             shown_for: None,
+            shown_typed: None,
             started: false,
             failed: None,
         }
@@ -233,6 +236,7 @@ impl ViewRows {
                     .map(|r| r.join("\u{1f}").to_lowercase())
                     .collect();
                 self.shown_for = None;
+                self.shown_typed = None;
             }
             Some(Err(e)) if !e.is_cancelled() => {
                 self.failed = Some(super::error_message(state, &e, "Error_MetadataLoadFailed"))
@@ -243,6 +247,11 @@ impl ViewRows {
 
     /// The rows whose text contains `filter`, matched again only when it changed.
     fn refilter(&mut self, filter: &str) {
+        // Compared as typed first: an unchanged filter is not lowered again every frame.
+        if self.shown_typed.as_deref() == Some(filter) {
+            return;
+        }
+        self.shown_typed = Some(filter.to_string());
         let needle = filter.trim().to_lowercase();
         if self.shown_for.as_deref() == Some(needle.as_str()) {
             return;
@@ -337,6 +346,8 @@ pub struct ServerProperties {
     /// The variable and value last checked, and whether the engine accepts them: checked again
     /// only when either changes, and the statement itself is built on click.
     checked: Option<(String, String, bool)>,
+    /// Raised by the "Apply directly" dialog once a Set ran: the variables are read again.
+    set_done: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ServerProperties {
@@ -345,6 +356,7 @@ impl ServerProperties {
             facts: facts(&session),
             can_set: session.provider().admin().set_variable("x", "1").is_some(),
             checked: None,
+            set_done: None,
             variables: ViewRows::new(AdminView::ServerVariables, &session),
             databases: ViewRows::new(AdminView::DatabaseSizes, &session),
             tables: ViewRows::new(AdminView::TableSizes, &session),
@@ -451,12 +463,15 @@ impl ServerProperties {
                 && let Some(name) = name
                 && let Some(sql) = admin.set_variable(name, &self.value)
             {
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.set_done = Some(done.clone());
                 state.send(
                     super::super::admin::apply_sql::ApplySql::new(
                         self.session.clone(),
                         tf("Server_SetVariableTitle", &[&name]),
                         sql,
                     )
+                    .signal(done)
                     .boxed(),
                 );
             }
@@ -504,6 +519,15 @@ impl Overlay for ServerProperties {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
+        // A Set that ran shows its new value: the list is read again.
+        if self
+            .set_done
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.set_done = None;
+            self.variables.read(&self.session, state);
+        }
         self.variables.poll(state);
         self.databases.poll(state);
         self.tables.poll(state);

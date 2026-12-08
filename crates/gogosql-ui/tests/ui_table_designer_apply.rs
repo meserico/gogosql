@@ -140,8 +140,12 @@ fn harness(start: Start) -> Harness<'static, Screen> {
                 }
                 s.document.as_mut().unwrap().ui(ui, app);
                 for command in app.take_commands() {
-                    if let AppCommand::ShowOverlay(overlay) = command {
-                        s.overlay = Some(overlay);
+                    match command {
+                        AppCommand::ShowOverlay(overlay) => s.overlay = Some(overlay),
+                        AppCommand::DocumentAction { action, .. } => {
+                            s.document.as_mut().unwrap().on_action(action, app)
+                        }
+                        _ => {}
                     }
                 }
             },
@@ -273,4 +277,42 @@ fn column_fields_are_named_after_their_header_and_column() {
     ] {
         assert!(h.query_by_label(name).is_some(), "{name} is named");
     }
+}
+
+/// A script that stops partway on an engine where what ran stays (here: the table was renamed,
+/// then adding the column failed): the designer reads the table again and keeps the design,
+/// diffed against what the server has now, so the next Apply does not rename it again.
+#[test]
+fn a_partly_applied_script_is_not_run_again() {
+    let mut h = harness(Start::Existing);
+    wait(&mut h, |h| {
+        h.query_by_label_contains("Add column").is_some()
+    });
+    set_text(&mut h, "Table", "renamed");
+    h.get_by_label_contains("Add column").click();
+    h.run_steps(2);
+    h.get_by_label_contains("Apply").click();
+    h.run_steps(2);
+    assert!(h.state().overlay.is_some(), "Apply opens the dialog");
+    // Someone adds the same column meanwhile: the rename runs, the ADD COLUMN fails.
+    let s = session(&h);
+    s.with_connection(|c| c.execute("alter table t add column column2 text", &[]))
+        .unwrap();
+    h.get_by_label("Run").click();
+    wait(&mut h, |h| {
+        h.query_by_label_contains(", 1 failed").is_some()
+    });
+    h.state_mut().overlay = None;
+    wait(&mut h, |h| {
+        h.query_by_label_contains("Loading").is_none()
+            && h.query_by_label_contains("stopped partway").is_some()
+    });
+    assert_eq!(
+        h.state().document.as_ref().unwrap().title(),
+        "Design: renamed"
+    );
+    assert_eq!(columns(&s, "renamed"), 2);
+    // Everything the design asks for is on the server now: nothing is left to run.
+    let script = h.state().document.as_ref().unwrap().script().to_string();
+    assert!(script.trim().is_empty(), "{script}");
 }

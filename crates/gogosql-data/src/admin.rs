@@ -573,13 +573,10 @@ pub trait ObjectAdmin: Send + Sync {
 
     // ---- data scripts ----------------------------------------------------------------------
 
-    /// An upsert of one row keyed by the primary key, with `values` already formatted.
-    fn upsert(
-        &self,
-        dialect: &dyn Dialect,
-        table: &TableDefinition,
-        values: &[String],
-    ) -> Option<String>;
+    /// An upsert of one row: see [`Upsert`].
+    fn upsert(&self, dialect: &dyn Dialect, upsert: &Upsert<'_>) -> Option<String> {
+        upsert.statement(self.engine(), dialect)
+    }
 
     /// What lets explicit values go into an identity column of `table` (already quoted), on
     /// engines that refuse them otherwise. `None` where an identity column takes explicit values
@@ -2622,38 +2619,60 @@ impl ObjectAdmin for EngineAdmin {
             off: format!("SET IDENTITY_INSERT {table} OFF"),
         })
     }
+}
 
-    fn upsert(
-        &self,
-        d: &dyn Dialect,
-        table: &TableDefinition,
-        values: &[String],
-    ) -> Option<String> {
-        let key: Vec<&str> = table
-            .primary_key_columns()
-            .iter()
-            .map(|c| c.name.as_str())
-            .collect();
-        if key.is_empty() || values.len() != table.columns.len() {
+/// One row written as an upsert: inserted, or updated where a row with the same key exists.
+///
+/// **Builder** (GoF): the one place that writes `INSERT … ON CONFLICT`, `ON DUPLICATE KEY UPDATE`
+/// and `MERGE` for every engine; data scripts, database copies and file imports all go through
+/// it.
+#[derive(Debug, Clone, Copy)]
+pub struct Upsert<'a> {
+    /// The table, already quoted and qualified.
+    pub table: &'a str,
+    /// The columns written, bare names.
+    pub columns: &'a [String],
+    /// The key columns (bare names, all among `columns`) a row is matched on.
+    pub keys: &'a [String],
+    /// One formatted value or parameter reference per column.
+    pub values: &'a [String],
+    /// The clause that lets the INSERT write an identity the engine always generates
+    /// (PostgreSQL's `OVERRIDING SYSTEM VALUE`), placed before `VALUES`.
+    pub overriding: Option<&'a str>,
+}
+
+impl Upsert<'_> {
+    /// The statement on `engine`; `None` without keys, or when a key is not among the columns or
+    /// the values do not match the columns.
+    pub fn statement(&self, engine: Engine, d: &dyn Dialect) -> Option<String> {
+        let Upsert {
+            table,
+            columns,
+            keys,
+            values,
+            overriding,
+        } = *self;
+        if keys.is_empty()
+            || columns.len() != values.len()
+            || !keys
+                .iter()
+                .all(|k| columns.iter().any(|c| c.eq_ignore_ascii_case(k)))
+        {
             return None;
         }
-        let t = d.qualified_name(table.schema_name.as_deref(), &table.name);
-        let cols: Vec<String> = table
-            .columns
+        let is_key = |c: &String| keys.iter().any(|k| k.eq_ignore_ascii_case(c));
+        let q: Vec<String> = columns.iter().map(|c| d.quote_identifier(c)).collect();
+        let non_key: Vec<&String> = columns
             .iter()
-            .map(|c| d.quote_identifier(&c.name))
-            .collect();
-        let non_key: Vec<&String> = table
-            .columns
-            .iter()
-            .zip(&cols)
-            .filter(|(c, _)| !key.contains(&c.name.as_str()))
+            .zip(&q)
+            .filter(|(c, _)| !is_key(c))
             .map(|(_, q)| q)
             .collect();
-        let key_q: Vec<String> = key.iter().map(|k| d.quote_identifier(k)).collect();
-        let col_list = cols.join(", ");
+        let key_q: Vec<String> = keys.iter().map(|k| d.quote_identifier(k)).collect();
+        let col_list = q.join(", ");
         let val_list = values.join(", ");
-        Some(match self.0 {
+        let overriding = overriding.map(|o| format!(" {o}")).unwrap_or_default();
+        Some(match engine {
             Engine::PostgreSql | Engine::Sqlite | Engine::DuckDb => {
                 let action = if non_key.is_empty() {
                     "DO NOTHING".to_string()
@@ -2668,7 +2687,7 @@ impl ObjectAdmin for EngineAdmin {
                     )
                 };
                 format!(
-                    "INSERT INTO {t} ({col_list}) VALUES ({val_list}) ON CONFLICT ({}) {action}",
+                    "INSERT INTO {table} ({col_list}){overriding} VALUES ({val_list}) ON CONFLICT ({}) {action}",
                     key_q.join(", ")
                 )
             }
@@ -2683,16 +2702,17 @@ impl ObjectAdmin for EngineAdmin {
                         .join(", ")
                 };
                 format!(
-                    "INSERT INTO {t} ({col_list}) VALUES ({val_list}) ON DUPLICATE KEY UPDATE {set}"
+                    "INSERT INTO {table} ({col_list}) VALUES ({val_list}) ON DUPLICATE KEY UPDATE {set}"
                 )
             }
             Engine::SqlServer | Engine::Oracle | Engine::Generic => {
-                let source = if self.0 == Engine::Oracle {
+                let oracle = engine == Engine::Oracle;
+                let source = if oracle {
                     format!(
                         "SELECT {} FROM dual",
                         values
                             .iter()
-                            .zip(&cols)
+                            .zip(&q)
                             .map(|(v, c)| format!("{v} AS {c}"))
                             .collect::<Vec<_>>()
                             .join(", ")
@@ -2700,7 +2720,7 @@ impl ObjectAdmin for EngineAdmin {
                 } else {
                     format!("VALUES ({val_list})")
                 };
-                let alias = if self.0 == Engine::Oracle {
+                let alias = if oracle {
                     "s".to_string()
                 } else {
                     format!("s ({col_list})")
@@ -2722,11 +2742,11 @@ impl ObjectAdmin for EngineAdmin {
                             .join(", ")
                     )
                 };
-                let as_kw = if self.0 == Engine::Oracle { "" } else { "AS " };
-                let end = if self.0 == Engine::SqlServer { ";" } else { "" };
+                let as_kw = if oracle { "" } else { "AS " };
+                let end = if engine == Engine::SqlServer { ";" } else { "" };
                 format!(
-                    "MERGE INTO {t} {as_kw}t\nUSING ({source}) {as_kw}{alias}\nON {on}{update}\nWHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({}){end}",
-                    cols.iter()
+                    "MERGE INTO {table} {as_kw}t\nUSING ({source}) {as_kw}{alias}\nON ({on}){update}\nWHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({}){end}",
+                    q.iter()
                         .map(|c| format!("s.{c}"))
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -2936,7 +2956,32 @@ pub fn data_script(
             format!("UPDATE {t}\n   SET {set}\n WHERE {where_clause}")
         }
         DataScript::Delete => format!("DELETE FROM {t}\nWHERE {where_clause}"),
-        DataScript::Merge => return admin.upsert(dialect, table, &placeholders),
+        DataScript::Merge => {
+            // A computed column takes no value; the key is the primary key.
+            let written: Vec<usize> = (0..table.columns.len())
+                .filter(|i| table.columns[*i].computed_expression.is_none())
+                .collect();
+            let columns: Vec<String> = written
+                .iter()
+                .map(|i| table.columns[*i].name.clone())
+                .collect();
+            let values: Vec<String> = written.iter().map(|i| placeholders[*i].clone()).collect();
+            let keys: Vec<String> = table
+                .primary_key_columns()
+                .iter()
+                .map(|c| c.name.clone())
+                .collect();
+            return admin.upsert(
+                dialect,
+                &Upsert {
+                    table: &t,
+                    columns: &columns,
+                    keys: &keys,
+                    values: &values,
+                    overriding: None,
+                },
+            );
+        }
     })
 }
 

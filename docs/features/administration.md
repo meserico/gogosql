@@ -66,16 +66,17 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   database > Server > Server variables, and Set server variable….
 - **How:** the Variables tab lists the variables (Filter variables narrows them); select one, type
   the New value and Set value: the statement (`SET`, `SET GLOBAL`, `ALTER SYSTEM SET`, `PRAGMA`,
-  `sp_configure`…) is shown before it runs, with the acknowledgement a Production connection
-  needs. Set server variable… takes `name = value` the same way.
+  `sp_configure`…) is shown before it runs, with the acknowledgement the connection's safety
+  rules ask for (Production by default). Set server variable… takes `name = value` the same way.
 - **Engines:** setting a variable on PostgreSQL, MySQL, SQL Server, Oracle, SQLite and DuckDB;
-  elsewhere Set value is disabled with the reason.
+  elsewhere Set value is disabled with the reason. Once the statement has run, the Variables
+  tab reads the variables again, so the new value shows.
 
 ## Backup and restore
 
 - **Where:** context menu on a schema or database > Backup and restore > Backup, Restore.
-- **How:** choose the file, then Schema only, Data only, Compressed / custom format, and Drop
-  objects before creating them (restore: Drop existing objects first). "What will run" shows the
+- **How:** choose the file, then Schema only or Data only (ticking one unticks the other),
+  Compressed / custom format, and Drop objects before creating them (restore: Drop existing objects first). "What will run" shows the
   command with the password masked; the tool's output streams into the log as it arrives, one
   line per newline or carriage return (a redrawn progress bar gives one line each time), each
   line cut at 4 KB. When the tool cannot be watched any more the run fails and the tool is
@@ -153,7 +154,13 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   table ("These servers returned other columns; their rows are fitted to the first server's
   columns: …") and each of its rows is padded or cut to the header's width.
 - **Notes:** read-only connections refuse statements that change data, with the coded refusal
-  `GGS-RO-0001` in that server's error row. Server names follow privacy mode.
+  `GGS-RO-0001` in that server's error row. Every connection's own safety rules judge the
+  statement (by its own dialect): one whose rules refuse it gets the reason as its error row and
+  is not run; where the rules ask first (writes on Production, an UPDATE or DELETE without
+  WHERE), Run shows "Run it on …: their safety rules ask for confirmation", to tick before Run
+  runs it. The statement timeout of the preferences applies on every server. Copy writes tab-
+  separated text by the results grid's rule (tabs and line breaks inside a cell become spaces).
+  Server names follow privacy mode.
 
 ## Native terminal
 
@@ -190,6 +197,12 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
   when the clocks go forward runs one hour later. Tasks run only while GoGoSql is open; a run missed while it was closed happens at the
   next launch, marked as missed. Runs use their own connection, never the one you are working in.
+  A SQL script goes through the connection's safety rules when it starts: a rule that blocks
+  what it does refuses the run (`GGS-SCHED-0005`), and a connection whose rules ask for
+  confirmation first (Production by default) refuses a script that writes, since nobody is
+  there to confirm (`GGS-SCHED-0006`); a script file counts as changing structure and data.
+  The Task Center wakes only for a task due (or while one runs), never on a fixed timer, and New
+  scheduled task is offered once the saved exports have been read.
 
 ## Server properties
 
@@ -211,8 +224,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   has more than one), Name, Enabled, Schedule (No schedule, Every N minutes/hours/days, a
   Scheduler expression, or Keep the current schedule when editing; No schedule on an existing
   job removes its schedule), Description, and the SQL to
-  run; the statements are previewed as they are typed and Review and apply… shows them again,
-  with the acknowledgement a Production connection needs. The job context menu also has
+  run; the statements are previewed as they are typed (built again only when a field changes) and
+  Review and apply… shows them again, with the acknowledgement the connection's safety rules ask
+  for. A job with no name or no SQL is refused before anything runs ("Type a name for the job.",
+  "Type the SQL the job runs."). The job context menu also has
   Enable/Disable, Run now and Delete job (each previewed first). A change is all or nothing:
   SQL Server Agent's statements run in one transaction rolled back when one fails (a step
   database that does not exist leaves no half-made job), and pgAgent and pg_cron changes run in

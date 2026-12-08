@@ -98,7 +98,7 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
             crate::i18n::t("Docs_Type").to_string(),
             crate::i18n::t("Docs_Null").to_string(),
             crate::i18n::t("Docs_Default").to_string(),
-            crate::i18n::t("Docs_Comment").to_string().to_string(),
+            crate::i18n::t("Docs_Comment").to_string(),
         ]));
         for (i, c) in t.columns.iter().enumerate() {
             h.push_str(&format!(
@@ -162,8 +162,12 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
 }
 
 /// The page's file name: the title made safe, and the time.
-fn file_name(title: &str) -> String {
-    let safe: String = title
+/// How many pages of one title are kept: older ones are removed when a new one is written.
+const KEPT_PAGES: usize = 5;
+
+/// The file-name stem of a title's pages.
+fn stem(title: &str) -> String {
+    title
         .chars()
         .map(|c| {
             if c.is_alphanumeric() || c == '-' {
@@ -172,11 +176,42 @@ fn file_name(title: &str) -> String {
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
+
+fn file_name(title: &str) -> String {
     format!(
-        "{safe}-{}.html",
+        "{}-{}.html",
+        stem(title),
         chrono::Local::now().format("%Y%m%d-%H%M%S")
     )
+}
+
+/// Removes the pages of `title` in `dir` beyond the [`KEPT_PAGES`] newest (their names sort
+/// by time), so generating the documentation again and again does not pile files up.
+fn prune(dir: &std::path::Path, title: &str) {
+    let prefix = format!("{}-", stem(title));
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut pages: Vec<std::path::PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.strip_prefix(&prefix).is_some_and(|rest| {
+                    rest.ends_with(".html")
+                        && rest[..rest.len() - 5]
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || b == b'-')
+                })
+            })
+        })
+        .collect();
+    pages.sort();
+    let extra = pages.len().saturating_sub(KEPT_PAGES);
+    for old in pages.into_iter().take(extra) {
+        let _ = std::fs::remove_file(old);
+    }
 }
 
 /// Reads the tables below `node`, writes the page and opens it.
@@ -191,9 +226,10 @@ pub fn generate_command(session: &Arc<Session>, node: &MetadataNode) -> AppComma
     LoadThen::new(
         session,
         t("Admin_HtmlDocs"),
-        move || {
+        move |cancel| {
             let mut defs = Vec::new();
-            for table in collect_tables(&s, &n)? {
+            for table in collect_tables(&s, &n, cancel)? {
+                cancel.check()?;
                 if let Some(d) = s.table_definition(&table)? {
                     defs.push(d);
                 }
@@ -218,6 +254,7 @@ pub fn generate_command(session: &Arc<Session>, node: &MetadataNode) -> AppComma
                         .and_then(|_| std::fs::write(&path, html))
                     {
                         Ok(()) => {
+                            prune(&dir, &title);
                             super::open_path(&path);
                             crate::state::simple_notification(
                                 NotificationSeverity::Success,
@@ -282,5 +319,23 @@ mod tests {
         let html = render("t", &tables);
         assert!(html.contains(&format!("href=\"#{}\"", anchor(1, &tables[1]))));
         assert_ne!(anchor(3, &tables[3]), anchor(4, &tables[4]));
+    }
+
+    #[test]
+    fn only_the_newest_pages_of_a_title_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..8 {
+            let name = format!("{}-2026010{i}-000000.html", stem("db — s"));
+            std::fs::write(dir.path().join(name), "x").unwrap();
+        }
+        std::fs::write(dir.path().join("other-20260101-000000.html"), "x").unwrap();
+        prune(dir.path(), "db — s");
+        let left = std::fs::read_dir(dir.path()).unwrap().count();
+        assert_eq!(left, KEPT_PAGES + 1);
+        assert!(
+            dir.path()
+                .join(format!("{}-20260107-000000.html", stem("db — s")))
+                .exists()
+        );
     }
 }

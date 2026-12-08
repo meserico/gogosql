@@ -11,11 +11,14 @@
 //! * `GOGOSQL_DEMO_LANG` — the culture (default `en`).
 //!
 //! Use it together with `GOGOSQL_DATA_DIR`, so settings and stores live in a throwaway folder.
+//! The connection and the catalogue reads run as a background task; a run that has not written
+//! its picture after [`DEADLINE_SECONDS`] prints why and exits with a failure code, so the
+//! screenshot script never waits forever.
 
 use super::GoGoSqlApp;
 use crate::commands::{AppCommand, ErScope};
 use crate::documents::query_builder::{QueryBuilderDocument, QueryDesign};
-use gogosql_abstractions::{CancellationToken, ConnectionDescriptor, MetadataNode, ProviderId};
+use gogosql_abstractions::{ConnectionDescriptor, MetadataNode, ProviderId};
 use gogosql_data::Session;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +29,10 @@ pub(super) struct Demo {
     database: Option<String>,
     output: PathBuf,
     started: Option<f64>,
+    /// When the run began, for [`DEADLINE_SECONDS`].
+    began: Option<f64>,
+    /// The connection and the catalogue reads, off the interface thread.
+    preparing: Option<crate::tasks::Pending<Prepared>>,
     session: Option<Arc<Session>>,
     shot: Option<Receiver<Arc<egui::ColorImage>>>,
     done: bool,
@@ -37,6 +44,20 @@ pub(super) struct Demo {
     /// When the last step was played, in seconds from the start.
     last_step: f64,
 }
+
+/// The longest a run may take before it gives up with a failure code.
+const DEADLINE_SECONDS: f64 = 30.0;
+
+/// What the scenario needs from the database, read on a background task: the session, its
+/// tables by lowercase name, and the definitions the query builder scenario draws.
+struct Prepared {
+    session: Arc<Session>,
+    tables: std::collections::HashMap<String, MetadataNode>,
+    definitions: std::collections::HashMap<String, gogosql_abstractions::TableDefinition>,
+}
+
+/// The tables the query builder scenario puts on its canvas.
+const BUILDER_TABLES: [&str; 3] = ["customers", "orders", "order_lines"];
 
 /// The explorer row the scenarios click.
 const DEMO_TABLE: &str = "customers";
@@ -67,6 +88,8 @@ impl Demo {
             database: std::env::var("GOGOSQL_DEMO_DB").ok(),
             output,
             started: None,
+            began: None,
+            preparing: None,
             session: None,
             shot: None,
             done: false,
@@ -76,11 +99,38 @@ impl Demo {
         })
     }
 
-    fn node(session: &Session, name: &str) -> Option<MetadataNode> {
-        crate::documents::canvas::collect_tables(session, None)
-            .ok()?
-            .into_iter()
-            .find(|n| n.name.eq_ignore_ascii_case(name))
+    /// Connects and reads the catalogue on a background task.
+    fn prepare(
+        app: &GoGoSqlApp,
+        descriptor: ConnectionDescriptor,
+        builder: bool,
+    ) -> crate::tasks::Pending<Prepared> {
+        let connections = app.state.connections.clone();
+        let task = gogosql_abstractions::BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(gogosql_abstractions::BackgroundTaskCategory::Metadata);
+        app.state.spawn(task, move |_, cancel| {
+            let session = connections.connect(&descriptor, cancel)?;
+            let tables: std::collections::HashMap<String, MetadataNode> =
+                crate::documents::canvas::collect_tables(&session, None)?
+                    .into_iter()
+                    .map(|n| (n.name.to_lowercase(), n))
+                    .collect();
+            let mut definitions = std::collections::HashMap::new();
+            if builder {
+                for name in BUILDER_TABLES {
+                    if let Some(node) = tables.get(name)
+                        && let Some(d) = session.table_definition(node)?
+                    {
+                        definitions.insert(name.to_string(), d);
+                    }
+                }
+            }
+            Ok(Prepared {
+                session,
+                tables,
+                definitions,
+            })
+        })
     }
 
     fn start(&mut self, app: &mut GoGoSqlApp, ctx: &egui::Context) {
@@ -101,28 +151,28 @@ impl Demo {
             descriptor
                 .parameters
                 .insert("DataSource".into(), path.clone());
-            match app
-                .state
-                .connections
-                .connect(&descriptor, &CancellationToken::new())
-            {
-                Ok(session) => {
-                    app.dispatch(AppCommand::Connected {
-                        session: session.clone(),
-                        open_editor: false,
-                    });
-                    self.session = Some(session);
-                }
-                Err(error) => tracing::warn!("Demo connection failed: {error}"),
+            if self.scenario != "sessions" {
+                self.preparing = Some(Self::prepare(app, descriptor, self.scenario == "builder"));
             }
         }
         if self.scenario == "sessions" {
             super::work::demo_sessions(app);
-            return;
         }
-        let Some(session) = self.session.clone() else {
-            return;
-        };
+    }
+
+    /// Opens what the scenario shows, once its session and tables are read.
+    fn launch(&mut self, app: &mut GoGoSqlApp, prepared: Prepared) {
+        let Prepared {
+            session,
+            tables,
+            definitions,
+        } = prepared;
+        app.dispatch(AppCommand::Connected {
+            session: session.clone(),
+            open_editor: false,
+        });
+        self.session = Some(session.clone());
+        let node = |name: &str| tables.get(&name.to_lowercase()).cloned();
         let command = match self.scenario.as_str() {
             "main" => None,
             "editor" => Some(
@@ -143,7 +193,7 @@ impl Demo {
                 }
                 .into_command(),
             ),
-            "data" => Self::node(&session, DEMO_TABLE).map(|node| AppCommand::OpenDataEditor {
+            "data" => node(DEMO_TABLE).map(|node| AppCommand::OpenDataEditor {
                 session: session.clone(),
                 node,
             }),
@@ -158,19 +208,15 @@ impl Demo {
                 target: None,
             }),
             "history" => Some(AppCommand::ExportHistory),
-            "designer" => {
-                Self::node(&session, "orders").map(|node| AppCommand::OpenTableDesigner {
-                    session: session.clone(),
-                    node,
-                    tab: crate::documents::table_designer::DesignerTab::Structure,
-                })
-            }
-            "view" => {
-                Self::node(&session, "v_customer_totals").map(|node| AppCommand::OpenViewEditor {
-                    session: session.clone(),
-                    node,
-                })
-            }
+            "designer" => node("orders").map(|node| AppCommand::OpenTableDesigner {
+                session: session.clone(),
+                node,
+                tab: crate::documents::table_designer::DesignerTab::Structure,
+            }),
+            "view" => node("v_customer_totals").map(|node| AppCommand::OpenViewEditor {
+                session: session.clone(),
+                node,
+            }),
             "er" => Some(AppCommand::OpenErDiagram {
                 session: session.clone(),
                 scope: ErScope::Schema(None),
@@ -191,10 +237,9 @@ impl Demo {
             "activity" => Some(AppCommand::ActivityMonitor(session.clone())),
             "builder" => {
                 let mut design = QueryDesign::new();
-                for name in ["customers", "orders", "order_lines"] {
-                    if let Some(node) = Self::node(&session, name) {
-                        let definition = session.table_definition(&node).ok().flatten();
-                        design.add_table(node, definition.as_ref());
+                for name in BUILDER_TABLES {
+                    if let Some(node) = node(name) {
+                        design.add_table(node, definitions.get(name));
                     }
                 }
                 design.add_join(("t2", "customer_id"), ("t1", "id"));
@@ -222,6 +267,13 @@ impl Demo {
         if let Some(command) = command {
             app.dispatch(command);
         }
+    }
+
+    /// Gives up: says why, closes the sessions and ends the process with a failure code.
+    fn fail(app: &mut GoGoSqlApp, why: &str) -> ! {
+        eprintln!("demo failed: {why}");
+        app.state.connections.disconnect_all();
+        std::process::exit(1);
     }
 
     /// Hands the scripted input to egui (from the app's raw input hook).
@@ -313,9 +365,32 @@ impl Demo {
             return;
         }
         let now = ctx.input(|i| i.time);
+        let began = *self.began.get_or_insert(now);
+        if now - began > DEADLINE_SECONDS {
+            Self::fail(
+                app,
+                &format!(
+                    "scenario {} did not finish within {DEADLINE_SECONDS} s",
+                    self.scenario
+                ),
+            );
+        }
+        if self.began == Some(now) {
+            self.start(app, ctx);
+            ctx.request_repaint();
+            return;
+        }
+        // The scenario's clock starts once its session is ready.
+        if self.preparing.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            match crate::tasks::take_finished(&mut self.preparing) {
+                None => return,
+                Some(Ok(prepared)) => self.launch(app, prepared),
+                Some(Err(error)) => Self::fail(app, &format!("demo connection failed: {error}")),
+            }
+        }
         let Some(started) = self.started else {
             self.started = Some(now);
-            self.start(app, ctx);
             ctx.request_repaint();
             return;
         };

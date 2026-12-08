@@ -95,9 +95,30 @@ pub struct MappingKey {
     pub columns: Vec<String>,
 }
 
+/// The mapping step's verdict, with the fingerprint of what it was computed from.
+#[derive(Debug, Clone, Default)]
+pub struct MappingCheck {
+    key: u64,
+    /// The target columns written by more than one included mapping.
+    pub duplicates: Vec<String>,
+    /// The step's problems, as localization keys.
+    pub errors: Vec<&'static str>,
+}
+
+/// The localization key of a conflict policy's name.
+fn conflict_key(policy: ImportConflictPolicy) -> &'static str {
+    match policy {
+        ImportConflictPolicy::Insert => "Enum_ImportConflictPolicy_Insert",
+        ImportConflictPolicy::ReplaceAll => "Enum_ImportConflictPolicy_ReplaceAll",
+    }
+}
+
 /// Every choice of the import, and the rules about them.
 #[derive(Debug, Clone, Default)]
 pub struct ImportModel {
+    /// [`Self::mapping_check`]'s last verdict: computed again only when the mapping changed,
+    /// never on an idle frame of the grid.
+    check: std::cell::RefCell<Option<MappingCheck>>,
     pub source_path: String,
     pub format_id: Option<String>,
     pub options: FormatOptions,
@@ -455,9 +476,10 @@ impl ImportModel {
                 &[&table_display(&self.tables[existing])],
             ));
         }
+        // Compared by spelling here, as typed (no disk access on the UI thread); the import
+        // service compares the resolved files again before it opens anything.
         if self.writes_rejected_file()
-            && std::path::Path::new(self.rejected_file.trim())
-                == std::path::Path::new(self.source_path.trim())
+            && same_spelling(self.rejected_file.trim(), self.source_path.trim())
         {
             // Writing the skipped rows over the file being read would destroy it.
             errors.push(t("Validation_RejectedIsSource").to_string());
@@ -548,9 +570,22 @@ impl ImportModel {
     pub fn apply_pending_columns(&mut self) {
         let pending = std::mem::take(&mut self.pending_columns);
         for mapping in &mut self.mappings {
+            // By position; an entry saved without positions by name, exact first.
             let Some(saved) = pending
                 .iter()
-                .find(|c| c.source_column.eq_ignore_ascii_case(&mapping.source_column))
+                .find(|c| c.source_index == Some(mapping.source_index))
+                .or_else(|| {
+                    pending
+                        .iter()
+                        .filter(|c| c.source_index.is_none())
+                        .find(|c| c.source_column == mapping.source_column)
+                })
+                .or_else(|| {
+                    pending
+                        .iter()
+                        .filter(|c| c.source_index.is_none())
+                        .find(|c| c.source_column.eq_ignore_ascii_case(&mapping.source_column))
+                })
             else {
                 continue;
             };
@@ -615,6 +650,7 @@ impl ImportModel {
                 kind: m.inferred,
                 is_nullable: true,
                 type_name: Some(m.type_name.trim().to_string()),
+                source_index: Some(m.source_index),
             })
             .collect()
     }
@@ -636,6 +672,37 @@ impl ImportModel {
             }
         }
         duplicates
+    }
+
+    /// A hash of everything [`Self::mapping_errors`] reads (hashed in place, nothing copied).
+    fn check_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.mapping_failure.is_some().hash(&mut h);
+        self.target_exists.hash(&mut h);
+        self.is_new_table.hash(&mut h);
+        for m in &self.mappings {
+            m.is_included.hash(&mut h);
+            m.chooses_type.hash(&mut h);
+            m.target_column.hash(&mut h);
+            m.type_name.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The duplicates and problems of the mapping, kept until the mapping changes.
+    pub fn mapping_check(&self) -> std::cell::Ref<'_, MappingCheck> {
+        let key = self.check_key();
+        if self.check.borrow().as_ref().is_none_or(|c| c.key != key) {
+            *self.check.borrow_mut() = Some(MappingCheck {
+                key,
+                duplicates: self.duplicate_targets(),
+                errors: self.mapping_errors(),
+            });
+        }
+        std::cell::Ref::map(self.check.borrow(), |c| {
+            c.as_ref().expect("filled just above")
+        })
     }
 
     pub fn mapping_errors(&self) -> Vec<&'static str> {
@@ -685,6 +752,7 @@ impl ImportModel {
                     target_column: m.target_column.trim().to_string(),
                     is_included: m.is_included,
                     type_name: m.chooses_type.then(|| m.type_name.trim().to_string()),
+                    source_index: Some(m.source_index),
                 })
                 .collect(),
             row_count,
@@ -701,10 +769,10 @@ impl ImportModel {
 
     /// The columns line of the summary: "a → b (type), …".
     pub fn columns_summary(&self) -> String {
-        let types: Vec<(String, Option<String>)> = self
+        let types: Vec<(Option<usize>, Option<String>)> = self
             .target_columns()
             .into_iter()
-            .map(|c| (c.name, c.type_name))
+            .map(|c| (c.source_index, c.type_name))
             .collect();
         let pairs: Vec<String> = self
             .included_mappings()
@@ -717,7 +785,7 @@ impl ImportModel {
                 };
                 match types
                     .iter()
-                    .find(|(n, _)| *n == pair.source_column)
+                    .find(|(n, _)| *n == Some(pair.source_index))
                     .and_then(|(_, t)| t.clone())
                     .filter(|t| !t.is_empty())
                 {
@@ -1042,8 +1110,9 @@ impl ImportWizard {
                     vec![t("Validation_StillReadingObjects").to_string()]
                 } else {
                     self.model
-                        .mapping_errors()
-                        .into_iter()
+                        .mapping_check()
+                        .errors
+                        .iter()
                         .map(|k| t(k).to_string())
                         .collect()
                 }
@@ -1051,7 +1120,7 @@ impl ImportWizard {
             STEP_SUMMARY => {
                 let ok = self.step_errors(STEP_FILE).is_empty()
                     && self.step_errors(STEP_TARGET).is_empty()
-                    && self.model.mapping_errors().is_empty();
+                    && self.model.mapping_check().errors.is_empty();
                 if ok {
                     Vec::new()
                 } else {
@@ -1745,7 +1814,7 @@ impl ImportWizard {
                         ui,
                         &mut self.model.conflict_policy,
                         policy,
-                        t(&format!("Enum_ImportConflictPolicy_{policy:?}")),
+                        t(conflict_key(policy)),
                     );
                 }
             });
@@ -1877,7 +1946,7 @@ impl ImportWizard {
             }),
         );
         ui.add_space(6.0);
-        let duplicates = self.model.duplicate_targets();
+        let duplicates = self.model.mapping_check().duplicates.clone();
         // Lent to the grid for the frame and put back: the rows are borrowed mutably meanwhile.
         let choices = std::mem::take(&mut self.model.target_choices);
         let target_exists = self.model.target_exists;
@@ -2010,7 +2079,7 @@ impl ImportWizard {
         });
         self.model.target_choices = choices;
         if self.revealed {
-            for e in self.model.mapping_errors() {
+            for &e in self.model.mapping_check().errors.iter() {
                 if e != "Wizard_Import_Mapping_Duplicate" {
                     widgets::field_error(ui, t(e));
                 }
@@ -2052,11 +2121,7 @@ impl ImportWizard {
         if !m.is_new_table {
             lines.push((
                 t("Wizard_Import_Conflict"),
-                t(&format!(
-                    "Enum_ImportConflictPolicy_{:?}",
-                    m.conflict_policy
-                ))
-                .to_string(),
+                t(conflict_key(m.conflict_policy)).to_string(),
             ));
         }
         lines.push((
@@ -2349,6 +2414,31 @@ impl Overlay for ImportWizard {
     }
 }
 
+/// Whether two paths name the same file once `.` parts are dropped and `..` parts resolved
+/// (case ignored on Windows): `./f.csv` and `f.csv` are one file.
+fn same_spelling(a: &str, b: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    fn normal(path: &str) -> PathBuf {
+        let mut out = PathBuf::new();
+        for part in Path::new(path).components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir if out.file_name().is_some() => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+    let (a, b) = (normal(a), normal(b));
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2387,6 +2477,50 @@ mod tests {
 
     fn key(m: &ImportModel) -> MappingKey {
         m.mapping_key(None)
+    }
+
+    #[test]
+    fn columns_differing_only_by_case_keep_their_own_choices() {
+        let mut m = ImportModel {
+            source_path: "f.csv".into(),
+            schema: Some(schema(&["code", "Code"])),
+            ..Default::default()
+        };
+        m.is_new_table = true;
+        m.new_table_name = "t".into();
+        m.pending_columns = vec![
+            ImportedColumn {
+                source_column: "code".into(),
+                target_column: "a".into(),
+                is_included: true,
+                type_name: Some("INTEGER".into()),
+                source_index: Some(0),
+            },
+            ImportedColumn {
+                source_column: "Code".into(),
+                target_column: "b".into(),
+                is_included: true,
+                type_name: Some("VARCHAR(20)".into()),
+                source_index: Some(1),
+            },
+        ];
+        let k = key(&m);
+        m.build_mappings(k, None, &[], |_| "TEXT".into(), &[]);
+        assert_eq!(m.mappings[1].target_column, "b");
+        assert_eq!(m.mappings[1].type_name, "VARCHAR(20)");
+        let columns = m.target_columns();
+        assert_eq!(columns[1].source_index, Some(1));
+        assert_eq!(columns[1].type_name.as_deref(), Some("VARCHAR(20)"));
+        let summary = m.columns_summary();
+        assert!(summary.contains("Code → b (VARCHAR(20))"), "{summary}");
+        assert!(summary.contains("code → a (INTEGER)"), "{summary}");
+    }
+
+    #[test]
+    fn the_rejected_file_check_ignores_dot_parts() {
+        assert!(same_spelling("./f.csv", "f.csv"));
+        assert!(same_spelling("dir/../f.csv", "f.csv"));
+        assert!(!same_spelling("g.csv", "f.csv"));
     }
 
     #[test]
@@ -2558,6 +2692,7 @@ mod tests {
             target_column: "n".into(),
             is_included: false,
             type_name: Some("VARCHAR(10)".into()),
+            source_index: None,
         }];
         let k = key(&m);
         m.build_mappings(k, None, &[], |_| "TEXT".into(), &[]);

@@ -840,3 +840,47 @@ fn transfer_zoned_value_before_1970_uses_the_session_zone() {
         "{literal}"
     );
 }
+
+/// The dialect follows the session's variables statement by statement, a change made inside a
+/// stored procedure included (session-state tracking): `time_zone` set in a procedure changes
+/// how a zoned value is converted, `sql_mode` with NO_BACKSLASH_ESCAPES set in a batch how a
+/// backslash is written. (A procedure's own `sql_mode` is put back when it returns, so only
+/// its `time_zone` outlives it.)
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn connect_dialect_follows_session_variables_set_in_a_procedure() {
+    let s = session();
+    let tracked = rows(&s, "SELECT @@SESSION.session_track_system_variables");
+    assert!(
+        tracked[0][0]
+            .as_deref()
+            .is_some_and(|t| t.contains("time_zone")),
+        "{tracked:?}"
+    );
+    try_raw(&s, "DROP PROCEDURE IF EXISTS it.c15_zone");
+    exec_raw(
+        &s,
+        "CREATE PROCEDURE it.c15_zone() BEGIN SET SESSION time_zone = '+09:00'; END",
+    );
+    // The text shows no SET: only the server's report can tell.
+    execute(&s, "CALL it.c15_zone()");
+    let at = chrono::DateTime::parse_from_rfc3339("1969-07-20T20:17:00+00:00").unwrap();
+    let literal = s
+        .dialect()
+        .format_literal(&gogosql_abstractions::Value::DateTimeTz(at));
+    assert!(
+        literal.starts_with("CAST('1969-07-21 05:17:00'"),
+        "{literal}"
+    );
+    // A SET in a batch is followed before the next statement.
+    let text = gogosql_abstractions::Value::Text("a\\b".into());
+    assert_eq!(s.dialect().format_literal(&text), "'a\\\\b'");
+    execute(
+        &s,
+        "SET SESSION sql_mode = CONCAT(@@SESSION.sql_mode, ',NO_BACKSLASH_ESCAPES'); SELECT 1",
+    );
+    assert_eq!(s.dialect().format_literal(&text), "'a\\b'");
+    exec_raw(&s, "SET SESSION sql_mode = DEFAULT");
+    exec_raw(&s, "SET SESSION time_zone = '+00:00'");
+    try_raw(&s, "DROP PROCEDURE IF EXISTS it.c15_zone");
+}

@@ -35,7 +35,8 @@ Read more of a result than the row limit allowed.
   all read the next rows from it: the statement does not run again and the rows already shown,
   and their edits, stay (rows added in the grid keep their place and their values, after the
   rows read). When the result could not stay open, Load more / Load all run the statement again
-  with a higher limit; that replaces the rows, so the buttons are disabled while edits are
+  with a higher limit (Load all reads at most 1,000,000 rows, the most a grid holds, and says so:
+  "The grid holds at most 1000000 rows. Export writes the whole result."); that replaces the rows, so the buttons are disabled while edits are
   pending ("apply or revert the pending changes first"). When an open result was closed meanwhile
   (another statement ran), the statement runs again and pending edits are carried to the new rows
   by their key; any that cannot be matched are reported. While changes are being applied both
@@ -321,6 +322,9 @@ A table's rows a page at a time.
 - **Where:** Object Explorer > table context menu.
 - **How:** WHERE condition and ORDER BY typed in the bar; First, Previous, Next and Last page;
   "Open in a SQL editor" turns the current query into a script.
-- **Notes:** apply or discard pending changes before loading other rows.
+- **Notes:** apply or discard pending changes before loading other rows. While changes are
+  being written, the page buttons, Refresh, Apply and "Use the grid's filter" are disabled
+  ("Waiting for the changes being written"), so edits being written are never kept for the page
+  and written a second time.
 
 ![The data editor](../screenshots/10-data-editor.png)

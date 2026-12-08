@@ -872,32 +872,35 @@ impl LayoutStrategy for Tabs {
                             state.send(AppCommand::Disconnect(s.id()));
                         }
                     }
-                    ui.menu_button(icons::PLUS, |ui| {
-                        for entry in (0..cache.len())
-                            .map(|i| cache.entry(i, &saved, sessions))
-                            .filter(|e| e.session.is_none())
-                        {
-                            let name = crate::workspace::connection_name(entry.descriptor);
-                            if ui.button(format!("{}  {name}", icons::CONNECT)).clicked() {
-                                connect(tool, state, entry.descriptor);
+                    let menu = ui
+                        .menu_button(icons::PLUS, |ui| {
+                            for entry in (0..cache.len())
+                                .map(|i| cache.entry(i, &saved, sessions))
+                                .filter(|e| e.session.is_none())
+                            {
+                                let name = crate::workspace::connection_name(entry.descriptor);
+                                if ui.button(format!("{}  {name}", icons::CONNECT)).clicked() {
+                                    connect(tool, state, entry.descriptor);
+                                    ui.close();
+                                }
+                            }
+                            ui.separator();
+                            if ui
+                                .button(format!(
+                                    "{}  {}",
+                                    icons::DATABASE_ADD,
+                                    t("Menu_Database_NewConnection")
+                                ))
+                                .clicked()
+                            {
+                                state.send(AppCommand::NewConnection);
                                 ui.close();
                             }
-                        }
-                        ui.separator();
-                        if ui
-                            .button(format!(
-                                "{}  {}",
-                                icons::DATABASE_ADD,
-                                t("Menu_Database_NewConnection")
-                            ))
-                            .clicked()
-                        {
-                            state.send(AppCommand::NewConnection);
-                            ui.close();
-                        }
-                    })
-                    .response
-                    .on_hover_text(t("Explorer_OpenConnection"));
+                        })
+                        .response;
+                    // An icon-only button: the glyph is not a name.
+                    widgets::accessible_name(&menu, || t("Explorer_OpenConnection").to_string());
+                    menu.on_hover_text(t("Explorer_OpenConnection"));
                 });
             });
         put_entries(tool, cache);
@@ -1125,6 +1128,7 @@ impl LayoutStrategy for Columns {
         let mut clicked: Option<(usize, MetadataNode)> = None;
         let mut connect_to: Option<ConnectionDescriptor> = None;
         let mut select_session: Option<uuid::Uuid> = None;
+        let mut retry: Option<String> = None;
         let tree = current.as_ref().map(|s| {
             let tree = trees.entry(s.id()).or_default();
             ExplorerTool::poll(tree);
@@ -1236,7 +1240,29 @@ impl LayoutStrategy for Columns {
                             tree.children.get(parent)
                         };
                         if nodes.is_none() && !tree.loading.contains_key(parent) {
-                            // A leaf was selected: no further column.
+                            // A level that failed to read shows why, with Retry (as the tree
+                            // does); otherwise a leaf was selected: no further column.
+                            if let Some(error) = tree.errors.get(parent) {
+                                column(
+                                    ui,
+                                    ("explorer_col", level),
+                                    0,
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{}  {error}", icons::ERROR))
+                                                    .size(12.0)
+                                                    .color(p.danger),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if ui.small_button(t("Common_Retry")).clicked() {
+                                            retry = Some(parent.to_string());
+                                        }
+                                    },
+                                    |_, _| {},
+                                );
+                            }
                             break;
                         }
                         let chosen = columns.get(level).map(|n| n.id.as_str());
@@ -1310,6 +1336,12 @@ impl LayoutStrategy for Columns {
         put_entries(tool, cache);
         if let Some(id) = select_session {
             state.explorer_session = Some(id);
+        }
+        // Retry: forgetting the error makes the next frame read the level again.
+        if let (Some(id), Some(s)) = (retry, &current)
+            && let Some(tree) = tool.trees.get_mut(&s.id())
+        {
+            tree.errors.remove(&id);
         }
         if let Some(d) = connect_to {
             connect(tool, state, &d);

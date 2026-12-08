@@ -310,7 +310,7 @@ fn give(caller: &mut Caller<'_, HostState>, bytes: &[u8]) -> Result<i64, Error> 
     let mem = memory(caller)?;
     let start = ptr as u32 as usize;
     mem.data_mut(&mut *caller)
-        .get_mut(start..start + bytes.len())
+        .get_mut(start..start.saturating_add(bytes.len()))
         .ok_or_else(|| Error::new("gogosql_alloc returned memory out of bounds"))?
         .copy_from_slice(bytes);
     Ok(((ptr as u32 as i64) << 32) | len as i64)
@@ -341,15 +341,17 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
         "log",
         |caller: Caller<'_, HostState>, ptr: i32, len: i32| -> Result<(), Error> {
             check(&caller, None)?;
+            // Past the cap the line is dropped unread: no copy of guest memory for nothing.
+            if caller.data().effects.log.len() >= 1000 {
+                return Ok(());
+            }
             let text = read_text(&caller, ptr, len)?;
             let mut caller = caller;
-            if caller.data().effects.log.len() < 1000 {
-                caller
-                    .data_mut()
-                    .effects
-                    .log
-                    .push(text.chars().take(4000).collect());
-            }
+            caller
+                .data_mut()
+                .effects
+                .log
+                .push(text.chars().take(4000).collect());
             Ok(())
         },
     )?;
@@ -358,15 +360,16 @@ fn linker(engine: &Engine) -> Result<Linker<HostState>, Error> {
         "notify",
         |caller: Caller<'_, HostState>, ptr: i32, len: i32| -> Result<(), Error> {
             check(&caller, None)?;
+            if caller.data().effects.notifications.len() >= 10 {
+                return Ok(());
+            }
             let text = read_text(&caller, ptr, len)?;
             let mut caller = caller;
-            if caller.data().effects.notifications.len() < 10 {
-                caller
-                    .data_mut()
-                    .effects
-                    .notifications
-                    .push(text.chars().take(1000).collect());
-            }
+            caller
+                .data_mut()
+                .effects
+                .notifications
+                .push(text.chars().take(1000).collect());
             Ok(())
         },
     )?;
@@ -519,7 +522,7 @@ fn hand_over(
         .ok_or("the plugin exports no memory")?;
     let start = ptr as u32 as usize;
     mem.data_mut(&mut *store)
-        .get_mut(start..start + bytes.len())
+        .get_mut(start..start.saturating_add(bytes.len()))
         .ok_or("gogosql_alloc returned memory out of bounds")?
         .copy_from_slice(bytes);
     Ok((ptr, len))
@@ -916,7 +919,9 @@ pub fn export_grid<W: std::io::Write>(
             cancel.clone(),
         )?;
         for batch in rows.chunks(EXPORT_BATCH) {
-            out.put(&stream.rows(&serde_json::Value::from(batch.to_vec()).to_string())?)?;
+            // Serialized straight from the borrowed rows: no copy of the batch.
+            let json = serde_json::to_string(batch).map_err(|e| e.to_string())?;
+            out.put(&stream.rows(&json)?)?;
         }
         if rows.is_empty() {
             out.put(&stream.rows("[]")?)?;

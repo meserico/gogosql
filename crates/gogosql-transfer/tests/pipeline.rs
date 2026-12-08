@@ -310,6 +310,7 @@ fn explicit_target_columns_override_the_inference() {
         kind: InferredColumnType::Text,
         is_nullable: true,
         type_name: None,
+        source_index: Some(0),
     }];
     import(&db, &request).unwrap();
     assert!(
@@ -317,6 +318,42 @@ fn explicit_target_columns_override_the_inference() {
             .unwrap()
             .contains("\"id\" TEXT")
     );
+}
+
+#[test]
+fn columns_whose_names_differ_by_case_keep_their_own_types() {
+    let db = setup();
+    let path = Temp::file(".csv");
+    std::fs::write(&path.0, "code,Code\n1,abc\n").unwrap();
+    let mut request = ImportRequest::new(&path.0, csv(), "\"cased\"");
+    request.create_target_if_missing = true;
+    let column = |name: &str, type_name: &str, index: usize| InferredColumn {
+        name: name.into(),
+        kind: InferredColumnType::Text,
+        is_nullable: true,
+        type_name: Some(type_name.into()),
+        source_index: Some(index),
+    };
+    request.target_columns = vec![
+        column("code", "INTEGER", 0),
+        column("Code", "VARCHAR(20)", 1),
+    ];
+    request.mappings = vec![
+        gogosql_abstractions::ColumnMapping {
+            source_column: "code".into(),
+            target_column: "code_a".into(),
+            source_index: 0,
+        },
+        gogosql_abstractions::ColumnMapping {
+            source_column: "Code".into(),
+            target_column: "code_b".into(),
+            source_index: 1,
+        },
+    ];
+    import(&db, &request).unwrap();
+    let sql = scalar(&db, "SELECT sql FROM sqlite_master WHERE name = 'cased'").unwrap();
+    assert!(sql.contains("\"code_a\" INTEGER"), "{sql}");
+    assert!(sql.contains("\"code_b\" VARCHAR(20)"), "{sql}");
 }
 
 #[test]
@@ -826,4 +863,27 @@ fn a_structure_script_drops_what_depends_on_others_first() {
     let drop_table = script.find("DROP TABLE").unwrap();
     let create_table = script.find("CREATE TABLE").unwrap();
     assert!(drop_view < drop_table && drop_table < create_table);
+}
+
+#[test]
+fn an_import_leaves_out_the_columns_the_engine_computes() {
+    let db = setup();
+    let path = Temp::file(".csv");
+    // Exported from the same table: the generated column is in the file too.
+    std::fs::write(&path.0, "a,b,total\n2,3,5\n").unwrap();
+    db.execute(
+        "CREATE TABLE sums (a INTEGER, b INTEGER, total INTEGER GENERATED ALWAYS AS (a + b));",
+    );
+    assert_eq!(
+        import(&db, &ImportRequest::new(&path.0, csv(), "\"sums\""))
+            .unwrap()
+            .inserted_rows,
+        1
+    );
+    assert_eq!(scalar(&db, "SELECT total FROM sums").as_deref(), Some("5"));
+    let schema = service()
+        .read_target_schema(&db, "\"sums\"", &c())
+        .unwrap()
+        .unwrap();
+    assert_eq!(schema.names(), vec!["a", "b"]);
 }

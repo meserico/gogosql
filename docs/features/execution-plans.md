@@ -88,6 +88,8 @@ SQL Server's Query Store in its own tab.
   - Metric: Duration, CPU, Logical reads or Executions.
   - Pick a query to see "Plans of query N" with their runtime statistics; "Show plan" opens it in
     the plan views.
+    Picking another query (or plan) cancels the reads started for the previous one, so its
+    plans never show under the new query.
   - "Force plan" / "Unforce plan" after confirmation.
 - **Engines:** SQL Server with Query Store enabled.
 - **Notes:** a confirmed force or unforce runs only on the connection it was asked on: when the

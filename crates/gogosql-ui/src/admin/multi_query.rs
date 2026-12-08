@@ -98,8 +98,65 @@ fn first_rows(results: Vec<gogosql_data::DriverResult>) -> FirstRows {
         .unwrap_or_default()
 }
 
+/// What each connection's safety rules say about the statement ([`safety::gate`], the one gate
+/// of every operation), worked out when Run is pressed.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Verdicts {
+    /// The statement and the connections it was judged for.
+    key: u64,
+    /// Connections whose rules refuse it: their name and the reason.
+    refused: Vec<(uuid::Uuid, String, String)>,
+    /// Connections whose rules ask first (writes on Production, an UPDATE or DELETE without
+    /// WHERE): their names.
+    confirm: Vec<String>,
+}
+
+/// The key of a run: the text and the connections ticked.
+fn run_key(sql: &str, chosen: &[Arc<Session>]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    sql.hash(&mut h);
+    for s in chosen {
+        s.id().hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Judges `sql` on every chosen connection by its own dialect and rules: what the statements do
+/// (several of them are a script), whether a rule refuses it, and whether it must be confirmed.
+fn judge(state: &AppState, sql: &str, chosen: &[Arc<Session>]) -> Verdicts {
+    use crate::workspace::safety::{self, Operation};
+    let mut v = Verdicts {
+        key: run_key(sql, chosen),
+        ..Verdicts::default()
+    };
+    for s in chosen {
+        let dialect = s.dialect();
+        let statements = dialect.split(sql);
+        let mut op = Operation::of_kinds(statements.iter().map(|st| st.kind));
+        op.scripts = statements.len() > 1;
+        let gate = safety::gate(state, s.descriptor(), op);
+        let name = crate::workspace::connection_name(s.descriptor());
+        if let Some(reason) = gate.refusal_text(s.descriptor()) {
+            v.refused.push((s.id(), name, reason));
+            continue;
+        }
+        let unbounded = state.settings.ext.warn_unbounded_writes
+            && statements
+                .iter()
+                .any(|st| safety::is_unbounded_write(&st.text, dialect.splitter_options()));
+        if gate.confirm || unbounded {
+            v.confirm.push(name);
+        }
+    }
+    v
+}
+
 pub struct MultiQuery {
     chosen: BTreeSet<uuid::Uuid>,
+    /// The verdicts of the last Run pressed, and whether its confirmation was ticked.
+    verdicts: Option<Verdicts>,
+    acknowledged: bool,
     sql: String,
     running: Option<Pending<Merged>>,
     merged: Option<Merged>,
@@ -112,10 +169,18 @@ impl MultiQuery {
         Self {
             chosen: initial.iter().map(|s| s.id()).collect(),
             sql: "SELECT 1".into(),
+            verdicts: None,
+            acknowledged: false,
             running: None,
             merged: None,
             waiting: Vec::new(),
         }
+    }
+
+    /// The statement to run, in place of the default `SELECT 1`.
+    pub fn with_sql(mut self, sql: impl Into<String>) -> Self {
+        self.sql = sql.into();
+        self
     }
 
     /// The query on the saved connections of a folder: the open ones are ticked, the others are
@@ -236,57 +301,16 @@ impl Overlay for MultiQuery {
                 )
                 .clicked()
             {
-                let sql = self.sql.clone();
-                let descriptor = BackgroundTaskDescriptor::new("Admin_MultiQuery")
-                    .category(BackgroundTaskCategory::Query);
-                self.running = Some(state.spawn(descriptor, move |_, cancel| {
-                    let handles: Vec<_> = chosen
-                        .into_iter()
-                        .map(|s| {
-                            let sql = sql.clone();
-                            // Every server's command is interrupted by Cancel, Close, Escape
-                            // or the dialog closing (`Overlay::cancel`).
-                            let cancel = cancel.clone();
-                            std::thread::spawn(move || {
-                                let name = crate::workspace::connection_name(s.descriptor());
-                                // A read-only connection still runs a SELECT; anything else is
-                                // refused there by the classifier rather than run blind.
-                                let dialect = s.dialect();
-                                let statements = dialect.split(&sql);
-                                if s.descriptor().is_read_only
-                                    && let Some(st) = statements.iter().find(|st| {
-                                        st.kind != gogosql_abstractions::StatementKind::Query
-                                    })
-                                {
-                                    let refusal = gogosql_abstractions::GgsError::detailed(
-                                        gogosql_data::session::read_only_refusal(st),
-                                    );
-                                    return (
-                                        name,
-                                        Err(crate::results::file_io::error_text(&refusal)),
-                                    );
-                                }
-                                let options = gogosql_data::CommandOptions {
-                                    max_rows: MAX_ROWS_PER_SERVER,
-                                    ..Default::default()
-                                };
-                                (
-                                    name,
-                                    s.with_connection_cancellable(&cancel, |c| {
-                                        c.run(&sql, &[], &options, &cancel).map(|(r, _)| r)
-                                    })
-                                    .map(first_rows)
-                                    .map_err(|e| crate::results::file_io::error_text(&e)),
-                                )
-                            })
-                        })
-                        .collect();
-                    let m = merge(handles.into_iter().filter_map(|h| h.join().ok()));
-                    if cancel.is_cancelled() {
-                        return Err(gogosql_abstractions::GgsError::Cancelled);
-                    }
-                    Ok(m)
-                }));
+                let verdicts = judge(state, &self.sql, &chosen);
+                // A confirmation is given for one statement on one set of connections.
+                if self.verdicts.as_ref().is_none_or(|v| v.key != verdicts.key) {
+                    self.acknowledged = false;
+                }
+                let ask = !verdicts.confirm.is_empty() && !self.acknowledged;
+                self.verdicts = Some(verdicts.clone());
+                if !ask {
+                    self.start(state, chosen, verdicts);
+                }
             }
             if let Some(running) = &self.running {
                 ui.spinner();
@@ -299,14 +323,18 @@ impl Overlay for MultiQuery {
                     .button(format!("{}  {}", icons::COPY, t("Menu_Edit_Copy")))
                     .clicked()
             {
-                let mut text = m.columns.join("\t");
-                for r in &m.rows {
-                    text.push('\n');
-                    text.push_str(&r.join("\t"));
-                }
-                ui.ctx().copy_text(text);
+                ui.ctx().copy_text(tsv(m));
             }
         });
+        if let Some(v) = &self.verdicts
+            && !v.confirm.is_empty()
+            && self.running.is_none()
+        {
+            ui.checkbox(
+                &mut self.acknowledged,
+                tf("Admin_MultiConfirm", &[&v.confirm.join(", ")]),
+            );
+        }
         if let Some(m) = &self.merged {
             for (server, e) in &m.errors {
                 ui.label(RichText::new(format!("{server}: {e}")).color(p.danger));
@@ -345,6 +373,91 @@ impl Overlay for MultiQuery {
         );
         result
     }
+}
+
+impl MultiQuery {
+    /// Runs the statement on every chosen connection its rules let it run on (each on its own
+    /// thread, with the statement timeout of the preferences); a refused one contributes an
+    /// error row with the reason.
+    fn start(&mut self, state: &AppState, chosen: Vec<Arc<Session>>, verdicts: Verdicts) {
+        let sql = self.sql.clone();
+        let timeout = crate::workspace::safety::timeout_seconds(state);
+        let descriptor = BackgroundTaskDescriptor::new("Admin_MultiQuery")
+            .category(BackgroundTaskCategory::Query);
+        self.running = Some(state.spawn(descriptor, move |_, cancel| {
+            let refused: Vec<ServerOutcome> = verdicts
+                .refused
+                .iter()
+                .map(|(_, name, reason)| (name.clone(), Err(reason.clone())))
+                .collect();
+            let handles: Vec<_> = chosen
+                .into_iter()
+                .filter(|s| !verdicts.refused.iter().any(|(id, ..)| *id == s.id()))
+                .map(|s| {
+                    let sql = sql.clone();
+                    // Every server's command is interrupted by Cancel, Close, Escape or the
+                    // dialog closing (`Overlay::cancel`).
+                    let cancel = cancel.clone();
+                    std::thread::spawn(move || {
+                        let name = crate::workspace::connection_name(s.descriptor());
+                        // A read-only connection still runs a SELECT; anything else is refused
+                        // there by the classifier rather than run blind.
+                        let dialect = s.dialect();
+                        let statements = dialect.split(&sql);
+                        if s.descriptor().is_read_only
+                            && let Some(st) = statements
+                                .iter()
+                                .find(|st| st.kind != gogosql_abstractions::StatementKind::Query)
+                        {
+                            let refusal = gogosql_abstractions::GgsError::detailed(
+                                gogosql_data::session::read_only_refusal(st),
+                            );
+                            return (name, Err(crate::results::file_io::error_text(&refusal)));
+                        }
+                        let options = gogosql_data::CommandOptions {
+                            max_rows: MAX_ROWS_PER_SERVER,
+                            timeout_seconds: timeout,
+                            ..Default::default()
+                        };
+                        (
+                            name,
+                            s.with_connection_cancellable(&cancel, |c| {
+                                c.run(&sql, &[], &options, &cancel).map(|(r, _)| r)
+                            })
+                            .map(first_rows)
+                            .map_err(|e| crate::results::file_io::error_text(&e)),
+                        )
+                    })
+                })
+                .collect();
+            let m = merge(
+                refused
+                    .into_iter()
+                    .chain(handles.into_iter().filter_map(|h| h.join().ok())),
+            );
+            if cancel.is_cancelled() {
+                return Err(gogosql_abstractions::GgsError::Cancelled);
+            }
+            Ok(m)
+        }));
+        self.acknowledged = false;
+    }
+}
+
+/// The merged table as tab-separated text, by the results grid's rule
+/// ([`crate::results::copy::tsv_field`]): a cell's tabs and line breaks never split it.
+fn tsv(m: &Merged) -> String {
+    let line = |row: &Vec<String>| {
+        row.iter()
+            .map(|v| crate::results::copy::tsv_field(v))
+            .collect::<Vec<_>>()
+            .join("\t")
+    };
+    std::iter::once(&m.columns)
+        .chain(&m.rows)
+        .map(line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The merged rows in a table that lays out only the rows in view.
@@ -421,5 +534,15 @@ mod tests {
         assert!(m.rows.iter().all(|r| r.len() == 2));
         assert_eq!(m.mismatched, ["b", "c"]);
         assert_eq!(m.errors.len(), 1);
+    }
+
+    #[test]
+    fn copied_cells_never_split_rows_or_columns() {
+        let m = Merged {
+            columns: vec!["a".into(), "b".into()],
+            rows: vec![vec!["x\ty".into(), "line\nbreak \"q\"".into()]],
+            ..Merged::default()
+        };
+        assert_eq!(tsv(&m), "a\tb\nx y\tline break \"q\"");
     }
 }

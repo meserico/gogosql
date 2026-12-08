@@ -228,18 +228,25 @@ impl ExcelRead {
             return Ok(());
         };
         let width = (bounds.last_column - bounds.first_column) as usize + 1;
-        let names: Vec<String> = (0..width as u32)
-            .map(|i| {
-                let column = bounds.first_column + i;
-                header
-                    .iter()
-                    .find(|(c, _)| *c == column)
-                    .map(|(_, v)| format_value(v))
+        // The header indexed by column, so naming each column is one lookup.
+        let mut by_column: Vec<Option<Value>> = vec![None; width];
+        for (column, value) in header {
+            if let Some(slot) = by_column.get_mut((column - bounds.first_column) as usize) {
+                *slot = Some(value);
+            }
+        }
+        let names: Vec<String> = by_column
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                value
+                    .as_ref()
+                    .map(format_value)
                     .filter(|_| self.has_header)
-                    .unwrap_or_else(|| column_letters(column))
+                    .unwrap_or_else(|| column_letters(bounds.first_column + i as u32))
             })
             .collect();
-        drop(header);
+        drop(by_column);
         if !out.columns(unique_names(names)) {
             return Ok(());
         }
@@ -347,13 +354,7 @@ impl ExcelSink {
 
     fn begin(&mut self, table_name: &str, schema: &DataSchema) -> GgsResult<()> {
         let name = unique_sheet_name(table_name, &mut self.taken, MAX_SHEET_NAME_LENGTH);
-        if schema.columns.len() > MAX_COLUMNS {
-            return Err(TransferError::TooManyColumns {
-                max: MAX_COLUMNS,
-                count: schema.columns.len(),
-            }
-            .into());
-        }
+        super::check_sheet_columns(schema.columns.len())?;
         // Constant memory: each row is written to a temporary file as soon as the next one
         // starts, so a large export never holds its cells in memory. Rows arrive in order, which
         // is all the mode asks.
@@ -389,12 +390,7 @@ impl ExcelSink {
         for row in rows {
             check(cancel)?;
             let r = self.next_row;
-            if r >= MAX_ROWS {
-                return Err(TransferError::TooManyRows {
-                    max: MAX_ROWS as usize,
-                }
-                .into());
-            }
+            super::check_sheet_row(r as usize)?;
             for c in 0..self.columns {
                 let col = c as u16;
                 let result = match row.get(c).unwrap_or(&Value::Null) {
@@ -481,23 +477,20 @@ impl ExcelSink {
     }
 }
 
-/// A worksheet's limits.
-const MAX_ROWS: u32 = 1_048_576;
-const MAX_COLUMNS: usize = 16_384;
-
-/// Whether a decimal's spelling survives a round trip through a double: at most 15 significant
-/// digits, as Excel itself keeps.
 /// Whether Excel can hold the moment as a date serial number: 1900-01-01 to 9999-12-31.
 fn excel_holds(moment: NaiveDateTime) -> bool {
     (1900..=9999).contains(&chrono::Datelike::year(&moment))
 }
 
 /// A cell holds at most 32,767 characters; longer text is cut rather than failing the workbook.
-fn clip(text: &str) -> String {
-    if text.chars().count() > MAX_CELL_TEXT {
-        text.chars().take(MAX_CELL_TEXT).collect()
-    } else {
-        text.to_string()
+fn clip(text: &str) -> std::borrow::Cow<'_, str> {
+    // A character takes at least one byte: text no longer in bytes needs no count.
+    if text.len() <= MAX_CELL_TEXT {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    match text.char_indices().nth(MAX_CELL_TEXT) {
+        Some((end, _)) => std::borrow::Cow::Borrowed(&text[..end]),
+        None => std::borrow::Cow::Borrowed(text),
     }
 }
 

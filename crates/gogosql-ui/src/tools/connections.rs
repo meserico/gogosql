@@ -3,7 +3,7 @@
 //! forget; open sessions that were never saved are listed too.
 
 use crate::commands::{AppCommand, EditorRequest};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::icons;
 use crate::state::AppState;
 use crate::theme::{self, Palette};
@@ -30,14 +30,34 @@ struct SavedView {
     source: std::sync::Arc<Vec<ConnectionDescriptor>>,
     filter: String,
     folders: Vec<(String, Vec<usize>)>,
+    /// The sessions the list was built with, and the open ones that are not saved.
+    sessions: crate::state::SessionsKey,
+    unsaved: Vec<std::sync::Arc<gogosql_data::Session>>,
 }
 
 impl SavedView {
-    fn is_for(&self, source: &std::sync::Arc<Vec<ConnectionDescriptor>>, filter: &str) -> bool {
-        std::sync::Arc::ptr_eq(&self.source, source) && self.filter == filter
+    fn is_for(
+        &self,
+        source: &std::sync::Arc<Vec<ConnectionDescriptor>>,
+        filter: &str,
+        sessions: crate::state::SessionsKey,
+    ) -> bool {
+        std::sync::Arc::ptr_eq(&self.source, source)
+            && self.filter == filter
+            && self.sessions == sessions
     }
 
-    fn build(source: std::sync::Arc<Vec<ConnectionDescriptor>>, filter: &str) -> Self {
+    fn build(
+        source: std::sync::Arc<Vec<ConnectionDescriptor>>,
+        filter: &str,
+        state: &AppState,
+    ) -> Self {
+        let unsaved = state
+            .sessions()
+            .iter()
+            .filter(|s| !source.iter().any(|d| d.id == s.descriptor().id))
+            .cloned()
+            .collect();
         let needle = filter.trim().to_lowercase();
         let mut map: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
         for (i, d) in source.iter().enumerate() {
@@ -51,6 +71,8 @@ impl SavedView {
             source,
             filter: filter.to_string(),
             folders: map.into_iter().collect(),
+            sessions: state.sessions_key(),
+            unsaved,
         }
     }
 }
@@ -222,20 +244,16 @@ impl ConnectionsTool {
         if !self
             .view
             .as_ref()
-            .is_some_and(|v| v.is_for(&all, &self.filter))
+            .is_some_and(|v| v.is_for(&all, &self.filter, state.sessions_key()))
         {
-            self.view = Some(SavedView::build(all.clone(), &self.filter));
+            self.view = Some(SavedView::build(all.clone(), &self.filter, state));
         }
         let view = self
             .view
             .take()
-            .unwrap_or_else(|| SavedView::build(all.clone(), ""));
+            .unwrap_or_else(|| SavedView::build(all.clone(), "", state));
         let any_saved = view.folders.iter().any(|(_, l)| !l.is_empty());
-        let unsaved: Vec<_> = sessions
-            .iter()
-            .filter(|s| !all.iter().any(|d| d.id == s.descriptor().id))
-            .cloned()
-            .collect();
+        let unsaved = &view.unsaved;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -270,7 +288,7 @@ impl ConnectionsTool {
                                     .family(theme::semibold_family())
                                     .color(p.muted),
                             );
-                            for session in &unsaved {
+                            for session in unsaved {
                                 self.row(
                                     ui,
                                     state,
@@ -402,7 +420,7 @@ impl ConnectionsTool {
                 ui.label(RichText::new(detail).size(11.5).color(p.muted));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(RichText::new(icons::MORE).size(15.0), |ui| {
+                let menu = ui.menu_button(RichText::new(icons::MORE).size(15.0), |ui| {
                     connection_menu(
                         ui,
                         state,
@@ -411,6 +429,13 @@ impl ConnectionsTool {
                         saved,
                         &mut self.folder_edit,
                     );
+                });
+                // An icon-only button: the glyph is not a name.
+                widgets::accessible_name(&menu.response, || {
+                    tf(
+                        "Connections_ActionsOf",
+                        &[&crate::workspace::connection_name(descriptor)],
+                    )
                 });
                 if open {
                     if ui

@@ -6,7 +6,7 @@
 
 use crate::encoding::{TextAt, decode};
 use crate::format::*;
-use crate::text::{NEW_LINE, format_double, format_value, parse_decimal};
+use crate::text::{NEW_LINE, format_double, format_value, parse_exact_decimal};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
     GgsResult, Value, ValueKind, base64_lite,
@@ -273,11 +273,16 @@ impl<'a> Parser<'a> {
                                 if (0xDC00..0xE000).contains(&low) {
                                     code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                                 } else {
-                                    // A lone high surrogate: the next escape is its own character.
                                     self.pos = before;
                                 }
                             }
-                            let c = char::from_u32(code).unwrap_or('\u{FFFD}');
+                            // A surrogate left alone names no character: refused, as every other
+                            // text that is not valid Unicode is, never replaced silently.
+                            let Some(c) = char::from_u32(code) else {
+                                return Err(self.error(&format!(
+                                    "the escape \\u{code:04x} is a lone surrogate"
+                                )));
+                            };
                             let mut buf = [0u8; 4];
                             out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                         }
@@ -314,7 +319,7 @@ fn to_value(value: &Json) -> Value {
         Json::Number(n) => {
             if let Ok(i) = n.parse::<i64>() {
                 Value::Int(i)
-            } else if let Some(d) = parse_decimal(n) {
+            } else if let Some(d) = parse_exact_decimal(n) {
                 Value::Decimal(d)
             } else {
                 n.parse::<f64>()
@@ -684,7 +689,7 @@ pub(crate) fn json_value(value: &Value, out: &mut String) {
         Value::Float(f) if f.is_finite() => out.push_str(&format_double(*f)),
         Value::Float(f) => escape_string(&format_double(*f), out),
         // The plain spelling: ".5", "5." or "+5" are not JSON numbers.
-        Value::Decimal(d) => match parse_decimal(d) {
+        Value::Decimal(d) => match parse_exact_decimal(d) {
             Some(plain) => out.push_str(&plain),
             None => escape_string(d, out),
         },
@@ -861,7 +866,8 @@ mod tests {
         let values: Vec<Value> = records[0].iter().map(|(_, v)| to_value(v)).collect();
         assert_eq!(values[0], Value::Decimal("0.1".into()));
         assert_eq!(values[1], Value::Int(12));
-        assert_eq!(values[2], Value::Float(f64::INFINITY));
+        // Exact, never through a double (which made it infinity).
+        assert_eq!(values[2], Value::Decimal(format!("1{}", "0".repeat(400))));
         assert_eq!(values[3], Value::Text("[1,2]".into()));
     }
 
@@ -873,9 +879,21 @@ mod tests {
     }
 
     #[test]
-    fn lone_high_surrogate_keeps_the_next_escape() {
-        let records = parse_records("[{\"s\": \"\\ud83d\\u0041\"}]").unwrap();
-        assert_eq!(to_value(&records[0][0].1), Value::Text("\u{FFFD}A".into()));
+    fn lone_surrogates_are_refused() {
+        let error = parse_records("[{\"s\": \"\\ud83d\\u0041\"}]").unwrap_err();
+        assert!(error.contains("\\ud83d"), "{error}");
+        assert!(parse_records("[{\"s\": \"\\udc00\"}]").is_err());
+        let pair = parse_records("[{\"s\": \"\\ud83d\\ude00\"}]").unwrap();
+        assert_eq!(to_value(&pair[0][0].1), Value::Text("\u{1F600}".into()));
+    }
+
+    #[test]
+    fn numbers_past_29_digits_stay_exact() {
+        let records = parse_records("[{\"n\": 12345678901234567890123456789012345678}]").unwrap();
+        assert_eq!(
+            to_value(&records[0][0].1),
+            Value::Decimal("12345678901234567890123456789012345678".into())
+        );
     }
 
     #[test]

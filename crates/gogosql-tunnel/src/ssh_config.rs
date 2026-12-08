@@ -170,7 +170,8 @@ fn parse_into(
             "hostname" if out.host_name.is_none() => out.host_name = Some(value),
             "port" if out.port.is_none() => out.port = value.parse().ok(),
             "user" if out.user.is_none() => out.user = Some(value),
-            "identityfile" => out.identity_files.push(value),
+            // `IdentityFile none` names no file, as in OpenSSH.
+            "identityfile" if !value.eq_ignore_ascii_case("none") => out.identity_files.push(value),
             "proxyjump" if out.proxy_jump.is_none() => out.proxy_jump = Some(value),
             _ => {}
         }
@@ -227,6 +228,12 @@ mod tests {
         assert_eq!(c.user.as_deref(), Some("me"));
         assert_eq!(c.port, Some(2200));
         assert_eq!(c.identity_files, vec!["~/.ssh/id_x".to_string()]);
+        let c = super::parse(
+            "Host db\n  IdentityFile none\n",
+            "db",
+            std::path::Path::new("/nonexistent"),
+        );
+        assert!(c.identity_files.is_empty());
     }
 
     #[test]

@@ -37,9 +37,10 @@ pub trait DatabaseProvider: Send + Sync {
     }
 
     /// Whether running `sql` may change what [`DatabaseProvider::dialect_for_connection`]
-    /// read from the connection (MySQL: `SET sql_mode`, `SET time_zone`). After a batch that
-    /// holds such a statement the session asks for the connection's dialect again. `false` by
-    /// default.
+    /// read from the connection (MySQL: `SET sql_mode`, `SET time_zone`). After such a statement
+    /// the session asks for the connection's dialect again before the next one runs; changes the
+    /// text does not show (inside a procedure) come from
+    /// [`crate::DriverConnection::take_session_variables_changed`]. `false` by default.
     fn statement_changes_dialect(&self, _sql: &str) -> bool {
         false
     }

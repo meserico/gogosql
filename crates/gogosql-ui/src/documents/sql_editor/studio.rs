@@ -225,6 +225,9 @@ pub(super) struct Studio {
     hover_pending: Option<(String, Pending<Option<String>>)>,
     ctrl_click: Option<Pending<Option<MetadataNode>>>,
     expand: Option<Pending<Option<(usize, usize, String)>>>,
+    /// The buffer revision Expand `*` read its byte range from: a result for another
+    /// revision would replace the wrong text, so it is dropped.
+    expand_revision: crate::editor::code_editor::Revision,
     joins: Option<Pending<Vec<String>>>,
     join_items: Option<Vec<String>>,
     picker: Option<Picker>,
@@ -738,6 +741,7 @@ impl SqlEditorDocument {
                     return;
                 };
                 if op == EditorOp::ExpandStar {
+                    self.studio.expand_revision = self.editor.revision();
                     self.studio.expand =
                         Some(spawn(state, &session, "Editor_ExpandingStar", move |s| {
                             expand_star(s, &text, caret, &statement)
@@ -1200,7 +1204,7 @@ impl SqlEditorDocument {
             return;
         };
         let sql = grid.result.statement.text.clone();
-        let rows = if limit == 0 { usize::MAX / 2 } else { limit };
+        let rows = super::load_more_rows(limit, state);
         self.studio.load_more = Some((
             tab,
             workbench::query::run(state, session, &sql, rows, "Grid_LoadingMore"),
@@ -1345,6 +1349,13 @@ impl SqlEditorDocument {
         }
         if let Some(outcome) = take_finished(&mut self.studio.expand) {
             match outcome {
+                Ok(Some(_)) if self.editor.revision() != self.studio.expand_revision => state
+                    .notify_simple(
+                        NotificationSeverity::Information,
+                        "Editor_ExpandStarStale",
+                        None,
+                        &[],
+                    ),
                 Ok(Some((a, b, columns))) => {
                     self.editor.select_bytes(a, b);
                     self.editor.insert(&columns);
@@ -2377,6 +2388,39 @@ mod parameter_tests {
             state,
         )
         .is_some()
+    }
+
+    /// Expand `*` replaces the byte range it read; text typed while the columns were read
+    /// moves that range, so the result is dropped rather than written over other text.
+    #[test]
+    fn an_expansion_for_an_older_text_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        for edited in [false, true] {
+            let mut doc =
+                SqlEditorDocument::new(1, TitleSource::Untitled(1), "SELECT * FROM t".into(), None);
+            doc.studio.expand_revision = doc.editor.revision();
+            doc.studio.expand = Some(state.spawn(
+                gogosql_abstractions::BackgroundTaskDescriptor::new("Editor_ExpandingStar"),
+                |_, _| Ok(Some((7, 8, "a, b".to_string()))),
+            ));
+            if edited {
+                doc.editor.set_text("-- note\nSELECT * FROM t".into());
+            }
+            for _ in 0..500 {
+                doc.poll_studio(&mut state);
+                if doc.studio.expand.is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let expected = if edited {
+                "-- note\nSELECT * FROM t"
+            } else {
+                "SELECT a, b FROM t"
+            };
+            assert_eq!(doc.editor.text(), expected);
+        }
     }
 
     #[test]

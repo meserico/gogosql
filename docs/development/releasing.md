@@ -7,7 +7,9 @@ The commands are listed in the [README](../../README.md#versions-packages-and-re
 The screenshots come from `scripts/screenshots.py` (also usable on its own; `--list` shows them):
 it builds the app with the `demo` feature, opens a sample SQLite database and lets each scripted
 scenario photograph its own window, in a throwaway profile. It needs a desktop session; on Linux
-a virtual display works too (`DISPLAY=:99` with Xvfb running).
+a virtual display works too (`DISPLAY=:99` with Xvfb running). A scenario connects and reads the catalogue in
+the background; one that has not written its picture within 30 seconds prints why and exits with
+a failure code, so the script never waits forever.
 
 ## Versions
 

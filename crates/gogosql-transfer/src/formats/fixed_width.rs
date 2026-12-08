@@ -180,17 +180,9 @@ impl DataSource for FixedWidthSource {
             None
         };
         let columns = match header {
-            Some(header) => self
-                .split(&header)
+            Some(header) => super::unique_names(self.split(&header))
                 .into_iter()
-                .enumerate()
-                .map(|(i, name)| {
-                    column(if name.is_empty() {
-                        format!("column{}", i + 1)
-                    } else {
-                        name
-                    })
-                })
+                .map(column)
                 .collect(),
             None => (1..=self.widths.len())
                 .map(|i| column(format!("column{i}")))

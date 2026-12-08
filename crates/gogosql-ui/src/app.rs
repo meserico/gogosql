@@ -99,7 +99,7 @@ impl GoGoSqlApp {
         let placement = stores.load_window_placement();
         let mut state = AppState::new(ctx, paths, stores);
         match state.stores.load_connections() {
-            Ok(saved) => state.saved_connections = Arc::new(saved),
+            Ok(saved) => state.set_saved_connections(saved),
             Err(error) => {
                 state.report(&error, "Connection_SavedLoadFailed");
             }

@@ -212,6 +212,35 @@ pub fn set_culture(code: &str) {
     }
 }
 
+/// Serializes tests that depend on the process-wide culture: tests run on parallel threads,
+/// and one switching the culture would change the strings another is comparing.
+static TEST_CULTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Holds the culture set by [`test_culture`] for one test; the previous culture comes back
+/// when it is dropped.
+pub struct CultureGuard {
+    previous: &'static str,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for CultureGuard {
+    fn drop(&mut self) {
+        set_culture(self.previous);
+    }
+}
+
+/// For tests: sets `code` as the culture and keeps every other test that calls this waiting
+/// until the guard is dropped, so the strings a test reads cannot change under it.
+pub fn test_culture(code: &str) -> CultureGuard {
+    let lock = TEST_CULTURE.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = current_culture();
+    set_culture(code);
+    CultureGuard {
+        previous,
+        _lock: lock,
+    }
+}
+
 /// The two-letter code of the active culture.
 pub fn current_culture() -> &'static str {
     SUPPORTED[catalog().current.load(Ordering::Relaxed)].0
@@ -382,13 +411,10 @@ mod tests {
         assert_eq!(resolve_supported("DE"), "de");
     }
 
-    /// Serializes the tests that change the global culture or compare two lookups across it.
-    static CULTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// A found key borrows the static table: the same pointer twice, no copy.
     #[test]
     fn tr_borrows_the_static_table() {
-        let _culture = CULTURE.lock().unwrap_or_else(|e| e.into_inner());
+        let _culture = test_culture("en");
         let first = tr("About_System");
         let second = tr("About_System");
         assert!(matches!(first, Cow::Borrowed(_)));
@@ -433,7 +459,7 @@ mod tests {
     fn culture_switch_and_argument_translation() {
         // A single test changes the global culture; tests that compare two lookups hold the
         // same lock so the table cannot change between them.
-        let _culture = CULTURE.lock().unwrap_or_else(|e| e.into_inner());
+        let _culture = test_culture("en");
         set_culture("en");
         let before = version();
         set_culture("en");

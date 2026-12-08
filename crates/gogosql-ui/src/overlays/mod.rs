@@ -72,6 +72,13 @@ pub trait Overlay {
     /// Draws the dialog's content.
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult;
 
+    /// The backdrop hides what is behind the dialog instead of dimming it (the lock screen):
+    /// painted opaque from the first frame, in the backdrop's own layer, which is ordered
+    /// under the dialog's card.
+    fn opaque_backdrop(&self) -> bool {
+        false
+    }
+
     /// Escape was pressed; returns whether the dialog closes. A dialog busy with work it
     /// started cancels that work here first.
     fn cancel(&mut self, _state: &mut AppState) -> bool {
@@ -196,17 +203,19 @@ impl OverlayStack {
         for (index, (id, overlay, opened_at)) in self.stack.iter_mut().enumerate() {
             let ease = crate::motion::since(ctx, now, *opened_at, crate::motion::Speed::Gentle);
             let layer = Id::unique(("overlay", *id));
+            // An opaque backdrop never fades in: nothing behind it may show, not even for a frame.
+            let fill = if overlay.opaque_backdrop() {
+                p.workbench
+            } else {
+                p.overlay.gamma_multiply(ease)
+            };
             // The backdrop swallows every click, so nothing behind the dialog can be reached.
             egui::Area::new(layer.with("backdrop"))
                 .order(Order::Middle)
                 .fixed_pos(area.min)
                 .show(ctx, |ui| {
                     let (rect, _) = ui.allocate_exact_size(area.size(), Sense::click_and_drag());
-                    ui.painter().rect_filled(
-                        rect,
-                        CornerRadius::ZERO,
-                        p.overlay.gamma_multiply(ease),
-                    );
+                    ui.painter().rect_filled(rect, CornerRadius::ZERO, fill);
                 });
 
             let width = overlay.width();

@@ -146,7 +146,8 @@ fn compare_rows_with(
         if options.tolerance > 0.0 {
             !crate::results::compare::equal(a, b.unwrap_or(&Value::Null), options.tolerance)
         } else {
-            a.to_invariant_string() != b.and_then(|v| v.to_invariant_string())
+            // The keys' rule: one number spelled two ways is no change.
+            !sorted_rows::same_value(a, b.unwrap_or(&Value::Null))
         }
     };
     let where_of = |r: &[Value]| key_condition(td.as_ref(), &target_cols, &key, r);
@@ -438,6 +439,11 @@ pub struct DataCompare {
     /// The script being read back from the spool for a button, off the UI thread.
     reading: Option<(ScriptUse, Arc<Session>, Pending<ForApply>)>,
     error: Option<String>,
+    /// The target (connection and table) the running comparison reads.
+    comparing: Option<(uuid::Uuid, String)>,
+    /// The target the outcome was compared against: Apply and Open in editor use it, never
+    /// what the Target box shows now, and are disabled once that differs.
+    compared: Option<(uuid::Uuid, String)>,
 }
 
 /// A sync script ready for the apply dialog.
@@ -475,6 +481,8 @@ impl DataCompare {
             outcome: None,
             reading: None,
             error: None,
+            comparing: None,
+            compared: None,
         }
     }
 
@@ -487,6 +495,10 @@ impl DataCompare {
             .owner(source.id().to_string());
         self.outcome = None;
         self.error = None;
+        self.compared = None;
+        self.comparing = Some((target.id(), target_table.clone()));
+        // A script still being read for the previous outcome must not open for this one.
+        self.reading = None;
         self.loading = Some(state.spawn(descriptor, move |_, cancel| {
             let def = source.table_definition(&node)?.ok_or_else(|| {
                 GgsError::detailed(
@@ -515,7 +527,10 @@ impl Overlay for DataCompare {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         match take_finished(&mut self.loading) {
-            Some(Ok(o)) => self.outcome = Some(Arc::new(o)),
+            Some(Ok(o)) => {
+                self.outcome = Some(Arc::new(o));
+                self.compared = self.comparing.take();
+            }
             Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
@@ -545,6 +560,11 @@ impl Overlay for DataCompare {
                         preview,
                     )
                     .destructive()
+                    // The spooled script only changes rows.
+                    .operation(crate::workspace::safety::Operation {
+                        data: true,
+                        ..Default::default()
+                    })
                     .boxed(),
                 }),
                 Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
@@ -599,7 +619,9 @@ impl Overlay for DataCompare {
                 .add(
                     AccentButton::new(t("Compare_Run"))
                         .icon(icons::REFRESH)
-                        .enabled(target.is_some() && self.loading.is_none()),
+                        .enabled(
+                            target.is_some() && self.loading.is_none() && self.reading.is_none(),
+                        ),
                 )
                 .clicked()
                 && let Some(target) = target.clone()
@@ -611,6 +633,18 @@ impl Overlay for DataCompare {
             ui.spinner();
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(150));
+        }
+        // From here on the target is the one compared, never what the box shows now.
+        let stale = self.compared.as_ref().is_some_and(|(id, table)| {
+            Some(*id) != self.target || table != self.target_table.trim()
+        });
+        let target = self
+            .compared
+            .as_ref()
+            .filter(|_| !stale)
+            .and_then(|(id, _)| sessions.iter().find(|s| s.id() == *id).cloned());
+        if stale && self.outcome.is_some() {
+            ui.label(RichText::new(t("Compare_TargetChanged")).color(p.warning));
         }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(p.danger));
@@ -672,7 +706,7 @@ impl Overlay for DataCompare {
                 if ui
                     .add(
                         AccentButton::new(tf("Compare_Apply", &[&count]))
-                            .enabled(count > 0 && !busy),
+                            .enabled(count > 0 && !busy && target.is_some()),
                     )
                     .clicked()
                 {
@@ -680,7 +714,7 @@ impl Overlay for DataCompare {
                 }
                 if ui
                     .add_enabled(
-                        count > 0 && !busy,
+                        count > 0 && !busy && target.is_some(),
                         egui::Button::new(t("Query_OpenInEditor")),
                     )
                     .clicked()

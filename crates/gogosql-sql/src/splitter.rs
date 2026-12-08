@@ -55,6 +55,27 @@ const PLAIN_OBJECT_WORDS: &[&str] = &[
 /// Splits a buffer into statements, with offsets back into the original text. Each statement is
 /// classified with [`crate::classifier::classify`].
 pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
+    split_tracking(sql, options, None)
+}
+
+/// [`split`], with the delimiter in force where each statement starts (`;` unless a
+/// `DELIMITER` directive changed it): a script read a window at a time carries the delimiter of
+/// the statement it cuts at into the next window, as the splitter itself saw it (a directive
+/// inside a string or a comment is not one).
+pub fn split_with_delimiters(
+    sql: &str,
+    options: &SplitterOptions,
+) -> (Vec<StatementInfo>, Vec<String>) {
+    let mut delimiters = Vec::new();
+    let statements = split_tracking(sql, options, Some(&mut delimiters));
+    (statements, delimiters)
+}
+
+fn split_tracking(
+    sql: &str,
+    options: &SplitterOptions,
+    mut delimiters: Option<&mut Vec<String>>,
+) -> Vec<StatementInfo> {
     let bytes = sql.as_bytes();
     let mut statements = Vec::new();
     let mut start = 0;
@@ -91,6 +112,9 @@ pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
                 has_content,
                 options,
             );
+            if let Some(d) = delimiters.as_deref_mut() {
+                d.resize(statements.len(), delimiter.clone());
+            }
             if after_directive > 0 && bytes[after_directive - 1] == b'\n' {
                 line += 1;
             }
@@ -125,6 +149,9 @@ pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
                 has_content,
                 options,
             );
+            if let Some(d) = delimiters.as_deref_mut() {
+                d.resize(statements.len(), delimiter.clone());
+            }
             // The separator line ends with the newline it consumed; that line has to be
             // counted, or every statement after a GO reports its errors one line too early.
             if after_separator > 0 && bytes[after_separator - 1] == b'\n' {
@@ -156,6 +183,9 @@ pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
                 has_content,
                 options,
             );
+            if let Some(d) = delimiters.as_deref_mut() {
+                d.resize(statements.len(), delimiter.clone());
+            }
             index += delimiter.len();
             start = index;
             start_line = line;
@@ -179,6 +209,9 @@ pub fn split(sql: &str, options: &SplitterOptions) -> Vec<StatementInfo> {
         has_content,
         options,
     );
+    if let Some(d) = delimiters.as_mut() {
+        d.resize(statements.len(), delimiter.clone());
+    }
     statements
 }
 

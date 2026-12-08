@@ -10,7 +10,9 @@ use egui::{RichText, Ui};
 use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as ph;
 use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor};
+use gogosql_data::Session;
 use gogosql_provider_postgresql::listener::{PgListener, PgNotification};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct PgListenTool {
@@ -29,6 +31,10 @@ pub struct PgListenTool {
     /// Indices into `notes` that pass `shown_filter`, recomputed when either changes.
     shown: Vec<usize>,
     shown_filter: Option<String>,
+    /// The open PostgreSQL sessions, listed again only when the sessions change.
+    /// Shared, so a frame takes it by a reference count.
+    pg_sessions: Arc<[Arc<Session>]>,
+    pg_sessions_key: Option<crate::state::SessionsKey>,
 }
 
 impl PgListenTool {
@@ -77,17 +83,21 @@ fn row_text(n: &PgNotification) -> String {
 impl PgListenTool {
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
-        let sessions: Vec<_> = state
-            .sessions()
-            .iter()
-            .filter(|&s| {
-                s.provider()
-                    .id()
-                    .as_str()
-                    .eq_ignore_ascii_case(gogosql_provider_postgresql::PROVIDER_KEY)
-            })
-            .cloned()
-            .collect();
+        if self.pg_sessions_key != Some(state.sessions_key()) {
+            self.pg_sessions_key = Some(state.sessions_key());
+            self.pg_sessions = state
+                .sessions()
+                .iter()
+                .filter(|&s| {
+                    s.provider()
+                        .id()
+                        .as_str()
+                        .eq_ignore_ascii_case(gogosql_provider_postgresql::PROVIDER_KEY)
+                })
+                .cloned()
+                .collect();
+        }
+        let sessions = Arc::clone(&self.pg_sessions);
         let current = self
             .session
             .and_then(|id| sessions.iter().find(|s| s.id() == id).cloned());

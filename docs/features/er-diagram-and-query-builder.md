@@ -70,7 +70,10 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - Apply pending (N, the number of columns and keys proposed), or Ctrl+S, shows the script and runs it after confirmation; once it ran,
     the list empties and the diagram is read again with the boxes where they were. Discard
     pending changes drops the list and the added columns and lines. Refresh keeps the pending
-    changes drawn. Closing the diagram with pending
+    changes drawn. Every time the diagram is read again the pending changes are compared with
+    what the server has: when the script stopped on an error after statements that stayed
+    applied (DDL that is not transactional), the diagram is read again at once and the columns
+    and keys already created leave the list, so the next Apply pending runs only what is left. Closing the diagram with pending
     changes asks first.
   - New table and Design table open the table designer.
 - **Notes:** the usual safety rules apply: read-only connections cannot run the script, and
@@ -86,9 +89,13 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
     braces or line breaks are escaped in every format, so the file always opens. Each table's
     identifier in Mermaid, PlantUML and DOT is made from its position and its name, and its
     label shows `schema.name`, so tables whose names differ only in punctuation, non-Latin
-    letters or schema stay distinct.
-  - Print… chooses printer, paper, orientation, copies, and either Fit to one page or a scale
-    with tiling over several pages.
+    letters or schema stay distinct. In Mermaid a column name that its identifier would make
+    equal to another one's gets a number (`a_b_2`), and a column whose identifier differs from
+    its name keeps the real name in the attribute's comment.
+  - Print… chooses printer, paper (A4, A3, Letter, Legal, named in the interface language),
+    orientation, copies, and either Fit to one page or a scale with tiling over several pages.
+    The PDF holds the diagram once, as a drawing every page places and clips, so a diagram
+    tiled over many pages does not grow the file page by page.
 - **Notes:** when no print spooler is found, or when the default printer is used and the
   spooler cannot print (no default destination), the diagram is opened as a PDF to print from
   the viewer; a failure on a chosen printer is reported. When the dialog opens, the fonts for

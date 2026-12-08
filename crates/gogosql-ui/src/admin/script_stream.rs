@@ -104,8 +104,9 @@ pub struct StatementStream<R: Read> {
     dialect: Arc<dyn Dialect>,
     /// Decoded text not yet handed out.
     pending: String,
-    /// Bytes read that do not make a whole character yet.
-    undecoded: Vec<u8>,
+    /// The editor's decoding rule ([`crate::script_files::ScriptDecoder`]): it holds the bytes
+    /// that do not make a whole character yet.
+    decoder: crate::script_files::ScriptDecoder,
     eof: bool,
     window: usize,
     /// Bytes, lines and statements of the text already handed out.
@@ -127,7 +128,7 @@ impl<R: Read> StatementStream<R> {
             reader,
             dialect,
             pending: String::new(),
-            undecoded: Vec::new(),
+            decoder: Default::default(),
             eof: false,
             window: window.max(1),
             offset: 0,
@@ -141,7 +142,7 @@ impl<R: Read> StatementStream<R> {
     /// Bytes of the script consumed so far (handed out as statements).
     pub fn bytes_done(&self) -> u64 {
         self.read_bytes
-            .saturating_sub((self.pending.len() + self.undecoded.len()) as u64)
+            .saturating_sub((self.pending.len() + self.decoder.held()) as u64)
     }
 
     /// Reads until `pending` holds `window` bytes or the text ends.
@@ -151,71 +152,13 @@ impl<R: Read> StatementStream<R> {
             let n = self.reader.read(&mut chunk)?;
             if n == 0 {
                 self.eof = true;
-                let rest = std::mem::take(&mut self.undecoded);
-                self.pending.push_str(&String::from_utf8_lossy(&rest));
+                self.decoder.finish(&mut self.pending, false)?;
                 break;
             }
             self.read_bytes += n as u64;
-            self.undecoded.extend_from_slice(&chunk[..n]);
-            self.decode();
+            self.decoder.push(&chunk[..n], &mut self.pending)?;
         }
         Ok(())
-    }
-
-    /// Moves the whole characters of `undecoded` into `pending` (an invalid byte becomes U+FFFD).
-    fn decode(&mut self) {
-        let mut start = 0;
-        loop {
-            match std::str::from_utf8(&self.undecoded[start..]) {
-                Ok(text) => {
-                    self.pending.push_str(text);
-                    start = self.undecoded.len();
-                    break;
-                }
-                Err(e) => {
-                    let valid = start + e.valid_up_to();
-                    // Valid by the check above.
-                    self.pending.push_str(
-                        std::str::from_utf8(&self.undecoded[start..valid]).unwrap_or_default(),
-                    );
-                    match e.error_len() {
-                        Some(len) => {
-                            self.pending.push('\u{FFFD}');
-                            start = valid + len;
-                        }
-                        None => {
-                            start = valid;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        self.undecoded.drain(..start);
-    }
-
-    /// The delimiter after the directives in `text`, starting from `current`.
-    fn delimiter_after(&self, text: &str, current: Option<String>) -> Option<String> {
-        if !self.dialect.splitter_options().supports_delimiter_directive {
-            return None;
-        }
-        let mut delimiter = current;
-        for line in text.lines() {
-            let line = line.trim_start();
-            // Compared as bytes: byte 10 of a line may fall inside a multi-byte character.
-            const DIRECTIVE: &[u8] = b"DELIMITER ";
-            let bytes = line.as_bytes();
-            if bytes.len() > DIRECTIVE.len()
-                && bytes[..DIRECTIVE.len()].eq_ignore_ascii_case(DIRECTIVE)
-            {
-                // The directive is ASCII, so the rest starts on a character boundary.
-                let value = line.get(DIRECTIVE.len()..).unwrap_or_default().trim();
-                if !value.is_empty() {
-                    delimiter = (value != ";").then(|| value.to_string());
-                }
-            }
-        }
-        delimiter
     }
 
     fn next_batch(&mut self) -> std::io::Result<Option<Vec<StatementInfo>>> {
@@ -241,11 +184,21 @@ impl<R: Read> StatementStream<R> {
             } else {
                 std::borrow::Cow::Owned(format!("{prefix}{}", self.pending))
             };
-            let mut statements = self.dialect.split(&text);
+            // The splitter says which delimiter is in force where it cuts: a directive inside
+            // a string or a comment is never taken for one.
+            let (mut statements, delimiters) = gogosql_sql::splitter::split_with_delimiters(
+                &text,
+                self.dialect.splitter_options(),
+            );
+            let mut next_delimiter = None;
             let cut = if self.eof {
                 self.pending.len()
             } else if statements.len() >= 2 {
                 let last = statements.pop().map_or(0, |s| s.start_offset);
+                next_delimiter = delimiters
+                    .get(statements.len())
+                    .filter(|d| d.as_str() != ";")
+                    .cloned();
                 last.saturating_sub(prefix.len())
             } else {
                 // One statement larger than the window: read more.
@@ -260,9 +213,8 @@ impl<R: Read> StatementStream<R> {
                 s.start_offset = (s.start_offset + self.offset).saturating_sub(prefix.len());
                 s.start_line = (s.start_line + self.line).saturating_sub(prefix_lines);
             }
-            let current = self.delimiter.take();
+            self.delimiter = next_delimiter;
             let consumed = &self.pending[..cut];
-            self.delimiter = self.delimiter_after(consumed, current);
             self.line += consumed.matches('\n').count();
             self.offset += cut;
             self.pending.drain(..cut);
@@ -330,7 +282,8 @@ pub fn run(
             context.report_fraction(stream.bytes_done() as f64 / total as f64, None, &[]);
         }
         if failed && stop_on_error {
-            break;
+            // Stopped early: the bar stays where the run stopped.
+            return Ok(());
         }
     }
     progress.bytes_done.store(total, Ordering::Relaxed);
@@ -406,16 +359,33 @@ mod tests {
     }
 
     #[test]
-    fn invalid_and_split_characters_are_decoded() {
+    fn a_directive_inside_a_string_is_not_carried() {
+        let dialect: Arc<dyn Dialect> = gogosql_provider_mysql::MySqlDialect::instance();
+        let mut text = String::new();
+        for i in 0..40 {
+            text.push_str(&format!("INSERT INTO t VALUES ('a\nDELIMITER $$\n{i}');\n"));
+        }
+        let whole = dialect.split(&text);
+        let streamed = statements(&text, dialect.clone(), 60);
+        let texts = |v: &[StatementInfo]| v.iter().map(|s| s.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&streamed), texts(&whole));
+        assert_eq!(streamed.len(), 40);
+    }
+
+    #[test]
+    fn split_characters_are_decoded_and_invalid_ones_refused() {
         let text = "SELECT 'è';\nSELECT 'ü';\n";
         let streamed = statements(text, pg(), 1);
         assert_eq!(streamed.len(), 2);
         assert!(streamed[0].text.contains('è'));
         let bytes: &[u8] = b"SELECT '\xff';";
-        let out: Vec<_> = StatementStream::with_window(bytes, pg(), 4)
-            .flat_map(|b| b.expect("read"))
-            .collect();
-        assert!(out[0].text.contains('\u{FFFD}'));
+        let error = StatementStream::with_window(bytes, pg(), 4)
+            .find_map(|b| b.err())
+            .expect("an invalid byte is refused");
+        assert!(error.to_string().contains("GGS-SCR-0001"), "{error}");
+        // A byte-order mark never reaches the first statement.
+        let marked = "\u{FEFF}SELECT 1;\nSELECT 2;\n";
+        assert_eq!(statements(marked, pg(), 4)[0].text, "SELECT 1");
     }
 
     #[test]

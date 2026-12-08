@@ -69,6 +69,10 @@ pub struct FakeServer {
     pub keeps_cursors: AtomicBool,
     /// What [`DriverConnection::transaction_status`] answers; `None` for an engine that is not asked.
     pub transaction_status: Mutex<Option<crate::driver::ServerTransaction>>,
+    /// What [`DriverConnection::take_session_variables_changed`] reports next (then cleared).
+    pub session_variables_changed: AtomicBool,
+    /// How many times the provider read the connection's dialect.
+    pub dialect_reads: AtomicUsize,
     /// Run in the middle of every connect, as another thread acting while a connection is made.
     pub during_connect: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
@@ -87,6 +91,8 @@ impl FakeServer {
             savepoints: AtomicBool::new(true),
             keeps_cursors: AtomicBool::new(true),
             transaction_status: Mutex::new(None),
+            session_variables_changed: AtomicBool::new(false),
+            dialect_reads: AtomicUsize::new(0),
             during_connect: Mutex::new(None),
         })
     }
@@ -226,6 +232,11 @@ impl DriverConnection for FakeConnection {
     }
     fn keeps_cursor_across_commands(&self) -> bool {
         self.server.keeps_cursors.load(Ordering::SeqCst)
+    }
+    fn take_session_variables_changed(&mut self) -> bool {
+        self.server
+            .session_variables_changed
+            .swap(false, Ordering::SeqCst)
     }
 }
 
@@ -420,6 +431,14 @@ impl DatabaseProvider for FakeProvider {
         self.capabilities
     }
     fn dialect(&self) -> Arc<dyn Dialect> {
+        Arc::new(TestDialect)
+    }
+    fn dialect_for_connection(
+        &self,
+        _server: &ServerInfo,
+        _connection: &mut dyn DriverConnection,
+    ) -> Arc<dyn Dialect> {
+        self.server.dialect_reads.fetch_add(1, Ordering::SeqCst);
         Arc::new(TestDialect)
     }
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {

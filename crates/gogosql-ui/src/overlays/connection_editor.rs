@@ -56,6 +56,9 @@ pub struct ConnectionEditor {
     /// What the General tab derives from the values: the indices of the fields shown and the
     /// name used when none is typed, with the fingerprint of the values they were built for.
     derived: Option<(u64, Vec<usize>, String)>,
+    /// Bumped by every change to `values`: the derived fields are keyed on it, so no frame
+    /// hashes the whole map.
+    values_rev: u64,
     tab: Tab,
     size: egui::Vec2,
 }
@@ -81,6 +84,7 @@ impl ConnectionEditor {
             url_paste: String::new(),
             params: Vec::new(),
             derived: None,
+            values_rev: 0,
             tab: Tab::General,
             size: egui::vec2(900.0, 620.0),
         };
@@ -100,6 +104,7 @@ impl ConnectionEditor {
         editor.provider = Some(descriptor.provider_id.clone());
         editor.params = editor.read_parameters(state);
         editor.values = descriptor.parameters.clone();
+        editor.values_rev += 1;
         editor.environment = descriptor.environment;
         editor.read_only = descriptor.is_read_only;
         if is_edit {
@@ -123,6 +128,7 @@ impl ConnectionEditor {
     fn select_provider(&mut self, state: &AppState, provider: ProviderId) {
         self.provider = Some(provider);
         self.values.clear();
+        self.values_rev += 1;
         self.errors.clear();
         let parameters = self.read_parameters(state);
         for parameter in &parameters {
@@ -229,10 +235,19 @@ impl ConnectionEditor {
             id: self.id,
             display_name: name,
             provider_id,
+            // A field hidden by the values chosen (the Entra ID fields after switching back
+            // to a SQL login) is not part of the connection.
             parameters: self
                 .values
                 .iter()
-                .filter(|(_, v)| !v.is_empty())
+                .filter(|(k, v)| {
+                    !v.is_empty()
+                        && self
+                            .params
+                            .iter()
+                            .find(|p| p.name == k.as_str())
+                            .is_none_or(|p| self.is_shown(&self.params, p))
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             environment: self.environment,
@@ -388,6 +403,7 @@ impl ConnectionEditor {
             if let Some(path) = answer {
                 self.values
                     .insert(name.clone(), path.to_string_lossy().into_owned());
+                self.values_rev += 1;
             }
             self.browse = None;
         }
@@ -401,11 +417,16 @@ impl ConnectionEditor {
             t(parameter.display_name_key).to_string()
         };
         let value = self.values.entry(parameter.name.to_string()).or_default();
+        // Any change made by the widgets bumps the values' revision.
+        let mut changed = false;
         match parameter.kind {
             ConnectionParameterKind::Boolean => {
-                let mut checked = matches!(value.to_lowercase().as_str(), "true" | "1" | "yes");
+                let mut checked = ["true", "1", "yes"]
+                    .iter()
+                    .any(|t| value.eq_ignore_ascii_case(t));
                 if ui.checkbox(&mut checked, label).changed() {
                     *value = checked.to_string();
+                    changed = true;
                 }
             }
             kind => {
@@ -433,6 +454,7 @@ impl ConnectionEditor {
                                 for v in &parameter.allowed_values {
                                     if ui.selectable_label(value == v, caption(v)).clicked() {
                                         *value = v.to_string();
+                                        changed = true;
                                     }
                                 }
                             });
@@ -442,7 +464,7 @@ impl ConnectionEditor {
                         let mut browse = false;
                         ui.horizontal(|ui| {
                             let width = ui.available_width() - 100.0;
-                            crate::widgets::name_field(
+                            changed |= crate::widgets::name_field(
                                 ui.add(
                                     egui::TextEdit::singleline(value)
                                         .password(
@@ -454,7 +476,8 @@ impl ConnectionEditor {
                                         .margin(egui::Margin::symmetric(8, 5)),
                                 ),
                                 &label,
-                            );
+                            )
+                            .changed();
                             browse = widgets::button(ui, Some(icons::OPEN), t("Connection_Browse"))
                                 .clicked();
                         });
@@ -469,7 +492,7 @@ impl ConnectionEditor {
                         }
                     }
                     ConnectionParameterKind::Password => {
-                        crate::widgets::name_field(
+                        changed |= crate::widgets::name_field(
                             ui.add(
                                 egui::TextEdit::singleline(value)
                                     .password(true)
@@ -477,13 +500,14 @@ impl ConnectionEditor {
                                     .margin(egui::Margin::symmetric(8, 5)),
                             ),
                             &label,
-                        );
+                        )
+                        .changed();
                     }
                     _ => {
                         // Privacy mode masks where the server is and who logs in.
                         let hidden = crate::workspace::prefs::privacy()
                             && crate::workspace::PRIVATE_PARAMETERS.contains(&parameter.name);
-                        crate::widgets::name_field(
+                        changed |= crate::widgets::name_field(
                             ui.add(
                                 egui::TextEdit::singleline(value)
                                     .password(hidden)
@@ -491,10 +515,14 @@ impl ConnectionEditor {
                                     .margin(egui::Margin::symmetric(8, 5)),
                             ),
                             &label,
-                        );
+                        )
+                        .changed();
                     }
                 }
             }
+        }
+        if changed {
+            self.values_rev += 1;
         }
         if let Some(error) = self.errors.get(parameter.name) {
             widgets::field_error(ui, error.clone());
@@ -504,13 +532,13 @@ impl ConnectionEditor {
         ui.add_space(8.0);
     }
 
-    /// A hash of the engine and the values: the derived fields are built again only when it
+    /// A hash of the engine and the values' revision: the derived fields are built again only when it
     /// moves.
     fn values_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.provider.as_ref().map(|p| p.0.as_str()).hash(&mut h);
-        self.values.hash(&mut h);
+        self.values_rev.hash(&mut h);
         self.params.len().hash(&mut h);
         h.finish()
     }
@@ -925,6 +953,7 @@ impl Overlay for ConnectionEditor {
                                 me.select_provider(state, ProviderId::new(parsed.provider.clone()));
                             }
                             me.values.extend(parsed.parameters);
+                            me.values_rev += 1;
                         }
                     }
                 });

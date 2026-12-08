@@ -251,8 +251,24 @@ pub fn to_element_name(name: &str) -> String {
 
 /// Reads a decimal number written with a dot as the decimal separator and no grouping (optional sign, digits,
 /// optional fraction, optional exponent, surrounding spaces) and returns its plain spelling, or
-/// `None` when it is not one or does not fit a 96-bit decimal (28 to 29 significant digits).
+/// `None` when it is not one or does not fit a 96-bit decimal (28 to 29 significant digits): the
+/// rule for inferring a decimal column from text.
 pub fn parse_decimal(text: &str) -> Option<String> {
+    plain_decimal(text, 28, 29)
+}
+
+/// [`parse_decimal`] without the 96-bit bound: any exact number up to
+/// [`EXACT_DECIMAL_DIGITS`] digits on either side of the point, for values that already are
+/// numbers (a JSON number, a `NUMERIC(38, x)` value) and must never be rounded through a double.
+pub fn parse_exact_decimal(text: &str) -> Option<String> {
+    plain_decimal(text, EXACT_DECIMAL_DIGITS, EXACT_DECIMAL_DIGITS)
+}
+
+/// The most digits [`parse_exact_decimal`] keeps on either side of the point; past it the
+/// spelling stays text.
+pub const EXACT_DECIMAL_DIGITS: usize = 1000;
+
+fn plain_decimal(text: &str, max_fraction: usize, max_significant: usize) -> Option<String> {
     let t = text.trim();
     let (negative, body) = match t.as_bytes().first()? {
         b'-' => (true, &t[1..]),
@@ -278,8 +294,8 @@ pub fn parse_decimal(text: &str) -> Option<String> {
     let mut point = whole.len() as i64 + i64::from(exponent);
     // Bound the shift before padding with zeros: a huge exponent must not allocate gigabytes.
     // Out of range it can only be zero (all digits zero) or not fit a decimal.
-    let limit = digits.len() as i64 + 30;
-    if point > limit || point < -30 {
+    let limit = (digits.len() + max_significant + 1) as i64;
+    if point > limit || point < -((max_fraction + 1) as i64) {
         if digits.bytes().all(|b| b == b'0') {
             point = point.clamp(0, digits.len() as i64);
         } else {
@@ -298,11 +314,13 @@ pub fn parse_decimal(text: &str) -> Option<String> {
     let (int_part, frac_part) = digits.split_at(point);
     let int_part = int_part.trim_start_matches('0');
     let int_part = if int_part.is_empty() { "0" } else { int_part };
-    // A decimal holds at most 28 fractional digits and 29 significant ones.
     let significant = format!("{int_part}{frac_part}")
         .trim_start_matches('0')
         .len();
-    if frac_part.len() > 28 || significant > 29 || int_part.len() > 29 {
+    if frac_part.len() > max_fraction
+        || significant > max_significant
+        || int_part.len() > max_significant
+    {
         return None;
     }
     let mut out = String::new();
@@ -497,5 +515,46 @@ mod tests {
         // Without a limit nothing is cut.
         let mut open = HashSet::new();
         assert_eq!(unique_sheet_name(&long, &mut open, 0), long);
+    }
+}
+
+/// Text made safe for a `--` comment of a written script: every line break (CR, LF, NEL and the
+/// Unicode line and paragraph separators) becomes a space, so a name that holds one cannot end the
+/// comment and put the rest of itself on an executable line. The one rule for every comment a
+/// script writer or the INSERT sink emits.
+pub(crate) fn comment_text(text: &str) -> std::borrow::Cow<'_, str> {
+    const BREAKS: [char; 5] = ['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'];
+    if !text.contains(BREAKS) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.replace("\r\n", " ").replace(BREAKS, " "))
+}
+
+#[cfg(test)]
+mod exact_tests {
+    use super::*;
+
+    #[test]
+    fn exact_decimals_keep_every_digit() {
+        let big = "12345678901234567890123456789012345678";
+        assert_eq!(parse_decimal(big), None);
+        assert_eq!(parse_exact_decimal(big).as_deref(), Some(big));
+        assert_eq!(
+            parse_exact_decimal("-0.12345678901234567890123456789012345").as_deref(),
+            Some("-0.12345678901234567890123456789012345")
+        );
+        assert_eq!(parse_exact_decimal("1e999999999"), None);
+    }
+
+    #[test]
+    fn comment_text_has_no_line_break() {
+        assert_eq!(
+            comment_text("x\nDROP TABLE t;\u{2028}y\r\nz"),
+            "x DROP TABLE t; y z"
+        );
+        assert!(matches!(
+            comment_text("plain"),
+            std::borrow::Cow::Borrowed(_)
+        ));
     }
 }

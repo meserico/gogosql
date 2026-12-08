@@ -42,7 +42,9 @@ a chart or one value.
   - Built-in reports are grouped in folders (Storage, Indexes, Performance, Activity,
     Maintenance, Query Store), for example: database sizes, largest tables, unused indexes,
     missing indexes, cache hit ratio, long-running queries, blocking, waits, index fragmentation,
-    tables needing vacuum, top statements.
+    tables needing vacuum, top statements. Oracle's tablespace usage converts blocks to
+    megabytes with each tablespace's own block size. Load all reads at most 1,000,000 rows into
+    the grid; Export writes the whole result.
   - "My reports": New report / Edit report with Name, Folder, the SQL, and "Show as" Table,
     Chart (with a chart directive) or One value. New report always adds a report; Edit report
     on a built-in report saves a copy among your reports. A name already used by another of

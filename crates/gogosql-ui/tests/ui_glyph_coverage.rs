@@ -48,3 +48,27 @@ fn every_localized_character_has_a_glyph() {
         "characters without a glyph in the app's fonts: {absent:?}"
     );
 }
+
+/// The marks run logs put before each line (`✓` ran, `×` failed) are drawn in the monospace
+/// font the logs use, not as empty boxes.
+#[test]
+fn run_log_marks_have_a_monospace_glyph() {
+    let missing = Rc::new(RefCell::new(None));
+    let out = missing.clone();
+    let mut h = Harness::new_ui(move |ui| {
+        if !common::ready(ui) {
+            return;
+        }
+        let font = egui::FontId::monospace(12.0);
+        let absent: Vec<char> = ui.ctx().fonts_mut(|f| {
+            ['✓', '×', '…', '—']
+                .into_iter()
+                .filter(|c| !f.has_glyph(&font, *c))
+                .collect()
+        });
+        *out.borrow_mut() = Some(absent);
+    });
+    h.run_steps(3);
+    let absent = missing.borrow().clone().expect("the fonts were installed");
+    assert!(absent.is_empty(), "no monospace glyph for {absent:?}");
+}

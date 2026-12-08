@@ -135,6 +135,10 @@ Unsaved scripts are never lost, and modified tabs are marked.
     list). A save writes a temporary file beside the script and then replaces it, so a full
     disk or a dropped network share never leaves a truncated script. Scripts larger than 32 MB
     are not opened in the editor, whether from File > Open, a bookmark or Open anything.
+    A script is read as UTF-8 (a byte-order mark dropped) or as UTF-16 when it starts with a
+    UTF-16 byte-order mark; any other encoding is refused with "The script is not UTF-8 or
+    UTF-16 text (invalid byte at offset …)" (`GGS-SCR-0001`). Run SQL file, restores and
+    scheduled scripts read files by the same rule.
   - Closing a single modified tab asks first ("Unsaved changes").
 - **Notes:** a data editor's restored pending edits are dropped, with a message, when their row
   or column no longer exists.

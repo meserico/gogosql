@@ -490,13 +490,37 @@ impl TransferService {
         // the catalogue views that would answer the same question differ per engine.
         // The target's own names, exactly: renaming one that only differs by case — "ID" next
         // to "id" on PostgreSQL — made the import write to a column that does not exist.
-        Ok(table_probe(query(
+        let Some((columns, _)) = table_probe(query(
             conn.as_mut(),
             &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
             0,
             cancel,
         ))?
-        .map(|(columns, _)| schema_of(&columns, false)))
+        else {
+            return Ok(None);
+        };
+        // Columns no import may write are not offered as targets.
+        let dialect = endpoint.dialect();
+        let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
+        let (derived, always) = unwritable_columns(
+            conn.as_mut(),
+            engine,
+            dialect.as_ref(),
+            qualified_name,
+            cancel,
+        )?;
+        let (keep, _) = crate::insertable::split_always_identities(
+            engine,
+            columns.iter().map(|c| c.name.as_str()),
+            &always,
+        );
+        let columns: Vec<DriverColumn> = columns
+            .into_iter()
+            .zip(keep)
+            .filter(|(c, keep)| *keep && !derived.iter().any(|d| d == &c.name))
+            .map(|(c, _)| c)
+            .collect();
+        Ok(Some(schema_of(&columns, false)))
     }
 
     /// Reads the shape and the first rows of a file, for the wizard's preview.
@@ -604,21 +628,36 @@ impl TransferService {
             // would be none, and the DELETE would stand even if the import then failed.
             return Err(TransferError::ReplaceNeedsSavepoints.into());
         }
+        // Columns the engine computes itself never take a value; an identity it always
+        // generates takes one only with the engine's override clause: the rule scripts and
+        // copies follow, applied to an existing target.
+        let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
+        let (mappings, overriding) = insertable_mappings(
+            conn.as_mut(),
+            engine,
+            dialect.as_ref(),
+            target,
+            mappings,
+            cancel,
+        )?;
+        if mappings.is_empty() {
+            return Err(TransferError::NoMappedColumn.into());
+        }
         let insert_sql = if request.upsert_keys.is_empty() {
-            insert_statement(dialect.as_ref(), target, &mappings)
+            insert_statement(dialect.as_ref(), target, &mappings, overriding)
         } else {
             let columns: Vec<String> = mappings.iter().map(|m| m.target_column.clone()).collect();
             let values: Vec<String> = (0..mappings.len())
                 .map(|index| dialect.parameter_reference(&format!("p{index}")))
                 .collect();
-            crate::db_copy::upsert_sql(
-                gogosql_data::admin::Engine::of(&dialect.provider_id()),
-                dialect.as_ref(),
-                target,
-                &columns,
-                &request.upsert_keys,
-                &values,
-            )
+            gogosql_data::admin::Upsert {
+                table: target,
+                columns: &columns,
+                keys: &request.upsert_keys,
+                values: &values,
+                overriding,
+            }
+            .statement(engine, dialect.as_ref())
             .ok_or_else(|| GgsError::from(TransferError::NoUpsert))?
         };
 
@@ -1045,28 +1084,29 @@ fn execute(
 /// no name at all; every format that keys a row by name kept only one of the duplicates, so with
 /// `unique_names` each column is given a name of its own here, once, for all.
 pub(crate) fn schema_of(columns: &[DriverColumn], unique_names: bool) -> DataSchema {
-    let mut taken = std::collections::HashSet::new();
-    DataSchema {
-        columns: columns
+    let names: Vec<String> = if unique_names {
+        crate::formats::unique_names(columns.iter().map(|c| c.name.clone()))
+    } else {
+        columns
             .iter()
             .enumerate()
             .map(|(ordinal, column)| {
-                let name = if column.name.trim().is_empty() {
+                if column.name.trim().is_empty() {
                     format!("column{}", ordinal + 1)
                 } else {
                     column.name.clone()
-                };
-                let mut unique = name.clone();
-                let mut suffix = 2;
-                while unique_names && !taken.insert(unique.to_lowercase()) {
-                    unique = format!("{name}_{suffix}");
-                    suffix += 1;
                 }
-                DataColumn {
-                    name: unique,
-                    kind: column.kind,
-                    is_nullable: true,
-                }
+            })
+            .collect()
+    };
+    DataSchema {
+        columns: columns
+            .iter()
+            .zip(names)
+            .map(|(column, name)| DataColumn {
+                name,
+                kind: column.kind,
+                is_nullable: true,
             })
             .collect(),
     }
@@ -1546,11 +1586,13 @@ fn infer_columns(
         let columns = schema
             .columns
             .iter()
-            .map(|c| InferredColumn {
+            .enumerate()
+            .map(|(index, c)| InferredColumn {
                 name: c.name.clone(),
                 kind: InferredColumnType::Text,
                 is_nullable: true,
                 type_name: None,
+                source_index: Some(index),
             })
             .collect();
         return Ok((columns, Vec::new()));
@@ -1767,9 +1809,23 @@ pub fn create_table_statement(
     let declarations: Vec<String> = mappings
         .iter()
         .map(|mapping| {
+            // By source position: `Id` and `ID` are two columns with their own types. A
+            // definition saved without positions falls back to the name, exact first.
             let found = inferred
                 .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(&mapping.source_column));
+                .find(|c| c.source_index == Some(mapping.source_index))
+                .or_else(|| {
+                    inferred
+                        .iter()
+                        .filter(|c| c.source_index.is_none())
+                        .find(|c| c.name == mapping.source_column)
+                })
+                .or_else(|| {
+                    inferred
+                        .iter()
+                        .filter(|c| c.source_index.is_none())
+                        .find(|c| c.name.eq_ignore_ascii_case(&mapping.source_column))
+                });
             let type_name = match found {
                 Some(c) if c.type_name.as_deref().is_some_and(|t| !t.trim().is_empty()) => c
                     .type_name
@@ -1846,10 +1902,117 @@ fn read_column_types(
 }
 
 /// The parameterized INSERT every row of an import runs, built once.
+/// The parts of a quoted, qualified name, unquoted: `"dw"."fact.sales"` gives `dw` and
+/// `fact.sales`. A dot inside quotes belongs to the name.
+fn name_parts(qualified_name: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut close: Option<char> = None;
+    let mut chars = qualified_name.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        match close {
+            Some(q) if c == q => {
+                current.push(c);
+                if chars.peek() == Some(&q) {
+                    // A doubled closing quote stands for one, inside the name.
+                    current.push(q);
+                    chars.next();
+                } else {
+                    close = None;
+                }
+            }
+            Some(_) => current.push(c),
+            None => match c {
+                '"' | '`' => {
+                    close = Some(c);
+                    current.push(c);
+                }
+                '[' => {
+                    close = Some(']');
+                    current.push(c);
+                }
+                '.' => parts.push(std::mem::take(&mut current)),
+                _ => current.push(c),
+            },
+        }
+    }
+    parts.push(current);
+    parts
+        .iter()
+        .map(|p| gogosql_sql::view_statement::unquote(p))
+        .collect()
+}
+
+/// The columns of an existing target an import may write, for [`TransferService::import`] and
+/// the wizard's mapping page: those the engine computes itself are dropped, and so is an identity
+/// it always generates where it has no override clause. Returns the names left out and the
+/// clause the INSERT needs. A target that is not there yet, or whose catalogue cannot be read,
+/// leaves everything in.
+fn unwritable_columns(
+    conn: &mut dyn DriverConnection,
+    engine: gogosql_data::admin::Engine,
+    dialect: &dyn Dialect,
+    qualified_name: &str,
+    cancel: &CancellationToken,
+) -> GgsResult<(Vec<String>, Vec<String>)> {
+    let parts = name_parts(qualified_name);
+    let Some((table, rest)) = parts.split_last() else {
+        return Ok(Default::default());
+    };
+    let schema = rest.last().map(String::as_str);
+    let mut read = |probe: Option<String>| -> GgsResult<Vec<String>> {
+        let Some(probe) = probe else {
+            return Ok(Vec::new());
+        };
+        cancel.check()?;
+        match conn.query_strings(&probe, &[]) {
+            Ok(names) => Ok(names),
+            Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
+            Err(e) if e.is_connection_lost() => Err(e),
+            Err(_) => Ok(Vec::new()),
+        }
+    };
+    let derived = read(crate::insertable::derived_columns_probe(
+        engine, dialect, schema, table,
+    ))?;
+    let always = read(crate::insertable::always_identity_probe(
+        engine, dialect, schema, table,
+    ))?;
+    Ok((derived, always))
+}
+
+/// [`unwritable_columns`] applied to an import's mappings.
+fn insertable_mappings(
+    conn: &mut dyn DriverConnection,
+    engine: gogosql_data::admin::Engine,
+    dialect: &dyn Dialect,
+    qualified_name: &str,
+    mappings: Vec<ColumnMapping>,
+    cancel: &CancellationToken,
+) -> GgsResult<(Vec<ColumnMapping>, Option<&'static str>)> {
+    let (derived, always) = unwritable_columns(conn, engine, dialect, qualified_name, cancel)?;
+    let mappings: Vec<ColumnMapping> = mappings
+        .into_iter()
+        .filter(|m| !derived.iter().any(|d| d == &m.target_column))
+        .collect();
+    let (keep, overriding) = crate::insertable::split_always_identities(
+        engine,
+        mappings.iter().map(|m| m.target_column.as_str()),
+        &always,
+    );
+    let mappings = mappings
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(m, keep)| keep.then_some(m))
+        .collect();
+    Ok((mappings, overriding))
+}
+
 fn insert_statement(
     dialect: &dyn Dialect,
     qualified_name: &str,
     mappings: &[ColumnMapping],
+    overriding: Option<&str>,
 ) -> String {
     let columns: Vec<String> = mappings
         .iter()
@@ -1860,8 +2023,9 @@ fn insert_statement(
         .map(|index| dialect.parameter_reference(&format!("p{index}")))
         .collect();
     format!(
-        "INSERT INTO {qualified_name} ({}) VALUES ({})",
+        "INSERT INTO {qualified_name} ({}){} VALUES ({})",
         columns.join(", "),
+        overriding.map(|o| format!(" {o}")).unwrap_or_default(),
         placeholders.join(", ")
     )
 }
@@ -2209,8 +2373,12 @@ fn write_script(
     let put = |writer: &mut BufWriter<File>, text: &str| {
         writer.write_all(text.as_bytes()).map_err(GgsError::from)
     };
-    let section =
-        |writer: &mut BufWriter<File>, title: &str| put(writer, &format!("-- {title}{NEW_LINE}"));
+    let section = |writer: &mut BufWriter<File>, title: &str| {
+        put(
+            writer,
+            &format!("-- {}{NEW_LINE}", crate::text::comment_text(title)),
+        )
+    };
     // A definition the engine returned: terminated if it is not, then followed by what lets the
     // next one run on its own. A PL/SQL unit always takes Oracle's slash, a plain statement that
     // already ends with a semicolon does not.
@@ -2231,17 +2399,17 @@ fn write_script(
         &mut writer,
         &format!(
             "-- Structure of \"{}\", written by GoGoSql on {} UTC.{NEW_LINE}",
-            endpoint.descriptor().display_name,
+            crate::text::comment_text(&endpoint.descriptor().display_name),
             chrono::Utc::now().format("%Y-%m-%d %H:%M")
         ),
     )?;
     for (index, reason) in &plan.failures {
-        let reason = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
         put(
             &mut writer,
             &format!(
-                "-- Not in this script: {}: {reason}{NEW_LINE}",
-                name_of(&objects[*index])
+                "-- Not in this script: {}: {}{NEW_LINE}",
+                crate::text::comment_text(&name_of(&objects[*index])),
+                crate::text::comment_text(reason)
             ),
         )?;
     }

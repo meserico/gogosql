@@ -233,6 +233,15 @@ pub trait DriverConnection: Send {
         true
     }
 
+    /// Whether the server reported, since the last call, that a session variable the dialect
+    /// was read from changed ([`crate::DatabaseProvider::dialect_for_connection`]): MySQL's
+    /// session-state tracking reports a `SET time_zone` or `SET sql_mode` run anywhere, inside a
+    /// stored procedure or a prepared statement included. Asked after every statement; the
+    /// report is cleared. `false` by default, where the engine reports nothing.
+    fn take_session_variables_changed(&mut self) -> bool {
+        false
+    }
+
     /// Called before a script (a batch of statements run one after another) starts: the driver
     /// takes a **Memento** (GoF) of the connection settings a script may switch off for a
     /// while and put back at its end (SQLite's `PRAGMA foreign_keys` around a table rebuild).

@@ -39,8 +39,8 @@ pub enum TransferError {
     TooManyColumns { max: usize, count: usize },
     /// A worksheet holds at most `max` rows.
     TooManyRows { max: usize },
-    /// Repeat counts expand a sheet past the cell or byte budget.
-    SheetExpandsTooMuch { cells: usize, bytes: usize },
+    /// Repeated cells expand one row of a sheet past the byte budget.
+    RowExpandsTooMuch { bytes: usize },
     /// Fixed-width text read without declared widths.
     FixedWidthsMissing,
     /// More fixed widths declared than columns exported.
@@ -48,7 +48,7 @@ pub enum TransferError {
     /// An element name in the XML settings is not a valid name.
     XmlElementName(String),
     /// A delimiter that is not one ASCII character.
-    DelimiterNotAscii(char),
+    BadDelimiter(char),
     /// A Parquet file must have at least one column.
     ParquetNoColumns,
     /// Parquet list columns have no table form.
@@ -112,10 +112,8 @@ impl From<TransferError> for GgsError {
                 .arg(max)
                 .arg(count),
             E::TooManyRows { max } => detail("GGS-TRF-0019", "Error_SheetTooManyRows").arg(max),
-            E::SheetExpandsTooMuch { cells, bytes } => {
-                detail("GGS-TRF-0020", "Error_SheetExpandsTooMuch")
-                    .arg(cells)
-                    .arg(bytes)
+            E::RowExpandsTooMuch { bytes } => {
+                detail("GGS-TRF-0020", "Error_SheetRowExpandsTooMuch").arg(bytes)
             }
             E::FixedWidthsMissing => detail("GGS-TRF-0021", "Error_FixedWidthsMissing"),
             E::FixedWidthsTooMany { declared, columns } => {
@@ -126,7 +124,7 @@ impl From<TransferError> for GgsError {
             E::XmlElementName(name) => {
                 detail("GGS-TRF-0023", "Error_XmlElementNameInvalid").arg(name)
             }
-            E::DelimiterNotAscii(c) => detail("GGS-TRF-0024", "Error_DelimiterNotAscii").arg(c),
+            E::BadDelimiter(c) => detail("GGS-TRF-0024", "Error_BadDelimiter").arg(c),
             E::ParquetNoColumns => detail("GGS-TRF-0025", "Error_ParquetNoColumns"),
             E::ParquetRepeatedColumns => detail("GGS-TRF-0026", "Error_ParquetRepeatedColumns"),
             E::ParquetRowGroupDamaged(group) => {

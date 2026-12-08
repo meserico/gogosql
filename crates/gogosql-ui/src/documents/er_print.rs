@@ -46,13 +46,14 @@ impl Paper {
         }
     }
 
+    /// The paper's name, in the interface language.
     pub fn label(self) -> &'static str {
-        match self {
-            Paper::A4 => "A4",
-            Paper::A3 => "A3",
-            Paper::Letter => "Letter",
-            Paper::Legal => "Legal",
-        }
+        crate::i18n::t(match self {
+            Paper::A4 => "Er_PrintPaperA4",
+            Paper::A3 => "Er_PrintPaperA3",
+            Paper::Letter => "Er_PrintPaperLetter",
+            Paper::Legal => "Er_PrintPaperLegal",
+        })
     }
 }
 
@@ -467,17 +468,28 @@ fn diagram_ops(
     out
 }
 
+/// Drawing written once in a PDF and placed by every page (`/D Do`): a Form XObject, so a
+/// diagram tiled over many pages is not copied into each of them.
+pub struct PdfForm<'a> {
+    /// The drawing's operators.
+    pub content: &'a str,
+    /// Its bounding box, in its own coordinates.
+    pub bbox: [f32; 4],
+}
+
 /// A PDF of the pages' content streams, all of one size, with the three base fonts and, when
-/// given, the embedded ones (F4 on).
+/// given, the embedded ones (F4 on) and a drawing the pages share (see [`PdfForm`]).
 pub fn pdf_document(
     pages: &[String],
+    form: Option<PdfForm<'_>>,
     width: f32,
     height: f32,
     unicode: Option<&PdfFonts>,
 ) -> Vec<u8> {
     let mut objects: Vec<Vec<u8>> = Vec::new();
     let first_page = 6;
-    let first_font = first_page + 2 * pages.len();
+    let form_number = first_page + 2 * pages.len();
+    let first_font = form_number + usize::from(form.is_some());
     let kids: Vec<String> = (0..pages.len())
         .map(|i| format!("{} 0 R", first_page + 2 * i))
         .collect();
@@ -508,11 +520,17 @@ pub fn pdf_document(
         }
         font_objects.extend(objs);
     }
+    let fonts = format!("/Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R{resources} >>");
+    let xobject = if form.is_some() {
+        format!(" /XObject << /D {form_number} 0 R >>")
+    } else {
+        String::new()
+    };
     for (i, content) in pages.iter().enumerate() {
         objects.push(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width:.2} {height:.2}] \
-                 /Resources << /Font << /F1 3 0 R /F2 4 0 R /F3 5 0 R{resources} >> >> /Contents {} 0 R >>",
+                 /Resources << {fonts}{xobject} >> /Contents {} 0 R >>",
                 first_page + 2 * i + 1
             )
             .into_bytes(),
@@ -521,6 +539,18 @@ pub fn pdf_document(
             format!(
                 "<< /Length {} >>\nstream\n{content}\nendstream",
                 content.len() + 1
+            )
+            .into_bytes(),
+        );
+    }
+    if let Some(form) = form {
+        let [x0, y0, x1, y1] = form.bbox;
+        objects.push(
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [{x0:.2} {y0:.2} {x1:.2} {y1:.2}] \
+                 /Resources << {fonts} >> /Length {} >>\nstream\n{}\nendstream",
+                form.content.len() + 1,
+                form.content
             )
             .into_bytes(),
         );
@@ -574,6 +604,16 @@ pub fn to_pdf_with_fonts(
     let mut unicode = fonts;
     let ops = diagram_ops(tables, relations, show_schema, &mut unicode);
     let (pw, ph) = plan.printable();
+    // The diagram is written once; each page clips and moves it into place.
+    let form = PdfForm {
+        content: &ops,
+        bbox: [
+            bounds.min.x - 1.0,
+            bounds.min.y - 1.0,
+            bounds.max.x + 1.0,
+            bounds.max.y + 1.0,
+        ],
+    };
     let pages: Vec<String> = plan
         .tiles()
         .into_iter()
@@ -582,14 +622,20 @@ pub fn to_pdf_with_fonts(
             let (tx, ty) = (bounds.min.x + ox, bounds.min.y + oy);
             format!(
                 "q {MARGIN_PT:.2} {MARGIN_PT:.2} {pw:.2} {ph:.2} re W n\n\
-                 {s:.5} 0 0 {:.5} {:.3} {:.3} cm\n{ops}Q",
+                 {s:.5} 0 0 {:.5} {:.3} {:.3} cm\n/D Do\nQ",
                 -s,
                 MARGIN_PT - tx * s,
                 plan.page_height - MARGIN_PT + ty * s
             )
         })
         .collect();
-    pdf_document(&pages, plan.page_width, plan.page_height, unicode.as_ref())
+    pdf_document(
+        &pages,
+        Some(form),
+        plan.page_width,
+        plan.page_height,
+        unicode.as_ref(),
+    )
 }
 
 // ---- printing -----------------------------------------------------------------------------
@@ -1280,9 +1326,37 @@ mod tests {
         assert_eq!((half.columns, half.rows), (1, 1));
     }
 
+    /// A diagram tiled over many pages is written once, as a Form XObject each page places.
+    #[test]
+    fn a_tiled_diagram_is_written_once() {
+        let mut table = sample(
+            "orders",
+            &[("id", "integer", true), ("note", "text", false)],
+        );
+        table.position = Pos2::new(1500.0, 1500.0);
+        let other = sample("customers", &[("id", "integer", true)]);
+        let s = settings(
+            Paper::A4,
+            Orientation::Portrait,
+            PageFit::Tile { percent: 400 },
+        );
+        let pdf = to_pdf(&[table, other], &[], false, &s);
+        let text = String::from_utf8_lossy(&pdf);
+        let pages = text.matches("/Type /Page ").count();
+        assert!(pages > 4, "{pages} pages");
+        assert_eq!(text.matches("/Subtype /Form").count(), 1);
+        assert_eq!(text.matches("/D Do").count(), pages);
+    }
+
     #[test]
     fn the_pdf_is_well_formed() {
-        let pdf = pdf_document(&["0 0 m 10 10 l S".into(), "".into()], 595.0, 842.0, None);
+        let pdf = pdf_document(
+            &["0 0 m 10 10 l S".into(), "".into()],
+            None,
+            595.0,
+            842.0,
+            None,
+        );
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.starts_with("%PDF-1.4"));
         assert!(text.contains("/Count 2"));
@@ -1537,7 +1611,7 @@ mod tests {
         );
         let ops = diagram_ops(std::slice::from_ref(&table), &[], false, &mut fonts);
         let page = format!("1 0 0 -1 30 800 cm\n{ops}");
-        let pdf = pdf_document(&[page], 595.0, 842.0, fonts.as_ref());
+        let pdf = pdf_document(&[page], None, 595.0, 842.0, fonts.as_ref());
         std::fs::write(PathBuf::from(dir).join("custom.pdf"), pdf).unwrap();
     }
 }

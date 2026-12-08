@@ -166,7 +166,9 @@ reach.
   - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash, computed in the background (a spinner shows meanwhile), and checked in constant time; when the system gives no random bytes for the salt, Set PIN shows the coded error (`GGS-SEC-0003`) and keeps the old PIN. It is a
     convenience lock for an unattended window, not protection of the data: a short PIN read from
     a copied settings file can be found by trying them all.
-  - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed. The PIN
+  - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed: an
+    opaque cover hides the whole workspace from the first frame, with the lock card (PIN field
+    and **Unlock**) drawn on top of it. The PIN
     is checked in the background; after a wrong one **Unlock** stays disabled a little longer
     each time (up to 1.5 seconds), while the window keeps drawing.
   - **Disconnect after idle** (minutes, 0 = never) closes idle connections; their tabs stay open

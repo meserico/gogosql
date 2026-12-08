@@ -136,3 +136,13 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [SQL: DDL generation, query reader and writer, dialects (cycle 14)](2026-12-08-c14-sql-ddl-query.md) | 0 | 7 | 4 | Fixed |
 | [Data: sessions, database copy and jobs (cycle 14)](2026-12-08-c14-data-session-copy-jobs.md) | 1 | 4 | 5 | Fixed |
 | [Providers: drivers and dialects (cycle 14)](2026-12-08-c14-providers-drivers.md) | 0 | 4 | 3 | Fixed |
+
+## Cycle 15 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: documents (cycle 15)](2026-12-08-c15-ui-documents.md) | 0 | 3 | 9 | Fixed |
+| [Interface: app, shell, tools, admin dialogs (cycle 15)](2026-12-08-c15-ui-app-tools.md) | 0 | 4 | 12 | Fixed |
+| [Transfer, tunnels and plugins (cycle 15)](2026-12-08-c15-transfer-tunnel-plugins.md) | 1 | 9 | 9 | Fixed |
+| [Interface: overlays, coverage pass (cycle 15)](2026-12-08-c15-overlays-coverage.md) | 0 | 2 | 8 | Fixed |
+| [Interface: admin dialogs and demo, coverage pass (cycle 15)](2026-12-08-c15-admin-coverage.md) | 2 | 8 | 11 | Fixed |

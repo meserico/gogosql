@@ -68,7 +68,10 @@ drag connections into them. Renaming a folder moves the folders below it too, em
 included.
 
 The Columns layout draws only the rows in view of each column, so a schema of thousands of
-objects scrolls as freely as the default tree. Its Details pane shows Name, Type (the localized
+objects scrolls as freely as the default tree. A level that could not be read shows the error
+with Retry, as the tree does. A connection opened from a layout shows "Connecting…" until it
+is open; a failed connect or a cancelled password prompt clears it. Refresh drops row counts
+still being read, so old counts never come back into the refreshed tree. Its Details pane shows Name, Type (the localized
 kind of object), Schema and Qualified name.
 
 ## Properties panel
@@ -130,7 +133,13 @@ Creates a table or changes an existing one, and applies the change directly.
     **Open in editor** copies it to a SQL editor instead. Once the script has run, the
     designer reads the table back under the name the design gives it, so a renamed table
     stays open under its new name and a new table becomes an existing one: the next Apply
-    alters it instead of creating it again. A new table that was only opened (with the `id`
+    alters it instead of creating it again. When the script stops on an error after
+    statements that stayed applied (DDL is not transactional on MySQL, MariaDB and Oracle,
+    or any script not run as one unit), the designer reads the table again (under its new
+    name, or the old one if the rename did not run) and keeps your design, now compared with
+    what the server has: "The script stopped partway. The table was read again: the script now
+    holds only the changes still to apply." The next Apply runs only what is left. A table
+    read that is replaced by another (a reload after Apply) is cancelled. A new table that was only opened (with the `id`
     column it proposes) closes without asking; once anything is edited, closing asks first.
   - Every field and check box of a column row is named for screen readers after its header
     and the column (for example "Nullable, column id"). Two designers open side by side keep
@@ -210,7 +219,9 @@ Steps through a stored routine line by line.
   Continue, Step over, Step into, Stop and Restart. The Call stack, Variables (double-click a value
   to change it) and Result are shown beside the source. Breakpoints are remembered per routine;
   the file is read in the background and Start debugging waits until it is. Arguments are
-  marked "argument" in Variables. Long sources stay smooth: only the lines in view are drawn.
+  marked "argument" in Variables. Long sources stay smooth: only the lines in view are drawn,
+  and the source is split into lines again only when the debugger's state changes, so a routine
+  recompiled with a change of the same length is shown as it is now.
   If the routine's definition cannot be read, the debugger says so instead of waiting.
 - **Keys** (while the debugger tab is in front; the toolbar tooltips show the keys in force):
   Step into F11, Step over F10, Continue F5, Stop Shift+F5. Step into and Step over can be
@@ -249,7 +260,9 @@ Steps through a stored routine line by line.
   sends both to the apply dialog every administration change uses: it shows them, asks on a
   Production connection, refuses on a read-only one and runs the specification first; when it
   fails the body is not run. Once the run ends, the editor lists "Compiled without errors." or,
-  under "Compilation errors (type, line:column, text):", the engine's errors. Sync body adds a
+  under "Compilation errors (type, line:column, text):", the engine's errors; a run that failed
+  says "The compile run failed: see the apply dialog's log.", and closing the apply dialog
+  without running gives Compile back at once. Sync body adds a
   stub for every procedure and function the specification declares and the body lacks (quoted
   names included; headings inside comments and strings are ignored).
 - **Engines:** Oracle.
@@ -266,7 +279,7 @@ Steps through a stored routine line by line.
     Minimum, Maximum, Cache, Cycle, or type a value in Restart with. The Statement below the form
     is the ALTER SEQUENCE with only what changed; Preview SQL runs it after confirmation. A box
     holding something that is not a number says "A number box holds something that is not a
-    number." instead of a statement.
+    number." instead of a statement, and an Increment of 0 says "The increment cannot be 0.".
   - Edit trigger opens the trigger's definition in its own tab. Save (Ctrl+S) shows the
     statements first and runs them after confirmation; a line under the toolbar says how this
     engine replaces the trigger: CREATE OR REPLACE TRIGGER on Oracle (a definition that does not
@@ -291,9 +304,10 @@ Steps through a stored routine line by line.
   Empty (TRUNCATE)… (tables), Drop…; on a view also Delete view…, on a routine Delete routine….
 - **How:** each opens the statement in a dialog where you can read and edit it before running.
   Drop lets you type `CASCADE` to drop dependent objects too (PostgreSQL, DuckDB, Oracle).
-- **Notes:** destructive actions are labelled "Run — cannot be undone"; on a production connection
-  you must tick "I understand this changes a Production server"; a read-only connection cannot run
-  them. Renaming is not available for every object on every engine (the entry says so on hover).
+- **Notes:** destructive actions are labelled "Run — cannot be undone"; where the connection's
+  safety rules confirm writes (Production by default) you must tick "I understand this changes …
+  (…)"; a rule that blocks structure or data changes disables the run with the reason; a
+  read-only connection cannot run them. Renaming is not available for every object on every engine (the entry says so on hover).
 
 ## Constraints and table options
 
@@ -318,7 +332,10 @@ Steps through a stored routine line by line.
 
 - **Where:** context menu on a table, or on a multi-selection of tables > Maintenance.
 - **How:** the statements are previewed, then run; with several tables you can continue after
-  errors and get a report.
+  errors and get a report. An operation none of the selected objects supports is disabled.
+  Drop on a multi-selection is disabled when no selected object can be dropped; otherwise the
+  title names only the objects that will be dropped, and the message lists the others as
+  "Skipped, this engine cannot drop them here: …".
 
 | Engine | Operations |
 |---|---|

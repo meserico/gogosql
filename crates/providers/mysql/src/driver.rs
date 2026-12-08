@@ -254,6 +254,13 @@ mod session {
             &mut self.conn
         }
 
+        /// Whether the server reported a tracked session variable changed. While a result is
+        /// still arriving the connection belongs to the cursor and its final OK packet (which
+        /// carries the report) has not come: the report waits in the connection until then.
+        pub(super) fn take_session_variables_changed(&mut self) -> bool {
+            self.cursor.is_none() && self.conn.take_session_variables_changed()
+        }
+
         pub(super) fn has_cursor(&self) -> bool {
             self.cursor.is_some()
         }
@@ -485,6 +492,10 @@ impl DriverConnection for MySqlConnection {
     /// Nothing else can run on the connection while a result is pending.
     fn keeps_cursor_across_commands(&self) -> bool {
         false
+    }
+
+    fn take_session_variables_changed(&mut self) -> bool {
+        self.session.take_session_variables_changed()
     }
 
     fn run(

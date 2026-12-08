@@ -18,7 +18,8 @@ use std::path::PathBuf;
 pub struct LocalHistory {
     document: DocumentId,
     path: PathBuf,
-    current: String,
+    /// The editor's text, shared with each revision read (never cloned per read).
+    current: std::sync::Arc<str>,
     revisions: Vec<Revision>,
     /// The date of every revision, formatted once when the listing arrives.
     dates: Vec<String>,
@@ -30,8 +31,8 @@ pub struct LocalHistory {
     failed: Option<String>,
     /// Lines added and removed against the current text, computed once per revision read.
     changes: (usize, usize),
-    /// The selected revision, read on a background task.
-    reading: Option<Pending<Vec<u8>>>,
+    /// The selected revision, read, decoded, compared and line-indexed on a background task.
+    reading: Option<Pending<ReadRevision>>,
     /// The list of revisions, read on a background task when the dialog opens.
     listing: Option<Pending<Vec<Revision>>>,
     /// Why the list of revisions could not be read.
@@ -50,7 +51,7 @@ impl LocalHistory {
         Self {
             document,
             path,
-            current,
+            current: std::sync::Arc::from(current),
             revisions: Vec::new(),
             dates: Vec::new(),
             selected: None,
@@ -91,11 +92,18 @@ impl LocalHistory {
             self.line_starts.clear();
             self.failed = None;
             self.changes = (0, 0);
-            self.reading = Some(crate::results::file_io::spawn_read(
-                state,
-                r.file.clone(),
-                crate::results::file_io::MAX_LOAD_BYTES,
-            ));
+            let file = r.file.clone();
+            let current = self.current.clone();
+            let task = BackgroundTaskDescriptor::new("Task_ReadingFile")
+                .category(BackgroundTaskCategory::General);
+            self.reading = Some(state.spawn(task, move |_, cancel| {
+                let bytes = crate::results::file_io::read_limited(
+                    &file,
+                    crate::results::file_io::MAX_LOAD_BYTES,
+                )?;
+                cancel.check()?;
+                Ok(prepare(bytes, &current))
+            }));
         }
     }
 
@@ -107,16 +115,16 @@ impl LocalHistory {
     }
 
     /// Keeps the outcome of a revision read: its text, or the error shown in the pane.
-    fn apply_read(&mut self, state: &AppState, done: gogosql_abstractions::GgsResult<Vec<u8>>) {
+    fn apply_read(
+        &mut self,
+        state: &AppState,
+        done: gogosql_abstractions::GgsResult<ReadRevision>,
+    ) {
         match done {
-            Ok(bytes) => {
-                let text = match String::from_utf8(bytes) {
-                    Ok(text) => text,
-                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                };
-                self.changes = line_changes(&text, &self.current);
-                self.line_starts = line_starts(&text);
-                self.text = Some(text);
+            Ok(read) => {
+                self.changes = read.changes;
+                self.line_starts = read.line_starts;
+                self.text = Some(read.text);
             }
             Err(e) => {
                 self.text = None;
@@ -128,6 +136,29 @@ impl LocalHistory {
     /// Restore and Copy act only on a revision that was read successfully.
     fn readable(&self) -> Option<&str> {
         self.text.as_deref()
+    }
+}
+
+/// A revision as the pane shows it, prepared off the UI thread.
+#[derive(Debug, PartialEq)]
+struct ReadRevision {
+    text: String,
+    /// Lines added and removed against the current text.
+    changes: (usize, usize),
+    line_starts: Vec<usize>,
+}
+
+/// Decodes a revision's bytes (lossily when they are not UTF-8), compares it with `current`
+/// and indexes its lines: the work of a read, done on the background task.
+fn prepare(bytes: Vec<u8>, current: &str) -> ReadRevision {
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    ReadRevision {
+        changes: line_changes(&text, current),
+        line_starts: line_starts(&text),
+        text,
     }
 }
 
@@ -284,7 +315,9 @@ impl Overlay for LocalHistory {
                     let task = BackgroundTaskDescriptor::new("LocalHistory_Restore")
                         .category(BackgroundTaskCategory::General)
                         .not_cancellable();
-                    let _kept = state.spawn(task, move |_, _| store.add(&path, &current));
+                    state
+                        .spawn(task, move |_, _| store.add(&path, &current))
+                        .detach();
                     state.send(wb(W::ReplaceEditorText(self.document, text.to_owned())));
                     result = OverlayResult::Close;
                 }
@@ -322,5 +355,17 @@ mod tests {
         assert_eq!(lines, ["a", "bb", "", "ccc"]);
         assert_eq!(line_starts("x\n").len(), 1);
         assert_eq!(line_starts("").len(), 1);
+    }
+
+    #[test]
+    fn a_read_is_decoded_compared_and_indexed_in_one_step() {
+        let read = prepare(b"a\nb\nc".to_vec(), "a\nc\nd\ne");
+        assert_eq!(read.text, "a\nb\nc");
+        assert_eq!(read.changes, (2, 1));
+        assert_eq!(read.line_starts, vec![0, 2, 4]);
+        // Bytes that are not UTF-8 are shown, not refused.
+        let lossy = prepare(vec![b'x', 0xff, b'\n', b'y'], "");
+        assert_eq!(lossy.line_starts.len(), 2);
+        assert!(lossy.text.starts_with('x'));
     }
 }

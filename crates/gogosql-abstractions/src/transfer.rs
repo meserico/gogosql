@@ -26,6 +26,11 @@ pub struct InferredColumn {
     pub is_nullable: bool,
     /// The engine type the user chose, in the dialect's words; `None` uses the dialect's match.
     pub type_name: Option<String>,
+    /// The position of the source column it describes ([`ColumnMapping::source_index`]): two
+    /// file columns whose names differ only by case (`Id`, `ID`) keep their own types. `None`
+    /// in definitions saved before it existed, which are matched by name.
+    #[serde(default)]
+    pub source_index: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +328,11 @@ pub struct ImportedColumn {
     pub target_column: String,
     pub is_included: bool,
     pub type_name: Option<String>,
+    /// The source column's position: a restored choice goes back to that column even when
+    /// another one differs from it only by case. `None` in entries saved before it existed,
+    /// which are matched by name.
+    #[serde(default)]
+    pub source_index: Option<usize>,
 }
 
 /// An import with every choice it was made with; also the body of a `.ggsimport` file.

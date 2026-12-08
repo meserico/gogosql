@@ -12,7 +12,6 @@ use crate::tasks::{Pending, take_finished};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, GgsError,
 };
-use std::sync::Arc;
 
 /// One change to the saved connections.
 pub enum Change {
@@ -89,7 +88,7 @@ impl SavedConnections {
                 state.report(error, key);
             }
             match landed.saved {
-                Ok(saved) => state.saved_connections = Arc::new(saved),
+                Ok(saved) => state.set_saved_connections(saved),
                 Err(error) => {
                     state.report(&error, "Connection_SavedLoadFailed");
                 }

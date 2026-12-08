@@ -110,6 +110,11 @@ pub struct PluginStore {
     pub plugins: Vec<Installed>,
     /// Plugins that failed to load, with the reason.
     pub broken: Vec<(String, String)>,
+    /// Stored states no loaded module claimed (a module that failed to load, or whose files are
+    /// briefly missing): written back unchanged by [`Self::snapshot`], so saving another
+    /// plugin's state never drops their consents and limits. Removing or reinstalling the
+    /// plugin by id discards its entry.
+    orphans: Vec<PluginState>,
 }
 
 /// The name (without `.json`) of the store's state file; no plugin may take it as its id.
@@ -168,11 +173,13 @@ impl PluginStore {
     pub fn reload(&mut self) {
         self.plugins.clear();
         self.broken.clear();
+        self.orphans.clear();
         let states: StateFile = std::fs::read_to_string(self.state_path())
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            self.orphans = states.plugins;
             return;
         };
         let mut paths: Vec<PathBuf> = entries
@@ -235,6 +242,11 @@ impl PluginStore {
                 )),
             }
         }
+        self.orphans = states
+            .plugins
+            .into_iter()
+            .filter(|s| !self.plugins.iter().any(|p| p.manifest.id == s.id))
+            .collect();
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -247,7 +259,13 @@ impl PluginStore {
             dir: self.dir.clone(),
             path: self.state_path(),
             file: StateFile {
-                plugins: self.plugins.iter().map(|p| p.state.clone()).collect(),
+                plugins: self
+                    .plugins
+                    .iter()
+                    .map(|p| &p.state)
+                    .chain(&self.orphans)
+                    .cloned()
+                    .collect(),
             },
         }
     }
@@ -317,6 +335,7 @@ impl PluginStore {
         // The new state goes to disk before the new files: it names the new fingerprint, which
         // the old module does not have.
         self.plugins.retain(|p| p.manifest.id != manifest.id);
+        self.orphans.retain(|s| s.id != manifest.id);
         self.plugins.push(Installed {
             manifest: manifest.clone(),
             state,
@@ -343,6 +362,7 @@ impl PluginStore {
             let _ = std::fs::remove_file(p.path.with_extension("json"));
         }
         self.plugins.retain(|p| p.manifest.id != id);
+        self.orphans.retain(|s| s.id != id);
         self.save().map_err(|e| e.to_string())
     }
 
@@ -527,6 +547,53 @@ mod tests {
             store.broken[0].1.contains("demo.twin"),
             "{:?}",
             store.broken
+        );
+    }
+
+    #[test]
+    fn the_state_of_a_module_that_fails_to_load_survives_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let wasm = wat::parse_str(MODULE).unwrap();
+        for id in ["demo.a", "demo.b"] {
+            std::fs::write(dir.path().join(format!("{id}.wasm")), &wasm).unwrap();
+            std::fs::write(
+                dir.path().join(format!("{id}.json")),
+                format!(r#"{{"id":"{id}","name":"N","permissions":["commands"],"commands":[{{"id":"hi","title":"Hi"}}]}}"#),
+            )
+            .unwrap();
+        }
+        let mut store = PluginStore::open(dir.path());
+        for id in ["demo.a", "demo.b"] {
+            let state = &mut store.get_mut(id).unwrap().state;
+            state.enabled = true;
+            state.query_consents.push("c1".into());
+            state.export_limit_mib = 7;
+        }
+        store.save().unwrap();
+        // The sidecar manifest of b is briefly unreadable: b is broken, a's state is saved.
+        let side = dir.path().join("demo.b.json");
+        let text = std::fs::read(&side).unwrap();
+        std::fs::remove_file(&side).unwrap();
+        let mut store = PluginStore::open(dir.path());
+        assert_eq!(store.broken.len(), 1);
+        store.get_mut("demo.a").unwrap().state.enabled = false;
+        store.save().unwrap();
+        std::fs::write(&side, text).unwrap();
+        let mut again = PluginStore::open(dir.path());
+        let b = &again.get("demo.b").unwrap().state;
+        assert!(b.enabled && b.query_consents == ["c1"] && b.export_limit_mib == 7);
+        assert!(!again.get("demo.a").unwrap().state.enabled);
+        // Removing a plugin drops its state, broken or not.
+        std::fs::remove_file(dir.path().join("demo.b.json")).unwrap();
+        again.reload();
+        again.remove("demo.b").unwrap();
+        assert!(
+            again
+                .snapshot()
+                .file
+                .plugins
+                .iter()
+                .all(|s| s.id != "demo.b")
         );
     }
 

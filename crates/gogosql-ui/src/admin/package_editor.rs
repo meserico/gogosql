@@ -4,7 +4,7 @@
 //! from `ALL_ERRORS` listed under them once the run ends. "Sync" adds to the body a stub for every
 //! procedure or function the specification declares and the body does not implement yet.
 
-use super::apply_sql::ApplySql;
+use super::apply_sql::{ApplySql, RunSignal, RunState};
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::overlays::{Overlay, OverlayResult};
@@ -30,7 +30,7 @@ pub struct PackageEditor {
     /// The compiler's errors, read once the compile run has ended.
     compiling: Option<Pending<Vec<String>>>,
     /// Raised by the apply dialog when the compile run ends.
-    compiled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    compiled: Option<RunSignal>,
     /// Compiler errors (or the outcome) of the last compilation.
     log: Vec<String>,
     error: Option<String>,
@@ -137,13 +137,13 @@ impl PackageEditor {
             return;
         }
         let shown = parts.join("\n/\n");
-        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self.compiled = Some(flag.clone());
+        let signal = RunSignal::default();
+        self.compiled = Some(signal.clone());
         self.log.clear();
         state.send(
             ApplySql::new(self.session.clone(), t("Package_Compile"), String::new())
                 .statements(shown, parts)
-                .on_finish(flag)
+                .report_to(signal)
                 .boxed(),
         );
     }
@@ -172,7 +172,7 @@ impl PackageEditor {
                     .map(|v| v.to_invariant_string().unwrap_or_default())
                     .collect();
                 log.push(format!(
-                    "✗ {} {}:{} {}",
+                    "× {} {}:{} {}",
                     cells.first().cloned().unwrap_or_default(),
                     cells.get(1).cloned().unwrap_or_default(),
                     cells.get(2).cloned().unwrap_or_default(),
@@ -208,22 +208,29 @@ impl Overlay for PackageEditor {
             Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
-        if self
-            .compiled
-            .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
-        {
-            self.compiled = None;
-            self.read_errors(state);
+        // The compiler's errors are read only after a run that reached the server; a dialog
+        // closed without running gives Compile back, a failed run says so.
+        match self.compiled.as_ref().map(RunSignal::get) {
+            Some(RunState::Succeeded) => {
+                self.compiled = None;
+                self.read_errors(state);
+            }
+            Some(RunState::Failed) => {
+                self.compiled = None;
+                self.log = vec![format!("× {}", t("Package_CompileFailed"))];
+            }
+            Some(RunState::NotRun) => self.compiled = None,
+            Some(RunState::Pending) | None => {}
         }
         match take_finished(&mut self.compiling) {
             Some(Ok(log)) => self.log = log,
             Some(Err(e)) => {
-                self.log = vec![format!("✗ {}", crate::results::file_io::error_text(&e))]
+                self.log = vec![format!("× {}", crate::results::file_io::error_text(&e))]
             }
             None => {}
         }
-        if self.loading.is_some() || self.compiling.is_some() || self.compiled.is_some() {
+        // The apply dialog above draws every frame while it is open; no timer is needed for it.
+        if self.loading.is_some() || self.compiling.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(120));
         }

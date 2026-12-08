@@ -15,6 +15,37 @@ use gogosql_abstractions::{
     NotificationSeverity,
 };
 
+/// The shortest passphrase accepted, in characters (not bytes).
+const MIN_PASSPHRASE_CHARS: usize = 6;
+
+/// A passphrase whose bytes are overwritten when it is dropped.
+struct Passphrase(String);
+
+impl Drop for Passphrase {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Overwrites a secret's bytes, then empties it.
+fn wipe(text: &mut String) {
+    let mut bytes = std::mem::take(text).into_bytes();
+    bytes.fill(0);
+    // Kept observable, so the fill is not dropped as a dead store.
+    std::hint::black_box(&bytes);
+}
+
+/// Why an export passphrase cannot be used yet (the reason key), or `None` when it can.
+fn passphrase_problem(passphrase: &str, again: &str) -> Option<&'static str> {
+    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+        Some("Connections_PassphraseTooShort")
+    } else if passphrase != again {
+        Some("Connections_PassphraseMismatch")
+    } else {
+        None
+    }
+}
+
 /// What the background work of the dialog hands back.
 enum Outcome {
     /// How many connections were written, and where.
@@ -33,6 +64,8 @@ pub struct ConnectionsIo {
     include_secrets: bool,
     encrypt: bool,
     passphrase: String,
+    /// The passphrase typed again (export only): a typo would make the file unreadable.
+    passphrase_again: String,
     dialog: Option<PendingDialog>,
     /// The export or import running: the passphrase key derivation and the file are handled
     /// on the task service, never on the UI thread.
@@ -52,6 +85,7 @@ impl ConnectionsIo {
             include_secrets: false,
             encrypt: false,
             passphrase: String::new(),
+            passphrase_again: String::new(),
             dialog: None,
             working: None,
             message: None,
@@ -61,7 +95,9 @@ impl ConnectionsIo {
     /// Starts writing or reading the file the user chose.
     fn start(&mut self, state: &AppState, path: std::path::PathBuf) {
         self.message = None;
-        let passphrase = self.passphrase.clone();
+        // Moved into the task, not copied: the dialog keeps no passphrase once the work starts.
+        let passphrase = Passphrase(std::mem::take(&mut self.passphrase));
+        wipe(&mut self.passphrase_again);
         if self.export {
             let registry = state.registry.clone();
             let chosen: Vec<(ConnectionDescriptor, Vec<String>)> = self
@@ -88,7 +124,7 @@ impl ConnectionsIo {
                     &descriptors,
                     &names,
                     include_secrets,
-                    encrypt.then_some(passphrase.as_str()),
+                    encrypt.then_some(passphrase.0.as_str()),
                 )?;
                 // Closing the dialog during the key derivation leaves no file behind.
                 cancel.check()?;
@@ -111,7 +147,7 @@ impl ConnectionsIo {
                 let bytes = std::fs::read(&path)?;
                 let import = gogosql_persistence::import_connections(
                     &bytes,
-                    Some(passphrase.as_str()),
+                    Some(passphrase.0.as_str()),
                     &executable,
                 )?;
                 // Saved here, off the UI thread: a large file never stalls the window.
@@ -243,6 +279,22 @@ impl Overlay for ConnectionsIo {
                 ),
                 crate::i18n::t("Connections_Passphrase"),
             );
+            if self.export {
+                crate::workspace::keyboard::named(
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.passphrase_again)
+                            .password(true)
+                            .hint_text(t("Connections_PassphraseAgain"))
+                            .desired_width(f32::INFINITY),
+                    ),
+                    crate::i18n::t("Connections_PassphraseAgain"),
+                );
+                if !self.passphrase.is_empty()
+                    && let Some(key) = passphrase_problem(&self.passphrase, &self.passphrase_again)
+                {
+                    ui.label(RichText::new(t(key)).size(12.0).color(p.warning));
+                }
+            }
         }
         if let Some((ok, message)) = &self.message {
             ui.add_space(6.0);
@@ -251,7 +303,8 @@ impl Overlay for ConnectionsIo {
         ui.add_space(12.0);
         let can = !self.export
             || (self.chosen.iter().any(|(_, c)| *c)
-                && (!self.encrypt || self.passphrase.len() >= 6));
+                && (!self.encrypt
+                    || passphrase_problem(&self.passphrase, &self.passphrase_again).is_none()));
         ui.allocate_ui_with_layout(
             egui::vec2(ui.available_width(), super::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
@@ -302,5 +355,24 @@ impl Overlay for ConnectionsIo {
                 .request_repaint_after(std::time::Duration::from_millis(150));
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{passphrase_problem, wipe};
+
+    #[test]
+    fn the_passphrase_counts_characters_and_must_be_typed_twice() {
+        // Three accented letters are six bytes but three characters.
+        assert!(passphrase_problem("èàù", "èàù").is_some());
+        assert_eq!(
+            passphrase_problem("secret", "secreT"),
+            Some("Connections_PassphraseMismatch")
+        );
+        assert_eq!(passphrase_problem("sécrèt", "sécrèt"), None);
+        let mut s = String::from("secret");
+        wipe(&mut s);
+        assert!(s.is_empty());
     }
 }

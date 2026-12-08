@@ -317,6 +317,7 @@ pub fn tick(state: &mut AppState) {
         if changed {
             save(state, &mut s);
         }
+        wake_up(state, &s);
         return;
     }
     s.last_check = Some(Instant::now());
@@ -374,11 +375,79 @@ pub fn tick(state: &mut AppState) {
     if changed {
         save(state, &mut s);
     }
+    wake_up(state, &s);
+}
+
+/// Asks for the next frame only when there is something to do: soon while a task runs, at the
+/// earliest next run otherwise (never before the next check is allowed, at most an hour away,
+/// so a clock change is noticed), and not at all with no enabled task.
+fn wake_up(state: &AppState, s: &Scheduler) {
     if !s.running.is_empty() {
         state.ctx.request_repaint_after(Duration::from_millis(500));
-    } else {
-        state.ctx.request_repaint_after(Duration::from_secs(5));
+        return;
     }
+    let Some(next) = s
+        .tasks
+        .iter()
+        .filter(|t| t.enabled)
+        .filter_map(|t| t.next_run)
+        .min()
+    else {
+        return;
+    };
+    let until = (next - Utc::now()).to_std().unwrap_or_default();
+    let check = s.last_check.map_or(Duration::ZERO, |at| {
+        Duration::from_secs(5).saturating_sub(at.elapsed())
+    });
+    state
+        .ctx
+        .request_repaint_after(until.max(check).min(Duration::from_secs(3600)));
+}
+
+/// The connection's safety rules applied to a scheduled script, through the one gate of every
+/// operation: what the script does is read from its statements (a file, not read in advance,
+/// counts as changing structure and data). Nobody is there to confirm, so a connection whose
+/// rules ask first refuses the run as one whose rules block it does.
+fn unattended_gate(
+    state: &AppState,
+    descriptor: &ConnectionDescriptor,
+    sql: &str,
+    path: Option<&str>,
+) -> GgsResult<()> {
+    use crate::workspace::safety::{self, Operation};
+    let operation = if path.is_some_and(|p| !p.trim().is_empty()) {
+        Operation {
+            structure: true,
+            data: true,
+            scripts: true,
+            ..Operation::default()
+        }
+    } else {
+        let statements = state
+            .registry
+            .find(&descriptor.provider_id)
+            .map(|p| p.dialect().split(sql))
+            .unwrap_or_default();
+        let mut op = Operation::of_kinds(statements.iter().map(|s| s.kind));
+        op.scripts = statements.len() > 1;
+        op
+    };
+    let gate = safety::gate(state, descriptor, operation);
+    if let Some(reason) = gate.refusal_text(descriptor) {
+        return Err(GgsError::detailed(
+            gogosql_abstractions::ErrorDetail::new("Schedule_SafetyRefused")
+                .code("GGS-SCHED-0005")
+                .arg(reason),
+        ));
+    }
+    if gate.confirm {
+        return Err(GgsError::detailed(
+            gogosql_abstractions::ErrorDetail::new("Schedule_NeedsConfirmation")
+                .code("GGS-SCHED-0006")
+                .arg(crate::workspace::connection_name(descriptor)),
+        ));
+    }
+    Ok(())
 }
 
 fn descriptor_of(state: &AppState, id: uuid::Uuid) -> GgsResult<ConnectionDescriptor> {
@@ -437,7 +506,9 @@ fn start(
                 let admin = session.0.provider().admin();
                 let extension = admin.backup_extension(compressed);
                 let base = if database.is_empty() {
-                    descriptor.display_name.clone()
+                    // Named as the interface shows the connection: privacy mode keeps the
+                    // real name out of the file name too.
+                    crate::workspace::connection_name(&descriptor)
                 } else {
                     database.clone()
                 };
@@ -506,6 +577,7 @@ fn start(
             path,
         } => {
             let descriptor = descriptor_of(state, connection_id)?;
+            unattended_gate(state, &descriptor, &sql, path.as_deref())?;
             Ok(state.spawn(task_descriptor, move |ctx, cancel| {
                 // A file is streamed a window at a time, never read whole.
                 let source = match path.as_deref().filter(|p| !p.trim().is_empty()) {
@@ -544,7 +616,7 @@ fn start(
                                     .chars()
                                     .take(400)
                                     .collect();
-                                format!("✗ {head}: {text}")
+                                format!("× {head}: {text}")
                             }
                             gogosql_abstractions::StatementResult::AffectedRows {
                                 affected_rows,
@@ -552,7 +624,7 @@ fn start(
                             } => format!("✓ {head} ({affected_rows})"),
                             _ => format!("✓ {head}"),
                         };
-                        let ok = !line.starts_with('✗');
+                        let ok = !line.starts_with('×');
                         if !ok && failed.is_none() {
                             failed = Some(line.clone());
                         }
@@ -669,7 +741,7 @@ fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
                 .runs
                 .iter()
                 .map(|run| {
-                    let mark = if run.succeeded { "✓" } else { "✗" };
+                    let mark = if run.succeeded { "✓" } else { "×" };
                     let missed = if run.was_missed {
                         format!(" ({})", t("Schedule_Missed"))
                     } else {
@@ -695,8 +767,9 @@ pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(RichText::new(t("Schedule_Title")).family(theme::semibold_family()));
+        // Offered once the saved exports are read: the editor lists them when it opens.
         if ui
-            .add(IconButton::new(icons::PLUS, t("Schedule_New")))
+            .add_enabled(is_loaded(), IconButton::new(icons::PLUS, t("Schedule_New")))
             .clicked()
         {
             state.send(crate::commands::AppCommand::ShowOverlay(Box::new(
@@ -1132,5 +1205,64 @@ impl Overlay for ScheduleEditor {
             },
         );
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::{ConnectionEnvironment, ProviderId};
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir);
+        let stores = crate::stores::Stores::open(&paths, gogosql_providers::registry());
+        AppState::new(egui::Context::default(), paths, stores)
+    }
+
+    fn descriptor(environment: ConnectionEnvironment) -> ConnectionDescriptor {
+        ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "db".into(),
+            provider_id: ProviderId::new("sqlite"),
+            parameters: Default::default(),
+            environment,
+            is_read_only: false,
+        }
+    }
+
+    fn code(r: GgsResult<()>) -> Option<String> {
+        match r {
+            Err(GgsError::Detailed(d)) => d.code.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn scheduled_scripts_go_through_the_safety_gate() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = state(dir.path());
+        let dev = descriptor(ConnectionEnvironment::Development);
+        assert!(unattended_gate(&app, &dev, "DROP TABLE t", None).is_ok());
+        // Production asks before writes: nobody is there to answer.
+        let prod = descriptor(ConnectionEnvironment::Production);
+        assert_eq!(
+            code(unattended_gate(&app, &prod, "DROP TABLE t", None)).as_deref(),
+            Some("GGS-SCHED-0006")
+        );
+        assert!(unattended_gate(&app, &prod, "SELECT 1", None).is_ok());
+        // A blocked kind of change is refused, a file counting as one.
+        app.settings
+            .ext
+            .environments
+            .of_mut(ConnectionEnvironment::Development)
+            .block_structure = true;
+        assert_eq!(
+            code(unattended_gate(&app, &dev, "CREATE TABLE t (x int)", None)).as_deref(),
+            Some("GGS-SCHED-0005")
+        );
+        assert_eq!(
+            code(unattended_gate(&app, &dev, "", Some("/tmp/x.sql"))).as_deref(),
+            Some("GGS-SCHED-0005")
+        );
     }
 }

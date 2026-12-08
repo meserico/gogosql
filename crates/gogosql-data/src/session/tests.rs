@@ -1213,6 +1213,40 @@ fn keep_cursor(s: &Session, native: bool) {
 }
 
 #[test]
+fn a_change_reported_while_a_cursor_was_open_is_followed_when_it_closes() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let reads = || provider.server.dialect_reads.load(Ordering::SeqCst);
+    let before = reads();
+    // Reported by the result's final packet, which only comes as the cursor is read to its end.
+    keep_cursor(&s, true);
+    provider
+        .server
+        .session_variables_changed
+        .store(true, Ordering::SeqCst);
+    s.close_cursor(9);
+    assert_eq!(reads(), before + 1, "closing the cursor follows the change");
+    // Read before the next run's first statement, not after it.
+    keep_cursor(&s, true);
+    provider
+        .server
+        .session_variables_changed
+        .store(true, Ordering::SeqCst);
+    let (outcome, _) = run(
+        &s,
+        &request(vec![statement(0, "SELECT 1", StatementKind::Query)]),
+    );
+    outcome.unwrap();
+    assert_eq!(reads(), before + 2);
+    assert!(
+        !provider
+            .server
+            .session_variables_changed
+            .load(Ordering::SeqCst)
+    );
+}
+
+#[test]
 fn reads_close_the_cursors_a_driver_cannot_keep() {
     let provider = FakeProvider::new();
     let s = open(&provider, false);

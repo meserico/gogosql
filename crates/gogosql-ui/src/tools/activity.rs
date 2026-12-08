@@ -10,11 +10,42 @@ use crate::theme::{self, Palette};
 use crate::widgets::{self, IconButton};
 use egui::{Align, Layout, RichText, Ui};
 use gogosql_abstractions::{BackgroundTaskState, NotificationSeverity};
+use gogosql_core::TaskSnapshot;
 
-pub fn task_center(ui: &mut Ui, state: &mut AppState) {
+/// The Task Center's snapshots, taken again only when the task service changed (its version)
+/// or a task is running (its elapsed time moves): an idle panel clones nothing per frame.
+#[derive(Default)]
+pub struct TaskCenterTool {
+    version: Option<u64>,
+    active: Vec<TaskSnapshot>,
+    completed: Vec<TaskSnapshot>,
+}
+
+impl TaskCenterTool {
+    fn refresh(&mut self, state: &AppState) {
+        let version = state.tasks.version();
+        if self.version != Some(version) {
+            self.version = Some(version);
+            self.active = state.tasks.active();
+            self.completed = state.tasks.completed();
+        } else if !self.active.is_empty() {
+            self.active = state.tasks.active();
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
+        self.refresh(state);
+        task_center(ui, state, &self.active, &self.completed);
+    }
+}
+
+fn task_center(
+    ui: &mut Ui,
+    state: &mut AppState,
+    active: &[TaskSnapshot],
+    completed: &[TaskSnapshot],
+) {
     let p = Palette::of(ui.ctx());
-    let active = state.tasks.active();
-    let completed = state.tasks.completed();
     if !active.is_empty() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(250));
@@ -57,8 +88,8 @@ pub fn task_center(ui: &mut Ui, state: &mut AppState) {
                         return;
                     }
                     for (title_key, list) in [
-                        ("TaskCenter_Active", &active),
-                        ("TaskCenter_Completed", &completed),
+                        ("TaskCenter_Active", active),
+                        ("TaskCenter_Completed", completed),
                     ] {
                         if list.is_empty() {
                             continue;
@@ -301,6 +332,8 @@ pub fn notifications(ui: &mut Ui, state: &mut AppState) {
 /// One drawn line of the Messages tool: a message's first line carries its time and source,
 /// the lines after it only their text.
 struct MessageRow {
+    /// The message the line belongs to ([`crate::state::MessageEntry::seq`]).
+    seq: u64,
     time: String,
     source: String,
     text: String,
@@ -310,45 +343,66 @@ struct MessageRow {
 /// The height of a line of the Messages tool (fixed, so only the lines in view are laid out).
 const MESSAGE_ROW: f32 = 18.0;
 
+/// What forces the Messages tool to format every line again: the privacy mode, the open
+/// sessions (their names are redacted), the filter, or a clear. A new message only appends.
+type RowsKey = (bool, u64, bool, u64);
+
 #[derive(Default)]
 pub struct MessagesTool {
     errors_only: bool,
     /// The messages revision last shown: a newer one scrolls to the bottom.
     seen: u64,
-    /// The lines as drawn, formatted once per change of the log, the privacy mode, the open
-    /// sessions (their names are redacted) or the filter.
-    rows: Vec<MessageRow>,
-    rows_key: Option<(u64, bool, u64, bool)>,
+    /// The lines as drawn: new messages are formatted and appended once, the lines of messages
+    /// that left the capped log are dropped from the front.
+    rows: std::collections::VecDeque<MessageRow>,
+    rows_key: Option<RowsKey>,
+    /// The `seq` after the last message formatted.
+    next_seq: u64,
+    /// The messages revision last formatted.
+    rows_rev: u64,
 }
 
 impl MessagesTool {
     fn refresh(&mut self, state: &AppState) {
         let key = (
-            state.messages_rev,
             crate::workspace::privacy(state),
             state.sessions_version,
             self.errors_only,
+            state.messages_cleared,
         );
-        if self.rows_key == Some(key) {
+        if self.rows_key == Some(key) && self.rows_rev == state.messages_rev {
             return;
         }
-        self.rows_key = Some(key);
-        self.rows.clear();
+        if self.rows_key != Some(key) {
+            self.rows_key = Some(key);
+            self.rows.clear();
+            self.next_seq = 0;
+        }
+        self.rows_rev = state.messages_rev;
+        // Lines of messages that left the capped log go first.
+        let oldest = state.messages.front().map_or(u64::MAX, |m| m.seq);
+        while self.rows.front().is_some_and(|r| r.seq < oldest) {
+            self.rows.pop_front();
+        }
+        // Only the messages after the last one formatted (the log is in `seq` order).
+        let start = state.messages.partition_point(|m| m.seq < self.next_seq);
         for m in state
             .messages
-            .iter()
+            .range(start..)
             .filter(|m| !self.errors_only || m.is_error)
         {
             let text = crate::workspace::redact_sessions(state, &m.text);
             let mut lines = text.lines();
-            self.rows.push(MessageRow {
+            self.rows.push_back(MessageRow {
+                seq: m.seq,
                 time: m.timestamp.format("%H:%M:%S").to_string(),
                 source: crate::workspace::private_text(state, &m.source),
                 text: lines.next().unwrap_or_default().to_string(),
                 is_error: m.is_error,
             });
             for line in lines {
-                self.rows.push(MessageRow {
+                self.rows.push_back(MessageRow {
+                    seq: m.seq,
                     time: String::new(),
                     source: String::new(),
                     text: line.to_string(),
@@ -356,6 +410,15 @@ impl MessagesTool {
                 });
             }
         }
+        if let Some(last) = state.messages.back() {
+            self.next_seq = last.seq + 1;
+        }
+    }
+
+    /// The lines as drawn (for tests).
+    #[cfg(test)]
+    fn texts(&self) -> Vec<&str> {
+        self.rows.iter().map(|r| r.text.as_str()).collect()
     }
 
     pub fn ui(&mut self, ui: &mut Ui, state: &mut AppState) {
@@ -406,7 +469,7 @@ impl MessagesTool {
             .stick_to_bottom(stick)
             .show_rows(ui, MESSAGE_ROW, rows.len(), |ui, range| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                for row in &rows[range] {
+                for row in rows.range(range) {
                     ui.allocate_ui_with_layout(
                         egui::vec2(ui.available_width(), MESSAGE_ROW),
                         Layout::left_to_right(Align::Center),
@@ -444,5 +507,44 @@ impl MessagesTool {
                     );
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MessagesTool;
+    use crate::state::{AppState, MESSAGES_CAP};
+
+    fn state(dir: &std::path::Path) -> AppState {
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir);
+        let stores = crate::stores::Stores::open(&paths, gogosql_providers::registry());
+        AppState::new(egui::Context::default(), paths, stores)
+    }
+
+    #[test]
+    fn new_messages_are_appended_and_old_ones_leave_with_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = state(dir.path());
+        let mut tool = MessagesTool::default();
+        state.add_message("s", "one\ntwo", false);
+        tool.refresh(&state);
+        assert_eq!(tool.texts(), ["one", "two"]);
+        state.add_message("s", "three", true);
+        tool.refresh(&state);
+        assert_eq!(tool.texts(), ["one", "two", "three"]);
+        for i in 0..MESSAGES_CAP {
+            state.add_message("s", format!("m{i}"), false);
+        }
+        assert_eq!(state.messages.len(), MESSAGES_CAP);
+        tool.refresh(&state);
+        assert_eq!(tool.texts().len(), MESSAGES_CAP);
+        assert_eq!(tool.texts()[0], "m0");
+        state.clear_messages();
+        state.add_message("s", "fresh", false);
+        tool.refresh(&state);
+        assert_eq!(tool.texts(), ["fresh"]);
+        tool.errors_only = true;
+        tool.refresh(&state);
+        assert!(tool.texts().is_empty());
     }
 }

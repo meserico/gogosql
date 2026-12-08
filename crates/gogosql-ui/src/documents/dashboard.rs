@@ -483,27 +483,36 @@ impl DashboardDocument {
             for (i, spec) in self.spec.variables.iter_mut().enumerate() {
                 let var = &self.variables[i];
                 ui.label(RichText::new(&spec.name).color(p.muted));
-                let before = spec.selected.clone();
+                // Borrowed for the frame: the value is only copied when an option is picked.
                 let shown = if spec.selected.is_empty() {
-                    t("Dashboard_NoValue").to_string()
+                    t("Dashboard_NoValue")
                 } else {
-                    spec.selected.clone()
+                    spec.selected.as_str()
                 };
+                let mut picked = None;
                 let named = egui::ComboBox::from_id_salt(("dash_var", self.id, i))
                     .selected_text(shown)
                     .width(140.0)
                     .show_ui(ui, |ui| {
-                        for option in &var.options {
-                            ui.selectable_value(&mut spec.selected, option.clone(), option);
+                        for (o, option) in var.options.iter().enumerate() {
+                            if ui
+                                .selectable_label(spec.selected == *option, option)
+                                .clicked()
+                            {
+                                picked = Some(o);
+                            }
                         }
                     });
                 widgets::name_combo(&named.response, &spec.name);
+                if let Some(o) = picked
+                    && spec.selected != var.options[o]
+                {
+                    spec.selected.clone_from(&var.options[o]);
+                    changed = Some(i);
+                }
                 if let Some(e) = &var.error {
                     named.response.on_hover_text(e.clone());
                     ui.colored_label(p.danger, icons::ERROR);
-                }
-                if spec.selected != before {
-                    changed = Some(i);
                 }
                 if ui
                     .add(IconButton::new(

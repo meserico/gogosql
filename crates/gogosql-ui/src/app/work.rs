@@ -107,9 +107,8 @@ struct ViewKey {
     today: chrono::NaiveDate,
     documents: usize,
     connections: usize,
-    /// The saved connections' list (replaced whole on every change): a renamed connection
-    /// shows its new name on the cards.
-    saved: usize,
+    /// The saved connections' revision: a renamed connection shows its new name on the cards.
+    saved: u64,
 }
 
 impl Default for WorkState {
@@ -184,7 +183,7 @@ pub fn startup(app: &mut GoGoSqlApp) {
         // The start page, always: the user picks the session to open (the last one is
         // preselected, so Enter carries on where they left off).
         app.work.page = Some(crate::shell::sessions_page::SessionsPage::opening());
-        app.work.last_saved = fingerprint(&app.work.sessions);
+        app.work.last_saved = fingerprint(&mut app.work.sessions);
         publish(app);
         return;
     }
@@ -207,7 +206,7 @@ pub fn startup(app: &mut GoGoSqlApp) {
         ask_reconnect(app, &record);
     }
     restore_explorer_layout(app, active);
-    app.work.last_saved = fingerprint(&app.work.sessions);
+    app.work.last_saved = fingerprint(&mut app.work.sessions);
     publish(app);
 }
 
@@ -265,7 +264,7 @@ fn refresh_view(app: &mut GoGoSqlApp, ctx: &egui::Context) {
             .opened
             .get(&app.work.active)
             .map_or(0, HashSet::len),
-        saved: Arc::as_ptr(&app.state.saved_connections).cast::<()>() as usize,
+        saved: app.state.saved_connections_rev,
     };
     if app.work.view_key == Some(key) {
         return;
@@ -476,7 +475,7 @@ pub(super) fn demo_sessions(app: &mut GoGoSqlApp) {
             ..Default::default()
         },
     ];
-    Arc::make_mut(&mut app.state.saved_connections).extend(connections);
+    app.state.saved_connections_mut().extend(connections);
     app.work.active = sessions[0].id;
     app.work.sessions = WorkSessions {
         active: Some(sessions[0].id),
@@ -903,7 +902,7 @@ pub fn save(app: &mut GoGoSqlApp) {
         }
     }
     sessions.active = Some(active);
-    let hash = fingerprint(&sessions);
+    let hash = fingerprint(&mut sessions);
     if hash != app.work.last_saved {
         app.work.revision = app.work.revision.wrapping_add(1);
         // Timestamps only for what really changed.
@@ -912,6 +911,8 @@ pub fn save(app: &mut GoGoSqlApp) {
                 record.updated = Some(chrono::Utc::now());
             }
         }
+        // The fingerprint leaves the timestamps out, so the new `updated` alone never makes
+        // the next autosave write again.
         app.work.last_saved = hash;
         // Serialized and written by the stores' background writer, not on the UI thread.
         app.state.stores.save_work_sessions(sessions.clone());
@@ -920,8 +921,9 @@ pub fn save(app: &mut GoGoSqlApp) {
 }
 
 /// A hash of the work sessions' JSON, streamed into the hasher: no string the size of every
-/// open script is built just to compare.
-fn fingerprint(sessions: &gogosql_persistence::WorkSessions) -> u64 {
+/// open script is built just to compare. The `updated` timestamps are left out (taken out for
+/// the hash and put back): they change because of a save, never call for one.
+fn fingerprint(sessions: &mut gogosql_persistence::WorkSessions) -> u64 {
     use std::hash::Hasher;
     struct HashWriter(std::collections::hash_map::DefaultHasher);
     impl std::io::Write for HashWriter {
@@ -933,8 +935,16 @@ fn fingerprint(sessions: &gogosql_persistence::WorkSessions) -> u64 {
             Ok(())
         }
     }
+    let stamps: Vec<_> = sessions
+        .sessions
+        .iter_mut()
+        .map(|r| r.updated.take())
+        .collect();
     let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
-    let _ = serde_json::to_writer(&mut writer, sessions);
+    let _ = serde_json::to_writer(&mut writer, &*sessions);
+    for (record, stamp) in sessions.sessions.iter_mut().zip(stamps) {
+        record.updated = stamp;
+    }
     writer.0.finish()
 }
 
@@ -2157,7 +2167,7 @@ fn update_connection(
 ) {
     // Changed in the list at once, so a second change made before the background save lands
     // builds on this one instead of on the stale entry; the reload then confirms it.
-    let saved = Arc::make_mut(&mut app.state.saved_connections);
+    let saved = app.state.saved_connections_mut();
     let Some(d) = saved.iter_mut().find(|d| d.id == id) else {
         return;
     };
@@ -2288,5 +2298,30 @@ fn open_bookmark(app: &mut GoGoSqlApp, bookmark: gogosql_persistence::Bookmark) 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fingerprint;
+    use gogosql_persistence::{WorkSessionRecord, WorkSessions};
+
+    #[test]
+    fn the_fingerprint_ignores_the_save_timestamp() {
+        let mut sessions = WorkSessions {
+            sessions: vec![WorkSessionRecord {
+                name: "a".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let before = fingerprint(&mut sessions);
+        let stamp = Some(chrono::Utc::now());
+        sessions.sessions[0].updated = stamp;
+        assert_eq!(fingerprint(&mut sessions), before);
+        // The timestamp is put back after hashing.
+        assert_eq!(sessions.sessions[0].updated, stamp);
+        sessions.sessions[0].name = "b".into();
+        assert_ne!(fingerprint(&mut sessions), before);
     }
 }

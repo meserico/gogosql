@@ -4,7 +4,10 @@
 //! live in one place:
 //!
 //! - a read-only connection cannot run a change (the button is disabled with the reason);
-//! - a Production connection needs an explicit acknowledgement before the button enables;
+//! - the connection's safety rules ([`safety::gate`], the one gate of every operation) refuse
+//!   what they block (structure changes, imports, data changes: the button is disabled with
+//!   the reason) and, on a connection that confirms writes (Production by default), need an
+//!   explicit acknowledgement before the button enables;
 //! - "continue after errors" turns the batch into a dump import that reports every failure;
 //! - a script larger than [`LARGE_SCRIPT_BYTES`] is never put in a text box: a read-only preview
 //!   is shown and the script runs a window at a time ([`super::script_stream`]), with progress;
@@ -22,6 +25,7 @@ use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
+use crate::workspace::safety::{self, Gate, Operation};
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionEnvironment, ExecutionOptions,
@@ -45,13 +49,27 @@ pub type SqlBuilder = Box<dyn Fn(&str) -> Option<String>>;
 pub struct SecretMask {
     /// `(real, masked)` per prepared statement, by index.
     statements: Arc<[(String, String)]>,
+    /// The secrets themselves, each with its spellings (as typed, and with `'` doubled as a
+    /// SQL literal writes it): a driver error that quotes only a fragment of a statement is
+    /// still scrubbed.
+    secrets: Arc<[String]>,
 }
 
 impl SecretMask {
     /// `real` and `masked` are the same statements, in the same order.
-    pub fn new(real: &[String], masked: Vec<String>) -> Self {
+    pub fn new(real: &[String], masked: Vec<String>, secret: &str) -> Self {
+        let mut secrets: Vec<String> = Vec::new();
+        if !secret.is_empty() {
+            let escaped = secret.replace('\'', "''");
+            // The longer spelling first, so its doubled quotes are not left half replaced.
+            if escaped != secret {
+                secrets.push(escaped);
+            }
+            secrets.push(secret.to_string());
+        }
         Self {
             statements: real.iter().cloned().zip(masked).collect(),
+            secrets: secrets.into(),
         }
     }
 
@@ -76,9 +94,17 @@ impl SecretMask {
                 out = out.replace(real, core(masked));
             }
         }
+        for secret in self.secrets.iter() {
+            if out.contains(secret.as_str()) {
+                out = out.replace(secret.as_str(), MASK);
+            }
+        }
         out
     }
 }
+
+/// What a secret is replaced with in any text shown.
+const MASK: &str = "********";
 
 /// A statement without surrounding blanks or its terminator, as drivers report it.
 fn core(statement: &str) -> &str {
@@ -116,6 +142,12 @@ impl RunOutcome {
         self.log.push(ok, &text);
     }
 
+    /// The run failed, yet statements before the failure ran and stayed: nothing rolled them
+    /// back (no atomic run, no rollback on error).
+    fn partly_applied(&self, rolled_back: bool) -> bool {
+        self.failed > 0 && self.succeeded > 0 && !rolled_back
+    }
+
     fn fail(&mut self, text: &str) {
         self.failed += 1;
         let text = self.mask.scrub(text);
@@ -129,6 +161,56 @@ struct LargeScript {
     size: u64,
     /// Streamed when run; `None` when the dialog holds the statements (prepared).
     source: Option<ScriptSource>,
+}
+
+/// How an "Apply directly" dialog ended, as its caller reads it ([`ApplySql::report_to`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunState {
+    /// Still open, or running.
+    Pending,
+    /// Closed without running, or closed while running (the run was interrupted).
+    NotRun,
+    /// The run ended with an error.
+    Failed,
+    /// Every statement ran.
+    Succeeded,
+}
+
+/// A shared [`RunState`]: the dialog writes it, the caller polls it.
+#[derive(Debug, Clone, Default)]
+pub struct RunSignal(Arc<std::sync::atomic::AtomicU8>);
+
+impl RunSignal {
+    pub fn get(&self) -> RunState {
+        match self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            1 => RunState::NotRun,
+            2 => RunState::Failed,
+            3 => RunState::Succeeded,
+            _ => RunState::Pending,
+        }
+    }
+
+    fn set(&self, state: RunState) {
+        let value = match state {
+            RunState::Pending => 0,
+            RunState::NotRun => 1,
+            RunState::Failed => 2,
+            RunState::Succeeded => 3,
+        };
+        self.0.store(value, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// However the dialog goes (Close, Escape, its caller's overlay closing), a caller still
+/// waiting is told that nothing ran.
+impl Drop for ApplySql {
+    fn drop(&mut self) {
+        if let Some(signal) = &self.report
+            && signal.get() == RunState::Pending
+        {
+            signal.set(RunState::NotRun);
+        }
+    }
 }
 
 pub struct ApplySql {
@@ -145,9 +227,14 @@ pub struct ApplySql {
     running: Option<Pending<RunOutcome>>,
     outcome: Option<RunOutcome>,
     after: Vec<AppCommand>,
+    /// Sent when the run stopped on an error after statements that stayed applied (DDL on an
+    /// engine where it is not transactional): the caller reads the objects again, so the next
+    /// script diffs against what the server has now.
+    after_partial: Vec<AppCommand>,
     succeeded: Option<Arc<std::sync::atomic::AtomicBool>>,
-    /// Raised when a run ends, whether it succeeded or not.
-    finished: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Told how the dialog ended: a run that succeeded or failed, or no run at all (closed
+    /// before running, or interrupted by closing).
+    report: Option<RunSignal>,
     /// Statements already cut into complete batches, with the text they were shown as: run one
     /// by one as long as the text is not edited (routine bodies must not be split again).
     prepared: Option<(String, Vec<String>)>,
@@ -164,6 +251,11 @@ pub struct ApplySql {
     mask: Option<SecretMask>,
     /// How far a streamed run got.
     progress: Option<Arc<StreamProgress>>,
+    /// What the run does, when the caller said so (a data load); otherwise read from the
+    /// statements' kinds.
+    operation: Option<Operation>,
+    /// The verdict of the safety rules on the text as it is, cleared when the text changes.
+    gate: Option<Gate>,
 }
 
 /// Complete statements as an execution request's statement list, unsplit: each is run as one
@@ -220,14 +312,17 @@ impl ApplySql {
             running: None,
             outcome: None,
             after: Vec::new(),
+            after_partial: Vec::new(),
             succeeded: None,
-            finished: None,
+            report: None,
             prepared: None,
             atomic: false,
             rollback_on_error: false,
             large: None,
             mask: None,
             progress: None,
+            operation: None,
+            gate: None,
         }
     }
 
@@ -270,8 +365,9 @@ impl ApplySql {
         masked: String,
         statements: Vec<String>,
         masked_statements: Vec<String>,
+        secret: &str,
     ) -> Self {
-        let mask = SecretMask::new(&statements, masked_statements);
+        let mask = SecretMask::new(&statements, masked_statements, secret);
         let mut dialog = self.statements(masked, statements);
         dialog.mask = Some(mask);
         dialog
@@ -309,10 +405,10 @@ impl ApplySql {
         self
     }
 
-    /// Raised once a run has ended, with or without errors (a caller that reads what the run
-    /// left behind, such as compiler errors, does it then).
-    pub fn on_finish(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
-        self.finished = Some(flag);
+    /// Tells `signal` how the dialog ended (a caller that reads what the run left behind, such
+    /// as compiler errors, does it only after a run, and is told when there was none).
+    pub fn report_to(mut self, signal: RunSignal) -> Self {
+        self.report = Some(signal);
         self
     }
 
@@ -342,12 +438,54 @@ impl ApplySql {
         self
     }
 
+    /// What the run does, for the safety rules, when its statements do not say it (a bulk
+    /// load of generated INSERTs is an import; a large script cannot be read in advance).
+    pub fn operation(mut self, operation: Operation) -> Self {
+        self.operation = Some(operation);
+        self
+    }
+
+    /// What the run does: as the caller said, nothing for a read-only check, otherwise read
+    /// from the statements (a script too large to read counts as changing structure and data).
+    fn operation_now(&self) -> Operation {
+        if let Some(op) = self.operation {
+            return op;
+        }
+        if self.read_only_ok {
+            return Operation::default();
+        }
+        if self.large.is_some() {
+            return Operation {
+                structure: true,
+                data: true,
+                ..Operation::default()
+            };
+        }
+        let dialect = self.session.dialect();
+        match &self.prepared {
+            Some((shown, statements)) if *shown == self.sql => {
+                Operation::of_kinds(prepared(&self.session, statements).iter().map(|s| s.kind))
+            }
+            _ => Operation::of_kinds(dialect.split(&self.sql).iter().map(|s| s.kind)),
+        }
+    }
+
+    /// The safety rules' verdict on the text as it is, computed once per change of the text.
+    fn gate(&mut self, state: &AppState) -> Gate {
+        if let Some(gate) = self.gate {
+            return gate;
+        }
+        let gate = safety::gate(state, self.session.descriptor(), self.operation_now());
+        self.gate = Some(gate);
+        gate
+    }
+
     pub fn read_only_ok(mut self) -> Self {
         self.read_only_ok = true;
         self
     }
 
-    /// Drops or empties something: the run button turns red and always asks on Production.
+    /// Drops or empties something: the run button turns red.
     pub fn destructive(mut self) -> Self {
         self.destructive = true;
         self
@@ -364,17 +502,23 @@ impl ApplySql {
         self
     }
 
+    /// Sent when the run failed after some statements were applied and kept (see
+    /// [`RunOutcome::partly_applied`]).
+    pub fn on_partial(mut self, commands: Vec<AppCommand>) -> Self {
+        self.after_partial = commands;
+        self
+    }
+
     pub fn boxed(self) -> AppCommand {
         AppCommand::ShowOverlay(Box::new(self))
     }
 
-    fn production(&self) -> bool {
-        self.session.descriptor().environment == ConnectionEnvironment::Production
-    }
-
-    fn blocked_reason(&self) -> Option<String> {
+    fn blocked_reason(&self, gate: &Gate) -> Option<String> {
         if self.session.descriptor().is_read_only && !self.read_only_ok {
             return Some(t("Admin_ReadOnlyBlocked").to_string());
+        }
+        if let Some(reason) = gate.refusal_text(self.session.descriptor()) {
+            return Some(reason);
         }
         if self.large.is_none() && self.sql.trim().is_empty() {
             return Some(t("Admin_NothingToRun").to_string());
@@ -586,7 +730,7 @@ fn describe(r: &StatementResult, mask: &SecretMask) -> (bool, String) {
         } => (
             false,
             format!(
-                "✗ {} ({})\n    {}",
+                "× {} ({})\n    {}",
                 line(statement),
                 tf("Admin_AtLine", &[&statement.start_line]),
                 crate::results::cards::error_text(error)
@@ -613,33 +757,50 @@ impl Overlay for ApplySql {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         if let Some(done) = take_finished(&mut self.running) {
-            if let Some(flag) = &self.finished {
-                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(signal) = &self.report {
+                let ok = done.as_ref().is_ok_and(|o| o.failed == 0);
+                signal.set(if ok {
+                    RunState::Succeeded
+                } else {
+                    RunState::Failed
+                });
             }
             match done {
                 Ok(outcome) => {
-                    if outcome.failed == 0 || self.continue_on_error {
+                    let rolled_back = self.rollback_on_error || self.atomic;
+                    let partly = outcome.partly_applied(rolled_back);
+                    if outcome.failed == 0 || self.continue_on_error || partly {
                         state.send(AppCommand::InvalidateExplorer {
                             session_id: self.session.id(),
                         });
-                        if outcome.failed == 0 {
-                            if let Some(flag) = &self.succeeded {
-                                flag.store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
-                            for c in self.after.drain(..) {
-                                state.send(c);
-                            }
+                    }
+                    if outcome.failed == 0 {
+                        if let Some(flag) = &self.succeeded {
+                            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        for c in self.after.drain(..) {
+                            state.send(c);
+                        }
+                    } else if partly {
+                        for c in self.after_partial.drain(..) {
+                            state.send(c);
                         }
                     }
                     self.outcome = Some(outcome);
                 }
                 Err(e) => {
-                    let mut outcome = RunOutcome::default();
+                    // The error text can quote the statement: it is scrubbed like the log.
+                    let mut outcome = RunOutcome::masked(self.mask.clone().unwrap_or_default());
                     outcome.fail(&crate::results::file_io::error_text(&e));
                     // A cancelled or failed run may have changed objects already.
                     state.send(AppCommand::InvalidateExplorer {
                         session_id: self.session.id(),
                     });
+                    if !(self.rollback_on_error || self.atomic) {
+                        for c in self.after_partial.drain(..) {
+                            state.send(c);
+                        }
+                    }
                     self.outcome = Some(outcome);
                 }
             }
@@ -681,6 +842,7 @@ impl Overlay for ApplySql {
                 );
                 if r.changed() {
                     self.sql = build(value).unwrap_or_default();
+                    self.gate = None;
                 }
             });
             ui.add_space(6.0);
@@ -728,17 +890,24 @@ impl Overlay for ApplySql {
                                 ),
                                 name,
                             ),
-                            None => crate::widgets::name_field(
-                                ui.add_enabled(
-                                    !busy,
-                                    egui::TextEdit::multiline(&mut self.sql)
-                                        .code_editor()
-                                        .desired_width(f32::INFINITY)
-                                        .desired_rows(6)
-                                        .frame(egui::Frame::NONE),
-                                ),
-                                name,
-                            ),
+                            None => {
+                                let edit = crate::widgets::name_field(
+                                    ui.add_enabled(
+                                        !busy,
+                                        egui::TextEdit::multiline(&mut self.sql)
+                                            .code_editor()
+                                            .desired_width(f32::INFINITY)
+                                            .desired_rows(6)
+                                            .frame(egui::Frame::NONE),
+                                    ),
+                                    name,
+                                );
+                                // An edited text is judged again by the safety rules.
+                                if edit.changed() {
+                                    self.gate = None;
+                                }
+                                edit
+                            }
                         };
                     });
             });
@@ -749,11 +918,16 @@ impl Overlay for ApplySql {
                 egui::Checkbox::new(&mut self.continue_on_error, t("Admin_ContinueOnError")),
             );
         });
-        let needs_ack = self.production() && (self.destructive || !self.read_only_ok);
+        let gate = self.gate(state);
+        // The rules ask before writes (Production by default).
+        let needs_ack = gate.confirm;
         if needs_ack {
             ui.add_enabled(
                 !busy,
-                egui::Checkbox::new(&mut self.acknowledged, t("Admin_ProductionAck")),
+                egui::Checkbox::new(
+                    &mut self.acknowledged,
+                    safety::acknowledgement(self.session.descriptor()),
+                ),
             );
         }
 
@@ -796,7 +970,7 @@ impl Overlay for ApplySql {
         }
 
         ui.add_space(12.0);
-        let blocked = self.blocked_reason();
+        let blocked = self.blocked_reason(&gate);
         let export_blocked = self.export_blocked();
         ui.horizontal(|ui| {
             let copy = ui

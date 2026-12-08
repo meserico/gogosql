@@ -22,7 +22,13 @@ pub struct MessageEntry {
     pub source: String,
     pub text: String,
     pub is_error: bool,
+    /// The entry's number since the start (never reused): a view that drew the log up to some
+    /// entry appends only the ones after it.
+    pub seq: u64,
 }
+
+/// The most lines the Messages tool keeps: a long session must not grow the log without bound.
+pub const MESSAGES_CAP: usize = 2000;
 
 /// The services and shared state of the running application.
 pub struct AppState {
@@ -37,11 +43,22 @@ pub struct AppState {
     pub settings: UserSettings,
     /// Shared, so a view can hold the list while it acts on the state; changed only through
     /// `Arc::make_mut` or a new list, so a view holding the old one sees a different pointer.
+    /// Changed through [`Self::set_saved_connections`] or [`Self::saved_connections_mut`],
+    /// which bump [`Self::saved_connections_rev`].
     pub saved_connections: Arc<Vec<ConnectionDescriptor>>,
-    pub messages: Vec<MessageEntry>,
+    /// Bumped by every change to `saved_connections`: a view that keeps no clone of the list
+    /// keys its cache on this (an `Arc` address can repeat, and an in-place change keeps it).
+    pub saved_connections_rev: u64,
+    /// The Messages tool's log, capped at [`MESSAGES_CAP`]: the oldest line leaves from the
+    /// front in constant time.
+    pub messages: std::collections::VecDeque<MessageEntry>,
     /// Bumped by every change to `messages` (an append, a clear): the log is capped, so its
     /// length stops telling when a line arrived.
     pub messages_rev: u64,
+    /// Bumped by a clear only: a view that appends lines as they arrive starts over on it.
+    pub messages_cleared: u64,
+    /// The `seq` of the next entry.
+    messages_next: u64,
     /// The deployment cart (see `tools::cart`), shared by the explorer and the cart panel.
     pub cart: Arc<parking_lot::Mutex<crate::tools::cart::Slot>>,
     /// The session the explorer shows; the database menu falls back to it.
@@ -116,8 +133,11 @@ impl AppState {
             stores,
             settings,
             saved_connections: Arc::default(),
-            messages: Vec::new(),
+            saved_connections_rev: 0,
+            messages: std::collections::VecDeque::new(),
             messages_rev: 0,
+            messages_cleared: 0,
+            messages_next: 0,
             cart: Default::default(),
             explorer_session: None,
             active_session: None,
@@ -219,6 +239,17 @@ impl AppState {
                 .any(|s| s.descriptor().id == descriptor_id)
     }
 
+    /// [`Self::is_open_or_opening`], or a `Connect` for it is still queued: a view waiting for
+    /// a connection it asked for stops waiting only when this turns false (the connect failed
+    /// or the password prompt was cancelled).
+    pub fn is_connecting(&self, descriptor_id: uuid::Uuid) -> bool {
+        self.is_open_or_opening(descriptor_id)
+            || self
+                .commands
+                .iter()
+                .any(|c| matches!(c, AppCommand::Connect(d) if d.id == descriptor_id))
+    }
+
     /// Reports a failure: logged and surfaced.
     pub fn report(&self, error: &GgsError, fallback_key: &str) -> ErrorDetail {
         self.reporter
@@ -248,16 +279,16 @@ impl AppState {
         text: impl Into<String>,
         is_error: bool,
     ) {
-        self.messages.push(MessageEntry {
+        self.messages.push_back(MessageEntry {
             timestamp: chrono::Local::now(),
             source: source.into(),
             text: text.into(),
             is_error,
+            seq: self.messages_next,
         });
-        // A long session must not grow the log without bound.
-        if self.messages.len() > 2000 {
-            let excess = self.messages.len() - 2000;
-            self.messages.drain(..excess);
+        self.messages_next += 1;
+        while self.messages.len() > MESSAGES_CAP {
+            self.messages.pop_front();
         }
         self.messages_rev += 1;
     }
@@ -266,6 +297,19 @@ impl AppState {
     pub fn clear_messages(&mut self) {
         self.messages.clear();
         self.messages_rev += 1;
+        self.messages_cleared += 1;
+    }
+
+    /// Replaces the saved connections (a reload from disk).
+    pub fn set_saved_connections(&mut self, list: Vec<ConnectionDescriptor>) {
+        self.saved_connections = Arc::new(list);
+        self.saved_connections_rev += 1;
+    }
+
+    /// The saved connections, to change in place (copied first when a view still holds them).
+    pub fn saved_connections_mut(&mut self) -> &mut Vec<ConnectionDescriptor> {
+        self.saved_connections_rev += 1;
+        Arc::make_mut(&mut self.saved_connections)
     }
 
     /// Saves the settings, reporting a failure.

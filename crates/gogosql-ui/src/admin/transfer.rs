@@ -15,10 +15,9 @@ use crate::state::AppState;
 use crate::tasks::{Pending, take_finished};
 use crate::theme::{self, Palette};
 use crate::widgets::{self, AccentButton};
+use crate::workspace::safety::{self, Operation};
 use egui::{RichText, Ui};
-use gogosql_abstractions::{
-    BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionEnvironment, MetadataNode,
-};
+use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, MetadataNode};
 use gogosql_data::Session;
 use gogosql_data::admin::Engine;
 use gogosql_transfer::db_copy::{self, CopyOptions, TableMap, TargetMode};
@@ -51,7 +50,10 @@ pub struct TransferData {
     ddl: Option<DdlPreview>,
     running: Option<Pending<u64>>,
     done: Option<Result<u64, String>>,
+    /// The confirmation asked by the target's rules, given for `acknowledged_for` only: a
+    /// new target asks again.
     acknowledged: bool,
+    acknowledged_for: Option<uuid::Uuid>,
     error: Option<String>,
     /// A target dropped on while it was not connected yet: the saved connection's id, taken as
     /// the target as soon as its session is open.
@@ -174,6 +176,7 @@ impl TransferData {
             running: None,
             done: None,
             acknowledged: false,
+            acknowledged_for: None,
             error: None,
             awaiting: None,
             needs_load: false,
@@ -183,6 +186,16 @@ impl TransferData {
     /// The target chosen when the dialog opens (tables dropped on a connection).
     pub fn target(&self) -> Option<uuid::Uuid> {
         self.target
+    }
+
+    /// What the copy does to the target, for its safety rules: it always loads rows, and every
+    /// mode but Append creates (or drops) tables.
+    fn operation(&self) -> Operation {
+        Operation {
+            structure: self.options.mode != TargetMode::Append,
+            import: true,
+            ..Operation::default()
+        }
     }
 
     /// The target schema typed or prefilled.
@@ -232,7 +245,7 @@ impl TransferData {
             let copy_target = db_copy::CopyTarget::open(&target, cancel).inspect_err(|e| {
                 log.lock().push(
                     false,
-                    &format!("✗ {}", crate::results::file_io::error_text(e)),
+                    &format!("× {}", crate::results::file_io::error_text(e)),
                 );
             })?;
             for map in &maps {
@@ -260,7 +273,7 @@ impl TransferData {
                         log.lock().push(
                             false,
                             &format!(
-                                "✗ {}: {}",
+                                "× {}: {}",
                                 map.target_name,
                                 crate::results::file_io::error_text(&e)
                             ),
@@ -306,13 +319,20 @@ impl Overlay for TransferData {
         let sessions = state.sessions();
         if self.target.is_none()
             && let Some(wanted) = self.awaiting
-            && let Some(session) = sessions
+        {
+            if let Some(session) = sessions
                 .iter()
                 .find(|s| s.descriptor().id == wanted && s.is_open())
-        {
-            self.target = Some(session.id());
-            self.awaiting = None;
-            self.needs_load = true;
+            {
+                self.target = Some(session.id());
+                self.awaiting = None;
+                self.needs_load = true;
+            } else if !state.is_connecting(wanted) {
+                // The connect failed or its password prompt was cancelled: stop waiting and
+                // say so (the failure itself was reported where it happened).
+                self.awaiting = None;
+                self.error = Some(t("Transfer_TargetNotConnected").to_string());
+            }
         }
         let target = self
             .target
@@ -536,11 +556,27 @@ impl Overlay for TransferData {
                 Err(e) => ui.label(RichText::new(e).color(p.danger)),
             };
         }
-        let production = target
+        // The one gate of every operation: the target's rules refuse the copy or ask for it.
+        if self.acknowledged_for != self.target {
+            self.acknowledged_for = self.target;
+            self.acknowledged = false;
+        }
+        let gate = target
             .as_ref()
-            .is_some_and(|s| s.descriptor().environment == ConnectionEnvironment::Production);
-        if production {
-            ui.checkbox(&mut self.acknowledged, t("Admin_ProductionAck"));
+            .map(|s| safety::gate(state, s.descriptor(), self.operation()))
+            .unwrap_or_default();
+        let refusal = target
+            .as_ref()
+            .and_then(|s| gate.refusal_text(s.descriptor()));
+        if let Some(reason) = &refusal {
+            ui.label(RichText::new(reason).color(p.warning));
+        } else if gate.confirm
+            && let Some(s) = &target
+        {
+            ui.checkbox(
+                &mut self.acknowledged,
+                safety::acknowledgement(s.descriptor()),
+            );
         }
         ui.add_space(8.0);
         ui.allocate_ui_with_layout(
@@ -550,7 +586,8 @@ impl Overlay for TransferData {
                 let ready = target.is_some()
                     && self.maps.iter().any(|m| m.include)
                     && !busy
-                    && (!production || self.acknowledged);
+                    && refusal.is_none()
+                    && (!gate.confirm || self.acknowledged);
                 if ui
                     .add(
                         AccentButton::new(t("Admin_Run"))

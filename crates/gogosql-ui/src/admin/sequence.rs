@@ -54,6 +54,8 @@ struct PreviewKey {
 enum Preview {
     /// A number box holds something that is not a number.
     Invalid,
+    /// The increment is 0, which every engine refuses.
+    ZeroIncrement,
     /// Nothing to run: the engine cannot, or nothing changed.
     Nothing,
     Sql(String),
@@ -139,6 +141,16 @@ impl SequenceEditor {
 
     /// The statement, rebuilt only when the form changed.
     fn refresh_preview(&mut self) {
+        let loaded = self.existing.as_ref().is_some_and(|e| e.original.is_some());
+        // Compared field by field: nothing is cloned on a frame where the form is unchanged.
+        if self.preview.as_ref().is_some_and(|(at, _)| {
+            at.loaded == loaded
+                && at.spec == self.spec
+                && at.boxes
+                    == [&self.min, &self.max, &self.cache, &self.restart].map(|b| b.as_str())
+        }) {
+            return;
+        }
         let key = PreviewKey {
             spec: self.spec.clone(),
             boxes: [
@@ -147,15 +159,14 @@ impl SequenceEditor {
                 self.cache.clone(),
                 self.restart.clone(),
             ],
-            loaded: self.existing.as_ref().is_some_and(|e| e.original.is_some()),
+            loaded,
         };
-        if self.preview.as_ref().is_some_and(|(at, _)| *at == key) {
-            return;
-        }
         let invalid =
             self.typed().is_none() || (self.existing.is_some() && optional(&self.restart).is_err());
         let preview = if invalid {
             Preview::Invalid
+        } else if self.spec.increment == 0 {
+            Preview::ZeroIncrement
         } else {
             self.sql().map_or(Preview::Nothing, Preview::Sql)
         };
@@ -359,6 +370,7 @@ impl Overlay for SequenceEditor {
             ui.label(
                 RichText::new(match preview {
                     Some(Preview::Invalid) => t("Sequence_InvalidNumber"),
+                    Some(Preview::ZeroIncrement) => t("Sequence_ZeroIncrement"),
                     _ if editing => t("Sequence_NoChanges"),
                     _ => t("Admin_NotSupported"),
                 })
@@ -410,5 +422,28 @@ mod tests {
         assert_eq!(optional(" 12 "), Ok(Some(12)));
         assert_eq!(optional("-3"), Ok(Some(-3)));
         assert!(optional("ten").is_err());
+    }
+
+    #[test]
+    fn an_increment_of_zero_is_refused() {
+        let provider = gogosql_providers::registry()
+            .get_required(&gogosql_abstractions::ProviderId::new("postgresql"))
+            .expect("postgresql provider");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "pg".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("postgresql"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let mut form = SequenceEditor::new(Arc::new(Session::new(provider, descriptor)), None);
+        form.spec.name = "s".into();
+        form.spec.increment = 0;
+        form.refresh_preview();
+        assert!(matches!(form.preview, Some((_, Preview::ZeroIncrement))));
+        form.spec.increment = 2;
+        form.refresh_preview();
+        assert!(matches!(form.preview, Some((_, Preview::Sql(_)))));
     }
 }

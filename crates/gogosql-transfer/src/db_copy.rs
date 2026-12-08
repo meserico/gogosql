@@ -101,11 +101,18 @@ pub enum TypeFamily {
     Json,
 }
 
+/// The numeric arguments of a type name, kept in their positions. An argument that is not a
+/// number (Oracle's `*` in `NUMBER(*, 0)`, "the largest precision") stands for 38, the widest
+/// precision every engine's exact decimal accepts: dropping it shifted the scale into the
+/// precision slot, so `NUMBER(*, 0)` read as a one-digit number.
 fn args_of(type_name: &str) -> Vec<u32> {
     match (type_name.find('('), type_name.rfind(')')) {
         (Some(a), Some(b)) if b > a => type_name[a + 1..b]
             .split(',')
-            .filter_map(|p| p.split_whitespace().next()?.parse().ok())
+            .filter_map(|p| {
+                let word = p.split_whitespace().next()?;
+                Some(if word == "*" { 38 } else { word.parse().ok()? })
+            })
             .collect(),
         _ => Vec::new(),
     }
@@ -780,14 +787,14 @@ fn copy_rows(
         None => format!("{})", target_cols.join(", ")),
     };
     let admin = target.session().provider().admin();
-    // The upsert names the columns written, without those left out above.
-    let upsert_def = {
-        let mut written = map.clone();
-        for c in &mut written.columns {
-            c.include &= columns.iter().any(|k| k.target == c.target);
-        }
-        target_definition(&written)
-    };
+    // The upsert names the columns written, without those left out above, keyed by the
+    // target's primary key.
+    let upsert_columns: Vec<String> = columns.iter().map(|c| c.target.clone()).collect();
+    let upsert_keys: Vec<String> = target_definition(map)
+        .primary_key_columns()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
     let multi_row = !matches!(target_engine, Engine::Oracle) && !options.upsert;
     let chunk = if target_engine == Engine::SqlServer {
         900
@@ -824,7 +831,16 @@ fn copy_rows(
                             let values: Vec<String> =
                                 r.iter().map(|v| td.format_literal(v)).collect();
                             admin
-                                .upsert(td.as_ref(), &upsert_def, &values)
+                                .upsert(
+                                    td.as_ref(),
+                                    &gogosql_data::admin::Upsert {
+                                        table: target_name,
+                                        columns: &upsert_columns,
+                                        keys: &upsert_keys,
+                                        values: &values,
+                                        overriding,
+                                    },
+                                )
                                 .ok_or_else(|| {
                                     GgsError::from(TransferError::UpsertNeedsKey(
                                         target_name.to_string(),
@@ -928,118 +944,6 @@ fn copy_rows(
     Ok(written)
 }
 
-/// An upsert into an already quoted table: `columns` and `keys` are bare names, `values` the
-/// formatted values or parameter references, one per column.
-pub fn upsert_sql(
-    engine: Engine,
-    d: &dyn Dialect,
-    table: &str,
-    columns: &[String],
-    keys: &[String],
-    values: &[String],
-) -> Option<String> {
-    if keys.is_empty()
-        || columns.len() != values.len()
-        || !keys
-            .iter()
-            .all(|k| columns.iter().any(|c| c.eq_ignore_ascii_case(k)))
-    {
-        return None;
-    }
-    let is_key = |c: &String| keys.iter().any(|k| k.eq_ignore_ascii_case(c));
-    let q: Vec<String> = columns.iter().map(|c| d.quote_identifier(c)).collect();
-    let non_key: Vec<&String> = columns
-        .iter()
-        .zip(&q)
-        .filter(|(c, _)| !is_key(c))
-        .map(|(_, q)| q)
-        .collect();
-    let key_q: Vec<String> = keys.iter().map(|k| d.quote_identifier(k)).collect();
-    let col_list = q.join(", ");
-    let val_list = values.join(", ");
-    Some(match engine {
-        Engine::PostgreSql | Engine::Sqlite | Engine::DuckDb => {
-            let action = if non_key.is_empty() {
-                "DO NOTHING".to_string()
-            } else {
-                format!(
-                    "DO UPDATE SET {}",
-                    non_key
-                        .iter()
-                        .map(|c| format!("{c} = EXCLUDED.{c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            format!(
-                "INSERT INTO {table} ({col_list}) VALUES ({val_list}) ON CONFLICT ({}) {action}",
-                key_q.join(", ")
-            )
-        }
-        Engine::MySql => {
-            let set = if non_key.is_empty() {
-                format!("{0} = {0}", key_q[0])
-            } else {
-                non_key
-                    .iter()
-                    .map(|c| format!("{c} = VALUES({c})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            format!(
-                "INSERT INTO {table} ({col_list}) VALUES ({val_list}) ON DUPLICATE KEY UPDATE {set}"
-            )
-        }
-        Engine::SqlServer | Engine::Oracle | Engine::Generic => {
-            let oracle = engine == Engine::Oracle;
-            let source = if oracle {
-                format!(
-                    "SELECT {} FROM dual",
-                    values
-                        .iter()
-                        .zip(&q)
-                        .map(|(v, c)| format!("{v} AS {c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            } else {
-                format!("VALUES ({val_list})")
-            };
-            let alias = if oracle {
-                "s".to_string()
-            } else {
-                format!("s ({col_list})")
-            };
-            let on = key_q
-                .iter()
-                .map(|k| format!("t.{k} = s.{k}"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let update = if non_key.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " WHEN MATCHED THEN UPDATE SET {}",
-                    non_key
-                        .iter()
-                        .map(|c| format!("t.{c} = s.{c}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            let as_kw = if oracle { "" } else { "AS " };
-            let end = if engine == Engine::SqlServer { ";" } else { "" };
-            format!(
-                "MERGE INTO {table} {as_kw}t USING ({source}) {as_kw}{alias} ON ({on}){update} WHEN NOT MATCHED THEN INSERT ({col_list}) VALUES ({}){end}",
-                q.iter()
-                    .map(|c| format!("s.{c}"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-        }
-    })
-}
-
 fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
     row.iter()
         .map(|v| dialect.format_literal(v))
@@ -1050,6 +954,22 @@ fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oracle_star_precision_keeps_its_scale() {
+        assert_eq!(
+            family_of_engine("NUMBER(*, 0)", Engine::Oracle),
+            TypeFamily::Decimal(38, 0)
+        );
+        assert_eq!(
+            family_of_engine("NUMBER(*,2)", Engine::Oracle),
+            TypeFamily::Decimal(38, 2)
+        );
+        assert_eq!(
+            family_of_engine("NUMBER(4)", Engine::Oracle),
+            TypeFamily::SmallInt
+        );
+    }
 
     #[test]
     fn session_switches_go_off_before_the_target_is_prepared() {

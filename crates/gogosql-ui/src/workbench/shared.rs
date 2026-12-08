@@ -41,6 +41,9 @@ pub struct Shared {
     pub saved_keywords_generation: u64,
     /// A background scan of the saved queries is under way.
     saved_keywords_loading: bool,
+    /// A reload was asked for while a scan ran (a query saved meanwhile): the scan runs again
+    /// once it ends, so the new keyword is not missed.
+    saved_keywords_dirty: bool,
 }
 
 /// A saved query whose body is larger than this is not offered as a keyword expansion: its
@@ -49,8 +52,14 @@ const KEYWORD_BODY_LIMIT: u64 = 256 * 1024;
 
 static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
 
+/// The one instance the application uses (**Singleton**); the functions below that take a
+/// `&Mutex<Shared>` work on any instance, so tests can use their own.
+fn shared() -> &'static Mutex<Shared> {
+    SHARED.get_or_init(|| Mutex::new(Shared::default()))
+}
+
 pub fn get() -> parking_lot::MutexGuard<'static, Shared> {
-    SHARED.get_or_init(|| Mutex::new(Shared::default())).lock()
+    shared().lock()
 }
 
 /// The folder saved queries live in.
@@ -74,9 +83,15 @@ pub fn keyword_of(text: &str) -> Option<String> {
 /// the folder walk. The list is swapped in when the scan ends (and the editor repaints then).
 /// Only the first lines of each file are read; a body is read only for a file with a keyword.
 pub fn reload_keywords(user_data_dir: &std::path::Path) {
+    reload_keywords_in(shared(), user_data_dir);
+}
+
+/// [`reload_keywords`] on `state`.
+fn reload_keywords_in(state: &'static Mutex<Shared>, user_data_dir: &std::path::Path) {
     {
-        let mut s = get();
+        let mut s = state.lock();
         if s.saved_keywords_loading {
+            s.saved_keywords_dirty = true;
             return;
         }
         s.saved_keywords_loading = true;
@@ -86,21 +101,31 @@ pub fn reload_keywords(user_data_dir: &std::path::Path) {
         .name("gogosql-saved-keywords".into())
         .spawn(move || {
             // Clears the flag however the scan ends, a panic included, so a later reload runs.
-            struct Loading;
+            struct Loading(&'static Mutex<Shared>);
             impl Drop for Loading {
                 fn drop(&mut self) {
-                    get().saved_keywords_loading = false;
+                    self.0.lock().saved_keywords_loading = false;
                 }
             }
-            let _loading = Loading;
-            let found = scan_keywords(&dir);
-            let mut s = get();
-            s.saved_keywords = found;
-            s.saved_keywords_generation += 1;
-            s.saved_keywords_loaded = true;
+            let _loading = Loading(state);
+            scan_until_clean(state, &dir);
         });
     if spawned.is_err() {
-        get().saved_keywords_loading = false;
+        state.lock().saved_keywords_loading = false;
+    }
+}
+
+/// Scans `dir` into `state`, again as long as a reload was asked for during the scan.
+fn scan_until_clean(state: &Mutex<Shared>, dir: &std::path::Path) {
+    loop {
+        let found = scan_keywords(dir);
+        let mut s = state.lock();
+        s.saved_keywords = found;
+        s.saved_keywords_generation += 1;
+        s.saved_keywords_loaded = true;
+        if !std::mem::take(&mut s.saved_keywords_dirty) {
+            break;
+        }
     }
 }
 
@@ -179,6 +204,27 @@ fn scan_keywords(root: &std::path::Path) -> Vec<SavedKeyword> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A reload asked for while a scan runs is not lost: the scan runs once more when it ends.
+    #[test]
+    fn a_reload_during_a_scan_scans_again() {
+        let state: &'static Mutex<Shared> = Box::leak(Box::new(Mutex::new(Shared::default())));
+        let data = tempfile::tempdir().unwrap();
+        let dir = saved_queries_dir(data.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        // A scan is running: the reload is remembered instead of starting a second one.
+        state.lock().saved_keywords_loading = true;
+        reload_keywords_in(state, data.path());
+        assert!(state.lock().saved_keywords_dirty);
+        assert_eq!(state.lock().saved_keywords_generation, 0);
+        // The query saved meanwhile is found by the scan that follows.
+        std::fs::write(dir.join("q.sql"), "-- keyword: hello\nselect 1").unwrap();
+        scan_until_clean(state, &dir);
+        let s = state.lock();
+        assert_eq!(s.saved_keywords_generation, 2, "scanned twice");
+        assert!(!s.saved_keywords_dirty);
+        assert!(s.saved_keywords.iter().any(|k| k.keyword == "hello"));
+    }
 
     #[test]
     fn reads_the_keyword_line() {

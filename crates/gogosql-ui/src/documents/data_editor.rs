@@ -284,8 +284,20 @@ impl DataEditorDocument {
         self.load_page(state, self.page);
     }
 
+    /// Why the page cannot be read again now: a read is running, or edits are being written
+    /// (they would be kept for the page and written a second time by the next Apply).
+    fn reload_blocked(&self) -> Option<&'static str> {
+        if self.apply.is_some() {
+            Some(t("DataEditor_Writing"))
+        } else if self.loading.is_some() {
+            Some(t("Metadata_Loading"))
+        } else {
+            None
+        }
+    }
+
     fn load_page(&mut self, state: &mut AppState, page: usize) {
-        if self.loading.is_some() {
+        if self.reload_blocked().is_some() {
             return;
         }
         // Edits of this page are kept by row key (with the rows as read) while another page is
@@ -508,6 +520,7 @@ impl Document for DataEditorDocument {
         }
 
         let mut reload: Option<usize> = None;
+        let blocked = self.reload_blocked();
         widgets::toolbar(ui, |ui| {
             ui.label(
                 RichText::new(format!("{}  {}", icons::TABLE, self.table()))
@@ -550,8 +563,9 @@ impl Document for DataEditorDocument {
                 .add(
                     AccentButton::new(t("DataEditor_Apply"))
                         .icon(icons::FILTER)
-                        .enabled(self.loading.is_none()),
+                        .enabled(blocked.is_none()),
                 )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 reload = Some(0);
@@ -559,8 +573,9 @@ impl Document for DataEditorDocument {
             if ui
                 .add(
                     IconButton::new(icons::REFRESH, t("Metadata_Refresh"))
-                        .enabled(self.loading.is_none()),
+                        .enabled(blocked.is_none()),
                 )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 reload = Some(self.page);
@@ -569,8 +584,9 @@ impl Document for DataEditorDocument {
             if ui
                 .add(
                     IconButton::new(icons::FIRST_PAGE, t("DataEditor_FirstPage"))
-                        .enabled(self.page > 0 && self.loading.is_none()),
+                        .enabled(self.page > 0 && blocked.is_none()),
                 )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 reload = Some(0);
@@ -578,8 +594,9 @@ impl Document for DataEditorDocument {
             if ui
                 .add(
                     IconButton::new(icons::CARET_LEFT, t("DataEditor_PreviousPage"))
-                        .enabled(self.page > 0 && self.loading.is_none()),
+                        .enabled(self.page > 0 && blocked.is_none()),
                 )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 reload = Some(self.page - 1);
@@ -588,8 +605,9 @@ impl Document for DataEditorDocument {
             if ui
                 .add(
                     IconButton::new(icons::CARET_RIGHT, t("DataEditor_NextPage"))
-                        .enabled(self.has_next && self.loading.is_none()),
+                        .enabled(self.has_next && blocked.is_none()),
                 )
+                .on_disabled_hover_text(blocked.unwrap_or_default())
                 .clicked()
             {
                 reload = Some(self.page + 1);
@@ -603,10 +621,11 @@ impl Document for DataEditorDocument {
                 .is_some_and(|g| g.tools.filter.is_active());
             if filtered
                 && ui
-                    .add(IconButton::new(
-                        icons::FILTER,
-                        t("DataEditor_UseGridFilter"),
-                    ))
+                    .add(
+                        IconButton::new(icons::FILTER, t("DataEditor_UseGridFilter"))
+                            .enabled(blocked.is_none()),
+                    )
+                    .on_disabled_hover_text(blocked.unwrap_or_default())
                     .clicked()
                 && let Some(g) = &self.grid
             {
@@ -764,6 +783,140 @@ impl Document for DataEditorDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Turning the page while edits are being written would keep them for the page and write
+    /// them a second time with the next Apply: the page buttons wait for the write, saying
+    /// why, and the page is not read again.
+    #[test]
+    fn the_page_does_not_change_while_edits_are_written() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use gogosql_abstractions::{ConnectionDescriptor, MetadataNodeKind, ProviderId};
+        struct Screen {
+            app: AppState,
+            doc: DataEditorDocument,
+            ready: bool,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path());
+        let stores = crate::stores::Stores::open(&paths, gogosql_providers::registry());
+        let app = AppState::new(egui::Context::default(), paths, stores);
+        let descriptor = ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "pages".into(),
+            provider_id: ProviderId::new("sqlite"),
+            parameters: [(
+                "DataSource".to_string(),
+                dir.path().join("p.db").to_string_lossy().into(),
+            )]
+            .into_iter()
+            .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = app
+            .connections
+            .connect(&descriptor, &Default::default())
+            .expect("sqlite opens");
+        session
+            .with_connection(|c| {
+                c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)", &[])?;
+                c.execute(
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 450) \
+                     INSERT INTO t SELECT i, 'r' || i FROM n",
+                    &[],
+                )
+            })
+            .unwrap();
+        let mut node = MetadataNode::new("t".to_string(), "t".to_string(), MetadataNodeKind::Table);
+        node.qualified_name = Some("\"t\"".into());
+        let doc = DataEditorDocument::new(1, session, node);
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1100.0, 700.0])
+            .build_ui_state(
+                |ui, s: &mut Screen| {
+                    if !s.ready {
+                        // The app's fonts take effect from the next frame.
+                        ui.ctx().set_fonts(crate::fonts::definitions());
+                        crate::theme::install(ui.ctx());
+                        s.ready = true;
+                        return;
+                    }
+                    s.doc.ui(ui, &mut s.app);
+                    s.app.take_commands();
+                },
+                Screen {
+                    app,
+                    doc,
+                    ready: false,
+                },
+            );
+        // Generous bound: a loaded machine runs the read slowly; the loop ends as soon as done.
+        for _ in 0..6000 {
+            h.step();
+            if h.state().doc.grid.is_some()
+                && h.state().doc.loading.is_none()
+                && h.query_by_label(t("DataEditor_NextPage")).is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.state().doc.has_next, "the table has a second page");
+        assert!(
+            !h.get_by_label(t("DataEditor_NextPage"))
+                .accesskit_node()
+                .is_disabled(),
+            "the page can change before an apply"
+        );
+        // An apply in flight, held until the test lets it finish.
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        {
+            let s = h.state_mut();
+            let pending = s.app.spawn(
+                gogosql_abstractions::BackgroundTaskDescriptor::new("Grid_ApplyTask"),
+                move |_, _| {
+                    let _ = wait.recv();
+                    Ok(gogosql_abstractions::RowChangeResult {
+                        affected_rows: 0,
+                        statements: Vec::new(),
+                    })
+                },
+            );
+            if let Some(grid) = &mut s.doc.grid {
+                grid.begin_apply();
+            }
+            s.doc.apply = Some((pending, 0));
+        }
+        h.run_steps(2);
+        assert!(
+            h.get_by_label(t("DataEditor_NextPage"))
+                .accesskit_node()
+                .is_disabled(),
+            "the page waits for the write"
+        );
+        {
+            let s = h.state_mut();
+            s.doc.load_page(&mut s.app, 1);
+            assert_eq!(s.doc.page, 0);
+            assert!(s.doc.loading.is_none(), "nothing is read while writing");
+        }
+        release.send(()).unwrap();
+        // Generous bound: a loaded machine runs the read slowly; the loop ends as soon as done.
+        for _ in 0..6000 {
+            h.step();
+            if h.state().doc.apply.is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(h.state().doc.apply.is_none(), "the apply ended");
+        h.run_steps(2);
+        assert!(
+            !h.get_by_label(t("DataEditor_NextPage"))
+                .accesskit_node()
+                .is_disabled()
+        );
+    }
 
     #[test]
     fn edits_kept_for_other_pages_become_changes_found_by_key() {

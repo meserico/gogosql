@@ -443,19 +443,34 @@ fn ssh_config(keep_alive: u64) -> Arc<client::Config> {
     })
 }
 
-/// Which host of the chain a hop is: the jump hosts authenticate with their own credentials.
+/// Which host of the chain a hop is: each authenticates with credentials of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HopRole {
-    Jump,
+    /// The first jump host, the one the jump host credentials are typed for.
+    FirstJump,
+    /// A jump host after the first (`ProxyJump a,b`: b): it signs in with the agent and its
+    /// own `IdentityFile`s only.
+    LaterJump,
     Target,
 }
 
-/// The credentials a hop authenticates with: the target's for the target, the jump hosts' own
-/// for a jump host. The target's password or key is never offered to another host.
+/// The agent, then the hop's key files: what a later jump host signs in with.
+static AGENT_AND_KEY_FILES: SshCredentials = SshCredentials {
+    auth: SshAuth::Agent,
+    password: String::new(),
+    key_file: String::new(),
+    key_passphrase: String::new(),
+};
+
+/// The credentials a hop authenticates with: the target's for the target, the jump host
+/// credentials for the first jump host only, and the agent with the host's own key files for
+/// every later one. A password (or key) is never offered to a host it was not typed for: the
+/// first jump's password does not go to the second.
 fn credentials_for(options: &SshOptions, role: HopRole) -> &SshCredentials {
     match role {
         HopRole::Target => &options.credentials,
-        HopRole::Jump => &options.jump_credentials,
+        HopRole::FirstJump => &options.jump_credentials,
+        HopRole::LaterJump => &AGENT_AND_KEY_FILES,
     }
 }
 
@@ -482,7 +497,7 @@ async fn handshake<S: Stream + 'static>(
                     .and_then(|r| r.clone())
                     .unwrap_or_else(|| format!("SSH to {}:{} failed: {e}", hop.host, hop.port))
             })?;
-    authenticate(&mut handle, hop, credentials_for(options, role), role).await?;
+    authenticate(&mut handle, hop, credentials_for(options, role)).await?;
     Ok(handle)
 }
 
@@ -548,7 +563,6 @@ async fn authenticate(
     handle: &mut client::Handle<HostKeyCheck>,
     hop: &Hop,
     credentials: &SshCredentials,
-    role: HopRole,
 ) -> Result<(), String> {
     let user = hop.user.clone();
     let failed = |what: &str| format!("SSH authentication of {user}@{} failed ({what}).", hop.host);
@@ -591,12 +605,11 @@ async fn authenticate(
             if matches!(agent, Ok(true)) {
                 return Ok(());
             }
-            // A jump host left to the defaults also tries its own `IdentityFile`s (and the
-            // usual key files), as OpenSSH does for each host of a ProxyJump chain.
-            if role == HopRole::Jump
-                && try_key_files(handle, &user, &key_candidates("", hop), "")
-                    .await?
-                    .is_ok()
+            // Every host left to the agent also tries its own `IdentityFile`s (and the usual
+            // key files), as OpenSSH does for the target and each host of a ProxyJump chain.
+            if try_key_files(handle, &user, &key_candidates("", hop), "")
+                .await?
+                .is_ok()
             {
                 return Ok(());
             }
@@ -692,7 +705,12 @@ async fn open_ssh(options: &SshOptions, proxy: Option<&ProxyOptions>) -> Result<
         let (user, host, port) = parse_jump(text);
         // As OpenSSH: the jump's own configured user, else the local user (never the target's).
         let (jump_hop, _) = resolve(&host, port, &user, options.use_config);
-        let session = through(jumps.last(), proxy, &jump_hop, options, HopRole::Jump).await?;
+        let role = if jumps.is_empty() {
+            HopRole::FirstJump
+        } else {
+            HopRole::LaterJump
+        };
+        let session = through(jumps.last(), proxy, &jump_hop, options, role).await?;
         jumps.push(Arc::new(session));
     }
     let main = through(jumps.last(), proxy, &hop, options, HopRole::Target).await?;
@@ -767,9 +785,21 @@ mod tests {
             accept_new_host_keys: true,
             use_config: false,
         };
-        let jump = super::credentials_for(&options, super::HopRole::Jump);
+        let jump = super::credentials_for(&options, super::HopRole::FirstJump);
         assert_eq!(jump.auth, SshAuth::Agent);
         assert!(jump.password.is_empty());
+        // The first jump's password never reaches the second jump host.
+        let options = SshOptions {
+            jump_credentials: SshCredentials {
+                auth: SshAuth::Password,
+                password: "first-jump".into(),
+                ..Default::default()
+            },
+            ..options
+        };
+        let later = super::credentials_for(&options, super::HopRole::LaterJump);
+        assert_eq!(later.auth, SshAuth::Agent);
+        assert!(later.password.is_empty() && later.key_file.is_empty());
         let target = super::credentials_for(&options, super::HopRole::Target);
         assert_eq!(target.password, "target");
     }

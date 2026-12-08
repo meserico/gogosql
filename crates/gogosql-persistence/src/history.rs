@@ -350,12 +350,14 @@ mod tests {
                     target_column: "id".into(),
                     is_included: true,
                     type_name: Some("INTEGER".into()),
+                    source_index: Some(0),
                 },
                 ImportedColumn {
                     source_column: "name".into(),
                     target_column: "name".into(),
                     is_included: true,
                     type_name: Some("VARCHAR(20)".into()),
+                    source_index: Some(1),
                 },
             ],
             ..ImportHistoryEntry::default()

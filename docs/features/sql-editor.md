@@ -128,8 +128,11 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
     `;` inside a MySQL `#` comment or a `'it\'s;'` string does not end it.
   - Saved queries with a `-- keyword: name` line expand when you type the name and Tab. The
     expansion is the query without that header line (a line of the same shape further down is
-    kept); the folder is scanned in the background without following links.
+    kept); the folder is scanned in the background without following links. A query saved while
+    a scan runs is picked up by a second scan once the first ends.
   - Query > Expand * into columns replaces `SELECT *` under the caret with the column list.
+    When the text changes while the columns are read, nothing is replaced ("The text changed
+    while the columns were read, so nothing was replaced. Try again.").
   - Query > Suggest JOINs proposes JOIN clauses from the foreign keys of the tables in use. Each
     suggested alias differs from the tables and aliases of the statement and from the other
     suggestions (`cus`, then `cus1`, `cus2`…).

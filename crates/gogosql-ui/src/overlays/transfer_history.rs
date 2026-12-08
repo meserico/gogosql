@@ -260,6 +260,8 @@ pub struct TransferHistory {
     /// A Delete (`Some(id)`) or Clear (`None`) being written to the history file off the UI
     /// thread; the rows change once it has been written.
     writing: Option<Pending<Option<uuid::Uuid>>>,
+    /// Raised by the confirmation of "Clear the history": the history is emptied only then.
+    clear_confirmed: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl TransferHistory {
@@ -272,6 +274,7 @@ impl TransferHistory {
             dialog: None,
             definition: None,
             writing: None,
+            clear_confirmed: None,
         };
         me.rebuild_rows(state);
         me
@@ -513,6 +516,14 @@ impl Overlay for TransferHistory {
         if let Some(id) = delete {
             self.write(state, Some(id));
         }
+        if self
+            .clear_confirmed
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.clear_confirmed = None;
+            self.write(state, None);
+        }
         let mut close = false;
         if let Some(index) = repeat_this {
             let what = match &self.kind {
@@ -538,7 +549,19 @@ impl Overlay for TransferHistory {
             )
             .clicked()
             {
-                self.write(state, None);
+                // Clearing cannot be undone: asked first, as the query history does.
+                let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.clear_confirmed = Some(flag.clone());
+                let confirmation = super::confirmation::Confirmation::new(
+                    t("ExportHistory_ClearTitle"),
+                    t("ExportHistory_ClearMessage"),
+                    t("ExportHistory_Clear"),
+                    Vec::new(),
+                )
+                .signal(flag);
+                state.send(crate::commands::AppCommand::ShowConfirmation(Box::new(
+                    confirmation,
+                )));
             }
             if matches!(self.kind, HistoryKind::Import(_))
                 && widgets::button_enabled(

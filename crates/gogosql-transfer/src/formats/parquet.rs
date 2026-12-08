@@ -10,7 +10,7 @@
 use crate::encoding::{TextAt, decode_owned};
 use crate::format::*;
 use crate::spool::RowSpool;
-use crate::text::{decimal_scale, format_value, parse_decimal};
+use crate::text::{decimal_scale, format_value};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Offset, Utc};
 use gogosql_abstractions::{
     CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, GgsResult, Value,
@@ -66,14 +66,15 @@ impl DataFormat for ParquetDataFormat {
         &self,
         input: Input,
         _options: &FormatOptions,
-        _context: &TransferContext,
+        context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
         Ok(Box::new(ParquetSource {
             input: Some(input),
             file: None,
-            rows: Vec::new().into_iter(),
+            group: None,
             next_group: 0,
             rows_before: 0,
+            rows_left: context.row_limit.unwrap_or(usize::MAX),
             schema: None,
         }))
     }
@@ -198,7 +199,7 @@ fn to_unscaled(value: &Value, scale: usize) -> Option<i128> {
         Value::Text(t) => t.clone(),
         _ => return None,
     };
-    let plain = parse_decimal(&text)?;
+    let plain = crate::text::parse_exact_decimal(&text)?;
     let negative = plain.starts_with('-');
     let digits = plain.trim_start_matches('-');
     let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
@@ -619,12 +620,21 @@ struct ParquetSource {
         SerializedFileReader<SeekableChunks>,
         Vec<Arc<ColumnDescriptor>>,
     )>,
-    /// The rows of the row group being read; one group is in memory at a time.
-    rows: std::vec::IntoIter<DataRow>,
+    /// The row group being read: its column readers, read in lockstep a step of rows at a time,
+    /// so a group of a million rows is never decoded whole.
+    group: Option<GroupCursor>,
     next_group: usize,
-    /// The rows of the groups read before the current one, to number rows in errors.
+    /// The rows read before the next one, to number rows in errors.
     rows_before: u64,
+    /// The rows still wanted (a preview asks for a few); reading stops there.
+    rows_left: usize,
     schema: Option<DataSchema>,
+}
+
+/// The column readers of one row group and the rows it still holds.
+struct GroupCursor {
+    readers: Vec<ColumnReader>,
+    left: usize,
 }
 
 /// What a column of a file holds, from its physical and logical types.
@@ -731,7 +741,9 @@ fn time_unit_divisor(column: &ColumnDescriptor, default_micros: bool) -> i64 {
 /// Converts a count of `unit` since an origin into microseconds (a negative unit divides).
 fn to_micros(value: i64, unit: i64) -> i64 {
     if unit < 0 {
-        value / -unit
+        // Toward the earlier microsecond: a nanosecond before 1970 belongs to the microsecond
+        // before it, not the one after.
+        value.div_euclid(-unit)
     } else {
         value.saturating_mul(unit)
     }
@@ -794,7 +806,7 @@ const READ_STEP_ROWS: usize = 65_536;
 /// Reads `rows` values of one column; `first_row` (1-based) is the file row of the first, named
 /// when a text value is not UTF-8.
 fn read_column(
-    reader: ColumnReader,
+    reader: &mut ColumnReader,
     column: &ColumnDescriptor,
     rows: usize,
     first_row: u64,
@@ -804,12 +816,12 @@ fn read_column(
     let scale = column.type_scale();
     let or_null = |v: Option<Value>| v.unwrap_or(Value::Null);
     Ok(match reader {
-        ColumnReader::BoolColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+        ColumnReader::BoolColumnReader(r) => read_typed(r, rows, max_def)
             .map_err(parquet_error)?
             .into_iter()
             .map(|v| or_null(v.map(Value::Bool)))
             .collect(),
-        ColumnReader::Int32ColumnReader(mut r) => {
+        ColumnReader::Int32ColumnReader(r) => {
             let unsigned = matches!(
                 column.converted_type(),
                 ConvertedType::UINT_8 | ConvertedType::UINT_16 | ConvertedType::UINT_32
@@ -820,7 +832,7 @@ fn read_column(
                     ..
                 })
             );
-            read_typed(&mut r, rows, max_def)
+            read_typed(r, rows, max_def)
                 .map_err(parquet_error)?
                 .into_iter()
                 .map(|v| {
@@ -844,7 +856,7 @@ fn read_column(
                 })
                 .collect()
         }
-        ColumnReader::Int64ColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+        ColumnReader::Int64ColumnReader(r) => read_typed(r, rows, max_def)
             .map_err(parquet_error)?
             .into_iter()
             .map(|v| {
@@ -873,12 +885,12 @@ fn read_column(
                 }))
             })
             .collect(),
-        ColumnReader::Int96ColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+        ColumnReader::Int96ColumnReader(r) => read_typed(r, rows, max_def)
             .map_err(parquet_error)?
             .into_iter()
             .map(|v| or_null(v.map(|n| timestamp(n.to_micros()))))
             .collect(),
-        ColumnReader::FloatColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+        ColumnReader::FloatColumnReader(r) => read_typed(r, rows, max_def)
             .map_err(parquet_error)?
             .into_iter()
             // Widened through its shortest spelling, so 0.1f reads back as 0.1 and not
@@ -887,14 +899,14 @@ fn read_column(
                 or_null(v.map(|f| Value::Float(f.to_string().parse().unwrap_or(f64::from(f)))))
             })
             .collect(),
-        ColumnReader::DoubleColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+        ColumnReader::DoubleColumnReader(r) => read_typed(r, rows, max_def)
             .map_err(parquet_error)?
             .into_iter()
             .map(|v| or_null(v.map(Value::Float)))
             .collect(),
-        ColumnReader::ByteArrayColumnReader(mut r) => {
+        ColumnReader::ByteArrayColumnReader(r) => {
             let mut values = Vec::with_capacity(rows);
-            let read = read_typed(&mut r, rows, max_def).map_err(parquet_error)?;
+            let read = read_typed(r, rows, max_def).map_err(parquet_error)?;
             for (row, v) in (first_row..).zip(read) {
                 values.push(match v {
                     None => Value::Null,
@@ -911,7 +923,7 @@ fn read_column(
             }
             values
         }
-        ColumnReader::FixedLenByteArrayColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+        ColumnReader::FixedLenByteArrayColumnReader(r) => read_typed(r, rows, max_def)
             .map_err(parquet_error)?
             .into_iter()
             .map(|v| {
@@ -984,7 +996,7 @@ impl ParquetSource {
         Ok(())
     }
 
-    /// Reads the next row group into `rows`; `false` when there is none left.
+    /// Opens the next row group's column readers; `false` when there is none left.
     fn next_group(&mut self) -> GgsResult<bool> {
         let (reader, columns) = self.file.as_ref().expect("loaded");
         if self.next_group >= reader.num_row_groups() {
@@ -1003,26 +1015,47 @@ impl ParquetSource {
         {
             return Err(TransferError::ParquetRowGroupDamaged(self.next_group).into());
         }
-        // The file stores columns; the pipeline moves rows, so the group is transposed.
+        let readers = (0..columns.len())
+            .map(|index| group_reader.get_column_reader(index))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(parquet_error)?;
+        self.group = Some(GroupCursor {
+            readers,
+            left: count,
+        });
+        Ok(true)
+    }
+
+    /// Up to `wanted` rows of the current group: every column read for the same rows, then
+    /// turned into rows. `None` once the group is done.
+    fn read_step(&mut self, wanted: usize) -> GgsResult<Option<Vec<DataRow>>> {
+        let (_, columns) = self.file.as_ref().expect("loaded");
+        let Some(group) = self.group.as_mut().filter(|g| g.left > 0) else {
+            self.group = None;
+            return Ok(None);
+        };
+        let step = wanted.min(group.left).min(READ_STEP_ROWS);
         let mut read: Vec<std::vec::IntoIter<Value>> = Vec::with_capacity(columns.len());
-        for (index, column) in columns.iter().enumerate() {
-            let column_reader = group_reader
-                .get_column_reader(index)
-                .map_err(parquet_error)?;
-            read.push(read_column(column_reader, column, count, self.rows_before + 1)?.into_iter());
+        for (reader, column) in group.readers.iter_mut().zip(columns) {
+            read.push(read_column(reader, column, step, self.rows_before + 1)?.into_iter());
         }
         // Only the rows every column actually returned: never the count the file claims.
         let rows_read = read.iter().map(|c| c.len()).min().unwrap_or(0);
+        group.left = if rows_read < step {
+            0
+        } else {
+            group.left - rows_read
+        };
         self.rows_before += rows_read as u64;
-        let rows: Vec<DataRow> = (0..rows_read)
-            .map(|_| {
-                read.iter_mut()
-                    .map(|c| c.next().unwrap_or(Value::Null))
-                    .collect()
-            })
-            .collect();
-        self.rows = rows.into_iter();
-        Ok(true)
+        Ok(Some(
+            (0..rows_read)
+                .map(|_| {
+                    read.iter_mut()
+                        .map(|c| c.next().unwrap_or(Value::Null))
+                        .collect()
+                })
+                .collect(),
+        ))
     }
 }
 
@@ -1038,15 +1071,17 @@ impl DataSource for ParquetSource {
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
         self.load()?;
-        let size = batch_size.max(1);
+        let size = batch_size.max(1).min(self.rows_left);
         let mut batch: Vec<DataRow> = Vec::with_capacity(size.min(4096));
         while batch.len() < size {
-            match next_slice(&mut self.rows, size - batch.len(), cancel)? {
+            check(cancel)?;
+            match self.read_step(size - batch.len())? {
                 Some(mut rows) => batch.append(&mut rows),
                 None if self.next_group()? => {}
                 None => break,
             }
         }
+        self.rows_left -= batch.len();
         Ok(if batch.is_empty() { None } else { Some(batch) })
     }
 }
@@ -1054,6 +1089,22 @@ impl DataSource for ParquetSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nanoseconds_before_1970_round_down() {
+        assert_eq!(to_micros(-1, -1000), -1);
+        assert_eq!(to_micros(-1500, -1000), -2);
+        assert_eq!(to_micros(1500, -1000), 1);
+    }
+
+    #[test]
+    fn decimals_of_38_digits_are_exact() {
+        let big = "1234567890123456789012345678901234.5678";
+        assert_eq!(
+            to_unscaled(&Value::Decimal(big.into()), 4),
+            Some(12345678901234567890123456789012345678)
+        );
+    }
 
     #[test]
     fn only_exact_values_keep_an_integer_or_boolean_column() {

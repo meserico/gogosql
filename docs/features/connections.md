@@ -67,12 +67,16 @@ Reaches a database server through an SSH host.
     and `%%`. `Include` directives are read in place: a relative path is under `~/.ssh`, `~`
     is the home folder, `*` and `?` match file names (read in name order), and includes nest
     up to 16 levels. A jump host takes its own configured user, else the local user.
-  - **Jump host authentication** sets how the jump hosts sign in, separately from the target:
-    **SSH agent and key files** (the default: the agent, then the jump host's `IdentityFile`s
-    from the SSH configuration, else the usual key files of `~/.ssh`), **Key file** with
-    **Jump host key file** and **Jump host key passphrase**, or **Password** with **Jump host
-    password**. The target's password and key are never offered to a jump host. The jump host
+  - **Jump host authentication** sets how the first jump host signs in, separately from the
+    target: **SSH agent and key files** (the default: the agent, then the jump host's
+    `IdentityFile`s from the SSH configuration, else the usual key files of `~/.ssh`), **Key
+    file** with **Jump host key file** and **Jump host key passphrase**, or **Password** with
+    **Jump host password**. Every later host of a chain (`a,b`: b) signs in with the agent and
+    its own key files only, so the first jump host's password or key is never sent to another
+    host; the target's password and key are never offered to a jump host either. The jump host
     password and passphrase are secrets, kept out of the connections file like the others.
+  - With **SSH agent**, the target also falls back to its `IdentityFile`s (else the usual key
+    files of `~/.ssh`) when the agent is missing or none of its keys is accepted.
   - **SSH keep-alive (s)** keeps idle tunnels open.
   - **Refuse unknown host keys** refuses hosts not already in the known hosts. Without it a new
     host is remembered on first use, but only when the known hosts file is missing or readable:
@@ -112,6 +116,8 @@ Client certificates and a custom certificate authority for encrypted connections
 - **Notes:** on PostgreSQL the client key may be PKCS#8, PKCS#1 (`BEGIN RSA PRIVATE KEY`) or
   SEC1 (`BEGIN EC PRIVATE KEY`), in **Key file** or in the **Client certificate** file itself
   (leave **Key file** empty).
+- **Notes:** a field the other choices hide (the Entra ID fields after switching back to a SQL
+  login) is not saved, exported or passed to the driver.
 - **Notes:** with **Authentication** set to **Entra ID service principal (certificate)**
   (SQL Server), the access token is requested with a 15-second limit and Cancel stops waiting
   for it; it is kept for the session and renewed before it expires, so a reconnect after Stop or
@@ -172,7 +178,9 @@ Moves saved connections between machines.
 
 - **Where:** Database > Export connections / Import connections; the Connections panel menu.
 - **How:** tick the connections to export; **Include passwords** and **Encrypt with a
-  passphrase** (at least 6 characters, AES-256-GCM) are optional. The file is JSON. Imported
+  passphrase** (at least 6 characters, counted as characters, AES-256-GCM) are optional; the
+  passphrase is typed twice ("Type the passphrase again") and the dialog says when it is too
+  short or the two differ. It is wiped from the dialog once the export or import starts. The file is JSON. Imported
   connections are added as new ones; type the passphrase if the file is encrypted. A file that
   cannot be read gives a coded error (`GGS-IMP-0001` not an encrypted export, `GGS-IMP-0002`
   wrong passphrase or damaged file, `GGS-IMP-0003` passphrase needed, `GGS-IMP-0004` not a
@@ -209,6 +217,14 @@ override them.
     idle.
   - **Block data editing**, **Block structure changes**, **Block scripts**, **Block imports**:
     the action is refused with "Not allowed on this connection".
+  - The same rules gate every operation that is not a typed script: the "Apply directly"
+    dialog (drops, renames, empties, the table designer's Apply, maintenance, jobs, sample data,
+    a SQL dump import), Transfer data, Restore and the deployment cart's Copy to connection.
+    What the dialog runs decides which block applies (structure changes, data changes,
+    imports): the run button is disabled with the reason ("Changing structure is turned off for
+    …", "Importing is turned off for …"). Where the rules confirm writes (Production by
+    default) the dialog asks for "I understand this changes … (…)" before its run button
+    enables; Transfer data asks again whenever the target changes.
   - **Detect concurrent changes**: saving a grid edit checks the row's other original values,
     so a row changed by someone else is reported instead of overwritten.
 - **Notes:** on a Production connection, saving a routine is confirmed first.
@@ -248,7 +264,8 @@ Keeps secrets out of the query history and hides connection details on screen.
   - **Privacy mode** replaces connection names everywhere they are shown (explorer, connection
     lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks,
     the export and import history, the export wizard, Compare data, Transfer data, Query on
-    several servers, scheduled tasks, and the Testing / Opening messages of the connection
+    several servers, scheduled tasks, the deployment cart and its errors, the safety
+    notifications and confirmations, and the Testing / Opening messages of the connection
     editor)
     with `•••••` followed by a four-character tag from the connection's id, so connections stay
     distinguishable; masks the host, port, user name, server, data source, DSN, service name

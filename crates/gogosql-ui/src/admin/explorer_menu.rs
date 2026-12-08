@@ -73,13 +73,16 @@ pub fn admin_view_command(session: &Arc<Session>, view: AdminView) -> Option<App
 pub fn collect_tables(
     session: &Session,
     node: &MetadataNode,
+    cancel: &gogosql_abstractions::CancellationToken,
 ) -> Result<Vec<MetadataNode>, GgsError> {
     fn walk(
         session: &Session,
         node: &MetadataNode,
         depth: usize,
         out: &mut Vec<MetadataNode>,
+        cancel: &gogosql_abstractions::CancellationToken,
     ) -> Result<(), GgsError> {
+        cancel.check()?;
         if node.kind == MetadataNodeKind::Table {
             out.push(node.clone());
             return Ok(());
@@ -100,12 +103,12 @@ pub fn collect_tables(
             return Ok(());
         }
         for child in session.children(node)? {
-            walk(session, &child, depth + 1, out)?;
+            walk(session, &child, depth + 1, out, cancel)?;
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(session, node, 0, &mut out)?;
+    walk(session, node, 0, &mut out, cancel)?;
     Ok(out)
 }
 
@@ -559,13 +562,20 @@ fn maintenance_menu(
             |ui| {
                 let d = session.dialect();
                 for op in ops {
-                    if entry(ui, icons::SETTINGS, t(op.label_key()), true, "") {
-                        let sql: Vec<String> = nodes
-                            .iter()
-                            .filter_map(|n| admin.maintenance(d.as_ref(), n, op))
-                            .collect();
+                    // Built while the menu is open only; an operation no selected object
+                    // supports is shown disabled rather than run as an empty statement.
+                    let mut sql: Vec<String> = nodes
+                        .iter()
+                        .filter_map(|n| admin.maintenance(d.as_ref(), n, op))
+                        .collect();
+                    if entry(
+                        ui,
+                        icons::SETTINGS,
+                        t(op.label_key()),
+                        !sql.is_empty(),
+                        &unsupported(),
+                    ) {
                         // SQLite's VACUUM is for the whole file: once is enough.
-                        let mut sql = sql;
                         sql.dedup();
                         let mut dialog = ApplySql::new(
                             session.clone(),
@@ -597,7 +607,7 @@ fn data_script_command(
     LoadThen::new(
         session,
         t(kind.label_key()),
-        move || s.table_definition(&n),
+        move |_| s.table_definition(&n),
         move |def, state| match def.and_then(|def| {
             let admin = s2.provider().admin();
             gogosql_data::admin::data_script(admin.as_ref(), s2.dialect().as_ref(), &def, kind)
@@ -632,7 +642,7 @@ fn alter_template_command(session: &Arc<Session>, node: &MetadataNode) -> AppCom
     LoadThen::new(
         session,
         t("Admin_Script_Alter"),
-        move || s.table_definition(&n),
+        move |_| s.table_definition(&n),
         move |def, state| {
             let def = def.unwrap_or(fallback);
             let admin = s2.provider().admin();
@@ -656,7 +666,7 @@ fn create_with_drop_command(session: &Arc<Session>, node: &MetadataNode) -> AppC
     LoadThen::new(
         session,
         t("Admin_Script_CreateWithDrop"),
-        move || {
+        move |_| {
             let create = s.script(&n, ScriptKind::Create)?.unwrap_or_default();
             let drop = s.script(&n, ScriptKind::Drop)?;
             Ok(ddl_with_commented_drop(drop.as_deref(), &create))
@@ -679,22 +689,38 @@ fn drop_command(
     nodes: &[MetadataNode],
 ) -> AppCommand {
     let d = session.dialect();
-    let statements: Vec<String> = nodes
-        .iter()
-        .filter_map(|n| admin.drop_object(d.as_ref(), n, DropBehaviour::Restrict))
-        .collect();
-    let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+    // Only the objects the engine can drop are named in the title and run; the others are
+    // listed in the message as skipped.
+    let mut dropped: Vec<&MetadataNode> = Vec::new();
+    let mut skipped: Vec<&MetadataNode> = Vec::new();
+    let mut statements: Vec<String> = Vec::new();
+    for n in nodes {
+        match admin.drop_object(d.as_ref(), n, DropBehaviour::Restrict) {
+            Some(sql) => {
+                dropped.push(n);
+                statements.push(sql);
+            }
+            None => skipped.push(n),
+        }
+    }
+    let names: Vec<&str> = dropped.iter().map(|n| n.name.as_str()).collect();
+    let mut message = t("Admin_DropWarning").to_string();
+    if !skipped.is_empty() {
+        let skipped: Vec<&str> = skipped.iter().map(|n| n.name.as_str()).collect();
+        message.push('\n');
+        message.push_str(&tf("Admin_DropSkipped", &[&skipped.join(", ")]));
+    }
     let mut dialog = ApplySql::new(
         session.clone(),
         tf("Admin_DropTitle", &[&names.join(", ")]),
         statements.join(";\n") + ";",
     )
-    .message(t("Admin_DropWarning"))
+    .message(message)
     .destructive()
-    .continue_on_error(nodes.len() > 1);
+    .continue_on_error(dropped.len() > 1);
     if admin.supports_cascade() {
         let s = session.clone();
-        let list = nodes.to_vec();
+        let list: Vec<MetadataNode> = dropped.into_iter().cloned().collect();
         let a = session.provider().admin();
         dialog = dialog.input(
             t("Admin_CascadeHint"),
@@ -736,10 +762,11 @@ pub fn bulk_menu(
             LoadThen::new(
                 session,
                 t("Admin_BulkScriptCreate"),
-                move || {
+                move |cancel| {
                     let sep = s.dialect().script_separator();
                     let mut parts = Vec::new();
                     for n in &list {
+                        cancel.check()?;
                         if let Some(sql) = s.script(n, ScriptKind::Create)? {
                             parts.push(sql);
                         }
@@ -882,7 +909,20 @@ pub fn bulk_menu(
             );
         }
     }
-    if entry(ui, icons::DELETE, t("Admin_Drop"), true, "") {
+    // Offered when at least one selected object can be dropped (built while the menu is open).
+    let d = session.dialect();
+    let droppable = nodes.iter().any(|n| {
+        admin
+            .drop_object(d.as_ref(), n, DropBehaviour::Restrict)
+            .is_some()
+    });
+    if entry(
+        ui,
+        icons::DELETE,
+        t("Admin_Drop"),
+        droppable,
+        &unsupported(),
+    ) {
         out.push(drop_command(session, admin.as_ref(), nodes));
     }
 }
@@ -1194,7 +1234,7 @@ pub fn container_menu(
                     LoadThen::new(
                         session,
                         t("Admin_TransferData"),
-                        move || collect_tables(&s, &n),
+                        move |cancel| collect_tables(&s, &n, cancel),
                         move |tables, state| {
                             state.send(AppCommand::ShowOverlay(Box::new(
                                 super::transfer::TransferData::new(s2.clone(), tables),

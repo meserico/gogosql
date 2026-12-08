@@ -150,6 +150,12 @@ impl serde::Serialize for JsonCell<'_> {
     }
 }
 
+/// A cell as tab-separated text: its tabs and line breaks become spaces, so every row stays
+/// one line and every cell one column (the one rule of every TSV copy).
+pub fn tsv_field(s: &str) -> String {
+    s.replace(['\t', '\n', '\r'], " ")
+}
+
 /// Writes `rows` (with `columns`) in `format`. `table` names the INSERT target; `dialect`
 /// quotes identifiers and writes literals for the SQL format (ANSI quoting without one).
 pub fn format_rows(
@@ -166,7 +172,7 @@ pub fn format_rows(
             let sep = if format == CopyFormat::Tsv { '\t' } else { ',' };
             let field = |s: &str| {
                 if format == CopyFormat::Tsv {
-                    s.replace(['\t', '\n', '\r'], " ")
+                    tsv_field(s)
                 } else {
                     csv_field(s, sep)
                 }

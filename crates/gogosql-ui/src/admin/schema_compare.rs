@@ -77,6 +77,9 @@ pub struct Row {
     pub target_ddl: String,
     /// Complete statements (batches), each run on its own; never joined with `;`.
     pub script: Vec<String>,
+    /// Statements that run after every table is created or changed: the foreign keys of a
+    /// table created by the migration, so a key to another new table finds it there.
+    pub deferred: Vec<String>,
     /// Checked for the migration script.
     pub include: bool,
     /// Why a definition could not be read ([`Status::Error`]), localized.
@@ -94,6 +97,7 @@ impl Row {
             target_ddl: String::new(),
             script: Vec::new(),
             include: false,
+            deferred: Vec::new(),
             error: Some(error),
         }
     }
@@ -247,7 +251,7 @@ impl CompareOptions {
         }
         text = strip_schema_qualifiers(&text, schemas);
         if self.ignore_case {
-            text = text.to_lowercase();
+            text = lowercase_outside_literals(&text);
         }
         if self.ignore_whitespace {
             text.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -370,6 +374,11 @@ pub struct SchemaCompare {
     save_dialog: Option<crate::file_dialogs::PendingDialog>,
     /// The migration script being written to a file, off the interface thread.
     saving: Option<Pending<()>>,
+    /// The target (connection and schema) the running comparison reads.
+    comparing: Option<(uuid::Uuid, String)>,
+    /// The target the rows were compared against: Apply, Open in editor and Save use it, never
+    /// what the Target box shows now, and are disabled once that differs.
+    compared: Option<(uuid::Uuid, String)>,
 }
 
 /// What the detail pane shows for the selected row, cached with what it was built from.
@@ -430,6 +439,8 @@ impl SchemaCompare {
             counts: None,
             loading: None,
             rows: Vec::new(),
+            comparing: None,
+            compared: None,
             selected: None,
             error: None,
             source_file: None,
@@ -462,6 +473,8 @@ impl SchemaCompare {
         self.diff = None;
         self.error = None;
         self.schemas = [String::new(), container.clone()];
+        self.comparing = Some((target.id(), container.clone()));
+        self.compared = None;
         self.file_skipped = 0;
         // The script is read and parsed on the task too: a large file never stalls a frame.
         self.loading = Some(state.spawn(descriptor, move |_, cancel| {
@@ -482,9 +495,12 @@ impl SchemaCompare {
             let source_defs = read.tables;
             let target_root = find_container(&target, &container)?;
             let target_defs = match target_root {
-                Some(n) => {
-                    definitions(&target, Side::Target, &collect_tables(&target, &n)?, cancel)?
-                }
+                Some(n) => definitions(
+                    &target,
+                    Side::Target,
+                    &collect_tables(&target, &n, cancel)?,
+                    cancel,
+                )?,
                 None => Definitions::default(),
             };
             // A script is written for the target's engine: no type translation.
@@ -527,6 +543,8 @@ impl SchemaCompare {
         self.diff = None;
         self.error = None;
         self.schemas = [source_container.clone(), container.clone()];
+        self.comparing = Some((target.id(), container.clone()));
+        self.compared = None;
         self.loading = Some(state.spawn(descriptor, move |_, cancel| {
             let node = match node {
                 Some(node) => node,
@@ -612,7 +630,7 @@ pub fn compare_live_with(
     let source_defs = definitions(
         source,
         Side::Source,
-        &kept(collect_tables(source, node)?),
+        &kept(collect_tables(source, node, cancel)?),
         cancel,
     )?;
     check()?;
@@ -621,7 +639,7 @@ pub fn compare_live_with(
         Some(n) => definitions(
             target,
             Side::Target,
-            &kept(collect_tables(target, n)?),
+            &kept(collect_tables(target, n, cancel)?),
             cancel,
         )?,
         None => Definitions::default(),
@@ -987,6 +1005,7 @@ fn diff_scripted(
                 source_ddl,
                 target_ddl: String::new(),
                 include: true,
+                deferred: Vec::new(),
                 error: None,
             });
             continue;
@@ -1044,6 +1063,7 @@ fn diff_scripted(
             source_ddl,
             target_ddl,
             include: !identical,
+            deferred: Vec::new(),
             error: None,
         });
     }
@@ -1069,6 +1089,7 @@ fn diff_scripted(
                 .unwrap_or_default(),
             script: split(r.kind, &drop),
             include: include_drops,
+            deferred: Vec::new(),
             error: None,
         });
     }
@@ -1105,6 +1126,21 @@ fn retarget(ddl: &str, from: &str, to: &str, dialect: &dyn gogosql_sql::Dialect)
         copied = range.end;
     }
     out.push_str(&ddl[copied..]);
+    out
+}
+
+/// `text` lowercased except its string literals: "Ignore case" is about how names and keywords
+/// are written, never about the data a view, a routine or a default compares or writes
+/// (`'Active'` and `'active'` stay different).
+fn lowercase_outside_literals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for token in gogosql_sql::tokenizer::tokenize(text, None) {
+        if token.kind == gogosql_sql::TokenKind::Literal {
+            out.push_str(token.text);
+        } else {
+            out.push_str(&token.text.to_lowercase());
+        }
+    }
     out
 }
 
@@ -1216,10 +1252,50 @@ pub fn sync_statements<'a>(rows: impl IntoIterator<Item = &'a Row>) -> Vec<Strin
         let drop = r.status == Status::OnlyTarget;
         (!drop, if drop { 7 - rank(r.kind) } else { rank(r.kind) })
     });
+    // The deferred statements (the keys of new tables) come after every table statement.
     chosen
         .iter()
-        .flat_map(|r| r.script.iter().cloned())
+        .flat_map(|r| r.script.iter())
+        .chain(chosen.iter().flat_map(|r| r.deferred.iter()))
+        .cloned()
         .collect()
+}
+
+/// The `ALTER TABLE … ADD` statements that give `created` (a table the migration creates
+/// without keys) its foreign `keys`, written by the target's DDL generator. A key to the
+/// source's own schema points at the table's schema in the target.
+fn added_keys(
+    dialect: &dyn gogosql_sql::Dialect,
+    created: &TableDefinition,
+    keys: Vec<gogosql_abstractions::ForeignKeyDefinition>,
+    source_schema: Option<&str>,
+) -> Vec<String> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut before = created.clone();
+    for c in &mut before.columns {
+        c.original_name = Some(c.name.clone());
+    }
+    let mut after = before.clone();
+    after.foreign_keys = keys
+        .into_iter()
+        .map(|mut k| {
+            k.original_name = None;
+            let own = k
+                .referenced_schema
+                .as_deref()
+                .is_none_or(|r| source_schema.is_some_and(|s| s.eq_ignore_ascii_case(r)));
+            if own {
+                k.referenced_schema = created.schema_name.clone();
+            }
+            k
+        })
+        .collect();
+    dialect
+        .ddl()
+        .generate_alter(dialect, &before, &after)
+        .statements
 }
 
 /// The statements written out as a script `engine`'s tools run: `GO` after each SQL Server
@@ -1559,11 +1635,13 @@ fn diff_with(
         }
         match found {
             None => {
-                wanted.foreign_keys.clear();
+                // Created without its foreign keys, which are added once every table exists.
+                let keys = std::mem::take(&mut wanted.foreign_keys);
                 for c in &mut wanted.columns {
                     c.original_name = None;
                 }
                 let script = td.ddl().generate_create(td.as_ref(), &wanted).statements;
+                let deferred = added_keys(td.as_ref(), &wanted, keys, s.schema_name.as_deref());
                 rows.push(Row {
                     kind: MetadataNodeKind::Table,
                     name: label(s),
@@ -1572,6 +1650,7 @@ fn diff_with(
                     target_ddl: String::new(),
                     script,
                     include: true,
+                    deferred,
                     error: None,
                 });
             }
@@ -1618,6 +1697,7 @@ fn diff_with(
                     target_ddl,
                     include: !script.is_empty(),
                     script,
+                    deferred: Vec::new(),
                     error: None,
                 });
             }
@@ -1640,6 +1720,7 @@ fn diff_with(
                 .join(";\n"),
             script: vec![format!("DROP TABLE {name}")],
             include: include_drops,
+            deferred: Vec::new(),
             error: None,
         });
     }
@@ -1658,6 +1739,7 @@ impl Overlay for SchemaCompare {
         match take_finished(&mut self.loading) {
             Some(Ok((rows, skipped))) => {
                 self.rows = rows;
+                self.compared = self.comparing.take();
                 self.visible = None;
                 self.plan = None;
                 self.file_skipped = skipped;
@@ -1803,6 +1885,18 @@ impl Overlay for SchemaCompare {
                 }
             }
         });
+        // From here on the target is the one compared, never what the box shows now.
+        let stale = self.compared.as_ref().is_some_and(|(id, container)| {
+            Some(*id) != self.target || container != self.target_container.trim()
+        });
+        let target = self
+            .compared
+            .as_ref()
+            .filter(|_| !stale)
+            .and_then(|(id, _)| sessions.iter().find(|s| s.id() == *id).cloned());
+        if stale && !self.rows.is_empty() {
+            ui.label(RichText::new(t("Compare_TargetChanged")).color(p.warning));
+        }
         if let Some(e) = &self.error {
             ui.label(RichText::new(e).color(p.danger));
         }
@@ -1911,7 +2005,15 @@ impl Overlay for SchemaCompare {
                         row: i,
                         engine,
                         lines: line_diff(&r.source_ddl, &r.target_ddl, &schemas),
-                        script: render_script(engine, &r.script, false),
+                        script: render_script(
+                            engine,
+                            &r.script
+                                .iter()
+                                .chain(&r.deferred)
+                                .cloned()
+                                .collect::<Vec<_>>(),
+                            false,
+                        ),
                     });
                 }
                 if let Some(e) = &r.error {
@@ -2163,6 +2265,7 @@ mod tests {
             target_ddl: "CREATE TABLE orders (id int)".into(),
             script: vec!["DROP TABLE orders".into()],
             include: true,
+            deferred: Vec::new(),
             error: None,
         };
         let mut rows = vec![drop];
@@ -2370,6 +2473,18 @@ mod tests {
             batches(Engine::Oracle, d.as_ref(), MetadataNodeKind::Procedure, ora),
             vec!["CREATE OR REPLACE PROCEDURE p AS BEGIN NULL; END;".to_string()]
         );
+    }
+
+    #[test]
+    fn ignore_case_keeps_the_case_of_string_literals() {
+        let options = CompareOptions::default();
+        assert!(options.ignore_case);
+        assert_eq!(
+            options.normalize("SELECT X FROM T WHERE s = 'Active'", &[]),
+            "select x from t where s = 'Active'"
+        );
+        assert!(!options.same_expression("'EUR'", "'eur'"));
+        assert!(options.same_expression("VARCHAR(3)", "varchar(3)"));
     }
 
     #[test]
@@ -2646,5 +2761,63 @@ mod tests {
         assert_eq!(find("a.t"), Some(Status::Identical));
         assert_eq!(find("b.t"), Some(Status::OnlySource));
         assert_eq!(find("c.t"), Some(Status::OnlyTarget));
+    }
+
+    #[test]
+    fn new_tables_get_their_foreign_keys_after_every_create() {
+        let provider = gogosql_providers::registry()
+            .get_required(&gogosql_abstractions::ProviderId::new("postgresql"))
+            .expect("postgresql provider");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "pg".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("postgresql"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let target = Session::new(provider, descriptor);
+        let table = |name: &str| TableDefinition {
+            name: name.into(),
+            schema_name: Some("src".into()),
+            columns: vec![gogosql_abstractions::ColumnDefinition::new("id", "integer")],
+            ..Default::default()
+        };
+        let mut lines = table("order_lines");
+        lines
+            .foreign_keys
+            .push(gogosql_abstractions::ForeignKeyDefinition {
+                name: "fk_order".into(),
+                columns: vec!["id".into()],
+                referenced_schema: Some("src".into()),
+                referenced_table: "orders".into(),
+                referenced_columns: vec!["id".into()],
+                ..Default::default()
+            });
+        let rows = diff_with(
+            PostgreSqlDialect::instance(),
+            Engine::PostgreSql,
+            &target,
+            vec![lines, table("orders")],
+            vec![],
+            "dst",
+            false,
+            &CompareOptions::default(),
+        );
+        let script = sync_statements(&rows);
+        let key = script
+            .iter()
+            .position(|s| s.contains("FOREIGN KEY"))
+            .expect("the key is added");
+        assert!(script[key].contains("\"dst\""), "{}", script[key]);
+        let last_create = script
+            .iter()
+            .rposition(|s| s.starts_with("CREATE TABLE"))
+            .expect("tables created");
+        assert!(key > last_create, "{script:?}");
+        assert!(
+            script[..key].iter().all(|s| !s.contains("FOREIGN KEY")),
+            "{script:?}"
+        );
     }
 }

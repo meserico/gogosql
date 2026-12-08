@@ -23,6 +23,7 @@ pub struct Tools {
     pub connections: connections::ConnectionsTool,
     pub properties: properties::PropertiesTool,
     pub messages: activity::MessagesTool,
+    pub task_center: activity::TaskCenterTool,
     pub history: history::HistoryTool,
     pub bookmarks: bookmarks::BookmarksTool,
     pub assistant: assistant::AssistantTool,
@@ -39,7 +40,7 @@ impl Tools {
             ToolKind::Explorer => self.explorer.ui(ui, state),
             ToolKind::Connections => self.connections.ui(ui, state),
             ToolKind::Properties => self.properties.ui(ui, state),
-            ToolKind::TaskCenter => activity::task_center(ui, state),
+            ToolKind::TaskCenter => self.task_center.ui(ui, state),
             ToolKind::Notifications => {
                 self.notifications_visible = true;
                 activity::notifications(ui, state);

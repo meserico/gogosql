@@ -174,7 +174,7 @@ pub fn approve(
             NotificationSeverity::Warning,
             "Safety_BlockedTitle",
             Some(key),
-            std::slice::from_ref(&descriptor.display_name),
+            &[crate::workspace::connection_name(descriptor)],
         );
         false
     };
@@ -224,7 +224,7 @@ pub fn approve(
             &[
                 &statements.len(),
                 &writes,
-                &descriptor.display_name,
+                &crate::workspace::connection_name(descriptor),
                 &t(descriptor.environment.key()),
             ],
         )
@@ -255,8 +255,10 @@ pub fn approve(
     false
 }
 
-/// What a bulk operation that is not a typed script (the deployment cart's "Copy to") does to
-/// a connection: the same rules as a run decide whether it is refused or asked about.
+/// What an operation that is not a typed script does to a connection (the deployment cart's
+/// "Copy to", "Transfer data", the "Apply directly" dialog and everything built on it): the same
+/// rules as a run decide whether it is refused or asked about. [`gate`] is the one place that
+/// reads the rules for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Operation {
     /// Creates or changes objects.
@@ -265,9 +267,39 @@ pub struct Operation {
     pub import: bool,
     /// Runs several statements the user wrote (pre/post scripts).
     pub scripts: bool,
+    /// Changes rows (generated UPDATE, DELETE, TRUNCATE).
+    pub data: bool,
 }
 
 impl Operation {
+    /// An operation that loads rows in bulk.
+    pub const IMPORT: Self = Self {
+        structure: false,
+        import: true,
+        scripts: false,
+        data: false,
+    };
+
+    /// What generated statements do, read from their kinds: schema changes change structure,
+    /// data modifications change rows, anything the classifier cannot place counts as a
+    /// structure change (fail-closed).
+    pub fn of_kinds(kinds: impl IntoIterator<Item = StatementKind>) -> Self {
+        let mut op = Self::default();
+        for kind in kinds {
+            match kind {
+                StatementKind::SchemaChange | StatementKind::Other => op.structure = true,
+                StatementKind::DataModification => op.data = true,
+                StatementKind::Query | StatementKind::TransactionControl => {}
+            }
+        }
+        op
+    }
+
+    /// Whether it changes anything at all (a read-only maintenance check does not).
+    pub fn writes(&self) -> bool {
+        self.structure || self.import || self.scripts || self.data
+    }
+
     /// The block of `rules` that refuses this operation, as its message key.
     pub fn refusal(&self, rules: &SafetyRules) -> Option<&'static str> {
         if self.structure && rules.block_structure {
@@ -276,16 +308,61 @@ impl Operation {
             Some("Safety_BlockedImport")
         } else if self.scripts && rules.block_scripts {
             Some("Safety_BlockedScripts")
+        } else if self.data && rules.block_data_edit {
+            Some("Safety_BlockedData")
         } else {
             None
         }
     }
 }
 
-/// Checks an [`Operation`] on `session` against its rules, like [`approve`] does for a run.
-/// Returns `true` when it may start now; otherwise it was refused (with the notification) or a
-/// confirmation was queued (on a connection whose rules ask before writes, Production by
-/// default) that approves `key` and sends `rerun`.
+/// The verdict of the rules on an [`Operation`]: refused (the message key), or allowed and
+/// whether the user must confirm it first.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Gate {
+    pub refusal: Option<&'static str>,
+    pub confirm: bool,
+}
+
+impl Gate {
+    /// The verdict of `rules` on `operation`.
+    pub fn of(operation: Operation, rules: &SafetyRules) -> Self {
+        Self {
+            refusal: operation.refusal(rules),
+            confirm: operation.writes() && rules.confirm != ConfirmStatements::Never,
+        }
+    }
+
+    /// The refusal as the text shown beside a disabled button.
+    pub fn refusal_text(&self, descriptor: &ConnectionDescriptor) -> Option<String> {
+        self.refusal
+            .map(|key| tf(key, &[&crate::workspace::connection_name(descriptor)]))
+    }
+}
+
+/// The label of the acknowledgement a dialog asks for when [`Gate::confirm`] is set.
+pub fn acknowledgement(descriptor: &ConnectionDescriptor) -> String {
+    tf(
+        "Safety_Acknowledge",
+        &[
+            &crate::workspace::connection_name(descriptor),
+            &t(descriptor.environment.key()),
+        ],
+    )
+}
+
+/// The one gate of every operation: the rules of `descriptor` applied to `operation`. Dialogs
+/// that are themselves the confirmation ("Transfer data", "Apply directly") show the refusal
+/// as the reason their button is disabled and the acknowledgement when `confirm` is set;
+/// commands go through [`approve_operation`], which queues the confirmation.
+pub fn gate(state: &AppState, descriptor: &ConnectionDescriptor, operation: Operation) -> Gate {
+    Gate::of(operation, &rules(state, descriptor))
+}
+
+/// Checks an [`Operation`] on `session` against its rules ([`gate`]), like [`approve`] does for
+/// a run. Returns `true` when it may start now; otherwise it was refused (with the
+/// notification) or a confirmation was queued (on a connection whose rules ask before writes,
+/// Production by default) that approves `key` and sends `rerun`.
 pub fn approve_operation(
     state: &mut AppState,
     session: &Session,
@@ -295,13 +372,13 @@ pub fn approve_operation(
     rerun: AppCommand,
 ) -> bool {
     let descriptor = session.descriptor();
-    let rules = rules(state, descriptor);
-    if let Some(refusal) = operation.refusal(&rules) {
+    let verdict = gate(state, descriptor, operation);
+    if let Some(refusal) = verdict.refusal {
         state.notify_simple(
             NotificationSeverity::Warning,
             "Safety_BlockedTitle",
             Some(refusal),
-            std::slice::from_ref(&descriptor.display_name),
+            &[crate::workspace::connection_name(descriptor)],
         );
         return false;
     }
@@ -309,7 +386,7 @@ pub fn approve_operation(
         .ctx
         .data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(BYPASS)))
         == Some(key);
-    if bypass || rules.confirm == ConfirmStatements::Never {
+    if bypass || !verdict.confirm {
         return true;
     }
     let confirmation = Confirmation::new(
@@ -346,7 +423,7 @@ mod tests {
         let copy = Operation {
             structure: true,
             import: true,
-            scripts: false,
+            ..Operation::default()
         };
         let free = SafetyRules::default();
         assert_eq!(copy.refusal(&free), None);
@@ -365,6 +442,33 @@ mod tests {
             ..Operation::default()
         };
         assert_eq!(scripted.refusal(&rules), Some("Safety_BlockedScripts"));
+    }
+
+    #[test]
+    fn the_gate_reads_kinds_blocks_and_confirmation() {
+        use super::{Gate, Operation};
+        use gogosql_abstractions::{
+            ConfirmStatements, ConnectionEnvironment, SafetyRules, StatementKind,
+        };
+        let drop = Operation::of_kinds([StatementKind::SchemaChange]);
+        assert!(drop.structure && !drop.data);
+        let delete = Operation::of_kinds([StatementKind::DataModification]);
+        assert!(delete.data && !delete.structure);
+        assert!(!Operation::of_kinds([StatementKind::Query]).writes());
+        let blocked = SafetyRules {
+            block_data_edit: true,
+            ..SafetyRules::default()
+        };
+        assert_eq!(
+            Gate::of(delete, &blocked).refusal,
+            Some("Safety_BlockedData")
+        );
+        let production = SafetyRules::for_environment(ConnectionEnvironment::Production);
+        assert_ne!(production.confirm, ConfirmStatements::Never);
+        assert!(Gate::of(drop, &production).confirm);
+        // A read-only check is never asked about.
+        assert!(!Gate::of(Operation::default(), &production).confirm);
+        assert!(!Gate::of(drop, &SafetyRules::default()).confirm);
     }
 
     #[test]

@@ -73,7 +73,7 @@ impl DataFormat for CsvDataFormat {
         options: &FormatOptions,
         _context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSink>> {
-        Ok(Box::new(CsvSink::new(output, options)))
+        Ok(Box::new(CsvSink::new(output, options)?))
     }
 }
 
@@ -91,16 +91,13 @@ pub(crate) struct CsvSource {
 
 impl CsvSource {
     fn new(input: Input, options: &FormatOptions) -> GgsResult<Self> {
-        let delimiter = option_character(options, DELIMITER_SETTING, ',');
-        if !delimiter.is_ascii() {
-            return Err(TransferError::DelimiterNotAscii(delimiter).into());
-        }
+        let delimiter = super::check_delimiter(option_character(options, DELIMITER_SETTING, ','))?;
         Ok(Self {
             reader: None,
             input: Some(input),
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             null_text: options.text(NULL_TEXT_SETTING, ""),
-            delimiter: delimiter as u8,
+            delimiter,
             encoding: Encoding::of(options),
             schema: None,
             replay: None,
@@ -169,11 +166,15 @@ impl DataSource for CsvSource {
         let schema = if !read {
             DataSchema::default()
         } else if has_header {
+            let names = first
+                .iter()
+                .map(|name| decode(name, TextAt::Line(1)).map(str::to_owned))
+                .collect::<GgsResult<Vec<_>>>()?;
             DataSchema {
-                columns: first
-                    .iter()
-                    .map(|name| decode(name, TextAt::Line(1)).map(|n| text_column(n.to_owned())))
-                    .collect::<GgsResult<_>>()?,
+                columns: super::unique_names(names)
+                    .into_iter()
+                    .map(text_column)
+                    .collect(),
             }
         } else {
             // Without a header the columns have no names of their own, so they are numbered.
@@ -238,18 +239,20 @@ pub(crate) struct CsvSink {
 }
 
 impl CsvSink {
-    pub(crate) fn new(output: Output, options: &FormatOptions) -> Self {
-        Self {
+    pub(crate) fn new(output: Output, options: &FormatOptions) -> GgsResult<Self> {
+        let delimiter = option_character(options, DELIMITER_SETTING, ',');
+        super::check_delimiter(delimiter)?;
+        Ok(Self {
             writer: BufWriter::with_capacity(1 << 16, output),
             has_header: option_flag(options, HAS_HEADER_SETTING, true),
             null_text: options.text(NULL_TEXT_SETTING, ""),
-            delimiter: option_character(options, DELIMITER_SETTING, ','),
+            delimiter,
             encoding: Encoding::of(options),
             formula_guard: option_flag(options, FORMULA_GUARD_SETTING, false),
             columns: 0,
             started: false,
             bytes: Vec::new(),
-        }
+        })
     }
 
     fn put(&mut self, text: &str) -> GgsResult<()> {

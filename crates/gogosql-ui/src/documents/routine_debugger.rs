@@ -52,9 +52,10 @@ pub struct RoutineDebuggerDocument {
     values: Vec<String>,
     /// The call written for the values typed in; `None` once they or the definition change.
     call_text: Option<String>,
-    /// The shown routine's source, tabs expanded, read again only when its text changes:
-    /// `(routine id, source length, lines)`.
-    source_lines: Option<(String, usize, Vec<String>)>,
+    /// The shown routine's source, tabs expanded, split again only when the routine or the
+    /// debugger's snapshot changes (a recompiled routine comes with a new snapshot, whatever
+    /// its length): `(routine id, snapshot revision, lines)`.
+    source_lines: Option<(String, u64, Vec<String>)>,
     load_error: Option<String>,
     snapshot: DebugSnapshot,
     /// The frame whose source is shown (`None`: the innermost).
@@ -496,6 +497,7 @@ impl RoutineDebuggerDocument {
             Box::new(move || repaint.request_repaint()),
         );
         self.snapshot = DebugSnapshot::default();
+        self.source_lines = None;
         self.anchored.clear();
         self.selected_frame = None;
         self.editing = None;
@@ -757,10 +759,10 @@ impl RoutineDebuggerDocument {
         let fresh = self
             .source_lines
             .as_ref()
-            .is_some_and(|(r, len, _)| *r == routine && *len == source.len());
+            .is_some_and(|(r, revision, _)| *r == routine && *revision == self.snapshot.revision);
         if !fresh {
             let lines = source.lines().map(|l| l.replace('\t', "    ")).collect();
-            self.source_lines = Some((routine.clone(), source.len(), lines));
+            self.source_lines = Some((routine.clone(), self.snapshot.revision, lines));
         }
         let lines = self
             .source_lines
