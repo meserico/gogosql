@@ -3,6 +3,7 @@
 //! Used to tell an edit of a body from a rename: a body whose header names another routine (or
 //! trigger) creates that one, and the editor has to follow it.
 
+use crate::identifiers::IdentifierRules;
 use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::TokenKind;
 use regex::Regex;
@@ -28,17 +29,38 @@ static TRIGGER_HEADER: LazyLock<Regex> = LazyLock::new(|| {
 
 /// `(schema, name)` of the routine, as written, unquoted.
 pub fn try_read_name(body: &str) -> Option<(Option<String>, String)> {
-    read_header(body, &HEADER)
+    read_header(body, &HEADER, |w| unquote(w).into_owned())
 }
 
 /// `(schema, name)` of the trigger a CREATE TRIGGER declares, as written, unquoted.
 pub fn try_read_trigger_name(body: &str) -> Option<(Option<String>, String)> {
-    read_header(body, &TRIGGER_HEADER)
+    read_header(body, &TRIGGER_HEADER, |w| unquote(w).into_owned())
+}
+
+/// `(schema, name)` of the routine as the engine stores them: quoted names exact, unquoted ones
+/// folded by `rules`. Compare them with [`IdentifierRules::same`].
+pub fn try_read_stored_name(
+    rules: IdentifierRules,
+    body: &str,
+) -> Option<(Option<String>, String)> {
+    read_header(body, &HEADER, |w| rules.stored(w))
+}
+
+/// [`try_read_stored_name`] for a CREATE TRIGGER.
+pub fn try_read_stored_trigger_name(
+    rules: IdentifierRules,
+    body: &str,
+) -> Option<(Option<String>, String)> {
+    read_header(body, &TRIGGER_HEADER, |w| rules.stored(w))
 }
 
 /// **Template Method** (GoF): the masking of comments and literals is shared, the header
 /// pattern is the step that varies.
-fn read_header(body: &str, header: &Regex) -> Option<(Option<String>, String)> {
+fn read_header(
+    body: &str,
+    header: &Regex,
+    name_of: impl Fn(&str) -> String,
+) -> Option<(Option<String>, String)> {
     // Only code counts: a comment such as "-- copied from CREATE PROCEDURE old_p" or a string
     // holding a header must not be read as the routine's name (that would turn an edit into a
     // rename, and a rename drops the old routine). Comments and literals are blanked out with
@@ -54,10 +76,8 @@ fn read_header(body: &str, header: &Regex) -> Option<(Option<String>, String)> {
     }
     let captures = header.captures(&masked)?;
     let slice = |m: regex::Match<'_>| &body[m.start()..m.end()];
-    let schema = captures
-        .name("schema")
-        .map(|m| unquote(slice(m)).to_string());
-    let name = unquote(captures.name("name").map_or("", slice)).to_string();
+    let schema = captures.name("schema").map(|m| name_of(slice(m)));
+    let name = name_of(captures.name("name").map_or("", slice));
     Some((schema, name))
 }
 

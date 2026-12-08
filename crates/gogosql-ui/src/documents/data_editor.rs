@@ -268,9 +268,15 @@ impl DataEditorDocument {
     }
 
     fn table(&self) -> String {
-        self.node.qualified_name.clone().unwrap_or_else(|| {
-            let dialect = self.session.dialect();
-            dialect.qualified_name(self.node.schema_name.as_deref(), &self.node.name)
+        Self::table_of(&self.node, &self.session)
+    }
+
+    /// The table `node` names, qualified: the one place that names it, for reading, editing
+    /// and exporting alike.
+    fn table_of(node: &MetadataNode, session: &Session) -> String {
+        node.qualified_name.clone().unwrap_or_else(|| {
+            let dialect = session.dialect();
+            dialect.qualified_name(node.schema_name.as_deref(), &node.name)
         })
     }
 
@@ -712,11 +718,8 @@ impl Document for DataEditorDocument {
                 }
                 GridEvent::Export => {
                     let source = gogosql_abstractions::ExportSource::Table {
-                        qualified_name: self
-                            .node
-                            .qualified_name
-                            .clone()
-                            .unwrap_or_else(|| self.node.name.clone()),
+                        // The table the grid reads, named by the one place that names it.
+                        qualified_name: Self::table_of(&self.node, &self.session),
                         display_name: self.node.name.clone(),
                     };
                     state.send(AppCommand::ExportWizard {
@@ -963,12 +966,14 @@ mod tests {
 }
 
 /// The typed WHERE narrowed by the grid's filter: the grid filtered rows that already matched
-/// the typed one, so both must hold.
+/// the typed one, so both must hold. Each part closes its bracket on a line of its own, so a
+/// trailing line comment in either (`a = 1 -- note`) ends with its line rather than swallowing
+/// the rest of the condition.
 fn combine_filters(typed: &str, grid: &str) -> String {
     match (typed.trim(), grid.trim()) {
         ("", g) => g.to_string(),
         (t, "") => t.to_string(),
-        (t, g) => format!("({t}) AND ({g})"),
+        (t, g) => format!("({t}\n) AND ({g}\n)"),
     }
 }
 
@@ -980,8 +985,16 @@ mod combine_filter_tests {
     fn the_grid_filter_narrows_the_typed_where() {
         assert_eq!(
             combine_filters("country = 'IT'", "amount > 100"),
-            "(country = 'IT') AND (amount > 100)"
+            "(country = 'IT'\n) AND (amount > 100\n)"
         );
+        // A trailing line comment ends with its line: the bracket and the grid's condition
+        // stay code.
+        let combined = combine_filters("a = 1 -- note", "amount > 100");
+        let code: Vec<&str> = combined
+            .lines()
+            .map(|l| l.split("--").next().unwrap_or(l))
+            .collect();
+        assert_eq!(code.concat(), "(a = 1 ) AND (amount > 100)");
         assert_eq!(combine_filters("  ", "amount > 100"), "amount > 100");
         assert_eq!(combine_filters("a = 1", ""), "a = 1");
     }

@@ -118,7 +118,8 @@ Filter rows by conditions on columns.
     in the grid and in the WHERE clause, until one is typed.
 - **Notes:** in the results grid filters apply to the rows already read; in the data editor "Use
   the column filter as WHERE (read on the server)" adds the filter to the WHERE already typed
-  (`(typed) AND (filter)`), so the server returns the rows the grid showed. One rule decides case, in the grid and in the
+  (`(typed) AND (filter)`, each part closed on its own line, so a `--` comment in the typed WHERE
+  never swallows the rest), so the server returns the rows the grid showed. One rule decides case, in the grid and in the
   WHERE clause alike: on a text column every test (=, ≠, <, ≤, >, ≥, IN, BETWEEN, LIKE, contains,
   starts with, ends with) ignores case and is written `LOWER(column) … LOWER(…)`, so the server
   returns the rows the grid showed; numeric columns compare numbers (a value that is not a plain

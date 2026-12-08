@@ -270,7 +270,9 @@ impl Palette {
                 .category(BackgroundTaskCategory::Metadata)
                 .owner(session.id().to_string())
                 .args(&[&crate::workspace::connection_name(session.descriptor())]);
-            let pending = state.spawn(task, move |_, _| worker.find_objects(&needle, 40));
+            let pending = state.spawn(task, move |_, cancel| {
+                worker.find_objects_cancellable(&needle, 40, cancel)
+            });
             self.searching.push((session, pending));
         }
     }

@@ -34,84 +34,121 @@ struct Running {
     pending: Pending<String>,
 }
 
+/// A change asked of the tasks before they were read: applied once they arrive.
+enum Op {
+    Upsert(Box<ScheduledTask>),
+    Remove(uuid::Uuid),
+    RunNow(uuid::Uuid),
+}
+
+/// The tasks and the saved exports, read together off the UI thread.
+type Loaded = (Vec<ScheduledTask>, Vec<SavedExport>);
+
 #[derive(Default)]
 struct Scheduler {
     loaded: bool,
+    /// The first read of the tasks and saved exports, on the task service.
+    loading: Option<Pending<Loaded>>,
+    /// Changes made before the first read finished.
+    queued: Vec<Op>,
     tasks: Vec<ScheduledTask>,
-    /// The saved exports, read once and kept current by [`save_exports`] and
-    /// [`saved_exports_changed`].
-    saved: Option<Vec<SavedExport>>,
+    /// The saved exports, read with the tasks and kept current by every change made here.
+    saved: Vec<SavedExport>,
     running: Vec<Running>,
     last_check: Option<Instant>,
     launched_at: Option<DateTime<Utc>>,
+    /// Counts the changes to `tasks`, `saved` and `running`: the Task Center's rows are built
+    /// again only when it moves (**Observer** (GoF) by version counter).
+    version: u64,
+    /// The Task Center's rows and the version, privacy mode and connection count they were
+    /// built for.
+    view: Option<(ViewKey, Arc<Vec<TaskRow>>)>,
+}
+
+/// What the Task Center's rows were built for: the scheduler's version, privacy mode and the
+/// number of saved connections.
+type ViewKey = (u64, bool, usize);
+
+/// One task as the Task Center draws it, its texts written once per change.
+struct TaskRow {
+    id: uuid::Uuid,
+    header: String,
+    description: String,
+    schedule: String,
+    running: bool,
+    runs: Vec<(bool, String, String)>,
 }
 
 static SCHEDULER: LazyLock<Mutex<Scheduler>> = LazyLock::new(Default::default);
 
 /// Writes the tasks on the ordered background writer: a snapshot is taken here, the file is
 /// written off the UI thread, after every write queued before it.
-fn save(state: &AppState, tasks: &[ScheduledTask]) {
+fn save(state: &AppState, s: &mut Scheduler) {
+    s.version += 1;
     let store = state.stores.scheduled_tasks();
-    let tasks = tasks.to_vec();
+    let tasks = s.tasks.clone();
     state
         .stores
         .write_file("scheduled tasks", move || store.save(&tasks));
 }
 
-/// The tasks as they are now.
+/// The tasks as they are now (empty until they have been read).
 pub fn tasks(state: &AppState) -> Vec<ScheduledTask> {
     let mut s = SCHEDULER.lock();
     ensure_loaded(&mut s, state);
     s.tasks.clone()
 }
 
-/// The saved exports (read from disk on first use only).
-fn saved_list<'a>(s: &'a mut Scheduler, state: &AppState) -> &'a [SavedExport] {
-    s.saved
-        .get_or_insert_with(|| state.stores.saved_exports().load())
+/// Whether the tasks and saved exports have been read.
+pub fn is_loaded() -> bool {
+    SCHEDULER.lock().loaded
 }
 
 /// The saved exports, for the task editor.
 pub fn saved(state: &AppState) -> Vec<SavedExport> {
-    saved_list(&mut SCHEDULER.lock(), state).to_vec()
+    let mut s = SCHEDULER.lock();
+    ensure_loaded(&mut s, state);
+    s.saved.clone()
 }
 
-/// Called after another view wrote the saved exports: they are read again on next use.
-pub fn saved_exports_changed() {
-    SCHEDULER.lock().saved = None;
-}
-
-/// Adds an export to the saved ones ("Save as repeatable task"). The list is read and written
-/// on a background task, so a slow profile folder never stalls a frame; a failure is reported
-/// by the task service, success by a notification.
+/// Adds an export to the saved ones ("Save as repeatable task"). The list in memory changes at
+/// once; the file is changed on the ordered background writer with a read-modify-write, so it
+/// never overwrites another change to the list.
 pub fn add_saved_export(state: &AppState, export: SavedExport) {
+    {
+        let mut s = SCHEDULER.lock();
+        ensure_loaded(&mut s, state);
+        s.saved.push(export.clone());
+        s.version += 1;
+    }
     let store = state.stores.saved_exports();
     let notifications = state.notifications.clone();
-    let descriptor = gogosql_abstractions::BackgroundTaskDescriptor::new("Export_SaveAsTask")
-        .category(gogosql_abstractions::BackgroundTaskCategory::Export);
-    state
-        .spawn(descriptor, move |_, _| {
-            store.update(|list| list.push(export))?;
-            saved_exports_changed();
-            notifications.notify(crate::state::simple_notification(
-                gogosql_abstractions::NotificationSeverity::Success,
-                "Export_TaskSaved",
-                None,
-                &[],
-            ));
-            Ok(())
-        })
-        .detach();
+    state.stores.write_file("saved exports", move || {
+        store.update(|list| {
+            list.retain(|e| e.id != export.id);
+            list.push(export);
+        })?;
+        notifications.notify(crate::state::simple_notification(
+            NotificationSeverity::Success,
+            "Export_TaskSaved",
+            None,
+            &[],
+        ));
+        Ok(())
+    });
 }
 
-/// Replaces the saved exports and writes them.
-fn save_exports(state: &AppState, list: Vec<SavedExport>) {
+/// Deletes a saved export, in memory and (read-modify-write, ordered) in its file.
+fn remove_saved_export(state: &AppState, id: uuid::Uuid) {
+    {
+        let mut s = SCHEDULER.lock();
+        s.saved.retain(|e| e.id != id);
+        s.version += 1;
+    }
     let store = state.stores.saved_exports();
-    let written = list.clone();
-    state
-        .stores
-        .write_file("saved exports", move || store.save(&written));
-    SCHEDULER.lock().saved = Some(list);
+    state.stores.write_file("saved exports", move || {
+        store.update(|list| list.retain(|e| e.id != id))
+    });
 }
 
 /// The tasks that run the saved export `id`.
@@ -132,51 +169,96 @@ fn schedule_error(key: &str, code: &str) -> GgsError {
     GgsError::detailed(gogosql_abstractions::ErrorDetail::new(key).code(code))
 }
 
+/// Starts the first read of the tasks and saved exports on the task service, and takes it in
+/// when it has finished; the changes asked meanwhile are applied then.
 fn ensure_loaded(s: &mut Scheduler, state: &AppState) {
-    if !s.loaded {
-        s.loaded = true;
-        s.tasks = state.stores.scheduled_tasks().load();
+    if s.loaded {
+        return;
+    }
+    if s.loading.is_none() {
+        let tasks = state.stores.scheduled_tasks();
+        let saved = state.stores.saved_exports();
+        let descriptor = BackgroundTaskDescriptor::new("Schedule_Title")
+            .category(BackgroundTaskCategory::General)
+            .not_cancellable();
+        s.loading = Some(state.spawn(descriptor, move |_, _| Ok((tasks.load(), saved.load()))));
         s.launched_at = Some(Utc::now());
+    }
+    let Some(done) = s.loading.as_ref().and_then(|p| p.poll()) else {
+        return;
+    };
+    s.loading = None;
+    s.loaded = true;
+    s.version += 1;
+    if let Ok((tasks, saved)) = done {
+        s.tasks = tasks;
+        s.saved = saved;
+    }
+    let queued = std::mem::take(&mut s.queued);
+    if !queued.is_empty() {
+        for op in queued {
+            apply(s, op);
+        }
+        save(state, s);
     }
 }
 
-/// Adds or replaces a task. A replaced task keeps its runs as they are now: a run that ended
-/// while the editor was open is not lost.
-pub fn upsert(state: &AppState, mut task: ScheduledTask) {
+/// Applies one change to the tasks in memory.
+fn apply(s: &mut Scheduler, op: Op) {
+    match op {
+        // A replaced task keeps its runs as they are now: a run that ended while the editor
+        // was open is not lost.
+        Op::Upsert(task) => {
+            let mut task = *task;
+            match s.tasks.iter_mut().find(|t| t.id == task.id) {
+                Some(existing) => {
+                    task.runs = std::mem::take(&mut existing.runs);
+                    *existing = task;
+                }
+                None => s.tasks.push(task),
+            }
+        }
+        Op::Remove(id) => s.tasks.retain(|t| t.id != id),
+        Op::RunNow(id) => {
+            if let Some(task) = s.tasks.iter_mut().find(|t| t.id == id) {
+                task.enabled = true;
+                // A one-off task that already ran is due again; a recurring one keeps its
+                // schedule.
+                let keep = task.next_run;
+                task.next_run = Some(Utc::now());
+                if task.recurrence != Recurrence::Once {
+                    task.start = keep.unwrap_or(task.start);
+                }
+            }
+            s.last_check = None;
+        }
+    }
+}
+
+/// Applies a change now, or once the tasks have been read.
+fn change(state: &AppState, op: Op) {
     let mut s = SCHEDULER.lock();
     ensure_loaded(&mut s, state);
-    match s.tasks.iter_mut().find(|t| t.id == task.id) {
-        Some(existing) => {
-            task.runs = std::mem::take(&mut existing.runs);
-            *existing = task;
-        }
-        None => s.tasks.push(task),
+    if s.loaded {
+        apply(&mut s, op);
+        save(state, &mut s);
+    } else {
+        s.queued.push(op);
     }
-    save(state, &s.tasks);
+}
+
+/// Adds or replaces a task.
+pub fn upsert(state: &AppState, task: ScheduledTask) {
+    change(state, Op::Upsert(Box::new(task)));
 }
 
 pub fn remove(state: &AppState, id: uuid::Uuid) {
-    let mut s = SCHEDULER.lock();
-    ensure_loaded(&mut s, state);
-    s.tasks.retain(|t| t.id != id);
-    save(state, &s.tasks);
+    change(state, Op::Remove(id));
 }
 
 /// Makes a task due now.
 pub fn run_now(state: &AppState, id: uuid::Uuid) {
-    let mut s = SCHEDULER.lock();
-    ensure_loaded(&mut s, state);
-    if let Some(task) = s.tasks.iter_mut().find(|t| t.id == id) {
-        task.enabled = true;
-        // A one-off task that already ran is due again; a recurring one keeps its schedule.
-        let keep = task.next_run;
-        task.next_run = Some(Utc::now());
-        if task.recurrence != Recurrence::Once {
-            task.start = keep.unwrap_or(task.start);
-        }
-    }
-    s.last_check = None;
-    save(state, &s.tasks);
+    change(state, Op::RunNow(id));
 }
 
 pub fn is_running(id: uuid::Uuid) -> bool {
@@ -187,6 +269,10 @@ pub fn is_running(id: uuid::Uuid) -> bool {
 pub fn tick(state: &mut AppState) {
     let mut s = SCHEDULER.lock();
     ensure_loaded(&mut s, state);
+    if !s.loaded {
+        state.ctx.request_repaint_after(Duration::from_millis(100));
+        return;
+    }
 
     // Finished runs.
     let mut index = 0;
@@ -197,6 +283,7 @@ pub fn tick(state: &mut AppState) {
             continue;
         };
         let run = s.running.remove(index);
+        s.version += 1;
         let now = Utc::now();
         let (succeeded, log) = match outcome {
             Ok(log) => (true, log),
@@ -228,7 +315,7 @@ pub fn tick(state: &mut AppState) {
         .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
     {
         if changed {
-            save(state, &s.tasks);
+            save(state, &mut s);
         }
         return;
     }
@@ -249,14 +336,17 @@ pub fn tick(state: &mut AppState) {
             .is_some_and(|n| n < launched - chrono::Duration::seconds(30));
         // The saved exports are read from the scheduler already locked here: `start` never
         // takes the lock itself, so a due export cannot block the frame on its own lock.
-        let started = start(state, saved_list(&mut s, state), &task);
+        let started = start(state, &s.saved, &task);
         match started {
-            Ok(pending) => s.running.push(Running {
-                task: task.id,
-                started: now,
-                missed,
-                pending,
-            }),
+            Ok(pending) => {
+                s.running.push(Running {
+                    task: task.id,
+                    started: now,
+                    missed,
+                    pending,
+                });
+                s.version += 1;
+            }
             Err(error) => {
                 if let Some(t) = s.tasks.iter_mut().find(|t| t.id == task.id) {
                     state.notify(
@@ -282,7 +372,7 @@ pub fn tick(state: &mut AppState) {
         }
     }
     if changed {
-        save(state, &s.tasks);
+        save(state, &mut s);
     }
     if !s.running.is_empty() {
         state.ctx.request_repaint_after(Duration::from_millis(500));
@@ -501,7 +591,7 @@ fn describe(state: &AppState, saved: &[SavedExport], action: &TaskAction) -> Str
             .saved_connections
             .iter()
             .find(|d| d.id == id)
-            .map(|d| d.display_name.clone())
+            .map(crate::workspace::connection_name)
             .unwrap_or_else(|| "?".into())
     };
     match action {
@@ -534,8 +624,73 @@ enum TaskCommand {
     Delete(uuid::Uuid),
 }
 
-/// The Task Center's section: scheduled tasks, their next and last runs. The tasks are drawn
-/// under the scheduler's lock, borrowed, never cloned per frame.
+/// The Task Center's rows, built again only when the tasks, the saved exports, the runs,
+/// privacy mode or the saved connections changed; the lock is held only to fetch them.
+fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
+    let mut s = SCHEDULER.lock();
+    ensure_loaded(&mut s, state);
+    if !s.loaded {
+        return None;
+    }
+    let key = (
+        s.version,
+        crate::workspace::prefs::privacy(),
+        state.saved_connections.len(),
+    );
+    if let Some((built, rows)) = &s.view
+        && *built == key
+    {
+        return Some(rows.clone());
+    }
+    let rows: Vec<TaskRow> = s
+        .tasks
+        .iter()
+        .map(|task| TaskRow {
+            id: task.id,
+            header: format!(
+                "{} {}",
+                if task.enabled {
+                    icons::PLAY
+                } else {
+                    icons::STOP
+                },
+                task.name
+            ),
+            description: describe(state, &s.saved, &task.action),
+            schedule: format!(
+                "{} · {}",
+                t(&task.recurrence.key()),
+                task.next_run
+                    .map(|n| tf("Schedule_Next", &[&when(n)]))
+                    .unwrap_or_else(|| t("Schedule_NoNext").to_string())
+            ),
+            running: s.running.iter().any(|r| r.task == task.id),
+            runs: task
+                .runs
+                .iter()
+                .map(|run| {
+                    let mark = if run.succeeded { "✓" } else { "✗" };
+                    let missed = if run.was_missed {
+                        format!(" ({})", t("Schedule_Missed"))
+                    } else {
+                        String::new()
+                    };
+                    (
+                        run.succeeded,
+                        format!("{mark} {}{missed}", when(run.started)),
+                        run.log.clone(),
+                    )
+                })
+                .collect(),
+        })
+        .collect();
+    let rows = Arc::new(rows);
+    s.view = Some((key, rows.clone()));
+    Some(rows)
+}
+
+/// The Task Center's section: scheduled tasks, their next and last runs, drawn from rows
+/// built once per change ([`task_rows`]), never under the scheduler's lock.
 pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
     let p = Palette::of(ui.ctx());
     ui.horizontal(|ui| {
@@ -552,52 +707,28 @@ pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
     let confirm_id = egui::Id::unique("schedule_confirm_delete");
     let mut confirming: Option<uuid::Uuid> = ui.data(|d| d.get_temp(confirm_id));
     let mut command = None;
-    {
-        let mut s = SCHEDULER.lock();
-        ensure_loaded(&mut s, state);
-        saved_list(&mut s, state);
-        let s = &*s;
-        let saved = s.saved.as_deref().unwrap_or_default();
-        if s.tasks.is_empty() {
-            ui.label(RichText::new(t("Schedule_Empty")).size(12.0).color(p.muted));
-            return;
-        }
-        for task in &s.tasks {
-            egui::CollapsingHeader::new(format!(
-                "{} {}",
-                if task.enabled {
-                    icons::PLAY
-                } else {
-                    icons::STOP
-                },
-                task.name
-            ))
+    let Some(rows) = task_rows(state) else {
+        ui.spinner();
+        return;
+    };
+    if rows.is_empty() {
+        ui.label(RichText::new(t("Schedule_Empty")).size(12.0).color(p.muted));
+        return;
+    }
+    for task in rows.iter() {
+        egui::CollapsingHeader::new(&task.header)
             .id_salt(("schedule", task.id))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new(describe(state, saved, &task.action))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {}",
-                        t(&task.recurrence.key()),
-                        task.next_run
-                            .map(|n| tf("Schedule_Next", &[&when(n)]))
-                            .unwrap_or_else(|| t("Schedule_NoNext").to_string())
-                    ))
-                    .size(12.0),
-                );
+                ui.label(RichText::new(&task.description).size(12.0).color(p.muted));
+                ui.label(RichText::new(&task.schedule).size(12.0));
                 ui.horizontal(|ui| {
-                    let running = s.running.iter().any(|r| r.task == task.id);
                     if ui
-                        .add_enabled(!running, egui::Button::new(t("Schedule_RunNow")))
+                        .add_enabled(!task.running, egui::Button::new(t("Schedule_RunNow")))
                         .clicked()
                     {
                         command = Some(TaskCommand::RunNow(task.id));
                     }
-                    if running {
+                    if task.running {
                         ui.spinner();
                     }
                     if ui.button(t("Schedule_Edit")).clicked() {
@@ -619,27 +750,18 @@ pub fn task_center_section(ui: &mut Ui, state: &mut AppState) {
                         confirming = Some(task.id);
                     }
                 });
-                for run in &task.runs {
-                    let mark = if run.succeeded { "✓" } else { "✗" };
-                    let color = if run.succeeded { p.success } else { p.danger };
-                    let missed = if run.was_missed {
-                        format!(" ({})", t("Schedule_Missed"))
-                    } else {
-                        String::new()
-                    };
-                    egui::CollapsingHeader::new(
-                        RichText::new(format!("{mark} {}{missed}", when(run.started))).color(color),
-                    )
-                    .id_salt(("schedule_run", task.id, run.started.timestamp_millis()))
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::Label::new(RichText::new(&run.log).monospace().size(11.5))
-                                .selectable(true),
-                        );
-                    });
+                for (k, (succeeded, title, log)) in task.runs.iter().enumerate() {
+                    let color = if *succeeded { p.success } else { p.danger };
+                    egui::CollapsingHeader::new(RichText::new(title).color(color))
+                        .id_salt(("schedule_run", task.id, k))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(log).monospace().size(11.5))
+                                    .selectable(true),
+                            );
+                        });
                 }
             });
-        }
     }
     ui.data_mut(|d| match confirming {
         Some(id) => {
@@ -686,6 +808,9 @@ pub struct ScheduleEditor {
     sql: String,
     script_path: String,
     saved: Vec<SavedExport>,
+    /// The saved connections as the combo box lists them, and the privacy mode they were
+    /// named for: built when that changes, not every frame.
+    connections: (bool, Vec<(uuid::Uuid, String)>),
     /// The saved export whose delete waits for a second click.
     confirm_delete: Option<uuid::Uuid>,
     error: Option<String>,
@@ -716,9 +841,14 @@ impl ScheduleEditor {
             sql: String::new(),
             script_path: String::new(),
             saved,
+            connections: (false, Vec::new()),
             confirm_delete: None,
             error: None,
         };
+        editor.connections = (
+            crate::workspace::prefs::privacy(),
+            Self::connection_names(state),
+        );
         if let Some(task) = task {
             editor.id = Some(task.id);
             editor.name = task.name;
@@ -757,6 +887,14 @@ impl ScheduleEditor {
             }
         }
         editor
+    }
+
+    fn connection_names(state: &AppState) -> Vec<(uuid::Uuid, String)> {
+        state
+            .saved_connections
+            .iter()
+            .map(|d| (d.id, crate::workspace::connection_name(d)))
+            .collect()
     }
 
     fn build(&self) -> Result<ScheduledTask, String> {
@@ -849,11 +987,13 @@ impl Overlay for ScheduleEditor {
             });
         });
         if self.kind != ActionKind::Export {
-            let connections: Vec<(uuid::Uuid, String)> = state
-                .saved_connections
-                .iter()
-                .map(|d| (d.id, d.display_name.clone()))
-                .collect();
+            let privacy = crate::workspace::prefs::privacy();
+            if self.connections.0 != privacy
+                || self.connections.1.len() != state.saved_connections.len()
+            {
+                self.connections = (privacy, Self::connection_names(state));
+            }
+            let connections = &self.connections.1;
             widgets::field(ui, t("Wizard_Connection"), None, |ui| {
                 let selected = connections
                     .iter()
@@ -864,7 +1004,7 @@ impl Overlay for ScheduleEditor {
                     .selected_text(selected)
                     .width(300.0)
                     .show_ui(ui, |ui| {
-                        for (id, name) in &connections {
+                        for (id, name) in connections {
                             ui.selectable_value(&mut self.connection, Some(*id), name);
                         }
                     });
@@ -927,7 +1067,7 @@ impl Overlay for ScheduleEditor {
                     if self.saved_export == Some(id) {
                         self.saved_export = self.saved.first().map(|s| s.id);
                     }
-                    save_exports(state, self.saved.clone());
+                    remove_saved_export(state, id);
                 }
             }
             ActionKind::Script => {

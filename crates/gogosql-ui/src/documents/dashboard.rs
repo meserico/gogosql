@@ -117,9 +117,10 @@ pub fn expand_variables(
     Ok(params::substitute(sql, &found, &values))
 }
 
-/// Whether a tile's SQL names the variable.
-fn uses_variable(sql: &str, name: &str) -> bool {
-    gogosql_sql::params::find(sql, None)
+/// Whether a tile's SQL names the variable, read with the same lexical rules
+/// [`expand_variables`] writes it with (the dialect's, where there is one).
+fn uses_variable(sql: &str, name: &str, dialect: Option<&dyn gogosql_sql::Dialect>) -> bool {
+    gogosql_sql::params::find(sql, dialect.map(|d| d.splitter_options()))
         .iter()
         .any(|p| p.name.eq_ignore_ascii_case(name))
 }
@@ -458,7 +459,11 @@ impl DashboardDocument {
             return;
         };
         for k in 0..self.spec.tiles.len() {
-            if uses_variable(&self.spec.tiles[k].sql, &name) {
+            let dialect = self
+                .session_for(&self.spec.tiles[k], state)
+                .ok()
+                .map(|s| s.dialect());
+            if uses_variable(&self.spec.tiles[k].sql, &name, dialect.as_deref()) {
                 if let Some(p) = self.tiles[k].pending.take() {
                     p.cancel();
                 }
@@ -937,7 +942,7 @@ impl DashboardDocument {
                         let current = spec
                             .connection
                             .and_then(|id| state.saved_connections.iter().find(|d| d.id == id))
-                            .map(|d| d.display_name.clone())
+                            .map(crate::workspace::connection_name)
                             .unwrap_or_else(|| t("Dashboard_DashboardConnection").to_string());
                         let named = egui::ComboBox::from_id_salt(("tile_conn", self.id))
                             .selected_text(current)
@@ -951,7 +956,7 @@ impl DashboardDocument {
                                     ui.selectable_value(
                                         &mut spec.connection,
                                         Some(d.id),
-                                        &d.display_name,
+                                        crate::workspace::connection_name(d),
                                     );
                                 }
                             });
@@ -1331,8 +1336,8 @@ mod tests {
             expand_variables("select 1", &vars, None).unwrap(),
             "select 1"
         );
-        assert!(uses_variable("select ${Region}", "region"));
-        assert!(!uses_variable("select '${region}'", "region"));
+        assert!(uses_variable("select ${Region}", "region", None));
+        assert!(!uses_variable("select '${region}'", "region", None));
     }
 
     #[test]

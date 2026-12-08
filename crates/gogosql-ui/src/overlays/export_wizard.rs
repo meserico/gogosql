@@ -120,6 +120,8 @@ pub struct ExportModel {
 /// What [`ExportModel::visible_groups`] last computed, and for what.
 #[derive(Debug, Clone)]
 struct GroupsCache {
+    /// The filter as typed (trimmed), the objects' generation and count, and script mode: a
+    /// hit compares them without allocating.
     key: (String, u64, usize, bool),
     groups: Arc<Vec<(String, Vec<usize>)>>,
     /// The groups flattened into the lines of the object list, labels written once.
@@ -204,7 +206,7 @@ impl ExportModel {
     }
 
     pub fn offered_count(&self) -> usize {
-        self.cached_groups().offered
+        self.with_groups(|c| c.offered)
     }
 
     /// One file is written: a script, a query, or a single object.
@@ -224,13 +226,13 @@ impl ExportModel {
     /// The offered objects matching the filter, grouped by schema in the order they were read.
     /// Computed once per filter, object list and content, then shared.
     pub fn visible_groups(&self) -> Arc<Vec<(String, Vec<usize>)>> {
-        self.cached_groups().groups
+        self.with_groups(|c| c.groups.clone())
     }
 
     /// The visible groups as the lines of the object list, so only the lines on screen are laid
     /// out and none formats its label while being drawn.
     pub fn visible_rows(&self) -> Arc<Vec<ObjectRow>> {
-        self.cached_groups().rows
+        self.with_groups(|c| c.rows.clone())
     }
 
     /// Replaces the objects, so every cache built from them is recomputed.
@@ -239,28 +241,33 @@ impl ExportModel {
         self.objects_generation += 1;
     }
 
-    fn cached_groups(&self) -> GroupsCache {
-        let key = (
-            self.filter.trim().to_lowercase(),
-            self.objects_generation,
-            self.objects.len(),
-            self.is_script(),
-        );
-        if let Some(cache) = self.groups.borrow().as_ref()
-            && cache.key == key
-        {
-            return cache.clone();
+    /// Reads the cached groups through `read`, building them first when the filter, the
+    /// objects or the mode changed. A hit allocates nothing and clones nothing.
+    fn with_groups<R>(&self, read: impl FnOnce(&GroupsCache) -> R) -> R {
+        let filter = self.filter.trim();
+        let fresh = self.groups.borrow().as_ref().is_some_and(|cache| {
+            cache.key.0 == filter
+                && cache.key.1 == self.objects_generation
+                && cache.key.2 == self.objects.len()
+                && cache.key.3 == self.is_script()
+        });
+        if !fresh {
+            let groups = self.compute_groups(&filter.to_lowercase());
+            let rows = self.object_rows(&groups);
+            *self.groups.borrow_mut() = Some(GroupsCache {
+                groups: Arc::new(groups),
+                rows: Arc::new(rows),
+                offered: self.objects.iter().filter(|o| self.is_offered(o)).count(),
+                key: (
+                    filter.to_string(),
+                    self.objects_generation,
+                    self.objects.len(),
+                    self.is_script(),
+                ),
+            });
         }
-        let groups = self.compute_groups(&key.0);
-        let rows = self.object_rows(&groups);
-        let cache = GroupsCache {
-            groups: Arc::new(groups),
-            rows: Arc::new(rows),
-            offered: self.objects.iter().filter(|o| self.is_offered(o)).count(),
-            key,
-        };
-        *self.groups.borrow_mut() = Some(cache.clone());
-        cache
+        let cache = self.groups.borrow();
+        read(cache.as_ref().expect("built above"))
     }
 
     fn object_rows(&self, groups: &[(String, Vec<usize>)]) -> Vec<ObjectRow> {
@@ -617,6 +624,8 @@ pub struct ExportWizard {
     restore: Option<ExportHistoryEntry>,
     /// The explorer node Generate Scripts was opened on; its objects are ticked once read.
     scope: Option<MetadataNode>,
+    /// The summary's lines, written once while the summary step is shown.
+    summary: Option<Vec<(String, String)>>,
     done: bool,
 }
 
@@ -649,6 +658,7 @@ impl ExportWizard {
             dialog: None,
             restore: None,
             scope: None,
+            summary: None,
             done: false,
         };
         wizard.set_session(state, session);
@@ -741,8 +751,11 @@ impl ExportWizard {
             p.cancel();
         }
         self.session = session.clone();
-        // A restored selection belongs to the connection it was made on.
+        // A restored selection, a preselection and the explorer scope all belong to the
+        // connection they were made on: same-named objects elsewhere are not ticked.
         self.restore = None;
+        self.scope = None;
+        self.model.preselect(Vec::new());
         self.model.missing.clear();
         self.model.set_objects(Vec::new());
         self.model.load_failed = false;
@@ -870,9 +883,10 @@ impl ExportWizard {
         state.notify(notification);
         if let Some(session) = &self.session {
             let entry = self.model.history_entry(session.descriptor(), rows);
-            if let Err(error) = state.stores.exports().add(entry) {
-                state.report(&error, "ExportHistory_SaveFailed");
-            }
+            super::transfer_history::remember(
+                state,
+                super::transfer_history::Remembered::Export(entry),
+            );
         }
         self.done = true;
     }
@@ -1061,7 +1075,7 @@ impl ExportWizard {
                             if ui
                                 .selectable_label(
                                     Some(s.id()) == current,
-                                    &s.descriptor().display_name,
+                                    crate::workspace::connection_name(s.descriptor()),
                                 )
                                 .clicked()
                                 && Some(s.id()) != current
@@ -1272,7 +1286,7 @@ impl ExportWizard {
             .map(|s| {
                 s.server_info()
                     .map(|i| i.product_name)
-                    .unwrap_or_else(|| s.descriptor().display_name.clone())
+                    .unwrap_or_else(|| crate::workspace::connection_name(s.descriptor()))
             })
             .unwrap_or_else(|| "-".into());
         widgets::hint(ui, tf("Hint_Export_ScriptDialect", &[&product]));
@@ -1552,7 +1566,10 @@ impl ExportWizard {
             ui.label(RichText::new(t("Wizard_Export_LoadingObjects")).color(p.muted));
             return;
         }
-        wizard::summary(ui, &self.summary_lines());
+        if self.summary.is_none() {
+            self.summary = Some(self.summary_lines());
+        }
+        wizard::summary(ui, self.summary.as_deref().unwrap_or_default());
         if !self.model.missing.is_empty() {
             ui.add_space(6.0);
             ui.label(
@@ -1730,12 +1747,18 @@ impl Overlay for ExportWizard {
             .id_salt("export_step")
             .max_height(480.0)
             .auto_shrink([false, true])
-            .show(ui, |ui| match self.nav.current {
-                STEP_SOURCE => self.source_step(ui, state),
-                STEP_FORMAT => self.format_step(ui),
-                STEP_SCRIPT => self.script_step(ui),
-                STEP_DESTINATION => self.destination_step(ui),
-                _ => self.summary_step(ui),
+            .show(ui, |ui| {
+                if self.nav.current != STEP_SUMMARY {
+                    // The choices can change on any other step: the summary is written again.
+                    self.summary = None;
+                }
+                match self.nav.current {
+                    STEP_SOURCE => self.source_step(ui, state),
+                    STEP_FORMAT => self.format_step(ui),
+                    STEP_SCRIPT => self.script_step(ui),
+                    STEP_DESTINATION => self.destination_step(ui),
+                    _ => self.summary_step(ui),
+                }
             });
         let can_back = self.nav.previous_index(|i| skipped(self, i)).is_some();
         let is_last = self.nav.is_last(|i| skipped(self, i));

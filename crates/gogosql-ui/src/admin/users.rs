@@ -94,6 +94,8 @@ pub struct UsersAndRoles {
     objects_editing: bool,
     /// The problem and the preview's readiness, with a hash of the inputs they were built from.
     checked: Option<(u64, Option<&'static str>, bool)>,
+    /// Why the account list or the table's columns could not be read.
+    read_failure: Option<String>,
 }
 
 /// What the preview shows in place of a password.
@@ -128,6 +130,7 @@ impl UsersAndRoles {
             prefilled_for: None,
             objects_editing: false,
             checked: None,
+            read_failure: None,
         }
     }
 
@@ -175,10 +178,7 @@ impl UsersAndRoles {
             .category(BackgroundTaskCategory::Metadata)
             .owner(s.id().to_string());
         self.grants_loading = Some(state.spawn(descriptor, move |_, cancel| {
-            if cancel.is_cancelled() {
-                return Err(gogosql_abstractions::GgsError::Cancelled);
-            }
-            ColumnGrant::read(&s, schema.as_deref(), &table)
+            ColumnGrant::read(&s, schema.as_deref(), &table, cancel)
         }));
     }
 
@@ -209,7 +209,11 @@ impl UsersAndRoles {
     fn revoke_sql(&self, grant: &ColumnGrant) -> Option<String> {
         let admin = self.session.provider().admin();
         let d = self.session.dialect();
-        let object = self.objects.trim();
+        // The table the listed grants were read for, not the objects text as it is now: the
+        // text may have been edited since, and the Revoke must hit the table shown.
+        let (schema, table) = self.grants_table.as_ref()?;
+        let object = d.qualified_name(schema.as_deref(), table);
+        let object = object.as_str();
         let columns: Vec<&str> = if admin.revokes_columns() {
             grant.columns.iter().map(String::as_str).collect()
         } else {
@@ -532,8 +536,12 @@ impl Overlay for UsersAndRoles {
                 }));
             }
         }
-        if let Some(Ok(accounts)) = take_finished(&mut self.loading) {
-            self.accounts = accounts;
+        match take_finished(&mut self.loading) {
+            Some(Ok(accounts)) => self.accounts = accounts,
+            Some(Err(e)) if !e.is_cancelled() => {
+                self.read_failure = Some(crate::results::file_io::error_text(&e));
+            }
+            _ => {}
         }
         if let Some(node) = self.table.take() {
             let s = self.session.clone();
@@ -549,8 +557,12 @@ impl Overlay for UsersAndRoles {
                     .unwrap_or_default())
             }));
         }
-        if let Some(Ok(columns)) = take_finished(&mut self.columns_loading) {
-            self.table_columns = columns;
+        match take_finished(&mut self.columns_loading) {
+            Some(Ok(columns)) => self.table_columns = columns,
+            Some(Err(e)) if !e.is_cancelled() => {
+                self.read_failure = Some(crate::results::file_io::error_text(&e));
+            }
+            _ => {}
         }
         if let Some(read) = take_finished(&mut self.grants_loading) {
             self.grants = read.map_err(|e| crate::results::file_io::error_text(&e));
@@ -565,6 +577,10 @@ impl Overlay for UsersAndRoles {
                 .size(18.0)
                 .family(theme::semibold_family()),
         );
+        // The accounts or the table's columns could not be read: typing them still works.
+        if let Some(failure) = &self.read_failure {
+            ui.label(RichText::new(failure).size(12.0).color(p.danger));
+        }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for a in Action::ALL {
@@ -614,8 +630,13 @@ impl Overlay for UsersAndRoles {
                         t("Admin_User_Role")
                     });
                     ui.horizontal(|ui| {
+                        let caption = if self.action == Action::CopyUser {
+                            t("Admin_User_Source")
+                        } else {
+                            t("Admin_User_Role")
+                        };
                         ui.add(egui::TextEdit::singleline(&mut self.role).desired_width(240.0))
-                            .widget_info(|| named(t("Admin_User_Role").to_string()));
+                            .widget_info(|| named(caption.to_string()));
                         if !self.accounts.is_empty() {
                             let named = egui::ComboBox::from_id_salt("roles_pick")
                                 .selected_text("…")
@@ -626,7 +647,7 @@ impl Overlay for UsersAndRoles {
                                         }
                                     }
                                 });
-                            crate::widgets::name_combo(&named.response, t("Admin_User_Role"));
+                            crate::widgets::name_combo(&named.response, caption);
                         }
                     });
                     ui.end_row();

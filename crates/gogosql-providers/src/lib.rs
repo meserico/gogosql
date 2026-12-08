@@ -19,3 +19,22 @@ pub fn all() -> Vec<Arc<dyn DatabaseProvider>> {
 pub fn registry() -> Arc<ProviderRegistry> {
     Arc::new(ProviderRegistry::new(all()))
 }
+
+#[cfg(test)]
+mod tests {
+    use gogosql_data::admin::Engine;
+
+    /// The administration strategies match identifiers by engine, the editors by dialect: the
+    /// two must be one rule.
+    #[test]
+    fn each_engine_matches_identifiers_as_its_dialect_does() {
+        for provider in super::all() {
+            assert_eq!(
+                Engine::of(&provider.id()).identifier_rules(),
+                provider.dialect().identifier_rules(),
+                "{}",
+                provider.id().as_str()
+            );
+        }
+    }
+}

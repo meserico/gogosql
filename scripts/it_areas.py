@@ -40,7 +40,7 @@ AREAS: Dict[str, List[str]] = {
     "cursor": ["cursor_*"],
     "metadata": ["metadata_*"],
     "data_edit": ["data_editor_*", "grid_edit_*", "concurrent_change_*"],
-    "ddl": ["table_designer_*"],
+    "ddl": ["table_designer_*", "*view_editor_*"],
     "admin": ["admin_*", "trigger_*", "sequence_*", "job_*", "privilege_*", "lock_*"],
     "transfer": ["export_import_*", "transfer_*"],
     "debugger": ["*debugger*", "routine_keys_*"],
@@ -71,6 +71,7 @@ LOCAL_ENGINES = ["sqlite", "duckdb"]
 UI_TEST_FILES: Dict[str, str] = {
     "it_schema_compare": "schema_compare",
     "it_data_compare": "data_compare",
+    "it_object_editor": "ddl",
 }
 
 # The prefix of an engine's tests in the UI_TEST_FILES.
@@ -140,6 +141,8 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-sql/src/pragma.rs", ["mcp"]),
     ("crates/gogosql-sql/src/classifier.rs", ["*"]),
     ("crates/gogosql-sql/src/ddl.rs", ["ddl", "schema_compare", "transfer"]),
+    # How each engine matches names: renames in the object editors and the trigger scripts.
+    ("crates/gogosql-sql/src/identifiers.rs", ["ddl", "admin"]),
     ("crates/gogosql-sql/src/ddl_reader.rs", ["ddl", "schema_compare"]),
     ("crates/gogosql-sql/src/name_resolver.rs", ["schema_compare"]),
     ("crates/gogosql-sql/src/routine_header.rs", ["debugger", "admin"]),
@@ -148,13 +151,16 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-sql/src/settings.rs", ["mcp", "connect"]),
     ("crates/gogosql-sql/src/functions.rs", ["mcp", "connect"]),
     ("crates/gogosql-sql/src/mcp_guard/*", ["mcp"]),
+    # The routine-name reader the MCP guard uses to refuse dangerous calls.
+    ("crates/gogosql-sql/src/callee.rs", ["mcp"]),
     ("crates/gogosql-sql/src/params.rs", ["connect"]),
     ("crates/gogosql-sql/Cargo.toml", ["*"]),
     # Other crates.
     ("crates/gogosql-tunnel/*", ["connect"]),
     ("crates/gogosql-transfer/*", ["transfer"]),
     ("crates/gogosql-persistence/src/secrets.rs", ["connect"]),
-    ("crates/vendor/tiberius/*", ["*"]),
+    # The engine registry every connection goes through.
+    ("crates/gogosql-providers/*", ["*"]),
     # Interface code that runs against a server.
     ("crates/gogosql-ui/src/admin/schema_compare.rs", ["schema_compare"]),
     ("crates/gogosql-ui/src/admin/data_compare.rs", ["data_compare"]),
@@ -164,6 +170,33 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-ui/src/workspace/mcp_tools/*", ["mcp"]),
     ("crates/gogosql-ui/tests/it_schema_compare.rs", ["schema_compare"]),
     ("crates/gogosql-ui/tests/it_data_compare.rs", ["data_compare"]),
+    ("crates/gogosql-ui/src/documents/object_editor.rs", ["ddl"]),
+    ("crates/gogosql-ui/tests/it_object_editor.rs", ["ddl"]),
+]
+
+# Vendored (patched) drivers: folder under crates/vendor -> the engines that talk through it. Any
+# change to one runs every area of those engines, sibling servers included.
+VENDOR_ENGINES: Dict[str, List[str]] = {
+    "tiberius": ["mssql"],
+    "mysql": ["mysql", "mariadb"],
+}
+
+# Files of server-affecting code that no rule maps on purpose, since nothing in them reaches a
+# server (editor helpers, formatting, test support). `scripts/test_it_areas.py` fails on any other
+# unmapped file of those crates, so a new source file cannot silently fall out of the selection.
+SERVER_NEUTRAL: List[str] = [
+    "crates/gogosql-data/src/completion.rs",
+    "crates/gogosql-data/src/testing.rs",
+    "crates/gogosql-sql/src/completion.rs",
+    "crates/gogosql-sql/src/directives.rs",
+    "crates/gogosql-sql/src/formatter.rs",
+    "crates/gogosql-sql/src/lib.rs",
+    "crates/gogosql-sql/src/query_reader.rs",
+    "crates/gogosql-sql/src/query_writer.rs",
+    "crates/gogosql-sql/src/references.rs",
+    "crates/gogosql-sql/src/sqlcmd.rs",
+    "crates/gogosql-sql/src/test_support.rs",
+    "crates/gogosql-sql/src/view_statement.rs",
 ]
 
 # Inside a provider folder: file name -> areas ("*": everything of that engine).
@@ -208,6 +241,10 @@ def classify(path: str, selection: Selection) -> None:
         for extra, (folder, files) in EXTRA_SERVER_ENGINES.items():
             if parts[2] == folder and name in files:
                 _add(selection, [extra], ["*"])
+        return
+    # A vendored driver: every area of the engines it serves.
+    if len(parts) >= 3 and parts[0] == "crates" and parts[1] == "vendor":
+        _add(selection, VENDOR_ENGINES.get(parts[2], []), ["*"])
         return
     # An engine's own integration test file: all of that engine.
     match = re.fullmatch(r"crates/gogosql-it/tests/(\w+)\.rs", path)

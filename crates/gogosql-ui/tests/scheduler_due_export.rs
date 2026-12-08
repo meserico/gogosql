@@ -37,6 +37,16 @@ fn a_due_export_task_and_run_now_never_hang() {
     );
     let due_id = due.id;
     scheduler::upsert(&app, due);
+    // The tasks are read off the UI thread; a change made meanwhile waits for them.
+    let start = std::time::Instant::now();
+    while !scheduler::is_loaded() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the tasks were never read"
+        );
+        scheduler::tick(&mut app);
+        std::thread::sleep(Duration::from_millis(10));
+    }
     scheduler::tick(&mut app);
 
     // Run now on another export task, ticked after the five-second check window.

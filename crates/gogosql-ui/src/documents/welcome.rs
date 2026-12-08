@@ -176,17 +176,17 @@ impl Document for WelcomeDocument {
                                 .color(p.muted),
                         );
                         ui.add_space(6.0);
-                        let saved: Vec<_> =
-                            state.saved_connections.iter().take(6).cloned().collect();
+                        // Borrowed, not cloned each frame: only the one clicked is copied.
+                        let mut chosen = None;
                         ui.horizontal_wrapped(|ui| {
                             ui.set_max_width(width);
-                            for descriptor in saved {
+                            for descriptor in state.saved_connections.iter().take(6) {
                                 let env = p.environment(descriptor.environment);
                                 let r = ui.add(
                                     egui::Button::new(RichText::new(format!(
                                         "{}  {}",
                                         icons::ENVIRONMENT,
-                                        crate::workspace::connection_name(&descriptor)
+                                        crate::workspace::connection_name(descriptor)
                                     )))
                                     .min_size(Vec2::new(0.0, 28.0)),
                                 );
@@ -197,10 +197,13 @@ impl Document for WelcomeDocument {
                                     env,
                                 );
                                 if r.on_hover_text(t("Connection_Open")).clicked() {
-                                    state.send(AppCommand::Connect(descriptor.clone()));
+                                    chosen = Some(descriptor.clone());
                                 }
                             }
                         });
+                        if let Some(descriptor) = chosen {
+                            state.send(AppCommand::Connect(descriptor));
+                        }
                     }
                 });
             });

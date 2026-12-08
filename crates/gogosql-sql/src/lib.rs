@@ -12,6 +12,7 @@ pub mod dialect;
 pub mod directives;
 pub mod formatter;
 mod functions;
+pub mod identifiers;
 mod lex;
 pub mod lexer;
 pub mod mcp_guard;

@@ -11,7 +11,7 @@ use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::theme::PRINT as P;
 use crate::widgets;
-use egui::{Pos2, Rect, pos2, vec2};
+use egui::{Pos2, Rect, vec2};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ErrorDetail, GgsError, Notification,
     NotificationSeverity,
@@ -282,45 +282,6 @@ fn text_at(
     );
 }
 
-/// The curve of one column pair, as in the SVG export.
-fn curve(from: &ErTable, to: &ErTable, same: bool, pair: &(String, String)) -> [Pos2; 4] {
-    let (fr, tr) = (from.rect(), to.rect());
-    let y_from = from
-        .row_y(&pair.0)
-        .unwrap_or(from.position.y + HEADER / 2.0);
-    let y_to = to.row_y(&pair.1).unwrap_or(to.position.y + HEADER / 2.0);
-    let (start, sd, end, ed, reach) = if same {
-        (
-            pos2(fr.right(), y_from),
-            1.0,
-            pos2(fr.right(), y_to),
-            1.0,
-            40.0,
-        )
-    } else {
-        let overlap = fr.left() < tr.right() && tr.left() < fr.right();
-        let (start, sd, end, ed) = if overlap {
-            (pos2(fr.right(), y_from), 1.0, pos2(tr.right(), y_to), 1.0)
-        } else if tr.center().x >= fr.center().x {
-            (pos2(fr.right(), y_from), 1.0, pos2(tr.left(), y_to), -1.0)
-        } else {
-            (pos2(fr.left(), y_from), -1.0, pos2(tr.right(), y_to), 1.0)
-        };
-        let reach = if overlap {
-            36.0 + (y_to - y_from).abs() * 0.08
-        } else {
-            ((end.x - start.x).abs() * 0.5).max(30.0)
-        };
-        (start, sd, end, ed, reach)
-    };
-    [
-        start,
-        pos2(start.x + reach * sd, start.y),
-        pos2(end.x + reach * ed, end.y),
-        end,
-    ]
-}
-
 /// A table's title, with its schema when asked.
 fn table_title(table: &ErTable, show_schema: bool) -> String {
     match &table.definition.schema_name {
@@ -378,7 +339,8 @@ fn diagram_ops(
     for relation in relations {
         let (from, to) = (&tables[relation.from], &tables[relation.to]);
         for pair in &relation.pairs {
-            let [a, b, c, d] = curve(from, to, relation.from == relation.to, pair);
+            let [a, b, c, d] =
+                super::er_diagram::relation_curve(from, to, relation.from == relation.to, pair);
             let _ = writeln!(
                 out,
                 "{:.2} {:.2} m {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} c S",
@@ -1100,23 +1062,27 @@ impl PrintPanel {
                         });
                         ui.end_row();
                         if self.print {
-                            let printer_label = ui.label(t("Er_PrintPrinter"));
+                            ui.label(t("Er_PrintPrinter"));
                             let default = t("Er_PrintDefaultPrinter");
-                            egui::ComboBox::from_id_salt(self.salt.with("er_print_printer"))
-                                .width(240.0)
-                                .selected_text(if self.printer.is_empty() {
-                                    default.to_string()
-                                } else {
-                                    self.printer.clone()
-                                })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut self.printer, String::new(), default);
-                                    for p in self.printers.iter().flatten() {
-                                        ui.selectable_value(&mut self.printer, p.clone(), p);
-                                    }
-                                })
-                                .response
-                                .labelled_by(printer_label.id);
+                            let printers =
+                                egui::ComboBox::from_id_salt(self.salt.with("er_print_printer"))
+                                    .width(240.0)
+                                    .selected_text(if self.printer.is_empty() {
+                                        default.to_string()
+                                    } else {
+                                        self.printer.clone()
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.printer,
+                                            String::new(),
+                                            default,
+                                        );
+                                        for p in self.printers.iter().flatten() {
+                                            ui.selectable_value(&mut self.printer, p.clone(), p);
+                                        }
+                                    });
+                            widgets::name_combo(&printers.response, t("Er_PrintPrinter"));
                             ui.end_row();
                             let copies_label = ui.label(t("Er_PrintCopies"));
                             ui.add(egui::DragValue::new(&mut self.copies).range(1..=99))
@@ -1237,6 +1203,7 @@ fn print_path(stem: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::pos2;
 
     fn settings(paper: Paper, orientation: Orientation, fit: PageFit) -> PrintSettings {
         PrintSettings {
@@ -1388,6 +1355,7 @@ mod tests {
                 ..Default::default()
             },
             position: pos2(0.0, 0.0),
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
         };
         let s = settings(Paper::A4, Orientation::Portrait, PageFit::FitToPage);
         let pdf = to_pdf(&[table], &[], false, &s);
@@ -1416,9 +1384,11 @@ mod tests {
                 ..Default::default()
             },
             position: pos2(0.0, 0.0),
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
         };
         let wide = ErTable {
             position: pos2(3000.0, 0.0),
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
             ..table.clone()
         };
         let s = settings(
@@ -1447,6 +1417,7 @@ mod tests {
                 ..Default::default()
             },
             position: pos2(0.0, 0.0),
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
         }
     }
 

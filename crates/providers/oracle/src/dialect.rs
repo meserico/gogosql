@@ -55,6 +55,11 @@ impl OracleDialect {
 }
 
 impl Dialect for OracleDialect {
+    /// Quoted names are exact, unquoted ones folded to upper case.
+    fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
+        gogosql_sql::identifiers::IdentifierRules::FOLD_UPPER
+    }
+
     fn provider_id(&self) -> ProviderId {
         ProviderId::new(PROVIDER_KEY)
     }

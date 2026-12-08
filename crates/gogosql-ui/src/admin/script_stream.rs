@@ -35,6 +35,8 @@ pub enum ScriptSource {
     File(PathBuf),
     /// Text already in memory (generated), shared rather than copied.
     Text(Arc<str>),
+    /// A generated script spooled to a temporary file, removed when the last holder drops it.
+    Spool(Arc<tempfile::TempPath>),
 }
 
 /// The bytes of shared text, for a [`std::io::Cursor`].
@@ -51,6 +53,7 @@ impl ScriptSource {
         Ok(match self {
             Self::File(path) => Box::new(std::fs::File::open(path)?),
             Self::Text(text) => Box::new(std::io::Cursor::new(SharedBytes(text.clone()))),
+            Self::Spool(path) => Box::new(std::fs::File::open(&***path)?),
         })
     }
 
@@ -59,6 +62,7 @@ impl ScriptSource {
         match self {
             Self::File(path) => std::fs::metadata(path).map_or(0, |m| m.len()),
             Self::Text(text) => text.len() as u64,
+            Self::Spool(path) => std::fs::metadata(&***path).map_or(0, |m| m.len()),
         }
     }
 }
@@ -292,7 +296,7 @@ pub fn run(
 ) -> GgsResult<()> {
     let reader = source
         .reader()
-        .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))?;
+        .map_err(gogosql_abstractions::GgsError::from)?;
     let total = source.size();
     progress.total.store(total, Ordering::Relaxed);
     let mut stream = StatementStream::new(std::io::BufReader::new(reader), session.dialect());
@@ -306,7 +310,7 @@ pub fn run(
         if cancel.is_cancelled() {
             return Err(gogosql_abstractions::GgsError::Cancelled);
         }
-        let statements = batch.map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))?;
+        let statements = batch.map_err(gogosql_abstractions::GgsError::from)?;
         let count = statements.len();
         let request = ExecutionRequest {
             repeats: Vec::new(),

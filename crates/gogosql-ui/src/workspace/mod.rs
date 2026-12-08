@@ -243,7 +243,12 @@ pub fn private_text(state: &crate::state::AppState, text: &str) -> String {
 /// the mask followed by a short tag taken from the connection's id, so connections stay
 /// distinguishable in lists without revealing anything.
 pub fn connection_name(descriptor: &gogosql_abstractions::ConnectionDescriptor) -> String {
-    masked_name(&descriptor.display_name, &descriptor.id, prefs::privacy())
+    stored_connection_name(&descriptor.display_name, &descriptor.id)
+}
+
+/// [`connection_name`] for a name stored apart from its descriptor (history entries).
+pub fn stored_connection_name(name: &str, id: &uuid::Uuid) -> String {
+    masked_name(name, id, prefs::privacy())
 }
 
 fn masked_name(name: &str, id: &uuid::Uuid, privacy: bool) -> String {

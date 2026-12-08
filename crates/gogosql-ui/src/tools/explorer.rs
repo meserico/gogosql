@@ -767,8 +767,8 @@ impl ExplorerTool {
                                 .owner(session.id().to_string());
                             self.finding = Some((
                                 session.id(),
-                                state.spawn(descriptor, move |_, _| {
-                                    worker.find_objects(&text, FIND_LIMIT)
+                                state.spawn(descriptor, move |_, cancel| {
+                                    worker.find_objects_cancellable(&text, FIND_LIMIT, cancel)
                                 }),
                             ));
                         }

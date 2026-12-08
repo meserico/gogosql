@@ -1,5 +1,5 @@
 //! Documents: what the centre of the workspace shows (the welcome page, SQL editors, data
-//! editors, and the phase-2 designers).
+//! editors, the designers and object editors, diagrams, monitors, dashboards and reports).
 //!
 //! **State** pattern (GoF): every document is an object implementing [`Document`]; the shell
 //! never asks what concrete kind a tab is, it asks the document for its title, whether it holds
@@ -106,6 +106,7 @@ pub trait Document {
 
     /// Lets a document know a session went away so it can drop it.
     fn on_session_closed(&mut self, _session_id: uuid::Uuid) {}
+
     /// Something the document asked for through the shell came back, for example a confirmation
     /// the user accepted ([`crate::commands::AppCommand::DocumentAction`]). **Command** pattern:
     /// the action is a name the document itself chose, so the shell needs no knowledge of it.

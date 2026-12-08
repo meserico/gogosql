@@ -265,11 +265,22 @@ impl QueryStoreDocument {
         let Some(session) = self.open_session() else {
             return;
         };
-        if let Some(p) = self.list_pending.take() {
+        // The plans and the plan being read belong to the list being replaced: they stop
+        // rather than arrive under the new one.
+        for p in [
+            self.list_pending.take(),
+            self.plans_pending.take(),
+            self.plan_pending.take(),
+        ]
+        .into_iter()
+        .flatten()
+        {
             p.cancel();
         }
         self.error = None;
+        self.status = None;
         self.selected = None;
+        self.plan_selected = None;
         self.query_id = None;
         self.plans = Table::default();
         self.plan = None;
@@ -312,6 +323,8 @@ impl QueryStoreDocument {
             return;
         };
         let descriptor = session.descriptor();
+        // The name every other part of the app shows for the connection.
+        let name = crate::workspace::connection_name(descriptor);
         let (key, q, p) = match action {
             Action::Force(q, p) => ("QueryStore_ConfirmForce", q, p),
             Action::Unforce(q, p) => ("QueryStore_ConfirmUnforce", q, p),
@@ -319,7 +332,7 @@ impl QueryStoreDocument {
         let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut confirmation = crate::overlays::confirmation::Confirmation::new(
             t("QueryStore_ConfirmTitle"),
-            tf(key, &[&p, &q, &descriptor.display_name]),
+            tf(key, &[&p, &q, &name]),
             t(match action {
                 Action::Force(..) => "QueryStore_Force",
                 Action::Unforce(..) => "QueryStore_Unforce",
@@ -328,10 +341,7 @@ impl QueryStoreDocument {
         )
         .signal(flag.clone());
         if descriptor.environment == gogosql_abstractions::ConnectionEnvironment::Production {
-            confirmation = confirmation.acknowledge(tf(
-                "QueryStore_ConfirmProduction",
-                &[&descriptor.display_name],
-            ));
+            confirmation = confirmation.acknowledge(tf("QueryStore_ConfirmProduction", &[&name]));
         }
         self.confirming = Some((action, session.id(), flag));
         state.send(crate::commands::AppCommand::ShowConfirmation(Box::new(

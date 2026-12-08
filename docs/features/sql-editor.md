@@ -119,9 +119,13 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
 - **Where:** automatic while typing; Ctrl+Space on demand.
 - **How:**
   - Columns of a table are offered after its alias (`o.` lists the columns of `orders o`).
-  - Saved queries with a `-- keyword: name` line expand when you type the name and Tab.
+  - Saved queries with a `-- keyword: name` line expand when you type the name and Tab. The
+    expansion is the query without that header line (a line of the same shape further down is
+    kept); the folder is scanned in the background without following links.
   - Query > Expand * into columns replaces `SELECT *` under the caret with the column list.
-  - Query > Suggest JOINs proposes JOIN clauses from the foreign keys of the tables in use.
+  - Query > Suggest JOINs proposes JOIN clauses from the foreign keys of the tables in use. Each
+    suggested alias differs from the tables and aliases of the statement and from the other
+    suggestions (`cus`, then `cus1`, `cus2`…).
 
 ## Hover cards and Ctrl+click
 
@@ -178,6 +182,8 @@ Reusable text inserted by a trigger word, a shortcut or a menu.
   - In the body, `${name:default}` are tab stops, `${cursor}` the final caret, and `$SELECTION$`
     the text selected when a macro runs.
   - A Preview shows the result.
+  - Save is disabled while a Shortcut cannot be read ("Not a shortcut (e.g. Ctrl+Alt+1)" is shown under
+    it), so a macro is never saved with a shortcut that would not fire.
 
 ## Outline and saved queries
 
@@ -187,7 +193,7 @@ A side panel with the outline of the script and your library of saved queries.
 - **How:**
   - Outline: the script's statements and CTEs; it follows the caret, a click jumps there.
   - Saved: `.sql` files kept in folders (`folder/name`); "Save the editor's text", "Insert at the
-    caret", Delete. The file always ends in `.sql` (`report.2024` is saved as `report.2024.sql`),
+    caret", Delete (after "Delete the saved query?" is confirmed). The file always ends in `.sql` (`report.2024` is saved as `report.2024.sql`),
     so every saved query is listed. A click opens the query; a query already open in an editor
     is brought to the front instead of opening twice. A `-- keyword: name` line makes the query expand from its name + Tab.
   - Saving under a name that exists asks "Replace the saved query?" first. A name may only hold

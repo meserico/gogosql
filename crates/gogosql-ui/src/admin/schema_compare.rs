@@ -176,18 +176,31 @@ fn strip_comments(text: &str) -> String {
     out
 }
 
-/// The text without its `COLLATE name` clauses.
+/// The text without its `COLLATE name` clauses; everything else, line breaks and spacing
+/// included, is kept, so "ignore whitespace" off still compares the layout.
 fn strip_collation(text: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut words = text.split_whitespace();
-    while let Some(word) = words.next() {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let blank = rest.len() - rest.trim_start().len();
+        let word_end = rest[blank..]
+            .find(char::is_whitespace)
+            .map_or(rest.len(), |i| blank + i);
+        let word = &rest[blank..word_end];
         if word.eq_ignore_ascii_case("collate") {
-            words.next();
-        } else {
-            out.push(word);
+            // The keyword, the blanks after it and the collation's name go.
+            let after = &rest[word_end..];
+            let name_start = after.len() - after.trim_start().len();
+            let name_end = after[name_start..]
+                .find(char::is_whitespace)
+                .map_or(after.len(), |i| name_start + i);
+            rest = &after[name_end..];
+            continue;
         }
+        out.push_str(&rest[..word_end]);
+        rest = &rest[word_end..];
     }
-    out.join(" ")
+    out
 }
 
 /// Whether a statement grants, revokes or hands over ownership.
@@ -335,6 +348,8 @@ pub struct SchemaCompare {
     /// The indexes of the rows the filters show, rebuilt only when the rows, the type filter
     /// or "Hide identical" change: the list is drawn from it a screenful at a time.
     visible: Option<Vec<usize>>,
+    /// The counts line and the unreadable line, written with `visible`.
+    counts: Option<(String, Option<String>)>,
     selected: Option<usize>,
     error: Option<String>,
     /// A DDL script used as the source instead of the connection.
@@ -412,6 +427,7 @@ impl SchemaCompare {
             include_drops: false,
             hide_identical: true,
             visible: None,
+            counts: None,
             loading: None,
             rows: Vec::new(),
             selected: None,
@@ -515,10 +531,11 @@ impl SchemaCompare {
             let node = match node {
                 Some(node) => node,
                 None => find_container(&source, &source_container)?.ok_or_else(|| {
-                    gogosql_abstractions::GgsError::other(tf(
-                        "Compare_SchemaNotFound",
-                        &[&source_container],
-                    ))
+                    gogosql_abstractions::GgsError::detailed(
+                        gogosql_abstractions::ErrorDetail::new("Compare_SchemaNotFound")
+                            .code("GGS-ADM-0108")
+                            .arg(&source_container),
+                    )
                 })?,
             };
             if cancel.is_cancelled() {
@@ -1281,7 +1298,7 @@ pub fn apply_statements(
                 }
             },
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::results::file_io::error_text(&e))?;
     failure.map_or(Ok(()), Err)
 }
 
@@ -1404,14 +1421,19 @@ fn merge_unread(rows: &mut Vec<Row>, unread: Vec<Row>) {
     if unread.is_empty() {
         return;
     }
+    // Compared on the bare table name: a row listed as `schema.name` is held back too, so
+    // an unread table is never dropped or recreated whatever schema it is shown in.
+    let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
     rows.retain(|r| {
         r.kind != MetadataNodeKind::Table
-            || !unread.iter().any(|u| u.name.eq_ignore_ascii_case(&r.name))
+            || !unread
+                .iter()
+                .any(|u| bare(&u.name).eq_ignore_ascii_case(&bare(&r.name)))
     });
     for u in unread {
         if !rows
             .iter()
-            .any(|r| r.kind == u.kind && r.name.eq_ignore_ascii_case(&u.name))
+            .any(|r| r.kind == u.kind && bare(&r.name).eq_ignore_ascii_case(&bare(&u.name)))
         {
             rows.push(u);
         }
@@ -1492,6 +1514,26 @@ fn diff_with(
         .collect();
     let td = target.dialect();
     let te = Engine::of(&target.provider().id());
+    // A database holds several schemas: a table is then paired with the one of the same
+    // schema and name, and listed as `schema.name`, never with a namesake elsewhere.
+    let several = |defs: &[TableDefinition]| {
+        let mut schemas = defs.iter().map(|d| d.schema_name.as_deref().unwrap_or(""));
+        let first = schemas.next();
+        schemas.any(|s| Some(s) != first)
+    };
+    let multi = several(&source_defs) || several(&target_defs);
+    let same = |a: &TableDefinition, b: &TableDefinition| {
+        a.name.eq_ignore_ascii_case(&b.name)
+            && (!multi
+                || a.schema_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .eq_ignore_ascii_case(b.schema_name.as_deref().unwrap_or("")))
+    };
+    let label = |d: &TableDefinition| match d.schema_name.as_deref() {
+        Some(schema) if multi && !schema.is_empty() => format!("{schema}.{}", d.name),
+        _ => d.name.clone(),
+    };
     let target_schema = target_defs
         .first()
         .and_then(|d| d.schema_name.clone())
@@ -1503,14 +1545,15 @@ fn diff_with(
             .generate_create(sd.as_ref(), s)
             .statements
             .join(";\n");
-        let found = target_defs
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(&s.name));
-        // The source as the target engine would write it, placed in the target schema.
+        let found = target_defs.iter().find(|t| same(s, t));
+        // The source as the target engine would write it, placed in the target schema (its
+        // own schema when the containers hold several).
         let mut wanted = s.clone();
-        wanted.schema_name = found
-            .map(|t| t.schema_name.clone())
-            .unwrap_or_else(|| target_schema.clone());
+        wanted.schema_name = match found {
+            Some(t) => t.schema_name.clone(),
+            None if multi => s.schema_name.clone(),
+            None => target_schema.clone(),
+        };
         for c in &mut wanted.columns {
             c.type_name = gogosql_transfer::db_copy::map_type(&c.type_name, se, te);
         }
@@ -1523,7 +1566,7 @@ fn diff_with(
                 let script = td.ddl().generate_create(td.as_ref(), &wanted).statements;
                 rows.push(Row {
                     kind: MetadataNodeKind::Table,
-                    name: s.name.clone(),
+                    name: label(s),
                     status: Status::OnlySource,
                     source_ddl,
                     target_ddl: String::new(),
@@ -1569,7 +1612,7 @@ fn diff_with(
                 let script = options.script(script);
                 rows.push(Row {
                     kind: MetadataNodeKind::Table,
-                    name: s.name.clone(),
+                    name: label(s),
                     status,
                     source_ddl,
                     target_ddl,
@@ -1581,16 +1624,13 @@ fn diff_with(
         }
     }
     for t in &target_defs {
-        if source_defs
-            .iter()
-            .any(|s| s.name.eq_ignore_ascii_case(&t.name))
-        {
+        if source_defs.iter().any(|s| same(s, t)) {
             continue;
         }
         let name = td.qualified_name(t.schema_name.as_deref(), &t.name);
         rows.push(Row {
             kind: MetadataNodeKind::Table,
-            name: t.name.clone(),
+            name: label(t),
             status: Status::OnlyTarget,
             source_ddl: String::new(),
             target_ddl: td
@@ -1792,41 +1832,22 @@ impl Overlay for SchemaCompare {
         });
         self.options_ui(ui);
         if !self.rows.is_empty() {
-            let counts = |s: Status| {
-                self.rows
-                    .iter()
-                    .filter(|r| r.status == s && self.kinds.contains(&r.kind))
-                    .count()
-            };
-            ui.label(
-                RichText::new(format!(
-                    "{} {} · {} {} · {} {} · {} {}",
-                    counts(Status::Identical),
-                    t(Status::Identical.key()),
-                    counts(Status::Different),
-                    t(Status::Different.key()),
-                    counts(Status::OnlySource),
-                    t(Status::OnlySource.key()),
-                    counts(Status::OnlyTarget),
-                    t(Status::OnlyTarget.key())
-                ))
-                .size(12.0)
-                .color(p.muted),
-            );
-            let unreadable = counts(Status::Error);
-            if unreadable > 0 {
-                ui.label(
-                    RichText::new(tf("Compare_UnreadableCount", &[&unreadable]))
-                        .size(12.0)
-                        .color(p.danger),
-                );
-            }
+            // Counted and written once per change of the rows or the filters, with the list.
             let visible = match self.visible.take() {
                 Some(visible) => visible,
-                None => (0..self.rows.len())
-                    .filter(|&i| self.shown(&self.rows[i]))
-                    .collect(),
+                None => {
+                    self.counts = Some(self.counts_text());
+                    (0..self.rows.len())
+                        .filter(|&i| self.shown(&self.rows[i]))
+                        .collect()
+                }
             };
+            if let Some((summary, unreadable)) = &self.counts {
+                ui.label(RichText::new(summary).size(12.0).color(p.muted));
+                if let Some(unreadable) = unreadable {
+                    ui.label(RichText::new(unreadable).size(12.0).color(p.danger));
+                }
+            }
             let mut checks_changed = false;
             let row_height = ui.spacing().interact_size.y.max(18.0);
             egui::ScrollArea::vertical()
@@ -1930,8 +1951,7 @@ impl Overlay for SchemaCompare {
                     .category(BackgroundTaskCategory::Export);
                 self.error = None;
                 self.saving = Some(state.spawn(descriptor, move |_, _| {
-                    std::fs::write(&path, sql)
-                        .map_err(|e| gogosql_abstractions::GgsError::other(e.to_string()))
+                    std::fs::write(&path, sql).map_err(gogosql_abstractions::GgsError::from)
                 }));
             }
         }
@@ -2030,6 +2050,32 @@ impl SchemaCompare {
         });
     }
 
+    /// The counts line under the filters and the unreadable-objects line, if any.
+    fn counts_text(&self) -> (String, Option<String>) {
+        let counts = |s: Status| {
+            self.rows
+                .iter()
+                .filter(|r| r.status == s && self.kinds.contains(&r.kind))
+                .count()
+        };
+        let summary = format!(
+            "{} {} · {} {} · {} {} · {} {}",
+            counts(Status::Identical),
+            t(Status::Identical.key()),
+            counts(Status::Different),
+            t(Status::Different.key()),
+            counts(Status::OnlySource),
+            t(Status::OnlySource.key()),
+            counts(Status::OnlyTarget),
+            t(Status::OnlyTarget.key())
+        );
+        let unreadable = counts(Status::Error);
+        (
+            summary,
+            (unreadable > 0).then(|| tf("Compare_UnreadableCount", &[&unreadable])),
+        )
+    }
+
     /// The migration script of the checked rows of the kinds shown, built on first use after
     /// a change.
     fn plan(&mut self) -> &Vec<String> {
@@ -2039,13 +2085,12 @@ impl SchemaCompare {
     }
 }
 
-fn kind_label(kind: MetadataNodeKind) -> String {
+fn kind_label(kind: MetadataNodeKind) -> &'static str {
     FILTER_KINDS
         .iter()
         .find(|(k, _)| *k == kind)
         .map(|(_, key)| t(key))
         .unwrap_or_default()
-        .to_string()
 }
 
 /// The source and target DDL side by side: lines only on one side, or changed, in the colour
@@ -2553,5 +2598,53 @@ mod tests {
         assert_eq!(lines[1].0.as_deref(), Some("b"));
         assert_eq!(lines[1].1.as_deref(), Some("B2"));
         assert_eq!(lines[3].0, None);
+    }
+
+    #[test]
+    fn collation_is_dropped_and_the_layout_kept() {
+        assert_eq!(
+            strip_collation("a varchar(10) COLLATE \"C\"\n  NOT NULL"),
+            "a varchar(10)\n  NOT NULL"
+        );
+        assert_eq!(strip_collation("x collate"), "x");
+    }
+
+    #[test]
+    fn tables_of_a_database_pair_by_schema_and_name() {
+        let provider = gogosql_providers::registry()
+            .get_required(&gogosql_abstractions::ProviderId::new("postgresql"))
+            .expect("postgresql provider");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "pg".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("postgresql"),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let target = Session::new(provider, descriptor);
+        let table = |schema: &str, columns: &[&str]| TableDefinition {
+            name: "t".into(),
+            schema_name: Some(schema.into()),
+            columns: columns
+                .iter()
+                .map(|c| gogosql_abstractions::ColumnDefinition::new(*c, "integer"))
+                .collect(),
+            ..Default::default()
+        };
+        let rows = diff_with(
+            PostgreSqlDialect::instance(),
+            Engine::PostgreSql,
+            &target,
+            vec![table("a", &["x"]), table("b", &["y"])],
+            vec![table("a", &["x"]), table("c", &["z"])],
+            "",
+            true,
+            &CompareOptions::default(),
+        );
+        let find = |name: &str| rows.iter().find(|r| r.name == name).map(|r| r.status);
+        assert_eq!(find("a.t"), Some(Status::Identical));
+        assert_eq!(find("b.t"), Some(Status::OnlySource));
+        assert_eq!(find("c.t"), Some(Status::OnlyTarget));
     }
 }

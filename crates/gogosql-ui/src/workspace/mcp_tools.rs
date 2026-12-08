@@ -647,7 +647,10 @@ impl Ctx<'_> {
         if d.is_read_only {
             return Err("The connection is read-only.".into());
         }
-        if !self.host.approve(&d.display_name, what) {
+        if !self
+            .host
+            .approve(&crate::workspace::connection_name(d), what)
+        {
             return Err(if d.environment == ConnectionEnvironment::Production {
                 "The user did not approve the statement on this Production connection.".into()
             } else {
@@ -666,7 +669,7 @@ impl Ctx<'_> {
         detail: &str,
     ) -> Result<(), String> {
         if self.host.approve(
-            &session.descriptor().display_name,
+            &crate::workspace::connection_name(session.descriptor()),
             &file.approval_text(detail),
         ) {
             Ok(())

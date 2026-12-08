@@ -446,7 +446,7 @@ impl GoGoSqlApp {
         let manager = self.state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Opening")
             .category(BackgroundTaskCategory::Connection)
-            .args(&[&descriptor.display_name]);
+            .args(&[&crate::workspace::connection_name(&descriptor)]);
         self.connecting.push((
             id,
             self.state
@@ -460,10 +460,10 @@ impl GoGoSqlApp {
         self.state.sessions_version += 1;
         self.state.explorer_session = Some(session.id());
         self.state.add_message(
-            session.descriptor().display_name.clone(),
+            crate::workspace::connection_name(session.descriptor()),
             tf(
                 "Connection_Connected",
-                &[&session.descriptor().display_name],
+                &[&crate::workspace::connection_name(session.descriptor())],
             ),
             false,
         );
@@ -489,7 +489,7 @@ impl GoGoSqlApp {
         let manager = self.state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Closing")
             .category(BackgroundTaskCategory::Connection)
-            .args(&[&session.descriptor().display_name])
+            .args(&[&crate::workspace::connection_name(session.descriptor())])
             .not_cancellable();
         self.state.tasks.cancel_owned_by(&session_id.to_string());
         self.disconnecting.push((
@@ -630,7 +630,7 @@ impl GoGoSqlApp {
             }
             // A session that reopened a lost connection on its own says so, once.
             if session.take_reconnected() {
-                reconnected.push(session.descriptor().display_name.clone());
+                reconnected.push(crate::workspace::connection_name(session.descriptor()));
             }
         }
         for name in reconnected {
@@ -731,7 +731,10 @@ impl GoGoSqlApp {
                 if let Some(d) = self.state.saved_connections.iter().find(|d| d.id == id) {
                     let confirmation = Confirmation::new(
                         t("Connection_ForgetTitle"),
-                        tf("Connection_ForgetMessage", &[&d.display_name]),
+                        tf(
+                            "Connection_ForgetMessage",
+                            &[&crate::workspace::connection_name(d)],
+                        ),
                         t("Connection_Forget"),
                         vec![AppCommand::DeleteConnectionConfirmed(id)],
                     );

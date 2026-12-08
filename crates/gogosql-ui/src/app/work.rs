@@ -1012,7 +1012,7 @@ pub fn on_connected(app: &mut GoGoSqlApp, session: &Arc<Session>) {
         let task = BackgroundTaskDescriptor::new("Safety_ManualCommit")
             .category(BackgroundTaskCategory::Connection)
             .owner(session.id().to_string())
-            .args(&[&session.descriptor().display_name]);
+            .args(&[&crate::workspace::connection_name(session.descriptor())]);
         app.state
             .spawn(task, move |_, _| worker.set_auto_commit(false))
             .detach();
@@ -1080,7 +1080,10 @@ fn at_risk(app: &GoGoSqlApp) -> Risks {
     for s in app.state.sessions().iter() {
         if s.has_pending_transaction() {
             risks.transactions = true;
-            let name = tf("Quit_OpenTransaction", &[&s.descriptor().display_name]);
+            let name = tf(
+                "Quit_OpenTransaction",
+                &[&crate::workspace::connection_name(s.descriptor())],
+            );
             if !risks.titles.contains(&name) {
                 risks.titles.push(name);
             }
@@ -1184,7 +1187,7 @@ pub fn filter(app: &mut GoGoSqlApp, command: AppCommand) -> Option<AppCommand> {
             NotificationSeverity::Warning,
             "Safety_BlockedTitle",
             Some(key),
-            &[session.descriptor().display_name.clone()],
+            &[crate::workspace::connection_name(session.descriptor())],
         );
     };
     match &command {
@@ -1546,7 +1549,7 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
             let task = BackgroundTaskDescriptor::new("Safety_IdleRollback")
                 .category(BackgroundTaskCategory::Connection)
                 .owner(session.id().to_string())
-                .args(&[&session.descriptor().display_name]);
+                .args(&[&crate::workspace::connection_name(session.descriptor())]);
             app.state
                 .spawn(task, move |_, _| worker.rollback())
                 .detach();
@@ -1554,7 +1557,7 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
                 NotificationSeverity::Warning,
                 "Safety_IdleRollbackTitle",
                 Some("Safety_IdleRollback"),
-                &[session.descriptor().display_name.clone()],
+                &[crate::workspace::connection_name(session.descriptor())],
             );
         } else if age >= warn_at && !entry.1 {
             entry.1 = true;
@@ -1563,7 +1566,10 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
                 NotificationSeverity::Warning,
                 "Safety_IdleWarningTitle",
                 Some("Safety_IdleWarning"),
-                &[session.descriptor().display_name.clone(), left.to_string()],
+                &[
+                    crate::workspace::connection_name(session.descriptor()),
+                    left.to_string(),
+                ],
             );
         }
     }
@@ -1786,7 +1792,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                 kind: gogosql_persistence::BookmarkKind::Object,
                 label: node.qualified_name.clone().unwrap_or(node.name.clone()),
                 connection_id: Some(session.descriptor().id),
-                connection_name: session.descriptor().display_name.clone(),
+                connection_name: crate::workspace::connection_name(session.descriptor()),
                 target: serde_json::to_string(&node).unwrap_or_default(),
                 line: 0,
                 created: Some(chrono::Utc::now()),
@@ -1873,7 +1879,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                     NotificationSeverity::Warning,
                     "Safety_BlockedTitle",
                     Some("Safety_BlockedData"),
-                    &[session.descriptor().display_name.clone()],
+                    &[crate::workspace::connection_name(session.descriptor())],
                 );
                 return;
             }

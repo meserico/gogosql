@@ -27,9 +27,26 @@ use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// A column row's identity in the design, fixed for the row's life. The key, the indexes and
+/// the foreign keys refer to columns by it, so renaming or moving a column never changes what
+/// they hold or in which order.
+pub type ColumnId = u32;
+
+/// A column named by a key, an index or a foreign key of the design.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColumnRef {
+    /// A column row of the design.
+    Column(ColumnId),
+    /// A name that is no column of the design (an index expression read from the catalogue, or
+    /// nothing chosen yet), kept as written.
+    Other(String),
+}
+
 /// One column row of the design.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ColumnRow {
+    /// The row's identity (see [`ColumnId`]); given by [`TableDesign`] when the row is added.
+    pub id: ColumnId,
     /// The column as it was read (or a fresh one); what the designer does not edit comes from it.
     pub original: ColumnDefinition,
     pub name: String,
@@ -52,6 +69,7 @@ impl ColumnRow {
                 .as_deref()
                 .is_some_and(|a| a.to_lowercase().contains("auto_increment"));
         Self {
+            id: 0,
             name: definition.name.clone(),
             type_name: definition.type_name.clone(),
             is_nullable: definition.is_nullable,
@@ -141,7 +159,8 @@ pub struct IndexRow {
     pub name: String,
     pub original_name: Option<String>,
     pub is_unique: bool,
-    pub columns: Vec<(String, bool)>,
+    /// The index's columns in order, each with its descending flag.
+    pub columns: Vec<(ColumnRef, bool)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,7 +174,7 @@ pub struct ForeignKeyRow {
     pub deferral: ForeignKeyDeferral,
     pub match_kind: ForeignKeyMatch,
     /// (column of this table, referenced column)
-    pub pairs: Vec<(String, String)>,
+    pub pairs: Vec<(ColumnRef, String)>,
 }
 
 /// A CHECK or UNIQUE constraint of the design: read from the table (it remembers its name
@@ -239,7 +258,9 @@ pub struct TableDesign {
     pub schema_name: String,
     pub columns: Vec<ColumnRow>,
     /// The primary key's columns, in key order.
-    pub key_order: Vec<String>,
+    pub key_order: Vec<ColumnId>,
+    /// The id the next column row gets.
+    pub next_column_id: ColumnId,
     pub indexes: Vec<IndexRow>,
     pub foreign_keys: Vec<ForeignKeyRow>,
     pub script: String,
@@ -269,20 +290,19 @@ impl TableDesign {
         if let Some(original) = &original {
             // Each row remembers which column it was loaded from, so editing its name is a
             // rename rather than a drop of the column and everything in it.
-            design.columns = original
-                .columns
-                .iter()
-                .map(|c| {
-                    ColumnRow::from_definition(ColumnDefinition {
-                        original_name: Some(c.name.clone()),
-                        ..c.clone()
-                    })
-                })
-                .collect();
+            for c in &original.columns {
+                design.push_column(ColumnRow::from_definition(ColumnDefinition {
+                    original_name: Some(c.name.clone()),
+                    ..c.clone()
+                }));
+            }
             design.key_order = original
                 .primary_key_columns()
                 .into_iter()
-                .map(|c| c.name.clone())
+                .filter_map(|c| match design.column_ref(&c.name) {
+                    ColumnRef::Column(id) => Some(id),
+                    ColumnRef::Other(_) => None,
+                })
                 .collect();
             design.indexes = original
                 .indexes
@@ -295,7 +315,7 @@ impl TableDesign {
                     columns: i
                         .columns
                         .iter()
-                        .map(|c| (c.name.clone(), c.is_descending))
+                        .map(|c| (design.column_ref(&c.name), c.is_descending))
                         .collect(),
                 })
                 .collect();
@@ -317,7 +337,7 @@ impl TableDesign {
                         .enumerate()
                         .map(|(i, c)| {
                             (
-                                c.clone(),
+                                design.column_ref(c),
                                 f.referenced_columns.get(i).cloned().unwrap_or_default(),
                             )
                         })
@@ -339,12 +359,55 @@ impl TableDesign {
         self.original.is_some()
     }
 
-    pub fn column_names(&self) -> Vec<String> {
+    /// Adds `row` with a fresh id and returns its position.
+    fn push_column(&mut self, mut row: ColumnRow) -> usize {
+        row.id = self.next_column_id;
+        self.next_column_id += 1;
+        self.columns.push(row);
+        self.columns.len() - 1
+    }
+
+    /// The row named `name` (as read from the catalogue, exactly), or the name kept as is.
+    pub fn column_ref(&self, name: &str) -> ColumnRef {
         self.columns
             .iter()
-            .map(|c| c.name.trim().to_string())
-            .filter(|n| !n.is_empty())
+            .find(|c| c.name.trim() == name.trim())
+            .map_or_else(
+                || ColumnRef::Other(name.to_string()),
+                |c| ColumnRef::Column(c.id),
+            )
+    }
+
+    /// The name `column` stands for now: a row's current name, or the name kept.
+    pub fn ref_name<'a>(&'a self, column: &'a ColumnRef) -> &'a str {
+        match column {
+            ColumnRef::Column(id) => self.column_name(*id),
+            ColumnRef::Other(name) => name.trim(),
+        }
+    }
+
+    /// The current name of the row `id` ("" once the row is gone).
+    pub fn column_name(&self, id: ColumnId) -> &str {
+        self.columns
+            .iter()
+            .find(|c| c.id == id)
+            .map_or("", |c| c.name.trim())
+    }
+
+    /// The rows an index or a foreign key can choose from: every column with a name.
+    pub fn column_choices(&self) -> Vec<ColumnRef> {
+        self.columns
+            .iter()
+            .filter(|c| !c.name.trim().is_empty())
+            .map(|c| ColumnRef::Column(c.id))
             .collect()
+    }
+
+    fn first_column(&self) -> ColumnRef {
+        self.column_choices()
+            .into_iter()
+            .next()
+            .unwrap_or(ColumnRef::Other(String::new()))
     }
 
     fn table_or_default(&self) -> String {
@@ -375,11 +438,9 @@ impl TableDesign {
     pub fn add_column(&mut self, type_name: String) -> usize {
         let names: Vec<String> = self.columns.iter().map(|c| c.name.clone()).collect();
         let name = super::unique_name(&names, "column", self.columns.len() + 1);
-        self.columns
-            .push(ColumnRow::from_definition(ColumnDefinition::new(
-                name, type_name,
-            )));
-        self.columns.len() - 1
+        self.push_column(ColumnRow::from_definition(ColumnDefinition::new(
+            name, type_name,
+        )))
     }
 
     pub fn add_index(&mut self) {
@@ -391,10 +452,11 @@ impl TableDesign {
         );
         // An index over no column is not an index, so it starts on the first one.
         let columns = self
-            .column_names()
-            .first()
-            .map(|c| vec![(c.clone(), false)])
-            .unwrap_or_default();
+            .column_choices()
+            .into_iter()
+            .take(1)
+            .map(|c| (c, false))
+            .collect();
         self.indexes.push(IndexRow {
             owner: None,
             name,
@@ -411,7 +473,7 @@ impl TableDesign {
             &format!("fk_{}_", self.table_or_default()),
             self.foreign_keys.len() + 1,
         );
-        let first = self.column_names().first().cloned().unwrap_or_default();
+        let first = self.first_column();
         self.foreign_keys.push(ForeignKeyRow {
             name,
             original_name: None,
@@ -425,55 +487,23 @@ impl TableDesign {
         });
     }
 
-    /// A column was renamed: everything naming it follows.
-    pub fn rename_column(&mut self, old: &str, new: &str) {
-        let old = old.trim();
-        let new = new.trim();
-        if old.is_empty() || old == new {
-            return;
-        }
-        for k in &mut self.key_order {
-            if k == old {
-                *k = new.to_string();
-            }
-        }
-        for index in &mut self.indexes {
-            for (c, _) in &mut index.columns {
-                if c == old {
-                    *c = new.to_string();
-                }
-            }
-        }
-        for key in &mut self.foreign_keys {
-            for (c, _) in &mut key.pairs {
-                if c == old {
-                    *c = new.to_string();
-                }
-            }
-        }
-    }
-
     /// A column went away: it leaves the key, the indexes and the foreign keys with it.
     pub fn remove_column(&mut self, index: usize) {
         if index >= self.columns.len() {
             return;
         }
-        let name = self.columns.remove(index).name.trim().to_string();
-        // Another column with the same (duplicate) name still answers to it: its references stay.
-        if self.columns.iter().any(|c| c.name.trim() == name) {
-            return;
-        }
-        self.key_order.retain(|k| *k != name);
+        let gone = ColumnRef::Column(self.columns.remove(index).id);
+        self.key_order.retain(|k| ColumnRef::Column(*k) != gone);
         // An index or a foreign key this leaves with no column would only fail as a script: it
         // goes too (one still being filled in, empty before, is kept).
         self.indexes.retain_mut(|i| {
             let before = i.columns.len();
-            i.columns.retain(|(c, _)| *c != name);
+            i.columns.retain(|(c, _)| *c != gone);
             before == 0 || !i.columns.is_empty()
         });
         self.foreign_keys.retain_mut(|f| {
             let before = f.pairs.len();
-            f.pairs.retain(|(c, _)| *c != name);
+            f.pairs.retain(|(c, _)| *c != gone);
             before == 0 || !f.pairs.is_empty()
         });
     }
@@ -489,18 +519,16 @@ impl TableDesign {
         }
     }
 
-    /// Keeps the key order in step with the primary-key boxes.
+    /// Keeps the key order in step with the primary-key boxes: a column unticked leaves the
+    /// order, one ticked joins at its end, and the others keep their places (renames included,
+    /// as the order holds row ids rather than names).
     pub fn sync_key_order(&mut self) {
-        let keys: Vec<String> = self
-            .columns
-            .iter()
-            .filter(|c| c.is_primary_key)
-            .map(|c| c.name.trim().to_string())
-            .collect();
-        self.key_order.retain(|k| keys.contains(k));
-        for k in keys {
-            if !self.key_order.contains(&k) {
-                self.key_order.push(k);
+        let columns = &self.columns;
+        let is_key = |id: ColumnId| columns.iter().any(|c| c.id == id && c.is_primary_key);
+        self.key_order.retain(|k| is_key(*k));
+        for c in columns.iter().filter(|c| c.is_primary_key) {
+            if !self.key_order.contains(&c.id) {
+                self.key_order.push(c.id);
             }
         }
     }
@@ -531,7 +559,7 @@ impl TableDesign {
                     let ordinal = self
                         .key_order
                         .iter()
-                        .position(|k| *k == c.name.trim())
+                        .position(|k| *k == c.id)
                         .map(|p| p as u32 + 1);
                     c.to_definition(ordinal)
                 })
@@ -548,7 +576,7 @@ impl TableDesign {
                         .columns
                         .iter()
                         .map(|(n, d)| IndexColumn {
-                            name: n.trim().to_string(),
+                            name: self.ref_name(n).to_string(),
                             is_descending: *d,
                         })
                         .collect(),
@@ -562,7 +590,11 @@ impl TableDesign {
                     match_kind: f.match_kind,
                     name: f.name.trim().to_string(),
                     original_name: f.original_name.clone(),
-                    columns: f.pairs.iter().map(|(c, _)| c.trim().to_string()).collect(),
+                    columns: f
+                        .pairs
+                        .iter()
+                        .map(|(c, _)| self.ref_name(c).to_string())
+                        .collect(),
                     referenced_schema: (!f.referenced_schema.trim().is_empty())
                         .then(|| f.referenced_schema.trim().to_string()),
                     referenced_table: f.referenced_table.trim().to_string(),
@@ -748,7 +780,7 @@ const FIELD_KEYS: [&str; 9] = [
 /// The accessible names of every field of the column grid ("Type of id"…), built when a
 /// column's name (or the language) changes rather than for every field of every frame.
 #[derive(Debug, Default)]
-struct FieldNames {
+pub struct FieldNames {
     /// Per row: the column name the names were built for, and one name per [`FIELD_KEYS`].
     rows: Vec<(String, [String; FIELD_KEYS.len()])>,
 }
@@ -764,11 +796,6 @@ impl FieldNames {
             row.0 = name.to_string();
             row.1 = FIELD_KEYS.map(|key| tf("Designer_ColumnField", &[&t(key), &name]));
         }
-    }
-
-    /// The column name row `index` was last synced with.
-    fn name(&self, index: usize) -> &str {
-        self.rows.get(index).map_or("", |r| r.0.as_str())
     }
 
     /// The name of field `key` of row `index` (synced first).
@@ -791,9 +818,6 @@ pub struct TableDesignerDocument {
     started: bool,
     /// The engine's column types, read once: the dialect does not change under a document.
     types: Vec<String>,
-    /// The name a column had when its name box took the keyboard: the rename reaches the
-    /// indexes, keys and foreign keys once the box lets go of it (Enter or focus lost).
-    renaming: Option<(usize, String)>,
     /// The highlighted script, laid out once per script revision, theme and wrap width.
     script_galley: Option<((u64, bool, u32), Arc<egui::Galley>)>,
     /// The column grid's accessible names.
@@ -829,7 +853,6 @@ impl TableDesignerDocument {
             selected_column: None,
             started: false,
             types,
-            renaming: None,
             script_galley: None,
             field_names: FieldNames::default(),
             text_type,
@@ -866,7 +889,6 @@ impl TableDesignerDocument {
             selected_column: Some(0),
             started: true,
             types,
-            renaming: None,
             script_galley: None,
             field_names: FieldNames::default(),
             text_type,
@@ -932,22 +954,23 @@ impl TableDesignerDocument {
         });
     }
 
-    fn columns_ui(
+    /// The column grid. A rename needs no follow-up: the key, the indexes and the foreign keys
+    /// hold row ids, so they show and write the new name at once.
+    pub fn columns_ui(
         design: &mut TableDesign,
         ui: &mut Ui,
         types: &[String],
         ddl: &dyn DdlGenerator,
         selected: &mut Option<usize>,
-        renaming: &mut Option<(usize, String)>,
         names: &mut FieldNames,
     ) -> bool {
         let p = Palette::of(ui.ctx());
         let mut changed = false;
         let mut remove = None;
         let mut moved = None;
-        let mut renames = Vec::new();
         egui::Grid::new("designer_columns")
-            .num_columns(10)
+            // Eight captions and the buttons' cell (Stored sits inside the Computed cell).
+            .num_columns(9)
             .striped(true)
             .spacing([8.0, 4.0])
             .show(ui, |ui| {
@@ -975,16 +998,8 @@ impl TableDesignerDocument {
                     );
                     if r.gained_focus() {
                         *selected = Some(index);
-                        *renaming = Some((index, names.name(index).to_string()));
                     }
                     changed |= r.changed();
-                    if r.lost_focus()
-                        && let Some((at, original)) = renaming.take()
-                        && at == index
-                    {
-                        renames.push((original, column.name.clone()));
-                        changed = true;
-                    }
                     changed |= widgets::editable_combo(
                         ui,
                         ("designer_type", index),
@@ -1089,17 +1104,12 @@ impl TableDesignerDocument {
                     ui.end_row();
                 }
             });
-        for (old, new) in renames {
-            design.rename_column(&old, &new);
-        }
         if let Some((index, up)) = moved {
             design.move_column(index, up);
-            *renaming = None;
             changed = true;
         }
         if let Some(index) = remove {
             design.remove_column(index);
-            *renaming = None;
             changed = true;
         }
         changed
@@ -1248,7 +1258,8 @@ impl TableDesignerDocument {
         ui.label(RichText::new(t("Designer_KeyOrder")).family(theme::semibold_family()));
         widgets::hint(ui, t("Designer_KeyOrderHint"));
         let count = design.key_order.len();
-        for (index, name) in design.key_order.iter().enumerate() {
+        for (index, id) in design.key_order.iter().enumerate() {
+            let name = design.column_name(*id);
             ui.horizontal(|ui| {
                 ui.label(RichText::new(format!("{}.", index + 1)).color(p.muted));
                 ui.label(format!("{}  {name}", icons::KEY));
@@ -1278,7 +1289,10 @@ impl TableDesignerDocument {
 
     fn indexes_ui(design: &mut TableDesign, ui: &mut Ui) -> bool {
         let p = Palette::of(ui.ctx());
-        let names = design.column_names();
+        let choices = design.column_choices();
+        let first = design.first_column();
+        // The rows' current names, for the combo boxes (an index cannot borrow the design).
+        let label = column_labels(design);
         let mut changed = false;
         let mut remove = None;
         if design.indexes.is_empty() {
@@ -1317,9 +1331,9 @@ impl TableDesignerDocument {
                             ("ix_col", index, ci),
                             t("Detail_Column"),
                             column,
-                            &names,
+                            &choices,
                             180.0,
-                            |c| c.clone(),
+                            &label,
                         );
                         changed |= ui.checkbox(descending, t("Designer_Descending")).changed();
                         if ui
@@ -1361,8 +1375,7 @@ impl TableDesignerDocument {
                     .small_button(format!("{}  {}", icons::PLUS, t("Designer_AddIndexColumn")))
                     .clicked()
                 {
-                    row.columns
-                        .push((names.first().cloned().unwrap_or_default(), false));
+                    row.columns.push((first.clone(), false));
                     changed = true;
                 }
             });
@@ -1381,7 +1394,9 @@ impl TableDesignerDocument {
         // An engine with a single kind has no MATCH clause: the combo is disabled with the reason.
         let match_unsupported = (matches.len() <= 1).then_some("Designer_MatchUnsupported");
         let p = Palette::of(ui.ctx());
-        let names = design.column_names();
+        let choices = design.column_choices();
+        let first = design.first_column();
+        let label = column_labels(design);
         let mut changed = false;
         let mut remove = None;
         if design.foreign_keys.is_empty() {
@@ -1489,9 +1504,9 @@ impl TableDesignerDocument {
                             ("fk_col", index, pi),
                             t("Detail_Column"),
                             column,
-                            &names,
+                            &choices,
                             160.0,
-                            |c| c.clone(),
+                            &label,
                         );
                         ui.label("→");
                         changed |= widgets::name_field(
@@ -1523,8 +1538,7 @@ impl TableDesignerDocument {
                     ))
                     .clicked()
                 {
-                    key.pairs
-                        .push((names.first().cloned().unwrap_or_default(), String::new()));
+                    key.pairs.push((first.clone(), String::new()));
                     changed = true;
                 }
             });
@@ -1535,6 +1549,24 @@ impl TableDesignerDocument {
             changed = true;
         }
         changed
+    }
+}
+
+/// The text of a column choice in the index and foreign-key combo boxes, from the rows' names
+/// taken once per frame (the boxes edit rows of the design they would otherwise borrow).
+fn column_labels(design: &TableDesign) -> impl Fn(&ColumnRef) -> String + use<> {
+    let names: Vec<(ColumnId, String)> = design
+        .columns
+        .iter()
+        .map(|c| (c.id, c.name.trim().to_string()))
+        .collect();
+    move |column| match column {
+        ColumnRef::Column(id) => names
+            .iter()
+            .find(|(i, _)| i == id)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_default(),
+        ColumnRef::Other(name) => name.clone(),
     }
 }
 
@@ -1615,7 +1647,6 @@ impl Document for TableDesignerDocument {
             self.node = Some(design.target_node(self.session.dialect().as_ref()));
             self.cannot_read = false;
             self.selected_column = None;
-            self.renaming = None;
             self.start(state);
         }
         if let Some(result) = take_finished(&mut self.loading) {
@@ -1841,7 +1872,6 @@ impl Document for TableDesignerDocument {
                                 &self.types,
                                 dialect.ddl(),
                                 &mut self.selected_column,
-                                &mut self.renaming,
                                 &mut self.field_names,
                             ) {
                                 // The key list follows the key boxes; it only needs rebuilding when they move.
@@ -2051,12 +2081,65 @@ mod tests {
     fn renames_follow_into_indexes_keys_and_foreign_keys() {
         let mut design = TableDesign::new(Some(original()), None);
         design.columns[1].name = "client".into();
-        design.rename_column("customer", "client");
-        assert_eq!(design.indexes[0].columns[0].0, "client");
-        assert_eq!(design.foreign_keys[0].pairs[0].0, "client");
         design.columns[0].name = "key".into();
-        design.rename_column("id", "key");
-        assert_eq!(design.key_order, vec!["key".to_string()]);
+        design.sync_key_order();
+        let definition = design.to_definition();
+        assert_eq!(definition.indexes[0].columns[0].name, "client");
+        assert_eq!(
+            definition.foreign_keys[0].columns,
+            vec!["client".to_string()]
+        );
+        assert_eq!(definition.columns[0].key_ordinal, Some(1));
+        assert_eq!(design.key_order, vec![design.columns[0].id]);
+    }
+
+    /// PRIMARY KEY (a, b), `a` renamed to `x` one keystroke at a time as the grid does it
+    /// (the key order synced after every change): the key stays (x, b).
+    #[test]
+    fn renaming_a_key_column_keeps_the_key_order() {
+        let mut a = ColumnDefinition::new("a", "INTEGER");
+        a.is_primary_key = true;
+        a.key_ordinal = Some(1);
+        a.is_nullable = false;
+        let mut b = ColumnDefinition::new("b", "INTEGER");
+        b.is_primary_key = true;
+        b.key_ordinal = Some(2);
+        b.is_nullable = false;
+        let table = TableDefinition {
+            name: "t".into(),
+            columns: vec![a, b],
+            ..Default::default()
+        };
+        let dialect = dialect();
+        let mut design = TableDesign::new(Some(table), None);
+        for typed in ["", "x"] {
+            design.columns[0].name = typed.into();
+            design.sync_key_order();
+            design.refresh(dialect.as_ref());
+        }
+        let names: Vec<&str> = design
+            .key_order
+            .iter()
+            .map(|id| design.column_name(*id))
+            .collect();
+        assert_eq!(names, ["x", "b"]);
+        let definition = design.to_definition();
+        assert_eq!(definition.columns[0].key_ordinal, Some(1));
+        assert_eq!(definition.columns[1].key_ordinal, Some(2));
+        // A pure rename keeps the key: no drop and re-creation of it in the script.
+        let key: Vec<String> = definition
+            .primary_key_columns()
+            .into_iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(key, ["x", "b"]);
+        // A pure rename keeps the key: the script renames and never rebuilds it as (b, x).
+        assert!(
+            design.script.contains("RENAME COLUMN \"a\" TO \"x\""),
+            "{}",
+            design.script
+        );
+        assert!(!design.script.contains("PRIMARY KEY"), "{}", design.script);
     }
 
     #[test]
@@ -2073,14 +2156,17 @@ mod tests {
         let mut design = TableDesign::new(Some(original()), None);
         design.columns[2].is_primary_key = true;
         design.sync_key_order();
-        assert_eq!(design.key_order, vec!["id".to_string(), "note".to_string()]);
+        assert_eq!(
+            design.key_order,
+            vec![design.columns[0].id, design.columns[2].id]
+        );
         design.move_key(1, true);
         let definition = design.to_definition();
         assert_eq!(definition.columns[2].key_ordinal, Some(1));
         assert_eq!(definition.columns[0].key_ordinal, Some(2));
         design.columns[0].is_primary_key = false;
         design.sync_key_order();
-        assert_eq!(design.key_order, vec!["note".to_string()]);
+        assert_eq!(design.key_order, vec![design.columns[2].id]);
     }
 
     #[test]

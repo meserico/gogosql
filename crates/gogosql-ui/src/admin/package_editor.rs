@@ -1,8 +1,10 @@
 //! The Oracle package editor: the specification and the
-//! body side by side, read from `ALL_SOURCE`, compiled one after the other, with the compiler's
-//! errors from `ALL_ERRORS` listed under them. "Sync" adds to the body a stub for every
+//! body side by side, read from `ALL_SOURCE`, compiled one after the other through the
+//! [`ApplySql`] preview and confirmation every admin change uses, with the compiler's errors
+//! from `ALL_ERRORS` listed under them once the run ends. "Sync" adds to the body a stub for every
 //! procedure or function the specification declares and the body does not implement yet.
 
+use super::apply_sql::ApplySql;
 use crate::i18n::{t, tf};
 use crate::icons;
 use crate::overlays::{Overlay, OverlayResult};
@@ -25,7 +27,10 @@ pub struct PackageEditor {
     spec: String,
     body: String,
     loading: Option<Pending<Source>>,
+    /// The compiler's errors, read once the compile run has ended.
     compiling: Option<Pending<Vec<String>>>,
+    /// Raised by the apply dialog when the compile run ends.
+    compiled: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Compiler errors (or the outcome) of the last compilation.
     log: Vec<String>,
     error: Option<String>,
@@ -33,8 +38,6 @@ pub struct PackageEditor {
     autoload: bool,
     /// How many declared routines the body lacks; recounted only after spec or body changed.
     missing: Option<usize>,
-    /// The user confirmed compiling on a Production connection.
-    acknowledged: bool,
 }
 
 impl PackageEditor {
@@ -59,11 +62,11 @@ impl PackageEditor {
             body,
             loading: None,
             compiling: None,
+            compiled: None,
             log: Vec::new(),
             error: None,
             autoload: false,
             missing: None,
-            acknowledged: false,
         }
     }
 
@@ -121,63 +124,61 @@ impl PackageEditor {
         );
     }
 
-    fn compile(&mut self, state: &AppState) {
-        let session = self.session.clone();
-        let admin = session.provider().admin();
-        let errors_sql = admin.package_errors_query(self.schema.as_deref(), self.name.trim());
-        let parts: Vec<String> = [self.spec.clone(), self.body.clone()]
+    /// Sends the specification and the body to the apply dialog, which shows them, asks on
+    /// Production, refuses on a read-only connection and runs them in order (PL/SQL whole, a
+    /// failed specification stops the body). The compiler's errors are read when it ends.
+    fn compile(&mut self, state: &mut AppState) {
+        let parts: Vec<String> = [&self.spec, &self.body]
             .into_iter()
             .map(|p| p.trim().trim_end_matches('/').trim().to_string())
             .filter(|p| !p.is_empty())
             .collect();
-        let descriptor = BackgroundTaskDescriptor::new("Admin_Running")
-            .category(BackgroundTaskCategory::Ddl)
-            .owner(session.id().to_string());
-        let body_skipped = t("Package_BodySkipped");
-        let errors_header = t("Package_CompileErrors");
+        if parts.is_empty() {
+            return;
+        }
+        let shown = parts.join("\n/\n");
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.compiled = Some(flag.clone());
         self.log.clear();
+        state.send(
+            ApplySql::new(self.session.clone(), t("Package_Compile"), String::new())
+                .statements(shown, parts)
+                .on_finish(flag)
+                .boxed(),
+        );
+    }
+
+    /// Reads the compiler's errors for the package after a compile run.
+    fn read_errors(&mut self, state: &AppState) {
+        let session = self.session.clone();
+        let admin = session.provider().admin();
+        let Some(sql) = admin.package_errors_query(self.schema.as_deref(), self.name.trim()) else {
+            return;
+        };
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(session.id().to_string());
+        let errors_header = t("Package_CompileErrors");
+        let clean = t("Package_Compiled");
         self.compiling = Some(state.spawn(descriptor, move |_, cancel| {
-            let mut log = Vec::new();
-            session.with_connection_cancellable(cancel, |c| {
-                for (index, part) in parts.iter().enumerate() {
-                    if cancel.is_cancelled() {
-                        return Err(gogosql_abstractions::GgsError::Cancelled);
-                    }
-                    // PL/SQL is sent whole: the trailing semicolon belongs to the unit.
-                    match c.execute(part, &[]) {
-                        Ok(_) => log.push(format!("✓ {}", part.lines().next().unwrap_or(""))),
-                        Err(e) => {
-                            log.push(format!("✗ {}", crate::results::file_io::error_text(&e)));
-                            // The body depends on the specification: compiling it after a
-                            // failure only adds a confusing dependent error.
-                            if index + 1 < parts.len() {
-                                log.push(format!("✗ {body_skipped}"));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if let Some(sql) = &errors_sql {
-                    let (_, rows) = c.query(sql, &[])?;
-                    if !rows.is_empty() {
-                        log.push(errors_header.to_string());
-                    }
-                    for row in rows {
-                        let cells: Vec<String> = row
-                            .iter()
-                            .map(|v| v.to_invariant_string().unwrap_or_default())
-                            .collect();
-                        log.push(format!(
-                            "✗ {} {}:{} {}",
-                            cells.first().cloned().unwrap_or_default(),
-                            cells.get(1).cloned().unwrap_or_default(),
-                            cells.get(2).cloned().unwrap_or_default(),
-                            cells.get(3).cloned().unwrap_or_default().trim()
-                        ));
-                    }
-                }
-                Ok(())
-            })?;
+            let (_, rows) = session.with_connection_cancellable(cancel, |c| c.query(&sql, &[]))?;
+            if rows.is_empty() {
+                return Ok(vec![format!("✓ {clean}")]);
+            }
+            let mut log = vec![errors_header.to_string()];
+            for row in rows {
+                let cells: Vec<String> = row
+                    .iter()
+                    .map(|v| v.to_invariant_string().unwrap_or_default())
+                    .collect();
+                log.push(format!(
+                    "✗ {} {}:{} {}",
+                    cells.first().cloned().unwrap_or_default(),
+                    cells.get(1).cloned().unwrap_or_default(),
+                    cells.get(2).cloned().unwrap_or_default(),
+                    cells.get(3).cloned().unwrap_or_default().trim()
+                ));
+            }
             Ok(log)
         }));
     }
@@ -207,6 +208,14 @@ impl Overlay for PackageEditor {
             Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
+        if self
+            .compiled
+            .as_ref()
+            .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            self.compiled = None;
+            self.read_errors(state);
+        }
         match take_finished(&mut self.compiling) {
             Some(Ok(log)) => self.log = log,
             Some(Err(e)) => {
@@ -214,7 +223,7 @@ impl Overlay for PackageEditor {
             }
             None => {}
         }
-        if self.loading.is_some() || self.compiling.is_some() {
+        if self.loading.is_some() || self.compiling.is_some() || self.compiled.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(120));
         }
@@ -291,12 +300,6 @@ impl Overlay for PackageEditor {
         if edited {
             self.missing = None;
         }
-        // Compiling replaces the package: on Production it asks first, as every change does.
-        let production = self.session.descriptor().environment
-            == gogosql_abstractions::ConnectionEnvironment::Production;
-        if production {
-            ui.checkbox(&mut self.acknowledged, t("Admin_ProductionAck"));
-        }
         if !self.log.is_empty() {
             egui::ScrollArea::vertical()
                 .id_salt("package_log")
@@ -316,21 +319,13 @@ impl Overlay for PackageEditor {
             egui::vec2(ui.available_width(), crate::overlays::FOOTER_HEIGHT),
             egui::Layout::right_to_left(egui::Align::Center),
             |ui| {
-                let read_only = self.session.descriptor().is_read_only;
-                let can =
-                    self.compiling.is_none() && !read_only && (!production || self.acknowledged);
+                // The apply dialog owns the Production and read-only rules.
+                let can = self.compiling.is_none() && self.compiled.is_none();
                 let compile = ui.add(
                     AccentButton::new(t("Package_Compile"))
                         .icon(icons::PLAY)
                         .enabled(can),
                 );
-                let compile = if read_only {
-                    compile.on_disabled_hover_text(t("Admin_ReadOnlyBlocked"))
-                } else if production && !self.acknowledged {
-                    compile.on_disabled_hover_text(t("Admin_ProductionAck"))
-                } else {
-                    compile
-                };
                 if compile.clicked() {
                     self.compile(state);
                 }

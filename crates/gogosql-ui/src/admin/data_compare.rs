@@ -121,7 +121,9 @@ fn compare_rows_with(
             .collect::<GgsResult<_>>()?
     };
     if key.is_empty() {
-        return Err(GgsError::other(t("Compare_NeedsKey")));
+        return Err(GgsError::detailed(
+            gogosql_abstractions::ErrorDetail::new("Compare_NeedsKey").code("GGS-ADM-0105"),
+        ));
     }
     let ignored: Vec<usize> = options
         .ignored
@@ -134,6 +136,9 @@ fn compare_rows_with(
     let source_cols: Vec<String> = names.iter().map(|n| sd.quote_identifier(n)).collect();
     let target_cols: Vec<String> = names.iter().map(|n| td.quote_identifier(n)).collect();
     let source_from = sd.qualified_name(def.schema_name.as_deref(), &def.name);
+    // The target as typed, split on its dots and each part quoted once, as the import does.
+    let target_table =
+        &crate::overlays::import_wizard::qualify_target(|p| td.quote_identifier(p), target_table);
     let target_rows = sorted_side(target, &target_cols, target_table, &key, limits, cancel)?;
     let source_rows = sorted_side(source, &source_cols, &source_from, &key, limits, cancel)?;
 
@@ -348,21 +353,58 @@ impl Outcome {
     }
 
     /// The sync script for the kinds chosen, read back from the spool; refused when it is
-    /// larger than the editor (and the apply dialog, which shows it) can hold.
+    /// larger than an editor can hold ([`Outcome::spooled`] streams any size).
     pub fn script(&self, insert: bool, update: bool, delete: bool) -> GgsResult<String> {
-        let size: u64 = self.parts(insert, update, delete).map(|p| p.bytes).sum();
+        let size = self.size(insert, update, delete);
         let limit = crate::script_files::MAX_SCRIPT_BYTES;
         if size > limit {
-            return Err(GgsError::other(tf(
-                "Compare_ScriptTooLarge",
-                &[&size.div_ceil(1024 * 1024), &(limit / (1024 * 1024))],
-            )));
+            return Err(GgsError::detailed(
+                gogosql_abstractions::ErrorDetail::new("Compare_ScriptTooLarge")
+                    .code("GGS-ADM-0106")
+                    .arg(size.div_ceil(1024 * 1024))
+                    .arg(limit / (1024 * 1024)),
+            ));
         }
         let mut text = String::with_capacity(size as usize);
         for p in self.parts(insert, update, delete) {
             p.read_into(&mut text)?;
         }
         Ok(text)
+    }
+
+    fn size(&self, insert: bool, update: bool, delete: bool) -> u64 {
+        self.parts(insert, update, delete).map(|p| p.bytes).sum()
+    }
+
+    /// The script to apply: whole text when an editor could hold it, otherwise copied to a
+    /// temporary file the apply dialog streams from, so no size is refused.
+    pub(crate) fn for_apply(
+        &self,
+        insert: bool,
+        update: bool,
+        delete: bool,
+    ) -> GgsResult<ForApply> {
+        let size = self.size(insert, update, delete);
+        if size <= crate::script_files::MAX_SCRIPT_BYTES {
+            return self.script(insert, update, delete).map(ForApply::Whole);
+        }
+        let mut file = tempfile::NamedTempFile::new()?;
+        for p in self.parts(insert, update, delete) {
+            p.copy_into(file.as_file_mut())?;
+        }
+        std::io::Write::flush(file.as_file_mut())?;
+        let mut preview = String::new();
+        for p in self.parts(insert, update, delete) {
+            p.read_into_limited(&mut preview, super::script_stream::PREVIEW_BYTES)?;
+            if preview.len() >= super::script_stream::PREVIEW_BYTES {
+                break;
+            }
+        }
+        Ok(ForApply::Spooled {
+            path: Arc::new(file.into_temp_path()),
+            size,
+            preview,
+        })
     }
 
     /// The first statements of the script for the kinds chosen, from the in-memory preview: a
@@ -394,8 +436,18 @@ pub struct DataCompare {
     loading: Option<Pending<Outcome>>,
     outcome: Option<Arc<Outcome>>,
     /// The script being read back from the spool for a button, off the UI thread.
-    reading: Option<(ScriptUse, Arc<Session>, Pending<String>)>,
+    reading: Option<(ScriptUse, Arc<Session>, Pending<ForApply>)>,
     error: Option<String>,
+}
+
+/// A sync script ready for the apply dialog.
+pub(crate) enum ForApply {
+    Whole(String),
+    Spooled {
+        path: Arc<tempfile::TempPath>,
+        size: u64,
+        preview: String,
+    },
 }
 
 /// What a script read back from the spool is for.
@@ -471,13 +523,29 @@ impl Overlay for DataCompare {
             && let Some((purpose, target, _)) = self.reading.take()
         {
             match done {
-                Ok(sql) => state.send(match purpose {
-                    ScriptUse::Apply => ApplySql::new(target, t("Admin_CompareData"), sql)
-                        .destructive()
-                        .boxed(),
-                    ScriptUse::OpenInEditor => {
+                Ok(script) => state.send(match (purpose, script) {
+                    (ScriptUse::OpenInEditor, ForApply::Whole(sql)) => {
                         open_query(&target, t("Admin_CompareData").to_string(), sql, false)
                     }
+                    (_, ForApply::Whole(sql)) => ApplySql::new(target, t("Admin_CompareData"), sql)
+                        .destructive()
+                        .boxed(),
+                    (
+                        _,
+                        ForApply::Spooled {
+                            path,
+                            size,
+                            preview,
+                        },
+                    ) => ApplySql::streamed(
+                        target,
+                        t("Admin_CompareData"),
+                        super::script_stream::ScriptSource::Spool(path),
+                        size,
+                        preview,
+                    )
+                    .destructive()
+                    .boxed(),
                 }),
                 Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
             }
@@ -495,7 +563,7 @@ impl Overlay for DataCompare {
             RichText::new(format!(
                 "{}: {} / {}",
                 t("Compare_Source"),
-                self.source.descriptor().display_name,
+                crate::workspace::connection_name(self.source.descriptor()),
                 self.node.name
             ))
             .color(p.muted),
@@ -515,7 +583,7 @@ impl Overlay for DataCompare {
                         if ui
                             .selectable_label(
                                 Some(s.id()) == self.target,
-                                &s.descriptor().display_name,
+                                crate::workspace::connection_name(s.descriptor()),
                             )
                             .clicked()
                         {
@@ -632,7 +700,10 @@ impl Overlay for DataCompare {
                 .category(BackgroundTaskCategory::Query)
                 .owner(self.source.id().to_string());
             self.error = None;
-            let pending = state.spawn(descriptor, move |_, _| outcome.script(ins, upd, del));
+            let pending = state.spawn(descriptor, move |_, _| match purpose {
+                ScriptUse::Apply => outcome.for_apply(ins, upd, del),
+                ScriptUse::OpenInEditor => outcome.script(ins, upd, del).map(ForApply::Whole),
+            });
             self.reading = Some((purpose, target, pending));
         }
         if busy {
@@ -744,7 +815,7 @@ mod tests {
         let script = o.script(true, true, true).unwrap();
         assert!(script.contains("WHERE \"k\" IS NULL"), "{script}");
         assert!(
-            script.contains("DELETE FROM t WHERE \"k\" = 'y'"),
+            script.contains("DELETE FROM \"t\" WHERE \"k\" = 'y'"),
             "{script}"
         );
         assert!(script.contains("VALUES (2, 'two')"), "{script}");
@@ -806,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn a_script_larger_than_the_editor_is_refused() {
+    fn a_script_larger_than_the_editor_is_refused_but_applied_from_a_file() {
         let mut o = Outcome::new().unwrap();
         let big = "x".repeat(1024 * 1024);
         for _ in 0..=(crate::script_files::MAX_SCRIPT_BYTES / (1024 * 1024)) {
@@ -816,8 +887,27 @@ mod tests {
         }
         o.finish().unwrap();
         assert!(o.script(false, true, true).unwrap().is_empty());
-        let e = o.script(true, false, false).unwrap_err().to_string();
+        let e = o.script(true, false, false).unwrap_err();
+        let gogosql_abstractions::GgsError::Detailed(detail) = &e else {
+            panic!("a coded error: {e}");
+        };
+        assert_eq!(detail.code.as_deref(), Some("GGS-ADM-0106"));
         let limit = (crate::script_files::MAX_SCRIPT_BYTES / (1024 * 1024)).to_string();
-        assert!(e.contains(&limit), "{e}");
+        assert!(detail.message_arguments.contains(&limit), "{detail:?}");
+        // Apply streams it from a temporary file instead of refusing it.
+        let Ok(ForApply::Spooled {
+            path,
+            size,
+            preview,
+        }) = o.for_apply(true, false, false)
+        else {
+            panic!("a large script is spooled for Apply");
+        };
+        assert_eq!(std::fs::metadata(&**path).unwrap().len(), size);
+        assert!(preview.starts_with("INSERT INTO t VALUES ('x"));
+        assert!(preview.len() <= super::super::script_stream::PREVIEW_BYTES);
+        let kept = path.to_path_buf();
+        drop(path);
+        assert!(!kept.exists(), "the spool goes with its last holder");
     }
 }

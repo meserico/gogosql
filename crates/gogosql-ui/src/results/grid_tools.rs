@@ -2403,10 +2403,11 @@ impl ResultGrid {
             return;
         }
         let key = reference.key.clone();
-        let chosen = prefs::snapshot()
-            .description_columns
-            .get(&key.referenced_table.to_lowercase())
-            .cloned();
+        let chosen = prefs::read(|p| {
+            p.description_columns
+                .get(&key.referenced_table.to_lowercase())
+                .cloned()
+        });
         if ask {
             // Cycle through the referenced table's text columns on each request.
             self.tools.message = Some(t("Grid_DescriptionCycling").to_string());
@@ -2790,7 +2791,7 @@ impl ResultGrid {
             return;
         };
         let key = table.key();
-        let Some(columns) = prefs::snapshot().virtual_keys.get(&key).cloned() else {
+        let Some(columns) = prefs::read(|p| p.virtual_keys.get(&key).cloned()) else {
             return;
         };
         let keys: Vec<usize> = columns

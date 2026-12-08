@@ -618,7 +618,10 @@ impl Document for ActivityMonitorDocument {
                                 });
                             }
                             if row.response().clicked() {
-                                self.selected = values.get(id_col).cloned();
+                                // A row with no session to end (a lock nobody blocks: the id
+                                // cell is empty) selects nothing, so Kill stays disabled.
+                                self.selected =
+                                    values.get(id_col).filter(|v| !v.trim().is_empty()).cloned();
                             }
                         });
                     });

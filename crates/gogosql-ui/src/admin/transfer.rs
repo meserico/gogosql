@@ -39,6 +39,9 @@ pub struct TransferData {
     nodes: Vec<MetadataNode>,
     target: Option<uuid::Uuid>,
     target_schema: String,
+    /// The trimmed schema the mapping was last read for: leaving the box reloads only when
+    /// the schema really changed, so edits to names and types are kept.
+    loaded_schema: String,
     options: CopyOptions,
     loading: Option<Pending<Vec<TableMap>>>,
     maps: Vec<TableMap>,
@@ -161,6 +164,7 @@ impl TransferData {
             nodes,
             target: None,
             target_schema: String::new(),
+            loaded_schema: String::new(),
             options: CopyOptions::default(),
             loading: None,
             maps: Vec::new(),
@@ -189,7 +193,8 @@ impl TransferData {
     fn load(&mut self, state: &AppState, target: Arc<Session>) {
         let source = self.source.clone();
         let nodes = self.nodes.clone();
-        let schema = Some(self.target_schema.trim().to_string()).filter(|s| !s.is_empty());
+        self.loaded_schema = self.target_schema.trim().to_string();
+        let schema = Some(self.loaded_schema.clone()).filter(|s| !s.is_empty());
         let se = Engine::of(&source.provider().id());
         let te = Engine::of(&target.provider().id());
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
@@ -281,11 +286,11 @@ impl Overlay for TransferData {
                 self.maps = maps;
                 self.selected = 0;
             }
-            Some(Err(e)) => self.error = Some(e.to_string()),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
         if let Some(done) = take_finished(&mut self.running) {
-            self.done = Some(done.map_err(|e| e.to_string()));
+            self.done = Some(done.map_err(|e| crate::results::file_io::error_text(&e)));
             if let Some(id) = self.target {
                 state.send(crate::commands::AppCommand::InvalidateExplorer { session_id: id });
             }
@@ -324,7 +329,10 @@ impl Overlay for TransferData {
         ui.label(
             RichText::new(tf(
                 "Transfer_From",
-                &[&self.source.descriptor().display_name, &self.nodes.len()],
+                &[
+                    &crate::workspace::connection_name(self.source.descriptor()),
+                    &self.nodes.len(),
+                ],
             ))
             .color(p.muted),
         );
@@ -350,7 +358,7 @@ impl Overlay for TransferData {
                                     !ro,
                                     egui::Button::selectable(
                                         Some(s.id()) == self.target,
-                                        &s.descriptor().display_name,
+                                        crate::workspace::connection_name(s.descriptor()),
                                     ),
                                 );
                                 if r.clicked() {
@@ -369,7 +377,7 @@ impl Overlay for TransferData {
                         egui::TextEdit::singleline(&mut self.target_schema).desired_width(200.0),
                     )
                     .labelled_by(label.id);
-                changed |= r.lost_focus();
+                changed |= r.lost_focus() && self.target_schema.trim() != self.loaded_schema;
                 ui.end_row();
                 ui.label(t("Transfer_Mode"));
                 ui.horizontal(|ui| {

@@ -151,6 +151,11 @@ pub const KEYWORDS: &[&str] = &[
 ];
 
 impl Dialect for PostgreSqlDialect {
+    /// Quoted names are exact, unquoted ones folded to lower case.
+    fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
+        gogosql_sql::identifiers::IdentifierRules::FOLD_LOWER
+    }
+
     /// A forward-only cursor inside a transaction: rows are produced as they are fetched (a
     /// holdable cursor would copy the whole result when the transaction commits).
     fn open_cursor_sql(&self, name: &str, query: &str) -> Option<String> {

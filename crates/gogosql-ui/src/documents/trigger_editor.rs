@@ -11,7 +11,7 @@
 use super::{Document, DocumentId};
 use crate::admin::apply_sql::ApplySql;
 use crate::commands::AppCommand;
-use crate::editor::code_editor::{CodeEditor, EditorEnv};
+use crate::editor::code_editor::{CodeEditor, EditorEnv, Revision};
 use crate::editor::highlight::Keywords;
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -58,6 +58,17 @@ pub struct TriggerEditorDocument {
     drop: Option<String>,
     /// The text being saved, and the flag the apply dialog raises once it ran clean.
     saving: Option<(String, Arc<AtomicBool>)>,
+    /// What the text means, worked out once per state of the buffer rather than every frame:
+    /// cleared whenever the saved text, the DROP or the trigger's name change.
+    derived: Option<(Revision, Derived)>,
+}
+
+/// What the editor's text means for Save.
+struct Derived {
+    /// The text differs from the one saved.
+    changed: bool,
+    /// The engine's replace statements for the text.
+    replace: Option<TriggerReplace>,
 }
 
 impl TriggerEditorDocument {
@@ -74,6 +85,7 @@ impl TriggerEditorDocument {
             original: String::new(),
             drop: None,
             saving: None,
+            derived: None,
         }
     }
 
@@ -96,19 +108,48 @@ impl TriggerEditorDocument {
         )
     }
 
+    /// Works out [`Derived`] again when the buffer changed since the last time.
+    fn refresh_derived(&mut self) {
+        let revision = self.editor.revision();
+        if self.derived.as_ref().is_some_and(|(r, _)| *r == revision) {
+            return;
+        }
+        let derived = Derived {
+            changed: self.editor.text() != self.original,
+            replace: self.replacement(),
+        };
+        self.derived = Some((revision, derived));
+    }
+
+    /// [`Derived`] for the buffer as it is now: the cached one, or worked out on the spot when
+    /// the text changed since (outside a frame, where nothing refreshed it).
+    fn with_derived<R>(&self, f: impl FnOnce(&Derived) -> R) -> R {
+        match &self.derived {
+            Some((revision, d)) if *revision == self.editor.revision() => f(d),
+            _ => f(&Derived {
+                changed: self.editor.text() != self.original,
+                replace: self.replacement(),
+            }),
+        }
+    }
+
     fn has_changes(&self) -> bool {
-        self.loaded && self.editor.text() != self.original
+        self.loaded
+            && match &self.derived {
+                Some((revision, d)) if *revision == self.editor.revision() => d.changed,
+                _ => self.editor.text() != self.original,
+            }
     }
 
     fn can_save(&self) -> bool {
-        self.has_changes() && self.saving.is_none() && self.replacement().is_some()
+        self.has_changes() && self.saving.is_none() && self.with_derived(|d| d.replace.is_some())
     }
 
     fn request_save(&mut self, state: &mut AppState) {
         if !self.can_save() {
             return;
         }
-        let Some(replace) = self.replacement() else {
+        let Some(replace) = self.with_derived(|d| d.replace.clone()) else {
             return;
         };
         let engine = self.session.provider().admin().engine();
@@ -139,6 +180,7 @@ impl TriggerEditorDocument {
         if flag.load(Ordering::Acquire) {
             self.original = text.clone();
             self.saving = None;
+            self.derived = None;
             state.notify(
                 Notification::new("Trigger_SavedTitle", NotificationSeverity::Success)
                     .message("Trigger_Saved", &[&self.node.name])
@@ -149,10 +191,11 @@ impl TriggerEditorDocument {
             });
             // A body that names another trigger renamed it: the tab, the reload and the next
             // DROP follow the new one.
+            let rules = self.session.dialect().identifier_rules();
             if let Some((schema, name)) =
-                gogosql_sql::routine_header::try_read_trigger_name(&self.original)
+                gogosql_sql::routine_header::try_read_stored_trigger_name(rules, &self.original)
             {
-                super::object_editor::follow_rename(&mut self.node, schema, name);
+                super::object_editor::follow_rename(&mut self.node, rules, schema, name);
             }
             // The DROP of the trigger as it now is (a rename changes it).
             self.loaded = false;
@@ -247,6 +290,7 @@ impl Document for TriggerEditorDocument {
                         self.original = text;
                     }
                     self.drop = drop;
+                    self.derived = None;
                 }
                 Err(error) => {
                     if !error.is_cancelled() {
@@ -266,7 +310,8 @@ impl Document for TriggerEditorDocument {
         }
 
         let engine = self.session.provider().admin().engine();
-        let replace = self.replacement();
+        self.refresh_derived();
+        let atomic = self.with_derived(|d| d.replace.as_ref().is_some_and(|r| r.atomic));
         let supported = !matches!(engine, Engine::DuckDb | Engine::Generic);
         let mut save = false;
         let mut format = false;
@@ -315,8 +360,7 @@ impl Document for TriggerEditorDocument {
             .inner_margin(Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 if supported {
-                    let atomic = replace.as_ref().is_some_and(|r| r.atomic)
-                        || matches!(engine, Engine::PostgreSql | Engine::Sqlite);
+                    let atomic = atomic || matches!(engine, Engine::PostgreSql | Engine::Sqlite);
                     widgets::hint(ui, t(strategy_key(engine, atomic)));
                 } else {
                     ui.label(RichText::new(t("Trigger_NotSupported")).color(p.danger));

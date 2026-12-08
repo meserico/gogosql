@@ -38,6 +38,8 @@ pub enum EditorOp {
     InsertText(String),
     /// Writes the editor's text to this saved-query file, replacing it (the user confirmed).
     OverwriteSavedQuery(PathBuf),
+    /// Deletes this saved-query file (the user confirmed).
+    DeleteSavedQuery(PathBuf),
 }
 
 pub enum StudioCommand {
@@ -267,6 +269,8 @@ pub fn dispatch(
 /// Sends the studio commands whose background preparation (a file read) has finished; called
 /// once per frame by the shell.
 pub fn poll_pending(state: &mut AppState) {
+    // The workbench preferences are read off the interface thread, once, from the first frame.
+    prefs::start_loading(state.paths.user_data_dir());
     if state.pending_studio.is_empty() {
         return;
     }

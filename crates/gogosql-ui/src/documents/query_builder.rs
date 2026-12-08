@@ -312,6 +312,9 @@ impl QueryDesign {
     pub fn remove_table(&mut self, alias: &str) {
         self.joins.retain(|j| !j.touches(alias));
         self.outputs.retain(|o| o.alias != alias);
+        // A HAVING over one of the box's columns goes too (COUNT(*), on no column, stays).
+        self.having
+            .retain(|h| h.column.is_empty() || h.alias != alias);
         self.tables.retain(|t| t.alias != alias);
     }
 
@@ -955,11 +958,14 @@ impl QueryBuilderDocument {
             egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(text)
-                            .code_editor()
-                            .desired_rows(12)
-                            .desired_width(f32::INFINITY),
+                    widgets::name_field(
+                        ui.add(
+                            egui::TextEdit::multiline(text)
+                                .code_editor()
+                                .desired_rows(12)
+                                .desired_width(f32::INFINITY),
+                        ),
+                        t("Query_LoadSql"),
                     );
                 });
             ui.add_space(6.0);
@@ -1143,14 +1149,16 @@ impl QueryBuilderDocument {
                     removed = Some(index);
                 }
             });
-            changed |= ui
-                .add(
+            changed |= widgets::name_field(
+                ui.add(
                     egui::TextEdit::multiline(&mut part.sql)
                         .code_editor()
                         .desired_rows(3)
                         .desired_width(f32::INFINITY),
-                )
-                .changed();
+                ),
+                t("Query_Unions"),
+            )
+            .changed();
         }
         if let Some(index) = removed {
             self.design.unions.remove(index);
@@ -1436,6 +1444,9 @@ impl QueryBuilderDocument {
                     p.muted
                 },
             );
+            close_response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, t("Query_RemoveTable"))
+            });
             if close_response
                 .on_hover_text(t("Query_RemoveTable"))
                 .clicked()
@@ -1490,6 +1501,15 @@ impl QueryBuilderDocument {
                 }
                 let selected =
                     selected_columns.contains(&(table.alias.as_str(), column.name.as_str()));
+                // A screen reader hears each column row as the check box it is drawn as.
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::Role::CheckBox,
+                        true,
+                        selected,
+                        format!("{}.{}", table.alias, column.name),
+                    )
+                });
                 let check = Rect::from_center_size(
                     row.left_center() + vec2(12.0 * zoom, 0.0),
                     Vec2::splat(11.0 * zoom),
@@ -1989,11 +2009,14 @@ impl Document for QueryBuilderDocument {
                         // Read-only, borrowed rather than copied each frame; egui keeps the laid-out
                         // text while it does not change.
                         let mut sql: &str = &self.sql;
-                        ui.add(
-                            egui::TextEdit::multiline(&mut sql)
-                                .code_editor()
-                                .desired_width(f32::INFINITY)
-                                .interactive(true),
+                        widgets::name_field(
+                            ui.add(
+                                egui::TextEdit::multiline(&mut sql)
+                                    .code_editor()
+                                    .desired_width(f32::INFINITY)
+                                    .interactive(true),
+                            ),
+                            t("Query_Sql"),
                         );
                     });
                 ui.add_space(6.0);
@@ -2183,8 +2206,21 @@ mod tests {
         let mut design = two_tables();
         design.add_join(("t1", "id"), ("t2", "customer_id"));
         design.toggle_column("t2", "id");
+        design.having.push(HavingRow {
+            aggregate: AggregateFunction::Sum,
+            alias: "t2".into(),
+            column: "id".into(),
+            operator: FilterOperator::GreaterThan,
+            value: "1".into(),
+            value_kind: QueryValueKind::Number,
+            is_or: false,
+        });
         design.remove_table("t2");
         assert!(design.joins.is_empty() && design.outputs.is_empty());
+        assert!(
+            design.having.is_empty(),
+            "a HAVING over a removed box goes too"
+        );
     }
 
     #[test]

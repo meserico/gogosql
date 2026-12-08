@@ -13,7 +13,7 @@ from tables you drop on a canvas, and can read an existing SELECT back for visua
 - **How:** each table is a box with its columns and keys; each foreign key is a line between two
   boxes. Boxes are laid out automatically and can be dragged; the canvas pans and zooms (Zoom in,
   Zoom out, Fit). Read again reloads the tables.
-- **Notes:** at most 150 tables are drawn; the diagram says how many were left out. A dark-theme
+- **Notes:** tables and foreign-key references are matched by the engine's own name rule, so two tables differing only in case (PostgreSQL, Oracle, MySQL) stay two boxes; at most 150 tables are drawn; the diagram says how many were left out. A dark-theme
   view is in [22-er-diagram-dark](../screenshots/22-er-diagram-dark.png).
 
 ## Keyboard and screen readers
@@ -83,7 +83,10 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - Save as PNG…, Save as SVG…, Export PDF….
   - Text formats, saved to a file or copied (Copy as …): Mermaid, PlantUML, Graphviz DOT and
     draw.io (the draw.io file keeps the boxes where you placed them). Names holding quotes,
-    braces or line breaks are escaped in every format, so the file always opens.
+    braces or line breaks are escaped in every format, so the file always opens. Each table's
+    identifier in Mermaid, PlantUML and DOT is made from its position and its name, and its
+    label shows `schema.name`, so tables whose names differ only in punctuation, non-Latin
+    letters or schema stay distinct.
   - Print… chooses printer, paper, orientation, copies, and either Fit to one page or a scale
     with tiling over several pages.
 - **Notes:** when no print spooler is found, or when the default printer is used and the
@@ -117,6 +120,7 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   - Joins: Inner, Left, Right, Full, Cross, Exists (semi-join) and Not exists (anti-join).
   - Columns grid: show, alias, aggregate (Count, Count distinct, Sum, Average, Minimum, Maximum),
     condition and value, Or conditions, sort and sort order.
+  - Removing a table also removes its columns, joins and the Having conditions on its columns.
   - Having conditions (on "*" only Count is offered; any other aggregate needs a column, and the
     writer refuses one on "*" rather than turning it into COUNT(*)), Distinct rows only, Limit rows (written in the engine's own syntax: `LIMIT`,
     `TOP`, `FETCH FIRST`, or on Oracle before 12c the whole query wrapped in `WHERE ROWNUM <= n`).

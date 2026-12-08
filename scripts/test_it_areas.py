@@ -181,5 +181,40 @@ class DataCompareRules(unittest.TestCase):
                          "schema_compare")
 
 
+class EveryServerFileIsMapped(unittest.TestCase):
+    """Every source file of a crate that talks to a server selects some live test, or is listed in
+    `it_areas.SERVER_NEUTRAL`; a new file cannot silently fall out of `--changed`."""
+
+    SERVER_CRATES = ["gogosql-data", "gogosql-sql", "gogosql-providers", "gogosql-tunnel",
+                     "gogosql-transfer", "vendor/mysql", "vendor/tiberius"]
+
+    def test_every_source_file_is_mapped_or_listed_as_neutral(self):
+        neutral = set(it_areas.SERVER_NEUTRAL)
+        unmapped = []
+        for crate in self.SERVER_CRATES:
+            src = ROOT / "crates" / crate / "src"
+            self.assertTrue(src.is_dir(), src)
+            for path in sorted(src.rglob("*.rs")):
+                rel = path.relative_to(ROOT).as_posix()
+                if rel not in neutral and not select(rel):
+                    unmapped.append(rel)
+        self.assertEqual(unmapped, [], "map these in it_areas.RULES or list them in SERVER_NEUTRAL")
+
+    def test_neutral_files_exist_and_select_nothing(self):
+        for rel in it_areas.SERVER_NEUTRAL:
+            self.assertTrue((ROOT / rel).is_file(), rel)
+            self.assertEqual(select(rel), {}, rel)
+
+    def test_vendored_drivers_select_their_engines(self):
+        self.assertEqual(set(select("crates/vendor/mysql/src/io/mod.rs")), {"mysql", "mariadb"})
+        self.assertEqual(set(select("crates/vendor/tiberius/src/lib.rs")), {"mssql"})
+        self.assertEqual(select("crates/vendor/egui_dock/src/lib.rs"), {})
+
+    def test_mcp_callee_reader_and_registry_are_mapped(self):
+        self.assertIn("mcp", select("crates/gogosql-sql/src/callee.rs")["postgres"])
+        self.assertEqual(select("crates/gogosql-providers/src/lib.rs")["mysql"],
+                         set(it_areas.EVERY_AREA))
+
+
 if __name__ == "__main__":
     unittest.main()

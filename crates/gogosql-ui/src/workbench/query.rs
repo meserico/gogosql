@@ -31,7 +31,7 @@ pub fn run(
     let descriptor = BackgroundTaskDescriptor::new(title_key)
         .category(BackgroundTaskCategory::Query)
         .owner(session.id().to_string())
-        .args(&[&session.descriptor().display_name]);
+        .args(&[&crate::workspace::connection_name(session.descriptor())]);
     state.spawn(descriptor, move |ctx, cancel| {
         let mut out = Vec::new();
         session.execute(&request, ctx, cancel, &mut |r| out.push(r))?;
@@ -57,7 +57,7 @@ pub fn first_result_set(results: Vec<StatementResult>) -> Result<Option<ResultSe
     }
 }
 
-/// The text of a background failure.
+/// The text of a background failure: localized, with its `GGS-` code.
 pub fn failure_text(error: &GgsError) -> String {
-    error.to_string()
+    crate::results::file_io::error_text(error)
 }

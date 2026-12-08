@@ -260,9 +260,10 @@ impl DocumentSnapshot {
                 node.as_ref().map(|n| n.name.clone()).unwrap_or_default()
             }
             Self::QueryBuilder { .. } => crate::i18n::t("Menu_File_NewVisualQuery").to_string(),
-            Self::ErDiagram { schema, .. } => {
-                format!("ER {}", schema.clone().unwrap_or_default())
-            }
+            Self::ErDiagram { schema, .. } => crate::i18n::tf(
+                "Snapshot_ErDiagram",
+                &[&schema.as_deref().unwrap_or_default()],
+            ),
             Self::ActivityMonitor { .. } => {
                 crate::i18n::t("Menu_Database_ActivityMonitor").to_string()
             }

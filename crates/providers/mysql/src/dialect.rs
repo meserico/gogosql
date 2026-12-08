@@ -204,6 +204,12 @@ pub const KEYWORDS: &[&str] = &[
 ];
 
 impl Dialect for MySqlDialect {
+    /// View, table and trigger names are case-sensitive on the usual (Linux) server: matched
+    /// exactly, so a case-only rename is written as one rather than lost.
+    fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
+        gogosql_sql::identifiers::IdentifierRules::EXACT
+    }
+
     fn provider_id(&self) -> ProviderId {
         ProviderId::new(PROVIDER_KEY)
     }

@@ -80,7 +80,11 @@ fn export_details(state: &AppState, entry: &ExportHistoryEntry) -> String {
         ExportContent::StructureAndData => t("Wizard_Export_ContentStructureAndData").to_string(),
         ExportContent::Data => format_name(state, entry.format_id.as_deref()),
     };
-    let mut parts = vec![entry.connection_name.clone(), what, when(entry.exported_at)];
+    let mut parts = vec![
+        crate::workspace::stored_connection_name(&entry.connection_name, &entry.connection_id),
+        what,
+        when(entry.exported_at),
+    ];
     if entry.content != ExportContent::Structure {
         parts.push(tf("ExportHistory_Rows", &[&entry.row_count]));
     }
@@ -89,7 +93,7 @@ fn export_details(state: &AppState, entry: &ExportHistoryEntry) -> String {
 
 fn import_details(state: &AppState, entry: &ImportHistoryEntry) -> String {
     [
-        entry.connection_name.clone(),
+        crate::workspace::stored_connection_name(&entry.connection_name, &entry.connection_id),
         format_name(state, Some(&entry.format_id)),
         entry.target_table.clone(),
         when(entry.imported_at),
@@ -570,6 +574,36 @@ impl Overlay for TransferHistory {
             OverlayResult::Keep
         }
     }
+}
+
+/// Remembers a finished export or import in its history, on a background task: the store
+/// writes a file, never on the UI thread. A failure is reported from there; the transfer
+/// itself went well.
+pub fn remember(state: &AppState, entry: Remembered) {
+    let exports = state.stores.exports();
+    let imports = state.stores.imports();
+    let reporter = state.reporter.clone();
+    let task = BackgroundTaskDescriptor::new("ExportHistory_Title")
+        .category(BackgroundTaskCategory::General)
+        .not_cancellable();
+    state
+        .spawn(task, move |_, _| {
+            let (written, key) = match entry {
+                Remembered::Export(e) => (exports.add(e), "ExportHistory_SaveFailed"),
+                Remembered::Import(e) => (imports.add(e), "ImportHistory_SaveFailed"),
+            };
+            if let Err(error) = &written {
+                reporter.report(error, key, gogosql_abstractions::CorrelationId::new());
+            }
+            Ok(())
+        })
+        .detach();
+}
+
+/// An entry for [`remember`].
+pub enum Remembered {
+    Export(ExportHistoryEntry),
+    Import(ImportHistoryEntry),
 }
 
 #[cfg(test)]

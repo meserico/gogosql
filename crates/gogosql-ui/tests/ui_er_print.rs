@@ -28,6 +28,7 @@ fn tables() -> Vec<ErTable> {
                 ..Default::default()
             },
             position: egui::pos2((i % 4) as f32 * 600.0, (i / 4) as f32 * 500.0),
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
         })
         .collect()
 }

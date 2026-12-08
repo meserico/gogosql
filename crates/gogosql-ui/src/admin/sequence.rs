@@ -204,10 +204,11 @@ impl SequenceEditor {
                 .map(|r| r.iter().map(|v| v.to_invariant_string()).collect())
                 .unwrap_or_default();
             if row.is_empty() {
-                return Err(gogosql_abstractions::GgsError::other(tf(
-                    "Sequence_NotFound",
-                    &[&node.name],
-                )));
+                return Err(gogosql_abstractions::GgsError::detailed(
+                    gogosql_abstractions::ErrorDetail::new("Sequence_NotFound")
+                        .code("GGS-ADM-0107")
+                        .arg(&node.name),
+                ));
             }
             Ok(read_sequence_row(&node.name, &row))
         }));
@@ -219,7 +220,7 @@ impl SequenceEditor {
         };
         match take_finished(&mut existing.loading) {
             Some(Ok((spec, last))) => self.loaded(spec, last),
-            Some(Err(error)) => existing.error = Some(error.to_string()),
+            Some(Err(error)) => existing.error = Some(crate::results::file_io::error_text(&error)),
             None => {}
         }
     }

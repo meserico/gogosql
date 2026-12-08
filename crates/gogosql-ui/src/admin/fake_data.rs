@@ -145,16 +145,65 @@ fn integer_max(type_name: &str) -> i64 {
     }
 }
 
+/// A token that differs from run to run: text keys and unique text columns carry it with the
+/// row number, so they repeat neither within one run nor across runs.
+fn run_token(rng: &mut Rng) -> String {
+    let mut n = rng.next();
+    let mut token = String::with_capacity(6);
+    for _ in 0..6 {
+        token.push(char::from_digit((n % 36) as u32, 36).unwrap_or('0'));
+        n /= 36;
+    }
+    token
+}
+
+/// `text` made unique with `token` and `row`, within `limit` characters: an e-mail address
+/// keeps its domain, anything else ends with the mark.
+fn unique_text(text: &str, token: &str, row: usize, limit: usize) -> String {
+    let mark = format!("{token}{row:x}");
+    let (local, domain) = text.split_once('@').map_or((text, ""), |(l, d)| (l, d));
+    let tail = if domain.is_empty() {
+        String::new()
+    } else {
+        format!("@{domain}")
+    };
+    let room = limit.saturating_sub(mark.chars().count() + tail.chars().count() + 1);
+    let head: String = local.chars().take(room).collect();
+    let joined = if head.is_empty() {
+        format!("{mark}{tail}")
+    } else {
+        format!("{head}.{mark}{tail}")
+    };
+    // A column too narrow for the mark keeps its last characters, where the row number is.
+    let n = joined.chars().count();
+    joined
+        .chars()
+        .skip(n.saturating_sub(limit.max(1)))
+        .collect()
+}
+
 /// A value for `column` in row `row`; an integer key counts on from `key_base` (the largest key
-/// the table already holds), so generated rows never collide with existing ones.
-fn value_for(column: &ColumnDefinition, row: usize, key_base: i64, rng: &mut Rng) -> Value {
+/// the table already holds), so generated rows never collide with existing ones. A text value
+/// with `unique` set carries that run token (see [`unique_text`]).
+fn value_for(
+    column: &ColumnDefinition,
+    row: usize,
+    key_base: i64,
+    unique: Option<&str>,
+    rng: &mut Rng,
+) -> Value {
     let name = column.name.to_lowercase();
     let family = family_of(&column.type_name);
     let limit = match family {
         TypeFamily::Text(Some(n)) => n as usize,
         _ => 200,
     };
-    let fit = |s: String| -> Value { Value::Text(s.chars().take(limit.max(1)).collect()) };
+    let fit = |s: String| -> Value {
+        Value::Text(match unique {
+            Some(token) => unique_text(&s, token, row, limit),
+            None => s.chars().take(limit.max(1)).collect(),
+        })
+    };
     match family {
         TypeFamily::Text(_) | TypeFamily::Json => {
             if family == TypeFamily::Json {
@@ -405,6 +454,23 @@ fn generate(
             })
         })
         .collect();
+    let token = run_token(&mut rng);
+    // Text keys and text columns of a unique index or constraint must not repeat.
+    let unique: Vec<Option<&str>> = cols
+        .iter()
+        .map(|c| {
+            let listed = def
+                .indexes
+                .iter()
+                .filter(|i| i.is_unique)
+                .any(|i| i.columns.iter().any(|ic| ic.name == c.name))
+                || def.constraints.iter().any(|k| {
+                    k.kind == gogosql_abstractions::TableConstraintKind::Unique
+                        && k.columns.contains(&c.name)
+                });
+            (c.is_primary_key || listed).then_some(token.as_str())
+        })
+        .collect();
     let mut picked = vec![0usize; parents.len()];
     let head = format!("INSERT INTO {table} ({list}) VALUES (");
     let mut script = String::with_capacity(count * (head.len() + 16 * cols.len() + 4));
@@ -415,7 +481,13 @@ fn generate(
             }
         }
         script.push_str(&head);
-        for (n, ((c, source), base)) in cols.iter().zip(&sources).zip(&bases).enumerate() {
+        for (n, (((c, source), base), unique)) in cols
+            .iter()
+            .zip(&sources)
+            .zip(&bases)
+            .zip(&unique)
+            .enumerate()
+        {
             if n > 0 {
                 script.push_str(", ");
             }
@@ -423,10 +495,12 @@ fn generate(
                 Some((k, i)) => {
                     script.push_str(&d.format_literal(&parents[*k].tuples[picked[*k]][*i]))
                 }
-                None if c.is_nullable && !c.is_primary_key && rng.below(20) == 0 => {
+                None if c.is_nullable && unique.is_none() && rng.below(20) == 0 => {
                     script.push_str("NULL")
                 }
-                None => script.push_str(&d.format_literal(&value_for(c, row, *base, &mut rng))),
+                None => {
+                    script.push_str(&d.format_literal(&value_for(c, row, *base, *unique, &mut rng)))
+                }
             }
         }
         script.push_str(");\n");
@@ -609,7 +683,7 @@ mod tests {
             let column = ColumnDefinition::new("status", type_name);
             let max = integer_max(type_name);
             for row in 0..2000 {
-                let Value::Int(v) = value_for(&column, row, 0, &mut rng) else {
+                let Value::Int(v) = value_for(&column, row, 0, None, &mut rng) else {
                     panic!("{type_name} gives an integer");
                 };
                 assert!((0..=max).contains(&v), "{type_name}: {v}");
@@ -634,5 +708,35 @@ mod tests {
         assert!(keys[6].contains("VALUES (127)"), "{}", keys[6]);
         // One more row would not fit in a TINYINT.
         assert!(generate(dialect.as_ref(), &def, 8, &[], &[("id".into(), 120)]).is_err());
+    }
+
+    #[test]
+    fn text_keys_and_unique_columns_never_repeat() {
+        let dialect = gogosql_providers::all()[0].dialect();
+        let mut code = ColumnDefinition::new("code", "varchar(8)");
+        code.is_primary_key = true;
+        let email = ColumnDefinition::new("email", "varchar(60)");
+        let def = TableDefinition {
+            name: "t".into(),
+            columns: vec![code, email],
+            constraints: vec![gogosql_abstractions::TableConstraintDefinition {
+                kind: gogosql_abstractions::TableConstraintKind::Unique,
+                columns: vec!["email".into()],
+                ..Default::default()
+            }],
+            ..TableDefinition::default()
+        };
+        let a = generate(dialect.as_ref(), &def, 300, &[], &[]).unwrap();
+        let b = generate(dialect.as_ref(), &def, 300, &[], &[]).unwrap();
+        let mut seen = std::collections::HashSet::new();
+        for line in a.lines().chain(b.lines()) {
+            let values = line.split("VALUES (").nth(1).unwrap();
+            let mut parts = values.split(", ");
+            assert!(seen.insert(parts.next().unwrap().to_string()), "{line}");
+            let mail = parts.next().unwrap();
+            assert!(mail.contains("@example.com"), "{mail}");
+            assert!(seen.insert(mail.to_string()), "{line}");
+        }
+        assert!(unique_text("abcdefgh", "zzzzzz", 3, 4).chars().count() <= 4);
     }
 }

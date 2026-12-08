@@ -84,7 +84,7 @@ impl Canvas {
     }
 }
 
-/// Lays boxes out on a grid, row by row (236 apart, 4 a row).
+/// Lays boxes out on a grid, row by row: `columns` a row, `step` apart.
 pub fn grid_position(index: usize, columns: usize, step: Vec2) -> Pos2 {
     pos2(
         24.0 + (index % columns) as f32 * step.x,
@@ -156,6 +156,9 @@ pub fn collect_tables_counted(
 ) -> GgsResult<(Vec<MetadataNode>, usize)> {
     struct Walk<'a> {
         session: &'a Session,
+        /// Only this schema's tables are wanted: other schemas are not listed at all.
+        schema: Option<&'a str>,
+        rules: gogosql_sql::identifiers::IdentifierRules,
         found: Vec<MetadataNode>,
         skipped: usize,
         first_error: Option<gogosql_abstractions::GgsError>,
@@ -166,6 +169,10 @@ pub fn collect_tables_counted(
                 MetadataNodeKind::Table
                 | MetadataNodeKind::View
                 | MetadataNodeKind::MaterializedView => self.found.push(node.clone()),
+                MetadataNodeKind::Schema
+                    if self
+                        .schema
+                        .is_some_and(|wanted| !self.rules.same(&node.name, wanted)) => {}
                 MetadataNodeKind::Folder
                 | MetadataNodeKind::Database
                 | MetadataNodeKind::Schema
@@ -188,8 +195,13 @@ pub fn collect_tables_counted(
             }
         }
     }
+    // Schema names match as the engine matches them ("Sales" and "sales" are two schemas
+    // where quoted names are exact).
+    let rules = session.dialect().identifier_rules();
     let mut walk = Walk {
         session,
+        schema,
+        rules,
         found: Vec::new(),
         skipped: 0,
         first_error: None,
@@ -207,7 +219,7 @@ pub fn collect_tables_counted(
         found.retain(|n| {
             n.schema_name
                 .as_deref()
-                .is_some_and(|s| s.eq_ignore_ascii_case(schema))
+                .is_some_and(|s| rules.same(s, schema))
         });
     }
     found.sort_by_key(|n| n.name.to_lowercase());

@@ -77,7 +77,7 @@ impl<T: Send + 'static> Overlay for LoadThen<T> {
                 }
                 return OverlayResult::Close;
             }
-            Some(Err(e)) => self.error = Some(e.to_string()),
+            Some(Err(e)) => self.error = Some(crate::results::file_io::error_text(&e)),
             None => {}
         }
         if let Some(e) = &self.error {

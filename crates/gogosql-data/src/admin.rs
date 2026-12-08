@@ -74,11 +74,13 @@ impl ColumnGrant {
     }
 
     /// Reads the column grants of `table` through the engine's catalogue query; empty where
-    /// the engine has no column privileges. Runs on the caller's (background) thread.
+    /// the engine has no column privileges. Runs on the caller's (background) thread; `cancel`
+    /// stops the wait for the connection and the query.
     pub fn read(
         session: &crate::Session,
         schema: Option<&str>,
         table: &str,
+        cancel: &gogosql_abstractions::CancellationToken,
     ) -> gogosql_abstractions::GgsResult<Vec<Self>> {
         let Some(sql) = session
             .provider()
@@ -87,7 +89,7 @@ impl ColumnGrant {
         else {
             return Ok(Vec::new());
         };
-        let (_, data) = session.with_connection(|c| c.query(&sql, &[]))?;
+        let (_, data) = session.with_connection_cancellable(cancel, |c| c.query(&sql, &[]))?;
         Ok(Self::group(data.into_iter().filter_map(|row| {
             let mut cells = row.into_iter().map(|v| v.to_invariant_string());
             Some((cells.next()??, cells.next()??, cells.next()??))
@@ -118,6 +120,21 @@ impl Engine {
             "sqlite" => Self::Sqlite,
             "duckdb" => Self::DuckDb,
             _ => Self::Generic,
+        }
+    }
+
+    /// The engine's identifier matching, the same its dialect reports
+    /// ([`Dialect::identifier_rules`]; a test of the providers crate keeps the two equal), for
+    /// the strategies here that have no dialect at hand.
+    pub fn identifier_rules(self) -> gogosql_sql::identifiers::IdentifierRules {
+        use gogosql_sql::identifiers::IdentifierRules;
+        match self {
+            Self::PostgreSql => IdentifierRules::FOLD_LOWER,
+            Self::Oracle => IdentifierRules::FOLD_UPPER,
+            Self::MySql => IdentifierRules::EXACT,
+            Self::SqlServer | Self::Sqlite | Self::DuckDb | Self::Generic => {
+                IdentifierRules::CASE_INSENSITIVE
+            }
         }
     }
 }
@@ -779,8 +796,9 @@ pub trait ObjectAdmin: Send + Sync {
         if definition.is_empty() {
             return None;
         }
-        let renamed =
-            trigger_name(definition).is_some_and(|name| !name.eq_ignore_ascii_case(current_name));
+        let rules = self.engine().identifier_rules();
+        let renamed = gogosql_sql::routine_header::try_read_stored_trigger_name(rules, definition)
+            .is_some_and(|(_, name)| !rules.same(&name, current_name));
         let in_place = |prefix: &str| {
             let mut statements = vec![with_create_prefix(definition, prefix)];
             if renamed && let Some(drop) = drop {
@@ -940,23 +958,6 @@ pub struct TriggerReplace {
     /// Complete statements, each run on its own (trigger bodies hold semicolons).
     pub statements: Vec<String>,
     pub atomic: bool,
-}
-
-/// The name a CREATE TRIGGER gives its trigger, unquoted and without its schema.
-pub fn trigger_name(definition: &str) -> Option<String> {
-    let mut words = definition.split_whitespace();
-    words.by_ref().find(|w| w.eq_ignore_ascii_case("TRIGGER"))?;
-    let mut word = words.next()?;
-    // SQLite: CREATE TRIGGER IF NOT EXISTS name.
-    if word.eq_ignore_ascii_case("IF") {
-        words.next();
-        words.next();
-        word = words.next()?;
-    }
-    let word = word.split('(').next().unwrap_or(word);
-    let last = word.rsplit('.').next().unwrap_or(word);
-    let name = last.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']'));
-    (!name.is_empty()).then(|| name.to_string())
 }
 
 /// The first word after TRIGGER in `text` (`"OWNER"."NAME"`, `owner.name`, `name`) as an Oracle
@@ -3257,19 +3258,23 @@ mod tests {
     }
 
     #[test]
-    fn trigger_names_are_read_from_the_definition() {
-        assert_eq!(
-            trigger_name("CREATE TRIGGER \"app\".\"trg_a\" BEFORE INSERT ON t").as_deref(),
-            Some("trg_a")
-        );
-        assert_eq!(
-            trigger_name("create trigger if not exists trg_b after insert on t").as_deref(),
-            Some("trg_b")
-        );
-        assert_eq!(
-            trigger_name("CREATE OR ALTER TRIGGER [dbo].[trg_c] ON t").as_deref(),
-            Some("trg_c")
-        );
+    fn a_case_only_trigger_rename_follows_the_engine_rule() {
+        let drop = "DROP TRIGGER \"HR\".\"TRG\"";
+        let ora = EngineAdmin(Engine::Oracle);
+        // Oracle: a quoted name differing only in case is another trigger, the old one goes.
+        let quoted = "CREATE OR REPLACE TRIGGER \"trg\" BEFORE INSERT ON t BEGIN NULL; END;";
+        let r = ora.trigger_replace(quoted, "TRG", Some(drop)).unwrap();
+        assert_eq!(r.statements.last().map(String::as_str), Some(drop));
+        // An unquoted one folds to the same name: an edit, nothing dropped after.
+        let unquoted = "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t BEGIN NULL; END;";
+        let r = ora.trigger_replace(unquoted, "TRG", Some(drop)).unwrap();
+        assert_ne!(r.statements.last().map(String::as_str), Some(drop));
+        // SQL Server matches names whatever their case: altered in place.
+        let mss = "CREATE OR ALTER TRIGGER [TRG] ON t AFTER INSERT AS SELECT 1";
+        let r = EngineAdmin(Engine::SqlServer)
+            .trigger_replace(mss, "trg", Some("DROP TRIGGER dbo.trg"))
+            .unwrap();
+        assert_eq!(r.statements.len(), 1);
     }
 
     #[test]

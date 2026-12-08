@@ -30,6 +30,7 @@ use gogosql_abstractions::{
     StatementResult,
 };
 use gogosql_data::Session;
+use gogosql_sql::identifiers::IdentifierRules;
 use gogosql_sql::view_statement::{self, ViewStatementParts};
 use std::sync::Arc;
 use std::time::Duration;
@@ -150,10 +151,16 @@ fn editor_env<'a>(
     }
 }
 
-/// Points `node` at the object a saved body renamed it to (when the name differs), so the tab,
-/// its reload and its next DROP follow the object rather than describing one that is gone.
-pub(crate) fn follow_rename(node: &mut MetadataNode, schema: Option<String>, new_name: String) {
-    if new_name.eq_ignore_ascii_case(&node.name) {
+/// Points `node` at the object a saved body renamed it to (when the name differs under the
+/// engine's `rules`, the same rule that made the save a rename), so the tab, its reload and its
+/// next DROP follow the object rather than describing one that is gone.
+pub(crate) fn follow_rename(
+    node: &mut MetadataNode,
+    rules: IdentifierRules,
+    schema: Option<String>,
+    new_name: String,
+) {
+    if rules.same(&new_name, &node.name) {
         return;
     }
     node.id = match node.parent_id.as_deref().filter(|p| !p.is_empty()) {
@@ -204,7 +211,7 @@ pub fn view_save_script(
     let Some(parts) = parts else {
         return text.trim().to_string();
     };
-    let renaming = name != original_name;
+    let renaming = !dialect.identifier_rules().same(name, original_name);
     let statement = view_statement::write(
         &ViewStatementParts {
             select: text.to_string(),
@@ -262,7 +269,11 @@ impl ViewEditorDocument {
         match view_statement::try_parse(&definition) {
             Some(parts) => {
                 self.editor.set_text(parts.select.clone());
-                self.name = view_statement::unquote(&parts.name);
+                self.name = self
+                    .session
+                    .dialect()
+                    .identifier_rules()
+                    .stored(&parts.name);
                 self.parts = Some(parts);
             }
             None => self.editor.set_text(definition),
@@ -278,19 +289,38 @@ impl ViewEditorDocument {
         self.parts.is_some()
     }
 
+    /// Whether the name typed names another view, under the engine's identifier rule (the one
+    /// [`view_save_script`] and [`follow_rename`] use): a case-only change is a rename where
+    /// quoted names are exact, and nothing where names match whatever their case.
     fn is_renaming(&self) -> bool {
-        self.can_rename() && !self.name.trim().is_empty() && self.name.trim() != self.original_name
+        self.can_rename()
+            && !self.name.trim().is_empty()
+            && !self
+                .session
+                .dialect()
+                .identifier_rules()
+                .same(&self.name, &self.original_name)
     }
 
     fn has_changes(&self) -> bool {
         self.loaded && (self.editor.text() != self.original || self.is_renaming())
     }
 
+    /// What is wrong with the name typed. The name the view already has is never refused (a
+    /// view created as "a.b" stays saveable): only a name the user typed is checked.
+    fn name_error(&self) -> Option<&'static str> {
+        if self.name.trim() == self.original_name.trim() && !self.name.trim().is_empty() {
+            None
+        } else {
+            view_name_error(&self.name)
+        }
+    }
+
     fn can_save(&self) -> bool {
         self.has_changes()
             && !self.save.is_running()
             && !self.editor.text().trim().is_empty()
-            && view_name_error(&self.name).is_none()
+            && self.name_error().is_none()
     }
 
     fn request_save(&mut self, state: &mut AppState) {
@@ -361,7 +391,8 @@ impl ViewEditorDocument {
         self.original_name = name.clone();
         if renaming {
             // The tab follows the view to its new name rather than describing one that is gone.
-            follow_rename(&mut self.node, None, name.clone());
+            let rules = self.session.dialect().identifier_rules();
+            follow_rename(&mut self.node, rules, None, name.clone());
         }
         let key = if renaming {
             "View_Renamed"
@@ -468,7 +499,7 @@ impl Document for ViewEditorDocument {
             if let Some(schema) = &self.node.schema_name {
                 ui.label(RichText::new(format!("{schema}.")).color(p.muted));
             }
-            let name_error = view_name_error(&self.name);
+            let name_error = self.name_error();
             let can_rename = self.can_rename();
             let tip = if can_rename {
                 t("View_NameTip")
@@ -737,8 +768,11 @@ impl RoutineEditorDocument {
                 .dismiss_after(Duration::from_secs(4)),
         );
         // A body saved under another name renamed the routine: this tab follows it.
-        if let Some((schema, new_name)) = gogosql_sql::routine_header::try_read_name(&body) {
-            follow_rename(&mut self.node, schema, new_name);
+        let rules = self.session.dialect().identifier_rules();
+        if let Some((schema, new_name)) =
+            gogosql_sql::routine_header::try_read_stored_name(rules, &body)
+        {
+            follow_rename(&mut self.node, rules, schema, new_name);
         }
         // The signature may have changed with the body.
         let session = self.session.clone();
@@ -1148,14 +1182,93 @@ mod tests {
             gogosql_abstractions::MetadataNodeKind::Trigger,
         );
         let body = "CREATE TRIGGER t_new AFTER INSERT ON x BEGIN SELECT 1; END";
+        let sqlite = IdentifierRules::CASE_INSENSITIVE;
         let (schema, name) =
-            gogosql_sql::routine_header::try_read_trigger_name(body).expect("named");
-        follow_rename(&mut node, schema, name);
+            gogosql_sql::routine_header::try_read_stored_trigger_name(sqlite, body).expect("named");
+        follow_rename(&mut node, sqlite, schema, name);
         assert_eq!(node.name, "t_new");
         assert_eq!(node.id, "main/triggers/t_new");
-        // The same name, in another case, is not a rename.
-        follow_rename(&mut node, None, "T_NEW".into());
+        // Where names match whatever their case (SQLite), another case is the same trigger.
+        follow_rename(&mut node, sqlite, None, "T_NEW".into());
         assert_eq!(node.name, "t_new");
+        // Where quoted names are exact (PostgreSQL), it is another one: the tab follows it, as
+        // the save that renamed it decided with the same rule.
+        follow_rename(&mut node, IdentifierRules::FOLD_LOWER, None, "T_NEW".into());
+        assert_eq!(node.name, "T_NEW");
+        assert_eq!(node.id, "main/triggers/T_NEW");
+    }
+
+    fn view_editor(provider: &str, name: &str) -> ViewEditorDocument {
+        let registry = gogosql_providers::registry();
+        let id = gogosql_abstractions::ProviderId::new(provider);
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "v".into(),
+            provider_id: id.clone(),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let session = Arc::new(Session::new(
+            registry.get_required(&id).expect("provider"),
+            descriptor,
+        ));
+        let node = MetadataNode::new(name, name, gogosql_abstractions::MetadataNodeKind::View);
+        ViewEditorDocument::new(1, session, node)
+    }
+
+    #[test]
+    fn a_view_named_with_a_dot_stays_saveable() {
+        let mut editor = view_editor("postgresql", "a.b");
+        editor.load("CREATE VIEW \"a.b\" AS SELECT 1".into());
+        assert_eq!(editor.name, "a.b");
+        editor.editor.set_text("SELECT 2".into());
+        assert!(editor.can_save(), "the name it already has is not refused");
+        // Typing a dotted name is still refused.
+        editor.name = "c.d".into();
+        assert!(!editor.can_save());
+    }
+
+    #[test]
+    fn a_case_only_view_rename_follows_the_engine_rule() {
+        let mut pg = view_editor("postgresql", "orders");
+        pg.load("CREATE VIEW orders AS SELECT 1".into());
+        pg.name = "Orders".into();
+        assert!(pg.is_renaming(), "quoted names are exact on PostgreSQL");
+        let mut sqlite = view_editor("sqlite", "orders");
+        sqlite.load("CREATE VIEW orders AS SELECT 1".into());
+        sqlite.name = "Orders".into();
+        assert!(
+            !sqlite.is_renaming(),
+            "SQLite matches names whatever their case"
+        );
+    }
+
+    #[test]
+    fn a_case_only_view_rename_is_one_rule_for_the_script_and_the_tab() {
+        let parts = view_statement::try_parse("CREATE VIEW orders AS SELECT 1").expect("parsed");
+        let pg = gogosql_providers::all()[1].dialect();
+        let script = view_save_script(
+            pg.as_ref(),
+            Some(&parts),
+            None,
+            "orders",
+            "Orders",
+            "SELECT 1",
+        );
+        assert!(script.contains("DROP VIEW \"orders\""), "{script}");
+        let sqlite = gogosql_providers::all()[0].dialect();
+        let script = view_save_script(
+            sqlite.as_ref(),
+            Some(&parts),
+            None,
+            "orders",
+            "Orders",
+            "SELECT 1",
+        );
+        // Where names match whatever their case (SQLite), it is the replace: nothing is dropped
+        // after the view is written (a rename would end with the DROP of the old name).
+        assert!(script.trim_end().ends_with("SELECT 1;"), "{script}");
     }
 
     #[test]

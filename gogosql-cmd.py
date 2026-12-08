@@ -8,6 +8,7 @@ Setup installer on Windows. Pushing a version tag (bump --push) has GitHub Actio
 and publish the release.
 """
 import argparse
+import datetime
 import getpass
 import hashlib
 import os
@@ -25,10 +26,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import it_areas  # noqa: E402  (scripts/it_areas.py: the engines the integration tests know)
+from term import style  # noqa: E402  (scripts/term.py: colour only on a terminal)
 
 CARGO_TOML = ROOT / "Cargo.toml"
 CARGO_LOCK = ROOT / "Cargo.lock"
 ISS = ROOT / "installer" / "windows" / "gogosql.iss"
+METAINFO = ROOT / "installer" / "linux" / "com.meserico.gogosql.metainfo.xml"
 MAC_DIR = ROOT / "installer" / "macos"
 LINUX_DIR = ROOT / "installer" / "linux"
 SCREENSHOTS_SCRIPT = ROOT / "scripts" / "screenshots.py"
@@ -50,13 +53,13 @@ class Console:
     automatic = False
 
     def step(self, message):
-        print(f"\n\033[1;34m==>\033[0m {message}", flush=True)
+        print(f"\n{style('==>', '1;34', sys.stdout)} {message}", flush=True)
 
     def info(self, message):
         print(f"    {message}", flush=True)
 
     def fail(self, message):
-        print(f"\n\033[1;31mError:\033[0m {message}", file=sys.stderr)
+        print(f"\n{style('Error:', '1;31', sys.stderr)} {message}", file=sys.stderr)
         sys.exit(1)
 
     def ask(self, prompt, default=None):
@@ -112,7 +115,8 @@ class Shell:
 
 
 class ProjectVersion:
-    """The workspace version in Cargo.toml, mirrored in Cargo.lock and the Inno Setup default."""
+    """The workspace version in Cargo.toml, mirrored in Cargo.lock, the Inno Setup default and the
+    AppStream release list of the Linux metainfo."""
     WORKSPACE = re.compile(r'(\[workspace\.package\][^\[]*?\nversion\s*=\s*")([^"]+)(")', re.S)
     ISS_DEFAULT = re.compile(r'(#define Version\s+")([^"]+)(")')
 
@@ -149,11 +153,25 @@ class ProjectVersion:
         # The installer script derives its numeric version resource from this itself.
         ISS.write_text(self.ISS_DEFAULT.sub(rf"\g<1>{version}\g<3>", ISS.read_text(encoding="utf-8"), count=1),
                        encoding="utf-8")
+        METAINFO.write_text(self.with_release(METAINFO.read_text(encoding="utf-8"), version,
+                                              datetime.date.today().isoformat()),
+                            encoding="utf-8", newline="\n")
         # Refreshes the workspace crates' versions in Cargo.lock without touching dependencies.
         self.shell.run(["cargo", "update", "--workspace", "--offline"], capture=True)
 
+    @staticmethod
+    def with_release(metainfo, version, date):
+        """The AppStream metainfo with `version` first in <releases> (newest first, as software
+        centres read it); unchanged when that version is already listed."""
+        if f'<release version="{version}"' in metainfo:
+            return metainfo
+        entry = f'<release version="{version}" date="{date}" />'
+        if "<releases>" not in metainfo:
+            return metainfo.replace("</component>", f"  <releases>\n    {entry}\n  </releases>\n</component>", 1)
+        return re.sub(r"(<releases>\n)", rf"\g<1>    {entry}\n", metainfo, count=1)
+
     def files(self):
-        return [CARGO_TOML, CARGO_LOCK, ISS]
+        return [CARGO_TOML, CARGO_LOCK, ISS, METAINFO]
 
 
 def download(url, destination, sha256, console):

@@ -79,7 +79,9 @@ confirm; transfers and comparisons run in the background with a live log.
   export's connection is saved but not open, Repeat opens it the usual way (asking for the
   password of an **Ask every time** connection, without opening an editor) and the wizard
   follows once it is open; the list itself is read in the background, and **Remove from the history**
-  and **Clear the history** rewrite the history file in the background too.
+  and **Clear the history** rewrite the history file in the background too, as does the entry
+  each finished export and import adds. With privacy mode on, the connection names in the
+  history are masked.
 
 ## Import data
 
@@ -104,7 +106,11 @@ confirm; transfers and comparisons run in the background with a live log.
     shown), so a value that first appears further down still decides the type. Timestamps with
     an offset propose the engine's zoned type (`timestamptz`, `datetimeoffset`,
     `TIMESTAMP WITH TIME ZONE`).
-  - Column mapping from file columns to table columns.
+  - Column mapping from file columns to table columns; only the rows in view are laid out, so
+    a file with hundreds of columns maps as quickly as a small one. Going Back from the Summary
+    and changing the mapping or the table name writes the CREATE TABLE again; going Back and
+    Next without a change keeps the edited one, and an edited CREATE that starts with a comment
+    is still the one run.
   - Existing rows: add the rows, or replace every row in the table (asks first; stronger warning
     on production).
   - Update if exists (upsert): choose key columns; rows whose key exists are updated.
@@ -153,7 +159,8 @@ Copies tables from one connection to another, of the same engine or a different 
   drag tables from the explorer (one, or a multi-selection) onto another connection, in the
   Connections panel or on its row or schema in the explorer.
 - **How:**
-  - Choose the target connection and schema.
+  - Choose the target connection and schema. Leaving the schema box reads the mapping again
+    only when the schema really changed, so edits to names and types are kept.
   - Mapping of tables and columns, with names and types translated for the target engine (all
     editable); the DDL to run on the target is shown.
   - Target table: Create, Append, Empty first, or Drop and create (which also works when the
@@ -241,19 +248,23 @@ Copies tables from one connection to another, of the same engine or a different 
 ## Compare data
 
 - **Where:** context menu on a table > Compare data….
-- **How:** choose the target connection and table; rows are matched by primary key. The result
+- **How:** choose the target connection and table; rows are matched by primary key. The target
+  table is taken as typed and split on its dots (`schema.table`, quoted parts kept whole), each
+  part quoted for the target engine, so names with spaces or mixed case work. The result
   counts rows to insert, update and delete; tick Insert, Update, Delete to build the sync script,
   then Apply to target or Open in editor.
-- **Notes:** the table needs a primary key. Both tables are read ordered by the key and
+- **Notes:** the table needs a primary key (`GGS-ADM-0105` otherwise). Both tables are read ordered by the key and
   compared as a streaming sorted merge, so memory stays bounded whatever their size: the rows
   pass through a sort on temporary files with one order of its own (NULL first, then numbers by
   value, then text by its bytes), which settles the engines' differences in NULL placement and
   collation, and a key the engine cannot order by is read unordered and sorted there. A NULL key
   value is its own value (not an empty text) and is found with `IS NULL` in the UPDATE and
   DELETE statements; a number read as text on one side matches the same number on the other.
-  The sync script is written to a temporary file as it is produced; Apply to target and Open in
-  editor read it back, and a script larger than 32 MB is refused with "The sync script is … MB;
-  scripts larger than 32 MB cannot be opened or applied from here". The MCP `data_compare` tool
+  The sync script is written to a temporary file as it is produced. Apply to target takes a
+  script of any size: one larger than 32 MB is copied to a temporary file the apply dialog runs
+  a window at a time (shown as a read-only preview). Open in editor refuses a script larger than
+  32 MB with "The sync script is … MB; scripts larger than 32 MB cannot be opened in an editor"
+  (`GGS-ADM-0106`). Closing the dialog cancels a comparison still running. The MCP `data_compare` tool
   returns the counts and the first statements of the script. Two result grids can also be
   compared from the results area (key columns, ignored columns, numeric tolerance, only
   differences).
@@ -290,7 +301,10 @@ Collects objects from several connections and deploys them together.
 - **Where:** context menu on a schema or database > Compare, transfer and document > Generate
   HTML documentation.
 - **How:** writes one self-contained HTML page listing every table with its columns, keys,
-  indexes and foreign keys (linked to the tables they reference), and opens it in the browser.
+  indexes and foreign keys (linked to the tables they reference, matched on schema and name), and
+  opens it in the browser. Tables are titled `schema.name`, and each has its own anchor even
+  when two names differ only in characters a link cannot hold. A schema without tables is
+  refused ("No tables", `GGS-ADM-0104`).
   The headers are in the interface language; the page is written in the background.
 
 ## Sample data generator
@@ -305,6 +319,9 @@ Collects objects from several connections and deploys them together.
   SMALLINT included, counts on from the largest key the table already holds and is never NULL;
   when the type cannot hold that many more keys the generator refuses ("The key column … cannot
   hold that many more rows", `GGS-ADM-0103`). A key the database fills (identity, or a default
-  such as a sequence) is left out, so the rows insert next to existing ones. The INSERTs are previewed, then run (more than 1 MB of them as a large
+  such as a sequence) is left out, so the rows insert next to existing ones. A text primary key
+  and a text column of a unique index or UNIQUE constraint carry a mark made of a token
+  drawn for the run and the row number (an e-mail address keeps its domain), cut to the
+  column's size, so they repeat neither within a run nor across runs. The INSERTs are previewed, then run (more than 1 MB of them as a large
   script, see Run SQL file).
 - **Notes:** not available on read-only connections.

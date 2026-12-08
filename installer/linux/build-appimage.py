@@ -45,9 +45,11 @@ BUNDLED_LIBRARIES = {
 }
 
 # The launcher inside the AppImage: it runs on the user's Linux, so it stays a POSIX shell script.
+# It sets no LD_LIBRARY_PATH: the executable finds usr/lib through its rpath and the bundled
+# libraries find each other through theirs ($ORIGIN, set by `bundle_library`), so the programs the
+# app starts (psql, sqlcmd, a terminal) load the host's own libraries, not the bundled ones.
 APP_RUN = """#!/bin/sh
 here="$(dirname "$(readlink -f "$0")")"
-export LD_LIBRARY_PATH="$here/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$here/usr/bin/gogosql" "$@"
 """
 
@@ -61,6 +63,21 @@ def install(source: Path, target: Path, mode: int) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source, target)
     target.chmod(mode)
+
+
+def patchelf() -> str:
+    """The patchelf executable, or a stop with what to install."""
+    tool = shutil.which("patchelf")
+    if tool is None:
+        fail("patchelf is not installed (apt install patchelf / dnf install patchelf)")
+    return tool
+
+
+def bundle_library(source: Path, target: Path, tool: str) -> None:
+    """Copies a shared library into usr/lib with the rpath $ORIGIN, so its own dependencies
+    (libodbc -> libltdl) resolve inside the folder without LD_LIBRARY_PATH."""
+    install(source, target, 0o644)
+    subprocess.run([tool, "--set-rpath", "$ORIGIN", str(target)], check=True)
 
 
 def system_library(name: str, ld_arch: str) -> Path | None:
@@ -97,6 +114,7 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
     ld_arch = LDCONFIG_ARCH.get(arch)
     if ld_arch is None:
         fail(f"unsupported architecture: {arch}")
+    tool_patchelf = patchelf()
     with tempfile.TemporaryDirectory() as work:
         app = Path(work) / "AppDir"
         install(binary, app / "usr" / "bin" / "gogosql", 0o755)
@@ -105,7 +123,7 @@ def build(version: str, binary: Path, duckdb: Path, out: Path) -> Path:
             found = system_library(name, ld_arch)
             if found is None:
                 fail(f"{name} ({arch}) is not installed: install {package}")
-            install(found, app / "usr" / "lib" / name, 0o644)
+            bundle_library(found, app / "usr" / "lib" / name, tool_patchelf)
         # Named after the app id, which is also the window's on Wayland: the desktop links the
         # running window to this entry, and so to its icon.
         desktop = LINUX_DIR / f"{APP_ID}.desktop"

@@ -139,6 +139,24 @@ pub struct ImportModel {
     pub relax: Vec<gogosql_data::admin::RelaxKind>,
     /// The CREATE TABLE for a new target, as the user edited it.
     pub create_statement: Option<String>,
+    /// The [`ImportModel::shape_fingerprint`] `create_statement` was written for: a mapping
+    /// edited after a Back no longer matches, and the statement is written again.
+    pub create_for: Option<u64>,
+}
+
+/// Whether `sql` holds more than comments and blanks: an edited CREATE that starts with a
+/// comment is still run, a failed preview (written as a `-- ` comment) is not.
+pub fn has_statement(sql: &str) -> bool {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(line) = rest.strip_prefix("--") {
+            rest = line.split_once('\n').map_or("", |(_, r)| r).trim_start();
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            rest = block.split_once("*/").map_or("", |(_, r)| r).trim_start();
+        } else {
+            return !rest.is_empty();
+        }
+    }
 }
 
 /// `name`, `name(n)`, `name(n, m)`, optionally `[]`: a type and its size, nothing that would be a
@@ -549,6 +567,30 @@ impl ImportModel {
         }
     }
 
+    /// A hash of everything the CREATE TABLE is written from: the target name and every
+    /// included column with its name and type.
+    pub fn shape_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.is_new_table.hash(&mut h);
+        self.new_table_name.trim().hash(&mut h);
+        for m in &self.mappings {
+            m.is_included.hash(&mut h);
+            m.source_index.hash(&mut h);
+            m.target_column.trim().hash(&mut h);
+            m.type_name.trim().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Drops a CREATE TABLE written for another mapping.
+    pub fn forget_stale_create(&mut self) {
+        if self.create_statement.is_some() && self.create_for != Some(self.shape_fingerprint()) {
+            self.create_statement = None;
+            self.create_for = None;
+        }
+    }
+
     pub fn included_mappings(&self) -> Vec<ColumnMapping> {
         self.mappings
             .iter()
@@ -758,6 +800,8 @@ pub struct ImportWizard {
     done: bool,
     /// The CREATE TABLE being written for the summary's preview.
     ddl_preview: Option<Pending<String>>,
+    /// The summary's lines, written once while the summary step is shown.
+    summary: Option<Vec<(String, String)>>,
 }
 
 impl ImportWizard {
@@ -798,6 +842,7 @@ impl ImportWizard {
             restore: None,
             restore_target: None,
             restore_create: None,
+            summary: None,
             file_probe: FileProbe::default(),
             done: false,
             ddl_preview: None,
@@ -869,6 +914,7 @@ impl ImportWizard {
         request.options = m.options.clone();
         request.mappings = m.included_mappings();
         request.target_columns = m.target_columns();
+        self.model.create_for = Some(self.model.shape_fingerprint());
         let transfer = state.transfer.clone();
         let descriptor = BackgroundTaskDescriptor::new("Wizard_Import_DdlPreview")
             .category(BackgroundTaskCategory::Import)
@@ -1020,6 +1066,9 @@ impl ImportWizard {
         if step < STEP_SUMMARY {
             // The mapping may change: the CREATE TABLE is written again from it.
             self.model.create_statement = None;
+        } else {
+            // Back then Next: a statement written for another mapping is not run.
+            self.model.forget_stale_create();
         }
         self.nav.current = step;
         self.revealed = false;
@@ -1149,7 +1198,8 @@ impl ImportWizard {
                     if !error.is_cancelled() {
                         // A file that cannot be read is the user's problem to fix, so the wizard
                         // says so and stays on this step rather than failing half-way through.
-                        self.model.preview_failure = Some(error.to_string());
+                        self.model.preview_failure =
+                            Some(crate::results::file_io::error_text(&error));
                         state.report(&error, "Error_ImportPreviewFailed");
                     }
                 }
@@ -1169,7 +1219,7 @@ impl ImportWizard {
                     }
                     self.model.mappings.clear();
                     self.model.built_for = None;
-                    self.model.mapping_failure = Some(error.to_string());
+                    self.model.mapping_failure = Some(crate::results::file_io::error_text(&error));
                 }
             }
         }
@@ -1217,7 +1267,10 @@ impl ImportWizard {
             match result {
                 Ok(sql) => self.model.create_statement = Some(sql),
                 Err(error) if !error.is_cancelled() => {
-                    self.model.create_statement = Some(format!("-- {error}"));
+                    self.model.create_statement = Some(format!(
+                        "-- {}",
+                        crate::results::file_io::error_text(&error)
+                    ));
                 }
                 Err(_) => {}
             }
@@ -1256,6 +1309,7 @@ impl ImportWizard {
                     self.nav.current = STEP_SUMMARY;
                     if self.model.is_new_table && !self.model.target_exists {
                         self.model.create_statement = self.restore_create.take();
+                        self.model.create_for = Some(self.model.shape_fingerprint());
                     }
                 } else {
                     self.nav.current = STEP_MAPPING;
@@ -1285,10 +1339,11 @@ impl ImportWizard {
             if let Some(entry) = self
                 .model
                 .describe(session.descriptor(), result.inserted_rows)
-                && let Err(error) = state.stores.imports().add(entry)
             {
-                // The import itself went well; only remembering it failed.
-                state.report(&error, "ImportHistory_SaveFailed");
+                super::transfer_history::remember(
+                    state,
+                    super::transfer_history::Remembered::Import(entry),
+                );
             }
             // The table may be new: the explorer shows what is there now.
             session.invalidate(None);
@@ -1327,10 +1382,7 @@ impl ImportWizard {
             request.overwrite_rejected_rows_file = m.rejected_overwrite;
         }
         if request.create_target_if_missing {
-            request.create_statement = m
-                .create_statement
-                .clone()
-                .filter(|s| !s.trim().is_empty() && !s.trim_start().starts_with("-- "));
+            request.create_statement = m.create_statement.clone().filter(|s| has_statement(s));
         }
         let (before, after) = self.relax_statements();
         request.before_statements = before;
@@ -1446,14 +1498,17 @@ impl ImportWizard {
         let mut typed = None;
         widgets::field(ui, t("Wizard_Import_SourceFile"), path_error, |ui| {
             ui.horizontal(|ui| {
-                let mut text = self.model.source_path.clone();
+                // Edited in place; only a change is handed to `set_source_path`.
                 if crate::widgets::name_field(
-                    ui.add(egui::TextEdit::singleline(&mut text).desired_width(480.0)),
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.model.source_path)
+                            .desired_width(480.0),
+                    ),
                     t("Wizard_Import_SourceFile"),
                 )
                 .changed()
                 {
-                    typed = Some(text);
+                    typed = Some(self.model.source_path.clone());
                 }
                 if ui
                     .add_enabled(
@@ -1757,7 +1812,15 @@ impl ImportWizard {
                 ));
             }
         }
-        if let Some(support) = self.relax_support().map(<[bool]>::to_vec) {
+        // Copied into a fixed array (no allocation): the loop below changes the model.
+        let support = self.relax_support().map(|s| {
+            let mut a = [false; gogosql_data::admin::RelaxKind::ALL.len()];
+            for (to, from) in a.iter_mut().zip(s) {
+                *to = *from;
+            }
+            a
+        });
+        if let Some(support) = support {
             widgets::field(ui, t("Wizard_Import_Relax"), None, |ui| {
                 ui.vertical(|ui| {
                     for (kind, supported) in gogosql_data::admin::RelaxKind::ALL
@@ -1819,42 +1882,50 @@ impl ImportWizard {
         let choices = std::mem::take(&mut self.model.target_choices);
         let target_exists = self.model.target_exists;
         let revealed = self.revealed;
-        egui::ScrollArea::vertical()
-            .id_salt("import_mapping")
-            .max_height(340.0)
-            .show(ui, |ui| {
-                egui::Grid::new("import_mapping_grid")
-                    .num_columns(4)
-                    .spacing([12.0, 6.0])
-                    .striped(true)
-                    .show(ui, |ui| {
-                        ui.label("");
-                        ui.label(
-                            RichText::new(t("Wizard_Import_File"))
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                        ui.label(
-                            RichText::new(t("Wizard_Import_TargetTable"))
-                                .size(12.0)
-                                .color(p.muted),
-                        );
-                        ui.label(
-                            RichText::new(if target_exists {
-                                String::new()
-                            } else {
-                                t("Wizard_Import_Mapping_Type").to_string()
-                            })
-                            .size(12.0)
-                            .color(p.muted),
-                        );
-                        ui.end_row();
-                        for (index, mapping) in self.model.mappings.iter_mut().enumerate() {
+        // A table that lays out only the rows in view: a file with hundreds of columns costs
+        // what the visible ones cost. Each row holds a control and one line under it.
+        let row_height = ui.spacing().interact_size.y + 18.0;
+        let header_height = ui.text_style_height(&egui::TextStyle::Body) + 6.0;
+        let mappings = &mut self.model.mappings;
+        ui.push_id("import_mapping", |ui| {
+            use egui_extras::{Column, TableBuilder};
+            TableBuilder::new(ui)
+                .striped(true)
+                .max_scroll_height(340.0)
+                .column(Column::exact(24.0))
+                .column(Column::auto().at_least(140.0).clip(true))
+                .column(Column::exact(212.0))
+                .column(Column::remainder().at_least(190.0))
+                .header(header_height, |mut header| {
+                    header.col(|_| {});
+                    for caption in [
+                        t("Wizard_Import_File").to_string(),
+                        t("Wizard_Import_TargetTable").to_string(),
+                        if target_exists {
+                            String::new()
+                        } else {
+                            t("Wizard_Import_Mapping_Type").to_string()
+                        },
+                    ] {
+                        header.col(|ui| {
+                            ui.label(RichText::new(caption).size(12.0).color(p.muted));
+                        });
+                    }
+                })
+                .body(|body| {
+                    body.rows(row_height, mappings.len(), |mut row| {
+                        let index = row.index();
+                        let Some(mapping) = mappings.get_mut(index) else {
+                            return;
+                        };
+                        row.col(|ui| {
                             widgets::name_checkbox(
                                 ui,
                                 &mut mapping.is_included,
                                 &mapping.source_column,
                             );
+                        });
+                        row.col(|ui| {
                             ui.vertical(|ui| {
                                 ui.label(&mapping.source_column);
                                 ui.label(
@@ -1863,6 +1934,8 @@ impl ImportWizard {
                                         .color(p.muted),
                                 );
                             });
+                        });
+                        row.col(|ui| {
                             ui.add_enabled_ui(mapping.is_included, |ui| {
                                 ui.vertical(|ui| {
                                     if target_exists {
@@ -1907,6 +1980,8 @@ impl ImportWizard {
                                     }
                                 });
                             });
+                        });
+                        row.col(|ui| {
                             ui.add_enabled_ui(mapping.is_included, |ui| {
                                 ui.vertical(|ui| {
                                     if mapping.chooses_type {
@@ -1929,10 +2004,10 @@ impl ImportWizard {
                                     }
                                 });
                             });
-                            ui.end_row();
-                        }
+                        });
                     });
-            });
+                });
+        });
         self.model.target_choices = choices;
         if self.revealed {
             for e in self.model.mapping_errors() {
@@ -1943,18 +2018,10 @@ impl ImportWizard {
         }
     }
 
-    fn summary_step(&mut self, ui: &mut Ui, state: &AppState) {
-        if self.model.is_new_table
-            && !self.model.target_exists
-            && self.model.create_statement.is_none()
-            && self.ddl_preview.is_none()
-        {
-            self.start_ddl_preview(state);
-        }
-        widgets::hint(ui, t("Wizard_Import_Summary_Intro"));
-        ui.add_space(6.0);
+    /// The summary's lines, written once while the summary step is shown.
+    fn summary_lines(&self) -> Vec<(String, String)> {
         let m = &self.model;
-        let mut lines = vec![
+        let mut lines: Vec<(&str, String)> = vec![
             (
                 t("Wizard_Connection"),
                 self.session
@@ -2007,7 +2074,24 @@ impl ImportWizard {
             ));
         }
         lines.push((t("Wizard_Import_Summary_Columns"), m.columns_summary()));
-        wizard::summary(ui, &lines);
+        lines.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
+    }
+
+    fn summary_step(&mut self, ui: &mut Ui, state: &AppState) {
+        if self.model.is_new_table
+            && !self.model.target_exists
+            && self.model.create_statement.is_none()
+            && self.ddl_preview.is_none()
+        {
+            self.start_ddl_preview(state);
+        }
+        widgets::hint(ui, t("Wizard_Import_Summary_Intro"));
+        ui.add_space(6.0);
+        if self.summary.is_none() {
+            self.summary = Some(self.summary_lines());
+        }
+        wizard::summary(ui, self.summary.as_deref().unwrap_or_default());
+        let m = &self.model;
         if m.is_new_table && !m.target_exists {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2133,6 +2217,10 @@ impl Overlay for ImportWizard {
                 if restoring {
                     widgets::indeterminate_bar(ui, 160.0, 4.0);
                     return;
+                }
+                if self.nav.current != STEP_SUMMARY {
+                    // The choices can change on any other step: the summary is written again.
+                    self.summary = None;
                 }
                 match self.nav.current {
                     STEP_FILE => self.file_step(ui, state),
@@ -2512,5 +2600,29 @@ mod tests {
             read.create_statement.as_deref(),
             Some("CREATE TABLE people (n TEXT)")
         );
+    }
+
+    #[test]
+    fn comment_led_create_is_kept() {
+        assert!(has_statement("-- mine\nCREATE TABLE t (a INT)"));
+        assert!(has_statement("/* x */ CREATE TABLE t (a INT)"));
+        assert!(!has_statement("-- GGS-IMP-0001 failed"));
+        assert!(!has_statement("  \n"));
+    }
+
+    #[test]
+    fn edited_mapping_drops_the_old_create() {
+        let mut m = ImportModel {
+            is_new_table: true,
+            new_table_name: "people".into(),
+            ..Default::default()
+        };
+        m.create_statement = Some("CREATE TABLE people (n TEXT)".into());
+        m.create_for = Some(m.shape_fingerprint());
+        m.forget_stale_create();
+        assert!(m.create_statement.is_some(), "same mapping keeps the edit");
+        m.new_table_name = "persons".into();
+        m.forget_stale_create();
+        assert!(m.create_statement.is_none(), "a changed mapping drops it");
     }
 }

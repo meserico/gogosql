@@ -105,7 +105,7 @@ impl Overlay for PrerequisitesDialog {
                     }
                     self.statuses = Some(statuses);
                 }
-                Err(e) => self.error = Some(e.to_string()),
+                Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
             }
         }
         if self.checking.is_some() {

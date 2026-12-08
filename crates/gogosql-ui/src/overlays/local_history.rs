@@ -34,6 +34,10 @@ pub struct LocalHistory {
     reading: Option<Pending<Vec<u8>>>,
     /// The list of revisions, read on a background task when the dialog opens.
     listing: Option<Pending<Vec<Revision>>>,
+    /// Why the list of revisions could not be read.
+    listing_failed: Option<String>,
+    /// Where each line of `text` starts: the pane lays out only the lines in view.
+    line_starts: Vec<usize>,
 }
 
 impl LocalHistory {
@@ -42,7 +46,7 @@ impl LocalHistory {
         let file = path.clone();
         let task = BackgroundTaskDescriptor::new("LocalHistory_Title")
             .category(BackgroundTaskCategory::General);
-        let listing = state.spawn(task, move |_, _| Ok(store.revisions(&file)));
+        let listing = state.spawn(task, move |_, _| store.try_revisions(&file));
         Self {
             document,
             path,
@@ -55,13 +59,22 @@ impl LocalHistory {
             changes: (0, 0),
             reading: None,
             listing: Some(listing),
+            listing_failed: None,
+            line_starts: Vec::new(),
         }
     }
 
     /// Takes the list of revisions once read, and shows the newest.
     fn poll_listing(&mut self, state: &AppState) {
         if let Some(listed) = take_finished(&mut self.listing) {
-            self.revisions = listed.unwrap_or_default();
+            // A folder that cannot be read is said, not passed off as an empty history.
+            self.revisions = match listed {
+                Ok(revisions) => revisions,
+                Err(e) => {
+                    self.listing_failed = Some(super::error_message(state, &e, "Error_IoFailure"));
+                    Vec::new()
+                }
+            };
             self.dates = self
                 .revisions
                 .iter()
@@ -75,6 +88,7 @@ impl LocalHistory {
         if let Some(r) = self.revisions.get(index) {
             self.selected = Some(index);
             self.text = None;
+            self.line_starts.clear();
             self.failed = None;
             self.changes = (0, 0);
             self.reading = Some(crate::results::file_io::spawn_read(
@@ -101,6 +115,7 @@ impl LocalHistory {
                     Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
                 };
                 self.changes = line_changes(&text, &self.current);
+                self.line_starts = line_starts(&text);
                 self.text = Some(text);
             }
             Err(e) => {
@@ -114,6 +129,21 @@ impl LocalHistory {
     fn readable(&self) -> Option<&str> {
         self.text.as_deref()
     }
+}
+
+/// The byte offset where each line of `text` starts.
+fn line_starts(text: &str) -> Vec<usize> {
+    std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .filter(|&i| i < text.len() || i == 0)
+        .collect()
+}
+
+/// Line `index` of `text`, without its line break.
+fn line_at<'a>(text: &'a str, starts: &[usize], index: usize) -> &'a str {
+    let start = starts[index];
+    let end = starts.get(index + 1).map_or(text.len(), |&e| e);
+    text[start..end].trim_end_matches(['\n', '\r'])
 }
 
 /// Lines only in `a` and only in `b` (a cheap summary of how far a revision is from the text).
@@ -166,6 +196,8 @@ impl Overlay for LocalHistory {
         ui.add_space(8.0);
         if self.listing.is_some() {
             widgets::placeholder(ui, t("Metadata_Loading"));
+        } else if let Some(error) = &self.listing_failed {
+            widgets::field_error(ui, error.as_str());
         } else if self.revisions.is_empty() {
             ui.label(RichText::new(t("LocalHistory_Empty")).color(p.muted));
         }
@@ -200,19 +232,32 @@ impl Overlay for LocalHistory {
                             .color(p.muted),
                     );
                 }
-                egui::ScrollArea::both()
-                    .id_salt("revision_text")
-                    .max_height(360.0)
+                // Only the lines in view are laid out: a revision can be megabytes long.
+                let text = self.text.as_deref().unwrap_or("");
+                let starts = &self.line_starts;
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace);
+                let pane = egui::Frame::new()
+                    .fill(p.surface_alt)
+                    .inner_margin(6.0)
+                    .corner_radius(4.0)
                     .show(ui, |ui| {
-                        crate::workspace::keyboard::named(
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.text.as_deref().unwrap_or(""))
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY),
-                            ),
-                            crate::i18n::t("LocalHistory_Title"),
-                        );
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::both()
+                            .id_salt("revision_text")
+                            .max_height(360.0)
+                            .auto_shrink([false, true])
+                            .show_rows(ui, row_height, starts.len(), |ui, rows| {
+                                for i in rows {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line_at(text, starts, i)).monospace(),
+                                        )
+                                        .extend(),
+                                    );
+                                }
+                            });
                     });
+                crate::workspace::keyboard::named(pane.response, t("LocalHistory_Title"));
             });
         });
         if let Some(index) = chosen {
@@ -260,5 +305,22 @@ impl Overlay for LocalHistory {
             },
         );
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_found_by_their_starts() {
+        let text = "a\r\nbb\n\nccc";
+        let starts = line_starts(text);
+        let lines: Vec<&str> = (0..starts.len())
+            .map(|i| line_at(text, &starts, i))
+            .collect();
+        assert_eq!(lines, ["a", "bb", "", "ccc"]);
+        assert_eq!(line_starts("x\n").len(), 1);
+        assert_eq!(line_starts("").len(), 1);
     }
 }

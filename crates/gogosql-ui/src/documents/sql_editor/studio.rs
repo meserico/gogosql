@@ -342,15 +342,25 @@ fn definition(
     Ok(session.table_definition(&node)?.map(|d| (node, d)))
 }
 
+/// The schema and name of an identifier the pointer is on, without the quotes of any engine
+/// (`"x"`, `[x]`, `` `x` ``). The one reading of a word shared by hover cards and Ctrl+click.
+fn split_word(word: &str) -> (Option<String>, String) {
+    fn bare(part: &str) -> String {
+        let part = part.trim();
+        let inner = [('"', '"'), ('[', ']'), ('`', '`')]
+            .iter()
+            .find_map(|(open, close)| part.strip_prefix(*open)?.strip_suffix(*close));
+        inner.unwrap_or(part).to_string()
+    }
+    match word.rsplit_once('.') {
+        Some((s, n)) => (Some(bare(s)), bare(n)),
+        None => (None, bare(word)),
+    }
+}
+
 /// The card shown when the pointer rests on an identifier.
 fn hover_card(session: &Session, word: &str) -> GgsResult<Option<String>> {
-    let (schema, name) = match word.rsplit_once('.') {
-        Some((s, n)) => (
-            Some(s.trim_matches('"').to_string()),
-            n.trim_matches('"').to_string(),
-        ),
-        None => (None, word.trim_matches('"').to_string()),
-    };
+    let (schema, name) = split_word(word);
     if let Some((node, def)) = definition(session, schema.as_deref(), &name)? {
         let mut out = format!(
             "{} {}\n",
@@ -449,7 +459,13 @@ fn expand_star(
 fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<String>> {
     let dialect = session.dialect();
     let tables = sources(text, caret);
-    let present: Vec<String> = tables.iter().map(|(_, n, _)| n.to_lowercase()).collect();
+    // Every name a suggested alias could clash with: the statement's tables and aliases, then
+    // each alias already suggested (two foreign keys may shorten to the same letters).
+    let mut taken: Vec<String> = tables
+        .iter()
+        .flat_map(|(_, n, a)| [n.to_lowercase(), a.to_lowercase()])
+        .filter(|n| !n.is_empty())
+        .collect();
     let mut out = Vec::new();
     for (schema, name, alias) in &tables {
         let Some((_, def)) = definition(session, schema.as_deref(), name)? else {
@@ -468,11 +484,7 @@ fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<S
                 .take(3)
                 .collect::<String>()
                 .to_lowercase();
-            let short = if present.contains(&short) || short.is_empty() {
-                format!("{short}1")
-            } else {
-                short
-            };
+            let short = unique_alias(&short, &taken);
             let on: Vec<String> = fk
                 .columns
                 .iter()
@@ -492,10 +504,24 @@ fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<S
             let line = format!("JOIN {table} {short} ON {}", on.join(" AND "));
             if !out.contains(&line) {
                 out.push(line);
+                taken.push(short);
             }
         }
     }
     Ok(out)
+}
+
+/// `short` if no name in `taken` (lower case) uses it, else `short` with the first free
+/// number after it (`t` for an empty one).
+fn unique_alias(short: &str, taken: &[String]) -> String {
+    let short = if short.is_empty() { "t" } else { short };
+    if !taken.iter().any(|t| t == short) {
+        return short.to_string();
+    }
+    (1..)
+        .map(|n| format!("{short}{n}"))
+        .find(|c| !taken.contains(c))
+        .unwrap_or_default()
 }
 
 /// The databases or schemas the selector offers.
@@ -621,6 +647,7 @@ impl SqlEditorDocument {
             EditorOp::DuplicateLine => self.editor.duplicate_line(),
             EditorOp::InsertText(text) => self.editor.insert(&text),
             EditorOp::OverwriteSavedQuery(path) => self.save_query(path, true, state),
+            EditorOp::DeleteSavedQuery(path) => self.saved_file_op(path, true, state),
             EditorOp::RunInNewTab => {
                 self.studio.keep_results = true;
                 self.execute(ExecuteScope::Default, false, state);
@@ -754,7 +781,7 @@ impl SqlEditorDocument {
         names: Vec<String>,
         for_run: bool,
     ) {
-        let remembered = prefs::snapshot().variables;
+        let remembered = prefs::read(|p| p.variables.clone());
         let values = names
             .into_iter()
             .map(|n| remembered_value(&remembered, n))
@@ -779,8 +806,7 @@ impl SqlEditorDocument {
         forced: bool,
         state: &mut AppState,
     ) -> Option<PreparedRun> {
-        let snapshot = prefs::snapshot();
-        let mut stop_on_error = snapshot.stop_on_error;
+        let mut stop_on_error = prefs::read(|p| p.stop_on_error);
         let mut statements = statements;
         let mut repeats = Vec::new();
         let revision = self.editor.revision();
@@ -953,7 +979,7 @@ impl SqlEditorDocument {
         let revision = self.editor.revision();
         if (run || save) && prompt.revision != revision {
             let names = self.parameter_names(prompt.scope, state);
-            let remembered = prefs::snapshot().variables;
+            let remembered = prefs::read(|p| p.variables.clone());
             let mut values = Vec::with_capacity(names.len());
             let mut added = false;
             for name in names {
@@ -1152,7 +1178,7 @@ impl SqlEditorDocument {
                     gogosql_abstractions::BackgroundTaskDescriptor::new("Grid_LoadingMore")
                         .category(gogosql_abstractions::BackgroundTaskCategory::Query)
                         .owner(session.id().to_string())
-                        .args(&[&session.descriptor().display_name]);
+                        .args(&[&crate::workspace::connection_name(session.descriptor())]);
                 let (fallback, fallback_session) = (limit, session.clone());
                 self.studio.cursor_more = Some((
                     tab,
@@ -1551,19 +1577,19 @@ impl SqlEditorDocument {
             return;
         };
         if let Some((_, _, word)) = &output.hovered {
-            let word = word.clone();
-            if word != self.studio.hover_word {
-                self.studio.hover_word = word.clone();
+            // Copied only when the hovered word changes, not on every frame the pointer rests.
+            if *word != self.studio.hover_word {
+                self.studio.hover_word.clone_from(word);
             }
-            if !self.studio.hover_cache.contains_key(&word)
+            if !self.studio.hover_cache.contains_key(word)
                 && self
                     .studio
                     .hover_pending
                     .as_ref()
-                    .is_none_or(|(w, _)| *w != word)
+                    .is_none_or(|(w, _)| w != word)
                 && word.len() > 1
             {
-                let w = word.clone();
+                let (w, word) = (word.clone(), word.clone());
                 let pending = spawn(state, &session, "Editor_ReadingObject", move |s| {
                     hover_card(s, &w)
                 });
@@ -1574,13 +1600,7 @@ impl SqlEditorDocument {
             let word = word.clone();
             self.studio.ctrl_click =
                 Some(spawn(state, &session, "Editor_ReadingObject", move |s| {
-                    let (schema, name) = match word.rsplit_once('.') {
-                        Some((a, b)) => (
-                            Some(a.trim_matches('"').to_string()),
-                            b.trim_matches('"').to_string(),
-                        ),
-                        None => (None, word.trim_matches('"').to_string()),
-                    };
+                    let (schema, name) = split_word(&word);
                     if let Some(node) = find_table(s, schema.as_deref(), &name)? {
                         return Ok(Some(node));
                     }
@@ -1860,24 +1880,47 @@ impl SqlEditorDocument {
                 {
                     self.studio.saved = Some(files);
                 }
-                if let Some((path, delete)) = action
-                    && self.studio.saved_io.is_none()
-                {
-                    let descriptor = BackgroundTaskDescriptor::new("Saved_Working")
-                        .category(BackgroundTaskCategory::General);
-                    self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| {
-                        if delete {
-                            std::fs::remove_file(&path).map_err(|e| saved_file_error(&path, e))?;
-                            Ok(SavedIo::Deleted)
-                        } else {
-                            std::fs::read_to_string(&path)
-                                .map(SavedIo::Read)
-                                .map_err(|e| saved_file_error(&path, e))
-                        }
-                    }));
+                match action {
+                    // A file is deleted only once the user confirmed it.
+                    Some((path, true)) => {
+                        let name = path
+                            .strip_prefix(&dir)
+                            .unwrap_or(&path)
+                            .display()
+                            .to_string();
+                        state.send(AppCommand::ShowConfirmation(Box::new(
+                            crate::overlays::confirmation::Confirmation::new(
+                                t("Saved_DeleteTitle"),
+                                tf("Saved_DeleteMessage", &[&name]),
+                                t("Saved_Delete"),
+                                vec![workbench::op(EditorOp::DeleteSavedQuery(path))],
+                            ),
+                        )));
+                    }
+                    Some((path, false)) => self.saved_file_op(path, false, state),
+                    None => {}
                 }
             }
         }
+    }
+
+    /// Reads a saved-query file into the editor, or deletes it, in the background.
+    fn saved_file_op(&mut self, path: PathBuf, delete: bool, state: &mut AppState) {
+        if self.studio.saved_io.is_some() {
+            return;
+        }
+        let descriptor = BackgroundTaskDescriptor::new("Saved_Working")
+            .category(BackgroundTaskCategory::General);
+        self.studio.saved_io = Some(state.spawn(descriptor, move |_, _| {
+            if delete {
+                std::fs::remove_file(&path).map_err(|e| saved_file_error(&path, e))?;
+                Ok(SavedIo::Deleted)
+            } else {
+                std::fs::read_to_string(&path)
+                    .map(SavedIo::Read)
+                    .map_err(|e| saved_file_error(&path, e))
+            }
+        }));
     }
 
     /// Writes the editor's text as a saved query in the background; an existing file is
@@ -1972,18 +2015,15 @@ impl SqlEditorDocument {
                     .on_disabled_hover_text(t("Plan_AnalyzeUnsupported"))
                     .clicked()
                 {
-                    let s = prefs::snapshot();
-                    self.workbench_op(
-                        EditorOp::ExplainWith(PlanOptions {
-                            analyze: true,
-                            buffers: s.explain_buffers,
-                            verbose: s.explain_verbose,
-                            settings: s.explain_settings,
-                            wal: s.explain_wal,
-                            timing: true,
-                        }),
-                        state,
-                    );
+                    let options = prefs::read(|s| PlanOptions {
+                        analyze: true,
+                        buffers: s.explain_buffers,
+                        verbose: s.explain_verbose,
+                        settings: s.explain_settings,
+                        wal: s.explain_wal,
+                        timing: true,
+                    });
+                    self.workbench_op(EditorOp::ExplainWith(options), state);
                     ui.close();
                 }
                 ui.menu_button(t("Plan_ExplainOptions"), |ui| {
@@ -2364,5 +2404,31 @@ mod parameter_tests {
         assert!(!prepare(&mut doc, false, &mut state));
         assert!(doc.studio.params.is_some());
         assert!(doc.studio.approved.is_none());
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{split_word, unique_alias};
+
+    #[test]
+    fn a_hovered_word_loses_the_quotes_of_every_engine() {
+        assert_eq!(split_word("\"s\".\"T\""), (Some("s".into()), "T".into()));
+        assert_eq!(
+            split_word("[dbo].[Order]"),
+            (Some("dbo".into()), "Order".into())
+        );
+        assert_eq!(split_word("`db`.`t`"), (Some("db".into()), "t".into()));
+        assert_eq!(split_word("plain"), (None, "plain".into()));
+    }
+
+    #[test]
+    fn suggested_aliases_never_clash() {
+        let mut taken = vec!["cus".to_string(), "o".to_string()];
+        assert_eq!(unique_alias("ord", &taken), "ord");
+        assert_eq!(unique_alias("cus", &taken), "cus1");
+        taken.push("cus1".into());
+        assert_eq!(unique_alias("cus", &taken), "cus2");
+        assert_eq!(unique_alias("", &taken), "t");
     }
 }

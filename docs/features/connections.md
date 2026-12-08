@@ -244,7 +244,10 @@ Keeps secrets out of the query history and hides connection details on screen.
     character set prefix), and `Pwd=` / `Password=` values inside a connection string written
     as a literal.
   - **Privacy mode** replaces connection names everywhere they are shown (explorer, connection
-    lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks)
+    lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks,
+    the export and import history, the export wizard, Compare data, Transfer data, Query on
+    several servers, scheduled tasks, and the Testing / Opening messages of the connection
+    editor)
     with `•••••` followed by a four-character tag from the connection's id, so connections stay
     distinguishable; masks the host, port, user name, server, data source, DSN, service name
     and database fields (and the name) in the connection editor; hides the database name in

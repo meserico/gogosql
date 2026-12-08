@@ -85,7 +85,9 @@ Revisions of a `.sql` file, kept every time it is saved and while it is edited.
 - **How:** pick a revision to see it beside the current text with the lines added and removed;
   **Copy** or **Restore into editor**. Both are enabled only once the revision has been read;
   a revision that cannot be read (removed since the list was shown, or too large) shows the
-  error in place of its text. Restoring can be undone and leaves the file untouched
+  error in place of its text, and a revision folder that cannot be listed shows the error
+  instead of an empty history. Only the lines in view are laid out, however long the
+  revision. Restoring can be undone and leaves the file untouched
   until you save; the text it replaces is kept as a revision too (written in the background, a
   failure reported in a notification). A revision is also kept while you edit, once the text has been left alone
   for 20 seconds after a change (written in the background; a text equal to the newest

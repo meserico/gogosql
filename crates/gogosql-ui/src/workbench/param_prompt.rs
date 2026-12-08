@@ -161,12 +161,13 @@ pub fn kind_name(kind: &ParameterKind) -> &'static str {
     }
 }
 
-fn kind_label(kind: &ParameterKind) -> String {
+/// The label of a kind, borrowed: nothing is allocated per row and frame.
+fn kind_label(kind: &ParameterKind) -> &'static str {
     match kind {
-        ParameterKind::Text => t("Params_Text").to_string(),
-        ParameterKind::Number => t("Params_Number").to_string(),
-        ParameterKind::Raw => t("Params_Raw").to_string(),
-        ParameterKind::Null => "NULL".into(),
+        ParameterKind::Text => t("Params_Text"),
+        ParameterKind::Number => t("Params_Number"),
+        ParameterKind::Raw => t("Params_Raw"),
+        ParameterKind::Null => "NULL",
     }
 }
 

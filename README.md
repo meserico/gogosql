@@ -69,7 +69,7 @@ python scripts/integration-tests.py --area cursor --area admin   # or only some 
 
 The integration tests are grouped by area: connect, cursor, metadata, data_edit, ddl, admin,
 transfer, debugger, mcp, schema_compare, data_compare, plan. The live interface tests of
-`crates/gogosql-ui/tests/` (`it_schema_compare.rs`, `it_data_compare.rs`) run per engine too; their
+`crates/gogosql-ui/tests/` (`it_schema_compare.rs`, `it_data_compare.rs`, `it_object_editor.rs`) run per engine too; their
 SQLite and DuckDB cases need no server and run with `cargo test`. `--changed [BASE]` (what
 `gogosql-cmd.py it` uses) reads the files changed since BASE (default: the last commit; uncommitted and new files
 included) and starts only the engines and runs only the tests those changes can affect: a
@@ -77,7 +77,14 @@ provider file selects its engine, a data-layer file the areas it serves, a share
 everything, and a change no live test can notice (interface, translations, documents) starts no
 server. The map from files and test names to areas is in `scripts/it_areas.py`, and
 `scripts/test_it_areas.py` tests it (`python -m unittest discover scripts`, also run by
-`gogosql-cmd.py check`): every live test must belong to an area and to an engine.
+`gogosql-cmd.py check`): every live test must belong to an area and to an engine, and every
+source file of the crates that talk to a server (`gogosql-data`, `gogosql-sql`,
+`gogosql-providers`, `gogosql-tunnel`, `gogosql-transfer`, the vendored `mysql` and `tiberius`
+drivers) must select some area or be listed in `SERVER_NEUTRAL`. A change to a vendored driver
+runs every area of its engines (`mysql` also runs `mariadb`). The downloaded Oracle Instant Client
+is unpacked keeping its library symlinks, and the SQL Server TLS key lives in an owner-only
+temporary folder removed when the run ends. The scripts colour their output only on a terminal
+and never when `NO_COLOR` is set.
 
 Each engine runs its own test file of `crates/gogosql-it/tests/` plus its tests in the shared
 files: `prerequisites.rs` (the setup checks and one-click fixes of the administration views,
@@ -96,7 +103,7 @@ MySQL and SQLite, MySQL to SQL Server) and check the target's column types and v
 no `pg_sequence`, no identity or generated columns. Its tests (`crates/gogosql-it/tests/postgres96.rs`)
 connect, read the object tree, read a `serial` column in the table designer and script a table and
 a sequence with Script as CREATE, running the scripts back. It is not in the default run: it runs
-when named, or with `--changed` when the provider's `catalog.rs`, `ddl.rs` or `scripter.rs` (or its
+when named, or with `--changed` when the provider's `catalog.rs`, `ddl.rs`, `scripter.rs` or `driver.rs` (or its
 own test file) changes (`EXTRA_SERVER_ENGINES` in `scripts/it_areas.py`).
 
 `mariadb` is an optional extra server of the MySQL provider (image `mariadb:11`, container
@@ -165,7 +172,8 @@ scenario photograph its own window, in a throwaway profile. It needs a desktop s
 a virtual display works too (`DISPLAY=:99` with Xvfb running).
 
 `bump --push` (and the menu's **Release through the CI**) lists the changes to tracked files and
-asks before committing them with the version; untracked files are never added. It refuses a
+asks before committing them with the version (`bump` also adds the version to the AppStream
+release list in `installer/linux/com.meserico.gogosql.metainfo.xml`); untracked files are never added. It refuses a
 version whose tag already exists, since pushing an old tag again starts no release.
 
 Packaging downloads the prebuilt `libduckdb` matching `Cargo.lock` into `target/duckdb/` and, on
@@ -173,7 +181,8 @@ Linux, a pinned `appimagetool`; both are checked against the SHA-256 kept in the
 (`DuckDb.SHA256` in `gogosql-cmd.py`, `TOOL_SHA256` in `installer/linux/build-appimage.py`), so
 updating the `duckdb` crate needs the new release's digests there. The AppImage ships unixODBC:
 building it needs `libodbc.so.2` and `libltdl.so.7` installed (`unixodbc-dev` on Debian/Ubuntu,
-`unixODBC-devel` on Fedora). A pre-release version (`1.2.0-rc.1`) keeps its suffix in file names;
+`unixODBC-devel` on Fedora) and `patchelf`, which gives the bundled libraries the rpath `$ORIGIN`:
+the AppImage sets no `LD_LIBRARY_PATH`, so the programs the app starts load the host's libraries. A pre-release version (`1.2.0-rc.1`) keeps its suffix in file names;
 the Windows version resource and the macOS bundle version get `1.2.0`.
 
 Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and publishes:
@@ -192,7 +201,8 @@ password); the signing identity and team id are read from the certificate.
 Each build job runs `gogosql-cmd.py ci-env <platform>` first: it takes the version from
 `Cargo.toml` and fails when the pushed tag names another one, and fetches the verified
 `libduckdb`. The workflow's actions are pinned to commit SHAs, and only the job that publishes
-the release may write to the repository.
+the release may write to the repository. A tag with a pre-release suffix (`v1.2.0-rc.1`) is
+published as a pre-release and never becomes the Latest release.
 
 It never runs on ordinary commits.
 
@@ -214,8 +224,8 @@ It never runs on ordinary commits.
 | `crates/gogosql-ui` | The interface |
 | `crates/gogosql-app` | The `gogosql` executable |
 | `crates/gogosql-it` | Integration tests against real servers |
-| `crates/vendor` | Patched copies of two dependencies |
-| `assets`, `installer` | Icons, dmg background, installer and AppImage files |
+| `crates/vendor` | Patched copies of three dependencies (`tiberius`, `egui_dock`, `mysql`) |
+| `assets`, `installer` | Icons, installer and AppImage files |
 | `dev`, `scripts` | Development databases and integration tests (Python scripts) |
 | `docs` | Feature descriptions, roadmap, architecture and plugin API ([index](docs/README.md)) |
 

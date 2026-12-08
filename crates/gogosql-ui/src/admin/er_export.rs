@@ -58,6 +58,33 @@ fn ident(s: &str) -> String {
         .collect()
 }
 
+/// The identifier of table `i` in a diagram: its position makes it unique (two names that
+/// sanitize alike, or one name in two schemas, stay apart) and starts it with a letter; the
+/// sanitized name follows to keep the text readable. The real name goes in the label.
+fn table_id(i: usize, t: &ErTable) -> String {
+    format!("t{i}_{}", ident(&t.definition.name))
+}
+
+/// The name a diagram shows for a table: `schema.name` when the schema is known.
+fn table_label(t: &ErTable) -> String {
+    let d = &t.definition;
+    match d.schema_name.as_deref().filter(|s| !s.is_empty()) {
+        Some(schema) => format!("{schema}.{}", d.name),
+        None => d.name.clone(),
+    }
+}
+
+/// The DOT port of column `name` in `t`: its position, which no name can make collide.
+fn port(t: &ErTable, name: &str) -> String {
+    let j = t
+        .definition
+        .columns
+        .iter()
+        .position(|c| c.name.eq_ignore_ascii_case(name))
+        .unwrap_or(0);
+    format!("c{j}")
+}
+
 fn type_word(s: &str) -> String {
     let w: String = s
         .chars()
@@ -87,9 +114,13 @@ fn optional(tables: &[ErTable], r: &Relation) -> bool {
 
 fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
     let mut s = String::from("erDiagram\n");
-    for t in tables {
+    for (i, t) in tables.iter().enumerate() {
         let d = &t.definition;
-        s.push_str(&format!("    {} {{\n", ident(&d.name)));
+        s.push_str(&format!(
+            "    {}[\"{}\"] {{\n",
+            table_id(i, t),
+            table_label(t).replace('"', "'")
+        ));
         let fk: Vec<&str> = d
             .foreign_keys
             .iter()
@@ -120,8 +151,8 @@ fn mermaid(tables: &[ErTable], relations: &[Relation]) -> String {
         let left = if optional(tables, r) { "|o" } else { "||" };
         s.push_str(&format!(
             "    {} {left}--o{{ {} : \"{}\"\n",
-            ident(&tables[r.to].definition.name),
-            ident(&tables[r.from].definition.name),
+            table_id(r.to, &tables[r.to]),
+            table_id(r.from, &tables[r.from]),
             r.name.replace('"', "'")
         ));
     }
@@ -144,12 +175,12 @@ fn puml(text: &str) -> String {
 
 fn plantuml(tables: &[ErTable], relations: &[Relation]) -> String {
     let mut s = String::from("@startuml\nhide circle\nskinparam linetype ortho\n\n");
-    for t in tables {
+    for (i, t) in tables.iter().enumerate() {
         let d = &t.definition;
         s.push_str(&format!(
             "entity \"{}\" as {} {{\n",
-            puml(&d.name),
-            ident(&d.name)
+            puml(&table_label(t)),
+            table_id(i, t)
         ));
         let (keys, rest): (Vec<_>, Vec<_>) = d.columns.iter().partition(|c| c.is_primary_key);
         for c in &keys {
@@ -172,8 +203,8 @@ fn plantuml(tables: &[ErTable], relations: &[Relation]) -> String {
         let left = if optional(tables, r) { "|o" } else { "||" };
         s.push_str(&format!(
             "{} {left}--o{{ {}\n",
-            ident(&tables[r.to].definition.name),
-            ident(&tables[r.from].definition.name)
+            table_id(r.to, &tables[r.to]),
+            table_id(r.from, &tables[r.from])
         ));
     }
     s.push_str("@enduml\n");
@@ -184,18 +215,17 @@ fn dot(tables: &[ErTable], relations: &[Relation]) -> String {
     let mut s = String::from(
         "digraph er {\n  graph [rankdir=LR];\n  node [shape=plaintext, fontname=\"Helvetica\"];\n",
     );
-    for t in tables {
+    for (i, t) in tables.iter().enumerate() {
         let d = &t.definition;
         s.push_str(&format!(
             "  {} [label=<<table border=\"0\" cellborder=\"1\" cellspacing=\"0\"><tr><td bgcolor=\"{}\"><b>{}</b></td></tr>",
-            ident(&d.name),
+            table_id(i, t),
             css(P.header),
-            xml(&d.name)
+            xml(&table_label(t))
         ));
-        for c in &d.columns {
+        for (j, c) in d.columns.iter().enumerate() {
             s.push_str(&format!(
-                "<tr><td align=\"left\" port=\"{}\">{}{} : {}</td></tr>",
-                ident(&c.name),
+                "<tr><td align=\"left\" port=\"c{j}\">{}{} : {}</td></tr>",
                 if c.is_primary_key { "🔑 " } else { "" },
                 xml(&c.name),
                 xml(&c.type_name)
@@ -207,10 +237,10 @@ fn dot(tables: &[ErTable], relations: &[Relation]) -> String {
         for (from, to) in &r.pairs {
             s.push_str(&format!(
                 "  {}:{} -> {}:{} [arrowhead=tee, arrowtail=crow, dir=both];\n",
-                ident(&tables[r.from].definition.name),
-                ident(from),
-                ident(&tables[r.to].definition.name),
-                ident(to)
+                table_id(r.from, &tables[r.from]),
+                port(&tables[r.from], from),
+                table_id(r.to, &tables[r.to]),
+                port(&tables[r.to], to)
             ));
         }
     }
@@ -225,7 +255,7 @@ fn drawio(tables: &[ErTable], relations: &[Relation]) -> String {
         let size = t.size();
         cells.push_str(&format!(
             "<mxCell id=\"t{i}\" value=\"{}\" style=\"swimlane;fontStyle=1;childLayout=stackLayout;horizontal=1;startSize=26;fillColor={};strokeColor={};\" vertex=\"1\" parent=\"1\"><mxGeometry x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" as=\"geometry\"/></mxCell>\n",
-            xml(&d.name),
+            xml(&table_label(t)),
             css(P.header),
             css(P.accent),
             t.position.x.round(),
@@ -299,5 +329,40 @@ mod tests {
         let text = puml(name);
         assert!(!text.contains(['"', '{', '}', '\n']), "{text}");
         assert_eq!(text, "odd<U+0022>name<U+007D> <U+007B>x");
+    }
+
+    #[test]
+    fn colliding_names_stay_distinct_tables() {
+        use gogosql_abstractions::{ColumnDefinition, TableDefinition};
+        let table = |schema: &str, name: &str| ErTable {
+            definition: TableDefinition {
+                name: name.into(),
+                schema_name: Some(schema.into()),
+                columns: vec![ColumnDefinition::new("id", "int")],
+                ..TableDefinition::default()
+            },
+            rules: gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE,
+            position: egui::Pos2::ZERO,
+        };
+        let tables = [
+            table("a", "x-y"),
+            table("a", "x_y"),
+            table("b", "x_y"),
+            table("a", "1表"),
+        ];
+        for format in [TextFormat::Mermaid, TextFormat::PlantUml, TextFormat::Dot] {
+            let text = format.render(&tables, &[]);
+            for (i, t) in tables.iter().enumerate() {
+                assert!(text.contains(&table_id(i, t)), "{text}");
+            }
+            assert!(text.contains("b.x_y"), "{text}");
+        }
+        let ids: std::collections::HashSet<_> = tables
+            .iter()
+            .enumerate()
+            .map(|(i, t)| table_id(i, t))
+            .collect();
+        assert_eq!(ids.len(), tables.len());
+        assert!(ids.iter().all(|id| id.starts_with('t')));
     }
 }

@@ -146,6 +146,8 @@ pub struct ApplySql {
     outcome: Option<RunOutcome>,
     after: Vec<AppCommand>,
     succeeded: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Raised when a run ends, whether it succeeded or not.
+    finished: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Statements already cut into complete batches, with the text they were shown as: run one
     /// by one as long as the text is not edited (routine bodies must not be split again).
     prepared: Option<(String, Vec<String>)>,
@@ -216,6 +218,7 @@ impl ApplySql {
             outcome: None,
             after: Vec::new(),
             succeeded: None,
+            finished: None,
             prepared: None,
             atomic: false,
             large: None,
@@ -233,11 +236,23 @@ impl ApplySql {
         size: u64,
         preview: String,
     ) -> Self {
+        Self::streamed(session, title, ScriptSource::File(path), size, preview)
+    }
+
+    /// A large script of `size` bytes read from `source` as it runs; `preview` is its start,
+    /// shown read-only.
+    pub fn streamed(
+        session: Arc<Session>,
+        title: impl Into<String>,
+        source: ScriptSource,
+        size: u64,
+        preview: String,
+    ) -> Self {
         let mut dialog = Self::new(session, title, String::new());
         dialog.large = Some(LargeScript {
             preview,
             size,
-            source: Some(ScriptSource::File(path)),
+            source: Some(source),
         });
         dialog
     }
@@ -280,6 +295,13 @@ impl ApplySql {
         }
         self.sql = shown.clone();
         self.prepared = Some((shown, statements));
+        self
+    }
+
+    /// Raised once a run has ended, with or without errors (a caller that reads what the run
+    /// left behind, such as compiler errors, does it then).
+    pub fn on_finish(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.finished = Some(flag);
         self
     }
 
@@ -407,7 +429,7 @@ impl ApplySql {
                 &mut |r| out.record(&r),
             );
             if let Err(e) = result {
-                out.fail(&e.to_string());
+                out.fail(&crate::results::file_io::error_text(&e));
             }
             Ok(out)
         }));
@@ -452,7 +474,7 @@ impl ApplySql {
             }
             let result = session.execute(&request, context, cancel, &mut |r| out.record(&r));
             if let Err(e) = result {
-                out.fail(&e.to_string());
+                out.fail(&crate::results::file_io::error_text(&e));
             }
             Ok(out)
         }));
@@ -578,6 +600,9 @@ impl Overlay for ApplySql {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         if let Some(done) = take_finished(&mut self.running) {
+            if let Some(flag) = &self.finished {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             match done {
                 Ok(outcome) => {
                     if outcome.failed == 0 || self.continue_on_error {
@@ -597,7 +622,7 @@ impl Overlay for ApplySql {
                 }
                 Err(e) => {
                     let mut outcome = RunOutcome::default();
-                    outcome.fail(&e.to_string());
+                    outcome.fail(&crate::results::file_io::error_text(&e));
                     // A cancelled or failed run may have changed objects already.
                     state.send(AppCommand::InvalidateExplorer {
                         session_id: self.session.id(),

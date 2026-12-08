@@ -47,7 +47,8 @@ a chart or one value.
     Chart (with a chart directive) or One value. New report always adds a report; Edit report
     on a built-in report saves a copy among your reports. A name already used by another of
     your reports is refused ("A report named … already exists"). Delete is offered only when
-    editing one of your saved reports. Renaming a report keeps its remembered parameter values.
+    editing one of your saved reports. Choosing another connection stops the report running and
+    clears what was shown, so nothing of the old connection is exported or loaded further. Renaming a report keeps its remembered parameter values.
   - Built-in report names and folders follow the interface language.
   - Parameters: a report's SQL can hold `:name`, `?`, `&name` or `${name}`. Running it opens
     "Parameters of <report>", one row per parameter with its value and its kind (Text, Number,

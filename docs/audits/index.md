@@ -112,3 +112,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [DDL: foreign-key MATCH and SQLite stored options (cycle 11)](2026-12-08-c11-ddl-foreign-key-options.md) | 0 | 1 | 2 | Fixed |
 | [Core, abstractions and localization, full read (cycle 11)](2026-12-08-c11-core-abstractions-localization.md) | 0 | 2 | 8 | Fixed |
 | [Interface: app, shell, tools and Oracle jobs (cycle 11)](2026-12-08-c11-ui-app-shell-tools.md) | 0 | 2 | 4 | Fixed |
+
+## Cycle 12 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: documents (cycle 12)](2026-12-08-c12-ui-documents.md) | 1 | 2 | 4 | Fixed |
+| [Interface: overlays, administration and workbench (cycle 12)](2026-12-08-c12-ui-overlays-admin-workbench.md) | 0 | 6 | 14 | Fixed |
+| [Support scripts, packaging and CI (cycle 12)](2026-12-08-c12-scripts-packaging-ci.md) | 0 | 3 | 6 | Fixed |

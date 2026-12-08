@@ -19,7 +19,7 @@ Engines run two at a time (to spare memory): each pair is started, waited for, t
 stopped before the next. The tests are the `#[ignore]`d ones of crates/gogosql-it (the engine's
 own file, plus its tests in the shared files such as prerequisites.rs, see
 it_areas.SHARED_TEST_FILES) and those of the live files of crates/gogosql-ui/tests
-(it_schema_compare.rs, it_data_compare.rs, see it_areas.UI_TEST_FILES) named after the engine, run
+(it_schema_compare.rs, it_data_compare.rs, it_object_editor.rs, see it_areas.UI_TEST_FILES) named after the engine, run
 with `--ignored`; they read GOGOSQL_IT_* variables, which this script sets.
 
 Tests that need two engines at once (a copy between engines, crates/gogosql-it/tests/
@@ -52,6 +52,7 @@ import os
 import platform
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,7 @@ from typing import Dict, List, Optional, Set
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import it_areas  # noqa: E402  (next to this script)
+from term import style  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ALL_ENGINES = it_areas.ALL_ENGINES
@@ -91,8 +93,7 @@ tls_dir: Optional[Path] = None
 
 def log(message: str) -> None:
     """Writes a `[it]` line to stderr, bold when stderr is a terminal."""
-    tag = "\033[1m[it]\033[0m" if sys.stderr.isatty() and not IS_WINDOWS else "[it]"
-    print(f"{tag} {message}", file=sys.stderr, flush=True)
+    print(f"{style('[it]', '1', sys.stderr)} {message}", file=sys.stderr, flush=True)
 
 
 def run(args: List[str], quiet: bool = True, env: Optional[Dict[str, str]] = None) -> bool:
@@ -114,7 +115,13 @@ def mssql_tls() -> bool:
     """A self-signed certificate and key for `localhost`, and the mssql.conf forcing encryption
     with them, in a temporary folder (removed at exit). Exports GOGOSQL_IT_MSSQL_TLS_CERT/_PORT."""
     global tls_dir
-    tls_dir = Path(tempfile.mkdtemp())
+    # One folder per run, made once (SQL Server may start twice: per engine, then for a
+    # cross-engine test) and removed by `cleanup`. mkdtemp creates it owner-only; it is opened up
+    # to the server's user below only for as long as the run lasts.
+    if tls_dir is not None and (tls_dir / "mssql.conf").is_file():
+        return True
+    if tls_dir is None:
+        tls_dir = Path(tempfile.mkdtemp(prefix="gogosql-it-tls-"))
     # openssl from the host, or else from the server image (it ships one).
     if shutil.which("openssl"):
         ssl, at = ["openssl"], str(tls_dir)
@@ -279,11 +286,25 @@ def instant_client_url() -> Optional[str]:
 
 
 def extract(archive: Path, dest: Path) -> None:
-    """Unzips keeping the Unix permissions stored in the archive."""
+    """Unzips keeping the Unix permissions and symbolic links stored in the archive (the Instant
+    Client names its libraries through links such as libclntsh.so -> libclntsh.so.23.1, which
+    `ZipFile.extract` would write as text files). A link pointing outside `dest` is refused."""
+    root = dest.resolve()
     with zipfile.ZipFile(archive) as zf:
         for info in zf.infolist():
-            path = Path(zf.extract(info, dest))
             mode = info.external_attr >> 16
+            if stat.S_ISLNK(mode) and not IS_WINDOWS:
+                path = dest / info.filename
+                target = zf.read(info).decode("utf-8")
+                resolved = (path.parent / target).resolve()
+                if os.path.isabs(target) or not resolved.is_relative_to(root):
+                    raise OSError(f"{info.filename}: link to {target} leaves the archive")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.is_symlink() or path.exists():
+                    path.unlink()
+                os.symlink(target, path)
+                continue
+            path = Path(zf.extract(info, dest))
             if mode and not IS_WINDOWS:
                 path.chmod(mode & 0o7777)
 

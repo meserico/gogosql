@@ -754,6 +754,27 @@ impl Session {
         outcome
     }
 
+    /// [`Session::with_reader`] with a token that cancels the wait for the gate and, through
+    /// the driver, the read itself; open cursors are left alone as well.
+    pub(crate) fn with_reader_cancellable<R>(
+        &self,
+        cancel: &CancellationToken,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        self.reopen_if_lost(cancel)?;
+        let mut gate = self.enter(cancel)?;
+        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
+        let registration = self.register_cancel(cancel);
+        let outcome = work(conn.as_mut());
+        if let Some(id) = registration {
+            cancel.unregister(id);
+        }
+        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.check_alive(&mut gate);
+        }
+        outcome
+    }
+
     /// Like [`Session::with_connection`], with a token that cancels the wait for the gate and,
     /// through the driver, the work itself.
     pub fn with_connection_cancellable<R>(
@@ -2106,15 +2127,31 @@ impl Session {
     /// above it, root first. `None` where the engine cannot be asked; an object the tree does
     /// not show (a hidden schema) is left out.
     pub fn find_objects(&self, text: &str, limit: usize) -> GgsResult<Option<Vec<FoundNode>>> {
+        self.find_objects_cancellable(text, limit, &CancellationToken::none())
+    }
+
+    /// [`Session::find_objects`] that `cancel` stops: the wait for the connection, the
+    /// catalogue query and the walk to each hit's node. A search made stale by more typing
+    /// gives the connection back at once.
+    pub fn find_objects_cancellable(
+        &self,
+        text: &str,
+        limit: usize,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<FoundNode>>> {
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
-        let Some(found) =
-            self.with_reader(|conn| catalog.find_objects(conn, dialect.as_ref(), text, limit))?
+        let Some(found) = self.with_reader_cancellable(cancel, |conn| {
+            catalog.find_objects(conn, dialect.as_ref(), text, limit)
+        })?
         else {
             return Ok(None);
         };
         let mut out: Vec<(MetadataNode, Vec<String>)> = Vec::new();
         for object in found {
+            if cancel.is_cancelled() {
+                return Err(GgsError::Cancelled);
+            }
             if let Some(hit) = self.locate(&object)?
                 && !out.iter().any(|(n, _)| n.id == hit.0.id)
             {

@@ -14,9 +14,36 @@ use std::sync::Arc;
 
 use gogosql_transfer::formats::html::escape_html as esc;
 
-fn anchor(t: &TableDefinition) -> String {
-    format!("t-{}-{}", t.schema_name.as_deref().unwrap_or(""), t.name)
+/// The anchor of table `i`: its position keeps two names that sanitize alike apart; the
+/// sanitized schema and name follow for a readable link.
+fn anchor(i: usize, t: &TableDefinition) -> String {
+    format!("t{i}-{}-{}", t.schema_name.as_deref().unwrap_or(""), t.name)
         .replace(|c: char| !c.is_ascii_alphanumeric() && c != '-', "_")
+}
+
+/// The table a foreign key references, matched on schema and name: a key without a schema
+/// stays in its own table's schema.
+fn referenced<'a>(
+    tables: &'a [TableDefinition],
+    owner: &TableDefinition,
+    fk: &gogosql_abstractions::ForeignKeyDefinition,
+) -> Option<(usize, &'a TableDefinition)> {
+    let schema = fk
+        .referenced_schema
+        .as_deref()
+        .or(owner.schema_name.as_deref());
+    tables
+        .iter()
+        .enumerate()
+        .find(|(_, x)| x.name == fk.referenced_table && x.schema_name.as_deref() == schema)
+}
+
+/// A table's name as the page shows it: `schema.name` when the schema is known.
+fn shown(t: &TableDefinition) -> String {
+    match t.schema_name.as_deref().filter(|s| !s.is_empty()) {
+        Some(schema) => format!("{schema}.{}", t.name),
+        None => t.name.clone(),
+    }
 }
 
 /// A table's opening tag and its header row, the captions escaped.
@@ -51,12 +78,20 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
         tables.len(),
         chrono::Local::now().format("%Y-%m-%d %H:%M")
     ));
-    for t in tables {
-        h.push_str(&format!("<a href=\"#{}\">{}</a>", anchor(t), esc(&t.name)));
+    for (i, t) in tables.iter().enumerate() {
+        h.push_str(&format!(
+            "<a href=\"#{}\">{}</a>",
+            anchor(i, t),
+            esc(&shown(t))
+        ));
     }
     h.push_str("</nav>");
-    for t in tables {
-        h.push_str(&format!("<h2 id=\"{}\">{}</h2>", anchor(t), esc(&t.name)));
+    for (i, t) in tables.iter().enumerate() {
+        h.push_str(&format!(
+            "<h2 id=\"{}\">{}</h2>",
+            anchor(i, t),
+            esc(&shown(t))
+        ));
         h.push_str(&header_row(&[
             "#".into(),
             crate::i18n::t("Docs_Column").to_string(),
@@ -106,13 +141,10 @@ pub fn render(title: &str, tables: &[TableDefinition]) -> String {
                 crate::i18n::t("Docs_References").to_string(),
             ]));
             for fk in &t.foreign_keys {
-                let target = tables.iter().find(|x| x.name == fk.referenced_table);
-                let reference = match target {
-                    Some(x) => format!(
-                        "<a href=\"#{}\">{}</a>",
-                        anchor(x),
-                        esc(&fk.referenced_table)
-                    ),
+                let reference = match referenced(tables, t, fk) {
+                    Some((k, x)) => {
+                        format!("<a href=\"#{}\">{}</a>", anchor(k, x), esc(&shown(x)))
+                    }
                     None => esc(&fk.referenced_table),
                 };
                 h.push_str(&format!(
@@ -167,7 +199,9 @@ pub fn generate_command(session: &Arc<Session>, node: &MetadataNode) -> AppComma
                 }
             }
             if defs.is_empty() {
-                return Err(GgsError::other(t("Admin_NoTables")));
+                return Err(GgsError::detailed(
+                    gogosql_abstractions::ErrorDetail::new("Admin_NoTables").code("GGS-ADM-0104"),
+                ));
             }
             Ok((title.clone(), render(&title, &defs)))
         },
@@ -206,4 +240,47 @@ pub fn generate_command(session: &Arc<Session>, node: &MetadataNode) -> AppComma
         },
     )
     .boxed()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::ForeignKeyDefinition;
+
+    fn table(schema: &str, name: &str) -> TableDefinition {
+        TableDefinition {
+            name: name.into(),
+            schema_name: Some(schema.into()),
+            ..TableDefinition::default()
+        }
+    }
+
+    #[test]
+    fn links_follow_schema_and_name() {
+        let mut child = table("b", "child");
+        child.foreign_keys.push(ForeignKeyDefinition {
+            name: "fk".into(),
+            original_name: None,
+            columns: vec!["p".into()],
+            referenced_schema: Some("b".into()),
+            referenced_table: "parent".into(),
+            referenced_columns: vec!["id".into()],
+            on_delete: Default::default(),
+            on_update: Default::default(),
+            deferral: Default::default(),
+            match_kind: Default::default(),
+        });
+        let tables = [
+            table("a", "parent"),
+            table("b", "parent"),
+            child,
+            table("a", "x-y"),
+            table("a", "x_y"),
+        ];
+        let (k, _) = referenced(&tables, &tables[2], &tables[2].foreign_keys[0]).unwrap();
+        assert_eq!(k, 1);
+        let html = render("t", &tables);
+        assert!(html.contains(&format!("href=\"#{}\"", anchor(1, &tables[1]))));
+        assert_ne!(anchor(3, &tables[3]), anchor(4, &tables[4]));
+    }
 }

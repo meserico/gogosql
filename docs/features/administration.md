@@ -111,7 +111,11 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   When the objects name one table, Existing column grants lists, read in the background, who
   holds which privilege on which columns of it (Refresh reads it again); choosing a user or
   role that holds some pre-ticks those privileges and columns, and each row's Revoke button
-  previews the `REVOKE` of that privilege on those columns (on Oracle, from the whole table).
+  previews the `REVOKE` of that privilege on those columns (on Oracle, from the whole table),
+  always on the table the list was read for, even if the objects text was edited since.
+  Closing the dialog stops the read of the grants. When the account list or the table's
+  columns cannot be read, the coded error shows under the title and the names can still be
+  typed.
   The statements are previewed, then run. In the preview a password is shown as `********`: the
   text cannot be edited, Copy and Open in editor are disabled ("The text holds a password…"),
   and the real statement runs as prepared. The run log, its errors included, shows the masked
@@ -144,8 +148,12 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   runs it on its own thread; the rows come back as one table with a first column naming the
   server, and a server that failed adds a row with its error. Copy copies the table. Each server
   returns at most 2000 rows ("Only the first 2000 rows of each server are shown; more rows
-  exist on: …"); Cancel, Close or Escape interrupts every server's command.
-- **Notes:** read-only connections refuse statements that change data.
+  exist on: …"); Cancel, Close or Escape interrupts every server's command. The header is the
+  first answering server's columns; a server that returns other columns is named under the
+  table ("These servers returned other columns; their rows are fitted to the first server's
+  columns: …") and each of its rows is padded or cut to the header's width.
+- **Notes:** read-only connections refuse statements that change data, with the coded refusal
+  `GGS-RO-0001` in that server's error row. Server names follow privacy mode.
 
 ## Native terminal
 
@@ -172,8 +180,12 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   with Run now; each run keeps its log and a failure raises a notification. Delete asks for
   Confirm delete. A saved export that a task runs cannot be deleted ("This saved export is run
   by: …"). Saving a task in the editor keeps the runs recorded while the editor was open. A
-  script file is read as it runs, a few MB at a time, never whole. The tasks and their runs are
-  written to disk in the background, never while a frame is drawn.
+  script file is read as it runs, a few MB at a time, never whole. The tasks, their runs and the
+  saved exports are read once in the background when the application starts (a change made
+  before then waits for them) and written to disk in the background, never while a frame is
+  drawn; a saved export is added or deleted by reading the list again and changing only that
+  entry, so a change made meanwhile elsewhere is kept. The Task Center's rows are written once
+  per change, not every frame.
 - **Notes:** a monthly task runs on the First run's day of the month, on the last day of
   shorter months (a task on the 31st runs on 28 February, then on 31 March). A time skipped
   when the clocks go forward runs one hour later. Tasks run only while GoGoSql is open; a run missed while it was closed happens at the

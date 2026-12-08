@@ -6,6 +6,7 @@
 //! overrides only where it differs from the standard.
 
 use crate::ddl::DdlGenerator;
+use crate::identifiers::IdentifierRules;
 use crate::{routine_header, splitter, view_statement};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gogosql_abstractions::{
@@ -332,15 +333,23 @@ pub trait Dialect: Send + Sync {
         }
     }
 
-    /// Replaces a routine with `body`; a body naming the routine differently is a rename.
+    /// How the engine matches identifiers: the one rule for "is this the same name" that the
+    /// rename checks and the editors following a renamed object share.
+    fn identifier_rules(&self) -> IdentifierRules {
+        IdentifierRules::CASE_INSENSITIVE
+    }
+
+    /// Replaces a routine with `body`; a body naming the routine differently (under
+    /// [`Dialect::identifier_rules`]) is a rename.
     fn write_routine_replace(&self, routine: &RoutineDefinition, body: &str) -> String {
-        if let Some((schema, name)) = routine_header::try_read_name(body) {
-            let renamed = !name.eq_ignore_ascii_case(&routine.name)
+        let rules = self.identifier_rules();
+        if let Some((schema, name)) = routine_header::try_read_stored_name(rules, body) {
+            let renamed = !rules.same(&name, &routine.name)
                 || schema.as_deref().is_some_and(|s| {
                     !routine
                         .schema_name
                         .as_deref()
-                        .is_some_and(|r| r.eq_ignore_ascii_case(s))
+                        .is_some_and(|r| rules.same(r, s))
                 });
             if renamed {
                 return self.write_routine_rename(routine, body);

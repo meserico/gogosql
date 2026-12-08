@@ -176,7 +176,12 @@ struct Store {
     /// saved over, and a damaged one is set aside before the defaults are written.
     file: Option<std::sync::Arc<gogosql_persistence::JsonFile>>,
     prefs: Prefs,
+    /// The file is being read on a background thread ([`start_loading`]).
+    loading: bool,
 }
+
+/// Signalled when a background load has finished.
+static LOADED: parking_lot::Condvar = parking_lot::Condvar::new();
 
 static STORE: OnceLock<Mutex<Store>> = OnceLock::new();
 
@@ -185,12 +190,55 @@ fn store() -> &'static Mutex<Store> {
         Mutex::new(Store {
             file: None,
             prefs: Prefs::default(),
+            loading: false,
         })
     })
 }
 
-/// Points the store at the profile folder and loads it (once, from the shell's start).
+/// Points the store at the profile folder and loads it, on the calling thread.
 pub fn init(user_data_dir: &std::path::Path) {
+    let (file, prefs) = read_file(user_data_dir);
+    let mut s = store().lock();
+    s.file = Some(std::sync::Arc::new(file));
+    s.prefs = prefs;
+    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Starts reading the preferences on a background thread, once: called by the shell every
+/// frame ([`super::poll_pending`]), so the first view that needs them finds them read and the
+/// interface thread never touches the file.
+pub fn start_loading(user_data_dir: &std::path::Path) {
+    {
+        let mut s = store().lock();
+        if s.file.is_some() || s.loading {
+            return;
+        }
+        s.loading = true;
+    }
+    let dir = user_data_dir.to_path_buf();
+    let finish = move || {
+        let (file, prefs) = read_file(&dir);
+        let mut s = store().lock();
+        // `init` may have run meanwhile (tests): its copy stays.
+        if s.file.is_none() {
+            s.file = Some(std::sync::Arc::new(file));
+            s.prefs = prefs;
+            REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        s.loading = false;
+        LOADED.notify_all();
+    };
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-workbench-prefs-load".into())
+        .spawn(finish.clone());
+    if spawned.is_err() {
+        // No thread: read here rather than never.
+        finish();
+    }
+}
+
+/// The preferences file and what it holds.
+fn read_file(user_data_dir: &std::path::Path) -> (gogosql_persistence::JsonFile, Prefs) {
     let file = gogosql_persistence::JsonFile::new(user_data_dir.join("workbench.json"));
     // Missing: the defaults. Damaged: set aside, then the defaults. Unreadable (a permission,
     // invalid bytes, an I/O error): the defaults for now, and no save overwrites the file
@@ -202,10 +250,7 @@ pub fn init(user_data_dir: &std::path::Path) {
             Prefs::default()
         }
     };
-    let mut s = store().lock();
-    s.file = Some(std::sync::Arc::new(file));
-    s.prefs = prefs;
-    REVISION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    (file, prefs)
 }
 
 /// Bumped on every load and save, so views that cache what they read from the preferences can
@@ -217,11 +262,22 @@ pub fn revision() -> u64 {
     REVISION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Makes sure the store was loaded from `state`'s profile.
+/// Makes sure the store was loaded from `state`'s profile: normally the background load the
+/// shell started has finished long before; otherwise it is started and waited for.
 pub fn ensure(state: &AppState) {
-    if store().lock().file.is_none() {
-        init(state.paths.user_data_dir());
+    if store().lock().file.is_some() {
+        return;
     }
+    start_loading(state.paths.user_data_dir());
+    let mut s = store().lock();
+    while s.loading {
+        LOADED.wait(&mut s);
+    }
+}
+
+/// Reads the preferences through `read` without copying them.
+pub fn read<R>(read: impl FnOnce(&Prefs) -> R) -> R {
+    read(&store().lock().prefs)
 }
 
 /// The preferences, locked for reading or changing; call [`save`] after a change.
@@ -348,9 +404,10 @@ pub fn snapshot() -> Prefs {
 // ---- run options ---------------------------------------------------------------------------
 
 /// Query → Run options: stop on error or go on, and commit every N statements.
+/// Holds only the two values it edits, read once when it opens.
 #[derive(Default)]
 pub struct RunOptionsOverlay {
-    loaded: Option<Prefs>,
+    loaded: Option<(bool, usize)>,
 }
 
 impl Overlay for RunOptionsOverlay {
@@ -361,20 +418,22 @@ impl Overlay for RunOptionsOverlay {
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         ensure(state);
         let p = Palette::of(ui.ctx());
-        let prefs = self.loaded.get_or_insert_with(snapshot);
+        let (stop_on_error, commit_every) = self
+            .loaded
+            .get_or_insert_with(|| read(|p| (p.stop_on_error, p.commit_every)));
         ui.label(
             RichText::new(t("RunOptions_Title"))
                 .size(18.0)
                 .family(theme::semibold_family()),
         );
         ui.add_space(10.0);
-        widgets::checkbox(ui, &mut prefs.stop_on_error, t("RunOptions_StopOnError"));
+        widgets::checkbox(ui, stop_on_error, t("RunOptions_StopOnError"));
         widgets::hint(ui, t("RunOptions_StopOnErrorTip"));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             ui.label(t("RunOptions_CommitEvery"));
             crate::widgets::name_field(
-                ui.add(egui::DragValue::new(&mut prefs.commit_every).range(0..=100_000)),
+                ui.add(egui::DragValue::new(commit_every).range(0..=100_000)),
                 t("RunOptions_CommitEvery"),
             );
         });
@@ -387,7 +446,7 @@ impl Overlay for RunOptionsOverlay {
         let mut result = OverlayResult::Keep;
         ui.horizontal(|ui| {
             if ui.add(AccentButton::new(t("Common_Save"))).clicked() {
-                let (stop_on_error, commit_every) = (prefs.stop_on_error, prefs.commit_every);
+                let (stop_on_error, commit_every) = (*stop_on_error, *commit_every);
                 update(|p| {
                     p.stop_on_error = stop_on_error;
                     p.commit_every = commit_every;
@@ -408,6 +467,8 @@ const SAMPLE: &str = "select o.id, c.name, sum(o.total) as total from orders o i
 
 /// Preferences → Formatting with a before/after preview.
 pub struct FormatterOverlay {
+    /// Only the three values this dialog edits, in a `Prefs` of its own so the shared
+    /// `format_options` applies; the rest is left at its defaults, never copied.
     prefs: Prefs,
     sample: String,
     dialect: Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
@@ -442,8 +503,15 @@ impl FormatterOverlay {
         let dialect = super::active_session(state)
             .map(|s| s.dialect())
             .or_else(|| state.registry.providers().first().map(|p| p.dialect()));
+        let prefs = read(|p| Prefs {
+            keyword_case: p.keyword_case.clone(),
+            indent: p.indent,
+            commas: p.commas.clone(),
+            templates: Vec::new(),
+            ..Prefs::default()
+        });
         Self {
-            prefs: snapshot(),
+            prefs,
             sample: SAMPLE.to_string(),
             sample_revision: 0,
             dialect,

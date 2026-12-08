@@ -359,6 +359,9 @@ impl MonitorDocument {
             }
         });
         if run {
+            // A lane added or removed (the baseline among them) changes what every other lane
+            // is compared with: the highlights follow at once, not when the next results come.
+            self.compare();
             self.run_all(state);
         }
     }

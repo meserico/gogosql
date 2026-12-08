@@ -513,11 +513,8 @@ impl ReportsDocument {
         let names =
             params::distinct_names(&params::find(&report.sql, Some(dialect.splitter_options())));
         if !names.is_empty() {
-            let remembered = prefs::snapshot()
-                .report_params
-                .get(&report.id)
-                .cloned()
-                .unwrap_or_default();
+            let remembered =
+                prefs::read(|p| p.report_params.get(&report.id).cloned()).unwrap_or_default();
             self.prompt = Some((report.clone(), ParamPrompt::new(names, &remembered)));
             self.selected = Some(report);
             return;
@@ -720,7 +717,7 @@ impl ReportsDocument {
                             ui.end_row();
                         }
                     });
-                let label = ui.label("SQL");
+                let label = ui.label(t("Reports_Sql"));
                 ui.add(
                     egui::TextEdit::multiline(&mut report.sql)
                         .code_editor()
@@ -853,8 +850,16 @@ impl Document for ReportsDocument {
                 });
             crate::widgets::name_combo(&named.response, t("Explorer_ConnectionPicker"));
             if let Some(s) = chosen {
+                // What was run or is running belongs to the other connection: it stops, and
+                // nothing of it is shown, exported or loaded further under this one.
+                if let Some(p) = self.pending.take() {
+                    p.cancel();
+                }
                 self.session = Some(s);
                 self.shown = None;
+                self.chart = None;
+                self.error = None;
+                self.ran_sql = None;
             }
             widgets::toolbar_separator(ui);
             if ui

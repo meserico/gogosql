@@ -250,7 +250,7 @@ impl SqlEditorDocument {
             return;
         };
         crate::workbench::prefs::ensure(state);
-        let options = crate::workbench::prefs::snapshot().format_options();
+        let options = crate::workbench::prefs::read(|p| p.format_options());
         match self.editor.selected_text() {
             Some(selected) => {
                 let formatted =
@@ -365,7 +365,7 @@ impl SqlEditorDocument {
                 max_rows: effective_row_limit(self.row_limit, state.settings.result_row_limit),
                 command_timeout_seconds: crate::workspace::safety::timeout_seconds(state),
                 stop_on_error,
-                commit_every: crate::workbench::prefs::snapshot().commit_every,
+                commit_every: crate::workbench::prefs::read(|p| p.commit_every),
                 keep_cursor: true,
             },
             repeats,
@@ -969,11 +969,15 @@ fn record(state: &mut AppState, session: &Arc<Session>, result: &StatementResult
     state.history_version += 1;
     if let StatementResult::Messages { messages, .. } = result {
         for m in messages {
-            state.add_message(descriptor.display_name.clone(), m.clone(), false);
+            state.add_message(
+                crate::workspace::connection_name(descriptor),
+                m.clone(),
+                false,
+            );
         }
     }
     if let Some(e) = error {
-        state.add_message(descriptor.display_name.clone(), e, true);
+        state.add_message(crate::workspace::connection_name(descriptor), e, true);
     }
 }
 

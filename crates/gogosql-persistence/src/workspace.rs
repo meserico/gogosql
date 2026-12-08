@@ -188,8 +188,16 @@ impl LocalHistoryStore {
 
     /// Every revision of `file`, newest first.
     pub fn revisions(&self, file: &Path) -> Vec<Revision> {
-        let Ok(entries) = std::fs::read_dir(self.folder(file)) else {
-            return Vec::new();
+        self.try_revisions(file).unwrap_or_default()
+    }
+
+    /// [`Self::revisions`] that says why the folder could not be read; a file with no
+    /// revisions yet (no folder) has an empty list.
+    pub fn try_revisions(&self, file: &Path) -> GgsResult<Vec<Revision>> {
+        let entries = match std::fs::read_dir(self.folder(file)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e.into()),
         };
         let mut out: Vec<Revision> = entries
             .filter_map(|e| e.ok())
@@ -204,7 +212,7 @@ impl LocalHistoryStore {
             })
             .collect();
         out.sort_by_key(|r| std::cmp::Reverse(r.when));
-        out
+        Ok(out)
     }
 
     /// Keeps `text` as a revision of `file`, unless it equals the newest one.

@@ -41,15 +41,15 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
         None,
         editor,
     ) {
-        let s = prefs::snapshot();
-        state.send(op(EditorOp::ExplainWith(PlanOptions {
+        let options = prefs::read(|s| PlanOptions {
             analyze: true,
             buffers: s.explain_buffers,
             verbose: s.explain_verbose,
             settings: s.explain_settings,
             wal: s.explain_wal,
             timing: true,
-        })));
+        });
+        state.send(op(EditorOp::ExplainWith(options)));
     }
     if entry(ui, t("Stats_Title").to_string(), None, editor) {
         state.send(op(EditorOp::ShowStatistics));

@@ -28,6 +28,52 @@ struct Merged {
     errors: Vec<(String, String)>,
     /// The servers that had more rows than [`MAX_ROWS_PER_SERVER`].
     truncated: Vec<String>,
+    /// The servers whose columns differ from the header's.
+    mismatched: Vec<String>,
+}
+
+/// One server's answer: its name, then its columns, rows and truncation, or its error.
+type ServerOutcome = (String, Result<FirstRows, String>);
+
+/// The answers as one table. The header is the first answering server's; a server with
+/// other columns is named in `mismatched`, and each of its rows is padded or cut to the
+/// header's width so every row has as many cells as the table has columns.
+fn merge(outcomes: impl Iterator<Item = ServerOutcome>) -> Merged {
+    let mut m = Merged::default();
+    let mut header: Option<Vec<String>> = None;
+    for (name, outcome) in outcomes {
+        match outcome {
+            Ok((cols, rows, truncated)) => {
+                if truncated {
+                    m.truncated.push(name.clone());
+                }
+                match &header {
+                    None => {
+                        m.columns = std::iter::once(t("Admin_Server").to_string())
+                            .chain(cols.iter().cloned())
+                            .collect();
+                        header = Some(cols);
+                    }
+                    Some(first) if *first != cols => m.mismatched.push(name.clone()),
+                    Some(_) => {}
+                }
+                let width = m.columns.len();
+                for r in rows {
+                    let mut line = Vec::with_capacity(width);
+                    line.push(name.clone());
+                    line.extend(
+                        r.iter()
+                            .take(width - 1)
+                            .map(|v| v.to_invariant_string().unwrap_or_else(|| "NULL".into())),
+                    );
+                    line.resize(width, String::new());
+                    m.rows.push(line);
+                }
+            }
+            Err(e) => m.errors.push((name, e)),
+        }
+    }
+    m
 }
 
 /// The first result set of a command's results: columns, rows and whether it was cut.
@@ -202,17 +248,23 @@ impl Overlay for MultiQuery {
                             // or the dialog closing (`Overlay::cancel`).
                             let cancel = cancel.clone();
                             std::thread::spawn(move || {
-                                let name = s.descriptor().display_name.clone();
+                                let name = crate::workspace::connection_name(s.descriptor());
                                 // A read-only connection still runs a SELECT; anything else is
                                 // refused there by the classifier rather than run blind.
                                 let dialect = s.dialect();
                                 let statements = dialect.split(&sql);
                                 if s.descriptor().is_read_only
-                                    && statements.iter().any(|st| {
+                                    && let Some(st) = statements.iter().find(|st| {
                                         st.kind != gogosql_abstractions::StatementKind::Query
                                     })
                                 {
-                                    return (name, Err(t("Admin_ReadOnlyBlocked").to_string()));
+                                    let refusal = gogosql_abstractions::GgsError::detailed(
+                                        gogosql_data::session::read_only_refusal(st),
+                                    );
+                                    return (
+                                        name,
+                                        Err(crate::results::file_io::error_text(&refusal)),
+                                    );
                                 }
                                 let options = gogosql_data::CommandOptions {
                                     max_rows: MAX_ROWS_PER_SERVER,
@@ -229,32 +281,7 @@ impl Overlay for MultiQuery {
                             })
                         })
                         .collect();
-                    let mut m = Merged::default();
-                    for h in handles {
-                        let Ok((name, outcome)) = h.join() else {
-                            continue;
-                        };
-                        match outcome {
-                            Ok((cols, rows, truncated)) => {
-                                if truncated {
-                                    m.truncated.push(name.clone());
-                                }
-                                if m.columns.is_empty() {
-                                    m.columns = std::iter::once(t("Admin_Server").to_string())
-                                        .chain(cols)
-                                        .collect();
-                                }
-                                for r in rows {
-                                    let mut line = vec![name.clone()];
-                                    line.extend(r.iter().map(|v| {
-                                        v.to_invariant_string().unwrap_or_else(|| "NULL".into())
-                                    }));
-                                    m.rows.push(line);
-                                }
-                            }
-                            Err(e) => m.errors.push((name, e.to_string())),
-                        }
-                    }
+                    let m = merge(handles.into_iter().filter_map(|h| h.join().ok()));
                     if cancel.is_cancelled() {
                         return Err(gogosql_abstractions::GgsError::Cancelled);
                     }
@@ -292,6 +319,13 @@ impl Overlay for MultiQuery {
                     ))
                     .size(12.0)
                     .color(p.warning),
+                );
+            }
+            if !m.mismatched.is_empty() {
+                ui.label(
+                    RichText::new(tf("Admin_MultiShapeDiffers", &[&m.mismatched.join(", ")]))
+                        .size(12.0)
+                        .color(p.warning),
                 );
             }
             rows_table(ui, m);
@@ -332,7 +366,8 @@ fn rows_table(ui: &mut Ui, m: &Merged) {
             .body(|body| {
                 body.rows(height, m.rows.len(), |mut row| {
                     if let Some(r) = m.rows.get(row.index()) {
-                        for v in r {
+                        // `merge` gives every row the header's width.
+                        for v in r.iter().take(m.columns.len()) {
                             row.col(|ui| {
                                 ui.label(v);
                             });
@@ -355,5 +390,36 @@ mod tests {
         q.adopt(&[]);
         assert_eq!(q.waiting, vec![id]);
         assert!(q.chosen.is_empty());
+    }
+
+    #[test]
+    fn rows_of_another_shape_fit_the_header() {
+        use gogosql_abstractions::Value;
+        let m = merge(
+            [
+                (
+                    "a".to_string(),
+                    Ok((vec!["x".into()], vec![vec![Value::Int(1)]], false)),
+                ),
+                (
+                    "b".to_string(),
+                    Ok((
+                        vec!["x".into(), "y".into()],
+                        vec![vec![Value::Int(2), Value::Int(3)]],
+                        false,
+                    )),
+                ),
+                (
+                    "c".to_string(),
+                    Ok((vec!["z".into(), "w".into(), "v".into()], vec![], false)),
+                ),
+                ("d".to_string(), Err("boom".to_string())),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(m.columns.len(), 2);
+        assert!(m.rows.iter().all(|r| r.len() == 2));
+        assert_eq!(m.mismatched, ["b", "c"]);
+        assert_eq!(m.errors.len(), 1);
     }
 }

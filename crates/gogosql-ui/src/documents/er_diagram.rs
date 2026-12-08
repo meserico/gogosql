@@ -30,6 +30,7 @@ use gogosql_abstractions::{
     MetadataNode, MetadataNodeKind, Notification, NotificationSeverity, TableDefinition,
 };
 use gogosql_data::Session;
+use gogosql_sql::identifiers::IdentifierRules;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -53,11 +54,14 @@ const GAP: Vec2 = vec2(90.0, 50.0);
 pub struct ErTable {
     pub definition: TableDefinition,
     pub position: Pos2,
+    /// How the engine matches names: tables are found by [`table_key`] under these rules.
+    pub rules: IdentifierRules,
 }
 
 impl ErTable {
     pub fn key(&self) -> String {
         table_key(
+            self.rules,
             self.definition.schema_name.as_deref(),
             &self.definition.name,
         )
@@ -84,12 +88,13 @@ impl ErTable {
     }
 }
 
-/// The key a table is found by: schema and name, compared without case.
-pub fn table_key(schema: Option<&str>, name: &str) -> String {
+/// The key a table is found by: schema and name, matched by the engine's identifier `rules`, so
+/// two tables differing only in case stay apart where the engine tells them apart.
+pub fn table_key(rules: IdentifierRules, schema: Option<&str>, name: &str) -> String {
     format!(
         "{}.{}",
-        schema.unwrap_or_default().to_lowercase(),
-        name.to_lowercase()
+        rules.match_key(schema.unwrap_or_default()),
+        rules.match_key(name)
     )
 }
 
@@ -120,8 +125,8 @@ pub fn relations(tables: &[ErTable]) -> Vec<Relation> {
                 .as_deref()
                 .or(table.definition.schema_name.as_deref());
             let target = index
-                .get(&table_key(schema, &key.referenced_table))
-                .or_else(|| index.get(&table_key(None, &key.referenced_table)));
+                .get(&table_key(table.rules, schema, &key.referenced_table))
+                .or_else(|| index.get(&table_key(table.rules, None, &key.referenced_table)));
             if let Some(&to) = target {
                 found.push(Relation {
                     from,
@@ -208,43 +213,18 @@ pub fn to_svg(tables: &[ErTable], relations: &[Relation], show_schema: bool) -> 
     );
     for relation in relations {
         let (from, to) = (&tables[relation.from], &tables[relation.to]);
-        let (fr, tr) = (
-            from.rect().translate(vec2(-ox, -oy)),
-            to.rect().translate(vec2(-ox, -oy)),
-        );
-        for (from_column, to_column) in &relation.pairs {
-            let y_from = from
-                .row_y(from_column)
-                .unwrap_or(from.position.y + HEADER / 2.0)
-                - oy;
-            let y_to = to.row_y(to_column).unwrap_or(to.position.y + HEADER / 2.0) - oy;
-            let (start, start_dir, end, end_dir, reach) = if relation.from == relation.to {
-                (
-                    pos2(fr.right(), y_from),
-                    1.0,
-                    pos2(fr.right(), y_to),
-                    1.0,
-                    40.0,
-                )
-            } else {
-                let overlap = fr.left() < tr.right() && tr.left() < fr.right();
-                let (start, sd, end, ed) = link_ends(fr, tr, y_from, y_to);
-                let reach = if overlap {
-                    36.0 + (y_to - y_from).abs() * 0.08
-                } else {
-                    ((end.x - start.x).abs() * 0.5).max(30.0)
-                };
-                (start, sd, end, ed, reach)
-            };
+        for pair in &relation.pairs {
+            let [start, c1, c2, end] = relation_curve(from, to, relation.from == relation.to, pair)
+                .map(|p| p - vec2(ox, oy));
             let _ = writeln!(
                 svg,
                 r#"<path d="M{:.1},{:.1} C{:.1},{:.1} {:.1},{:.1} {:.1},{:.1}"><title>{}</title></path>"#,
                 start.x,
                 start.y,
-                start.x + reach * start_dir,
-                start.y,
-                end.x + reach * end_dir,
-                end.y,
+                c1.x,
+                c1.y,
+                c2.x,
+                c2.y,
                 end.x,
                 end.y,
                 xml_escape(&relation.name)
@@ -406,7 +386,6 @@ pub fn auto_layout(tables: &mut [ErTable]) {
     }
 }
 
-/// The diagram document.
 /// Only the key columns: primary key and foreign-key columns.
 fn keys_only(definition: &TableDefinition) -> TableDefinition {
     let fk: Vec<String> = definition
@@ -444,10 +423,11 @@ fn neighbours(
             }
         }
     }
-    let key_of = |d: &TableDefinition| table_key(d.schema_name.as_deref(), &d.name);
+    let rules = session.dialect().identifier_rules();
+    let key_of = |d: &TableDefinition| table_key(rules, d.schema_name.as_deref(), &d.name);
     let mut chosen: std::collections::HashSet<String> = picked
         .iter()
-        .map(|n| table_key(n.schema_name.as_deref(), &n.name))
+        .map(|n| table_key(rules, n.schema_name.as_deref(), &n.name))
         .collect();
     for _ in 0..depth {
         let mut next = chosen.clone();
@@ -455,6 +435,7 @@ fn neighbours(
             let k = key_of(d);
             for fk in &d.foreign_keys {
                 let target = table_key(
+                    rules,
                     fk.referenced_schema.as_deref().or(d.schema_name.as_deref()),
                     &fk.referenced_table,
                 );
@@ -593,13 +574,13 @@ pub struct PendingTable {
 }
 
 impl PendingTable {
-    pub fn new(table: &TableDefinition) -> Self {
+    pub fn new(table: &TableDefinition, rules: IdentifierRules) -> Self {
         let mut original = table.clone();
         for c in &mut original.columns {
             c.original_name = Some(c.name.clone());
         }
         Self {
-            key: table_key(table.schema_name.as_deref(), &table.name),
+            key: table_key(rules, table.schema_name.as_deref(), &table.name),
             modified: original.clone(),
             original,
             changes: 0,
@@ -890,6 +871,45 @@ impl Notation {
     }
 }
 
+/// The Bézier points of one column pair's line, in diagram pixels: the one geometry the SVG
+/// and PDF exports share (the canvas draws the same curve through [`canvas::link`]).
+pub(crate) fn relation_curve(
+    from: &ErTable,
+    to: &ErTable,
+    same: bool,
+    pair: &(String, String),
+) -> [Pos2; 4] {
+    let (fr, tr) = (from.rect(), to.rect());
+    let y_from = from
+        .row_y(&pair.0)
+        .unwrap_or(from.position.y + HEADER / 2.0);
+    let y_to = to.row_y(&pair.1).unwrap_or(to.position.y + HEADER / 2.0);
+    let (start, sd, end, ed, reach) = if same {
+        (
+            pos2(fr.right(), y_from),
+            1.0,
+            pos2(fr.right(), y_to),
+            1.0,
+            40.0,
+        )
+    } else {
+        let overlap = fr.left() < tr.right() && tr.left() < fr.right();
+        let (start, sd, end, ed) = link_ends(fr, tr, y_from, y_to);
+        let reach = if overlap {
+            36.0 + (y_to - y_from).abs() * 0.08
+        } else {
+            ((end.x - start.x).abs() * 0.5).max(30.0)
+        };
+        (start, sd, end, ed, reach)
+    };
+    [
+        start,
+        pos2(start.x + reach * sd, start.y),
+        pos2(end.x + reach * ed, end.y),
+        end,
+    ]
+}
+
 /// The side of each box a relation line leaves from, as [`canvas::link`] picks it.
 fn link_ends(from: Rect, to: Rect, y_from: f32, y_to: f32) -> (Pos2, f32, Pos2, f32) {
     let overlap = from.left() < to.right() && to.left() < from.right();
@@ -1054,11 +1074,12 @@ impl ErDiagramDocument {
         let index = match self.pending.iter().position(|p| p.key == key) {
             Some(i) => i,
             None => {
+                let rules = self.session.dialect().identifier_rules();
                 let original = self
                     .originals
                     .iter()
-                    .find(|o| table_key(o.schema_name.as_deref(), &o.name) == key)?;
-                self.pending.push(PendingTable::new(original));
+                    .find(|o| table_key(rules, o.schema_name.as_deref(), &o.name) == key)?;
+                self.pending.push(PendingTable::new(original, rules));
                 self.pending.len() - 1
             }
         };
@@ -1084,7 +1105,13 @@ impl ErDiagramDocument {
         let Some(parent) = self
             .originals
             .iter()
-            .find(|o| table_key(o.schema_name.as_deref(), &o.name) == parent_key)
+            .find(|o| {
+                table_key(
+                    self.session.dialect().identifier_rules(),
+                    o.schema_name.as_deref(),
+                    &o.name,
+                ) == parent_key
+            })
             .cloned()
         else {
             return Ok(());
@@ -1247,6 +1274,7 @@ impl ErDiagramDocument {
     /// of its table when there are some, the definition as read otherwise (keys only when the
     /// view asks for it), then recomputes the lines and the drawing cache.
     fn apply_keys_only(&mut self) {
+        let rules = self.session.dialect().identifier_rules();
         for t in &mut self.tables {
             let k = t.key();
             let pending = self
@@ -1257,7 +1285,7 @@ impl ErDiagramDocument {
             let read = self
                 .originals
                 .iter()
-                .find(|o| table_key(o.schema_name.as_deref(), &o.name) == k);
+                .find(|o| table_key(rules, o.schema_name.as_deref(), &o.name) == k);
             if let Some(d) = pending.or(read) {
                 t.definition = if self.keys_only {
                     keys_only(d)
@@ -1865,7 +1893,8 @@ impl ErDiagramDocument {
                 Stroke::new(1.0, note_palette.note_stroke),
                 egui::StrokeKind::Inside,
             );
-            painter.text(
+            // The text stays on its card: a long note is cut at the card's edge.
+            painter.with_clip_rect(r.intersect(rect)).text(
                 r.left_top() + vec2(6.0, 6.0) * zoom,
                 Align2::LEFT_TOP,
                 &note.text,
@@ -1877,6 +1906,9 @@ impl ErDiagramDocument {
                 Id::unique(("er_note", self.id, i)),
                 Sense::click_and_drag(),
             );
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Label, true, note.text.clone())
+            });
             if response.drag_started() {
                 self.moving_note = Some(i);
             }
@@ -1998,6 +2030,7 @@ impl Document for ErDiagramDocument {
                     } else {
                         definitions
                     };
+                    let rules = self.session.dialect().identifier_rules();
                     // A reload (after applying changes, Refresh) keeps the boxes where they were.
                     let previous: HashMap<String, Pos2> =
                         self.tables.iter().map(|t| (t.key(), t.position)).collect();
@@ -2006,6 +2039,7 @@ impl Document for ErDiagramDocument {
                         .map(|definition| ErTable {
                             definition,
                             position: Pos2::ZERO,
+                            rules,
                         })
                         .collect();
                     let mut placed = !previous.is_empty();
@@ -2437,6 +2471,7 @@ mod tests {
                     .collect(),
             },
             position: Pos2::ZERO,
+            rules: IdentifierRules::CASE_INSENSITIVE,
         }
     }
 
@@ -2454,6 +2489,29 @@ mod tests {
             found.iter().any(|r| r.from == 2 && r.to == 2),
             "a table referencing itself"
         );
+    }
+
+    #[test]
+    fn tables_differing_only_in_case_stay_apart_where_the_engine_tells_them_apart() {
+        let exact = |mut t: ErTable| {
+            t.rules = IdentifierRules::FOLD_LOWER;
+            t
+        };
+        // PostgreSQL: "Orders" and orders are two tables; each key reaches its own.
+        let tables = vec![
+            exact(table("Orders", &[])),
+            exact(table("orders", &[])),
+            exact(table("lines", &["Orders"])),
+        ];
+        assert_ne!(tables[0].key(), tables[1].key());
+        let found = relations(&tables);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].from, found[0].to), (2, 0));
+        // Where case is ignored (SQLite), a reference written in another case still lands.
+        let tables = vec![table("Orders", &[]), table("lines", &["ORDERS"])];
+        assert_eq!(tables[0].key(), table("orders", &[]).key());
+        let found = relations(&tables);
+        assert_eq!((found[0].from, found[0].to), (1, 0));
     }
 
     #[test]
@@ -2514,7 +2572,7 @@ mod tests {
 
 #[cfg(test)]
 mod foreign_key_tests {
-    use super::PendingTable;
+    use super::{IdentifierRules, PendingTable};
     use gogosql_abstractions::{ColumnDefinition, TableDefinition};
 
     fn table(name: &str, columns: &[(&str, &str, bool)]) -> TableDefinition {
@@ -2538,7 +2596,7 @@ mod foreign_key_tests {
         child: &TableDefinition,
         parent: &TableDefinition,
     ) -> Result<(Vec<String>, Vec<ColumnDefinition>), String> {
-        let mut pending = PendingTable::new(child);
+        let mut pending = PendingTable::new(child, IdentifierRules::CASE_INSENSITIVE);
         let added = pending.add_foreign_key(dialect, parent)?;
         Ok((pending.statements, added))
     }
@@ -2595,7 +2653,7 @@ mod foreign_key_tests {
         let customers = table("customers", &[("id", "INTEGER", true)]);
         let products = table("products", &[("id", "INTEGER", true)]);
         let orders = table("orders", &[("id", "INTEGER", true)]);
-        let mut pending = PendingTable::new(&orders);
+        let mut pending = PendingTable::new(&orders, IdentifierRules::CASE_INSENSITIVE);
         pending
             .add_foreign_key(sqlite.as_ref(), &customers)
             .unwrap();
@@ -2633,7 +2691,7 @@ mod foreign_key_tests {
         let mysql = gogosql_provider_mysql::MySqlDialect::instance();
         let customers = table("customers", &[("id", "INT", true)]);
         let orders = table("orders", &[("id", "INT", true)]);
-        let mut pending = PendingTable::new(&orders);
+        let mut pending = PendingTable::new(&orders, IdentifierRules::CASE_INSENSITIVE);
         let first = pending.add_foreign_key(mysql.as_ref(), &customers).unwrap();
         let second = pending.add_foreign_key(mysql.as_ref(), &customers).unwrap();
         assert_eq!(first[0].name, "customers_id");

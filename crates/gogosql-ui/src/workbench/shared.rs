@@ -104,6 +104,24 @@ pub fn reload_keywords(user_data_dir: &std::path::Path) {
     }
 }
 
+/// The query without its `-- keyword:` line: only that header line goes (it is among the
+/// first five), a comment of the same shape further down stays part of the body.
+fn without_keyword_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut dropped = false;
+    for (i, line) in text.lines().enumerate() {
+        if !dropped && i < 5 && keyword_of(line).is_some() {
+            dropped = true;
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 /// The first lines of a file, where a `-- keyword:` line may be.
 fn head_lines(path: &std::path::Path) -> Option<String> {
     use std::io::BufRead;
@@ -128,22 +146,24 @@ fn scan_keywords(root: &std::path::Path) -> Vec<SavedKeyword> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() {
+            // The entry's own type, links not followed: no extra stat, and a link to a parent
+            // folder cannot send the walk round in circles.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
                 walk(&path, found, depth + 1);
-            } else if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
                 && entry
                     .metadata()
                     .is_ok_and(|m| m.len() <= KEYWORD_BODY_LIMIT)
                 && let Some(keyword) = head_lines(&path).and_then(|h| keyword_of(&h))
                 && let Ok(text) = std::fs::read_to_string(&path)
             {
-                let body = text
-                    .lines()
-                    .filter(|l| keyword_of(l).is_none())
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let body = without_keyword_line(&text);
                 found.push(SavedKeyword {
                     keyword,
                     path,
@@ -167,5 +187,14 @@ mod tests {
             Some("top10")
         );
         assert_eq!(keyword_of("select 1"), None);
+    }
+
+    #[test]
+    fn only_the_header_keyword_line_is_dropped() {
+        let text = "-- keyword: top\nselect 1\n\n\n\n-- keyword: kept\nselect 2";
+        assert_eq!(
+            without_keyword_line(text),
+            "select 1\n\n\n\n-- keyword: kept\nselect 2"
+        );
     }
 }

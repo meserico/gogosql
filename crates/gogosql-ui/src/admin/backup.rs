@@ -155,7 +155,7 @@ pub(crate) fn run_native(
         c.env(k, v);
     }
     if let Some(file) = &cmd.stdin_file {
-        let f = std::fs::File::open(file).map_err(|e| GgsError::other(e.to_string()))?;
+        let f = std::fs::File::open(file).map_err(GgsError::from)?;
         c.stdin(Stdio::from(f));
     } else {
         c.stdin(Stdio::null());
@@ -192,7 +192,7 @@ pub(crate) fn run_native(
                 for r in readers {
                     let _ = r.join();
                 }
-                return Err(GgsError::other(e.to_string()));
+                return Err(GgsError::from(e));
             }
         }
     }
@@ -270,7 +270,7 @@ impl Overlay for BackupDialog {
         let p = Palette::of(ui.ctx());
         let mut result = OverlayResult::Keep;
         if let Some(done) = take_finished(&mut self.running) {
-            self.finished = Some(done.map_err(|e| e.to_string()));
+            self.finished = Some(done.map_err(|e| crate::results::file_io::error_text(&e)));
             if self.restore {
                 state.send(crate::commands::AppCommand::InvalidateExplorer {
                     session_id: self.session.id(),
@@ -564,7 +564,7 @@ impl Overlay for RunSqlFile {
                     let descriptor = BackgroundTaskDescriptor::new("Task_ReadingFile")
                         .category(BackgroundTaskCategory::Import);
                     let pending = state.spawn(descriptor, move |_, _| {
-                        read_script(&path).map_err(|e| GgsError::other(e.to_string()))
+                        read_script(&path).map_err(GgsError::from)
                     });
                     self.reading = Some((pending, name));
                 }
@@ -589,7 +589,7 @@ impl Overlay for RunSqlFile {
                     state.send(dialog.continue_on_error(true).boxed());
                     return OverlayResult::Close;
                 }
-                Err(e) => self.error = Some(e.to_string()),
+                Err(e) => self.error = Some(crate::results::file_io::error_text(&e)),
             }
         }
         if let Some(e) = &self.error {

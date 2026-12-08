@@ -116,14 +116,21 @@ impl Overlay for TemplatesOverlay {
                     .max_height(340.0)
                     .show(ui, |ui| {
                         for (i, template) in self.templates.iter().enumerate() {
-                            let label = if template.trigger.is_empty() {
-                                template.name.clone()
-                            } else {
-                                format!("{}  ({})", template.name, template.trigger)
-                            };
-                            if widgets::list_row(ui, i == self.selected, 26.0, &label, |ui| {
-                                ui.label(label.as_str());
-                            })
+                            // Name and trigger drawn side by side: nothing is formatted per row.
+                            if widgets::list_row(
+                                ui,
+                                i == self.selected,
+                                26.0,
+                                &template.name,
+                                |ui| {
+                                    ui.label(template.name.as_str());
+                                    if !template.trigger.is_empty() {
+                                        ui.label(
+                                            RichText::new(template.trigger.as_str()).color(p.muted),
+                                        );
+                                    }
+                                },
+                            )
                             .clicked()
                             {
                                 self.selected = i;
@@ -234,8 +241,17 @@ impl Overlay for TemplatesOverlay {
         }
         ui.add_space(12.0);
         let mut result = OverlayResult::Keep;
+        // A shortcut that cannot be read would be saved and never fire: Save waits for it.
+        let valid = self
+            .templates
+            .iter()
+            .all(|tpl| tpl.shortcut.trim().is_empty() || parse_shortcut(&tpl.shortcut).is_some());
         ui.horizontal(|ui| {
-            if ui.add(AccentButton::new(t("Common_Save"))).clicked() {
+            if ui
+                .add(AccentButton::new(t("Common_Save")).enabled(valid))
+                .on_disabled_hover_text(t("Templates_BadShortcut"))
+                .clicked()
+            {
                 let chosen = self.templates.clone();
                 prefs::update(|p| p.templates = chosen);
                 result = OverlayResult::Close;

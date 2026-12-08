@@ -143,7 +143,7 @@ impl PgListenTool {
                             let task = BackgroundTaskDescriptor::new("PgListen_Opening")
                                 .category(BackgroundTaskCategory::Connection)
                                 .owner(s.id().to_string())
-                                .args(&[&s.descriptor().display_name]);
+                                .args(&[&crate::workspace::connection_name(s.descriptor())]);
                             let pending = state.spawn(task, move |_, _| {
                                 let wake = ctx.clone();
                                 let listener = session.effective_descriptor().and_then(|d| {

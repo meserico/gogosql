@@ -117,7 +117,10 @@ Creates a table or changes an existing one, and applies the change directly.
 - **How:**
   - Tab **Columns, keys and indexes:** name, type, nullable, default, auto-increment, computed
     (and stored) columns, comment, primary key order, indexes (unique, descending columns) and
-    foreign keys (on delete / on update).
+    foreign keys (on delete / on update). The key, the indexes and the foreign keys refer to
+    each column by its row, not its name: renaming a column (even the first of a composite
+    primary key) keeps the key order, the index and foreign key columns, and the script writes
+    only the rename.
   - Tab **CHECK / UNIQUE constraints:** add, edit or drop constraints. A new one is named
     `ck_<table>_<n>` or `uq_<table>_<n>` with the first number no other constraint of the table
     holds, so adding one after a removal never repeats a name.
@@ -162,7 +165,12 @@ Creates a table or changes an existing one, and applies the change directly.
 
 - **Where:** context menu on a view > Edit view…; context menu on a schema > New view….
 - **How:** you edit the query the view stands for; the CREATE VIEW around it is written for you.
-  Save view (Ctrl+S) applies it; saving under another name renames the view. Format lays out
+  Save view (Ctrl+S) applies it; saving under another name renames the view. Whether a name
+  differing only in case is another name follows the engine's own rule (PostgreSQL folds
+  unquoted names to lower case, Oracle to upper case, MySQL compares them as written, the
+  others ignore case); the same rule decides the script and which object the tab follows
+  afterwards, for views, routines and triggers alike. A view whose name holds a dot stays
+  saveable; only a changed name is checked. Format lays out
   the query. New view… asks whether to write the statement by hand or with the query builder.
 - **Notes:** on a connection tagged production, saving asks for confirmation. A definition the
   editor cannot split into its CREATE VIEW and query is shown whole and saved exactly as
@@ -229,10 +237,12 @@ Steps through a stored routine line by line.
 - **Where:** context menu on a package routine > Open package; context menu on a schema >
   Schema and database > New package.
 - **How:** Specification and Body are edited side by side. Load reads a package by name, Compile
-  writes it: the specification first, and when it fails the body is not sent. The log lists
-  each unit and, under "Compilation errors (type, line:column, text):", the engine's errors. Sync body adds a stub for every procedure and function the specification declares
-  and the body lacks (quoted names included; headings inside comments and strings are ignored). On a Production connection Compile needs the acknowledgement checkbox;
-  on a read-only connection it is disabled with the reason on hover.
+  sends both to the apply dialog every administration change uses: it shows them, asks on a
+  Production connection, refuses on a read-only one and runs the specification first; when it
+  fails the body is not run. Once the run ends, the editor lists "Compiled without errors." or,
+  under "Compilation errors (type, line:column, text):", the engine's errors. Sync body adds a
+  stub for every procedure and function the specification declares and the body lacks (quoted
+  names included; headings inside comments and strings are ignored).
 - **Engines:** Oracle.
 
 ## Sequences and triggers

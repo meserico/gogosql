@@ -53,6 +53,9 @@ pub struct ConnectionEditor {
     url_paste: String,
     /// The engine's fields, read once per engine rather than every frame.
     params: Vec<ConnectionParameter>,
+    /// What the General tab derives from the values: the indices of the fields shown and the
+    /// name used when none is typed, with the fingerprint of the values they were built for.
+    derived: Option<(u64, Vec<usize>, String)>,
     tab: Tab,
     size: egui::Vec2,
 }
@@ -77,6 +80,7 @@ impl ConnectionEditor {
             browse: None,
             url_paste: String::new(),
             params: Vec::new(),
+            derived: None,
             tab: Tab::General,
             size: egui::vec2(900.0, 620.0),
         };
@@ -246,8 +250,11 @@ impl ConnectionEditor {
         let manager = state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Testing")
             .category(BackgroundTaskCategory::Connection)
-            .args(&[&descriptor.display_name]);
-        self.status = Status::Working(tf("Connection_Testing", &[&descriptor.display_name]));
+            .args(&[&crate::workspace::connection_name(&descriptor)]);
+        self.status = Status::Working(tf(
+            "Connection_Testing",
+            &[&crate::workspace::connection_name(&descriptor)],
+        ));
         self.test = Some(state.spawn(task, move |_, cancel| manager.test(&descriptor, cancel)));
     }
 
@@ -285,8 +292,11 @@ impl ConnectionEditor {
         let manager = state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Opening")
             .category(BackgroundTaskCategory::Connection)
-            .args(&[&descriptor.display_name]);
-        self.status = Status::Working(tf("Connection_Opening", &[&descriptor.display_name]));
+            .args(&[&crate::workspace::connection_name(&descriptor)]);
+        self.status = Status::Working(tf(
+            "Connection_Opening",
+            &[&crate::workspace::connection_name(&descriptor)],
+        ));
         self.connect =
             Some(state.spawn(task, move |_, cancel| manager.connect(&descriptor, cancel)));
         false
@@ -494,6 +504,17 @@ impl ConnectionEditor {
         ui.add_space(8.0);
     }
 
+    /// A hash of the engine and the values: the derived fields are built again only when it
+    /// moves.
+    fn values_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.provider.as_ref().map(|p| p.0.as_str()).hash(&mut h);
+        self.values.hash(&mut h);
+        self.params.len().hash(&mut h);
+        h.finish()
+    }
+
     /// The General tab: name and the engine's own fields, related ones side by side (host and
     /// port, user and password).
     fn general_tab(&mut self, ui: &mut Ui, state: &AppState) {
@@ -504,10 +525,17 @@ impl ConnectionEditor {
                     .size(13.0),
             );
             let privacy = crate::workspace::prefs::privacy();
+            let key = self.values_key();
+            if self.derived.as_ref().is_none_or(|(k, ..)| *k != key) {
+                let shown = (0..self.params.len())
+                    .filter(|&i| self.is_shown(&self.params, &self.params[i]))
+                    .collect();
+                self.derived = Some((key, shown, self.fallback_name(state)));
+            }
             let placeholder = if privacy {
-                crate::workspace::PRIVACY_MASK.to_string()
+                crate::workspace::PRIVACY_MASK
             } else {
-                self.fallback_name(state)
+                self.derived.as_ref().map_or("", |(.., name)| name.as_str())
             };
             crate::widgets::name_field(
                 ui.add(
@@ -522,23 +550,25 @@ impl ConnectionEditor {
             widgets::hint(ui, t("Hint_Connection_Name"));
         });
         let parameters = std::mem::take(&mut self.params);
-        let visible: Vec<&ConnectionParameter> = parameters
-            .iter()
-            .filter(|p| self.is_shown(&parameters, p))
-            .collect();
+        let shown = self
+            .derived
+            .as_mut()
+            .map(|(_, shown, _)| std::mem::take(shown))
+            .unwrap_or_default();
         panes::card(ui, None, |ui| {
             let mut i = 0;
-            while i < visible.len() {
-                let a = visible[i];
-                let pair = visible
+            while i < shown.len() {
+                let a = &parameters[shown[i]];
+                let pair = shown
                     .get(i + 1)
+                    .map(|&k| &parameters[k])
                     .and_then(|b| paired(a.display_name_key, b.display_name_key).map(|r| (b, r)));
                 match pair {
                     Some((b, ratio)) => {
                         ui.horizontal_top(|ui| {
                             let gap = 14.0;
                             let width = ui.available_width() - gap;
-                            for (param, w) in [(a, width * ratio), (*b, width * (1.0 - ratio))] {
+                            for (param, w) in [(a, width * ratio), (b, width * (1.0 - ratio))] {
                                 ui.allocate_ui_with_layout(
                                     egui::vec2(w, 0.0),
                                     egui::Layout::top_down(egui::Align::Min),
@@ -560,7 +590,10 @@ impl ConnectionEditor {
             }
             ui.checkbox(&mut self.remember, t("Connection_Remember"));
         });
-        drop(visible);
+        // The values may have changed this frame: the next frame compares the fingerprint.
+        if let Some((_, slot, _)) = self.derived.as_mut() {
+            *slot = shown;
+        }
         self.params = parameters;
     }
 
