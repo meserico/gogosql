@@ -39,9 +39,7 @@ impl DataFormat for MarkdownDataFormat {
         _options: &FormatOptions,
         _context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
-        Err(not_supported(
-            "A Markdown table is written for people to read.",
-        ))
+        Err(TransferError::WriteOnlyFormat("Format_Markdown").into())
     }
     fn create_sink(
         &self,
@@ -62,9 +60,11 @@ struct MarkdownSink {
 }
 
 /// Makes a value safe to put in a table cell. A pipe would end the cell and a newline would end
-/// the row, so both are rewritten rather than left to break the table.
+/// the row, so both are rewritten rather than left to break the table. Backslashes are escaped
+/// first, so a value's own `\|` cannot turn the added escape into a literal backslash.
 fn escape(value: &str) -> String {
     value
+        .replace('\\', "\\\\")
         .replace('|', "\\|")
         .replace("\r\n", " ")
         .replace(['\n', '\r'], " ")
@@ -105,5 +105,16 @@ impl DataSink for MarkdownSink {
 
     fn complete(&mut self, _cancel: &CancellationToken) -> GgsResult<()> {
         self.writer.flush().map_err(io_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::escape;
+
+    #[test]
+    fn backslashes_are_escaped_before_pipes() {
+        assert_eq!(escape(r"a\|b"), r"a\\\|b");
+        assert_eq!(escape("a|b\nc"), r"a\|b c");
     }
 }

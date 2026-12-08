@@ -886,6 +886,23 @@ pub struct JobCase<'a> {
     pub body: &'a str,
     /// Counts the rows of the log table.
     pub count_sql: &'a str,
+    /// For a scheduler that starts an enabled job's runs by itself (Oracle): counts the job's
+    /// runs in flight. When set, the job is created and left disabled, and the scenario waits
+    /// for no run to be in flight before "run now" and before the drop, so a run the scheduler
+    /// started on its own never races the test.
+    pub running_sql: Option<&'a str>,
+}
+
+/// Waits (up to 90 s) until `running_sql` counts no run in flight.
+fn wait_idle(session: &Session, running_sql: Option<&str>, failures: &mut Failures) {
+    let Some(sql) = running_sql else { return };
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut running = count(session, sql);
+    while running != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        running = count(session, sql);
+    }
+    failures.check("no run in flight", running == 0, running);
 }
 
 /// Scheduled jobs end to end: the scheduler is detected, a job is created, listed, changed,
@@ -909,7 +926,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     }
     let spec = JobSpec {
         name: short.into(),
-        enabled: true,
+        enabled: case.running_sql.is_none(),
         schedule: ScheduleChange::Set(Schedule::Every(5, IntervalUnit::Minute)),
         body: case.body.into(),
         description: "it job".into(),
@@ -935,7 +952,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     let Some(job) = find_job(session, flavour, short) else {
         return failures.check("listed", false, list_jobs(session, flavour));
     };
-    failures.check("listed enabled", job.enabled, &job);
+    failures.check("listed enabled", job.enabled == spec.enabled, &job);
     failures.check("listed schedule", !job.schedule.trim().is_empty(), &job);
     failures.check(
         "listed body",
@@ -992,7 +1009,13 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         None => failures.check("listed after alter", false, list_jobs(session, flavour)),
     }
 
-    for on in [false, true] {
+    // A self-starting scheduler ends disabled, so it starts no run of its own before "run now".
+    let toggles = if case.running_sql.is_some() {
+        [true, false]
+    } else {
+        [false, true]
+    };
+    for on in toggles {
         if let Err(e) = exec_result(session, &flavour.set_enabled(d, &job, on)) {
             failures.check("enable/disable", false, e);
         }
@@ -1000,6 +1023,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         failures.check(&format!("enabled = {on}"), now == Some(on), now);
     }
 
+    wait_idle(session, case.running_sql, failures);
     let before = count(session, case.count_sql);
     match flavour.run_now(d, &job) {
         Ok(sql) => {
@@ -1022,6 +1046,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         Err(k) => failures.check("run now", false, k),
     }
 
+    wait_idle(session, case.running_sql, failures);
     if let Err(e) = exec_result(session, &flavour.drop(d, &job)) {
         failures.check("drop", false, e);
     }

@@ -230,7 +230,7 @@ pub fn format_settings(
 /// rather than copied and filtered on every frame.
 #[derive(Default)]
 pub struct OpenSessions {
-    key: Option<(u64, usize)>,
+    key: Option<crate::state::SessionsKey>,
     list: Vec<std::sync::Arc<gogosql_data::Session>>,
 }
 
@@ -243,13 +243,14 @@ impl OpenSessions {
 
     /// Brings the list up to date with the connections opened or closed since the last call.
     pub fn refresh(&mut self, state: &crate::state::AppState) {
-        let key = (state.connections.revision(), state.closing_sessions.len());
+        let key = state.sessions_key();
         if self.key != Some(key) {
             self.key = Some(key);
             self.list = state
                 .sessions()
-                .into_iter()
-                .filter(|s| s.is_open())
+                .iter()
+                .filter(|&s| s.is_open())
+                .cloned()
                 .collect();
         }
     }

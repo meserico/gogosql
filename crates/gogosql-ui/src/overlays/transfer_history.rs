@@ -107,8 +107,9 @@ fn open_session(
 ) -> Option<Arc<Session>> {
     let sessions: Vec<Arc<Session>> = state
         .sessions()
-        .into_iter()
-        .filter(|s| s.is_open())
+        .iter()
+        .filter(|&s| s.is_open())
+        .cloned()
         .collect();
     sessions
         .iter()
@@ -370,8 +371,9 @@ impl TransferHistory {
             let connection = waiting.connection;
             if let Some(session) = state
                 .sessions()
-                .into_iter()
-                .find(|s| s.descriptor().id == connection && s.is_open())
+                .iter()
+                .find(|&s| s.descriptor().id == connection && s.is_open())
+                .cloned()
             {
                 let waiting = self.waiting.take().expect("checked above");
                 open_wizard(state, Some(session), waiting.what);

@@ -650,6 +650,8 @@ pub struct StoredColumn {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StoredForeignKey {
     pub columns: Vec<String>,
+    /// The schema written before the referenced table; `None` when the statement names none.
+    pub referenced_schema: Option<String>,
     pub referenced_table: String,
     pub deferral: gogosql_abstractions::ForeignKeyDeferral,
     pub match_kind: gogosql_abstractions::ForeignKeyMatch,
@@ -672,11 +674,17 @@ impl StoredTable {
             .find(|c| c.name.eq_ignore_ascii_case(name))
     }
 
-    /// What the statement says of the key with these columns and referenced table.
+    /// What the statement says of the key with these columns and referenced table. The schema
+    /// is compared when both sides name one, so keys pointing at same-named tables in different
+    /// attached databases are told apart.
     pub fn foreign_key(&self, key: &ForeignKeyDefinition) -> Option<&StoredForeignKey> {
         self.foreign_keys.iter().find(|k| {
             k.referenced_table
                 .eq_ignore_ascii_case(&key.referenced_table)
+                && match (&k.referenced_schema, &key.referenced_schema) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => true,
+                }
                 && k.columns.len() == key.columns.len()
                 && k.columns
                     .iter()
@@ -716,12 +724,24 @@ pub fn read_stored_table(create_sql: &str, options: Option<&SplitterOptions>) ->
     let Some(close) = matching(&tokens, i) else {
         return out;
     };
-    for (at, t) in tokens[close + 1..].iter().enumerate() {
-        if t.is("STRICT") {
-            out.storage.strict = true;
-        } else if t.is("WITHOUT") && tokens.get(close + 2 + at).is_some_and(|n| n.is("ROWID")) {
-            out.storage.without_rowid = true;
+    // Only the comma-separated option list right after `)`: anything else ends it.
+    let mut at = close + 1;
+    loop {
+        match tokens.get(at) {
+            Some(t) if t.is("STRICT") => {
+                out.storage.strict = true;
+                at += 1;
+            }
+            Some(t) if t.is("WITHOUT") && tokens.get(at + 1).is_some_and(|n| n.is("ROWID")) => {
+                out.storage.without_rowid = true;
+                at += 2;
+            }
+            _ => break,
         }
+        if !tokens.get(at).is_some_and(|t| t.punct(",")) {
+            break;
+        }
+        at += 1;
     }
     for item in split_top(&tokens[i + 1..close], |t| t.punct(",")) {
         let mut body: &[Tok] = &item;
@@ -778,11 +798,12 @@ fn push_stored_key(keys: &mut Vec<StoredForeignKey>, tokens: &[Tok], columns: Ve
     if !tokens.first().is_some_and(|t| t.is("REFERENCES")) {
         return;
     }
-    let Some((_, referenced_table, _)) = read_name(&tokens[1..]) else {
+    let Some((referenced_schema, referenced_table, _)) = read_name(&tokens[1..]) else {
         return;
     };
     let mut key = StoredForeignKey {
         columns,
+        referenced_schema,
         referenced_table,
         ..Default::default()
     };
@@ -865,6 +886,35 @@ mod tests {
             ]
         );
         assert_eq!(stored.foreign_keys[1].columns, vec!["q", "r"]);
+    }
+
+    /// Text after the option list never sets an option, and the referenced schema is kept.
+    #[test]
+    fn the_option_list_stops_at_the_first_other_token_and_keys_keep_their_schema() {
+        let stored = read_stored_table(
+            "CREATE TABLE t (a INT REFERENCES aux.parent (id)) ; STRICT WITHOUT ROWID",
+            None,
+        );
+        assert!(!stored.storage.strict && !stored.storage.without_rowid);
+        let stored = read_stored_table("CREATE TABLE t (a INT) junk STRICT", None);
+        assert!(!stored.storage.strict);
+        let stored = read_stored_table(
+            "CREATE TABLE t (a INT REFERENCES aux.parent (id) MATCH FULL) STRICT, WITHOUT ROWID",
+            None,
+        );
+        assert!(stored.storage.strict && stored.storage.without_rowid);
+        assert_eq!(
+            stored.foreign_keys[0].referenced_schema.as_deref(),
+            Some("aux")
+        );
+        let key = |schema: &str| ForeignKeyDefinition {
+            columns: vec!["a".into()],
+            referenced_schema: Some(schema.into()),
+            referenced_table: "parent".into(),
+            ..Default::default()
+        };
+        assert!(stored.foreign_key(&key("AUX")).is_some());
+        assert!(stored.foreign_key(&key("main")).is_none());
     }
 
     /// Every prefix of a script, and random sequences of its words, read without panicking:

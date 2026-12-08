@@ -1,14 +1,15 @@
 //! Excel workbooks: read with calamine, written with rust_xlsxwriter.
 
 use crate::format::*;
+use crate::formats::sheet_stream::{SheetStream, unique_names};
 use crate::text::{
     MAX_EXACT, decimal_fits_double, format_interval_text, format_value, unique_sheet_name,
 };
-use calamine::{Data, Reader};
+use calamine::{Data, DataRef, Reader};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use gogosql_abstractions::{
-    CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
-    GgsResult, Interval, Value, ValueKind, base64_lite,
+    CancellationToken, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting, GgsResult,
+    Interval, Value, base64_lite,
 };
 use rust_xlsxwriter::{Format, Workbook};
 use std::collections::HashSet;
@@ -64,14 +65,17 @@ impl DataFormat for ExcelDataFormat {
         options: &FormatOptions,
         context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
-        Ok(Box::new(ExcelSource {
-            input: Some(input),
-            row_limit: context.row_limit,
-            has_header: option_flag(options, HAS_HEADER_SETTING, true),
+        let has_header = option_flag(options, HAS_HEADER_SETTING, true);
+        let read = ExcelRead {
             sheet_name: options.text(SHEET_NAME_SETTING, ""),
-            sheet: None,
-            next_row: 0,
-            schema: None,
+            has_header,
+            // The header row comes on top of the rows asked for.
+            max_rows: context
+                .row_limit
+                .map(|n| n.saturating_add(usize::from(has_header))),
+        };
+        Ok(Box::new(ExcelSource {
+            stream: SheetStream::spawn(move |out| read.run(input, out)),
         }))
     }
     fn create_sink(
@@ -94,21 +98,13 @@ impl DataFormat for ExcelDataFormat {
 
 // ---- reading -------------------------------------------------------------------------------------
 
+/// Reads the chosen sheet as a stream of rows: see [`SheetStream`].
 struct ExcelSource {
-    input: Option<Input>,
-    /// At most this many data rows are wanted (a preview); `None` reads the whole sheet.
-    row_limit: Option<usize>,
-    has_header: bool,
-    sheet_name: String,
-    /// The chosen sheet's cells, read once; rows are converted from it a batch at a time.
-    sheet: Option<calamine::Range<Data>>,
-    /// The next row of `sheet` to hand over, relative to its first row.
-    next_row: usize,
-    schema: Option<DataSchema>,
+    stream: SheetStream,
 }
 
 fn excel_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
-    invalid_operation(format!("The workbook could not be read: {error}"))
+    file_not_valid("Format_Xlsx", error)
 }
 
 /// The column letters of a zero-based column: A, B, ..., Z, AA, ...
@@ -149,124 +145,156 @@ fn cell_value(data: &Data) -> Value {
     }
 }
 
-/// The first `rows` rows of a sheet, read cell by cell and stopped there: a preview of a huge
-/// sheet never parses the rest of it.
-fn first_rows<RS: std::io::Read + std::io::Seek>(
-    workbook: &mut calamine::Xlsx<RS>,
-    sheet: &str,
-    rows: usize,
-) -> GgsResult<calamine::Range<Data>> {
-    let mut reader = workbook
-        .worksheet_cells_reader(sheet)
-        .map_err(excel_error)?;
-    let mut cells = Vec::new();
-    let mut first_row = None;
-    while let Some(cell) = reader.next_cell().map_err(excel_error)? {
-        let (row, column) = cell.get_position();
-        let first = *first_row.get_or_insert(row);
-        if row.saturating_sub(first) as usize >= rows {
-            break;
-        }
-        cells.push(calamine::Cell::new(
-            (row, column),
-            Data::from(cell.get_value().clone()),
-        ));
-    }
-    Ok(calamine::Range::from_sparse(cells))
+/// Where a sheet's values are: the first and last rows and columns holding one.
+#[derive(Debug, Clone, Copy)]
+struct Bounds {
+    first_row: u32,
+    last_row: u32,
+    first_column: u32,
+    last_column: u32,
 }
 
-impl ExcelSource {
-    fn load(&mut self) -> GgsResult<()> {
-        if self.sheet.is_some() {
-            return Ok(());
-        }
-        let input = self
-            .input
-            .take()
-            .ok_or_else(|| invalid_operation("The file was already read."))?;
+/// What the reader thread needs to know.
+struct ExcelRead {
+    sheet_name: String,
+    has_header: bool,
+    /// The most rows read from the sheet's first row on, header included; `None` reads all.
+    max_rows: Option<usize>,
+}
+
+impl ExcelRead {
+    /// Whether `row` is past the rows wanted, counted from the sheet's first row.
+    fn past_limit(&self, first_row: u32, row: u32) -> bool {
+        self.max_rows
+            .is_some_and(|m| (row.saturating_sub(first_row) as usize) >= m)
+    }
+
+    /// Reads the workbook in two passes over the chosen sheet's cells, never holding the sheet:
+    /// the first finds where the values are and reads the header, the second hands over the
+    /// rows as they complete.
+    fn run<RS: std::io::Read + std::io::Seek>(
+        self,
+        input: RS,
+        out: &crate::formats::sheet_stream::RowSender,
+    ) -> GgsResult<()> {
         // The archive is read in place: its parts are found by seeking, never copied whole.
         let mut workbook = calamine::Xlsx::new(input).map_err(excel_error)?;
         let names = workbook.sheet_names();
-
         // The sheet name setting defaults to the name this application writes, which a workbook
         // made anywhere else does not have. A name the workbook does not contain means the first
         // sheet, rather than a failure the user can only fix by guessing a name.
+        let wanted = self.sheet_name.trim().to_lowercase();
         let chosen = names
             .iter()
-            .find(|n| {
-                !self.sheet_name.is_empty() && n.to_lowercase() == self.sheet_name.to_lowercase()
-            })
+            .find(|n| !wanted.is_empty() && n.to_lowercase() == wanted)
             .or_else(|| names.first())
             .cloned();
-
         let Some(chosen) = chosen else {
-            self.schema = Some(DataSchema::default());
-            self.sheet = Some(calamine::Range::default());
+            out.columns(Vec::new());
             return Ok(());
         };
-        let range = match self.row_limit {
-            // The header row comes on top of the rows asked for.
-            Some(limit) => first_rows(
-                &mut workbook,
-                &chosen,
-                limit.saturating_add(usize::from(self.has_header)),
-            )?,
-            None => workbook.worksheet_range(&chosen).map_err(excel_error)?,
-        };
-        let first_column = range.start().map(|(_, c)| c).unwrap_or(0);
-        let (_, width) = range.get_size();
-        let mut rows = range.rows();
 
-        let names: Vec<String> = if self.has_header {
-            match rows.next() {
-                Some(header) => {
-                    let mut taken = HashSet::new();
-                    (0..width)
-                        .map(|i| {
-                            let base = match header.get(i) {
-                                Some(Data::Empty) | None => column_letters(first_column + i as u32),
-                                Some(d) => crate::text::format_value(&cell_value(d)),
-                            };
-                            // Two headers spelled alike would key one column over the other.
-                            let mut name = base.clone();
-                            let mut suffix = 2;
-                            while !taken.insert(name.to_lowercase()) {
-                                name = format!("{base}_{suffix}");
-                                suffix += 1;
-                            }
-                            name
-                        })
-                        .collect()
+        // Pass one: the bounds of the values and the header row's cells.
+        let mut bounds: Option<Bounds> = None;
+        let mut header: Vec<(u32, Value)> = Vec::new();
+        {
+            let mut reader = workbook
+                .worksheet_cells_reader(&chosen)
+                .map_err(excel_error)?;
+            while let Some(cell) = reader.next_cell().map_err(excel_error)? {
+                if matches!(cell.get_value(), DataRef::Empty) {
+                    continue;
                 }
-                None => Vec::new(),
+                let (row, column) = cell.get_position();
+                let b = bounds.get_or_insert(Bounds {
+                    first_row: row,
+                    last_row: row,
+                    first_column: column,
+                    last_column: column,
+                });
+                if self.past_limit(b.first_row, row) {
+                    break;
+                }
+                b.last_row = b.last_row.max(row);
+                b.first_column = b.first_column.min(column);
+                b.last_column = b.last_column.max(column);
+                if self.has_header && row == b.first_row {
+                    header.push((column, cell_value(&Data::from(cell.get_value().clone()))));
+                }
             }
-        } else {
-            (0..width)
-                .map(|i| column_letters(first_column + i as u32))
-                .collect()
+        }
+        let Some(bounds) = bounds else {
+            out.columns(Vec::new());
+            return Ok(());
         };
+        let width = (bounds.last_column - bounds.first_column) as usize + 1;
+        let names: Vec<String> = (0..width as u32)
+            .map(|i| {
+                let column = bounds.first_column + i;
+                header
+                    .iter()
+                    .find(|(c, _)| *c == column)
+                    .map(|(_, v)| format_value(v))
+                    .filter(|_| self.has_header)
+                    .unwrap_or_else(|| column_letters(column))
+            })
+            .collect();
+        drop(header);
+        if !out.columns(unique_names(names)) {
+            return Ok(());
+        }
 
-        // The rows after the header, if there is one.
-        self.next_row = usize::from(self.has_header && range.height() > 0);
-        self.schema = Some(DataSchema {
-            columns: names
-                .into_iter()
-                .map(|name| DataColumn {
-                    name,
-                    kind: ValueKind::Text,
-                    is_nullable: true,
-                })
-                .collect(),
-        });
-        self.sheet = Some(range);
+        // Pass two: the rows after the header, each sent once its last cell is read. Rows with
+        // nothing in them between two rows of values are rows of missing values.
+        let mut reader = workbook
+            .worksheet_cells_reader(&chosen)
+            .map_err(excel_error)?;
+        let mut next_row = bounds.first_row + u32::from(self.has_header);
+        let mut current: Option<(u32, Vec<Value>)> = None;
+        while let Some(cell) = reader.next_cell().map_err(excel_error)? {
+            if matches!(cell.get_value(), DataRef::Empty) {
+                continue;
+            }
+            let (row, column) = cell.get_position();
+            if self.past_limit(bounds.first_row, row) || row > bounds.last_row {
+                break;
+            }
+            if row < next_row && current.as_ref().is_none_or(|(r, _)| *r != row) {
+                continue;
+            }
+            if current.as_ref().is_none_or(|(r, _)| *r != row) {
+                if let Some((_, cells)) = current.take()
+                    && !out.row(cells)
+                {
+                    return Ok(());
+                }
+                while next_row < row {
+                    if !out.row(Vec::new()) {
+                        return Ok(());
+                    }
+                    next_row += 1;
+                }
+                current = Some((row, vec![Value::Null; width]));
+                next_row = row + 1;
+            }
+            if let Some((_, cells)) = current.as_mut()
+                && let Some(slot) = column
+                    .checked_sub(bounds.first_column)
+                    .and_then(|i| cells.get_mut(i as usize))
+            {
+                *slot = cell_value(&Data::from(cell.get_value().clone()));
+            }
+        }
+        if let Some((_, cells)) = current {
+            out.row(cells);
+        }
         Ok(())
     }
 }
 
 impl DataSource for ExcelSource {
     fn read_schema(&mut self, _cancel: &CancellationToken) -> GgsResult<DataSchema> {
-        self.load()?;
-        Ok(self.schema.clone().unwrap_or_default())
+        self.stream.schema()
     }
 
     fn read_batch(
@@ -274,23 +302,7 @@ impl DataSource for ExcelSource {
         batch_size: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
-        self.load()?;
-        let width = self.schema.as_ref().map_or(0, |s| s.columns.len());
-        let sheet = self.sheet.as_ref().expect("loaded");
-        let end = sheet
-            .height()
-            .min(self.next_row.saturating_add(batch_size.max(1)));
-        let mut batch = Vec::with_capacity(end.saturating_sub(self.next_row));
-        for row in self.next_row..end {
-            check(cancel)?;
-            batch.push(
-                (0..width)
-                    .map(|i| sheet.get((row, i)).map(cell_value).unwrap_or(Value::Null))
-                    .collect(),
-            );
-        }
-        self.next_row = end;
-        Ok(if batch.is_empty() { None } else { Some(batch) })
+        self.stream.read_batch(batch_size, cancel)
     }
 }
 
@@ -336,10 +348,11 @@ impl ExcelSink {
     fn begin(&mut self, table_name: &str, schema: &DataSchema) -> GgsResult<()> {
         let name = unique_sheet_name(table_name, &mut self.taken, MAX_SHEET_NAME_LENGTH);
         if schema.columns.len() > MAX_COLUMNS {
-            return Err(invalid_operation(format!(
-                "A worksheet holds at most {MAX_COLUMNS} columns; this table has {}.",
-                schema.columns.len()
-            )));
+            return Err(TransferError::TooManyColumns {
+                max: MAX_COLUMNS,
+                count: schema.columns.len(),
+            }
+            .into());
         }
         // Constant memory: each row is written to a temporary file as soon as the next one
         // starts, so a large export never holds its cells in memory. Rows arrive in order, which
@@ -377,9 +390,10 @@ impl ExcelSink {
             check(cancel)?;
             let r = self.next_row;
             if r >= MAX_ROWS {
-                return Err(invalid_operation(format!(
-                    "A worksheet holds at most {MAX_ROWS} rows; the export has more."
-                )));
+                return Err(TransferError::TooManyRows {
+                    max: MAX_ROWS as usize,
+                }
+                .into());
             }
             for c in 0..self.columns {
                 let col = c as u16;

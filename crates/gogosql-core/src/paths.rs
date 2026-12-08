@@ -6,8 +6,9 @@ const PRODUCT_FOLDER_NAME: &str = "GoGoSql";
 
 /// The folders the application keeps its files in, under the user's application data folder.
 ///
-/// The root is `%APPDATA%` on Windows, and `$XDG_CONFIG_HOME` (else `~/.config`) on Linux *and*
-/// macOS, so the files earlier versions wrote are found again: the XDG folder on every Unix, not to `~/Library/Application Support`.
+/// The root is `%APPDATA%` on Windows, and `$XDG_CONFIG_HOME` (else `~/.config`) on Linux and
+/// on macOS too: macOS uses `~/.config/GoGoSql`, not `~/Library/Application Support`, so the
+/// files earlier versions wrote are found again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppPaths {
     user_data_dir: PathBuf,

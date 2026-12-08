@@ -118,6 +118,8 @@ pub enum AppCommand {
     /// Saves an export definition as a repeatable task (the scheduler writes it off the
     /// interface thread).
     SaveExportAsTask(Box<gogosql_persistence::scheduler::SavedExport>),
+    /// Stops a running plugin invocation (cancels its token and any query it is waiting on).
+    StopPluginRun(u64),
     /// Closes a document; `force` skips the unsaved-work question.
     CloseDocument {
         id: crate::documents::DocumentId,
@@ -136,6 +138,8 @@ pub enum AppCommand {
     /// Asks, then forgets a saved connection.
     DeleteConnection(uuid::Uuid),
     DeleteConnectionConfirmed(uuid::Uuid),
+    /// Saves (or replaces) a connection in the background, then reloads the list.
+    SaveConnection(Box<ConnectionDescriptor>),
     /// Opens a session for a saved descriptor.
     Connect(ConnectionDescriptor),
     /// A session finished opening (from the connection editor or a saved entry).
@@ -145,6 +149,7 @@ pub enum AppCommand {
     },
     Disconnect(uuid::Uuid),
     DisconnectActive,
+    /// Reads the saved connections again, in the background.
     ReloadSavedConnections,
 
     // ---- explorer and objects --------------------------------------------------------------
@@ -276,6 +281,7 @@ impl AppCommand {
             Self::SaveActive => "SaveActive",
             Self::SaveActiveAs => "SaveActiveAs",
             Self::SaveExportAsTask(_) => "SaveExportAsTask",
+            Self::StopPluginRun(_) => "StopPluginRun",
             Self::CloseDocument { .. } => "CloseDocument",
             Self::SaveAndCloseDocument(_) => "SaveAndCloseDocument",
             Self::Quit => "Quit",
@@ -285,6 +291,7 @@ impl AppCommand {
             Self::DuplicateConnection(_) => "DuplicateConnection",
             Self::DeleteConnection(_) => "DeleteConnection",
             Self::DeleteConnectionConfirmed(_) => "DeleteConnectionConfirmed",
+            Self::SaveConnection(_) => "SaveConnection",
             Self::Connect(_) => "Connect",
             Self::Connected { .. } => "Connected",
             Self::Disconnect(_) => "Disconnect",

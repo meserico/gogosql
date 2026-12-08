@@ -5,7 +5,7 @@
 //! connection menu of the Connections tool and its drag-and-drop folders.
 
 use super::{
-    ExplorerTool, NodeAction, ROOT, ViewOptions, context_menu, kind_icon, node_caption,
+    ExplorerTool, NodeAction, ROOT, ViewOptions, context_menu, kind_icon, node_caption, node_color,
     open_command,
 };
 use crate::commands::AppCommand;
@@ -967,16 +967,6 @@ fn column_row(
         }
     }
     response
-}
-
-fn node_color(p: &Palette, kind: MetadataNodeKind) -> egui::Color32 {
-    match kind {
-        MetadataNodeKind::Table => p.accent,
-        MetadataNodeKind::View | MetadataNodeKind::MaterializedView => p.success,
-        MetadataNodeKind::Procedure | MetadataNodeKind::Function => p.warning,
-        MetadataNodeKind::Folder => p.muted,
-        _ => p.foreground.gamma_multiply(0.75),
-    }
 }
 
 /// The height of a column row (fixed, so a column lays out only the rows in view).

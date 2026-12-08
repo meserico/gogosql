@@ -8,9 +8,11 @@ pub mod copy;
 pub mod db_copy;
 pub mod encoding;
 pub mod endpoint;
+pub mod errors;
 pub mod format;
 pub mod formats;
 pub mod inference;
+pub mod insertable;
 pub mod registry;
 pub mod saved;
 pub mod service;
@@ -21,6 +23,7 @@ pub use catalogue::export_catalogue;
 pub use colors::ExportColors;
 pub use copy::{COPY_FORMATS, copy_rows_as};
 pub use endpoint::{CatalogueSource, TransferEndpoint};
+pub use errors::TransferError;
 pub use format::{
     Batches, DataFormat, DataSink, DataSource, Input, MultiTableDataSink, Output, ReadSeek,
     TableName, TransferContext,

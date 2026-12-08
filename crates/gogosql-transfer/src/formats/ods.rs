@@ -4,15 +4,17 @@
 //! here: the reader keeps to the stored value of each cell (not its locale display) and expands
 //! repeated rows and cells.
 
+use crate::encoding::{TextAt, decode};
 use crate::format::*;
+use crate::formats::sheet_stream::{SheetStream, unique_names};
 use crate::formats::xml::resolve_reference;
 use crate::text::{
     MAX_EXACT, decimal_fits_double, format_value, unique_sheet_name, xml_escape_attribute,
     xml_escape_text, xml_sanitize,
 };
 use gogosql_abstractions::{
-    CancellationToken, DataColumn, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting,
-    GgsResult, Value, ValueKind,
+    CancellationToken, DataRow, DataSchema, FormatId, FormatOptions, FormatSetting, GgsResult,
+    Value,
 };
 use quick_xml::events::{BytesStart, Event};
 use std::collections::HashSet;
@@ -74,13 +76,17 @@ impl DataFormat for OpenDocumentSpreadsheetFormat {
         options: &FormatOptions,
         context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
-        Ok(Box::new(OdsSource {
-            input: Some(input),
-            row_limit: context.row_limit,
-            has_header: option_flag(options, HAS_HEADER_SETTING, true),
+        let has_header = option_flag(options, HAS_HEADER_SETTING, true);
+        let read = OdsRead {
             sheet_name: options.text(SHEET_NAME_SETTING, ""),
-            rows: None,
-            schema: None,
+            has_header,
+            // The header row comes on top of the rows asked for.
+            max_rows: context
+                .row_limit
+                .map_or(MAXIMUM_ROWS, |n| n.saturating_add(usize::from(has_header))),
+        };
+        Ok(Box::new(OdsSource {
+            stream: SheetStream::spawn(move |out| read.run(input, out)),
         }))
     }
     fn create_sink(
@@ -101,45 +107,26 @@ impl DataFormat for OpenDocumentSpreadsheetFormat {
     }
 }
 
-/// Makes header names unique, case-insensitively, by suffixing `_2`, `_3`, ...
-fn unique_names(names: Vec<String>) -> Vec<String> {
-    let mut taken = std::collections::HashSet::new();
-    names
-        .into_iter()
-        .map(|name| {
-            let mut candidate = name.clone();
-            let mut n = 2;
-            while !taken.insert(candidate.to_lowercase()) {
-                candidate = format!("{name}_{n}");
-                n += 1;
-            }
-            candidate
-        })
-        .collect()
-}
-
 // ---- reading -------------------------------------------------------------------------------------
 
+/// Reads the chosen sheet as a stream of rows: see [`SheetStream`].
 struct OdsSource {
-    input: Option<Input>,
-    /// At most this many data rows are wanted (a preview); `None` reads the whole sheet.
-    row_limit: Option<usize>,
-    has_header: bool,
-    sheet_name: String,
-    rows: Option<std::vec::IntoIter<Vec<String>>>,
-    schema: Option<DataSchema>,
+    stream: SheetStream,
 }
 
 fn ods_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
-    invalid_operation(format!("The spreadsheet is not valid: {error}"))
+    file_not_valid("Format_Ods", error)
 }
 
-fn attribute(start: &BytesStart<'_>, local: &str) -> GgsResult<Option<String>> {
+/// An attribute's value, decoded by the importers' strict UTF-8 rule; `at` is the byte offset
+/// named when it is not UTF-8.
+fn attribute(start: &BytesStart<'_>, local: &str, at: u64) -> GgsResult<Option<String>> {
     for a in start.attributes() {
         let a = a.map_err(ods_error)?;
         if a.key.local_name().as_ref() == local.as_bytes() {
+            let raw = decode(&a.value, TextAt::Byte(at))?;
             return Ok(Some(
-                quick_xml::escape::unescape(&String::from_utf8_lossy(&a.value))
+                quick_xml::escape::unescape(raw)
                     .map_err(ods_error)?
                     .into_owned(),
             ));
@@ -160,76 +147,182 @@ fn repeat_count(value: Option<String>, maximum: usize) -> usize {
 /// The paragraph text of a numeric or date cell is its formatted display — `1.234,50` or
 /// `02/01/2024` depending on the author's locale — while the value itself is kept in an
 /// attribute. Importing the display would import a different number.
-fn typed_value(start: &BytesStart<'_>) -> GgsResult<Option<String>> {
-    let kind = attribute(start, "value-type")?;
+fn typed_value(start: &BytesStart<'_>, at: u64) -> GgsResult<Option<String>> {
+    let kind = attribute(start, "value-type", at)?;
     Ok(match kind.as_deref() {
-        Some("float" | "percentage" | "currency") => attribute(start, "value")?,
-        Some("date") => attribute(start, "date-value")?,
-        Some("time") => attribute(start, "time-value")?.map(time_of_duration),
-        Some("boolean") => attribute(start, "boolean-value")?,
+        Some("float" | "percentage" | "currency") => attribute(start, "value", at)?,
+        Some("date") => attribute(start, "date-value", at)?,
+        Some("time") => attribute(start, "time-value", at)?.map(time_of_duration),
+        Some("boolean") => attribute(start, "boolean-value", at)?,
         _ => None,
     })
 }
 
-/// Reads the rows of the sheet named `sheet`, or of the first sheet when `sheet` is `None`,
-/// stopping after `max_rows` rows (the rest of the file is not parsed). Returns `None` when no
-/// sheet has that name.
-fn read_rows(
-    xml: impl std::io::BufRead,
-    sheet: Option<&str>,
+/// What [`OdsReader`] hands out, in document order.
+#[derive(Debug, PartialEq)]
+enum OdsEvent {
+    /// A sheet starts, with its name.
+    Sheet(String),
+    /// A row of the current sheet, trailing empty cells left out.
+    Row(Vec<String>),
+    /// The current sheet ends.
+    SheetEnd,
+}
+
+/// A pull parser over `content.xml`: one row at a time, repeated rows and cells expanded as they
+/// are handed out, so a sheet is never held in memory.
+///
+/// **Iterator** (GoF): [`OdsReader::next_event`] is the cursor; [`OdsReader::skip_sheet`] lets
+/// the caller pass over a sheet it does not want without building its rows.
+struct OdsReader<R: std::io::BufRead> {
+    reader: quick_xml::Reader<R>,
+    buf: Vec<u8>,
+    /// At most this many rows per sheet are handed out; the rest are padding or not wanted.
     max_rows: usize,
-) -> GgsResult<Option<Vec<Vec<String>>>> {
-    let max_rows = max_rows.min(MAXIMUM_ROWS);
-    let mut reader = quick_xml::Reader::from_reader(xml);
-    let mut buf = Vec::new();
-    let mut result: Vec<Vec<String>> = Vec::new();
-
-    let mut in_table = false;
-    let mut row: Option<(Vec<String>, usize)> = None;
+    in_sheet: bool,
+    /// The depth of nested tables inside a sheet being skipped (or inside a cell).
+    skip_depth: usize,
+    row: Option<(Vec<String>, usize)>,
     // The cell being read: its typed value, repeat count, paragraphs, and the paragraph depth.
-    let mut cell: Option<(Option<String>, usize, Vec<String>)> = None;
-    let mut paragraph_depth = 0usize;
-    let mut cell_depth = 0usize;
-    let mut pending_empty = 0usize;
-    let mut budget = ExpansionBudget::default();
-    // The depth of nested tables inside a sheet that is not the one asked for.
-    let mut skip_depth = 0usize;
+    cell: Option<(Option<String>, usize, Vec<String>)>,
+    paragraph_depth: usize,
+    cell_depth: usize,
+    /// Empty rows held back: they are rows of data only when a row of values follows.
+    pending_empty: usize,
+    /// Empty rows to hand out before `queued`.
+    queued_empty: usize,
+    /// A row to hand out `n` more times.
+    queued: Option<(Vec<String>, usize)>,
+    /// Rows handed out in the current sheet.
+    rows_out: usize,
+    budget: ExpansionBudget,
+}
 
-    loop {
-        let event = reader.read_event_into(&mut buf).map_err(ods_error)?;
-        match event {
-            Event::Eof => break,
-            Event::Start(ref start) | Event::Empty(ref start) => {
-                let empty = matches!(event, Event::Empty(_));
-                let local = start.local_name();
-                let name = local.as_ref();
-                if skip_depth > 0 {
-                    if name == b"table" && !empty {
-                        skip_depth += 1;
-                    }
-                } else if !in_table {
-                    if name == b"table" && !empty {
-                        let wanted = match sheet {
-                            None => true,
-                            Some(want) => attribute(start, "name")?.as_deref() == Some(want),
-                        };
-                        if wanted {
-                            in_table = true;
-                        } else {
-                            skip_depth = 1;
+impl<R: std::io::BufRead> OdsReader<R> {
+    fn new(xml: R, max_rows: usize) -> Self {
+        Self {
+            reader: quick_xml::Reader::from_reader(xml),
+            buf: Vec::new(),
+            max_rows: max_rows.min(MAXIMUM_ROWS),
+            in_sheet: false,
+            skip_depth: 0,
+            row: None,
+            cell: None,
+            paragraph_depth: 0,
+            cell_depth: 0,
+            pending_empty: 0,
+            queued_empty: 0,
+            queued: None,
+            rows_out: 0,
+            budget: ExpansionBudget::default(),
+        }
+    }
+
+    /// Passes over the rest of the sheet just started; its end is still reported.
+    fn skip_sheet(&mut self) {
+        if self.in_sheet {
+            self.in_sheet = false;
+            self.skip_depth = 1;
+        }
+    }
+
+    /// The next queued row, if any is due.
+    fn queued_row(&mut self) -> Option<Vec<String>> {
+        if self.rows_out >= self.max_rows {
+            self.queued_empty = 0;
+            self.queued = None;
+            return None;
+        }
+        if self.queued_empty > 0 {
+            self.queued_empty -= 1;
+            self.rows_out += 1;
+            return Some(Vec::new());
+        }
+        let (cells, left) = self.queued.as_mut()?;
+        self.rows_out += 1;
+        if *left <= 1 {
+            return self.queued.take().map(|(cells, _)| cells);
+        }
+        *left -= 1;
+        Some(cells.clone())
+    }
+
+    /// Queues the row just closed: held back when empty, otherwise after the empty rows before
+    /// it, as many times as it is repeated (within the sheet's row limit).
+    fn finish_row(&mut self) -> GgsResult<()> {
+        let Some((mut cells, repeated)) = self.row.take() else {
+            return Ok(());
+        };
+        while cells.last().is_some_and(|c| c.is_empty()) {
+            cells.pop();
+        }
+        if cells.is_empty() {
+            // Empty rows repeated a million times are how a sheet pads itself to the bottom, so
+            // they are held back. Only the ones followed by data are rows of data — a row whose
+            // values are all missing — and those are kept.
+            self.pending_empty = (self.pending_empty + repeated).min(self.max_rows);
+            return Ok(());
+        }
+        let room = self.max_rows.saturating_sub(self.rows_out);
+        let empty = self.pending_empty.min(room);
+        self.pending_empty = 0;
+        // Identical consecutive rows are stored once with a repeat count, just like cells.
+        // Reading only one of them silently drops the rest of an imported table.
+        let copies = repeated.min(room - empty);
+        let row_bytes: usize = cells.iter().map(String::len).sum();
+        let extra = copies.saturating_sub(1);
+        self.budget.charge(
+            cells.len().saturating_mul(extra),
+            row_bytes.saturating_mul(extra),
+        )?;
+        self.queued_empty = empty;
+        self.queued = (copies > 0).then_some((cells, copies));
+        Ok(())
+    }
+
+    /// The next event of the document, `None` at its end.
+    fn next_event(&mut self) -> GgsResult<Option<OdsEvent>> {
+        loop {
+            if let Some(row) = self.queued_row() {
+                return Ok(Some(OdsEvent::Row(row)));
+            }
+            let at = self.reader.buffer_position();
+            self.buf.clear();
+            let event = self
+                .reader
+                .read_event_into(&mut self.buf)
+                .map_err(ods_error)?;
+            match event {
+                Event::Eof => return Ok(None),
+                Event::Start(ref start) | Event::Empty(ref start) => {
+                    let empty = matches!(event, Event::Empty(_));
+                    let local = start.local_name();
+                    let name = local.as_ref();
+                    if self.skip_depth > 0 {
+                        if name == b"table" && !empty {
+                            self.skip_depth += 1;
                         }
-                    }
-                } else if cell.is_some() {
-                    if !empty {
-                        cell_depth += 1;
-                    }
-                    if let Some((_, _, paragraphs)) = cell.as_mut() {
+                    } else if !self.in_sheet {
+                        if name == b"table" && !empty {
+                            let sheet = attribute(start, "name", at)?.unwrap_or_default();
+                            self.in_sheet = true;
+                            self.rows_out = 0;
+                            self.pending_empty = 0;
+                            self.budget = ExpansionBudget::default();
+                            return Ok(Some(OdsEvent::Sheet(sheet)));
+                        }
+                    } else if let Some((_, _, paragraphs)) = self.cell.as_mut() {
+                        if !empty {
+                            self.cell_depth += 1;
+                        }
+                        let cell_depth = self.cell_depth;
+                        let paragraph_depth = self.paragraph_depth;
                         // Only the cell's own paragraphs, not those of an annotation inside it.
                         let level = if empty { cell_depth + 1 } else { cell_depth };
                         if name == b"p" && paragraph_depth == 0 && level == 1 {
                             paragraphs.push(String::new());
                             if !empty {
-                                paragraph_depth = cell_depth;
+                                self.paragraph_depth = cell_depth;
                             }
                         } else if paragraph_depth > 0 {
                             let text = paragraphs.last_mut().expect("a paragraph is open");
@@ -239,129 +332,252 @@ fn read_rows(
                                 // "a   b" into "ab".
                                 b"s" => text.extend(std::iter::repeat_n(
                                     ' ',
-                                    repeat_count(attribute(start, "c")?, 10_000),
+                                    repeat_count(attribute(start, "c", at)?, 10_000),
                                 )),
                                 b"tab" => text.push('\t'),
                                 b"line-break" => text.push('\n'),
                                 _ => {}
                             }
                         }
-                    }
-                } else if name == b"table-row" {
-                    let repeated =
-                        repeat_count(attribute(start, "number-rows-repeated")?, MAXIMUM_ROWS);
-                    row = Some((Vec::new(), repeated));
-                    if empty {
-                        finish_row(
-                            row.take(),
-                            &mut result,
-                            &mut pending_empty,
-                            &mut budget,
-                            max_rows,
-                        )?;
-                        if result.len() >= max_rows {
-                            return Ok(Some(result));
+                    } else if name == b"table-row" {
+                        let repeated = repeat_count(
+                            attribute(start, "number-rows-repeated", at)?,
+                            MAXIMUM_ROWS,
+                        );
+                        self.row = Some((Vec::new(), repeated));
+                        if empty {
+                            self.finish_row()?;
+                        }
+                    } else if (name == b"table-cell" || name == b"covered-table-cell")
+                        && self.row.is_some()
+                    {
+                        let typed = typed_value(start, at)?;
+                        // A run of identical cells is stored once with a repeat count, so it has
+                        // to be expanded or every column after a gap would shift left.
+                        let count = repeat_count(
+                            attribute(start, "number-columns-repeated", at)?,
+                            MAXIMUM_COLUMNS,
+                        );
+                        if empty {
+                            push_cells(
+                                self.row.as_mut(),
+                                typed.unwrap_or_default(),
+                                count,
+                                &mut self.budget,
+                            )?;
+                        } else {
+                            self.cell = Some((typed, count, Vec::new()));
+                            self.cell_depth = 0;
+                            self.paragraph_depth = 0;
                         }
                     }
-                } else if (name == b"table-cell" || name == b"covered-table-cell") && row.is_some()
-                {
-                    let typed = typed_value(start)?;
-                    // A run of identical cells is stored once with a repeat count, so it has to be
-                    // expanded or every column after a gap would shift left.
-                    let count = repeat_count(
-                        attribute(start, "number-columns-repeated")?,
-                        MAXIMUM_COLUMNS,
-                    );
-                    if empty {
-                        push_cells(row.as_mut(), typed.unwrap_or_default(), count, &mut budget)?;
-                    } else {
-                        cell = Some((typed, count, Vec::new()));
-                        cell_depth = 0;
-                        paragraph_depth = 0;
-                    }
                 }
-            }
-            Event::End(ref end) => {
-                let local = end.local_name();
-                let name = local.as_ref();
-                if skip_depth > 0 {
-                    if name == b"table" {
-                        skip_depth -= 1;
-                    }
-                    buf.clear();
-                    continue;
-                }
-                if !in_table {
-                    buf.clear();
-                    continue;
-                }
-                if cell.is_some() {
-                    if cell_depth == 0 {
-                        // The cell itself closes.
-                        let (typed, count, paragraphs) = cell.take().expect("a cell is open");
-                        let value = typed.unwrap_or_else(|| paragraphs.join("\n"));
-                        push_cells(row.as_mut(), value, count, &mut budget)?;
-                    } else {
-                        if cell_depth == paragraph_depth {
-                            paragraph_depth = 0;
+                Event::End(ref end) => {
+                    let is_table = end.local_name().as_ref() == b"table";
+                    let is_row = end.local_name().as_ref() == b"table-row";
+                    if self.skip_depth > 0 {
+                        if is_table {
+                            self.skip_depth -= 1;
+                            if self.skip_depth == 0 {
+                                return Ok(Some(OdsEvent::SheetEnd));
+                            }
                         }
-                        cell_depth -= 1;
+                    } else if self.in_sheet && self.cell.is_some() {
+                        if self.cell_depth == 0 {
+                            // The cell itself closes.
+                            let (typed, count, paragraphs) =
+                                self.cell.take().expect("a cell is open");
+                            let value = typed.unwrap_or_else(|| paragraphs.join("\n"));
+                            push_cells(self.row.as_mut(), value, count, &mut self.budget)?;
+                        } else {
+                            if self.cell_depth == self.paragraph_depth {
+                                self.paragraph_depth = 0;
+                            }
+                            self.cell_depth -= 1;
+                        }
+                    } else if self.in_sheet && is_row {
+                        self.finish_row()?;
+                    } else if self.in_sheet && is_table {
+                        self.in_sheet = false;
+                        self.row = None;
+                        return Ok(Some(OdsEvent::SheetEnd));
                     }
-                } else if name == b"table-row" {
-                    finish_row(
-                        row.take(),
-                        &mut result,
-                        &mut pending_empty,
-                        &mut budget,
-                        max_rows,
-                    )?;
-                    if result.len() >= max_rows {
-                        return Ok(Some(result));
+                }
+                Event::Text(ref text) if self.paragraph_depth > 0 => {
+                    if let Some((_, _, paragraphs)) = self.cell.as_mut() {
+                        let content = text.xml10_content().map_err(ods_error)?;
+                        paragraphs
+                            .last_mut()
+                            .expect("a paragraph is open")
+                            .push_str(&content);
                     }
-                } else if name == b"table" {
-                    // Only one sheet is read: nothing after it matters.
-                    break;
                 }
-            }
-            Event::Text(ref text) if paragraph_depth > 0 => {
-                if let Some((_, _, paragraphs)) = cell.as_mut() {
-                    let content = text.xml10_content().map_err(ods_error)?;
-                    paragraphs
-                        .last_mut()
-                        .expect("a paragraph is open")
-                        .push_str(&content);
+                Event::GeneralRef(ref reference) if self.paragraph_depth > 0 => {
+                    if let Some((_, _, paragraphs)) = self.cell.as_mut() {
+                        paragraphs
+                            .last_mut()
+                            .expect("a paragraph is open")
+                            .push_str(&resolve_reference(reference)?);
+                    }
                 }
-            }
-            Event::GeneralRef(ref reference) if paragraph_depth > 0 => {
-                if let Some((_, _, paragraphs)) = cell.as_mut() {
-                    paragraphs
-                        .last_mut()
-                        .expect("a paragraph is open")
-                        .push_str(&resolve_reference(reference)?);
+                Event::CData(ref data) if self.paragraph_depth > 0 => {
+                    if let Some((_, _, paragraphs)) = self.cell.as_mut() {
+                        paragraphs
+                            .last_mut()
+                            .expect("a paragraph is open")
+                            .push_str(&data.decode().map_err(ods_error)?);
+                    }
                 }
+                _ => {}
             }
-            Event::CData(ref data) if paragraph_depth > 0 => {
-                if let Some((_, _, paragraphs)) = cell.as_mut() {
-                    paragraphs
-                        .last_mut()
-                        .expect("a paragraph is open")
-                        .push_str(&data.decode().map_err(ods_error)?);
-                }
-            }
-            _ => {}
         }
-        buf.clear();
     }
-    Ok(if in_table {
-        Some(result)
-    } else if sheet.is_none() {
-        Some(Vec::new())
-    } else {
-        None
-    })
 }
 
-/// What repeat counts have expanded the sheet to so far, in cells and in bytes of text. Repeat
+/// What a first pass learns of a sheet: where it is, how wide it is and its first row.
+#[derive(Debug, Default, Clone)]
+struct SheetShape {
+    /// Its position among the document's sheets.
+    index: usize,
+    width: usize,
+    first_row: Option<Vec<String>>,
+}
+
+/// Chooses the sheet in one pass: the one named `wanted` (ignoring case) or else the first, and
+/// measures it. Sheets that cannot be chosen are skipped without building their rows, and the
+/// pass stops as soon as the choice is certain. `None` when the document has no sheet.
+fn choose_sheet(
+    reader: &mut OdsReader<impl std::io::BufRead>,
+    wanted: &str,
+) -> GgsResult<Option<SheetShape>> {
+    let wanted = wanted.trim().to_lowercase();
+    let mut first: Option<SheetShape> = None;
+    let mut index = 0usize;
+    while let Some(event) = reader.next_event()? {
+        let OdsEvent::Sheet(name) = event else {
+            continue;
+        };
+        let named = !wanted.is_empty() && name.to_lowercase() == wanted;
+        if !named && first.is_some() {
+            reader.skip_sheet();
+            // Its end.
+            reader.next_event()?;
+            index += 1;
+            continue;
+        }
+        let mut shape = SheetShape {
+            index,
+            ..Default::default()
+        };
+        loop {
+            match reader.next_event()? {
+                Some(OdsEvent::Row(cells)) => {
+                    shape.width = shape.width.max(cells.len());
+                    if shape.first_row.is_none() {
+                        shape.first_row = Some(cells);
+                    }
+                }
+                Some(OdsEvent::SheetEnd) | None => break,
+                Some(OdsEvent::Sheet(_)) => {}
+            }
+        }
+        // The named sheet, or the first when no name was asked for: nothing later changes it.
+        if named || wanted.is_empty() {
+            return Ok(Some(shape));
+        }
+        first = Some(shape);
+        index += 1;
+    }
+    Ok(first)
+}
+
+/// Hands the rows of the sheet at `index` over, after its header when there is one.
+fn send_sheet_rows(
+    reader: &mut OdsReader<impl std::io::BufRead>,
+    index: usize,
+    has_header: bool,
+    out: &crate::formats::sheet_stream::RowSender,
+) -> GgsResult<()> {
+    let mut sheet = 0usize;
+    while let Some(event) = reader.next_event()? {
+        let OdsEvent::Sheet(_) = event else {
+            continue;
+        };
+        if sheet != index {
+            reader.skip_sheet();
+            reader.next_event()?;
+            sheet += 1;
+            continue;
+        }
+        let mut skip = usize::from(has_header);
+        while let Some(OdsEvent::Row(cells)) = reader.next_event()? {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let row = cells
+                .into_iter()
+                .map(|cell| {
+                    if cell.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::Text(cell)
+                    }
+                })
+                .collect();
+            if !out.row(row) {
+                return Ok(());
+            }
+        }
+        return Ok(());
+    }
+    Ok(())
+}
+
+/// What the reader thread needs to know.
+struct OdsRead {
+    sheet_name: String,
+    has_header: bool,
+    /// The most rows read, header included.
+    max_rows: usize,
+}
+
+impl OdsRead {
+    /// Two passes over `content.xml`: the first chooses and measures the sheet, the second hands
+    /// its rows over as they are read.
+    fn run(self, input: Input, out: &crate::formats::sheet_stream::RowSender) -> GgsResult<()> {
+        let mut archive = zip::ZipArchive::new(input).map_err(ods_error)?;
+        let shape = match archive.by_name("content.xml") {
+            Ok(entry) => {
+                let mut reader = OdsReader::new(BufReader::new(entry), self.max_rows);
+                choose_sheet(&mut reader, &self.sheet_name)?
+            }
+            Err(zip::result::ZipError::FileNotFound) => None,
+            Err(e) => return Err(ods_error(e)),
+        };
+        let Some(shape) = shape else {
+            out.columns(Vec::new());
+            return Ok(());
+        };
+        let columns: Vec<String> = match (&shape.first_row, self.has_header) {
+            (Some(header), true) => (0..shape.width)
+                .map(|i| match header.get(i) {
+                    Some(name) if !name.is_empty() => name.clone(),
+                    _ => format!("column{}", i + 1),
+                })
+                .collect(),
+            _ => (1..=shape.width).map(|i| format!("column{i}")).collect(),
+        };
+        if !out.columns(unique_names(columns)) || shape.first_row.is_none() {
+            return Ok(());
+        }
+        let entry = archive.by_name("content.xml").map_err(ods_error)?;
+        let mut reader = OdsReader::new(BufReader::new(entry), self.max_rows);
+        send_sheet_rows(&mut reader, shape.index, self.has_header, out)
+    }
+}
+
+/// What repeat counts have expanded the sheet by so far, in cells and in bytes of text. Repeat
 /// counts multiply: a small file can describe billions of cells, or one long value copied into
 /// thousands of them; reading stops past either budget.
 #[derive(Default)]
@@ -375,9 +591,11 @@ impl ExpansionBudget {
         self.cells = self.cells.saturating_add(cells);
         self.bytes = self.bytes.saturating_add(bytes);
         if self.cells > MAXIMUM_CELLS || self.bytes > MAXIMUM_TEXT_BYTES {
-            return Err(invalid_operation(format!(
-                "The sheet expands to more than {MAXIMUM_CELLS} cells or {MAXIMUM_TEXT_BYTES} bytes through repeated rows and cells; it is not read."
-            )));
+            return Err(TransferError::SheetExpandsTooMuch {
+                cells: MAXIMUM_CELLS,
+                bytes: MAXIMUM_TEXT_BYTES,
+            }
+            .into());
         }
         Ok(())
     }
@@ -394,8 +612,8 @@ fn push_cells(
         // is the only one on the count: a smaller one shifted every later value left.
         let count = count.min(MAXIMUM_COLUMNS.saturating_sub(cells.len()));
         if count > 1 && !value.is_empty() {
-            // The copies beyond the first; the row's own cells are charged when it ends.
-            budget.charge(0, value.len().saturating_mul(count - 1))?;
+            // The copies beyond the first.
+            budget.charge(count - 1, value.len().saturating_mul(count - 1))?;
         }
         for _ in 0..count {
             cells.push(value.clone());
@@ -404,115 +622,9 @@ fn push_cells(
     Ok(())
 }
 
-fn finish_row(
-    row: Option<(Vec<String>, usize)>,
-    result: &mut Vec<Vec<String>>,
-    pending_empty: &mut usize,
-    budget: &mut ExpansionBudget,
-    max_rows: usize,
-) -> GgsResult<()> {
-    let Some((mut cells, repeated)) = row else {
-        return Ok(());
-    };
-    while cells.last().is_some_and(|c| c.is_empty()) {
-        cells.pop();
-    }
-    if cells.is_empty() {
-        // Empty rows repeated a million times are how a sheet pads itself to the bottom, so they
-        // are held back. Only the ones followed by data are rows of data — a row whose values are
-        // all missing — and those are kept.
-        *pending_empty = (*pending_empty + repeated).min(max_rows);
-        return Ok(());
-    }
-    let copies = repeated.min(max_rows.saturating_sub(result.len()));
-    let row_bytes: usize = cells.iter().map(String::len).sum();
-    budget.charge(
-        cells.len().saturating_mul(copies),
-        row_bytes.saturating_mul(copies.saturating_sub(1)),
-    )?;
-    while *pending_empty > 0 && result.len() < max_rows {
-        result.push(Vec::new());
-        *pending_empty -= 1;
-    }
-    *pending_empty = 0;
-    // Identical consecutive rows are stored once with a repeat count, just like cells. Reading
-    // only one of them silently drops the rest of an imported table.
-    for _ in 0..repeated {
-        if result.len() >= max_rows {
-            break;
-        }
-        result.push(cells.clone());
-    }
-    Ok(())
-}
-
-impl OdsSource {
-    fn load(&mut self) -> GgsResult<()> {
-        if self.rows.is_some() {
-            return Ok(());
-        }
-        let input = self
-            .input
-            .take()
-            .ok_or_else(|| invalid_operation("The file was already read."))?;
-        let mut archive = zip::ZipArchive::new(input).map_err(ods_error)?;
-        // The header row comes on top of the rows asked for.
-        let max_rows = self.row_limit.map_or(MAXIMUM_ROWS, |n| {
-            n.saturating_add(usize::from(self.has_header))
-        });
-        let mut read = |sheet: Option<&str>| -> GgsResult<Option<Vec<Vec<String>>>> {
-            match archive.by_name("content.xml") {
-                Ok(entry) => read_rows(BufReader::new(entry), sheet, max_rows),
-                Err(zip::result::ZipError::FileNotFound) => Ok(Some(Vec::new())),
-                Err(e) => Err(ods_error(e)),
-            }
-        };
-        // The named sheet when there is one; otherwise the first, as before.
-        let wanted = self.sheet_name.trim().to_string();
-        let named = if wanted.is_empty() {
-            None
-        } else {
-            read(Some(&wanted))?
-        };
-        let rows = match named {
-            Some(rows) => rows,
-            None => read(None)?.unwrap_or_default(),
-        };
-        let width = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let columns = if !rows.is_empty() && self.has_header {
-            let header = &rows[0];
-            let columns = (0..width)
-                .map(|i| match header.get(i) {
-                    Some(name) if !name.is_empty() => name.clone(),
-                    _ => format!("column{}", i + 1),
-                })
-                .collect::<Vec<_>>();
-            unique_names(columns)
-        } else {
-            (1..=width).map(|i| format!("column{i}")).collect()
-        };
-        self.schema = Some(DataSchema {
-            columns: columns
-                .into_iter()
-                .map(|name| DataColumn {
-                    name,
-                    kind: ValueKind::Text,
-                    is_nullable: true,
-                })
-                .collect(),
-        });
-        let skip = usize::from(self.has_header && !rows.is_empty());
-        let mut rows = rows;
-        rows.drain(..skip);
-        self.rows = Some(rows.into_iter());
-        Ok(())
-    }
-}
-
 impl DataSource for OdsSource {
     fn read_schema(&mut self, _cancel: &CancellationToken) -> GgsResult<DataSchema> {
-        self.load()?;
-        Ok(self.schema.clone().unwrap_or_default())
+        self.stream.schema()
     }
 
     fn read_batch(
@@ -520,26 +632,7 @@ impl DataSource for OdsSource {
         batch_size: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<Vec<DataRow>>> {
-        self.load()?;
-        let width = self.schema.as_ref().map(|s| s.columns.len()).unwrap_or(0);
-        let rows = self.rows.as_mut().expect("loaded");
-        let mut batch = Vec::new();
-        for source in rows.by_ref() {
-            check(cancel)?;
-            let mut cells = source.into_iter();
-            batch.push(
-                (0..width)
-                    .map(|_| match cells.next() {
-                        Some(cell) if !cell.is_empty() => Value::Text(cell),
-                        _ => Value::Null,
-                    })
-                    .collect(),
-            );
-            if batch.len() >= batch_size.max(1) {
-                break;
-            }
-        }
-        Ok(if batch.is_empty() { None } else { Some(batch) })
+        self.stream.read_batch(batch_size, cancel)
     }
 }
 
@@ -914,6 +1007,40 @@ impl MultiTableDataSink for OdsSink {
 mod tests {
     use super::*;
 
+    /// The rows of the sheet `sheet` would choose (all of them, header included); `None` when
+    /// a name is asked for and no sheet has it.
+    fn read_rows(
+        xml: &[u8],
+        sheet: Option<&str>,
+        max_rows: usize,
+    ) -> GgsResult<Option<Vec<Vec<String>>>> {
+        let mut reader = OdsReader::new(xml, max_rows);
+        let Some(shape) = choose_sheet(&mut reader, sheet.unwrap_or(""))? else {
+            return Ok(Some(Vec::new()));
+        };
+        let mut reader = OdsReader::new(xml, max_rows);
+        let mut index = 0;
+        let mut rows = Vec::new();
+        let mut named = None;
+        while let Some(event) = reader.next_event()? {
+            match event {
+                OdsEvent::Sheet(name) => {
+                    if index == shape.index {
+                        named = Some(name);
+                    } else {
+                        reader.skip_sheet();
+                    }
+                }
+                OdsEvent::Row(cells) => rows.push(cells),
+                OdsEvent::SheetEnd => index += 1,
+            }
+        }
+        Ok(match (sheet, named) {
+            (Some(want), Some(name)) if !name.eq_ignore_ascii_case(want) => None,
+            _ => Some(rows),
+        })
+    }
+
     const DOC: &str = r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:spreadsheet>
 <table:table table:name="First"><table:table-row><table:table-cell><text:p>a</text:p></table:table-cell></table:table-row></table:table>
 <table:table table:name="Second"><table:table-row><table:table-cell><text:p>b</text:p></table:table-cell></table:table-row></table:table>
@@ -932,6 +1059,16 @@ mod tests {
         assert_eq!(
             read_rows(DOC.as_bytes(), Some("Missing"), MAXIMUM_ROWS).unwrap(),
             None
+        );
+        // Names are matched ignoring case, in the one pass that chooses the sheet.
+        let mut reader = OdsReader::new(DOC.as_bytes(), MAXIMUM_ROWS);
+        let shape = choose_sheet(&mut reader, "second").unwrap().unwrap();
+        assert_eq!(shape.index, 1);
+        assert_eq!(shape.first_row, Some(vec!["b".to_string()]));
+        let mut reader = OdsReader::new(DOC.as_bytes(), MAXIMUM_ROWS);
+        assert_eq!(
+            choose_sheet(&mut reader, "missing").unwrap().unwrap().index,
+            0
         );
         // A row limit stops the read early.
         let many = DOC.replace(

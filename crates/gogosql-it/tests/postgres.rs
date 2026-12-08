@@ -672,6 +672,7 @@ fn job_pg_cron_lifecycle() {
             database: "postgres",
             body: "INSERT INTO it.job_log VALUES (1)",
             count_sql: "SELECT count(*) FROM it.job_log",
+            running_sql: None,
         },
         &mut failures,
     );
@@ -692,6 +693,7 @@ fn job_pgagent_lifecycle() {
             database: "postgres",
             body: "INSERT INTO it.job_log VALUES (1)",
             count_sql: "SELECT count(*) FROM it.job_log",
+            running_sql: None,
         },
         &mut failures,
     );

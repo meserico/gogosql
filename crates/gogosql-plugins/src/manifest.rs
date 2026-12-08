@@ -155,7 +155,10 @@ impl Manifest {
         }
         // The module is stored as `<id>.wasm` beside `<id>.json`: the id the store's own state
         // file takes is reserved (in any case, for case-insensitive file systems).
-        if self.id.eq_ignore_ascii_case(crate::store::STATE_STEM) {
+        // A Windows device name (`con`, `aux.tools`…) would make `<id>.wasm` the device.
+        if self.id.eq_ignore_ascii_case(crate::store::STATE_STEM)
+            || gogosql_abstractions::file_names::is_reserved_device_name(&self.id)
+        {
             return Err(format!("manifest: the id '{}' is reserved", self.id));
         }
         if self.name.trim().is_empty() {
@@ -167,12 +170,22 @@ impl Manifest {
         if !self.export_formats.is_empty() && !self.has(Permission::Export) {
             return Err("manifest: export formats need the 'export' permission".into());
         }
-        for c in &self.commands {
+        // Two commands or formats with one id would collide in the menus and the palette.
+        for (i, c) in self.commands.iter().enumerate() {
             if !ok_id(&c.id) {
                 return Err(format!("manifest: invalid command id '{}'", c.id));
             }
+            if self.commands[..i].iter().any(|o| o.id == c.id) {
+                return Err(format!("manifest: the command id '{}' is repeated", c.id));
+            }
         }
-        for f in &self.export_formats {
+        for (i, f) in self.export_formats.iter().enumerate() {
+            if self.export_formats[..i].iter().any(|o| o.id == f.id) {
+                return Err(format!(
+                    "manifest: the export format id '{}' is repeated",
+                    f.id
+                ));
+            }
             if !ok_id(&f.id) || !f.extension.chars().all(|c| c.is_ascii_alphanumeric()) {
                 return Err(format!("manifest: invalid export format '{}'", f.id));
             }
@@ -295,6 +308,28 @@ mod tests {
                 .is_err()
         );
         assert!(Manifest::parse(r#"{"id":"a","name":"n","permissions":["fs.write"]}"#).is_err());
+        // Windows device names, and ids repeated in the menus.
+        for id in ["con", "aux.tools", "LPT1"] {
+            assert!(
+                Manifest::parse(&format!(r#"{{"id":"{id}","name":"n"}}"#)).is_err(),
+                "{id}"
+            );
+        }
+        assert!(
+            Manifest::parse(
+                r#"{"id":"a","name":"n","permissions":["commands"],
+                    "commands":[{"id":"c","title":"t"},{"id":"c","title":"u"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            Manifest::parse(
+                r#"{"id":"a","name":"n","permissions":["export"],
+                    "exportFormats":[{"id":"f","title":"F","extension":"x"},
+                                     {"id":"f","title":"G","extension":"y"}]}"#
+            )
+            .is_err()
+        );
     }
 
     #[test]

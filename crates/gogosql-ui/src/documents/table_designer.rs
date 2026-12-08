@@ -1377,7 +1377,9 @@ impl TableDesignerDocument {
 
     pub fn foreign_keys_ui(design: &mut TableDesign, ui: &mut Ui, ddl: &dyn DdlGenerator) -> bool {
         let deferral_unsupported = ddl.foreign_key_deferral_unsupported();
-        let match_unsupported = ddl.foreign_key_match_unsupported();
+        let matches = ddl.foreign_key_matches();
+        // An engine with a single kind has no MATCH clause: the combo is disabled with the reason.
+        let match_unsupported = (matches.len() <= 1).then_some("Designer_MatchUnsupported");
         let p = Palette::of(ui.ctx());
         let names = design.column_names();
         let mut changed = false;
@@ -1470,7 +1472,7 @@ impl TableDesignerDocument {
                             ("fk_match", index),
                             t("Designer_Match"),
                             &mut key.match_kind,
-                            &ForeignKeyMatch::ALL,
+                            matches,
                             120.0,
                             |m| t(m.key()).to_string(),
                         );

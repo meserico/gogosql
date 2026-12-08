@@ -50,7 +50,8 @@ comment where it is used. Where they are used today:
 | Memento | the dock layout, document snapshots, undo of grid edits, the edits a grid Apply sent (`ResultGrid::begin_apply`, folded by `mark_applied`), the connection settings a script may switch off (`DriverConnection::script_started`, put back by `script_finished` when it stops early) |
 | Facade | `AppState`, the persistence crate |
 | Singleton | localization, fonts, preferences |
-| Iterator | the statements of a large script read a window at a time (`admin::script_stream::StatementStream`) |
+| Iterator | the statements of a large script read a window at a time (`admin::script_stream::StatementStream`); the rows of an Excel or Calc sheet streamed from a reader thread (`formats::sheet_stream::SheetStream`) and the pull parser over a Calc `content.xml` (`formats::ods::OdsReader`) |
+| Factory Method | the coded errors of imports, exports and copies, each built by its `TransferError` variant (`gogosql_transfer::errors`) |
 
 ## Rules the code keeps
 

@@ -1663,7 +1663,7 @@ impl Overlay for SchemaCompare {
                             .unwrap_or_else(|| t("Compare_ChooseSource").to_string()),
                     )
                     .show_ui(ui, |ui| {
-                        for s in &sessions {
+                        for s in sessions.iter() {
                             if ui
                                 .selectable_label(
                                     Some(s.id()) == self.source_id,
@@ -1716,7 +1716,7 @@ impl Overlay for SchemaCompare {
                         .unwrap_or_else(|| t("Transfer_ChooseTarget").to_string()),
                 )
                 .show_ui(ui, |ui| {
-                    for s in &sessions {
+                    for s in sessions.iter() {
                         if ui
                             .selectable_label(
                                 Some(s.id()) == self.target,

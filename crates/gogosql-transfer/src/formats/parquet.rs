@@ -7,6 +7,7 @@
 //! text formats Parquet keeps real types, which is the reason to use it: a number read back is a
 //! number.
 
+use crate::encoding::{TextAt, decode_owned};
 use crate::format::*;
 use crate::spool::RowSpool;
 use crate::text::{decimal_scale, format_value, parse_decimal};
@@ -72,6 +73,7 @@ impl DataFormat for ParquetDataFormat {
             file: None,
             rows: Vec::new().into_iter(),
             next_group: 0,
+            rows_before: 0,
             schema: None,
         }))
     }
@@ -91,7 +93,7 @@ impl DataFormat for ParquetDataFormat {
 }
 
 fn parquet_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
-    invalid_operation(format!("The Parquet file could not be processed: {error}"))
+    file_not_valid("Format_Parquet", error)
 }
 
 // ---- storage plans -------------------------------------------------------------------------------
@@ -139,7 +141,11 @@ fn to_bool(value: &Value) -> Option<bool> {
         Value::Int(i) => Some(*i != 0),
         Value::UInt(u) => Some(*u != 0),
         Value::Float(f) => Some(*f != 0.0),
-        Value::Decimal(d) => d.parse::<f64>().ok().map(|f| f != 0.0),
+        Value::Decimal(_) => match decimal_integer(value)? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
         Value::Text(t) => match t.trim().to_ascii_lowercase().as_str() {
             "true" => Some(true),
             "false" => Some(false),
@@ -156,14 +162,17 @@ fn to_i64(value: &Value) -> Option<i64> {
         Value::UInt(u) => i64::try_from(*u).ok(),
         // A fraction rounds to the nearest even number.
         Value::Float(f) if f.is_finite() && f.abs() < 9.2e18 => Some(f.round_ties_even() as i64),
-        Value::Decimal(d) => d
-            .parse::<f64>()
-            .ok()
-            .filter(|f| f.abs() < 9.2e18)
-            .map(|f| f.round_ties_even() as i64),
+        // Exactly, never through a double: 9007199254740993 stays itself.
+        Value::Decimal(_) => decimal_integer(value),
         Value::Text(t) => crate::text::parse_long(t),
         _ => None,
     }
+}
+
+/// A decimal's value as an integer, computed on its digits: `None` when it has a fraction other
+/// than zeros (3.0000000000000001 is not 3) or does not fit 64 bits.
+fn decimal_integer(value: &Value) -> Option<i64> {
+    i64::try_from(to_unscaled(value, 0)?).ok()
 }
 
 fn to_f64(value: &Value) -> Option<f64> {
@@ -229,14 +238,10 @@ fn accepts(storage: Storage, value: &Value) -> bool {
             Value::Int(i) => matches!(i, 0 | 1),
             Value::UInt(u) => matches!(u, 0 | 1),
             Value::Float(f) => *f == 0.0 || *f == 1.0,
-            Value::Decimal(d) => d.parse::<f64>().is_ok_and(|f| f == 0.0 || f == 1.0),
             _ => to_bool(value).is_some(),
         },
         Storage::Int64 => match value {
             Value::Float(f) => f.fract() == 0.0 && to_i64(value).is_some(),
-            Value::Decimal(d) => {
-                d.parse::<f64>().is_ok_and(|f| f.fract() == 0.0) && to_i64(value).is_some()
-            }
             _ => to_i64(value).is_some(),
         },
         Storage::Double => to_f64(value).is_some(),
@@ -288,9 +293,7 @@ struct ParquetSink {
 }
 
 fn spool_error(error: std::io::Error) -> gogosql_abstractions::GgsError {
-    invalid_operation(format!(
-        "The rows could not be buffered for Parquet: {error}"
-    ))
+    TransferError::SpoolFailed(error.to_string()).into()
 }
 
 impl ParquetSink {
@@ -361,6 +364,12 @@ impl ParquetSink {
         };
         let mut group_rows: Vec<DataRow> = Vec::with_capacity(ROW_GROUP_ROWS.min(1024));
         let mut wrote_group = false;
+        let names: Vec<&str> = self
+            .schema
+            .columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
         loop {
             check(cancel)?;
             group_rows.clear();
@@ -373,7 +382,7 @@ impl ParquetSink {
             if group_rows.is_empty() && wrote_group {
                 break;
             }
-            write_row_group(&mut writer, plan, &group_rows).map_err(parquet_error)?;
+            write_row_group(&mut writer, plan, &names, &group_rows)?;
             wrote_group = true;
             if group_rows.len() < ROW_GROUP_ROWS {
                 break;
@@ -388,62 +397,57 @@ impl ParquetSink {
 fn write_row_group<W: Write + Send>(
     writer: &mut SerializedFileWriter<W>,
     plan: &[Storage],
+    names: &[&str],
     rows: &[DataRow],
-) -> parquet::errors::Result<()> {
-    let mut group = writer.next_row_group()?;
+) -> GgsResult<()> {
+    let mut group = writer.next_row_group().map_err(parquet_error)?;
     let mut index = 0;
     // Parquet requires the columns of a row group in schema order.
-    while let Some(mut column) = group.next_column()? {
+    while let Some(mut column) = group.next_column().map_err(parquet_error)? {
         let storage = plan[index];
         let values: Vec<Option<&Value>> = rows
             .iter()
             .map(|r| r.get(index).filter(|v| !v.is_null()))
             .collect();
         let defs: Vec<i16> = values.iter().map(|v| i16::from(v.is_some())).collect();
+        let name = names.get(index).copied().unwrap_or_default();
         match (column.untyped(), storage) {
             (ColumnWriter::BoolColumnWriter(w), Storage::Boolean) => {
-                let data: Vec<bool> = values.iter().flatten().filter_map(|v| to_bool(v)).collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                let data: Vec<bool> = exact(&values, name, to_bool)?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             (ColumnWriter::Int64ColumnWriter(w), Storage::Int64) => {
-                let data: Vec<i64> = values.iter().flatten().filter_map(|v| to_i64(v)).collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                let data: Vec<i64> = exact(&values, name, to_i64)?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             (ColumnWriter::Int64ColumnWriter(w), Storage::Timestamp { .. }) => {
-                let data: Vec<i64> = values
-                    .iter()
-                    .flatten()
-                    .filter_map(|v| to_timestamp(v))
-                    .map(|t| t.and_utc().timestamp_micros())
-                    .collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                let data: Vec<i64> = exact(&values, name, |v| {
+                    to_timestamp(v).map(|t| t.and_utc().timestamp_micros())
+                })?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             (ColumnWriter::DoubleColumnWriter(w), Storage::Double) => {
-                let data: Vec<f64> = values.iter().flatten().filter_map(|v| to_f64(v)).collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                let data: Vec<f64> = exact(&values, name, to_f64)?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             (ColumnWriter::FixedLenByteArrayColumnWriter(w), Storage::Decimal { scale }) => {
-                let data: Vec<FixedLenByteArray> = values
-                    .iter()
-                    .flatten()
-                    .filter_map(|v| to_unscaled(v, scale))
-                    .map(|u| FixedLenByteArray::from(u.to_be_bytes().to_vec()))
-                    .collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                let data: Vec<FixedLenByteArray> = exact(&values, name, |v| {
+                    to_unscaled(v, scale).map(|u| FixedLenByteArray::from(u.to_be_bytes().to_vec()))
+                })?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             (ColumnWriter::ByteArrayColumnWriter(w), Storage::Binary) => {
-                let data: Vec<ByteArray> = values
-                    .iter()
-                    .flatten()
-                    .filter_map(|v| {
-                        if let Value::Bytes(b) = v {
-                            Some(ByteArray::from(b.clone()))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                let data: Vec<ByteArray> = exact(&values, name, |v| match v {
+                    Value::Bytes(b) => Some(ByteArray::from(b.clone())),
+                    _ => None,
+                })?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             (ColumnWriter::ByteArrayColumnWriter(w), Storage::Text) => {
                 let data: Vec<ByteArray> = values
@@ -451,19 +455,42 @@ fn write_row_group<W: Write + Send>(
                     .flatten()
                     .map(|v| ByteArray::from(format_value(v).into_bytes()))
                     .collect();
-                w.write_batch(&data, Some(&defs), None)?;
+                w.write_batch(&data, Some(&defs), None)
+                    .map_err(parquet_error)?;
             }
             _ => {
-                return Err(parquet::errors::ParquetError::General(
-                    "The column plan does not match its writer.".into(),
+                return Err(invalid_operation(
+                    "The column plan does not match its writer.",
                 ));
             }
         }
-        column.close()?;
+        column.close().map_err(parquet_error)?;
         index += 1;
     }
-    group.close()?;
+    group.close().map_err(parquet_error)?;
     Ok(())
+}
+
+/// Every present value of a column converted to its storage, exactly: a value the conversion
+/// cannot carry over unchanged fails the export with a coded error, never dropped or rounded.
+fn exact<T>(
+    values: &[Option<&Value>],
+    column: &str,
+    convert: impl Fn(&Value) -> Option<T>,
+) -> GgsResult<Vec<T>> {
+    values
+        .iter()
+        .flatten()
+        .map(|v| {
+            convert(v).ok_or_else(|| {
+                TransferError::ParquetValueLossy {
+                    column: column.to_string(),
+                    value: format_value(v),
+                }
+                .into()
+            })
+        })
+        .collect()
 }
 
 impl DataSink for ParquetSink {
@@ -496,9 +523,7 @@ impl DataSink for ParquetSink {
         if self.schema.columns.is_empty() {
             // Written as nothing, the export reported success over an empty file no tool can
             // open; a Parquet file has to have at least one column.
-            return Err(invalid_operation(
-                "A Parquet file needs at least one column.",
-            ));
+            return Err(TransferError::ParquetNoColumns.into());
         }
         let plan = self.plan(cancel)?;
         let mut output = self
@@ -597,6 +622,8 @@ struct ParquetSource {
     /// The rows of the row group being read; one group is in memory at a time.
     rows: std::vec::IntoIter<DataRow>,
     next_group: usize,
+    /// The rows of the groups read before the current one, to number rows in errors.
+    rows_before: u64,
     schema: Option<DataSchema>,
 }
 
@@ -764,17 +791,21 @@ fn read_typed<T: DataType>(
 const READ_STEP_ROWS: usize = 65_536;
 
 /// Reads one column of a row group as values.
+/// Reads `rows` values of one column; `first_row` (1-based) is the file row of the first, named
+/// when a text value is not UTF-8.
 fn read_column(
     reader: ColumnReader,
     column: &ColumnDescriptor,
     rows: usize,
-) -> parquet::errors::Result<Vec<Value>> {
+    first_row: u64,
+) -> GgsResult<Vec<Value>> {
     let max_def = column.max_def_level();
     let kind = kind_of(column);
     let scale = column.type_scale();
     let or_null = |v: Option<Value>| v.unwrap_or(Value::Null);
     Ok(match reader {
-        ColumnReader::BoolColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+        ColumnReader::BoolColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+            .map_err(parquet_error)?
             .into_iter()
             .map(|v| or_null(v.map(Value::Bool)))
             .collect(),
@@ -789,7 +820,8 @@ fn read_column(
                     ..
                 })
             );
-            read_typed(&mut r, rows, max_def)?
+            read_typed(&mut r, rows, max_def)
+                .map_err(parquet_error)?
                 .into_iter()
                 .map(|v| {
                     or_null(v.map(|n| {
@@ -812,7 +844,8 @@ fn read_column(
                 })
                 .collect()
         }
-        ColumnReader::Int64ColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+        ColumnReader::Int64ColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+            .map_err(parquet_error)?
             .into_iter()
             .map(|v| {
                 or_null(v.map(|n| match kind {
@@ -840,11 +873,13 @@ fn read_column(
                 }))
             })
             .collect(),
-        ColumnReader::Int96ColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+        ColumnReader::Int96ColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+            .map_err(parquet_error)?
             .into_iter()
             .map(|v| or_null(v.map(|n| timestamp(n.to_micros()))))
             .collect(),
-        ColumnReader::FloatColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+        ColumnReader::FloatColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+            .map_err(parquet_error)?
             .into_iter()
             // Widened through its shortest spelling, so 0.1f reads back as 0.1 and not
             // 0.10000000149011612.
@@ -852,27 +887,32 @@ fn read_column(
                 or_null(v.map(|f| Value::Float(f.to_string().parse().unwrap_or(f64::from(f)))))
             })
             .collect(),
-        ColumnReader::DoubleColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+        ColumnReader::DoubleColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+            .map_err(parquet_error)?
             .into_iter()
             .map(|v| or_null(v.map(Value::Float)))
             .collect(),
-        ColumnReader::ByteArrayColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
-            .into_iter()
-            .map(|v| {
-                or_null(v.map(|b| {
-                    match kind {
-                        ValueKind::Text => {
-                            Value::Text(String::from_utf8_lossy(b.data()).into_owned())
-                        }
-                        ValueKind::Decimal => decimal_text(b.data(), scale)
-                            .map(Value::Decimal)
-                            .unwrap_or(Value::Bytes(b.data().to_vec())),
-                        _ => Value::Bytes(b.data().to_vec()),
+        ColumnReader::ByteArrayColumnReader(mut r) => {
+            let mut values = Vec::with_capacity(rows);
+            let read = read_typed(&mut r, rows, max_def).map_err(parquet_error)?;
+            for (row, v) in (first_row..).zip(read) {
+                values.push(match v {
+                    None => Value::Null,
+                    // Text is UTF-8 by the format's definition: other bytes fail the read with
+                    // the importers' coded error rather than turning into U+FFFD.
+                    Some(b) if kind == ValueKind::Text => {
+                        Value::Text(decode_owned(b.data(), TextAt::Row(row))?)
                     }
-                }))
-            })
-            .collect(),
-        ColumnReader::FixedLenByteArrayColumnReader(mut r) => read_typed(&mut r, rows, max_def)?
+                    Some(b) if kind == ValueKind::Decimal => decimal_text(b.data(), scale)
+                        .map(Value::Decimal)
+                        .unwrap_or(Value::Bytes(b.data().to_vec())),
+                    Some(b) => Value::Bytes(b.data().to_vec()),
+                });
+            }
+            values
+        }
+        ColumnReader::FixedLenByteArrayColumnReader(mut r) => read_typed(&mut r, rows, max_def)
+            .map_err(parquet_error)?
             .into_iter()
             .map(|v| {
                 or_null(v.map(|b| {
@@ -928,9 +968,7 @@ impl ParquetSource {
         let descriptor = reader.metadata().file_metadata().schema_descr_ptr();
         let columns: Vec<Arc<ColumnDescriptor>> = descriptor.columns().to_vec();
         if columns.iter().any(|c| c.max_rep_level() > 0) {
-            return Err(invalid_operation(
-                "Parquet files with repeated (list) columns cannot be imported.",
-            ));
+            return Err(TransferError::ParquetRepeatedColumns.into());
         }
         self.schema = Some(DataSchema {
             columns: columns
@@ -963,10 +1001,7 @@ impl ParquetSource {
         if (0..metadata.num_columns())
             .any(|i| usize::try_from(metadata.column(i).num_values()).unwrap_or(0) < count)
         {
-            return Err(invalid_operation(format!(
-                "Row group {} says it has {count} rows, but its columns hold fewer values; the file is damaged.",
-                self.next_group
-            )));
+            return Err(TransferError::ParquetRowGroupDamaged(self.next_group).into());
         }
         // The file stores columns; the pipeline moves rows, so the group is transposed.
         let mut read: Vec<std::vec::IntoIter<Value>> = Vec::with_capacity(columns.len());
@@ -974,14 +1009,11 @@ impl ParquetSource {
             let column_reader = group_reader
                 .get_column_reader(index)
                 .map_err(parquet_error)?;
-            read.push(
-                read_column(column_reader, column, count)
-                    .map_err(parquet_error)?
-                    .into_iter(),
-            );
+            read.push(read_column(column_reader, column, count, self.rows_before + 1)?.into_iter());
         }
         // Only the rows every column actually returned: never the count the file claims.
         let rows_read = read.iter().map(|c| c.len()).min().unwrap_or(0);
+        self.rows_before += rows_read as u64;
         let rows: Vec<DataRow> = (0..rows_read)
             .map(|_| {
                 read.iter_mut()
@@ -1032,6 +1064,29 @@ mod tests {
         assert!(accepts(Storage::Boolean, &Value::Int(1)));
         assert!(!accepts(Storage::Boolean, &Value::Int(2)));
         assert!(!accepts(Storage::Boolean, &Value::Float(0.5)));
+        // Decided on the digits, never through a double.
+        assert_eq!(
+            to_i64(&Value::Decimal("9007199254740993".into())),
+            Some(9_007_199_254_740_993)
+        );
+        assert!(!accepts(
+            Storage::Int64,
+            &Value::Decimal("3.0000000000000001".into())
+        ));
+        assert!(!accepts(
+            Storage::Boolean,
+            &Value::Decimal("1.0000000000000001".into())
+        ));
+        assert!(accepts(Storage::Boolean, &Value::Decimal("1.000".into())));
+        assert!(!accepts(
+            Storage::Int64,
+            &Value::Decimal("99999999999999999999".into())
+        ));
+        let lossy = exact(&[Some(&Value::Decimal("1.5".into()))], "n", to_i64);
+        assert!(matches!(
+            lossy,
+            Err(gogosql_abstractions::GgsError::Detailed(d)) if d.code.as_deref() == Some("GGS-TRF-0032")
+        ));
     }
 
     #[test]

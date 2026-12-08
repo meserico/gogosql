@@ -510,8 +510,9 @@ impl Document for QueryStoreDocument {
                 .show_ui(ui, |ui| {
                     for s in state
                         .sessions()
-                        .into_iter()
-                        .filter(|s| workbench::engine_of(s) == Engine::SqlServer)
+                        .iter()
+                        .filter(|&s| workbench::engine_of(s) == Engine::SqlServer)
+                        .cloned()
                     {
                         if ui
                             .selectable_label(

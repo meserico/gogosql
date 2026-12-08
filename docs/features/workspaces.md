@@ -78,13 +78,19 @@ The start screen and the place where sessions are managed.
   it holds is set aside as `work-sessions.json.unreadable-<time>` before the new state is
   written. A damaged file is set aside the same way. Bookmarks, the query history, the export
   and import histories, the saved connections, the window placement, scheduled tasks, saved
-  exports, the preferences and `workbench.json` (templates, reports, saved filters, virtual keys,
-  run and formatter options) follow the same rule: each file has one store for the whole
+  exports, the preferences, the kept deployment cart (`deployment-cart.json`), the explorer's
+  favourites, hidden patterns and folders (`explorer.json`) and `workbench.json` (templates,
+  reports, saved filters, virtual keys, run and formatter options) follow the same rule: each file has one store for the whole
   process, so a failed read is remembered by every later save of that file. The MCP server reads
   the work sessions, bookmarks and query history through the window's own stores, so it always
   sees what the window wrote. Adding or removing a bookmark, and adding a saved export, read and
   write the file as one step, so two changes at once (the window and an MCP client) both land.
   Two preference saves at once leave the file and the settings in use agreeing on the last one.
+  Every one of these files is read and written in the background, never while a frame waits:
+  the preferences, the explorer's file and the panel layout (written atomically at exit, so a
+  kill never leaves half a file) included. A kept cart or explorer file that cannot be read is
+  reported ("The kept deployment cart could not be read…", "The explorer preferences could not
+  be read…").
 
 ## Reconnecting a session's connections
 

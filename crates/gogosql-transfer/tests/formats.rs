@@ -1060,3 +1060,29 @@ fn a_multi_table_script_keeps_dots_inside_each_tables_own_name() {
     );
     assert!(text.contains("INSERT INTO \"a.b\" (\"c\")"), "{text}");
 }
+
+#[test]
+fn a_workbook_is_streamed_from_where_its_values_are_with_gaps_kept() {
+    let format = ExcelDataFormat;
+    let file = TempFile::new(&format);
+    {
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        let sheet = workbook.add_worksheet();
+        sheet.set_name("data").unwrap();
+        // Header at B2:C2, a row, an empty row, then a row with only its second value.
+        sheet.write_string(1, 1, "h1").unwrap();
+        sheet.write_string(1, 2, "h2").unwrap();
+        sheet.write_number(2, 1, 1.0).unwrap();
+        sheet.write_string(4, 2, "x").unwrap();
+        workbook.save(&file.0).unwrap();
+    }
+    // The default "Data" finds "data", ignoring case.
+    let (schema, rows) = read(&format, &file.0, None).unwrap();
+    let names: Vec<&str> = schema.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["h1", "h2"]);
+    assert_eq!(rows.len(), 3);
+    assert_eq!(shown(&rows[0][0]), "1");
+    assert!(rows[0][1].is_null() && rows[1].iter().all(Value::is_null));
+    assert!(rows[2][0].is_null());
+    assert_eq!(shown(&rows[2][1]), "x");
+}

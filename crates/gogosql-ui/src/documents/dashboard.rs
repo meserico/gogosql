@@ -286,8 +286,9 @@ impl DashboardDocument {
         if let Some(conn) = tile.connection {
             return state
                 .sessions()
-                .into_iter()
-                .find(|s| s.descriptor().id == conn && s.is_open())
+                .iter()
+                .find(|&s| s.descriptor().id == conn && s.is_open())
+                .cloned()
                 .ok_or_else(|| {
                     let name = state
                         .saved_connections
@@ -312,8 +313,9 @@ impl DashboardDocument {
         };
         state
             .sessions()
-            .into_iter()
-            .find(|s| s.descriptor().id == conn && s.is_open())
+            .iter()
+            .find(|&s| s.descriptor().id == conn && s.is_open())
+            .cloned()
             .ok_or_else(|| {
                 let name = state
                     .saved_connections
@@ -1098,7 +1100,7 @@ impl Document for DashboardDocument {
                 .selected_text(label)
                 .width(180.0)
                 .show_ui(ui, |ui| {
-                    for s in state.sessions() {
+                    for s in state.sessions().iter() {
                         if ui
                             .selectable_label(
                                 false,
@@ -1106,7 +1108,7 @@ impl Document for DashboardDocument {
                             )
                             .clicked()
                         {
-                            chosen = Some(s);
+                            chosen = Some(s.clone());
                         }
                     }
                 });

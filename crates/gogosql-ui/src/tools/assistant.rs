@@ -19,6 +19,8 @@ use std::sync::Arc;
 pub struct AssistantTool {
     prompt: String,
     context: Option<String>,
+    /// The first 120 characters of the context, as shown (cut once, not every frame).
+    context_preview: String,
     answer: String,
     sql: Option<String>,
     /// The question in flight, on the task service (shown in the Task Center, cancellable).
@@ -29,6 +31,11 @@ pub struct AssistantTool {
 impl AssistantTool {
     pub fn set_context(&mut self, context: Option<String>) {
         self.context = context.filter(|c| !c.trim().is_empty());
+        self.context_preview = self
+            .context
+            .as_deref()
+            .map(|c| c.chars().take(120).collect())
+            .unwrap_or_default();
     }
 
     /// The tables of the session and their columns, at most 200, read on the task's thread.
@@ -138,14 +145,14 @@ impl AssistantTool {
                 }
             }
         }
-        if let Some(c) = &self.context {
+        if self.context.is_some() {
             ui.label(
                 RichText::new(t("Assistant_UsingContext"))
                     .size(11.0)
                     .color(p.muted),
             );
             ui.label(
-                RichText::new(c.chars().take(120).collect::<String>())
+                RichText::new(self.context_preview.as_str())
                     .size(11.0)
                     .monospace(),
             );

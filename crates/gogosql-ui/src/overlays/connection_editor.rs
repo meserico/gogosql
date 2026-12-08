@@ -263,10 +263,7 @@ impl ConnectionEditor {
         // changes are saved and the shell shows the open session instead of opening a twin.
         if self.is_edit && state.is_open_or_opening(descriptor.id) {
             if self.remember {
-                if let Err(error) = state.stores.save_connection(&descriptor) {
-                    state.report(&error, "Connection_SaveFailed");
-                }
-                state.send(AppCommand::ReloadSavedConnections);
+                state.send(AppCommand::SaveConnection(Box::new(descriptor.clone())));
             }
             state.notify_simple(
                 NotificationSeverity::Information,
@@ -280,10 +277,7 @@ impl ConnectionEditor {
         // "Ask every time" with no password typed here: the shell's connect asks for it.
         if self.asks_password(state, &descriptor) {
             if self.remember {
-                if let Err(error) = state.stores.save_connection(&descriptor) {
-                    state.report(&error, "Connection_SaveFailed");
-                }
-                state.send(AppCommand::ReloadSavedConnections);
+                state.send(AppCommand::SaveConnection(Box::new(descriptor.clone())));
             }
             state.send(AppCommand::Connect(descriptor));
             return true;
@@ -356,11 +350,7 @@ impl ConnectionEditor {
                 Ok(session) => {
                     if self.remember {
                         let descriptor = session.descriptor().clone();
-                        if let Err(error) = state.stores.save_connection(&descriptor) {
-                            // The session is open either way; only remembering it failed.
-                            state.report(&error, "Connection_SaveFailed");
-                        }
-                        state.send(AppCommand::ReloadSavedConnections);
+                        state.send(AppCommand::SaveConnection(Box::new(descriptor.clone())));
                     }
                     state.send(AppCommand::Connected {
                         session,
@@ -742,10 +732,7 @@ impl ConnectionEditor {
                     && let Some(descriptor) = self.descriptor(state)
                 {
                     // Editing a saved connection can be kept without opening it.
-                    if let Err(error) = state.stores.save_connection(&descriptor) {
-                        state.report(&error, "Connection_SaveFailed");
-                    }
-                    state.send(AppCommand::ReloadSavedConnections);
+                    state.send(AppCommand::SaveConnection(Box::new(descriptor.clone())));
                     result = OverlayResult::Close;
                 } else {
                     self.tab = Tab::General;

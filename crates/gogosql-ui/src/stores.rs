@@ -160,6 +160,16 @@ impl ConnectionSaver {
             secret => GgsError::detailed(secret.to_detail(&descriptor.display_name)),
         })
     }
+
+    /// Forgets a connection and the password kept for it.
+    pub fn delete(&self, id: uuid::Uuid) -> GgsResult<()> {
+        self.store.delete(id)
+    }
+
+    /// The saved connections as the file holds them now.
+    pub fn load(&self) -> GgsResult<Vec<ConnectionDescriptor>> {
+        self.store.load()
+    }
 }
 
 /// **Command** (GoF): one write for the background writer. Sent through a single channel, so a
@@ -392,34 +402,28 @@ impl Stores {
         self.persistence.settings.current()
     }
 
-    pub fn save_settings(&self, settings: &UserSettings, reporter: &ErrorReporter) {
-        if let Err(error) = self.persistence.settings.save(settings.clone()) {
-            reporter.report(&error, "Settings_SaveFailed", CorrelationId::new());
-        }
+    /// Writes the settings on the background writer (the write is flushed to disk, which must
+    /// never hold up a frame), in order with every other store write; a failure is reported
+    /// there.
+    pub fn save_settings(&self, settings: &UserSettings) {
+        let store = self.persistence.settings.clone();
+        let settings = settings.clone();
+        self.write_file("settings", move || store.save(settings));
     }
 
     pub fn load_connections(&self) -> GgsResult<Vec<ConnectionDescriptor>> {
         self.persistence.connections.load()
     }
 
-    /// Saves (or replaces) a connection; the store keeps the password in the secret store only
-    /// when the preference allows it, and never one typed each time or read from a command
-    /// ([`kept_descriptor`]).
-    pub fn save_connection(&self, descriptor: &ConnectionDescriptor) -> GgsResult<()> {
-        self.connection_saver().save(descriptor)
-    }
-
-    /// A handle that saves connections from a background task, by the same rules as
-    /// [`save_connection`](Self::save_connection).
+    /// A handle that saves and forgets connections from a background task: the store keeps the
+    /// password in the secret store only when the preference allows it, and never one typed
+    /// each time or read from a command ([`kept_descriptor`]). The interface never calls it on
+    /// its own thread (see `app::saved_connections`).
     pub fn connection_saver(&self) -> ConnectionSaver {
         ConnectionSaver {
             store: self.persistence.connections.clone(),
             registry: self.registry.clone(),
         }
-    }
-
-    pub fn delete_connection(&self, id: uuid::Uuid) -> GgsResult<()> {
-        self.persistence.connections.delete(id)
     }
 
     pub fn load_window_placement(&self) -> Option<WindowPlacement> {

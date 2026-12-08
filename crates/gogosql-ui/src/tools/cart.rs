@@ -44,7 +44,10 @@ pub struct Slot {
     cart: Cart,
     /// The kept cart was read (or found missing).
     loaded: bool,
-    loader: Option<Pending<Cart>>,
+    loader: Option<Pending<Option<Cart>>>,
+    /// The kept cart's file, opened once: it carries the stores' rule that a file which could
+    /// not be read is never saved over, and that a damaged one is set aside first.
+    file: Option<Arc<gogosql_persistence::JsonFile>>,
     /// When the cart last changed without being written yet.
     dirty_since: Option<Instant>,
 }
@@ -57,29 +60,41 @@ impl Slot {
             return;
         }
         if self.loader.is_none() {
-            let path = Cart::default_path(&state.paths);
+            let file = self.file(state);
             let task = BackgroundTaskDescriptor::new("Cart_Loading")
                 .category(BackgroundTaskCategory::General)
                 .not_cancellable();
-            self.loader = Some(state.spawn(task, move |_, _| {
-                if path.exists() {
-                    Cart::load_from(&path)
-                } else {
-                    Ok(Cart::default())
-                }
-            }));
+            // Missing or damaged (then set aside by the file): `None`.
+            self.loader = Some(state.spawn(task, move |_, _| file.try_load::<Cart>()));
         }
         if let Some(outcome) = take_finished(&mut self.loader) {
             self.loaded = true;
-            if let Ok(mut kept) = outcome {
-                for item in self.cart.items.drain(..) {
-                    if !contains(&kept, &item) {
-                        kept.items.push(item);
+            match outcome {
+                Ok(Some(mut kept)) => {
+                    for item in self.cart.items.drain(..) {
+                        if !contains(&kept, &item) {
+                            kept.items.push(item);
+                        }
                     }
+                    self.cart = kept;
                 }
-                self.cart = kept;
+                Ok(None) => {}
+                // Unreadable: the file refuses to be saved over until it reads again.
+                Err(error) => {
+                    state.report(&error, "Cart_LoadFailed");
+                }
             }
         }
+    }
+
+    fn file(&mut self, state: &AppState) -> Arc<gogosql_persistence::JsonFile> {
+        self.file
+            .get_or_insert_with(|| {
+                Arc::new(gogosql_persistence::JsonFile::new(Cart::default_path(
+                    &state.paths,
+                )))
+            })
+            .clone()
     }
 
     fn changed(&mut self) {
@@ -100,10 +115,12 @@ impl Slot {
         }
         self.dirty_since = None;
         let cart = self.cart.clone();
-        let path = Cart::default_path(&state.paths);
-        state
-            .stores
-            .write_file("deployment cart", move || cart.save_to(&path));
+        let file = self.file(state);
+        state.stores.write_file("deployment cart", move || {
+            let bytes = serde_json::to_vec_pretty(&cart)
+                .map_err(|e| GgsError::other(format!("deployment cart: {e}")))?;
+            file.write(&bytes)
+        });
     }
 }
 
@@ -676,7 +693,8 @@ impl CartTool {
 
         widgets::toolbar(ui, |ui| {
             if ui
-                .add(IconButton::new(icons::OPEN, t("Cart_Open")))
+                // Not while an action runs: its result would be dropped for this one's.
+                .add(IconButton::new(icons::OPEN, t("Cart_Open")).enabled(!busy))
                 .clicked()
                 && self.dialog.is_none()
             {
@@ -691,7 +709,8 @@ impl CartTool {
                 ));
             }
             if ui
-                .add(IconButton::new(icons::SAVE, t("Cart_Save")))
+                // Not while an action runs: its result would be dropped for this one's.
+                .add(IconButton::new(icons::SAVE, t("Cart_Save")).enabled(!busy))
                 .clicked()
                 && self.dialog.is_none()
             {
@@ -737,11 +756,12 @@ impl CartTool {
             let named = egui::ComboBox::from_id_salt("cart_target")
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
-                    for s in &sessions {
+                    for s in sessions.iter() {
                         ui.selectable_value(
                             &mut self.target,
                             Some(s.id()),
-                            &s.descriptor().display_name,
+                            // Masked in privacy mode, as the selected text is.
+                            crate::workspace::connection_name(s.descriptor()),
                         );
                     }
                 });

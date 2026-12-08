@@ -511,7 +511,7 @@ impl Overlay for DataCompare {
                         .unwrap_or_default(),
                 )
                 .show_ui(ui, |ui| {
-                    for s in &sessions {
+                    for s in sessions.iter() {
                         if ui
                             .selectable_label(
                                 Some(s.id()) == self.target,

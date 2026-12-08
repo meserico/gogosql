@@ -312,10 +312,49 @@ impl DatabaseProvider for OracleProvider {
     }
 
     fn exception_translators(&self) -> Vec<Arc<dyn ExceptionTranslator>> {
-        vec![Arc::new(DbExceptionTranslator::engine(
-            "GGS-ORA-0001",
-            remediation,
-        ))]
+        vec![
+            Arc::new(JobRunningTranslator),
+            Arc::new(DbExceptionTranslator::engine("GGS-ORA-0001", remediation)),
+        ]
+    }
+}
+
+/// ORA-27478: the scheduler job is already running (asked to run again, or changed while a run
+/// is in flight).
+pub const JOB_RUNNING_ENGINE_CODE: &str = "ORA-27478";
+
+/// **Chain of Responsibility** (GoF): this link answers only for ORA-27478, a scheduler job that
+/// is already running, with a localized message (`GGS-ORA-0006`); everything else passes on to
+/// the engine's generic link.
+struct JobRunningTranslator;
+
+impl ExceptionTranslator for JobRunningTranslator {
+    fn order(&self) -> i32 {
+        5
+    }
+
+    fn try_translate(
+        &self,
+        error: &GgsError,
+        correlation: gogosql_abstractions::CorrelationId,
+    ) -> Option<ErrorDetail> {
+        let GgsError::Database {
+            message,
+            engine_code: Some(code),
+            ..
+        } = error
+        else {
+            return None;
+        };
+        if code != JOB_RUNNING_ENGINE_CODE {
+            return None;
+        }
+        let mut detail = ErrorDetail::new("Error_OracleJobRunning")
+            .code("GGS-ORA-0006")
+            .remediation("Remediation_OracleJobRunning")
+            .technical(message.clone());
+        detail.correlation_id = correlation;
+        Some(detail)
     }
 }
 
@@ -424,6 +463,32 @@ mod tests {
             }
         }
         assert!(Endpoint::from_descriptor(&descriptor(&[(HOST_PARAMETER, "[::1]")])).is_ok());
+    }
+
+    #[test]
+    fn a_running_job_gets_its_own_message() {
+        let running = GgsError::Database {
+            message: "ORA-27478: job \"HR\".\"NIGHTLY\" is running".into(),
+            sql_state: None,
+            engine_code: Some(JOB_RUNNING_ENGINE_CODE.into()),
+            position: None,
+        };
+        let detail = JobRunningTranslator
+            .try_translate(&running, gogosql_abstractions::CorrelationId::new())
+            .unwrap();
+        assert_eq!(detail.code.as_deref(), Some("GGS-ORA-0006"));
+        assert_eq!(detail.message_key, "Error_OracleJobRunning");
+        let other = GgsError::Database {
+            message: "ORA-00942".into(),
+            sql_state: None,
+            engine_code: Some("ORA-00942".into()),
+            position: None,
+        };
+        assert!(
+            JobRunningTranslator
+                .try_translate(&other, gogosql_abstractions::CorrelationId::new())
+                .is_none()
+        );
     }
 
     #[test]

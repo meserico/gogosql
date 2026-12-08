@@ -35,7 +35,8 @@ type References = (Vec<[String; 4]>, Vec<[String; 4]>);
 
 #[derive(Default)]
 pub struct PropertiesTool {
-    target: Option<(Arc<Session>, MetadataNode)>,
+    /// The object shown, shared so a frame takes it without cloning the node.
+    target: Option<Arc<(Arc<Session>, MetadataNode)>>,
     loading: Option<Pending<Option<ObjectDetail>>>,
     detail: Option<ObjectDetail>,
     failed: bool,
@@ -94,7 +95,7 @@ impl PropertiesTool {
         if self
             .target
             .as_ref()
-            .is_some_and(|(s, n)| s.id() == session.id() && n.id == node.id)
+            .is_some_and(|t| t.0.id() == session.id() && t.1.id == node.id)
             && self.loading.is_some()
         {
             return;
@@ -108,7 +109,7 @@ impl PropertiesTool {
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
         self.loading = Some(state.spawn(descriptor, move |_, _| worker.detail(&target)));
-        self.target = Some((session, node));
+        self.target = Some(Arc::new((session, node)));
         self.detail = None;
         self.failed = false;
         for p in [self.statistics.take(), self.dependencies.take()]
@@ -324,11 +325,7 @@ impl PropertiesTool {
     }
 
     pub fn forget(&mut self, session_id: uuid::Uuid) {
-        if self
-            .target
-            .as_ref()
-            .is_some_and(|(s, _)| s.id() == session_id)
-        {
+        if self.target.as_ref().is_some_and(|t| t.0.id() == session_id) {
             *self = Self::default();
         }
     }
@@ -344,10 +341,11 @@ impl PropertiesTool {
                 Err(error) => self.failed = !error.is_cancelled(),
             }
         }
-        let Some((session, node)) = self.target.clone() else {
+        let Some(target) = self.target.clone() else {
             widgets::placeholder(ui, t("Panel_Properties_Empty"));
             return;
         };
+        let (session, node) = (&target.0, &target.1);
         if self.loading.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
@@ -359,40 +357,42 @@ impl PropertiesTool {
             return;
         }
         self.poll_tabs();
-        let tabs: Vec<(Tab, &str)> = if node.is_relation() {
-            vec![
-                (Tab::General, "Props_Tab_General"),
-                (Tab::Statistics, "Props_Tab_Statistics"),
-                (Tab::Dependencies, "Props_Tab_Dependencies"),
-                (Tab::Ddl, "Props_Tab_Ddl"),
-                (Tab::References, "Props_Tab_References"),
-            ]
+        const RELATION_TABS: &[(Tab, &str)] = &[
+            (Tab::General, "Props_Tab_General"),
+            (Tab::Statistics, "Props_Tab_Statistics"),
+            (Tab::Dependencies, "Props_Tab_Dependencies"),
+            (Tab::Ddl, "Props_Tab_Ddl"),
+            (Tab::References, "Props_Tab_References"),
+        ];
+        const OBJECT_TABS: &[(Tab, &str)] = &[
+            (Tab::General, "Props_Tab_General"),
+            (Tab::Ddl, "Props_Tab_Ddl"),
+        ];
+        let tabs = if node.is_relation() {
+            RELATION_TABS
         } else {
-            vec![
-                (Tab::General, "Props_Tab_General"),
-                (Tab::Ddl, "Props_Tab_Ddl"),
-            ]
+            OBJECT_TABS
         };
         if !tabs.iter().any(|(tab, _)| *tab == self.tab) {
             self.tab = Tab::General;
         }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(8.0);
-            for (tab, key) in &tabs {
+            for (tab, key) in tabs {
                 if ui.selectable_label(self.tab == *tab, t(key)).clicked() {
                     self.tab = *tab;
                 }
             }
         });
         if self.tab != Tab::General {
-            self.load_tab(state, &session, &node);
+            self.load_tab(state, session, node);
             egui::ScrollArea::both()
                 .id_salt("properties_tab")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::same(12))
-                        .show(ui, |ui| self.tab_ui(ui, state, &session, &node));
+                        .show(ui, |ui| self.tab_ui(ui, state, session, node));
                 });
             return;
         }
@@ -409,7 +409,7 @@ impl PropertiesTool {
                                     .color(p.accent),
                             );
                             ui.label(
-                                RichText::new(super::explorer::node_caption(&node))
+                                RichText::new(super::explorer::node_caption(node))
                                     .size(16.0)
                                     .family(theme::semibold_family()),
                             );

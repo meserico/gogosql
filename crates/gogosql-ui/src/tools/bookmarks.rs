@@ -132,7 +132,9 @@ impl BookmarksTool {
                         }
                     });
                 });
-                if r.double_clicked() || r.clicked() && remove.is_none() {
+                // One click opens it; the second click of a double click must not open it
+                // again (an object bookmark would open a second data editor).
+                if r.clicked() && !r.double_clicked() && remove.is_none() {
                     state.send(wb(W::OpenBookmark(b.clone())));
                 }
             }

@@ -263,7 +263,7 @@ impl Palette {
         if text.chars().count() < 2 {
             return;
         }
-        for session in state.sessions().into_iter().filter(|s| s.is_open()) {
+        for session in state.sessions().iter().filter(|&s| s.is_open()).cloned() {
             let worker = session.clone();
             let needle = text.clone();
             let task = BackgroundTaskDescriptor::new("Palette_Searching")

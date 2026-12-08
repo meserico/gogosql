@@ -21,15 +21,21 @@
 //! format's settings with `export_settings`.
 //!
 //! `query` and `ui_show` suspend the plugin: the call yields to the host, which runs the query
-//! or waits for the user's answer outside the interpreter (the plugin's clock stands still
-//! meanwhile, so a slow query or a user thinking does not exhaust its time budget) and then
-//! resumes the plugin with the answer.
+//! or waits for the user's answer outside the interpreter and then resumes the plugin with the
+//! answer. A query's time counts against the plugin's time limit (it is cancelled when the limit
+//! passes, and a run makes at most [`Limits::queries`] of them); the plugin's clock stands still
+//! only while the user answers a dialog.
+//!
+//! Every run carries the [`CancellationToken`] of [`Invocation::cancel`]: stopping it ends the
+//! run at its next host call, at the next slice of its fuel (so a loop that never calls the host
+//! stops too) or while one of its queries runs, which gets the same token.
 //!
 //! Host functions returning data answer with an `i64`: `(ptr << 32) | len` of a block the host
 //! obtained from `gogosql_alloc` and filled, or a negative code: `-1` permission not declared,
 //! `-2` nothing available (no grid, no editor, no connection), `-3` refused (no consent).
 
 use crate::manifest::{Manifest, Permission};
+use gogosql_abstractions::CancellationToken;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use wasmi::{
@@ -52,6 +58,8 @@ pub struct Limits {
     pub memory: usize,
     /// Cap on what the plugin can hand back (inserted text, export output).
     pub output: usize,
+    /// The most queries one call may run.
+    pub queries: u32,
 }
 
 impl Default for Limits {
@@ -61,12 +69,22 @@ impl Default for Limits {
             time: Duration::from_secs(10),
             memory: 64 * 1024 * 1024,
             output: 32 * 1024 * 1024,
+            queries: 1000,
         }
     }
 }
 
-/// Runs a query for the plugin: SQL in, JSON (`{"columns":[..],"rows":[[..]]}`) out.
-pub type QueryFn = Box<dyn FnMut(&str) -> Result<String, String> + Send>;
+/// Runs a query for the plugin: SQL in, JSON (`{"columns":[..],"rows":[[..]]}`) out. The token is
+/// cancelled when the run is stopped or its time limit passes: the query must pass it to the
+/// driver so the server stops too.
+pub type QueryFn = Box<dyn FnMut(&str, &CancellationToken) -> Result<String, String> + Send>;
+
+/// Fuel handed to the interpreter at a time: between slices the run checks its token and its
+/// deadline, so neither waits for the whole budget to burn.
+const FUEL_SLICE: u64 = 20_000_000;
+
+/// The message of a run stopped by the user.
+pub const STOPPED: &str = "the plugin was stopped";
 
 /// Shows a dialog (see [`crate::ui`]) and waits for the user: the answer as JSON, `None` when
 /// the dialog was closed.
@@ -101,6 +119,8 @@ pub struct Invocation {
     pub query: Option<Result<QueryFn, ()>>,
     /// Draws the plugin's dialogs; `None` where no dialog can be shown.
     pub ui: Option<UiFn>,
+    /// Stops the run (and its running query) when cancelled.
+    pub cancel: CancellationToken,
 }
 
 /// What a call produced, applied by the UI afterwards.
@@ -129,6 +149,36 @@ struct HostState {
     /// Bytes of `effects.output` and `effects.editor_inserts` so far, kept as they grow so
     /// checking the output limit costs nothing per host call.
     output_used: usize,
+    /// Fuel of the call not yet handed to the interpreter (see [`FUEL_SLICE`]).
+    fuel_left: u64,
+    /// Queries run by the current call.
+    queries: u32,
+}
+
+impl HostState {
+    /// Starts a call's budgets: its deadline, its fuel (the first slice goes to `store`), its
+    /// query count.
+    fn begin_call(store: &mut Store<HostState>) -> Result<(), String> {
+        let limits = store.data().limits;
+        let slice = limits.fuel.min(FUEL_SLICE);
+        store.set_fuel(slice).map_err(|e| e.to_string())?;
+        let state = store.data_mut();
+        state.fuel_left = limits.fuel - slice;
+        state.deadline = Instant::now() + limits.time;
+        state.queries = 0;
+        Ok(())
+    }
+
+    /// Why the call must end now, if it must: stopped by the user or past its deadline.
+    fn interrupted(&self) -> Option<&'static str> {
+        if self.invocation.cancel.is_cancelled() {
+            Some(STOPPED)
+        } else if Instant::now() > self.deadline {
+            Some("time limit exceeded")
+        } else {
+            None
+        }
+    }
 }
 
 /// The one interpreter engine every module is compiled for, so a compiled module can be reused.
@@ -268,8 +318,8 @@ fn give(caller: &mut Caller<'_, HostState>, bytes: &[u8]) -> Result<i64, Error> 
 
 fn check(caller: &Caller<'_, HostState>, permission: Option<Permission>) -> Result<bool, Error> {
     let state = caller.data();
-    if Instant::now() > state.deadline {
-        return Err(Error::new("time limit exceeded"));
+    if let Some(why) = state.interrupted() {
+        return Err(Error::new(why));
     }
     Ok(permission.is_none_or(|p| state.permissions.contains(&p)))
 }
@@ -431,6 +481,8 @@ fn instantiate(
         invocation,
         effects: Effects::default(),
         deadline: Instant::now() + limits.time,
+        fuel_left: 0,
+        queries: 0,
         limits,
         store_limits: StoreLimitsBuilder::new()
             .memory_size(limits.memory)
@@ -443,7 +495,7 @@ fn instantiate(
     };
     let mut store = Store::new(engine, state);
     store.limiter(|s| &mut s.store_limits);
-    store.set_fuel(limits.fuel).map_err(|e| e.to_string())?;
+    HostState::begin_call(&mut store)?;
     let linker = linker(engine).map_err(|e| e.to_string())?;
     let instance = linker
         .instantiate_and_start(&mut store, module)
@@ -474,8 +526,8 @@ fn hand_over(
 }
 
 /// Calls an entry point, serving its suspensions: a query runs and a dialog is shown outside
-/// the interpreter, with the plugin's deadline moved on by the time it took, and the plugin
-/// resumes with the answer.
+/// the interpreter, and the plugin resumes with the answer. Fuel is handed over a slice at a
+/// time; between slices, and before every resume, the run's token and deadline are checked.
 fn drive<P: WasmParams>(
     store: &mut Store<HostState>,
     instance: &Instance,
@@ -488,41 +540,69 @@ fn drive<P: WasmParams>(
     loop {
         let trap = match call {
             TypedResumableCall::Finished(status) => return Ok(status),
-            TypedResumableCall::OutOfFuel(_) => {
-                return Err("the plugin ran out of its computation budget (fuel)".into());
+            TypedResumableCall::OutOfFuel(out) => {
+                if let Some(why) = store.data().interrupted() {
+                    return Err(why.into());
+                }
+                let left = store.data().fuel_left;
+                let slice = left.min(FUEL_SLICE.max(out.required_fuel()));
+                if slice == 0 || slice < out.required_fuel() {
+                    return Err("the plugin ran out of its computation budget (fuel)".into());
+                }
+                store.data_mut().fuel_left = left - slice;
+                store.set_fuel(slice).map_err(|e| e.to_string())?;
+                call = out.resume(&mut *store).map_err(|e| describe(&e))?;
+                continue;
             }
             TypedResumableCall::HostTrap(trap) => trap,
         };
         let Some(request) = trap.host_error().downcast_ref::<Yield>() else {
             return Err(describe(trap.host_error()));
         };
-        let started = Instant::now();
         let answer: Option<String> = match request {
             Yield::Query(sql) => {
                 let sql = sql.clone();
-                let mut run = store.data_mut().invocation.query.take();
+                let state = store.data_mut();
+                state.queries += 1;
+                if state.queries > state.limits.queries {
+                    return Err(format!(
+                        "the plugin ran more than {} queries in one call",
+                        state.limits.queries
+                    ));
+                }
+                let remaining = state.deadline.saturating_duration_since(Instant::now());
+                let cancel = state.invocation.cancel.clone();
+                let mut run = state.invocation.query.take();
+                // The query's time is the plugin's: it is cancelled when the deadline passes.
                 let answer = match run.as_mut() {
-                    Some(Ok(run)) => match run(&sql) {
+                    Some(Ok(run)) => match run_with_deadline(run, &sql, &cancel, remaining) {
                         Ok(json) => json,
                         Err(e) => serde_json::json!({ "error": e }).to_string(),
                     },
                     _ => serde_json::json!({ "error": "no connection" }).to_string(),
                 };
                 store.data_mut().invocation.query = run;
+                if let Some(why) = store.data().interrupted() {
+                    return Err(why.into());
+                }
                 Some(answer)
             }
             Yield::Ui(json) => match crate::ui::Dialog::parse(json) {
                 Err(e) => Some(serde_json::json!({ "error": e }).to_string()),
                 Ok(dialog) => {
+                    let started = Instant::now();
                     let mut show = store.data_mut().invocation.ui.take();
                     let answer = show.as_mut().and_then(|show| show(&dialog));
                     store.data_mut().invocation.ui = show;
+                    // The plugin's clock stood still while the user answered.
+                    store.data_mut().deadline += started.elapsed();
+                    if store.data().invocation.cancel.is_cancelled() {
+                        return Err(STOPPED.into());
+                    }
                     answer.map(|a| serde_json::to_string(&a).unwrap_or_default())
                 }
             },
         };
-        // The plugin's clock stood still while the host worked or the user answered.
-        store.data_mut().deadline += started.elapsed();
         let value = match answer {
             Some(text) => {
                 let (ptr, len) = hand_over(store, instance, text.as_bytes())?;
@@ -534,6 +614,43 @@ fn drive<P: WasmParams>(
             .resume(&mut *store, &[Val::I64(value)])
             .map_err(|e| describe(&e))?;
     }
+}
+
+/// Runs one query of a plugin with a token of its own, cancelled with the run's token or when
+/// `remaining` passes, whichever comes first.
+fn run_with_deadline(
+    run: &mut QueryFn,
+    sql: &str,
+    cancel: &CancellationToken,
+    remaining: Duration,
+) -> Result<String, String> {
+    if cancel.is_cancelled() {
+        return Err(STOPPED.into());
+    }
+    if remaining.is_zero() {
+        return Err("time limit exceeded".into());
+    }
+    let token = CancellationToken::child_of(cancel);
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let watchdog = {
+        let token = token.clone();
+        std::thread::Builder::new()
+            .name("gogosql-plugin-query-deadline".into())
+            .spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                    wait.recv_timeout(remaining)
+                {
+                    token.cancel();
+                }
+            })
+            .ok()
+    };
+    let result = run(sql, &token);
+    drop(done);
+    if let Some(watchdog) = watchdog {
+        let _ = watchdog.join();
+    }
+    result
 }
 
 fn failure(status: i32, effects: &Effects) -> String {
@@ -580,8 +697,15 @@ pub fn run(
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or_else(|| serde_json::json!({}));
-        let mut stream =
-            ExportStream::start(&module, manifest, format, &columns, &settings, limits)?;
+        let mut stream = ExportStream::start(
+            &module,
+            manifest,
+            format,
+            &columns,
+            &settings,
+            limits,
+            invocation.cancel.clone(),
+        )?;
         let mut output = stream.rows(&grid["rows"].to_string())?;
         let mut effects = stream.end()?;
         output.append(&mut effects.output);
@@ -600,8 +724,8 @@ pub fn run(
     let (ptr, len) = hand_over(&mut store, &instance, id.as_bytes())?;
     let status = drive(&mut store, &instance, func, (ptr, len))?;
     let state = store.into_data();
-    if Instant::now() > state.deadline {
-        return Err("time limit exceeded".into());
+    if let Some(why) = state.interrupted() {
+        return Err(why.into());
     }
     if status != 0 {
         return Err(failure(status, &state.effects));
@@ -629,8 +753,17 @@ impl ExportStream {
         columns: &[String],
         settings: &serde_json::Value,
         limits: Limits,
+        cancel: CancellationToken,
     ) -> Result<Self, String> {
-        Self::start(&compile(wasm)?, manifest, format, columns, settings, limits)
+        Self::start(
+            &compile(wasm)?,
+            manifest,
+            format,
+            columns,
+            settings,
+            limits,
+            cancel,
+        )
     }
 
     fn start(
@@ -640,12 +773,14 @@ impl ExportStream {
         columns: &[String],
         settings: &serde_json::Value,
         limits: Limits,
+        cancel: CancellationToken,
     ) -> Result<Self, String> {
         if !manifest.has(Permission::GridRead) {
             return Err("the plugin does not declare the grid.read permission".into());
         }
         let invocation = Invocation {
             export_settings: Some(settings.to_string()),
+            cancel,
             ..Default::default()
         };
         let (store, instance) = instantiate(module, manifest, invocation, limits)?;
@@ -678,11 +813,7 @@ impl ExportStream {
     }
 
     fn call(&mut self, export: &str, payload: Option<&[u8]>) -> Result<Vec<u8>, String> {
-        let limits = self.store.data().limits;
-        self.store
-            .set_fuel(limits.fuel)
-            .map_err(|e| e.to_string())?;
-        self.store.data_mut().deadline = Instant::now() + limits.time;
+        HostState::begin_call(&mut self.store)?;
         let status = match payload {
             Some(bytes) => {
                 let func = self
@@ -700,8 +831,8 @@ impl ExportStream {
                 drive(&mut self.store, &self.instance, func, ())?
             }
         };
-        if Instant::now() > self.store.data().deadline {
-            return Err("time limit exceeded".into());
+        if let Some(why) = self.store.data().interrupted() {
+            return Err(why.into());
         }
         if status != 0 {
             return Err(failure(status, &self.store.data().effects));
@@ -770,11 +901,20 @@ pub fn export_grid<W: std::io::Write>(
     rows: &[serde_json::Value],
     settings: &serde_json::Value,
     limits: Limits,
+    cancel: &CancellationToken,
     out: &mut LimitedWriter<W>,
 ) -> Result<Effects, String> {
     let module = compile(wasm)?;
     if exports_all(&module, &STREAM_EXPORTS) {
-        let mut stream = ExportStream::start(&module, manifest, format, columns, settings, limits)?;
+        let mut stream = ExportStream::start(
+            &module,
+            manifest,
+            format,
+            columns,
+            settings,
+            limits,
+            cancel.clone(),
+        )?;
         for batch in rows.chunks(EXPORT_BATCH) {
             out.put(&stream.rows(&serde_json::Value::from(batch.to_vec()).to_string())?)?;
         }
@@ -788,6 +928,7 @@ pub fn export_grid<W: std::io::Write>(
     let invocation = Invocation {
         grid: Some(serde_json::json!({ "columns": columns, "rows": rows }).to_string()),
         export_settings: Some(settings.to_string()),
+        cancel: cancel.clone(),
         ..Default::default()
     };
     let mut effects = run(
@@ -943,6 +1084,81 @@ mod tests {
     }
 
     #[test]
+    fn a_query_uses_the_plugins_time_and_is_cancelled_when_it_runs_out() {
+        let wasm = wat::parse_str(ASYNC).unwrap();
+        let m = manifest(&[Permission::Query]);
+        let (seen, saw) = std::sync::mpsc::channel();
+        let invocation = Invocation {
+            query: Some(Ok(Box::new(move |_: &str, cancel: &CancellationToken| {
+                // A slow query: it ends when its token is cancelled.
+                let started = Instant::now();
+                while !cancel.is_cancelled() && started.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let _ = seen.send(cancel.is_cancelled());
+                Err("cancelled".into())
+            }))),
+            ..Default::default()
+        };
+        let limits = Limits {
+            time: Duration::from_millis(200),
+            ..Limits::default()
+        };
+        let started = Instant::now();
+        let err = run(&wasm, &m, &Entry::Command("c".into()), invocation, limits).unwrap_err();
+        assert!(err.contains("time limit"), "{err}");
+        assert!(saw.recv().unwrap(), "the query's token was not cancelled");
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_stopped_run_ends_even_in_a_loop_that_never_calls_the_host() {
+        let m = manifest(&[]);
+        let cancel = CancellationToken::new();
+        let stopper = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            stopper.cancel();
+        });
+        let mut invocation = editor("x");
+        invocation.cancel = cancel;
+        let limits = Limits {
+            fuel: u64::MAX / 2,
+            time: Duration::from_secs(60),
+            ..Limits::default()
+        };
+        let started = Instant::now();
+        let err = run(
+            &wasm(),
+            &m,
+            &Entry::Command("loop".into()),
+            invocation,
+            limits,
+        )
+        .unwrap_err();
+        assert_eq!(err, STOPPED);
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_run_makes_at_most_its_number_of_queries() {
+        let wasm = wat::parse_str(ASYNC).unwrap();
+        let m = manifest(&[Permission::Query]);
+        let invocation = Invocation {
+            query: Some(Ok(Box::new(|_: &str, _: &CancellationToken| {
+                Ok("[]".into())
+            }))),
+            ..Default::default()
+        };
+        let limits = Limits {
+            queries: 0,
+            ..Limits::default()
+        };
+        let err = run(&wasm, &m, &Entry::Command("c".into()), invocation, limits).unwrap_err();
+        assert!(err.contains("queries"), "{err}");
+    }
+
+    #[test]
     fn an_endless_loop_runs_out_of_fuel() {
         let m = manifest(&[]);
         let limits = Limits {
@@ -1018,9 +1234,16 @@ mod tests {
         // No gogosql_export is needed when the streaming ABI is there.
         assert!(validate(&wasm, &m).is_ok());
         let settings = serde_json::json!({"k": true});
-        let mut stream =
-            ExportStream::begin(&wasm, &m, "f", &["a".into()], &settings, Limits::default())
-                .unwrap();
+        let mut stream = ExportStream::begin(
+            &wasm,
+            &m,
+            "f",
+            &["a".into()],
+            &settings,
+            Limits::default(),
+            CancellationToken::new(),
+        )
+        .unwrap();
         // The header was written during begin; it is handed back with the first batch.
         let first = String::from_utf8(stream.rows("[[\"1\"]]").unwrap()).unwrap();
         assert!(first.starts_with("{\"columns\":[\"a\"]"), "{first}");
@@ -1044,7 +1267,18 @@ mod tests {
         assert!(text.contains("[[\"1\"]]E{}"), "{text}");
         // Without grid.read the stream does not start.
         let m = manifest(&[Permission::Export]);
-        assert!(ExportStream::begin(&wasm, &m, "f", &[], &settings, Limits::default()).is_err());
+        assert!(
+            ExportStream::begin(
+                &wasm,
+                &m,
+                "f",
+                &[],
+                &settings,
+                Limits::default(),
+                CancellationToken::new()
+            )
+            .is_err()
+        );
     }
 
     /// Queries, then shows a dialog; notifies both answers.
@@ -1073,12 +1307,11 @@ mod tests {
     "#;
 
     #[test]
-    fn queries_and_dialogs_suspend_the_plugin_without_using_its_time() {
+    fn dialogs_suspend_the_plugin_without_using_its_time() {
         let wasm = wat::parse_str(ASYNC).unwrap();
         let m = manifest(&[Permission::Query, Permission::Ui]);
         let invocation = Invocation {
-            query: Some(Ok(Box::new(|sql: &str| {
-                std::thread::sleep(Duration::from_millis(300));
+            query: Some(Ok(Box::new(|sql: &str, _: &CancellationToken| {
                 Ok(format!("[{sql:?}]"))
             }))),
             ui: Some(Box::new(|d: &crate::ui::Dialog| {
@@ -1129,6 +1362,7 @@ mod tests {
             &rows,
             &settings,
             Limits::default(),
+            &CancellationToken::new(),
             &mut out,
         )
         .unwrap();
@@ -1150,6 +1384,7 @@ mod tests {
             &rows,
             &settings,
             small,
+            &CancellationToken::new(),
             &mut out,
         )
         .unwrap();
@@ -1162,6 +1397,7 @@ mod tests {
             &rows,
             &settings,
             small,
+            &CancellationToken::new(),
             &mut out,
         )
         .unwrap_err();

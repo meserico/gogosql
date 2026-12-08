@@ -8,6 +8,7 @@ pub mod json;
 pub mod markdown;
 pub mod ods;
 pub mod parquet;
+pub(crate) mod sheet_stream;
 pub mod sql_insert;
 pub mod xml;
 

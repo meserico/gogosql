@@ -289,11 +289,19 @@ fn oracle_changes(
         }
         ScheduleChange::Keep => {}
     }
-    lines.push(format!(
-        "  DBMS_SCHEDULER.{}({n});",
-        if enabled { "ENABLE" } else { "DISABLE" }
-    ));
+    lines.push(format!("  {};", oracle_toggle(&n, enabled)));
     Ok(lines)
+}
+
+/// Enables or disables an Oracle job (`name` already a literal). Disabling is forced: without
+/// `force` a run in progress (one the scheduler started by itself, a "Run now") makes it fail
+/// with ORA-27478; forced, the job is disabled and the run in progress is let finish.
+fn oracle_toggle(name: &str, on: bool) -> String {
+    if on {
+        format!("DBMS_SCHEDULER.ENABLE({name})")
+    } else {
+        format!("DBMS_SCHEDULER.DISABLE({name}, force => TRUE)")
+    }
 }
 
 /// Checks an interval against the scheduler's range.
@@ -805,11 +813,9 @@ impl JobFlavour {
                 mysql_name(d, name),
                 if on { "ENABLE" } else { "DISABLE" }
             ),
-            Self::OracleScheduler => format!(
-                "BEGIN DBMS_SCHEDULER.{}({}); END;",
-                if on { "ENABLE" } else { "DISABLE" },
-                d.escape_literal(name)
-            ),
+            Self::OracleScheduler => {
+                format!("BEGIN {}; END;", oracle_toggle(&d.escape_literal(name), on))
+            }
         }
     }
 
@@ -862,7 +868,7 @@ impl JobFlavour {
             ),
             Self::MySqlEvents => format!("DROP EVENT {}", mysql_name(d, name)),
             Self::OracleScheduler => format!(
-                "BEGIN DBMS_SCHEDULER.DROP_JOB(job_name => {}); END;",
+                "BEGIN DBMS_SCHEDULER.DROP_JOB(job_name => {}, force => TRUE); END;",
                 d.escape_literal(name)
             ),
         }
@@ -1005,7 +1011,7 @@ mod tests {
             .alter(&d, &named("nightly"), &remove)
             .unwrap();
         assert!(ora[0].contains("SET_ATTRIBUTE_NULL('nightly', 'repeat_interval')"));
-        assert!(ora[0].contains("DBMS_SCHEDULER.DISABLE('nightly')"));
+        assert!(ora[0].contains("DBMS_SCHEDULER.DISABLE('nightly', force => TRUE)"));
         for f in [JobFlavour::PgCron, JobFlavour::MySqlEvents] {
             assert_eq!(
                 f.alter(&d, &named("nightly"), &remove).unwrap_err(),
@@ -1116,6 +1122,15 @@ mod tests {
                 .run_now(&d, &job)
                 .unwrap()
                 .contains("RUN_JOB(job_name => 'SCOTT.NIGHTLY'")
+        );
+        // A run in flight must make neither the disable nor the delete fail with ORA-27478.
+        assert_eq!(
+            JobFlavour::OracleScheduler.set_enabled(&d, &job, false),
+            "BEGIN DBMS_SCHEDULER.DISABLE('SCOTT.NIGHTLY', force => TRUE); END;"
+        );
+        assert_eq!(
+            JobFlavour::OracleScheduler.drop(&d, &job),
+            "BEGIN DBMS_SCHEDULER.DROP_JOB(job_name => 'SCOTT.NIGHTLY', force => TRUE); END;"
         );
     }
 

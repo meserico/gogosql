@@ -11,14 +11,20 @@ see [the plugin API](../development/plugin-api.md).
 - **How:**
   - **Install from file…** picks a `.wasm` file. GoGoSql checks the plugin before copying it into
     your profile; reading, checking and copying run in the background. A new or updated plugin
-    starts **disabled**. Each module is read from disk once, in the background, and kept in
+    starts **disabled**. An update is copied beside the installed plugin first, then the plugin
+    is disabled and its state saved, and only then are the new files moved into place, so a
+    crash at any point never runs the new module with the old consents. Each module is read from disk once, in the background, and kept in
     memory until it is updated or removed.
   - Each plugin shows its id, version, author, description and the **permissions it asks for**.
   - **Enabled** turns it on: its commands appear in the **Plugins** menu of the title bar and in
     the command palette.
   - **Remove** deletes it.
-  - A module that cannot be loaded (no manifest, or an id another loaded module already has) is
-    left out and listed with the reason. The enabled state and the consents are saved
+  - A different build of a plugin (another module, or a hand-edited manifest beside it, told
+    apart by a SHA-256 fingerprint of both) is a new plugin: it loads disabled and asks for every
+    consent again, even when it was dropped into the folder by hand.
+  - A module that cannot be loaded (no manifest, an id another loaded module already has, an id
+    that is a Windows device name such as `con`, or two commands or export formats with one id)
+    is left out and listed with the reason. The enabled state and the consents are saved
     atomically, so a crash while saving never loses them.
 
 | Permission | The plugin may |
@@ -67,9 +73,13 @@ most 100 000 rows are fetched, and the result grids you have open on the connect
 
 Every run starts fresh, on a background thread, so the interface never waits for a plugin.
 
+- **Stop:** while a plugin runs, the **Plugins** menu lists it under **Running**; its entry
+  stops it. A stopped plugin ends at once, even in a loop, the query it is running is cancelled
+  on the server, a dialog it waits on closes, and a notification says it was stopped.
 - **Work:** about two billion instructions; an endless loop stops with an error.
-- **Time:** 10 seconds of running time. Waiting for a query or for you to answer a dialog does
-  not count.
+- **Time:** 10 seconds, its queries included (a query still running when the time is up is
+  cancelled). Waiting for you to answer a dialog does not count.
+- **Queries:** at most 1 000 per run.
 - **Memory:** 64 MiB, one linear memory, tables of at most 100 000 entries.
 - **Output:** 32 MiB of inserted text or export output per call.
 - **Notifications:** at most 10 per run.

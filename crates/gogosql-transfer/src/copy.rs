@@ -3,7 +3,7 @@
 use crate::format::{DataFormat, TransferContext};
 use crate::formats::{CsvDataFormat, JsonDataFormat, MarkdownDataFormat, SqlInsertDataFormat};
 use crate::service::schema_of;
-use gogosql_abstractions::{CancellationToken, GgsError, GgsResult, ResultColumn, Value};
+use gogosql_abstractions::{CancellationToken, GgsResult, ResultColumn, Value};
 use gogosql_data::DriverColumn;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -50,9 +50,7 @@ pub fn copy_rows_as(
         "markdown" | "md" => (&MarkdownDataFormat, MarkdownDataFormat.create_options()),
         "sql" => (&SqlInsertDataFormat, SqlInsertDataFormat.create_options()),
         other => {
-            return Err(GgsError::other(format!(
-                "Rows cannot be copied as '{other}'."
-            )));
+            return Err(crate::errors::TransferError::CopyFormatUnknown(other.to_string()).into());
         }
     };
     // The clipboard takes text, never a byte order mark.
@@ -89,5 +87,5 @@ pub fn copy_rows_as(
         sink.complete(&cancel)?;
     }
     let bytes = std::mem::take(&mut *buffer.0.lock().unwrap_or_else(|e| e.into_inner()));
-    String::from_utf8(bytes).map_err(|e| GgsError::other(e.to_string()))
+    String::from_utf8(bytes).map_err(|e| crate::errors::TransferError::Failed(e.to_string()).into())
 }

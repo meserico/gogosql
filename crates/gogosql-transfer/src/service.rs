@@ -7,6 +7,7 @@
 //! result, and a previous file at that path is not destroyed by an export that did not finish.
 
 use crate::endpoint::TransferEndpoint;
+use crate::errors::TransferError;
 use crate::format::{
     Batches, DataFormat, DataSource, MultiTableDataSink, TableName, TransferContext, io_error,
 };
@@ -367,14 +368,11 @@ impl TransferService {
         cancel: &CancellationToken,
     ) -> GgsResult<ExportBatchResult> {
         if request.sources.is_empty() {
-            return Err(GgsError::other("An export needs at least one object."));
+            return Err(TransferError::NoExportObjects.into());
         }
         if request.layout == ExportLayout::SingleFile && !request.format.can_write_several_tables()
         {
-            return Err(GgsError::other(format!(
-                "The '{}' format holds one table per file.",
-                request.format.id().0
-            )));
+            return Err(TransferError::OneTablePerFile(request.format.display_name_key()).into());
         }
         let started = Instant::now();
         let mut conn = endpoint.open_connection(cancel)?;
@@ -416,7 +414,7 @@ impl TransferService {
         cancel: &CancellationToken,
     ) -> GgsResult<ExportScriptResult> {
         if request.objects.is_empty() {
-            return Err(GgsError::other("A script needs at least one object."));
+            return Err(TransferError::NoScriptObjects.into());
         }
         let started = Instant::now();
         let mut conn = endpoint.open_connection(cancel)?;
@@ -589,15 +587,14 @@ impl TransferService {
         let schema = source.read_schema(cancel)?;
         let mappings = resolve_mappings(request, &schema);
         if mappings.is_empty() {
-            return Err(GgsError::other(
-                "No file column could be mapped onto the target table.",
-            ));
+            return Err(TransferError::NoMappedColumn.into());
         }
 
         let target = &request.target_qualified_name;
         // Everything that can be refused in advance is checked before the table is created and
-        // before any "before" statement runs: those may change the database for good (triggers or constraints switched off), and once
-        // one has run the "after" statements must run whatever happens.
+        // before any "before" statement runs: those may change the database for good (triggers
+        // or constraints switched off), and once one has run the "after" statements must run
+        // whatever happens.
         let skip_rows = request.error_policy == ImportErrorPolicy::SkipRow;
         let has_savepoints = conn.supports_savepoints();
         let use_transaction = !skip_rows || has_savepoints;
@@ -605,10 +602,7 @@ impl TransferService {
         if request.conflict_policy == ImportConflictPolicy::ReplaceAll && !use_transaction {
             // Without savepoints a skipped row cannot be undone inside a transaction, so there
             // would be none, and the DELETE would stand even if the import then failed.
-            return Err(GgsError::other(
-                "Replacing all rows while skipping bad ones needs savepoints, which this engine does not \
-                 have. Choose to stop at the first error, or append instead of replacing.",
-            ));
+            return Err(TransferError::ReplaceNeedsSavepoints.into());
         }
         let insert_sql = if request.upsert_keys.is_empty() {
             insert_statement(dialect.as_ref(), target, &mappings)
@@ -625,11 +619,18 @@ impl TransferService {
                 &request.upsert_keys,
                 &values,
             )
-            .ok_or_else(|| {
-                GgsError::other("This engine has no upsert, or the key columns are not mapped.")
-            })?
+            .ok_or_else(|| GgsError::from(TransferError::NoUpsert))?
         };
 
+        // The rejected-rows file's refusals come before anything changes the database; the file
+        // itself is opened below, once the rows are about to be read.
+        if skip_rows && let Some(path) = &request.rejected_rows_file {
+            RejectedRowsFile::check(
+                path,
+                &request.source_path,
+                request.overwrite_rejected_rows_file,
+            )?;
+        }
         let created =
             request.create_target_if_missing && !target_exists(conn.as_mut(), target, cancel)?;
         if created {
@@ -1608,8 +1609,45 @@ struct RejectedRowsFile {
 }
 
 impl RejectedRowsFile {
-    /// Opens the file. It is never the import's own source, and an existing file is refused
+    /// The refusals [`RejectedRowsFile::create`] would raise, checked before the import changes
+    /// anything: the file is never the import's own source, and an existing file is refused
     /// unless `overwrite` says the user chose it and confirmed replacing it.
+    fn check(path: &Path, source: &Path, overwrite: bool) -> GgsResult<()> {
+        if same_file(path, source) {
+            return Err(Self::is_source(path));
+        }
+        if !overwrite && path.try_exists().unwrap_or(false) {
+            return Err(Self::exists(path));
+        }
+        Ok(())
+    }
+
+    fn is_source(path: &Path) -> GgsError {
+        GgsError::detailed(
+            ErrorDetail::new("Error_RejectedFileIsSource")
+                .code("GGS-TRF-0001")
+                .arg(path.display())
+                .technical(format!(
+                    "The rejected-rows file {} is the file being imported.",
+                    path.display()
+                )),
+        )
+    }
+
+    fn exists(path: &Path) -> GgsError {
+        GgsError::detailed(
+            ErrorDetail::new("Error_RejectedFileExists")
+                .code("GGS-TRF-0002")
+                .arg(path.display())
+                .technical(format!(
+                    "The rejected-rows file {} already exists.",
+                    path.display()
+                )),
+        )
+    }
+
+    /// Opens the file, with the same refusals as [`RejectedRowsFile::check`] (a file that
+    /// appeared in between is still never overwritten without consent).
     fn create(
         path: &Path,
         source: &Path,
@@ -1617,15 +1655,7 @@ impl RejectedRowsFile {
         mappings: &[ColumnMapping],
     ) -> GgsResult<Self> {
         if same_file(path, source) {
-            return Err(GgsError::detailed(
-                ErrorDetail::new("Error_RejectedFileIsSource")
-                    .code("GGS-TRF-0001")
-                    .arg(path.display())
-                    .technical(format!(
-                        "The rejected-rows file {} is the file being imported.",
-                        path.display()
-                    )),
-            ));
+            return Err(Self::is_source(path));
         }
         let (file, created) = match File::create_new(path) {
             Ok(file) => (file, true),
@@ -1633,15 +1663,7 @@ impl RejectedRowsFile {
                 (File::create(path).map_err(|e| Self::error(path, e))?, false)
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                return Err(GgsError::detailed(
-                    ErrorDetail::new("Error_RejectedFileExists")
-                        .code("GGS-TRF-0002")
-                        .arg(path.display())
-                        .technical(format!(
-                            "The rejected-rows file {} already exists.",
-                            path.display()
-                        )),
-                ));
+                return Err(Self::exists(path));
             }
             Err(e) => return Err(Self::error(path, e)),
         };
@@ -1697,7 +1719,11 @@ impl RejectedRowsFile {
     }
 
     fn error(path: &Path, e: std::io::Error) -> GgsError {
-        GgsError::other(format!("{}: {e}", path.display()))
+        TransferError::RejectedRowsFile {
+            path: path.display().to_string(),
+            detail: e.to_string(),
+        }
+        .into()
     }
 }
 
@@ -1997,22 +2023,10 @@ fn plan_script(
     let objects = &request.objects;
     // A table after the tables it points at, a view after the views it reads, a routine after the
     // routines it calls, functions before procedures.
-    plan.tables = order_by_dependencies(tables, |t, o| references(t, &objects[o.index]));
-    // Each text and name is lower-cased once, not once per pair.
-    let lowered: HashMap<usize, (String, String)> = views
-        .iter()
-        .chain(routines.iter())
-        .map(|d| {
-            (
-                d.index,
-                (d.text.to_lowercase(), objects[d.index].name.to_lowercase()),
-            )
-        })
-        .collect();
-    let mentions_other = |a: &PlannedDefinition, b: &PlannedDefinition| {
-        mentions(&lowered[&a.index].0, &lowered[&b.index].1)
-    };
-    plan.views = order_by_dependencies(views, mentions_other);
+    let table_edges = table_dependencies(&tables, objects);
+    plan.tables = order_by_dependencies(tables, &table_edges);
+    let view_edges = text_dependencies(&views, objects);
+    plan.views = order_by_dependencies(views, &view_edges);
     routines.sort_by_key(|r| {
         if objects[r.index].kind == MetadataNodeKind::Function {
             0
@@ -2020,55 +2034,124 @@ fn plan_script(
             1
         }
     });
-    plan.routines = order_by_dependencies(routines, mentions_other);
+    let routine_edges = text_dependencies(&routines, objects);
+    plan.routines = order_by_dependencies(routines, &routine_edges);
     Ok(plan)
 }
 
-/// Whether a table has a foreign key to another one of the script.
-fn references(table: &PlannedTable, other: &MetadataNode) -> bool {
-    table.definition.as_ref().is_some_and(|d| {
-        d.foreign_keys.iter().any(|k| {
-            k.referenced_table.eq_ignore_ascii_case(&other.name)
-                && match k.referenced_schema.as_deref() {
-                    None | Some("") => true,
-                    Some(s) => other
-                        .schema_name
-                        .as_deref()
-                        .is_some_and(|o| o.eq_ignore_ascii_case(s)),
+/// The tables each table of the script has a foreign key to, by position in `tables`: found by
+/// looking each key's table up by name, never by comparing every pair.
+fn table_dependencies(tables: &[PlannedTable], objects: &[MetadataNode]) -> Vec<Vec<usize>> {
+    let by_name = names_index(tables.iter().map(|t| &objects[t.index]));
+    tables
+        .iter()
+        .enumerate()
+        .map(|(position, table)| {
+            let mut edges = Vec::new();
+            if let Some(definition) = &table.definition {
+                for key in &definition.foreign_keys {
+                    let Some(candidates) = by_name.get(&key.referenced_table.to_lowercase()) else {
+                        continue;
+                    };
+                    edges.extend(candidates.iter().copied().filter(|&other| {
+                        other != position
+                            && match key.referenced_schema.as_deref() {
+                                None | Some("") => true,
+                                Some(s) => objects[tables[other].index]
+                                    .schema_name
+                                    .as_deref()
+                                    .is_some_and(|o| o.eq_ignore_ascii_case(s)),
+                            }
+                    }));
                 }
+            }
+            edges
         })
-    })
+        .collect()
 }
 
-/// Whether a definition names another object, as a whole word. The engines do not all say what a
+/// The positions of the objects by lower-cased name (several objects of different schemas may
+/// share one).
+fn names_index<'a>(objects: impl Iterator<Item = &'a MetadataNode>) -> HashMap<String, Vec<usize>> {
+    let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
+    for (position, node) in objects.enumerate() {
+        if !node.name.is_empty() {
+            by_name
+                .entry(node.name.to_lowercase())
+                .or_default()
+                .push(position);
+        }
+    }
+    by_name
+}
+
+/// A character that belongs to an identifier when definitions are read for names.
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@')
+}
+
+/// The objects each definition names, by position in `items`. The engines do not all say what a
 /// view or a routine depends on, so its text is read for the names of the other objects of the
-/// script. A name inside a comment or a string counts too; that only moves an object earlier than
-/// it had to be.
-/// Both arguments are already lower-cased.
+/// script; a name inside a comment or a string counts too, which only moves an object earlier
+/// than it had to be. Each text is split into lower-cased words once and every word is looked up
+/// by hash, so the work grows with the length of the texts, not with the square of their number.
+/// A name that is not a single word (it holds a space or a dot) is searched for in the text.
+fn text_dependencies(items: &[PlannedDefinition], objects: &[MetadataNode]) -> Vec<Vec<usize>> {
+    let by_name = names_index(items.iter().map(|d| &objects[d.index]));
+    let (words, phrases): (Vec<_>, Vec<_>) = by_name
+        .iter()
+        .partition(|(name, _)| name.chars().all(is_word_char));
+    let words: HashMap<&str, &Vec<usize>> = words
+        .into_iter()
+        .map(|(name, positions)| (name.as_str(), positions))
+        .collect();
+    items
+        .iter()
+        .enumerate()
+        .map(|(position, item)| {
+            let text = item.text.to_lowercase();
+            let mut edges: Vec<usize> = Vec::new();
+            for word in text.split(|c: char| !is_word_char(c)) {
+                if let Some(positions) = words.get(word) {
+                    edges.extend(positions.iter().copied().filter(|&o| o != position));
+                }
+            }
+            for (name, positions) in &phrases {
+                if mentions(&text, name) {
+                    edges.extend(positions.iter().copied().filter(|&o| o != position));
+                }
+            }
+            edges.sort_unstable();
+            edges.dedup();
+            edges
+        })
+        .collect()
+}
+
+/// Whether a lower-cased text names `name` as a whole word, for names [`text_dependencies`]
+/// cannot look up as one word.
 fn mentions(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
-    let is_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@');
     text.match_indices(name).any(|(start, m)| {
         let before = text[..start].chars().next_back();
         let after = text[start + m.len()..].chars().next();
-        !before.is_some_and(is_word) && !after.is_some_and(is_word)
+        !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
     })
 }
 
 /// Puts items after the items they depend on, keeping their order otherwise. Items that depend on
 /// each other in a circle stay in the order they came in.
-fn order_by_dependencies<T>(items: Vec<T>, depends_on: impl Fn(&T, &T) -> bool) -> Vec<T> {
+fn order_by_dependencies<T>(items: Vec<T>, dependencies: &[Vec<usize>]) -> Vec<T> {
     let n = items.len();
     let mut order = Vec::with_capacity(n);
     let mut placed = vec![false; n];
     let mut visiting = vec![false; n];
 
-    fn visit<T>(
+    fn visit(
         index: usize,
-        items: &[T],
-        depends_on: &dyn Fn(&T, &T) -> bool,
+        dependencies: &[Vec<usize>],
         placed: &mut [bool],
         visiting: &mut [bool],
         order: &mut Vec<usize>,
@@ -2077,9 +2160,9 @@ fn order_by_dependencies<T>(items: Vec<T>, depends_on: impl Fn(&T, &T) -> bool) 
             return;
         }
         visiting[index] = true;
-        for other in 0..items.len() {
-            if other != index && depends_on(&items[index], &items[other]) {
-                visit(other, items, depends_on, placed, visiting, order);
+        for &other in dependencies.get(index).map_or(&[][..], Vec::as_slice) {
+            if other != index && other < placed.len() {
+                visit(other, dependencies, placed, visiting, order);
             }
         }
         visiting[index] = false;
@@ -2090,14 +2173,7 @@ fn order_by_dependencies<T>(items: Vec<T>, depends_on: impl Fn(&T, &T) -> bool) 
     }
 
     for index in 0..n {
-        visit(
-            index,
-            &items,
-            &depends_on,
-            &mut placed,
-            &mut visiting,
-            &mut order,
-        );
+        visit(index, dependencies, &mut placed, &mut visiting, &mut order);
     }
     let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
     order.into_iter().filter_map(|i| slots[i].take()).collect()
@@ -2300,12 +2376,30 @@ fn write_script(
             if let Some(identity) = &identity {
                 sink.statement(&identity.on)?;
             }
+            // Only the columns that take a value: computed, generated and rowversion columns
+            // are left out, and an "always" identity is written with the engine's override
+            // clause (or left out where there is none). Without a definition, every column.
+            let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
+            let insertable = table
+                .definition
+                .as_ref()
+                .map(|d| crate::insertable::insertable_columns(d, engine));
+            let select_list = match &insertable {
+                Some(i) if !i.columns.is_empty() => i
+                    .columns
+                    .iter()
+                    .map(|c| dialect.quote_identifier(&c.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => "*".to_string(),
+            };
+            sink.set_overriding(insertable.as_ref().and_then(|i| i.overriding));
             let shared = std::cell::RefCell::new(&mut sink);
             // The table's own column names (not made unique): the statements insert into those
             // columns.
             let written = stream_query(
                 conn,
-                &format!("SELECT * FROM {source}"),
+                &format!("SELECT {select_list} FROM {source}"),
                 request.max_rows,
                 request.batch_size,
                 false,
@@ -2386,11 +2480,41 @@ mod tests {
     fn dependencies_come_first_and_circles_keep_their_order() {
         let items = vec!["c", "a", "b"];
         // c depends on b, b on a.
-        let ordered =
-            order_by_dependencies(items, |x, y| matches!((*x, *y), ("c", "b") | ("b", "a")));
+        let ordered = order_by_dependencies(items, &[vec![2], vec![], vec![1]]);
         assert_eq!(ordered, ["a", "b", "c"]);
-        let circle = order_by_dependencies(vec!["x", "y"], |_, _| true);
+        let circle = order_by_dependencies(vec!["x", "y"], &[vec![1], vec![0]]);
         assert_eq!(circle, ["y", "x"]);
+    }
+
+    #[test]
+    fn definitions_depend_on_the_names_they_mention() {
+        let node = |name: &str| MetadataNode::new(name, name, MetadataNodeKind::View);
+        let objects = vec![
+            node("top"),
+            node("Base"),
+            node("order details"),
+            node("base_archive"),
+        ];
+        let definition = |index: usize, text: &str| PlannedDefinition {
+            index,
+            text: text.into(),
+        };
+        let items = vec![
+            definition(
+                0,
+                "create view top as select * from \"BASE\" join [order details] d",
+            ),
+            definition(1, "create view base as select * from base_archive"),
+            definition(2, "create view [order details] as select 1"),
+            definition(3, "create view base_archive as select 1"),
+        ];
+        let edges = text_dependencies(&items, &objects);
+        assert_eq!(edges, vec![vec![1, 2], vec![3], vec![], vec![]]);
+        let ordered: Vec<usize> = order_by_dependencies(items, &edges)
+            .into_iter()
+            .map(|d| d.index)
+            .collect();
+        assert_eq!(ordered, [3, 1, 2, 0]);
     }
 
     #[test]
@@ -2459,6 +2583,16 @@ mod tests {
             Some("GGS-TRF-0002")
         );
         assert_eq!(std::fs::read_to_string(&notes).unwrap(), "keep me");
+        // The same refusals are raised before the import changes anything.
+        assert_eq!(
+            code(RejectedRowsFile::check(&spelled, &source, true).unwrap_err()).as_deref(),
+            Some("GGS-TRF-0001")
+        );
+        assert_eq!(
+            code(RejectedRowsFile::check(&notes, &source, false).unwrap_err()).as_deref(),
+            Some("GGS-TRF-0002")
+        );
+        assert!(RejectedRowsFile::check(&notes, &source, true).is_ok());
         // Confirmed: replaced, and kept even when no row was skipped.
         RejectedRowsFile::create(&notes, &source, true, &mappings)
             .unwrap()

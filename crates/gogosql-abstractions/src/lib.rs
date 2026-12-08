@@ -12,6 +12,7 @@ pub mod design;
 pub mod diagnostics;
 pub mod execution;
 pub mod extended_settings;
+pub mod file_names;
 pub mod mcp_permissions;
 pub mod metadata;
 pub mod notifications;

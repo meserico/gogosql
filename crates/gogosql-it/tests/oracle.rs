@@ -579,6 +579,9 @@ fn job_scheduler_lifecycle() {
             database: "FREEPDB1",
             body: "INSERT INTO job_log VALUES (1)",
             count_sql: "SELECT COUNT(*) FROM job_log",
+            running_sql: Some(
+                "SELECT COUNT(*) FROM user_scheduler_running_jobs WHERE job_name = 'IT_JOB'",
+            ),
         },
         &mut failures,
     );

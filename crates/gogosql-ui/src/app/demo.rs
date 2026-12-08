@@ -1,10 +1,10 @@
 //! A scripted run for documentation screenshots, off unless `GOGOSQL_DEMO` is set:
 //!
 //! * `GOGOSQL_DEMO` — the scenario: `main`, `editor`, `preferences`, `connection`, `export`,
-//!   `import`, `history`, `designer`, `view`, `builder`, `er`, `server`, `generate`, `newview`,
-//!   `activity`, `find`, `properties` (a table clicked in the explorer), `menu` (its context
-//!   menu), `data` (its rows in the data editor), `sessions` (the work sessions page with three
-//!   sample sessions);
+//!   `import`, `history`, `designer`, `newtable`, `view`, `builder`, `er`, `server`, `generate`,
+//!   `newview`, `activity`, `find`, `properties` (a table clicked in the explorer), `menu` (its
+//!   context menu), `data` (its rows in the data editor), `sessions` (the work sessions page with
+//!   three sample sessions);
 //! * `GOGOSQL_DEMO_DB` — a SQLite file to open (never saved as a connection);
 //! * `GOGOSQL_DEMO_OUT` — where the PNG of the window goes; the app closes once it is written;
 //! * `GOGOSQL_DEMO_THEME` — `dark` or `light` (default: the system's);

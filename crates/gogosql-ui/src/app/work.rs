@@ -107,6 +107,9 @@ struct ViewKey {
     today: chrono::NaiveDate,
     documents: usize,
     connections: usize,
+    /// The saved connections' list (replaced whole on every change): a renamed connection
+    /// shows its new name on the cards.
+    saved: usize,
 }
 
 impl Default for WorkState {
@@ -262,6 +265,7 @@ fn refresh_view(app: &mut GoGoSqlApp, ctx: &egui::Context) {
             .opened
             .get(&app.work.active)
             .map_or(0, HashSet::len),
+        saved: Arc::as_ptr(&app.state.saved_connections).cast::<()>() as usize,
     };
     if app.work.view_key == Some(key) {
         return;
@@ -537,8 +541,9 @@ pub fn page(app: &mut GoGoSqlApp, ui: &mut egui::Ui) -> bool {
 fn open_session_for(app: &GoGoSqlApp, connection: uuid::Uuid) -> Option<Arc<Session>> {
     app.state
         .sessions()
-        .into_iter()
+        .iter()
         .find(|s| s.descriptor().id == connection && s.is_open())
+        .cloned()
 }
 
 /// A SQL editor from its snapshot.
@@ -1072,7 +1077,7 @@ fn at_risk(app: &GoGoSqlApp) -> Risks {
         check(&parked.dock, false);
     }
     // A transaction opened outside any tab (a session in manual-commit mode).
-    for s in app.state.sessions() {
+    for s in app.state.sessions().iter() {
         if s.has_pending_transaction() {
             risks.transactions = true;
             let name = tf("Quit_OpenTransaction", &[&s.descriptor().display_name]);
@@ -1513,7 +1518,7 @@ fn idle_transactions(app: &mut GoGoSqlApp) {
             .any(|s| s.id() == *id && s.has_pending_transaction())
     });
     let busy = busy_owners(app);
-    for session in sessions {
+    for session in sessions.iter() {
         if !session.has_pending_transaction() {
             continue;
         }
@@ -1826,7 +1831,7 @@ pub fn dispatch(app: &mut GoGoSqlApp, command: W) {
                 .active_session
                 .or(app.state.explorer_session)
                 .and_then(|id| app.state.find_session(id))
-                .or_else(|| app.state.sessions().into_iter().next());
+                .or_else(|| app.state.sessions().first().cloned());
             let overlay = crate::overlays::search::SearchOverlay::new(session, source);
             app.overlays.push(Box::new(overlay), now);
         }
@@ -2144,20 +2149,15 @@ fn update_connection(
     id: uuid::Uuid,
     change: impl FnOnce(&mut ConnectionDescriptor),
 ) {
-    let Some(mut d) = app
-        .state
-        .saved_connections
-        .iter()
-        .find(|d| d.id == id)
-        .cloned()
-    else {
+    // Changed in the list at once, so a second change made before the background save lands
+    // builds on this one instead of on the stale entry; the reload then confirms it.
+    let saved = Arc::make_mut(&mut app.state.saved_connections);
+    let Some(d) = saved.iter_mut().find(|d| d.id == id) else {
         return;
     };
-    change(&mut d);
-    if let Err(error) = app.state.stores.save_connection(&d) {
-        app.state.report(&error, "Connection_SaveFailed");
-    }
-    app.dispatch(AppCommand::ReloadSavedConnections);
+    change(d);
+    let d = d.clone();
+    app.dispatch(AppCommand::SaveConnection(Box::new(d)));
 }
 
 fn toggle_line_bookmark(app: &mut GoGoSqlApp) {

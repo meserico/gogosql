@@ -79,13 +79,14 @@ impl PgListenTool {
         let p = Palette::of(ui.ctx());
         let sessions: Vec<_> = state
             .sessions()
-            .into_iter()
-            .filter(|s| {
+            .iter()
+            .filter(|&s| {
                 s.provider()
                     .id()
                     .as_str()
                     .eq_ignore_ascii_case(gogosql_provider_postgresql::PROVIDER_KEY)
             })
+            .cloned()
             .collect();
         let current = self
             .session
@@ -120,11 +121,12 @@ impl PgListenTool {
             let named = egui::ComboBox::from_id_salt("pg_listen_session")
                 .selected_text(name)
                 .show_ui(ui, |ui| {
-                    for s in &sessions {
+                    for s in sessions.iter() {
                         if ui
                             .selectable_label(
                                 self.session == Some(s.id()),
-                                &s.descriptor().display_name,
+                                // Masked in privacy mode, as the selected text is.
+                                crate::workspace::connection_name(s.descriptor()),
                             )
                             .clicked()
                             && self.session != Some(s.id())

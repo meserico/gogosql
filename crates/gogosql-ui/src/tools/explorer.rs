@@ -129,6 +129,8 @@ pub struct ExplorerTool {
     found: Option<(uuid::Uuid, Option<Vec<FoundNode>>)>,
     /// Favourites, hidden patterns and display switches, saved per connection.
     prefs: Option<ExplorerPrefs>,
+    /// The preferences being read in the background (`None` in `prefs` until they land).
+    prefs_loader: Option<Pending<(ExplorerPrefs, Option<gogosql_abstractions::GgsError>)>>,
     favorites_only: bool,
     /// The hidden-patterns field: the connection it edits, and its text.
     hidden_text: (String, String),
@@ -155,6 +157,10 @@ pub(super) struct ExplorerPrefs {
     /// Connection folders the user created in the unified layout (also kept while empty).
     #[serde(default)]
     folders: Vec<String>,
+    /// The file, opened once: a file that could not be read is never saved over, and a
+    /// damaged one is set aside first.
+    #[serde(skip)]
+    file: Option<Arc<gogosql_persistence::JsonFile>>,
 }
 
 impl ExplorerPrefs {
@@ -162,23 +168,35 @@ impl ExplorerPrefs {
         state.paths.user_data_dir().join("explorer.json")
     }
 
-    fn load(state: &AppState) -> Self {
-        std::fs::read(Self::path(state))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+    /// Starts reading the preferences in the background; missing or damaged (then set aside),
+    /// they load as the defaults. A file that cannot be read is reported, and refuses to be
+    /// saved over until it reads again.
+    fn load(state: &AppState) -> Pending<(Self, Option<gogosql_abstractions::GgsError>)> {
+        let file = Arc::new(gogosql_persistence::JsonFile::new(Self::path(state)));
+        let task = gogosql_abstractions::BackgroundTaskDescriptor::new("Explorer_PrefsLoading")
+            .category(gogosql_abstractions::BackgroundTaskCategory::General)
+            .not_cancellable();
+        state.spawn(task, move |_, _| {
+            let (mut prefs, failure) = match file.try_load::<Self>() {
+                Ok(prefs) => (prefs.unwrap_or_default(), None),
+                Err(error) => (Self::default(), Some(error)),
+            };
+            prefs.file = Some(file);
+            Ok((prefs, failure))
+        })
     }
 
     /// Written on the stores' background writer (a keystroke in the hidden patterns saves).
     fn save(&self, state: &AppState) {
+        let Some(file) = self.file.clone() else {
+            return;
+        };
         let Ok(json) = serde_json::to_vec_pretty(self) else {
             return;
         };
-        let path = Self::path(state);
-        state.stores.write_file("explorer preferences", move || {
-            gogosql_persistence::write_atomic(&path, &json)
-                .map_err(gogosql_abstractions::GgsError::from)
-        });
+        state
+            .stores
+            .write_file("explorer preferences", move || file.write(&json));
     }
 }
 
@@ -362,6 +380,17 @@ pub fn kind_icon(kind: MetadataNodeKind) -> &'static str {
     }
 }
 
+/// The colour of a node kind's glyph, the same in every layout.
+fn node_color(p: &Palette, kind: MetadataNodeKind) -> egui::Color32 {
+    match kind {
+        MetadataNodeKind::Table => p.accent,
+        MetadataNodeKind::View | MetadataNodeKind::MaterializedView => p.success,
+        MetadataNodeKind::Procedure | MetadataNodeKind::Function => p.warning,
+        MetadataNodeKind::Folder => p.muted,
+        _ => p.foreground.gamma_multiply(0.75),
+    }
+}
+
 /// The localization key of a kind of catalogue object (hover cards, the details panel).
 pub fn node_kind_key(kind: MetadataNodeKind) -> &'static str {
     match kind {
@@ -507,9 +536,7 @@ impl ExplorerTool {
         {
             state.explorer_session = sessions.first().map(|s| s.id());
         }
-        if self.prefs.is_none() {
-            self.prefs = Some(ExplorerPrefs::load(state));
-        }
+        self.poll_prefs(state);
         // A connection opened from a layout becomes the explorer's once it is open.
         if let Some(wanted) = self.pending_select
             && let Some(s) = sessions.iter().find(|s| s.descriptor().id == wanted)
@@ -606,11 +633,28 @@ impl ExplorerTool {
             });
     }
 
+    /// Starts reading the preferences (once) and takes them in when read.
+    fn poll_prefs(&mut self, state: &AppState) {
+        if self.prefs.is_some() {
+            return;
+        }
+        let loader = self
+            .prefs_loader
+            .get_or_insert_with(|| ExplorerPrefs::load(state));
+        if let Some(outcome) = loader.poll() {
+            self.prefs_loader = None;
+            // The task itself cannot fail; the defaults keep the explorer usable if it ever did.
+            let (prefs, failure) = outcome.unwrap_or_default();
+            if let Some(error) = failure {
+                state.report(&error, "Explorer_PrefsLoadFailed");
+            }
+            self.prefs = Some(prefs);
+        }
+    }
+
     /// The display switches menu (counts, system objects, favourites, hidden patterns).
     fn view_menu(&mut self, ui: &mut Ui, state: &mut AppState, conn_key: Option<String>) {
-        if self.prefs.is_none() {
-            self.prefs = Some(ExplorerPrefs::load(state));
-        }
+        self.poll_prefs(state);
         let mut save = false;
         ui.menu_button(icons::FILTER, |ui| {
             let Some(prefs) = self.prefs.as_mut() else {
@@ -650,7 +694,8 @@ impl ExplorerTool {
                     let list: Vec<String> = self
                         .hidden_text
                         .1
-                        .split(',')
+                        // Separated as every other name-pattern list is.
+                        .split([',', ';'])
                         .map(|p| p.trim().to_string())
                         .filter(|p| !p.is_empty())
                         .collect();
@@ -888,7 +933,15 @@ impl ExplorerTool {
                 .unwrap_or(&no_filter)
         };
         let view_cache = {
-            let prefs = self.prefs.get_or_insert_with(Default::default);
+            // Until the preferences land, the tree shows with the defaults.
+            let defaults;
+            let prefs = match &self.prefs {
+                Some(prefs) => prefs,
+                None => {
+                    defaults = ExplorerPrefs::default();
+                    &defaults
+                }
+            };
             let mut buffer = uuid::Uuid::encode_buffer();
             let conn_key: &str = session
                 .descriptor()
@@ -963,7 +1016,16 @@ impl ExplorerTool {
                         .iter()
                         .filter(|r| matches!(r, FlatRow::Node { .. }))
                         .count();
-                    draw_rows(ui, tree, session, &rows, &mut actions, view, &mut to_count);
+                    let reading = !to_load.is_empty();
+                    draw_rows(
+                        ui,
+                        tree,
+                        session,
+                        &rows,
+                        (&mut actions, &mut to_count),
+                        view,
+                        reading,
+                    );
                     tree.flat = Some((key, rows_filter, rows));
                     shown_total = shown;
                     if shown == 0 && !filter.is_empty() {
@@ -1305,14 +1367,15 @@ fn flatten(
 }
 
 /// Draws the rows in view; the others only take their space.
+/// `reading`: levels are about to be read (the scroll target may be below them).
 fn draw_rows(
     ui: &mut Ui,
     tree: &mut Tree,
     session: &Arc<Session>,
     rows: &[FlatRow],
-    actions: &mut Vec<NodeAction>,
+    (actions, to_count): (&mut Vec<NodeAction>, &mut Vec<Option<String>>),
     view: &ViewOptions,
-    to_count: &mut Vec<Option<String>>,
+    reading: bool,
 ) {
     let top = ui.cursor().top();
     let clip = ui.clip_rect();
@@ -1322,20 +1385,27 @@ fn draw_rows(
         ((((clip.bottom() - top) / ROW_HEIGHT).ceil().max(0.0) as usize) + 1).min(rows.len());
     let last = last.max(first);
     // A row asked to come into view (a server search result) is scrolled to even off screen.
-    if let Some(target) = tree.scroll_to.clone()
-        && let Some(index) = rows
+    // Its parents may still be loading; once nothing is, a row that is not there (hidden by
+    // the filter or the display switches) is given up on instead of being looked for forever.
+    if let Some(target) = tree.scroll_to.as_deref() {
+        match rows
             .iter()
             .position(|r| matches!(r, FlatRow::Node { node, .. } if node.id == target))
-        && !(first..last).contains(&index)
-    {
-        let y = top + index as f32 * ROW_HEIGHT;
-        ui.scroll_to_rect(
-            egui::Rect::from_min_size(
-                egui::pos2(ui.cursor().left(), y),
-                Vec2::new(width, ROW_HEIGHT),
-            ),
-            Some(egui::Align::Center),
-        );
+        {
+            Some(index) if !(first..last).contains(&index) => {
+                let y = top + index as f32 * ROW_HEIGHT;
+                ui.scroll_to_rect(
+                    egui::Rect::from_min_size(
+                        egui::pos2(ui.cursor().left(), y),
+                        Vec2::new(width, ROW_HEIGHT),
+                    ),
+                    Some(egui::Align::Center),
+                );
+            }
+            Some(_) => {}
+            None if !reading && tree.loading.is_empty() => tree.scroll_to = None,
+            None => {}
+        }
     }
     #[cfg(feature = "demo")]
     demo_target(ui, tree, session, rows, actions);
@@ -1501,13 +1571,7 @@ fn row_ui(
             );
         }
         x += 16.0;
-        let icon_color = match node.kind {
-            MetadataNodeKind::Table => p.accent,
-            MetadataNodeKind::View | MetadataNodeKind::MaterializedView => p.success,
-            MetadataNodeKind::Procedure | MetadataNodeKind::Function => p.warning,
-            MetadataNodeKind::Folder => p.muted,
-            _ => p.foreground.gamma_multiply(0.75),
-        };
+        let icon_color = node_color(p, node.kind);
         ui.painter().text(
             egui::pos2(x + 7.0, y),
             egui::Align2::CENTER_CENTER,

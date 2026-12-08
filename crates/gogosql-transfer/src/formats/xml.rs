@@ -5,6 +5,7 @@
 //! two differ. Reading restores the original, so a file survives the round trip with its column
 //! names intact instead of silently acquiring underscores.
 
+use crate::encoding::{TextAt, decode, decode_owned};
 use crate::format::*;
 use crate::text::{
     format_value, to_element_name, xml_escape_attribute, xml_escape_text, xml_sanitize,
@@ -75,9 +76,7 @@ impl DataFormat for XmlDataFormat {
         let row = options.text(ROW_ELEMENT_SETTING, "row");
         for name in [&root, &row] {
             if to_element_name(name) != *name {
-                return Err(invalid_operation(format!(
-                    "'{name}' is not a valid XML element name."
-                )));
+                return Err(TransferError::XmlElementName(name.clone()).into());
             }
         }
         Ok(Box::new(XmlSink {
@@ -140,14 +139,19 @@ impl XmlRecords {
                     self.depth += 1;
                     match self.depth {
                         2 => in_record = true,
-                        3 if in_record => cell = Some((cell_name(&start)?, String::new())),
+                        3 if in_record => {
+                            let at = self.reader.buffer_position();
+                            cell = Some((cell_name(&start, at)?, String::new()))
+                        }
                         _ => {}
                     }
                 }
                 Event::Empty(start) => match self.depth + 1 {
                     2 => return Ok(true),
                     // A self-closed cell is a missing value.
-                    3 if in_record => on_cell(cell_name(&start)?, None),
+                    3 if in_record => {
+                        on_cell(cell_name(&start, self.reader.buffer_position())?, None)
+                    }
                     _ => {}
                 },
                 Event::End(_) => {
@@ -184,7 +188,7 @@ impl XmlRecords {
 }
 
 fn xml_error(error: impl std::fmt::Display) -> gogosql_abstractions::GgsError {
-    invalid_operation(format!("The XML is not valid: {error}"))
+    file_not_valid("Format_Xml", error)
 }
 
 /// Resolves a general reference: a character reference or one of the five predefined entities.
@@ -247,19 +251,19 @@ impl XmlSource {
     }
 }
 
-/// The attribute carries the original name when sanitizing changed it.
-fn cell_name(start: &quick_xml::events::BytesStart<'_>) -> GgsResult<String> {
+/// The attribute carries the original name when sanitizing changed it. `at` is the byte the
+/// element ends at, named when its bytes are not UTF-8.
+fn cell_name(start: &quick_xml::events::BytesStart<'_>, at: u64) -> GgsResult<String> {
     for attribute in start.attributes() {
         let attribute = attribute.map_err(xml_error)?;
         if attribute.key.as_ref() == ORIGINAL_NAME_ATTRIBUTE.as_bytes() {
-            return Ok(
-                quick_xml::escape::unescape(&String::from_utf8_lossy(&attribute.value))
-                    .map_err(xml_error)?
-                    .into_owned(),
-            );
+            let raw = decode(&attribute.value, TextAt::Byte(at))?;
+            return Ok(quick_xml::escape::unescape(raw)
+                .map_err(xml_error)?
+                .into_owned());
         }
     }
-    Ok(String::from_utf8_lossy(start.local_name().as_ref()).into_owned())
+    decode_owned(start.local_name().as_ref(), TextAt::Byte(at))
 }
 
 impl DataSource for XmlSource {

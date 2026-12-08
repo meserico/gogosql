@@ -60,74 +60,11 @@ impl OdbcConnectionString {
     /// Parses a connection string: `;`-separated `key=value` segments, where a value in braces
     /// may hold `;` and `}}` stands for a literal `}`.
     pub fn parse(text: &str) -> Result<Self, String> {
-        let mut pairs = Vec::new();
-        let chars: Vec<char> = text.chars().collect();
-        let mut i = 0;
-        while i < chars.len() {
-            // Key: up to '='; an empty segment is allowed and skipped.
-            let start = i;
-            while i < chars.len() && chars[i] != '=' && chars[i] != ';' {
-                i += 1;
-            }
-            let key: String = chars[start..i]
-                .iter()
-                .collect::<String>()
-                .trim()
-                .to_string();
-            if i >= chars.len() || chars[i] == ';' {
-                if !key.is_empty() {
-                    return Err(malformed(start));
-                }
-                i += 1;
-                continue;
-            }
-            if key.is_empty() {
-                return Err(malformed(start));
-            }
-            i += 1; // '='
-            while i < chars.len() && chars[i] == ' ' {
-                i += 1;
-            }
-            let mut value = String::new();
-            if i < chars.len() && chars[i] == '{' {
-                i += 1;
-                let mut closed = false;
-                while i < chars.len() {
-                    if chars[i] == '}' {
-                        if i + 1 < chars.len() && chars[i + 1] == '}' {
-                            value.push('}');
-                            i += 2;
-                            continue;
-                        }
-                        closed = true;
-                        i += 1;
-                        break;
-                    }
-                    value.push(chars[i]);
-                    i += 1;
-                }
-                if !closed {
-                    return Err(malformed(start));
-                }
-                while i < chars.len() && chars[i] == ' ' {
-                    i += 1;
-                }
-                if i < chars.len() && chars[i] != ';' {
-                    return Err(malformed(start));
-                }
-            } else {
-                while i < chars.len() && chars[i] != ';' {
-                    value.push(chars[i]);
-                    i += 1;
-                }
-                value = value.trim_end().to_string();
-            }
-            i += 1; // ';'
-            let mut parsed = Self { pairs };
-            parsed.set(&key, &value);
-            pairs = parsed.pairs;
+        let mut parsed = Self { pairs: Vec::new() };
+        for pair in gogosql_abstractions::parse_connection_string(text).map_err(malformed)? {
+            parsed.set(pair.key, &pair.value);
         }
-        Ok(Self { pairs })
+        Ok(parsed)
     }
 
     /// Sets a key, replacing an existing one whatever its case.
@@ -158,7 +95,7 @@ impl OdbcConnectionString {
     /// The string without its secrets, for diagnostics.
     pub fn render_masked(&self) -> String {
         self.render_with(|k, v| {
-            if is_secret_key(k) {
+            if gogosql_abstractions::is_secret_name(k) {
                 "********".into()
             } else {
                 v.into()
@@ -177,23 +114,7 @@ impl OdbcConnectionString {
 
 /// The parse error of a connection string that breaks the `key=value;` form at `start`.
 fn malformed(start: usize) -> String {
-    format!("The connection string is malformed at character {start}: expected key=value.")
-}
-
-/// Whether a connection-string key holds a secret: any key naming a password, a secret or a
-/// token (`Pwd`, `Password`, `KeyPassword`, `ClientSecret`, `AccessToken`, `SecretKey`...).
-pub fn is_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    [
-        "pwd",
-        "password",
-        "passphrase",
-        "secret",
-        "token",
-        "credential",
-    ]
-    .iter()
-    .any(|word| key.contains(word))
+    format!("The connection string is malformed at position {start}: expected key=value.")
 }
 
 /// Braces a value that would otherwise end early or be trimmed.

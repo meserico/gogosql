@@ -780,7 +780,7 @@ impl SqlEditorDocument {
                 .selected_text(label)
                 .width(190.0)
                 .show_ui(ui, |ui| {
-                    for s in &sessions {
+                    for s in sessions.iter() {
                         if ui
                             .selectable_label(
                                 current == Some(s.id()),

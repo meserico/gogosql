@@ -293,13 +293,18 @@ fn parse_clock_span(text: &str) -> Option<Interval> {
 }
 
 impl fmt::Display for Interval {
-    /// Without months: the constant duration format of the whole duration (`[-]d.hh:mm:ss[.ffffff]`).
-    /// With months: PostgreSQL-style words both PostgreSQL and DuckDB read back,
-    /// such as `1 year 2 months 3 days 04:05:06`.
+    /// The constant duration format (`[-]d.hh:mm:ss[.ffffff]`) when it reads back as the same
+    /// fields: no months, a clock under 24 hours, and days and clock of the same sign.
+    /// Otherwise PostgreSQL-style words both PostgreSQL and DuckDB read back, such as
+    /// `1 year 2 months 3 days 04:05:06` or `25:00:00` (25 hours are not one day and one hour
+    /// across a daylight-saving change).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let same_sign = self.days == 0 || self.micros == 0 || (self.days > 0) == (self.micros > 0);
         match self.as_duration_micros() {
-            Some(total) => f.write_str(&format_interval(total)),
-            None => f.write_str(&self.to_words()),
+            Some(total) if same_sign && self.micros.abs() < MICROS_PER_DAY => {
+                f.write_str(&format_interval(total))
+            }
+            _ => f.write_str(&self.to_words()),
         }
     }
 }
@@ -522,6 +527,15 @@ mod tests {
         );
         assert_eq!(Interval::parse("abc"), None);
         assert_eq!(Interval::parse("1 fortnight"), None);
+        // 25 hours are not 1 day and 1 hour: the text reads back as the same fields.
+        let hours = Interval::new(0, 0, 25 * 3_600_000_000);
+        assert_eq!(hours.to_string(), "25:00:00");
+        assert_eq!(Interval::parse(&hours.to_string()), Some(hours));
+        let mixed = Interval::new(0, 1, -3_600_000_000);
+        assert_eq!(Interval::parse(&mixed.to_string()), Some(mixed));
+        let negative = Interval::new(0, -1, -3_600_000_000);
+        assert_eq!(negative.to_string(), "-1.01:00:00");
+        assert_eq!(Interval::parse(&negative.to_string()), Some(negative));
     }
 
     #[test]

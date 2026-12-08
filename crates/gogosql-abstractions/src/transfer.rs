@@ -132,15 +132,9 @@ impl FormatOptions {
         }
     }
     pub fn flag(&self, name: &str, fallback: bool) -> bool {
-        match self
-            .get(name)
-            .map(|v| v.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("true" | "1" | "yes" | "on") => true,
-            Some("false" | "0" | "no" | "off") => false,
-            _ => fallback,
-        }
+        self.get(name)
+            .and_then(crate::connection_options::parse_bool)
+            .unwrap_or(fallback)
     }
     pub fn set(&mut self, name: &str, value: &str) {
         if let Some(s) = self.settings.iter_mut().find(|s| s.name == name) {

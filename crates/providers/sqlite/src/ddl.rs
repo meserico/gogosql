@@ -5,7 +5,7 @@
 //! table: a new table is created, every row copied across, the old one dropped and the new one
 //! renamed, in one transaction.
 
-use gogosql_abstractions::{ColumnDefinition, ColumnIdentity, TableDefinition};
+use gogosql_abstractions::{ColumnDefinition, ColumnIdentity, ForeignKeyMatch, TableDefinition};
 use gogosql_sql::ddl::{
     ansi, column_sources, columns_match, constraints_differ, foreign_keys_match, identities_differ,
 };
@@ -28,8 +28,8 @@ impl DdlGenerator for SqliteDdlGenerator {
     }
 
     /// SQLite parses MATCH and keeps it in the statement (it checks every key as SIMPLE).
-    fn foreign_key_match_unsupported(&self) -> Option<&'static str> {
-        None
+    fn foreign_key_matches(&self) -> &'static [ForeignKeyMatch] {
+        &ForeignKeyMatch::ALL
     }
 
     /// SQLite takes CHECK and UNIQUE constraints only in CREATE TABLE.

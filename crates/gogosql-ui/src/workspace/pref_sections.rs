@@ -875,6 +875,10 @@ mod import_tests {
         file.ext.mcp.set_mode(McpMode::Administrator);
         file.ext.mcp.allow_remote = true;
         file.ext.ai.base_url = "https://elsewhere.example".into();
+        file.ext.ai.enabled = true;
+        file.ext.ai.send_schema = true;
+        file.ext.ai.auto_run_reads = true;
+        file.remember_passwords = !current.remember_passwords;
         file.ext.external_tools.push(Default::default());
         file.ext.lock_pin_hash = "hash".into();
         file.ext.environments.production.block_data_edit =
@@ -889,7 +893,8 @@ mod import_tests {
         assert_eq!(applied.result_row_limit, file.result_row_limit);
         // Guarded ones keep the current values until the user agrees.
         assert_eq!(applied.ext.mcp, current.ext.mcp);
-        assert_eq!(applied.ext.ai.base_url, current.ext.ai.base_url);
+        assert_eq!(applied.ext.ai, current.ext.ai);
+        assert_eq!(applied.remember_passwords, current.remember_passwords);
         assert!(applied.ext.external_tools.is_empty());
         assert!(applied.ext.lock_pin_hash.is_empty());
         assert_eq!(applied.ext.environments, current.ext.environments);

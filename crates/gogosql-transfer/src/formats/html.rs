@@ -56,9 +56,7 @@ impl DataFormat for HtmlDataFormat {
         _options: &FormatOptions,
         _context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
-        Err(not_supported(
-            "An HTML table is written for people to read.",
-        ))
+        Err(TransferError::WriteOnlyFormat("Format_Html").into())
     }
     fn create_sink(
         &self,

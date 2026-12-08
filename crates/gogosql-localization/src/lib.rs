@@ -246,17 +246,60 @@ mod tests {
             .collect()
     }
 
-    /// Every value formats with numeric arguments in its own culture: a malformed plural
-    /// placeholder (no `other`, unknown keyword, unbalanced brace) fails here.
+    /// Every value with a placeholder formats with numeric arguments in its own culture: a
+    /// stray brace or a malformed plural placeholder (no `other`, unknown keyword, unbalanced
+    /// brace) fails here instead of `trf` silently showing the raw template.
     #[test]
     fn every_template_is_well_formed() {
         let args: Vec<String> = (0..10).map(|n| n.to_string()).collect();
         for (code, _) in SOURCES {
             for (key, value) in table(code) {
-                if value.contains(", plural,") {
+                if !placeholders(value).is_empty() {
                     assert!(
                         format_composite(value, &args, code).is_some(),
                         "{code}: {key} is malformed"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The source files of the workspace, read by the check below.
+    fn workspace_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            if path.is_dir() && name != "target" && name != "vendor" {
+                workspace_sources(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    /// A value with literal braces and no placeholder (`{table}`, `${name}`) does not format: it
+    /// may be shown only through `t`/`tr`, never through `trf`/`tf`.
+    #[test]
+    fn values_with_literal_braces_are_never_formatted() {
+        let literal: Vec<&str> = table("en")
+            .iter()
+            .filter(|(_, v)| v.contains(['{', '}']) && placeholders(v).is_empty())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut files = Vec::new();
+        workspace_sources(&crates, &mut files);
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap_or_default();
+            for line in text.lines().filter(|l| l.contains("tf(")) {
+                for key in &literal {
+                    assert!(
+                        !line.contains(&format!("\"{key}\"")),
+                        "{key} has literal braces but is formatted in {}",
+                        file.display()
                     );
                 }
             }

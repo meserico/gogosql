@@ -17,7 +17,10 @@ settings different from the defaults.
 - **How:** tabs: the engine's own fields, **SSH tunnel**, **SOCKS proxy**, **SSL certificates**,
   **Session**, **Safety & environment**, **Appearance and URL**.
 - **Notes:** the editor also offers **Open read-only**. The Connections panel menu has Connect,
-  Disconnect, Duplicate and Forget (removes the connection and its stored password).
+  Disconnect, Duplicate and Forget (removes the connection and its stored password). Saving,
+  moving, renaming and forgetting a connection, and reloading the list, run in the background
+  ("Saving the connections" in the Task Center), one batch after another, so a locked system
+  keyring never freezes the window; the list updates when the change has landed.
 
 ## Folders and colours
 
@@ -64,6 +67,12 @@ Reaches a database server through an SSH host.
     and `%%`. `Include` directives are read in place: a relative path is under `~/.ssh`, `~`
     is the home folder, `*` and `?` match file names (read in name order), and includes nest
     up to 16 levels. A jump host takes its own configured user, else the local user.
+  - **Jump host authentication** sets how the jump hosts sign in, separately from the target:
+    **SSH agent and key files** (the default: the agent, then the jump host's `IdentityFile`s
+    from the SSH configuration, else the usual key files of `~/.ssh`), **Key file** with
+    **Jump host key file** and **Jump host key passphrase**, or **Password** with **Jump host
+    password**. The target's password and key are never offered to a jump host. The jump host
+    password and passphrase are secrets, kept out of the connections file like the others.
   - **SSH keep-alive (s)** keeps idle tunnels open.
   - **Refuse unknown host keys** refuses hosts not already in the known hosts. Without it a new
     host is remembered on first use, but only when the known hosts file is missing or readable:
@@ -85,6 +94,8 @@ Reaches a database server through an SSH host.
 Connects through a SOCKS5 proxy, alone or together with the SSH tunnel.
 
 - **Where:** SOCKS proxy tab, **Connect through a SOCKS5 proxy**.
+- **How:** a host name is sent to the proxy to resolve, as your network would; an IPv4 or IPv6
+  address (`10.0.0.5`, `::1`) is sent as an address, which strict proxies require.
 - **Engines:** network engines.
 
 ## SSL certificates

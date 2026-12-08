@@ -1,7 +1,6 @@
-//! The composite formatting the string tables use: placeholders
-//! `{index[,alignment][:format]}`, `{{`/`}}` escapes, and the numeric formats `N`, `F`, `D`, `P`,
-//! `G`, `X` plus simple custom patterns such as `0.##` and `#,##0.00`, and the plural
-//! placeholder `{index, plural, one {...} other {...}}`.
+//! The composite formatting the string tables use: placeholders `{index[:format]}`, `{{`/`}}`
+//! escapes, the culture-aware numeric formats `N` (grouped) and `F` (fixed) with an optional
+//! number of decimals, and the plural placeholder `{index, plural, one {...} other {...}}`.
 //!
 //! Arguments arrive as strings (the notification and error models carry them that way); a
 //! numeric format is applied when the argument parses as a number, otherwise the text is used
@@ -11,7 +10,6 @@
 struct NumberStyle {
     group: &'static str,
     decimal: &'static str,
-    percent_space: bool,
 }
 
 fn style(culture: &str) -> NumberStyle {
@@ -19,28 +17,23 @@ fn style(culture: &str) -> NumberStyle {
         "it" => NumberStyle {
             group: ".",
             decimal: ",",
-            percent_space: false,
         },
         "es" => NumberStyle {
             group: ".",
             decimal: ",",
-            percent_space: true,
         },
         "de" => NumberStyle {
             group: ".",
             decimal: ",",
-            percent_space: true,
         },
         // French groups digits with the narrow no-break space (as ICU does).
         "fr" => NumberStyle {
             group: "\u{202F}",
             decimal: ",",
-            percent_space: true,
         },
         _ => NumberStyle {
             group: ",",
             decimal: ".",
-            percent_space: false,
         },
     }
 }
@@ -111,14 +104,14 @@ fn write_composite<S: AsRef<str>>(
                     return None;
                 }
             }
-            // `#` is the count, grouped the way `{0:N0}` groups it; a count that is not an
-            // integer is written as it came.
+            // `#` is the count, grouped the way `{0:N0}` groups it; a fractional count keeps
+            // its digits with the culture's decimal separator, and a non-number stays as it came.
             '#' if count.is_some() => {
                 let count = count.unwrap_or_default();
                 if count.parse::<i64>().is_ok() {
                     out.push_str(&format_value(count, "N0", culture));
                 } else {
-                    out.push_str(count);
+                    out.push_str(&format_value(count, "G", culture));
                 }
             }
             other => out.push(other),
@@ -200,29 +193,19 @@ fn parse_branches(branches: &str) -> Option<Vec<(&str, &str)>> {
 }
 
 fn render_placeholder<S: AsRef<str>>(body: &str, args: &[S], culture: &str) -> Option<String> {
-    let (head, spec) = match body.split_once(':') {
-        Some((head, spec)) => (head, spec),
-        None => (body, ""),
-    };
-    let (index, alignment) = match head.split_once(',') {
-        Some((index, alignment)) => (index, Some(alignment.trim().parse::<i32>().ok()?)),
-        None => (head, None),
-    };
+    let (index, spec) = body.split_once(':').unwrap_or((body, ""));
     let index: usize = index.trim().parse().ok()?;
     let argument = args.get(index)?.as_ref();
-    let text = if spec.is_empty() {
+    Some(if spec.is_empty() {
         argument.to_owned()
     } else {
         format_value(argument, spec, culture)
-    };
-    Some(match alignment {
-        Some(width) if width > 0 => format!("{text:>width$}", width = width as usize),
-        Some(width) if width < 0 => format!("{text:<width$}", width = (-width) as usize),
-        _ => text,
     })
 }
 
-/// Applies a format specifier to one argument.
+/// Applies a format specifier to one argument: `N[digits]` (grouped), `F[digits]` (fixed) or
+/// `G` (the number as written, with the culture's decimal separator). An argument that is not
+/// a finite number, or a specifier that is none of these, leaves the argument as it came.
 pub fn format_value(argument: &str, spec: &str, culture: &str) -> String {
     let Ok(number) = argument.trim().parse::<f64>() else {
         return argument.to_owned();
@@ -232,46 +215,20 @@ pub fn format_value(argument: &str, spec: &str, culture: &str) -> String {
     }
     let style = style(culture);
     let mut letters = spec.chars();
-    let letter = letters.next().unwrap_or('G');
-    let rest: String = letters.collect();
+    let letter = letters.next().unwrap_or('G').to_ascii_uppercase();
+    let rest = letters.as_str();
     let precision = if rest.is_empty() {
         None
     } else if let Ok(p) = rest.parse::<usize>() {
         Some(p.min(30))
     } else {
-        return custom(number, spec, &style);
+        return argument.to_owned();
     };
-    match letter.to_ascii_uppercase() {
+    match letter {
         'N' => fixed(number, precision.unwrap_or(2), true, &style),
         'F' => fixed(number, precision.unwrap_or(2), false, &style),
-        'D' if number.fract() == 0.0 => {
-            // {:.0} writes every digit of the value, where a cast to u128 saturated past 3.4e38.
-            let digits = format!("{:.0}", number.abs());
-            let padded = format!("{digits:0>width$}", width = precision.unwrap_or(0));
-            if number < 0.0 {
-                format!("-{padded}")
-            } else {
-                padded
-            }
-        }
-        'X' if number.fract() == 0.0 && number >= 0.0 && number < u128::MAX as f64 => {
-            let hex = if letter == 'x' {
-                format!("{:x}", number as u128)
-            } else {
-                format!("{:X}", number as u128)
-            };
-            format!("{hex:0>width$}", width = precision.unwrap_or(0))
-        }
-        'P' => {
-            let body = fixed(number * 100.0, precision.unwrap_or(2), true, &style);
-            if style.percent_space {
-                format!("{body}\u{00A0}%")
-            } else {
-                format!("{body}%")
-            }
-        }
-        'G' => general(argument.trim(), number, &style),
-        _ => custom(number, spec, &style),
+        'G' if precision.is_none() => general(argument.trim(), number, &style),
+        _ => argument.to_owned(),
     }
 }
 
@@ -334,79 +291,6 @@ fn general(original: &str, number: f64, style: &NumberStyle) -> String {
     text.replace('.', style.decimal)
 }
 
-/// Custom numeric patterns: `0` (required digit), `#` (optional digit), `.` (decimal point),
-/// `,` (grouping, when between digit placeholders), `%` (percent) and literal text around them.
-/// A `;` section separator picks the negative section for negative numbers.
-fn custom(number: f64, spec: &str, style: &NumberStyle) -> String {
-    let sections: Vec<&str> = spec.split(';').collect();
-    let (pattern, negative_section) =
-        if number < 0.0 && sections.len() > 1 && !sections[1].is_empty() {
-            (sections[1], true)
-        } else {
-            (sections[0], false)
-        };
-    let is_placeholder = |c: char| matches!(c, '0' | '#' | '.' | ',');
-    let first = pattern.find(['0', '#']);
-    let Some(first) = first else {
-        return pattern.to_owned();
-    };
-    let last = pattern.rfind(|c: char| is_placeholder(c)).unwrap_or(first);
-    let prefix = &pattern[..first];
-    let core = &pattern[first..=last];
-    let suffix = &pattern[last + 1..];
-
-    let (integer_part, fraction_part) = match core.split_once('.') {
-        Some((integer, fraction)) => (integer, fraction),
-        None => (core, ""),
-    };
-    let grouped = integer_part.trim_end_matches(',').contains(',');
-    let min_integer = integer_part.chars().filter(|c| *c == '0').count();
-    let min_fraction = fraction_part.chars().filter(|c| *c == '0').count();
-    let max_fraction = fraction_part
-        .chars()
-        .filter(|c| *c == '0' || *c == '#')
-        .count();
-
-    let mut value = number.abs();
-    if pattern.contains('%') {
-        value *= 100.0;
-    }
-    let rounded = round_away(value, max_fraction);
-    let text = format!("{:.*}", max_fraction, rounded);
-    let (integer, fraction) = match text.split_once('.') {
-        Some((integer, fraction)) => (integer.to_owned(), fraction.to_owned()),
-        None => (text, String::new()),
-    };
-    let mut fraction = fraction;
-    while fraction.len() > min_fraction && fraction.ends_with('0') {
-        fraction.pop();
-    }
-    let mut integer = if integer == "0" && min_integer == 0 {
-        String::new()
-    } else {
-        integer
-    };
-    while integer.len() < min_integer {
-        integer.insert(0, '0');
-    }
-    if grouped {
-        integer = group(&integer, style.group);
-    }
-
-    let mut out = String::new();
-    if number < 0.0 && !negative_section && (rounded != 0.0) {
-        out.push('-');
-    }
-    out.push_str(prefix);
-    out.push_str(&integer);
-    if !fraction.is_empty() {
-        out.push_str(style.decimal);
-        out.push_str(&fraction);
-    }
-    out.push_str(suffix);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -415,8 +299,6 @@ mod tests {
     fn huge_numbers_keep_their_digits() {
         assert_eq!(round_away(1e300, 2), 1e300);
         assert!(!format_value("1e300", "N2", "en").contains("inf"));
-        assert_eq!(format_value("1e40", "D", "en"), format!("{:.0}", 1e40));
-        assert!(!format_value("1e40", "X", "en").starts_with("FFFF"));
     }
 
     fn f(template: &str, args: &[&str], culture: &str) -> Option<String> {
@@ -431,7 +313,6 @@ mod tests {
             "5 rows in t"
         );
         assert_eq!(f("{{literal}} {0}", &["x"], "en").unwrap(), "{literal} x");
-        assert_eq!(f("[{0,4}|{0,-4}]", &["ab"], "en").unwrap(), "[  ab|ab  ]");
     }
 
     #[test]
@@ -481,9 +362,10 @@ mod tests {
         assert_eq!(f("{0:N2}", &["1234.5"], "it").unwrap(), "1.234,50");
         assert_eq!(f("{0:N2}", &["-0.125"], "en").unwrap(), "-0.13");
         assert_eq!(f("{0:F1}", &["2.25"], "en").unwrap(), "2.3");
-        assert_eq!(f("{0:D5}", &["42"], "en").unwrap(), "00042");
-        assert_eq!(f("{0:X}", &["255"], "en").unwrap(), "FF");
-        assert_eq!(f("{0:P0}", &["0.5"], "en").unwrap(), "50%");
+        // A specifier that is not N, F or G leaves the argument as it came.
+        assert_eq!(f("{0:D}", &["1.5"], "en").unwrap(), "1.5");
+        assert_eq!(f("{0:X}", &["-1"], "en").unwrap(), "-1");
+        assert_eq!(f("{0:0 rows, done}", &["7"], "en").unwrap(), "7");
         assert_eq!(
             f("{0:N0}", &["not a number"], "en").unwrap(),
             "not a number"
@@ -491,12 +373,9 @@ mod tests {
     }
 
     #[test]
-    fn custom_patterns() {
-        assert_eq!(f("{0:0.##}", &["3.14159"], "en").unwrap(), "3.14");
-        assert_eq!(f("{0:0.##}", &["3"], "en").unwrap(), "3");
-        assert_eq!(f("{0:0.##}", &["3.5"], "it").unwrap(), "3,5");
-        assert_eq!(f("{0:#,##0.00}", &["1234.5"], "en").unwrap(), "1,234.50");
-        assert_eq!(f("{0:0.0} MB", &["1.25"], "en").unwrap(), "1.3 MB");
-        assert_eq!(f("{0:0.##}", &["-2.5"], "en").unwrap(), "-2.5");
+    fn a_fractional_plural_count_uses_the_culture_separator() {
+        let rows = "{0, plural, one {# row} other {# rows}}";
+        assert_eq!(f(rows, &["1.5"], "it").unwrap(), "1,5 rows");
+        assert_eq!(f(rows, &["1.5"], "en").unwrap(), "1.5 rows");
     }
 }

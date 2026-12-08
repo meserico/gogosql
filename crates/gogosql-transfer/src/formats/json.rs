@@ -4,6 +4,7 @@
 //! set has no compile-time shape to bind to. Reading uses a small parser of its own: it keeps the
 //! order of an object's properties and the exact spelling of a number, which a decimal needs.
 
+use crate::encoding::{TextAt, decode};
 use crate::format::*;
 use crate::text::{NEW_LINE, format_double, format_value, parse_decimal};
 use gogosql_abstractions::{
@@ -426,8 +427,27 @@ impl<R: BufRead> RecordScanner<R> {
         Ok(None)
     }
 
-    /// The next record, `None` at the end of the file.
-    fn next_record(&mut self) -> Result<Option<Json>, String> {
+    /// The next record, `None` at the end of the file. Its bytes are decoded by the importers'
+    /// one strict UTF-8 rule: a Latin-1 file fails with a coded error naming the record.
+    fn next_record(&mut self) -> GgsResult<Option<Json>> {
+        let Some(start) = self
+            .next_value()
+            .map_err(|e| file_not_valid("Format_Json", e))?
+        else {
+            return Ok(None);
+        };
+        let text = decode(&self.value, TextAt::Byte(start))?;
+        Parser::new(text).document().map(Some).map_err(|e| {
+            file_not_valid(
+                "Format_Json",
+                format!("{e} (in the record starting at byte {start})"),
+            )
+        })
+    }
+
+    /// Copies the next record's bytes into `self.value` and returns the byte it starts at;
+    /// `None` at the end of the file.
+    fn next_value(&mut self) -> Result<Option<u64>, String> {
         if self.done {
             return Ok(None);
         }
@@ -476,11 +496,7 @@ impl<R: BufRead> RecordScanner<R> {
         let start = self.offset;
         self.read_value()?;
         self.after_element = true;
-        let text = String::from_utf8_lossy(&self.value);
-        Parser::new(&text)
-            .document()
-            .map(Some)
-            .map_err(|e| format!("{e} (in the record starting at byte {start})"))
+        Ok(Some(start))
     }
 
     /// Copies the bytes of one value into `self.value`, following strings and nesting only as
@@ -571,7 +587,7 @@ impl JsonSource {
         let mut scanner = RecordScanner::new(&mut reader);
         let mut scanned = 0usize;
         while self.row_limit.is_none_or(|limit| scanned < limit)
-            && let Some(record) = scanner.next_record().map_err(invalid_operation)?
+            && let Some(record) = scanner.next_record()?
         {
             check(cancel)?;
             scanned += 1;
@@ -615,7 +631,7 @@ impl DataSource for JsonSource {
         let width = self.index.len();
         let records = self.records.as_mut().expect("loaded");
         let mut rows = Vec::new();
-        while let Some(record) = records.next_record().map_err(invalid_operation)? {
+        while let Some(record) = records.next_record()? {
             check(cancel)?;
             let mut row = vec![Value::Null; width];
             // A later duplicate property wins, as it does in a dictionary.
@@ -781,13 +797,23 @@ mod tests {
     fn parse_records(text: &str) -> Result<Vec<Vec<(String, Json)>>, String> {
         let mut scanner = RecordScanner::new(text.as_bytes());
         let mut out = Vec::new();
-        while let Some(record) = scanner.next_record()? {
+        while let Some(record) = scanner.next_record().map_err(|e| e.to_string())? {
             out.push(match record {
                 Json::Object(members) => members,
                 _ => Vec::new(),
             });
         }
         Ok(out)
+    }
+
+    #[test]
+    fn latin1_text_is_refused_with_a_code() {
+        let mut scanner = RecordScanner::new(&b"[{\"a\": 1}, {\"city\": \"citt\xe0\"}]"[..]);
+        assert!(scanner.next_record().unwrap().is_some());
+        let error = scanner.next_record().unwrap_err();
+        assert!(
+            matches!(&error, gogosql_abstractions::GgsError::Detailed(d) if d.code.as_deref() == Some("GGS-TRF-0003"))
+        );
     }
 
     #[test]

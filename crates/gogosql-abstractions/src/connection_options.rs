@@ -22,6 +22,13 @@ pub const SSH_KEY_FILE: &str = "Ssh.KeyFile";
 pub const SSH_KEY_PASSPHRASE: &str = "Ssh.KeyPassphrase";
 /// `[user@]host[:port]` of a jump host (ProxyJump), empty for none.
 pub const SSH_JUMP_HOST: &str = "Ssh.JumpHost";
+/// How the jump hosts authenticate: `Agent` (the default: the agent, then the host's
+/// `IdentityFile`s and the usual key files), `Key` or `Password`. The target's own credentials
+/// are never offered to a jump host.
+pub const SSH_JUMP_AUTH: &str = "Ssh.JumpAuth";
+pub const SSH_JUMP_PASSWORD: &str = "Ssh.JumpPassword";
+pub const SSH_JUMP_KEY_FILE: &str = "Ssh.JumpKeyFile";
+pub const SSH_JUMP_KEY_PASSPHRASE: &str = "Ssh.JumpKeyPassphrase";
 /// Seconds between keep-alive messages on the SSH connection; 0 disables them.
 pub const SSH_KEEP_ALIVE: &str = "Ssh.KeepAlive";
 /// `Strict` (unknown hosts refused), `AcceptNew` (unknown hosts remembered, changed keys refused).
@@ -79,9 +86,11 @@ pub const SAFETY_DETECT_CONCURRENT: &str = "Safety.DetectConcurrentChanges";
 pub const EXECUTABLE_OPTION_NAMES: [&str; 2] = [PASSWORD_COMMAND, STARTUP_SQL];
 
 /// Option values that are secrets: never written to the connections file.
-pub const SECRET_OPTION_NAMES: [&str; 4] = [
+pub const SECRET_OPTION_NAMES: [&str; 6] = [
     SSH_PASSWORD,
     SSH_KEY_PASSPHRASE,
+    SSH_JUMP_PASSWORD,
+    SSH_JUMP_KEY_PASSPHRASE,
     PROXY_PASSWORD,
     SSL_KEY_PASSWORD,
 ];
@@ -243,18 +252,56 @@ impl SshAuth {
     }
 }
 
-/// An SSH tunnel as the form describes it. `Debug` masks the password and the passphrase.
-#[derive(Clone, PartialEq, Eq)]
+/// How one SSH host is authenticated. `Debug` masks the password and the passphrase.
+#[derive(Clone, PartialEq, Eq, Default)]
+pub struct SshCredentials {
+    pub auth: SshAuth,
+    pub password: String,
+    pub key_file: String,
+    pub key_passphrase: String,
+}
+
+impl std::fmt::Debug for SshCredentials {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshCredentials")
+            .field("auth", &self.auth)
+            .field("password", &masked(&self.password))
+            .field("key_file", &self.key_file)
+            .field("key_passphrase", &masked(&self.key_passphrase))
+            .finish()
+    }
+}
+
+impl SshCredentials {
+    /// The credentials stored under the four option names given, `fallback` the method when
+    /// none is set.
+    fn read(
+        descriptor: &ConnectionDescriptor,
+        [auth, password, key_file, passphrase]: [&str; 4],
+        fallback: SshAuth,
+    ) -> Self {
+        Self {
+            auth: SshAuth::parse(&descriptor.parameter(auth, fallback.as_str())),
+            password: descriptor.parameter(password, ""),
+            key_file: descriptor.parameter(key_file, "").trim().to_string(),
+            key_passphrase: descriptor.parameter(passphrase, ""),
+        }
+    }
+}
+
+/// An SSH tunnel as the form describes it. `Debug` masks the passwords and the passphrases.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SshOptions {
     pub host: String,
     /// `None` when the connection does not set one: `~/.ssh/config`'s `Port` applies, else 22.
     pub port: Option<u16>,
     pub user: String,
-    pub auth: SshAuth,
-    pub password: String,
-    pub key_file: String,
-    pub key_passphrase: String,
+    /// The target host's credentials.
+    pub credentials: SshCredentials,
     pub jump_host: String,
+    /// The jump hosts' own credentials, never the target's: a password typed for the target is
+    /// not sent to a bastion first.
+    pub jump_credentials: SshCredentials,
     pub keep_alive_seconds: u64,
     pub accept_new_host_keys: bool,
     pub use_config: bool,
@@ -266,24 +313,6 @@ fn masked(secret: &str) -> &str {
         ""
     } else {
         crate::connection::MASKED
-    }
-}
-
-impl std::fmt::Debug for SshOptions {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SshOptions")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("user", &self.user)
-            .field("auth", &self.auth)
-            .field("password", &masked(&self.password))
-            .field("key_file", &self.key_file)
-            .field("key_passphrase", &masked(&self.key_passphrase))
-            .field("jump_host", &self.jump_host)
-            .field("keep_alive_seconds", &self.keep_alive_seconds)
-            .field("accept_new_host_keys", &self.accept_new_host_keys)
-            .field("use_config", &self.use_config)
-            .finish()
     }
 }
 
@@ -313,14 +342,28 @@ impl SshOptions {
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|p| *p > 0),
             user: descriptor.parameter(SSH_USER, "").trim().to_string(),
-            auth: SshAuth::parse(&descriptor.parameter(SSH_AUTH, "Password")),
-            password: descriptor.parameter(SSH_PASSWORD, ""),
-            key_file: descriptor.parameter(SSH_KEY_FILE, "").trim().to_string(),
-            key_passphrase: descriptor.parameter(SSH_KEY_PASSPHRASE, ""),
+            credentials: SshCredentials::read(
+                descriptor,
+                [SSH_AUTH, SSH_PASSWORD, SSH_KEY_FILE, SSH_KEY_PASSPHRASE],
+                SshAuth::Password,
+            ),
             jump_host: descriptor.parameter(SSH_JUMP_HOST, "").trim().to_string(),
+            jump_credentials: SshCredentials::read(
+                descriptor,
+                [
+                    SSH_JUMP_AUTH,
+                    SSH_JUMP_PASSWORD,
+                    SSH_JUMP_KEY_FILE,
+                    SSH_JUMP_KEY_PASSPHRASE,
+                ],
+                SshAuth::Agent,
+            ),
             keep_alive_seconds: number(descriptor, SSH_KEEP_ALIVE).unwrap_or(30),
-            accept_new_host_keys: descriptor.parameter(SSH_HOST_KEY_POLICY, "AcceptNew")
-                != "Strict",
+            // Any spelling of `Strict` is strict: a hand-edited file never fails open.
+            accept_new_host_keys: !descriptor
+                .parameter(SSH_HOST_KEY_POLICY, "AcceptNew")
+                .trim()
+                .eq_ignore_ascii_case("Strict"),
             use_config: descriptor
                 .parameters
                 .get(SSH_USE_CONFIG)
@@ -569,11 +612,40 @@ mod tests {
     }
 
     #[test]
+    fn any_spelling_of_strict_keeps_host_keys_strict() {
+        for policy in ["Strict", "strict", " STRICT "] {
+            let ssh = SshOptions::of(&descriptor(&[
+                (SSH_ENABLED, "true"),
+                (SSH_HOST, "h"),
+                (SSH_HOST_KEY_POLICY, policy),
+            ]))
+            .unwrap();
+            assert!(!ssh.accept_new_host_keys, "{policy}");
+        }
+    }
+
+    #[test]
     fn ssh_needs_the_flag_and_a_host() {
         assert!(SshOptions::of(&descriptor(&[(SSH_HOST, "h")])).is_none());
         let ssh = SshOptions::of(&descriptor(&[(SSH_ENABLED, "true"), (SSH_HOST, "h")])).unwrap();
         assert_eq!(ssh.port, None);
         assert!(ssh.accept_new_host_keys);
+        // The jump hosts default to the agent and their own keys, never the target's password.
+        assert_eq!(ssh.credentials.auth, SshAuth::Password);
+        assert_eq!(ssh.jump_credentials.auth, SshAuth::Agent);
+        let ssh = SshOptions::of(&descriptor(&[
+            (SSH_ENABLED, "true"),
+            (SSH_HOST, "h"),
+            (SSH_PASSWORD, "target-secret"),
+            (SSH_JUMP_AUTH, "Password"),
+            (SSH_JUMP_PASSWORD, "jump-secret"),
+        ]))
+        .unwrap();
+        assert_eq!(ssh.credentials.password, "target-secret");
+        assert_eq!(ssh.jump_credentials.auth, SshAuth::Password);
+        assert_eq!(ssh.jump_credentials.password, "jump-secret");
+        let shown = format!("{ssh:?}");
+        assert!(!shown.contains("secret"), "{shown}");
     }
 
     #[test]

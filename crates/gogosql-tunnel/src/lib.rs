@@ -9,7 +9,7 @@
 mod socks;
 mod ssh_config;
 
-use gogosql_abstractions::connection_options::{ProxyOptions, SshAuth, SshOptions};
+use gogosql_abstractions::connection_options::{ProxyOptions, SshAuth, SshCredentials, SshOptions};
 use russh::client;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use std::path::PathBuf;
@@ -443,10 +443,27 @@ fn ssh_config(keep_alive: u64) -> Arc<client::Config> {
     })
 }
 
+/// Which host of the chain a hop is: the jump hosts authenticate with their own credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HopRole {
+    Jump,
+    Target,
+}
+
+/// The credentials a hop authenticates with: the target's for the target, the jump hosts' own
+/// for a jump host. The target's password or key is never offered to another host.
+fn credentials_for(options: &SshOptions, role: HopRole) -> &SshCredentials {
+    match role {
+        HopRole::Target => &options.credentials,
+        HopRole::Jump => &options.jump_credentials,
+    }
+}
+
 async fn handshake<S: Stream + 'static>(
     stream: S,
     hop: &Hop,
     options: &SshOptions,
+    role: HopRole,
 ) -> Result<client::Handle<HostKeyCheck>, String> {
     let refusal = Arc::new(Mutex::new(None));
     let handler = HostKeyCheck {
@@ -465,21 +482,80 @@ async fn handshake<S: Stream + 'static>(
                     .and_then(|r| r.clone())
                     .unwrap_or_else(|| format!("SSH to {}:{} failed: {e}", hop.host, hop.port))
             })?;
-    authenticate(&mut handle, hop, options).await?;
+    authenticate(&mut handle, hop, credentials_for(options, role), role).await?;
     Ok(handle)
+}
+
+/// The key files tried for a hop: the one given, then the host's `IdentityFile`s, else the
+/// usual files of `~/.ssh`.
+fn key_candidates(key_file: &str, hop: &Hop) -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !key_file.is_empty() {
+        candidates.push(expand(key_file));
+    }
+    candidates.extend(hop.identity_files.iter().cloned());
+    if candidates.is_empty()
+        && let Some(h) = home()
+    {
+        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            candidates.push(h.join(".ssh").join(name));
+        }
+    }
+    candidates
+}
+
+/// Offers each key file of `candidates` that exists; `Ok(true)` once one is accepted, else the
+/// reason the last one failed.
+async fn try_key_files(
+    handle: &mut client::Handle<HostKeyCheck>,
+    user: &str,
+    candidates: &[PathBuf],
+    passphrase: &str,
+) -> Result<Result<(), String>, String> {
+    let hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    let mut last = String::from("no key file");
+    for path in candidates.iter().filter(|p| p.exists()) {
+        let passphrase = (!passphrase.is_empty()).then_some(passphrase);
+        let key = match russh::keys::load_secret_key(path, passphrase) {
+            Ok(k) => k,
+            Err(e) => {
+                last = format!("{}: {e}", path.display());
+                continue;
+            }
+        };
+        let ok = handle
+            .authenticate_publickey(
+                user.to_string(),
+                PrivateKeyWithHashAlg::new(Arc::new(key), hash),
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .success();
+        if ok {
+            return Ok(Ok(()));
+        }
+        last = format!("{} was refused", path.display());
+    }
+    Ok(Err(last))
 }
 
 async fn authenticate(
     handle: &mut client::Handle<HostKeyCheck>,
     hop: &Hop,
-    options: &SshOptions,
+    credentials: &SshCredentials,
+    role: HopRole,
 ) -> Result<(), String> {
     let user = hop.user.clone();
     let failed = |what: &str| format!("SSH authentication of {user}@{} failed ({what}).", hop.host);
-    match options.auth {
+    match credentials.auth {
         SshAuth::Password => {
             let ok = handle
-                .authenticate_password(user.clone(), options.password.clone())
+                .authenticate_password(user.clone(), credentials.password.clone())
                 .await
                 .map_err(|e| e.to_string())?
                 .success();
@@ -491,7 +567,10 @@ async fn authenticate(
                 .authenticate_keyboard_interactive_start(user.clone(), None::<String>)
                 .await
             {
-                let answers = prompts.iter().map(|_| options.password.clone()).collect();
+                let answers = prompts
+                    .iter()
+                    .map(|_| credentials.password.clone())
+                    .collect();
                 if let Ok(client::KeyboardInteractiveAuthResponse::Success) = handle
                     .authenticate_keyboard_interactive_respond(answers)
                     .await
@@ -502,57 +581,32 @@ async fn authenticate(
             Err(failed("password"))
         }
         SshAuth::Key => {
-            let mut candidates: Vec<PathBuf> = Vec::new();
-            if !options.key_file.is_empty() {
-                candidates.push(expand(&options.key_file));
-            }
-            candidates.extend(hop.identity_files.iter().cloned());
-            if candidates.is_empty()
-                && let Some(h) = home()
-            {
-                for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-                    candidates.push(h.join(".ssh").join(name));
-                }
-            }
-            let hash = handle
-                .best_supported_rsa_hash()
-                .await
-                .ok()
-                .flatten()
-                .flatten();
-            let mut last = String::from("no key file");
-            for path in candidates.iter().filter(|p| p.exists()) {
-                let passphrase =
-                    (!options.key_passphrase.is_empty()).then_some(options.key_passphrase.as_str());
-                let key = match russh::keys::load_secret_key(path, passphrase) {
-                    Ok(k) => k,
-                    Err(e) => {
-                        last = format!("{}: {e}", path.display());
-                        continue;
-                    }
-                };
-                let ok = handle
-                    .authenticate_publickey(
-                        user.clone(),
-                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .success();
-                if ok {
-                    return Ok(());
-                }
-                last = format!("{} was refused", path.display());
-            }
-            Err(failed(&last))
+            let candidates = key_candidates(&credentials.key_file, hop);
+            try_key_files(handle, &user, &candidates, &credentials.key_passphrase)
+                .await?
+                .map_err(|last| failed(&last))
         }
-        SshAuth::Agent => agent_auth(handle, &user)
-            .await
-            .and_then(|ok| {
-                ok.then_some(())
-                    .ok_or_else(|| "no identity was accepted".into())
-            })
-            .map_err(|e| failed(&e)),
+        SshAuth::Agent => {
+            let agent = agent_auth(handle, &user).await;
+            if matches!(agent, Ok(true)) {
+                return Ok(());
+            }
+            // A jump host left to the defaults also tries its own `IdentityFile`s (and the
+            // usual key files), as OpenSSH does for each host of a ProxyJump chain.
+            if role == HopRole::Jump
+                && try_key_files(handle, &user, &key_candidates("", hop), "")
+                    .await?
+                    .is_ok()
+            {
+                return Ok(());
+            }
+            agent
+                .and_then(|ok| {
+                    ok.then_some(())
+                        .ok_or_else(|| "no identity was accepted".into())
+                })
+                .map_err(|e| failed(&e))
+        }
     }
 }
 
@@ -638,10 +692,10 @@ async fn open_ssh(options: &SshOptions, proxy: Option<&ProxyOptions>) -> Result<
         let (user, host, port) = parse_jump(text);
         // As OpenSSH: the jump's own configured user, else the local user (never the target's).
         let (jump_hop, _) = resolve(&host, port, &user, options.use_config);
-        let session = through(jumps.last(), proxy, &jump_hop, options).await?;
+        let session = through(jumps.last(), proxy, &jump_hop, options, HopRole::Jump).await?;
         jumps.push(Arc::new(session));
     }
-    let main = through(jumps.last(), proxy, &hop, options).await?;
+    let main = through(jumps.last(), proxy, &hop, options, HopRole::Target).await?;
     Ok(Sessions {
         main: Arc::new(main),
         jumps,
@@ -655,15 +709,16 @@ async fn through(
     proxy: Option<&ProxyOptions>,
     hop: &Hop,
     options: &SshOptions,
+    role: HopRole,
 ) -> Result<client::Handle<HostKeyCheck>, String> {
     match previous {
-        None => handshake(dial(proxy, &hop.host, hop.port).await?, hop, options).await,
+        None => handshake(dial(proxy, &hop.host, hop.port).await?, hop, options, role).await,
         Some(previous) => {
             let channel = previous
                 .channel_open_direct_tcpip(hop.host.clone(), u32::from(hop.port), "127.0.0.1", 0)
                 .await
                 .map_err(|e| format!("The jump host could not reach {}: {e}", hop.host))?;
-            handshake(channel.into_stream(), hop, options).await
+            handshake(channel.into_stream(), hop, options, role).await
         }
     }
 }
@@ -689,6 +744,34 @@ mod tests {
             ("".into(), "fe80::1".into(), None)
         );
         assert_eq!(super::parse_jump("::1"), ("".into(), "::1".into(), None));
+    }
+
+    #[test]
+    fn jump_hosts_never_get_the_targets_credentials() {
+        use gogosql_abstractions::connection_options::{SshAuth, SshCredentials, SshOptions};
+        let options = SshOptions {
+            host: "db-gw".into(),
+            port: None,
+            user: "me".into(),
+            credentials: SshCredentials {
+                auth: SshAuth::Password,
+                password: "target".into(),
+                ..Default::default()
+            },
+            jump_host: "jump.example".into(),
+            jump_credentials: SshCredentials {
+                auth: SshAuth::Agent,
+                ..Default::default()
+            },
+            keep_alive_seconds: 30,
+            accept_new_host_keys: true,
+            use_config: false,
+        };
+        let jump = super::credentials_for(&options, super::HopRole::Jump);
+        assert_eq!(jump.auth, SshAuth::Agent);
+        assert!(jump.password.is_empty());
+        let target = super::credentials_for(&options, super::HopRole::Target);
+        assert_eq!(target.password, "target");
     }
 
     #[test]

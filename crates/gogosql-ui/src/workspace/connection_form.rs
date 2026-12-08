@@ -115,6 +115,23 @@ fn combo<T: Copy + PartialEq>(
     chosen
 }
 
+/// The jump hosts' authentication method as stored: the agent (and the host's key files) when
+/// none is set, as the tunnel reads it.
+fn jump_auth_of(v: &Values) -> SshAuth {
+    match get(v, o::SSH_JUMP_AUTH) {
+        "" => SshAuth::Agent,
+        other => SshAuth::parse(other),
+    }
+}
+
+/// The label of a jump-host method: for a jump host, "agent" also tries its key files.
+fn jump_auth_key(auth: SshAuth) -> &'static str {
+    match auth {
+        SshAuth::Agent => "Ssh_JumpAuthAgent",
+        other => other.key(),
+    }
+}
+
 /// The tabs of the connection editor besides the engine's own fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
@@ -336,6 +353,49 @@ pub fn tab(
                     false,
                     "user@jump:22",
                 );
+                // A jump host has credentials of its own: the target's are never sent to it.
+                if !get(v, o::SSH_JUMP_HOST).trim().is_empty() {
+                    let jump_auth = jump_auth_of(v);
+                    if let Some(a) = combo(
+                        ui,
+                        "cf_ssh_jump_auth",
+                        t("ConnectionForm_JumpAuth"),
+                        &SshAuth::ALL,
+                        jump_auth,
+                        jump_auth_key,
+                    ) {
+                        v.insert(o::SSH_JUMP_AUTH.into(), a.as_str().into());
+                    }
+                    match jump_auth_of(v) {
+                        SshAuth::Password => text(
+                            ui,
+                            v,
+                            o::SSH_JUMP_PASSWORD,
+                            t("ConnectionForm_JumpPassword"),
+                            true,
+                            "",
+                        ),
+                        SshAuth::Key => {
+                            text(
+                                ui,
+                                v,
+                                o::SSH_JUMP_KEY_FILE,
+                                t("ConnectionForm_JumpKeyFile"),
+                                false,
+                                "~/.ssh/id_ed25519",
+                            );
+                            text(
+                                ui,
+                                v,
+                                o::SSH_JUMP_KEY_PASSPHRASE,
+                                t("ConnectionForm_JumpKeyPassphrase"),
+                                true,
+                                "",
+                            );
+                        }
+                        SshAuth::Agent => {}
+                    }
+                }
                 text(
                     ui,
                     v,

@@ -46,6 +46,9 @@ mod demo;
 /// Work sessions and the rest of the workbench's shell side.
 pub(crate) mod work;
 
+/// Saving, forgetting and reloading connections, off the interface thread.
+mod saved_connections;
+
 pub struct GoGoSqlApp {
     state: AppState,
     dock: DockState<Tab>,
@@ -74,6 +77,8 @@ pub struct GoGoSqlApp {
     quit: QuitState,
     placement: Option<WindowPlacement>,
     work: work::WorkState,
+    /// Changes to the saved connections, run in the background one batch at a time.
+    saved_connections: saved_connections::SavedConnections,
     /// The explorer layout the Connections panel was last matched to (`None`: not yet), and
     /// where that panel was when a layout listing connections hid it.
     connections_panel: (
@@ -132,6 +137,7 @@ impl GoGoSqlApp {
             quit: QuitState::Running,
             placement,
             work: work::WorkState::default(),
+            saved_connections: saved_connections::SavedConnections::default(),
             connections_panel: (None, None),
             #[cfg(feature = "demo")]
             demo: demo::Demo::from_env(),
@@ -270,13 +276,14 @@ impl GoGoSqlApp {
     }
 
     /// Writes the dock layout for the next run (at exit; a layout is a preference, so a
-    /// failure is only logged).
+    /// failure is only logged). The write is atomic, so a kill during exit never leaves a
+    /// truncated file behind.
     fn save_layout(&self) {
         let Some(json) = docking::layout_to_json(&self.dock) else {
             return;
         };
         let path = self.state.paths.user_data_dir().join(docking::LAYOUT_FILE);
-        if let Err(error) = std::fs::write(&path, json) {
+        if let Err(error) = gogosql_persistence::write_atomic(&path, json.as_bytes()) {
             tracing::warn!(target: "gogosql_ui", "The layout could not be saved to {}: {error}", path.display());
         }
     }
@@ -421,8 +428,9 @@ impl GoGoSqlApp {
         if let Some(existing) = self
             .state
             .sessions()
-            .into_iter()
-            .find(|s| s.descriptor().id == descriptor.id)
+            .iter()
+            .find(|&s| s.descriptor().id == descriptor.id)
+            .cloned()
         {
             // Already open: show it rather than opening a second session.
             self.state.explorer_session = Some(existing.id());
@@ -477,7 +485,7 @@ impl GoGoSqlApp {
         };
         self.session_gone(session_id);
         // Hidden from every view at once; the manager drops it when the close finishes.
-        self.state.closing_sessions.insert(session_id);
+        self.state.mark_closing(session_id);
         let manager = self.state.connections.clone();
         let task = BackgroundTaskDescriptor::new("Connection_Closing")
             .category(BackgroundTaskCategory::Connection)
@@ -509,6 +517,7 @@ impl GoGoSqlApp {
 
     fn poll_background(&mut self) {
         self.poll_file_jobs();
+        self.saved_connections.poll(&mut self.state);
         self.poll_quit();
         let mut connected = Vec::new();
         let mut failed = Vec::new();
@@ -550,14 +559,17 @@ impl GoGoSqlApp {
         for id in unwanted {
             self.disconnect(id);
         }
-        let closing = &mut self.state.closing_sessions;
+        let mut closed = Vec::new();
         self.disconnecting.retain(|(id, p)| {
             let running = p.poll().is_none();
             if !running {
-                closing.remove(id);
+                closed.push(*id);
             }
             running
         });
+        for id in closed {
+            self.state.closed(id);
+        }
 
         let mut finished = Vec::new();
         self.scripting.retain(|job| match job.pending.poll() {
@@ -612,7 +624,7 @@ impl GoGoSqlApp {
         let mut current = std::mem::take(&mut self.session_scratch);
         current.clear();
         let mut reconnected = Vec::new();
-        for session in self.state.sessions() {
+        for session in self.state.sessions().iter() {
             if session.is_open() {
                 current.insert(session.id());
             }
@@ -670,6 +682,7 @@ impl GoGoSqlApp {
                 );
                 self.dialogs.push(dialog);
             }
+            AppCommand::StopPluginRun(job) => crate::workspace::plugins::stop_run(job),
             AppCommand::SaveExportAsTask(export) => {
                 crate::admin::scheduler::add_saved_export(&self.state, *export);
             }
@@ -725,12 +738,12 @@ impl GoGoSqlApp {
                     self.overlays.push(Box::new(confirmation), now);
                 }
             }
-            AppCommand::DeleteConnectionConfirmed(id) => {
-                if let Err(error) = self.state.stores.delete_connection(id) {
-                    self.state.report(&error, "Connection_ForgetFailed");
-                }
-                self.dispatch(AppCommand::ReloadSavedConnections);
-            }
+            AppCommand::DeleteConnectionConfirmed(id) => self
+                .saved_connections
+                .push(&self.state, saved_connections::Change::Delete(id)),
+            AppCommand::SaveConnection(descriptor) => self
+                .saved_connections
+                .push(&self.state, saved_connections::Change::Save(descriptor)),
             AppCommand::Connect(descriptor) => self.connect(descriptor),
             AppCommand::Connected {
                 session,
@@ -742,12 +755,9 @@ impl GoGoSqlApp {
                     self.disconnect(id);
                 }
             }
-            AppCommand::ReloadSavedConnections => match self.state.stores.load_connections() {
-                Ok(saved) => self.state.saved_connections = Arc::new(saved),
-                Err(error) => {
-                    self.state.report(&error, "Connection_SavedLoadFailed");
-                }
-            },
+            AppCommand::ReloadSavedConnections => self
+                .saved_connections
+                .push(&self.state, saved_connections::Change::Reload),
             AppCommand::RefreshExplorer => {
                 if let Some(id) = self.state.explorer_session.or(self.state.active_session) {
                     self.tools.explorer.invalidate(&self.state, id);
@@ -833,8 +843,9 @@ impl GoGoSqlApp {
                 let session = connection_id.and_then(|id| {
                     self.state
                         .sessions()
-                        .into_iter()
-                        .find(|s| s.descriptor().id == id)
+                        .iter()
+                        .find(|&s| s.descriptor().id == id)
+                        .cloned()
                 });
                 self.new_query(EditorRequest {
                     session,
@@ -1042,8 +1053,9 @@ impl GoGoSqlApp {
         let sessions: Vec<Arc<Session>> = self
             .state
             .sessions()
-            .into_iter()
-            .filter(|s| s.has_pending_transaction())
+            .iter()
+            .filter(|&s| s.has_pending_transaction())
+            .cloned()
             .collect();
         let key = if commit {
             "Quit_Committing"
@@ -1126,7 +1138,8 @@ fn into_tabs(mut dock: DockState<Tab>) -> Vec<Tab> {
     out
 }
 
-/// Opens a folder in the platform's file manager.
+/// Opens a folder in the platform's file manager. The launcher is waited for on a thread of
+/// its own, so it is reaped (no zombie per click) without the interface waiting on it.
 fn open_folder(path: &std::path::Path) {
     let program = if cfg!(windows) {
         "explorer"
@@ -1135,8 +1148,13 @@ fn open_folder(path: &std::path::Path) {
     } else {
         "xdg-open"
     };
-    if let Err(error) = std::process::Command::new(program).arg(path).spawn() {
-        tracing::warn!(target: "gogosql_ui", "Could not open {}: {error}", path.display());
+    match std::process::Command::new(program).arg(path).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(error) => {
+            tracing::warn!(target: "gogosql_ui", "Could not open {}: {error}", path.display());
+        }
     }
 }
 

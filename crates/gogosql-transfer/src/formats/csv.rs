@@ -1,6 +1,6 @@
 //! Delimited text, the format every other tool can read.
 
-use crate::encoding::{ENCODING_CHOICES, Encoding, decode};
+use crate::encoding::{ENCODING_CHOICES, Encoding, TextAt, decode};
 use crate::format::*;
 use crate::text::format_value;
 use gogosql_abstractions::{
@@ -93,9 +93,7 @@ impl CsvSource {
     fn new(input: Input, options: &FormatOptions) -> GgsResult<Self> {
         let delimiter = option_character(options, DELIMITER_SETTING, ',');
         if !delimiter.is_ascii() {
-            return Err(invalid_operation(format!(
-                "The delimiter '{delimiter}' is not an ASCII character; reading needs a one-byte delimiter."
-            )));
+            return Err(TransferError::DelimiterNotAscii(delimiter).into());
         }
         Ok(Self {
             reader: None,
@@ -140,7 +138,7 @@ impl CsvSource {
                 let Some(raw) = record.get(i) else {
                     return Ok(Value::Null);
                 };
-                let raw = decode(raw, line)?;
+                let raw = decode(raw, TextAt::Line(line))?;
                 Ok(if !self.null_text.is_empty() {
                     if raw == self.null_text {
                         Value::Null
@@ -174,7 +172,7 @@ impl DataSource for CsvSource {
             DataSchema {
                 columns: first
                     .iter()
-                    .map(|name| decode(name, 1).map(|n| text_column(n.to_owned())))
+                    .map(|name| decode(name, TextAt::Line(1)).map(|n| text_column(n.to_owned())))
                     .collect::<GgsResult<_>>()?,
             }
         } else {

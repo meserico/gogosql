@@ -42,7 +42,13 @@ confirm; transfers and comparisons run in the background with a live log.
   script of a table inserts into its schema-qualified name, also when several tables go into one
   script; a dot inside a table's own name stays part of it. A script with Structure and data on SQL
   Server switches `IDENTITY_INSERT` on and off around the rows of a table with an identity
-  column. Fixed-width widths are whole numbers kept between 1 and 65535 (a width that is not a
+  column. Its INSERTs leave out the columns the engine computes (computed and generated
+  columns, SQL Server `rowversion`); an identity generated `ALWAYS` keeps its values with
+  `OVERRIDING SYSTEM VALUE` on PostgreSQL and is left out (numbered anew) on Oracle, which has
+  no such clause. Tables, views and routines are ordered by what they use: each definition is
+  read once for the names it mentions, so a schema of thousands of views is ordered at once.
+  The rows of a SQL INSERT statement are separated by the same line ending as the rest of the
+  file, and a Markdown cell escapes backslashes before pipes. Fixed-width widths are whole numbers kept between 1 and 65535 (a width that is not a
   number, such as `1O`, is refused and named); columns past the declared widths are measured
   from the data (the rows wait in a temporary file, not in memory) and are bounded the same way,
   longer values being cut, and more widths than columns is refused. CSV and fixed-width text
@@ -53,8 +59,11 @@ confirm; transfers and comparisons run in the background with a live log.
   as the `0001-01-01` placeholder) is written as its ISO text. A table named `History`, a name
   Excel reserves, gets the sheet `History (2)`. LibreOffice Calc cells are typed the same way
   (numbers, dates, times, booleans; a number with more than 15 significant digits stays text).
-  Parquet keeps an integer or boolean column only when every value fits it exactly (1.5 or 2
-  turn the column to text rather than being rounded); a timestamp with a time zone is stored
+  Parquet keeps an integer or boolean column only when every value fits it exactly, decided on
+  the decimal digits and never through a floating-point number (1.5, 2 or
+  `3.0000000000000001` turn the column to text rather than being rounded, and
+  `9007199254740993` is written as itself); a value that cannot be written unchanged stops the
+  export with an error naming the column and the value; a timestamp with a time zone is stored
   as its instant in UTC and read back as a timestamp with an offset, so importing it into a
   `timestamptz` column gives the same instant whatever the session's time zone. A Parquet export
   can be cancelled while the file is being written.
@@ -84,7 +93,11 @@ confirm; transfers and comparisons run in the background with a live log.
     sheet, and the preview of a JSON or XML file collects column names from the rows it reads
     only. CSV and fixed-width text are read in the chosen Encoding; a line that is not valid
     UTF-8 stops the read with an error naming the line and suggesting the latin1 encoding,
-    instead of storing replacement characters.
+    instead of storing replacement characters. JSON, XML, LibreOffice Calc and Parquet text,
+    which is UTF-8 by definition, follows the same rule: bytes that are not UTF-8 stop the read
+    with the same coded error (`GGS-TRF-0003`), naming the byte or the row.
+  - The sheet of an Excel or Calc file is the one named in Sheet name, matched ignoring case
+    (`Data` finds `data`), else the first sheet; a Calc file is read once to choose it.
   - Destination: an existing table, or a new table shaped after the file, with column types
     proposed from the data and an editable CREATE TABLE (Regenerate rebuilds it). The types are
     proposed from up to 10,000 rows read in the background with the preview (20 of them are
@@ -104,7 +117,8 @@ confirm; transfers and comparisons run in the background with a live log.
     it; the file being imported is never accepted. An empty file is removed at the end only when
     the import created it. The file is written as rows are skipped; the result keeps the first
     1000 reasons and counts the rest. A failure to write the file never hides the import's own
-    error.
+    error. These refusals come before the new table is created and before the statements run
+    before the import.
   - During the import: disable constraint checks, indexes (rebuilt afterwards) or triggers, where
     the engine allows it. Checks that can fail at once (no upsert on the engine, replacing every
     row while skipping bad ones without savepoints) run before the new table is created and
@@ -113,9 +127,13 @@ confirm; transfers and comparisons run in the background with a live log.
     fails or is cancelled. Each value is converted for the type of its own target column, found
     by its exact name first (`ID` and `id` may be two columns).
   - Files are read as a stream: JSON, XML and Parquet hold one record or one row group at a time,
-    and the type sample is read once and reused by the import. A Parquet file whose row count
+    and Excel and LibreOffice Calc sheets are read row by row in the background (a first pass
+    finds the header and the width, a second hands the rows over), for the preview and the
+    import alike, so a million-row sheet never sits in memory; the type sample is read once and
+    reused by the import. A Parquet file whose row count
     does not match its columns is refused as damaged. A LibreOffice Calc sheet keeps long runs of
-    empty cells in place, and is refused past 50 million cells or 1 GB of repeated text.
+    empty cells in place, and is refused when its repeated rows and cells would expand to more than
+    50 million extra cells or 1 GB of repeated text.
   - A target that cannot be read because of a lost connection is reported as such, never taken
     for a table to create. A file dropped on a schema proposes a table named after the file,
     dots included (`sales.2024.csv` gives `sales.2024`).
@@ -146,11 +164,17 @@ Copies tables from one connection to another, of the same engine or a different 
     are read a batch at a time while the previous batch is written, so a large table is never
     held whole; a time with an offset copied to MySQL is stored as that instant in the session's
     time zone.
-  - Disable foreign-key checks returns them afterwards to what the session had (on SQLite,
-    MySQL and PostgreSQL); on SQL Server, re-enabling the constraints checks the copied rows, and
+  - Disable foreign-key checks switches them off before the target is emptied or dropped (so
+    Empty first and Drop and create work on a table other tables refer to, on SQLite, MySQL and
+    PostgreSQL; SQL Server's switch belongs to the table and follows its creation), and returns
+    them afterwards to what the session had, however the copy ends (on SQLite, MySQL and
+    PostgreSQL); on SQL Server, re-enabling the constraints checks the copied rows, and
     a failure is reported instead of leaving them disabled.
   - On SQL Server, rows copied into a table with an identity column keep their values
-    (`IDENTITY_INSERT` is switched on for the copy).
+    (`IDENTITY_INSERT` is switched on for the copy); on PostgreSQL they keep them in an identity
+    generated `ALWAYS` too (`OVERRIDING SYSTEM VALUE`). Computed and generated columns are not
+    copied (the target computes its own), nor is a SQL Server `rowversion` copied into SQL
+    Server; into another engine it is copied as binary data.
   - Type translation reads a type as its source engine means it: an Oracle `DATE` holds a time
     and becomes a timestamp, and a SQL Server `timestamp` (`rowversion`) is binary. It keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
     time, maps unsigned 64-bit integers to `NUMERIC(20, 0)` (DuckDB `UBIGINT` included) and DuckDB `HUGEINT` to `NUMERIC(38, 0)`, a MySQL `BIT(n)` wider than one bit
@@ -158,7 +182,8 @@ Copies tables from one connection to another, of the same engine or a different 
     `smallmoney` to exact decimals with four places (`NUMERIC(19, 4)`, `NUMERIC(10, 4)`), keeps the scale of a decimal within its precision, and writes long MySQL text as
     `TEXT` beyond 1024 characters.
 - **Notes:** a read-only target is refused with the same coded error as an import
-  (`GGS-RO-0002`). A production target needs an explicit acknowledgement. Dropped tables open the
+  (`GGS-RO-0002`). Every error of an import, export or copy carries a `GGS-TRF` code and is
+  shown in the interface language. A production target needs an explicit acknowledgement. Dropped tables open the
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
   the tables' own connection take no drop.

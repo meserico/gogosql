@@ -3,7 +3,7 @@
 //! engine without them, and carried into the design's definition.
 
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use gogosql_abstractions::{
     ColumnDefinition, ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch, TableDefinition,
     TableStorage,
@@ -86,4 +86,26 @@ fn an_engine_without_storage_options_says_why() {
         h.query_by_label_contains("no WITHOUT ROWID or STRICT tables")
             .is_some()
     );
+}
+
+/// PostgreSQL refuses MATCH PARTIAL, so its Match combo offers only Simple and Full.
+#[test]
+fn postgresql_match_offers_no_partial() {
+    let mut h = harness(TableDesign::new(Some(table()), None), "postgresql");
+    h.run_steps(3);
+    h.get_all_by_label("Match")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .expect("the Match combo")
+        .click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Simple").is_some());
+    assert!(h.query_by_label("Partial").is_none());
+    let mut h = harness(TableDesign::new(Some(table()), None), "sqlite");
+    h.run_steps(3);
+    h.get_all_by_label("Match")
+        .find(|n| n.accesskit_node().role() == egui::accesskit::Role::ComboBox)
+        .expect("the Match combo")
+        .click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Partial").is_some());
 }

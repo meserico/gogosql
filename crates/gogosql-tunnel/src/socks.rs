@@ -1,5 +1,5 @@
 //! A minimal SOCKS5 client (RFC 1928, user/password auth of RFC 1929): CONNECT by domain name,
-//! so the proxy resolves the host as the user's network would.
+//! so the proxy resolves the host as the user's network would; IP literals go as addresses.
 
 use gogosql_abstractions::connection_options::ProxyOptions;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -44,12 +44,7 @@ pub async fn connect(proxy: &ProxyOptions, host: &str, port: u16) -> Result<TcpS
         }
         _ => return Err(err("no acceptable authentication method")),
     }
-    if host.len() > 255 {
-        return Err(err("host name too long"));
-    }
-    let mut msg = vec![5, 1, 0, 3, host.len() as u8];
-    msg.extend_from_slice(host.as_bytes());
-    msg.extend_from_slice(&port.to_be_bytes());
+    let msg = connect_request(host, port).ok_or_else(|| err("host name too long"))?;
     s.write_all(&msg).await.map_err(|e| err(&e.to_string()))?;
     let mut head = [0u8; 4];
     s.read_exact(&mut head)
@@ -78,4 +73,48 @@ pub async fn connect(proxy: &ProxyOptions, host: &str, port: u16) -> Result<TcpS
         .await
         .map_err(|e| err(&e.to_string()))?;
     Ok(s)
+}
+
+/// The CONNECT request: an IPv4 or IPv6 literal as an address (ATYP 1 or 4), since strict proxies
+/// refuse literals sent as names; anything else as a domain name (ATYP 3). `None` when a name is
+/// longer than the protocol allows.
+fn connect_request(host: &str, port: u16) -> Option<Vec<u8>> {
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    let mut msg = vec![5, 1, 0];
+    match literal.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            msg.push(1);
+            msg.extend_from_slice(&ip.octets());
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            msg.push(4);
+            msg.extend_from_slice(&ip.octets());
+        }
+        Err(_) => {
+            let len = u8::try_from(host.len()).ok()?;
+            msg.extend_from_slice(&[3, len]);
+            msg.extend_from_slice(host.as_bytes());
+        }
+    }
+    msg.extend_from_slice(&port.to_be_bytes());
+    Some(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connect_request;
+
+    #[test]
+    fn ip_literals_are_sent_as_addresses() {
+        assert_eq!(
+            connect_request("10.0.0.5", 5432).unwrap(),
+            vec![5, 1, 0, 1, 10, 0, 0, 5, 0x15, 0x38]
+        );
+        let v6 = connect_request("[::1]", 1).unwrap();
+        assert_eq!(v6[3], 4);
+        assert_eq!(v6.len(), 4 + 16 + 2);
+        let name = connect_request("db", 1).unwrap();
+        assert_eq!(name, vec![5, 1, 0, 3, 2, b'd', b'b', 0, 1]);
+        assert!(connect_request(&"x".repeat(256), 1).is_none());
+    }
 }

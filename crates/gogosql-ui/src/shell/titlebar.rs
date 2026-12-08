@@ -571,5 +571,5 @@ fn active_or_first_session(state: &AppState) -> Option<std::sync::Arc<gogosql_da
         .active_session
         .and_then(|id| state.find_session(id))
         .or_else(|| state.explorer_session.and_then(|id| state.find_session(id)))
-        .or_else(|| state.sessions().into_iter().next())
+        .or_else(|| state.sessions().first().cloned())
 }

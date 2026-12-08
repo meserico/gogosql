@@ -39,28 +39,11 @@ pub fn safe_file_stem(name: &str, keep_dots: bool) -> String {
         })
         .collect();
     let mut stem = replaced.trim().trim_matches('.').trim().to_string();
-    if let Some(at) = reserved_device_name_end(&stem) {
+    if let Some(at) = gogosql_abstractions::file_names::reserved_device_name_end(&stem) {
         // After the device part, which is what Windows looks at.
         stem.insert(at, '_');
     }
     stem
-}
-
-/// Where the device part of `stem` ends when Windows reserves it for a device (`CON`, `NUL`,
-/// `COM1`…), `None` otherwise. The part before the first dot counts, case ignored: `con.orders` is
-/// refused as well.
-fn reserved_device_name_end(stem: &str) -> Option<usize> {
-    let base = stem.split('.').next().unwrap_or_default();
-    let upper = base.trim_end().to_ascii_uppercase();
-    let reserved = match upper.as_str() {
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" => true,
-        _ => {
-            upper.len() == 4
-                && matches!(&upper.as_bytes()[..3], b"COM" | b"LPT")
-                && matches!(upper.as_bytes()[3], b'1'..=b'9')
-        }
-    };
-    reserved.then_some(base.trim_end().len())
 }
 
 /// Expands `{table}`, `{connection}`, `{date}` (yyyy-mm-dd), `{time}` (hhmmss) and `{timestamp}`
@@ -182,7 +165,11 @@ pub fn run_saved_export(
         .format_id
         .as_deref()
         .and_then(|id| service.registry().find(id))
-        .ok_or_else(|| GgsError::other("The export's format is not available."))?;
+        .ok_or_else(|| {
+            GgsError::from(crate::errors::TransferError::SavedFormatMissing(
+                entry.format_id.clone().unwrap_or_default(),
+            ))
+        })?;
     let mut options = format.create_options();
     options.apply_map(&entry.format_settings);
     let max_rows = entry.max_rows as usize;

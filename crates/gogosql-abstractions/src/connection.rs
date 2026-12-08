@@ -95,37 +95,118 @@ pub fn is_secret_name(name: &str) -> bool {
     .any(|w| lower.contains(w))
 }
 
+/// One `key=value` pair of a connection string, borrowed from the text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionStringPair<'a> {
+    /// The key, trimmed.
+    pub key: &'a str,
+    /// The value: unbraced and with `}}` read as `}`.
+    pub value: std::borrow::Cow<'a, str>,
+    /// Byte range of the value as written (braces included, surrounding spaces excluded).
+    pub span: std::ops::Range<usize>,
+}
+
+/// Reads a `;`-separated `key=value` connection string with the ODBC rules: a value in braces
+/// may hold `;`, `}}` inside it stands for a literal `}` and a single `}` closes it; empty
+/// segments are skipped. The one reader of connection strings, used by the ODBC provider and
+/// by [`mask_connection_string`]. Fails with the byte offset of the segment that breaks the
+/// form.
+pub fn parse_connection_string(text: &str) -> Result<Vec<ConnectionStringPair<'_>>, usize> {
+    let bytes = text.as_bytes();
+    let mut pairs = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        let key = text[start..i].trim();
+        if i >= bytes.len() || bytes[i] == b';' {
+            if !key.is_empty() {
+                return Err(start);
+            }
+            i += 1;
+            continue;
+        }
+        if key.is_empty() {
+            return Err(start);
+        }
+        i += 1; // '='
+        while i < bytes.len() && bytes[i] == b' ' {
+            i += 1;
+        }
+        let value_start = i;
+        let value = if bytes.get(i) == Some(&b'{') {
+            i += 1;
+            let inner = i;
+            let mut escaped = false;
+            loop {
+                match bytes.get(i) {
+                    None => return Err(start),
+                    Some(b'}') if bytes.get(i + 1) == Some(&b'}') => {
+                        escaped = true;
+                        i += 2;
+                    }
+                    Some(b'}') => break,
+                    Some(_) => i += 1,
+                }
+            }
+            let raw = &text[inner..i];
+            i += 1; // closing '}'
+            let span = value_start..i;
+            while i < bytes.len() && bytes[i] == b' ' {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] != b';' {
+                return Err(start);
+            }
+            let value = if escaped {
+                std::borrow::Cow::Owned(raw.replace("}}", "}"))
+            } else {
+                std::borrow::Cow::Borrowed(raw)
+            };
+            (value, span)
+        } else {
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            let raw = text[value_start..i].trim_end();
+            (
+                std::borrow::Cow::Borrowed(raw),
+                value_start..value_start + raw.len(),
+            )
+        };
+        i += 1; // ';'
+        pairs.push(ConnectionStringPair {
+            key,
+            value: value.0,
+            span: value.1,
+        });
+    }
+    Ok(pairs)
+}
+
 /// A `key=value;` connection string with the value of every secret key (`PWD`, `Password`,
-/// `*Secret*`, `*Token*`…) replaced by [`MASKED`]. A value quoted in braces (`{a;b}`) is kept
-/// whole. Borrows the text when there is nothing to mask.
+/// `*Secret*`, `*Token*`…) replaced by [`MASKED`], read with [`parse_connection_string`]. A
+/// string that does not parse is masked whole when it names a secret anywhere. Borrows the
+/// text when there is nothing to mask.
 pub fn mask_connection_string(text: &str) -> std::borrow::Cow<'_, str> {
+    let Ok(pairs) = parse_connection_string(text) else {
+        return if is_secret_name(text) {
+            std::borrow::Cow::Borrowed(MASKED)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+    };
     let mut out = String::new();
     let mut copied = 0;
-    let mut rest = 0;
-    while rest < text.len() {
-        let segment = &text[rest..];
-        let Some(eq) = segment.find('=') else { break };
-        let key = segment[..eq].trim();
-        let value_start = rest + eq + 1;
-        let value = &text[value_start..];
-        let value_len = if value.trim_start().starts_with('{') {
-            value.find('}').map_or(value.len(), |close| {
-                close
-                    + 1
-                    + value[close + 1..]
-                        .find(';')
-                        .unwrap_or(value.len() - close - 1)
-            })
-        } else {
-            value.find(';').unwrap_or(value.len())
-        };
-        let value_end = value_start + value_len;
-        if is_secret_name(key) && !text[value_start..value_end].trim().is_empty() {
-            out.push_str(&text[copied..value_start]);
-            out.push_str(MASKED);
-            copied = value_end;
-        }
-        rest = (value_end + 1).min(text.len());
+    for pair in pairs
+        .iter()
+        .filter(|p| is_secret_name(p.key) && !p.value.trim().is_empty())
+    {
+        out.push_str(&text[copied..pair.span.start]);
+        out.push_str(MASKED);
+        copied = pair.span.end;
     }
     if copied == 0 {
         return std::borrow::Cow::Borrowed(text);
@@ -352,7 +433,7 @@ mod debug_tests {
         parameters.insert("Host".to_string(), "db".to_string());
         parameters.insert(
             "ConnectionString".to_string(),
-            "DSN=dev;UID=sa;PWD={s3;cr}t};Token=abc;Server=db2".to_string(),
+            "DSN=dev;UID=sa;PWD={s3;cr}}t};Token=abc;Server=db2".to_string(),
         );
         let d = ConnectionDescriptor {
             id: uuid::Uuid::nil(),
@@ -388,6 +469,31 @@ mod debug_tests {
             mask_connection_string("DSN=x;UID=u"),
             std::borrow::Cow::Borrowed(_)
         ));
-        assert_eq!(mask_connection_string("PWD=;x"), "PWD=;x");
+        assert_eq!(mask_connection_string("PWD=;x=1"), "PWD=;x=1");
+    }
+
+    #[test]
+    fn a_braced_password_with_doubled_braces_is_masked_whole() {
+        // The password is `ab};cd`: `}}` is a literal `}`, so `;cd` is still inside it.
+        assert_eq!(
+            mask_connection_string("PWD={ab}};cd};UID=u"),
+            "PWD=***;UID=u"
+        );
+        assert_eq!(
+            mask_connection_string("UID=u; Pwd = {x}}} ;DSN=d"),
+            "UID=u; Pwd = *** ;DSN=d"
+        );
+        // A string that breaks the form is masked whole when it names a secret.
+        assert_eq!(mask_connection_string("PWD={open;UID=u"), MASKED);
+    }
+
+    #[test]
+    fn connection_strings_parse_with_odbc_brace_rules() {
+        let pairs = parse_connection_string("Driver={a}}b};;Uid= u ;Pwd={;}").unwrap();
+        let read: Vec<(&str, &str)> = pairs.iter().map(|p| (p.key, &*p.value)).collect();
+        assert_eq!(read, [("Driver", "a}b"), ("Uid", "u"), ("Pwd", ";")]);
+        for malformed in ["Driver={unterminated", "JustAWord", "=value", "Driver={x}y"] {
+            assert!(parse_connection_string(malformed).is_err(), "{malformed}");
+        }
     }
 }

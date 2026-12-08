@@ -22,6 +22,9 @@ columns.
   - "First N rows only" warns when the result was cut at the row limit.
   - PostgreSQL `money` is shown with the number of decimals of the session's `lc_monetary`
     (none for yen, three for the Bahraini dinar), asked for each result that holds money.
+  - Intervals are shown as `d.hh:mm:ss` when that text reads back as the same value; otherwise
+    in words (`1 year 2 months 3 days 04:05:06`, `25:00:00`), so 25 hours are never shown, and
+    written back, as 1 day and 1 hour.
 
 ## Load more rows
 

@@ -24,9 +24,10 @@ impl SqlInsertDataFormat {
     fn dialect(context: &TransferContext) -> GgsResult<Arc<dyn Dialect>> {
         // Without a dialect the script would have to guess how the target engine quotes things, so
         // the transfer refuses rather than emitting a script that only works by luck.
-        context.dialect.clone().ok_or_else(|| {
-            invalid_operation("A SQL script can only be generated for a known engine.")
-        })
+        context
+            .dialect
+            .clone()
+            .ok_or_else(|| TransferError::ScriptNeedsEngine.into())
     }
 }
 
@@ -68,7 +69,7 @@ impl DataFormat for SqlInsertDataFormat {
         _options: &FormatOptions,
         _context: &TransferContext,
     ) -> GgsResult<Box<dyn DataSource>> {
-        Err(not_supported("A SQL script is written, never read back."))
+        Err(TransferError::WriteOnlyFormat("Format_SqlInsert").into())
     }
     fn create_sink(
         &self,
@@ -137,6 +138,9 @@ pub(crate) struct SqlInsertSink {
     columns: usize,
     prefix: String,
     terminator: &'static str,
+    /// The clause written between the column list and `VALUES` for the next table (PostgreSQL's
+    /// `OVERRIDING SYSTEM VALUE` for an "always" identity).
+    overriding: Option<&'static str>,
 }
 
 impl SqlInsertSink {
@@ -180,6 +184,7 @@ impl SqlInsertSink {
             columns: 0,
             prefix: String::new(),
             terminator,
+            overriding: None,
         }
     }
 
@@ -194,11 +199,16 @@ impl SqlInsertSink {
         let text = format!(
             "{}{NEW_LINE}    {}{}{NEW_LINE}{NEW_LINE}",
             self.prefix,
-            self.pending.join(",\n    "),
+            self.pending.join(&format!(",{NEW_LINE}    ")),
             self.terminator
         );
         self.pending.clear();
         self.put(&text)
+    }
+
+    /// Sets the clause the next table's INSERTs carry between their column list and `VALUES`.
+    pub(crate) fn set_overriding(&mut self, clause: Option<&'static str>) {
+        self.overriding = clause;
     }
 
     /// Writes one statement of the caller's between the blocks of rows, terminated as they are.
@@ -236,7 +246,13 @@ impl SqlInsertSink {
         } else {
             self.dialect.quote_identifier(table_name.trim())
         };
-        self.prefix = format!("INSERT INTO {target} ({}) VALUES", columns.join(", "));
+        self.prefix = match self.overriding {
+            Some(clause) => format!(
+                "INSERT INTO {target} ({}) {clause} VALUES",
+                columns.join(", ")
+            ),
+            None => format!("INSERT INTO {target} ({}) VALUES", columns.join(", ")),
+        };
         if self.several_tables {
             // Each table's statements open with its name, so the script reads as the list of
             // tables it fills.

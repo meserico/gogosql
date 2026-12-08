@@ -80,7 +80,7 @@ struct Running {
     /// When a failed bind is tried again.
     retry_at: Option<std::time::Instant>,
     /// What the server was last handed: the settings, and the session list's revision.
-    pushed: Option<(McpSettings, u64, usize)>,
+    pushed: Option<(McpSettings, u64, u64)>,
 }
 
 impl Running {
@@ -252,14 +252,14 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) {
         ctx.request_repaint_after(at.saturating_duration_since(now));
     }
     // Settings and sessions are handed over only when they change, not every frame.
-    let fingerprint = (state.connections.revision(), state.closing_sessions.len());
+    let fingerprint = state.sessions_key();
     let changed = running
         .pushed
         .as_ref()
         .is_none_or(|(s, rev, closing)| s != settings || (*rev, *closing) != fingerprint);
     if changed {
         *running.shared.settings.lock() = settings.clone();
-        *running.shared.sessions.lock() = state.sessions();
+        *running.shared.sessions.lock() = state.sessions().to_vec();
         running.pushed = Some((settings.clone(), fingerprint.0, fingerprint.1));
     }
     let shared = running.shared.clone();

@@ -25,9 +25,10 @@ pub struct HistoryTool {
     typed_at: Option<std::time::Instant>,
     selected: Option<uuid::Uuid>,
     /// Per item: its first line and its meta line, built when the list is read (or privacy
-    /// mode flips), never per frame.
+    /// mode or the language changes), never per frame.
     lines: Vec<(String, String)>,
-    lines_private: Option<bool>,
+    /// The privacy mode and the localization version `lines` were built for.
+    lines_for: Option<(bool, u64)>,
     /// The search running on a background task, and the key it answers.
     searching: Option<(crate::tasks::Pending<Vec<HistoryItem>>, LoadKey)>,
 }
@@ -79,17 +80,20 @@ impl HistoryTool {
             // A failure was reported by the task service; the list is left as it was.
             if let Ok(items) = result {
                 self.items = items;
-                self.lines_private = None;
+                self.lines_for = None;
             }
             self.loaded_for = key;
         } else if self.searching.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));
         }
-        let private = crate::workspace::privacy(state);
-        if self.lines_private != Some(private) {
+        let lines_for = (
+            crate::workspace::privacy(state),
+            gogosql_localization::version(),
+        );
+        if self.lines_for != Some(lines_for) {
             self.lines = self.items.iter().map(|i| row_text(state, i)).collect();
-            self.lines_private = Some(private);
+            self.lines_for = Some(lines_for);
         }
         widgets::toolbar(ui, |ui| {
             if widgets::search_field(

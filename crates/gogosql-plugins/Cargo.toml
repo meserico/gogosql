@@ -5,9 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gogosql-abstractions.workspace = true
 gogosql-persistence.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 # A pure-Rust WebAssembly interpreter: no JIT, small build, fuel metering for time limits.
 # Portable (loop) dispatch: tail-call dispatch can overflow the stack in builds without it.
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "portable-dispatch"] }

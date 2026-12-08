@@ -103,3 +103,12 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Providers: MySQL, Oracle, SQLite, ODBC catalogue and DDL (cycle 10)](2026-12-08-c10-providers-mysql-oracle-sqlite-odbc-catalogue.md) | 1 | 2 | 2 | Fixed |
 | [Data: session, MCP execution and persistence (cycle 10)](2026-12-08-c10-data-session-persistence.md) | 2 | 4 | 4 | Fixed |
 | [Data: administration, jobs, debugger, cancellation (cycle 10)](2026-12-08-c10-data-admin-debugger-cancel.md) | 0 | 5 | 5 | Fixed |
+
+## Cycle 11 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Transfer, SSH tunnel and plugins (cycle 11)](2026-12-08-c11-transfer-tunnel-plugins.md) | 0 | 10 | 7 | Fixed |
+| [DDL: foreign-key MATCH and SQLite stored options (cycle 11)](2026-12-08-c11-ddl-foreign-key-options.md) | 0 | 1 | 2 | Fixed |
+| [Core, abstractions and localization, full read (cycle 11)](2026-12-08-c11-core-abstractions-localization.md) | 0 | 2 | 8 | Fixed |
+| [Interface: app, shell, tools and Oracle jobs (cycle 11)](2026-12-08-c11-ui-app-shell-tools.md) | 0 | 2 | 4 | Fixed |

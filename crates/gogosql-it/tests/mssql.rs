@@ -737,6 +737,7 @@ fn job_agent_lifecycle() {
             database: "it",
             body: "INSERT INTO dbo.job_log VALUES (1)",
             count_sql: "SELECT COUNT(*) FROM dbo.job_log",
+            running_sql: None,
         },
         &mut failures,
     );

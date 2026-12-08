@@ -87,19 +87,42 @@ impl Encoding {
     }
 }
 
-/// The text of one field or line read through [`Encoding::reader`], checked to be UTF-8.
-/// `line` is the 1-based line of the file, named in the error together with the advice to choose
-/// the Latin-1 encoding, which reads any byte.
-pub fn decode(bytes: &[u8], line: u64) -> GgsResult<&str> {
+/// Where in a file a piece of text was read, named by a decoding error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAt {
+    /// The 1-based line of a text format, which has an encoding setting to change.
+    Line(u64),
+    /// The byte offset of a value in a document format that is UTF-8 by definition.
+    Byte(u64),
+    /// The 1-based row of a binary format (Parquet) whose text is UTF-8 by definition.
+    Row(u64),
+}
+
+/// The one rule every importer decodes text with: `bytes` must be UTF-8, or the read fails with
+/// GGS-TRF-0003 naming where the bad bytes are. Nothing is ever replaced with U+FFFD: an import
+/// that "succeeds" with every accented letter lost is worse than one that stops. A text format's
+/// error adds the advice to choose the Latin-1 encoding, which reads any byte.
+pub fn decode(bytes: &[u8], at: TextAt) -> GgsResult<&str> {
     std::str::from_utf8(bytes).map_err(|e| {
-        GgsError::detailed(
-            ErrorDetail::new("Error_FileNotUtf8")
-                .code("GGS-TRF-0003")
-                .arg(line)
-                .remediation("Remediation_ChooseLatin1")
-                .technical(format!("Line {line} is not valid UTF-8: {e}")),
-        )
+        let (key, place, number) = match at {
+            TextAt::Line(n) => ("Error_FileNotUtf8", "Line", n),
+            TextAt::Byte(n) => ("Error_FileNotUtf8AtByte", "Byte", n),
+            TextAt::Row(n) => ("Error_FileNotUtf8AtRow", "Row", n),
+        };
+        let mut detail = ErrorDetail::new(key)
+            .code("GGS-TRF-0003")
+            .arg(number)
+            .technical(format!("{place} {number} is not valid UTF-8: {e}"));
+        if matches!(at, TextAt::Line(_)) {
+            detail = detail.remediation("Remediation_ChooseLatin1");
+        }
+        GgsError::detailed(detail)
     })
+}
+
+/// [`decode`] into an owned string.
+pub fn decode_owned(bytes: &[u8], at: TextAt) -> GgsResult<String> {
+    decode(bytes, at).map(str::to_owned)
 }
 
 /// Turns Latin-1 bytes into UTF-8 as they are read, so a parser only ever sees UTF-8.
@@ -182,7 +205,7 @@ mod tests {
             .read_to_string(&mut text)
             .unwrap();
         assert_eq!(text, "citt\u{e0};\u{80}\n");
-        let error = decode(&bytes, 3).unwrap_err();
+        let error = decode(&bytes, TextAt::Line(3)).unwrap_err();
         assert!(
             matches!(&error, GgsError::Detailed(d) if d.code.as_deref() == Some("GGS-TRF-0003")
                 && d.message_arguments == ["3"]),

@@ -58,7 +58,8 @@ Keeps database objects and lines of `.sql` scripts for quick return.
   object explorer's context menu of any object; View > Bookmarks for the panel; bookmarks also
   appear in Open anything.
 - **How:** the panel lists bookmarks with a filter ("Filter bookmarks…") and a remove button,
-  each with the connection it belongs to; opening a script bookmark opens the file at that
+  each with the connection it belongs to; a click opens a bookmark (once, even on a double
+  click); opening a script bookmark opens the file at that
   line; opening an object bookmark selects its connection in the explorer, opens a table or
   view's data and shows the object's properties. When the connection is not open it is opened
   first ("Connecting… open the bookmark again once connected.").

@@ -1,7 +1,7 @@
 //! DDL for PostgreSQL, which follows the standard closely;
 //! only comments need a statement of their own, and this engine does have one.
 
-use gogosql_abstractions::{ColumnDefinition, DdlLimitation, TableDefinition};
+use gogosql_abstractions::{ColumnDefinition, DdlLimitation, ForeignKeyMatch, TableDefinition};
 use gogosql_sql::ddl::ansi;
 use gogosql_sql::{DdlGenerator, Dialect};
 
@@ -48,9 +48,10 @@ impl DdlGenerator for PostgreSqlDdlGenerator {
         None
     }
 
-    /// Read from pg_constraint (confmatchtype).
-    fn foreign_key_match_unsupported(&self) -> Option<&'static str> {
-        None
+    /// Read from pg_constraint (confmatchtype). PostgreSQL parses `MATCH PARTIAL` but refuses
+    /// it (SQLSTATE 0A000), so only SIMPLE and FULL are offered.
+    fn foreign_key_matches(&self) -> &'static [ForeignKeyMatch] {
+        &[ForeignKeyMatch::Simple, ForeignKeyMatch::Full]
     }
 
     /// A NULL comment removes it.
@@ -100,6 +101,35 @@ mod tests {
             columns: vec![id, name],
             ..Default::default()
         }
+    }
+
+    /// PostgreSQL refuses MATCH PARTIAL: it is reported, never written; FULL is written.
+    #[test]
+    fn match_partial_is_a_limitation_and_full_is_written() {
+        use gogosql_abstractions::{ForeignKeyDefinition, ForeignKeyMatch};
+        let d = PostgreSqlDialect::instance();
+        let mut table = sample();
+        let key = |match_kind| ForeignKeyDefinition {
+            name: "fk".into(),
+            columns: vec!["id".into()],
+            referenced_table: "other".into(),
+            referenced_columns: vec!["id".into()],
+            match_kind,
+            ..Default::default()
+        };
+        table.foreign_keys = vec![key(ForeignKeyMatch::Partial)];
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(!script.to_script().contains("MATCH"));
+        assert!(
+            script
+                .limitations
+                .iter()
+                .any(|l| l.message_key == "Designer_MatchKindUnsupported")
+        );
+        table.foreign_keys = vec![key(ForeignKeyMatch::Full)];
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(script.to_script().contains("MATCH FULL"));
+        assert!(script.limitations.is_empty());
     }
 
     #[test]

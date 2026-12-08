@@ -15,7 +15,13 @@ below, and only those its manifest has a permission for. The host lives in
 Installing reads the manifest, checks that the module compiles, imports nothing but `gogosql::*`
 functions and exports the entry points its manifest needs, then copies it to
 `<user data>/plugins/<id>.wasm`. Enabled state and query consents are kept in
-`<user data>/plugins/plugins.json`, written atomically (a temporary file moved into place). A
+`<user data>/plugins/plugins.json`, written atomically (a temporary file moved into place),
+together with the SHA-256 fingerprint of the module and manifest they were given to: a module
+whose fingerprint differs (an update, a file replaced by hand, a hand-edited sidecar manifest)
+loads disabled with no consents. An update is staged as `<id>.wasm.staged` and
+`<id>.json.staged`, the plugin is disabled and the state saved, then each staged file is renamed
+over the installed one. Ids that are Windows device names (`con`, `aux.tools`, `com1`…) are
+refused, and so are two commands or two export formats with the same id. A
 second module whose manifest declares an id already loaded is not loaded: it is listed among the
 broken plugins with the reason. The id `plugins` (in any case) is reserved for that state file.
 Installing a plugin again replaces any earlier copy of it, even one dropped into the folder under
@@ -158,9 +164,10 @@ localized "OK"; any button with an empty label shows its id); tables show at mos
 
 `query` and `ui_show` do not block inside the interpreter: the plugin's call is **suspended**, the
 host runs the query on the plugin's worker thread (or hands the dialog to the UI thread and waits for
-the user), then **resumes** the plugin with the answer. The plugin's time budget does not run while
-it is suspended, so a slow query or a user taking a minute does not stop it, and the UI never waits
-for either.
+the user), then **resumes** the plugin with the answer. A query's time counts against the plugin's
+time budget: the query gets a cancellation token that fires when the budget runs out or the user
+stops the run, and the plugin then ends. Only the time the user takes to answer a dialog does not
+count. The UI never waits for either.
 
 ## Run limits
 
@@ -169,7 +176,12 @@ compiled module is kept (the last 8 modules, recognised by their bytes), so a ru
 compiles it once:
 
 - **fuel**: 2 000 000 000 units (about one per instruction); an endless loop stops with an error,
-- **time**: 10 s of wall-clock time, checked at every host call and at the end,
+- **time**: 10 s of wall-clock time, queries included, checked at every host call, between
+  slices of fuel (20 000 000 units each, so a loop that never calls the host is also checked)
+  and at the end,
+- **queries**: at most 1 000 per call,
+- **stop**: every run carries a cancellation token (the **Plugins** menu's Stop); it is checked
+  at the same points and passed to the running query,
 - **memory**: 64 MiB of linear memory, one memory, at most 4 tables of at most 100 000
   entries each (a table is allocated whole when the module starts),
 - **output**: 32 MiB of inserted text and export output **per call**.

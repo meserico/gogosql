@@ -339,7 +339,7 @@ pub fn parse_time_span(text: &str) -> Option<i64> {
     let (days, clock) = match t.split_once(':') {
         Some((first, _)) if first.contains('.') => {
             let (d, rest) = t.split_once('.')?;
-            (d.parse::<i64>().ok()?, rest)
+            (i64::try_from(d.parse::<u64>().ok()?).ok()?, rest)
         }
         Some(_) => (0, t),
         None => {
@@ -355,12 +355,13 @@ pub fn parse_time_span(text: &str) -> Option<i64> {
     if parts.len() < 2 || parts.len() > 3 {
         return None;
     }
-    let h: i64 = parts[0].parse().ok()?;
-    let m: i64 = parts[1].parse().ok()?;
+    // Unsigned parts: a sign belongs only in front of the whole span.
+    let h = i64::from(parts[0].parse::<u32>().ok()?);
+    let m = i64::from(parts[1].parse::<u32>().ok()?);
     let (s, frac) = match parts.get(2) {
         Some(sec) => match sec.split_once('.') {
-            Some((s, f)) => (s.parse::<i64>().ok()?, f),
-            None => (sec.parse::<i64>().ok()?, ""),
+            Some((s, f)) => (i64::from(s.parse::<u32>().ok()?), f),
+            None => (i64::from(sec.parse::<u32>().ok()?), ""),
         },
         None => (0, ""),
     };
@@ -414,6 +415,9 @@ mod tests {
         assert_eq!(parse_time_span("9223372036854775807"), None);
         assert_eq!(parse_time_span("99999999999999.23:59:59"), None);
         assert_eq!(parse_time_span("1.00:00:01"), Some(86_401_000_000));
+        assert_eq!(parse_time_span("00:-5:00"), None);
+        assert_eq!(parse_time_span("1.-3:00:00"), None);
+        assert_eq!(parse_time_span("-1.-3:00:00"), None);
     }
 
     #[test]

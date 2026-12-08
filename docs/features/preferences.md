@@ -122,7 +122,9 @@ Programs of your own, started from the editor with the connection and the text i
   settings show in the window and are kept only when you save. Security settings that the file
   would change are held back and listed under "The file also changes these security settings.
   They were not applied:": **MCP server (mode, powers, remote access, allowed connections)**,
-  **Assistant provider and address (where the API key is sent)**, **External tools (programs
+  **Assistant: on or off, provider and address (where the API key is sent), sending the schema,
+  running generated reads without asking**, **Remember connection passwords in the system
+  keychain**, **External tools (programs
   the app starts)**, **Lock PIN**, **Safety rules per environment and the warning about writes
   without WHERE**, **History privacy and privacy mode** and **Idle lock and idle disconnection
   timers**. **Apply them too** takes them from the file; **Keep mine**

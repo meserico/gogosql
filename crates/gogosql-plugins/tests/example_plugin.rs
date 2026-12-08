@@ -106,6 +106,7 @@ fn the_example_plugin_runs_its_command_and_export_in_the_sandbox() {
         &["id".into(), "name".into()],
         &serde_json::json!({"null": "∅", "align": "center", "count": true}),
         Limits::default(),
+        gogosql_abstractions::CancellationToken::new(),
     )
     .expect("stream begins");
     let batch: Vec<[Option<String>; 2]> = (0..5_000).map(|i| [Some(i.to_string()), None]).collect();
@@ -166,8 +167,9 @@ fn the_example_plugin_runs_its_command_and_export_in_the_sandbox() {
     assert!(out.map(|e| e.output.is_empty()).unwrap_or(true));
 }
 
-/// The query browser: the host draws its dialog; Run queries (the plugin is suspended while the
-/// query runs, longer than its time budget) and the rows come back in a table; Close ends it.
+/// The query browser: the host draws its dialog (the user thinks longer than the plugin's time
+/// budget, which stands still meanwhile); Run queries (the query's time counts) and the rows
+/// come back in a table; Close ends it.
 #[test]
 fn the_example_query_browser_uses_dialogs_and_queries() {
     let Some(wasm) = example_wasm() else { return };
@@ -178,11 +180,13 @@ fn the_example_query_browser_uses_dialogs_and_queries() {
     ));
     let seen = shown.clone();
     let invocation = Invocation {
-        query: Some(Ok(Box::new(|sql: &str| {
-            std::thread::sleep(std::time::Duration::from_millis(300));
-            Ok(serde_json::json!({"columns": ["q"], "rows": [[sql]]}).to_string())
-        }))),
+        query: Some(Ok(Box::new(
+            |sql: &str, _: &gogosql_abstractions::CancellationToken| {
+                Ok(serde_json::json!({"columns": ["q"], "rows": [[sql]]}).to_string())
+            },
+        ))),
         ui: Some(Box::new(move |d: &gogosql_plugins::ui::Dialog| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
             let mut seen = seen.lock().unwrap();
             seen.push(d.clone());
             let mut d = d.clone();

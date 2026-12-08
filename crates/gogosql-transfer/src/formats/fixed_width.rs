@@ -1,6 +1,6 @@
 //! Fixed-width text, the shape mainframe and banking exports still arrive in. Columns are padded to a declared width and no separator is written.
 
-use crate::encoding::{ENCODING_CHOICES, ENCODING_SETTING, Encoding, decode};
+use crate::encoding::{ENCODING_CHOICES, ENCODING_SETTING, Encoding, TextAt, decode};
 use crate::format::*;
 use crate::text::{NEW_LINE, format_value};
 use gogosql_abstractions::{
@@ -135,7 +135,7 @@ impl FixedWidthSource {
             }
         }
         self.line += 1;
-        Ok(Some(decode(&bytes, self.line)?.to_owned()))
+        Ok(Some(decode(&bytes, TextAt::Line(self.line))?.to_owned()))
     }
 
     /// Cuts a line into the declared widths, padding a short line rather than failing.
@@ -165,9 +165,7 @@ impl DataSource for FixedWidthSource {
         if self.widths.is_empty() {
             // Nothing in the file says where one column ends and the next begins, so reading it
             // is a guess. Saying so is better than inventing columns.
-            return Err(invalid_operation(
-                "Fixed-width text can only be read once the column widths are declared.",
-            ));
+            return Err(TransferError::FixedWidthsMissing.into());
         }
         let input = self
             .input
@@ -299,9 +297,7 @@ impl FixedWidthSink {
 }
 
 fn spool_error(error: std::io::Error) -> gogosql_abstractions::GgsError {
-    invalid_operation(format!(
-        "The rows could not be buffered to measure the fixed widths: {error}"
-    ))
+    TransferError::SpoolFailed(error.to_string()).into()
 }
 
 /// Keeps a value on its line. A fixed-width file has no quoting, so a line break inside a value
@@ -339,11 +335,11 @@ impl DataSink for FixedWidthSink {
         self.names = schema.names();
         // More widths than columns is a mistake in the settings, not something to ignore.
         if self.declared.len() > self.names.len() {
-            return Err(invalid_operation(format!(
-                "{} widths were declared for {} columns.",
-                self.declared.len(),
-                self.names.len()
-            )));
+            return Err(TransferError::FixedWidthsTooMany {
+                declared: self.declared.len(),
+                columns: self.names.len(),
+            }
+            .into());
         }
         self.widths = self.declared.clone();
         self.measured = self.names.iter().map(|n| n.chars().count()).collect();

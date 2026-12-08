@@ -239,6 +239,24 @@ fn plugin_dialogs_and_menu_exports_run_through_the_shell() {
     );
 
     a_panel_dialog_stays_open_and_updates_in_place(&mut h);
+    a_run_waiting_on_its_dialog_is_stopped(&mut h);
+}
+
+/// Stop, as the Plugins menu's entry for a running plugin does it: the run's dialog closes and
+/// the run ends as stopped, not failed.
+fn a_run_waiting_on_its_dialog_is_stopped(h: &mut Harness<'_, Screen>) {
+    h.state_mut().inserted.clear();
+    h.state_mut()
+        .start
+        .push(("t.ui", Entry::Command("ask".into()), None));
+    until(h, |h| h.query_by_label("Go").is_some());
+    let running = plugins::running();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].1, "UI test");
+    plugins::stop_run(running[0].0);
+    until(h, |_| plugins::running().is_empty());
+    assert!(h.query_by_label("Go").is_none(), "the dialog closed");
+    assert!(h.state().inserted.is_empty(), "nothing was inserted");
 }
 
 /// A `"placement": "panel"` dialog stays open and updates in place. Part of the one test: the

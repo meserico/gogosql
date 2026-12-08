@@ -61,11 +61,23 @@ pub struct AppState {
     /// Saved connections whose password the shell is asking for ("Ask every time").
     pub connects_prompting: std::collections::HashSet<uuid::Uuid>,
     /// Sessions being closed in the background: no view may pick them again.
-    pub closing_sessions: std::collections::HashSet<uuid::Uuid>,
+    closing_sessions: std::collections::HashSet<uuid::Uuid>,
+    /// Changes whenever `closing_sessions` does.
+    closing_revision: u64,
+    /// The open sessions as last listed, with the key they were listed for: rebuilt only when
+    /// the manager's list or the closing set changes (**Observer**, GoF, by version counters),
+    /// so the views that ask every frame neither allocate nor take the manager's lock.
+    sessions_cache: parking_lot::Mutex<Option<(SessionsKey, SessionList)>>,
     /// Imports, exports and scripts (one service, shared by the wizards and the history).
     pub transfer: Arc<gogosql_transfer::TransferService>,
     commands: Vec<AppCommand>,
 }
+
+/// See [`AppState::sessions_key`].
+pub type SessionsKey = (u64, u64);
+
+/// The open sessions, shared (see [`AppState::sessions`]).
+pub type SessionList = Arc<[Arc<Session>]>;
 
 impl AppState {
     pub fn new(ctx: egui::Context, paths: AppPaths, stores: Stores) -> Self {
@@ -116,6 +128,8 @@ impl AppState {
             connects_in_flight: Default::default(),
             connects_prompting: Default::default(),
             closing_sessions: Default::default(),
+            closing_revision: 0,
+            sessions_cache: Default::default(),
             transfer: Arc::new(gogosql_transfer::TransferService::new(Arc::new(
                 gogosql_transfer::FormatRegistry::with_colors(crate::theme::export_colors()),
             ))),
@@ -147,11 +161,44 @@ impl AppState {
         Pending::new(self.tasks.run(descriptor, work))
     }
 
-    /// The open sessions, in the order they were opened.
-    pub fn sessions(&self) -> Vec<Arc<Session>> {
-        let mut sessions = self.connections.sessions();
-        sessions.retain(|s| !self.closing_sessions.contains(&s.id()));
-        sessions
+    /// The open sessions, in the order they were opened (a shared, cached list).
+    pub fn sessions(&self) -> SessionList {
+        let key = self.sessions_key();
+        let mut cache = self.sessions_cache.lock();
+        if let Some((cached, list)) = cache.as_ref()
+            && *cached == key
+        {
+            return list.clone();
+        }
+        let list: SessionList = self
+            .connections
+            .sessions()
+            .iter()
+            .filter(|&s| !self.closing_sessions.contains(&s.id()))
+            .cloned()
+            .collect();
+        *cache = Some((key, list.clone()));
+        list
+    }
+
+    /// Changes whenever [`Self::sessions`] may list something else: a view that derives its own
+    /// list from the sessions rebuilds it only when this changes.
+    pub fn sessions_key(&self) -> SessionsKey {
+        (self.connections.revision(), self.closing_revision)
+    }
+
+    /// Hides a session from every view while it closes in the background.
+    pub fn mark_closing(&mut self, id: uuid::Uuid) {
+        if self.closing_sessions.insert(id) {
+            self.closing_revision += 1;
+        }
+    }
+
+    /// A background close finished (the manager has dropped the session).
+    pub fn closed(&mut self, id: uuid::Uuid) {
+        if self.closing_sessions.remove(&id) {
+            self.closing_revision += 1;
+        }
     }
 
     pub fn find_session(&self, id: uuid::Uuid) -> Option<Arc<Session>> {
@@ -223,7 +270,7 @@ impl AppState {
 
     /// Saves the settings, reporting a failure.
     pub fn save_settings(&self) {
-        self.stores.save_settings(&self.settings, &self.reporter);
+        self.stores.save_settings(&self.settings);
     }
 }
 

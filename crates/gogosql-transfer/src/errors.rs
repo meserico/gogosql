@@ -1,0 +1,172 @@
+//! The failures of imports, exports and copies that reach the user: one place owns each one's
+//! code (`GGS-TRF-nnnn`) and localization key, so no transfer error is shown as a bare English
+//! sentence.
+//!
+//! **Factory Method** (GoF): every variant builds its own [`GgsError`] through
+//! [`From<TransferError>`]; call sites name what went wrong, never how it is rendered.
+
+use gogosql_abstractions::{ErrorDetail, GgsError};
+
+/// What went wrong in a transfer. Arguments that are localization keys (a format's display name)
+/// are translated when the message is shown.
+#[derive(Debug, Clone)]
+pub enum TransferError {
+    /// An export was started with no object to export.
+    NoExportObjects,
+    /// The format (its display-name key) cannot hold several tables in one file.
+    OneTablePerFile(&'static str),
+    /// A script was started with no object to script.
+    NoScriptObjects,
+    /// No column of the imported file maps onto the target table.
+    NoMappedColumn,
+    /// "Replace all rows" with "skip bad rows" on an engine without savepoints.
+    ReplaceNeedsSavepoints,
+    /// An upsert was asked of an engine that has none, or without mapped key columns.
+    NoUpsert,
+    /// The rejected-rows file could not be created or written.
+    RejectedRowsFile { path: String, detail: String },
+    /// Rows were to be copied to the clipboard in a format that has no clipboard form.
+    CopyFormatUnknown(String),
+    /// A saved export names a format that is not registered any more.
+    SavedFormatMissing(String),
+    /// A database copy in upsert mode, into a table without a primary key.
+    UpsertNeedsKey(String),
+    /// The writer of a database copy stopped; its own error is reported with this one.
+    TargetStopped,
+    /// The rows were copied, but the target's constraint checks could not be switched back on.
+    ConstraintsNotRestored { table: String, detail: String },
+    /// A worksheet holds at most `max` columns.
+    TooManyColumns { max: usize, count: usize },
+    /// A worksheet holds at most `max` rows.
+    TooManyRows { max: usize },
+    /// Repeat counts expand a sheet past the cell or byte budget.
+    SheetExpandsTooMuch { cells: usize, bytes: usize },
+    /// Fixed-width text read without declared widths.
+    FixedWidthsMissing,
+    /// More fixed widths declared than columns exported.
+    FixedWidthsTooMany { declared: usize, columns: usize },
+    /// An element name in the XML settings is not a valid name.
+    XmlElementName(String),
+    /// A delimiter that is not one ASCII character.
+    DelimiterNotAscii(char),
+    /// A Parquet file must have at least one column.
+    ParquetNoColumns,
+    /// Parquet list columns have no table form.
+    ParquetRepeatedColumns,
+    /// A Parquet row group says it has more rows than its columns hold.
+    ParquetRowGroupDamaged(usize),
+    /// Rows could not be buffered to a temporary file.
+    SpoolFailed(String),
+    /// The format (its display-name key) is only written, never read.
+    WriteOnlyFormat(&'static str),
+    /// A SQL script needs a known engine to quote for.
+    ScriptNeedsEngine,
+    /// The file is not a valid file of the format (its display-name key).
+    FileNotValid {
+        format: &'static str,
+        detail: String,
+    },
+    /// A value cannot be stored in the Parquet column chosen for it without changing it.
+    ParquetValueLossy { column: String, value: String },
+    /// Anything else that stops a transfer: the technical detail is shown as the argument.
+    Failed(String),
+}
+
+impl From<TransferError> for GgsError {
+    fn from(error: TransferError) -> Self {
+        use TransferError as E;
+        let detail = |code: &str, key: &str| ErrorDetail::new(key).code(code);
+        let built = match error {
+            E::NoExportObjects => detail("GGS-TRF-0006", "Error_ExportNoObjects"),
+            E::OneTablePerFile(format) => {
+                detail("GGS-TRF-0007", "Error_FormatOneTablePerFile").arg(format)
+            }
+            E::NoScriptObjects => detail("GGS-TRF-0008", "Error_ScriptNoObjects"),
+            E::NoMappedColumn => detail("GGS-TRF-0009", "Error_ImportNoMappedColumn"),
+            E::ReplaceNeedsSavepoints => {
+                detail("GGS-TRF-0010", "Error_ImportReplaceNeedsSavepoints")
+            }
+            E::NoUpsert => detail("GGS-TRF-0011", "Error_ImportNoUpsert"),
+            E::RejectedRowsFile { path, detail: d } => {
+                detail("GGS-TRF-0012", "Error_RejectedRowsFileFailed")
+                    .arg(&path)
+                    .technical(format!("{path}: {d}"))
+            }
+            E::CopyFormatUnknown(id) => detail("GGS-TRF-0013", "Error_CopyFormatUnknown").arg(id),
+            E::SavedFormatMissing(id) => detail("GGS-TRF-0014", "Error_SavedExportFormatMissing")
+                .technical(format!(
+                    "The format '{id}' of the saved export is not registered."
+                )),
+            E::UpsertNeedsKey(table) => {
+                detail("GGS-TRF-0015", "Error_CopyUpsertNeedsKey").arg(table)
+            }
+            E::TargetStopped => detail("GGS-TRF-0016", "Error_CopyTargetStopped"),
+            E::ConstraintsNotRestored { table, detail: d } => {
+                detail("GGS-TRF-0017", "Error_CopyConstraintsNotRestored")
+                    .arg(&table)
+                    .technical(format!(
+                        "Switching the constraint checks of {table} back on failed: {d}"
+                    ))
+            }
+            E::TooManyColumns { max, count } => detail("GGS-TRF-0018", "Error_SheetTooManyColumns")
+                .arg(max)
+                .arg(count),
+            E::TooManyRows { max } => detail("GGS-TRF-0019", "Error_SheetTooManyRows").arg(max),
+            E::SheetExpandsTooMuch { cells, bytes } => {
+                detail("GGS-TRF-0020", "Error_SheetExpandsTooMuch")
+                    .arg(cells)
+                    .arg(bytes)
+            }
+            E::FixedWidthsMissing => detail("GGS-TRF-0021", "Error_FixedWidthsMissing"),
+            E::FixedWidthsTooMany { declared, columns } => {
+                detail("GGS-TRF-0022", "Error_FixedWidthsTooMany")
+                    .arg(declared)
+                    .arg(columns)
+            }
+            E::XmlElementName(name) => {
+                detail("GGS-TRF-0023", "Error_XmlElementNameInvalid").arg(name)
+            }
+            E::DelimiterNotAscii(c) => detail("GGS-TRF-0024", "Error_DelimiterNotAscii").arg(c),
+            E::ParquetNoColumns => detail("GGS-TRF-0025", "Error_ParquetNoColumns"),
+            E::ParquetRepeatedColumns => detail("GGS-TRF-0026", "Error_ParquetRepeatedColumns"),
+            E::ParquetRowGroupDamaged(group) => {
+                detail("GGS-TRF-0027", "Error_ParquetRowGroupDamaged").arg(group)
+            }
+            E::SpoolFailed(d) => detail("GGS-TRF-0028", "Error_TransferSpoolFailed").technical(d),
+            E::WriteOnlyFormat(format) => {
+                detail("GGS-TRF-0029", "Error_FormatWriteOnly").arg(format)
+            }
+            E::ScriptNeedsEngine => detail("GGS-TRF-0030", "Error_SqlScriptNeedsEngine"),
+            E::FileNotValid { format, detail: d } => detail("GGS-TRF-0031", "Error_FileNotValid")
+                .arg(format)
+                .arg(&d)
+                .technical(d),
+            E::ParquetValueLossy { column, value } => {
+                detail("GGS-TRF-0032", "Error_ParquetValueLossy")
+                    .arg(column)
+                    .arg(value)
+            }
+            E::Failed(d) => detail("GGS-TRF-0100", "Error_TransferFailed")
+                .arg(&d)
+                .technical(d),
+        };
+        GgsError::detailed(built)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_error_has_a_code_and_a_key() {
+        let error: GgsError = TransferError::NoMappedColumn.into();
+        match error {
+            GgsError::Detailed(d) => {
+                assert_eq!(d.code.as_deref(), Some("GGS-TRF-0009"));
+                assert_eq!(d.message_key, "Error_ImportNoMappedColumn");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

@@ -839,7 +839,7 @@ impl Document for ReportsDocument {
                 .selected_text(label)
                 .width(200.0)
                 .show_ui(ui, |ui| {
-                    for s in state.sessions() {
+                    for s in state.sessions().iter() {
                         if ui
                             .selectable_label(
                                 false,
@@ -847,7 +847,7 @@ impl Document for ReportsDocument {
                             )
                             .clicked()
                         {
-                            chosen = Some(s);
+                            chosen = Some(s.clone());
                         }
                     }
                 });

@@ -286,7 +286,7 @@ impl MonitorDocument {
     fn toolbar(&mut self, ui: &mut Ui, state: &mut AppState) {
         let mut run = false;
         widgets::toolbar(ui, |ui| {
-            let open: Vec<Arc<Session>> = state.sessions();
+            let open = state.sessions();
             ui.menu_button(
                 format!(
                     "{}  {}",
@@ -297,7 +297,7 @@ impl MonitorDocument {
                     if open.is_empty() {
                         ui.label(t("Editor_NoConnection"));
                     }
-                    for s in &open {
+                    for s in open.iter() {
                         let mut on = self.lanes.iter().any(|l| l.session.id() == s.id());
                         let name = crate::workspace::connection_name(s.descriptor());
                         if ui.checkbox(&mut on, name).changed() {

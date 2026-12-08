@@ -213,10 +213,11 @@ pub trait DdlGenerator: Send + Sync {
         Some("Designer_DeferralUnsupported")
     }
 
-    /// Why this engine's foreign keys take no `MATCH`, as a localization key; `None` where they
-    /// do.
-    fn foreign_key_match_unsupported(&self) -> Option<&'static str> {
-        Some("Designer_MatchUnsupported")
+    /// The `MATCH` kinds this engine's foreign keys accept, the default (`Simple`) first. An
+    /// engine with only `Simple` has no `MATCH` clause at all; a kind outside the list is
+    /// reported as a limitation and never written.
+    fn foreign_key_matches(&self) -> &'static [ForeignKeyMatch] {
+        &[ForeignKeyMatch::Simple]
     }
 
     /// Whether the change from `original` to `modified` needs the table rebuilt (see
@@ -784,6 +785,21 @@ pub fn describes_foreign_key(
 }
 
 /// Whether the engine can write the key's MATCH and deferral; reports each one it cannot.
+/// Why `kind` cannot be written by an engine accepting `matches`, as a localization key; `None`
+/// when it can. Shared by the generator and the designer, so both apply the same rule.
+pub fn foreign_key_match_unsupported(
+    matches: &[ForeignKeyMatch],
+    kind: ForeignKeyMatch,
+) -> Option<&'static str> {
+    if matches.contains(&kind) {
+        None
+    } else if matches.len() <= 1 {
+        Some("Designer_MatchUnsupported")
+    } else {
+        Some("Designer_MatchKindUnsupported")
+    }
+}
+
 pub fn foreign_key_options_supported<G: DdlGenerator + ?Sized>(
     g: &G,
     foreign_key: &ForeignKeyDefinition,
@@ -796,8 +812,8 @@ pub fn foreign_key_options_supported<G: DdlGenerator + ?Sized>(
         limitations.push(DdlLimitation::new(reason, &[]));
         supported = false;
     }
-    if foreign_key.match_kind != ForeignKeyMatch::Simple
-        && let Some(reason) = g.foreign_key_match_unsupported()
+    if let Some(reason) =
+        foreign_key_match_unsupported(g.foreign_key_matches(), foreign_key.match_kind)
     {
         limitations.push(DdlLimitation::new(reason, &[]));
         supported = false;
@@ -1253,7 +1269,9 @@ pub mod ansi {
         );
         // MATCH comes straight after the referenced columns (PostgreSQL takes it nowhere
         // else); the defaults are left unsaid.
-        if g.foreign_key_match_unsupported().is_none() && !foreign_key.match_kind.sql().is_empty() {
+        if g.foreign_key_matches().contains(&foreign_key.match_kind)
+            && !foreign_key.match_kind.sql().is_empty()
+        {
             clause.push(' ');
             clause.push_str(foreign_key.match_kind.sql());
         }

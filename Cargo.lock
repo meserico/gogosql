@@ -2913,9 +2913,11 @@ dependencies = [
 name = "gogosql-plugins"
 version = "0.5.0"
 dependencies = [
+ "gogosql-abstractions",
  "gogosql-persistence",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "wasmi",
  "wat",

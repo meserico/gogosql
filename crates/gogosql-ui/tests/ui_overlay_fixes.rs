@@ -181,7 +181,7 @@ fn a_typed_password_of_an_ask_connection_is_never_saved() {
     let d = asking();
     // Test and Connect use the descriptor as typed: the password is there.
     assert_eq!(d.parameters["Password"], "typed-now");
-    stores.save_connection(&d).ok();
+    stores.connection_saver().save(&d).ok();
     let saved = stores.load_connections().unwrap();
     let saved = saved.iter().find(|s| s.id == d.id).expect("saved");
     assert!(!saved.parameters.contains_key("Password"));

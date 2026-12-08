@@ -452,6 +452,7 @@ fn job_mysql_events_lifecycle() {
             database: "it",
             body: "INSERT INTO it.job_log VALUES (1)",
             count_sql: "SELECT COUNT(*) FROM it.job_log",
+            running_sql: None,
         },
         &mut failures,
     );

@@ -344,7 +344,7 @@ impl Overlay for TransferData {
                         .selected_text(label)
                         .width(300.0)
                         .show_ui(ui, |ui| {
-                            for s in &sessions {
+                            for s in sessions.iter() {
                                 let ro = s.descriptor().is_read_only;
                                 let r = ui.add_enabled(
                                     !ro,

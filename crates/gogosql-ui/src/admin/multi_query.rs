@@ -144,7 +144,7 @@ impl Overlay for MultiQuery {
         );
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            for s in &sessions {
+            for s in sessions.iter() {
                 let mut on = self.chosen.contains(&s.id());
                 if ui
                     .checkbox(&mut on, crate::workspace::connection_name(s.descriptor()))

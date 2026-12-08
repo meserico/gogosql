@@ -20,7 +20,7 @@ use crate::i18n::{t, tf_strings};
 use crate::state::AppState;
 use crate::workspace::{WorkbenchCommand as W, wb};
 use egui::RichText;
-use gogosql_abstractions::NotificationSeverity;
+use gogosql_abstractions::{CancellationToken, NotificationSeverity};
 use gogosql_data::Session;
 use gogosql_plugins::ui::{Answer, Dialog, Item, Placement};
 use gogosql_plugins::{Effects, Entry, Invocation, Limits, Manifest, Permission, PluginStore};
@@ -35,11 +35,16 @@ const ROW_LIMIT: usize = 100_000;
 
 static STORE: Mutex<Option<PluginStore>> = Mutex::new(None);
 
+/// A plugin run on its worker. Its token stops it (see [`stop`]).
 struct Job {
+    id: u64,
+    /// The plugin's id, whose dialogs are closed when the run is stopped.
+    plugin: String,
     name: String,
     /// The file an export is written to.
     file: Option<std::path::PathBuf>,
     receiver: Receiver<Result<Effects, String>>,
+    cancel: CancellationToken,
 }
 
 /// An export run from the Plugins menu, waiting for its settings and its file.
@@ -69,6 +74,8 @@ pub struct OpenDialog {
     id: u64,
     pub dialog: Dialog,
     waiter: Waiter,
+    /// The plugin that asked for the dialog, for a modal dialog of a running plugin.
+    dialog_plugin: Option<String>,
 }
 
 /// A plugin's dialog shown as a document tab.
@@ -90,15 +97,22 @@ struct Runtime {
     saving: Vec<(crate::file_dialogs::PendingDialog, Box<ExportRequest>)>,
     dialogs: Vec<OpenDialog>,
     next_dialog: u64,
+    next_job: u64,
 }
 
 impl Runtime {
-    fn open(&mut self, dialog: Dialog, waiter: Waiter) {
+    fn job_id(&mut self) -> u64 {
+        self.next_job += 1;
+        self.next_job
+    }
+
+    fn open(&mut self, dialog: Dialog, waiter: Waiter, plugin: Option<String>) {
         self.next_dialog += 1;
         self.dialogs.push(OpenDialog {
             id: self.next_dialog,
             dialog,
             waiter,
+            dialog_plugin: plugin,
         });
     }
 }
@@ -308,7 +322,9 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
         export_settings: None,
         query,
         ui: has(Permission::Ui).then(|| ui_fn(state.ctx.clone(), manifest.id.clone())),
+        cancel: CancellationToken::new(),
     };
+    let cancel = invocation.cancel.clone();
     let (tx, rx) = channel();
     let ctx = state.ctx.clone();
     let run_entry = entry.clone();
@@ -329,15 +345,17 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
             ctx.request_repaint();
         })
         .ok();
-    RUNTIME
-        .lock()
-        .get_or_insert_with(Runtime::default)
-        .jobs
-        .push(Job {
-            name: manifest.name.clone(),
-            file: None,
-            receiver: rx,
-        });
+    let mut guard = RUNTIME.lock();
+    let runtime = guard.get_or_insert_with(Runtime::default);
+    let id = runtime.job_id();
+    runtime.jobs.push(Job {
+        id,
+        plugin: manifest.id.clone(),
+        name: manifest.name.clone(),
+        file: None,
+        receiver: rx,
+        cancel,
+    });
 }
 
 /// The dialogs of a plugin, shown by the UI thread: the plugin's worker waits for the answer.
@@ -348,7 +366,9 @@ fn ui_fn(ctx: egui::Context, plugin: String) -> gogosql_plugins::UiFn {
             let mut guard = RUNTIME.lock();
             let runtime = guard.get_or_insert_with(Runtime::default);
             match dialog.placement {
-                Placement::Modal => runtime.open(dialog.clone(), Waiter::Plugin(tx)),
+                Placement::Modal => {
+                    runtime.open(dialog.clone(), Waiter::Plugin(tx), Some(plugin.clone()))
+                }
                 Placement::Panel => {
                     if let Some(panel) = runtime.panels.iter_mut().find(|p| p.plugin == plugin) {
                         panel.dialog = dialog.clone();
@@ -431,7 +451,7 @@ fn start_export(
             t("Common_Ok"),
             t("Common_Cancel"),
         );
-        runtime.open(dialog, Waiter::ExportSettings(request));
+        runtime.open(dialog, Waiter::ExportSettings(request), None);
     }
 }
 
@@ -447,15 +467,23 @@ fn save_dialog(ctx: &egui::Context, request: &ExportRequest) -> crate::file_dial
 }
 
 /// Writes an export into `path` on a worker, as the plugin produces it.
-fn spawn_export(ctx: &egui::Context, request: Box<ExportRequest>, path: std::path::PathBuf) -> Job {
+fn spawn_export(
+    ctx: &egui::Context,
+    id: u64,
+    request: Box<ExportRequest>,
+    path: std::path::PathBuf,
+) -> Job {
     let (tx, rx) = channel();
     let ctx = ctx.clone();
     let name = request.name.clone();
+    let plugin = request.manifest.id.clone();
     let file = path.clone();
+    let cancel = CancellationToken::new();
+    let token = cancel.clone();
     std::thread::Builder::new()
         .name(format!("plugin export {}", request.manifest.id))
         .spawn(move || {
-            let result = write_export(&request, &path);
+            let result = write_export(&request, &path, &token);
             if result.is_err() {
                 let _ = std::fs::remove_file(&path);
             }
@@ -464,13 +492,20 @@ fn spawn_export(ctx: &egui::Context, request: Box<ExportRequest>, path: std::pat
         })
         .ok();
     Job {
+        id,
+        plugin,
         name,
         file: Some(file),
         receiver: rx,
+        cancel,
     }
 }
 
-fn write_export(request: &ExportRequest, path: &std::path::Path) -> Result<Effects, String> {
+fn write_export(
+    request: &ExportRequest,
+    path: &std::path::Path,
+    cancel: &CancellationToken,
+) -> Result<Effects, String> {
     use std::io::Write;
     let (wasm, _) = modules::load(&request.wasm)?;
     let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
@@ -483,10 +518,48 @@ fn write_export(request: &ExportRequest, path: &std::path::Path) -> Result<Effec
         &request.rows,
         &request.settings,
         Limits::default(),
+        cancel,
         &mut out,
     )?;
     out.into_inner().flush().map_err(|e| e.to_string())?;
     Ok(effects)
+}
+
+/// The runs still going, as (job id, plugin name), for the Plugins menu's Stop entries.
+pub fn running() -> Vec<(u64, String)> {
+    RUNTIME
+        .lock()
+        .as_ref()
+        .map(|r| r.jobs.iter().map(|j| (j.id, j.name.clone())).collect())
+        .unwrap_or_default()
+}
+
+/// Stops a run: its token ends the plugin at its next host call or fuel slice and cancels the
+/// query it is running; a dialog it waits on is closed, which wakes its worker.
+pub fn stop_run(job: u64) {
+    let mut guard = RUNTIME.lock();
+    let Some(runtime) = guard.as_mut() else {
+        return;
+    };
+    let Some(found) = runtime.jobs.iter().find(|j| j.id == job) else {
+        return;
+    };
+    found.cancel.cancel();
+    let plugin = found.plugin.clone();
+    let others_running = runtime
+        .jobs
+        .iter()
+        .any(|j| j.id != job && j.plugin == plugin);
+    if !others_running {
+        runtime.dialogs.retain(|d| match &d.waiter {
+            // A dialog owned by another plugin stays.
+            Waiter::Plugin(_) => d.dialog_plugin.as_deref() != Some(plugin.as_str()),
+            Waiter::ExportSettings(_) => true,
+        });
+        for panel in runtime.panels.iter_mut().filter(|p| p.plugin == plugin) {
+            panel.waiter = None;
+        }
+    }
 }
 
 /// Plugins whose panel was just created: the shell opens a document tab for each
@@ -729,6 +802,7 @@ pub(crate) fn run_plugin_query(
     session: &Session,
     sql: &str,
     block_scripts: bool,
+    cancel: &CancellationToken,
 ) -> Result<String, String> {
     if block_scripts && session.dialect().split(sql).len() > 1 {
         return Err(tf_strings(
@@ -741,7 +815,7 @@ pub(crate) fn run_plugin_query(
         sql,
         plugin_grant(),
         ROW_LIMIT,
-        &gogosql_abstractions::CancellationToken::new(),
+        cancel,
         crate::workspace::mcp_tools::power_name,
     )?;
     let (columns, rows) = results
@@ -757,7 +831,10 @@ pub(crate) fn run_plugin_query(
 }
 
 fn query_fn(session: Arc<Session>, block_scripts: bool) -> gogosql_plugins::QueryFn {
-    Box::new(move |sql: &str| run_plugin_query(&session, sql, block_scripts))
+    // The run's token goes to the driver: stopping the plugin stops its query on the server.
+    Box::new(move |sql: &str, cancel: &CancellationToken| {
+        run_plugin_query(&session, sql, block_scripts, cancel)
+    })
 }
 
 fn ask_consent(state: &mut AppState, manifest: &Manifest, session: &Arc<Session>, entry: Entry) {
@@ -816,6 +893,12 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) -> Vec<String> {
     });
     for (name, file, result) in finished {
         match result {
+            Err(error) if error == gogosql_plugins::host::STOPPED => state.notify_simple(
+                NotificationSeverity::Information,
+                "Plugins_Message",
+                Some("Plugins_Stopped"),
+                &[name],
+            ),
             Err(error) => state.notify_simple(
                 NotificationSeverity::Error,
                 "Plugins_Failed",
@@ -852,7 +935,8 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) -> Vec<String> {
     for (i, answer) in saved.into_iter().rev() {
         let (_, request) = runtime.saving.remove(i);
         if let Some(path) = answer {
-            let job = spawn_export(ctx, request, path);
+            let id = runtime.job_id();
+            let job = spawn_export(ctx, id, request, path);
             runtime.jobs.push(job);
         }
     }
@@ -885,6 +969,22 @@ pub fn menu(ui: &mut egui::Ui, state: &mut AppState) {
                         entry: o.entry,
                     }));
                     ui.close();
+                }
+            }
+            let running = running();
+            if !running.is_empty() {
+                ui.separator();
+                ui.label(RichText::new(t("Plugins_Running")).weak());
+                for (id, name) in running {
+                    let label = format!("{}  {}", egui_phosphor::regular::STOP, name);
+                    let stop = crate::widgets::name_field(
+                        ui.button(label),
+                        &tf_strings("Plugins_StopRun", std::slice::from_ref(&name)),
+                    );
+                    if stop.clicked() {
+                        state.send(AppCommand::StopPluginRun(id));
+                        ui.close();
+                    }
                 }
             }
             ui.separator();
@@ -1261,6 +1361,7 @@ impl gogosql_transfer::format::DataSink for PluginSink {
                 &self.columns,
                 &self.settings,
                 Limits::default(),
+                _cancel.clone(),
             )
             .map_err(|e| self.fail(e))?;
             self.stream = Some(stream);
@@ -1295,6 +1396,7 @@ impl gogosql_transfer::format::DataSink for PluginSink {
             let invocation = Invocation {
                 grid: Some(table_json(&self.columns, &self.rows)),
                 export_settings: Some(self.settings.to_string()),
+                cancel: cancel.clone(),
                 ..Default::default()
             };
             gogosql_plugins::host::run(
@@ -1424,12 +1526,24 @@ mod tests {
             .unwrap();
         drop(setup);
         let s = sqlite(dir.path(), true);
-        assert!(run_plugin_query(&s, "DROP TABLE orders", false).is_err());
-        assert!(run_plugin_query(&s, "DELETE FROM orders", false).is_err());
-        let json = run_plugin_query(&s, "SELECT count(*) AS n FROM orders", false).unwrap();
+        assert!(
+            run_plugin_query(&s, "DROP TABLE orders", false, &CancellationToken::new()).is_err()
+        );
+        assert!(
+            run_plugin_query(&s, "DELETE FROM orders", false, &CancellationToken::new()).is_err()
+        );
+        let json = run_plugin_query(
+            &s,
+            "SELECT count(*) AS n FROM orders",
+            false,
+            &CancellationToken::new(),
+        )
+        .unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["rows"][0][0], "2");
-        assert!(run_plugin_query(&s, "SELECT 1; SELECT 2", true).is_err());
+        assert!(
+            run_plugin_query(&s, "SELECT 1; SELECT 2", true, &CancellationToken::new()).is_err()
+        );
     }
 
     #[test]

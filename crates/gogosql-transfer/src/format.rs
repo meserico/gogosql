@@ -4,6 +4,7 @@
 //! The wizard, the export pipeline and the grid's "copy as" never know which format they hold;
 //! they ask it for a [`DataSource`] or a [`DataSink`] and move batches of rows through it.
 
+pub(crate) use crate::errors::TransferError;
 use gogosql_abstractions::{
     CancellationToken, DataRow, DataSchema, FormatId, FormatOptions, GgsError, GgsResult,
 };
@@ -259,12 +260,22 @@ pub trait DataFormat: Send + Sync {
 
 /// The error a format raises for something it does not do.
 pub fn not_supported(message: impl Into<String>) -> GgsError {
-    GgsError::Other(message.into())
+    crate::errors::TransferError::Failed(message.into()).into()
 }
 
 /// The error raised for an operation in the wrong state or with unusable input.
 pub fn invalid_operation(message: impl Into<String>) -> GgsError {
-    GgsError::Other(message.into())
+    crate::errors::TransferError::Failed(message.into()).into()
+}
+
+/// The error raised when a file is not a valid file of its format (`format` is the format's
+/// display-name key), with the parser's own explanation as the detail.
+pub(crate) fn file_not_valid(format: &'static str, error: impl std::fmt::Display) -> GgsError {
+    crate::errors::TransferError::FileNotValid {
+        format,
+        detail: error.to_string(),
+    }
+    .into()
 }
 
 /// Maps a format library's error into the application's.

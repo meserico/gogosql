@@ -6,6 +6,7 @@
 //! [`TargetMode`] asks, reads the source and writes the rows in batches, committing every
 //! `batch_size` rows, optionally as upserts and with constraint checks switched off.
 
+use crate::errors::TransferError;
 use gogosql_abstractions::{
     CancellationToken, ColumnDefinition, GgsError, GgsResult, MetadataNode, TableDefinition, Value,
 };
@@ -321,7 +322,9 @@ pub fn plan_table(
     let columns = definition
         .columns
         .iter()
-        .filter(|c| c.computed_expression.is_none())
+        // Computed and generated columns carry no data of their own, nor does a rowversion
+        // copied into SQL Server.
+        .filter(|c| !crate::insertable::is_derived_between(c, source, target))
         .map(|c| ColumnMap {
             source: c.name.clone(),
             target: c.name.clone(),
@@ -455,6 +458,10 @@ fn target_node(map: &TableMap, qualified: &str) -> MetadataNode {
 struct ConstraintToggle {
     off: String,
     restore: String,
+    /// Whether the switch belongs to the session (PostgreSQL, MySQL, SQLite), so it can go off
+    /// before the target is emptied or dropped; SQL Server's belongs to the table, which "drop
+    /// and create" only brings into being afterwards.
+    session_wide: bool,
 }
 
 /// The query that reads the session's current check setting, where the setting is per session.
@@ -476,7 +483,7 @@ fn constraint_toggle(
     previous: Option<&str>,
 ) -> Option<ConstraintToggle> {
     let previous = previous.map(str::trim).unwrap_or_default();
-    let (off, restore) = match engine {
+    let (off, restore, session_wide) = match engine {
         Engine::PostgreSql => (
             "SET session_replication_role = replica".to_string(),
             match previous.to_ascii_lowercase().as_str() {
@@ -485,10 +492,12 @@ fn constraint_toggle(
                 _ => "SET session_replication_role = DEFAULT",
             }
             .to_string(),
+            true,
         ),
         Engine::MySql => (
             "SET FOREIGN_KEY_CHECKS = 0".to_string(),
             format!("SET FOREIGN_KEY_CHECKS = {}", u8::from(previous != "0")),
+            true,
         ),
         Engine::Sqlite => (
             "PRAGMA foreign_keys = OFF".to_string(),
@@ -496,14 +505,92 @@ fn constraint_toggle(
                 "PRAGMA foreign_keys = {}",
                 if previous == "1" { "ON" } else { "OFF" }
             ),
+            true,
         ),
         Engine::SqlServer => (
             format!("ALTER TABLE {table} NOCHECK CONSTRAINT ALL"),
             format!("ALTER TABLE {table} WITH CHECK CHECK CONSTRAINT ALL"),
+            false,
         ),
         _ => return None,
     };
-    Some(ConstraintToggle { off, restore })
+    Some(ConstraintToggle {
+        off,
+        restore,
+        session_wide,
+    })
+}
+
+/// The point of a copy at which constraint checks may be switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyPhase {
+    /// Before the target is emptied, dropped or created.
+    BeforePrepare,
+    /// Once the target table exists.
+    AfterPrepare,
+}
+
+/// Owns the "disable constraints" option of one copy: switches the checks off at the earliest
+/// point the engine allows (before TRUNCATE, DELETE or DROP where the switch is per session, so
+/// those are not refused by the very checks the option is for) and restores them exactly once,
+/// whatever path the copy leaves by.
+struct ConstraintGuard<'a> {
+    target: &'a Session,
+    toggle: Option<ConstraintToggle>,
+    off: bool,
+}
+
+impl<'a> ConstraintGuard<'a> {
+    /// Reads the session's current setting (to restore it later); switches nothing yet.
+    fn new(target: &'a Session, engine: Engine, table: &str, enabled: bool) -> GgsResult<Self> {
+        let toggle = if enabled {
+            let previous = match constraint_state_query(engine) {
+                Some(sql) => target
+                    .with_connection(|c| c.query_strings(sql, &[]))?
+                    .into_iter()
+                    .next(),
+                None => None,
+            };
+            constraint_toggle(engine, table, previous.as_deref())
+        } else {
+            None
+        };
+        Ok(Self {
+            target,
+            toggle,
+            off: false,
+        })
+    }
+
+    /// Switches the checks off if `phase` is this engine's point for it.
+    fn switch_off(&mut self, phase: CopyPhase) -> GgsResult<()> {
+        let Some(toggle) = &self.toggle else {
+            return Ok(());
+        };
+        let due = match phase {
+            CopyPhase::BeforePrepare => toggle.session_wide,
+            CopyPhase::AfterPrepare => !toggle.session_wide,
+        };
+        if due && !self.off {
+            self.target
+                .with_connection(|c| c.execute(&toggle.off, &[]))?;
+            self.off = true;
+        }
+        Ok(())
+    }
+
+    /// Puts the checks back as they were, if they were switched off.
+    fn restore(&mut self) -> GgsResult<()> {
+        match &self.toggle {
+            Some(toggle) if self.off => {
+                self.off = false;
+                self.target
+                    .with_connection(|c| c.execute(&toggle.restore, &[]))
+                    .map(|_| ())
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Copies one table. `progress` gets the rows written so far; `cancel` stops the source query
@@ -523,12 +610,63 @@ pub fn copy_table(
     if columns.is_empty() {
         return Ok(0);
     }
-    let sd = source.dialect();
     let td = target.dialect();
     let target_engine = Engine::of(&target.provider().id());
     let target_name = td.qualified_name(map.target_schema.as_deref(), &map.target_name);
 
-    run_prepare_statements(target, map, options.mode)?;
+    // Switched off before the target is prepared and restored on every way out.
+    let mut guard = ConstraintGuard::new(
+        target,
+        target_engine,
+        &target_name,
+        options.disable_constraints,
+    )?;
+    let outcome = guard
+        .switch_off(CopyPhase::BeforePrepare)
+        .and_then(|()| run_prepare_statements(target, map, options.mode))
+        .and_then(|()| guard.switch_off(CopyPhase::AfterPrepare))
+        .and_then(|()| {
+            copy_rows(
+                source,
+                target,
+                map,
+                &columns,
+                &target_name,
+                target_engine,
+                options,
+                cancel,
+                progress,
+            )
+        });
+    // When the copy failed its own error is the one reported; when it succeeded a failed restore
+    // is an error too: on SQL Server it means the copied rows break a constraint, which would
+    // otherwise stay switched off (NOCHECK) for good.
+    let restored = guard.restore();
+    let written = outcome?;
+    restored.map_err(|e| {
+        GgsError::from(TransferError::ConstraintsNotRestored {
+            table: target_name.clone(),
+            detail: e.to_string(),
+        })
+    })?;
+    Ok(written)
+}
+
+/// Reads the source and writes the rows into the prepared target.
+#[allow(clippy::too_many_arguments)]
+fn copy_rows(
+    source: &Session,
+    target: &Session,
+    map: &TableMap,
+    columns: &[&ColumnMap],
+    target_name: &str,
+    target_engine: Engine,
+    options: &CopyOptions,
+    cancel: &CancellationToken,
+    progress: &mut dyn FnMut(u64),
+) -> GgsResult<u64> {
+    let sd = source.dialect();
+    let td = target.dialect();
 
     let source_name = sd.qualified_name(
         map.source_definition.schema_name.as_deref(),
@@ -550,7 +688,28 @@ pub fn copy_table(
         .iter()
         .map(|c| td.quote_identifier(&c.target))
         .collect();
-    let col_list = target_cols.join(", ");
+    // The source's own values for an "always" identity of the target, with the engine's clause
+    // for it, only when a copied column is one (servers older than the clause have none).
+    let overriding = match crate::insertable::always_identity_probe(
+        target_engine,
+        &td.format_literal(&Value::Text(target_name.to_string())),
+    ) {
+        Some(probe) => {
+            let always = target
+                .with_connection(|c| c.query_strings(&probe, &[]))
+                .unwrap_or_default();
+            columns
+                .iter()
+                .any(|c| always.contains(&c.target))
+                .then(|| crate::insertable::overriding_clause(target_engine))
+                .flatten()
+        }
+        None => None,
+    };
+    let col_list = match overriding {
+        Some(clause) => format!("{}) {clause}", target_cols.join(", ")),
+        None => format!("{})", target_cols.join(", ")),
+    };
     let admin = target.provider().admin();
     let upsert_def = target_definition(map);
     let multi_row = !matches!(target_engine, Engine::Oracle) && !options.upsert;
@@ -561,19 +720,6 @@ pub fn copy_table(
     };
     let batch = options.batch_size.max(1);
     let mut written = 0u64;
-
-    let toggle = if options.disable_constraints {
-        let previous = match constraint_state_query(target_engine) {
-            Some(sql) => target
-                .with_connection(|c| c.query_strings(sql, &[]))?
-                .into_iter()
-                .next(),
-            None => None,
-        };
-        constraint_toggle(target_engine, &target_name, previous.as_deref())
-    } else {
-        None
-    };
 
     // One block of rows, in its own transaction on the target.
     let write_block = |block: &[Vec<Value>]| -> GgsResult<()> {
@@ -588,25 +734,28 @@ pub fn copy_table(
                             .collect::<Vec<_>>()
                             .join(",\n");
                         c.execute(
-                            &format!("INSERT INTO {target_name} ({col_list}) VALUES\n{values}"),
+                            &format!("INSERT INTO {target_name} ({col_list} VALUES\n{values}"),
                             &[],
                         )?;
                     }
                 } else {
                     for r in block {
-                        let sql =
-                            if options.upsert {
-                                let values: Vec<String> =
-                                    r.iter().map(|v| td.format_literal(v)).collect();
-                                admin.upsert(td.as_ref(), &upsert_def, &values).ok_or_else(
-                                    || GgsError::other("Upsert needs a primary key on the target."),
-                                )?
-                            } else {
-                                format!(
-                                    "INSERT INTO {target_name} ({col_list}) VALUES ({})",
-                                    literal_row(td.as_ref(), r)
-                                )
-                            };
+                        let sql = if options.upsert {
+                            let values: Vec<String> =
+                                r.iter().map(|v| td.format_literal(v)).collect();
+                            admin
+                                .upsert(td.as_ref(), &upsert_def, &values)
+                                .ok_or_else(|| {
+                                    GgsError::from(TransferError::UpsertNeedsKey(
+                                        target_name.to_string(),
+                                    ))
+                                })?
+                        } else {
+                            format!(
+                                "INSERT INTO {target_name} ({col_list} VALUES ({})",
+                                literal_row(td.as_ref(), r)
+                            )
+                        };
                         c.execute(&sql, &[])?;
                     }
                 }
@@ -623,7 +772,7 @@ pub fn copy_table(
     };
 
     // Explicit values for an identity column, which the engine may refuse without being asked.
-    let identity = match admin.identity_insert(td.as_ref(), &target_name) {
+    let identity = match admin.identity_insert(td.as_ref(), target_name) {
         Some(identity) => {
             let identity_columns =
                 target.with_connection(|c| c.query_strings(&identity.probe, &[]))?;
@@ -638,16 +787,8 @@ pub fn copy_table(
         }
         None => None,
     };
-    if let Some(toggle) = &toggle {
-        target.with_connection(|c| c.execute(&toggle.off, &[]))?;
-    }
-    if let Some(identity) = &identity
-        && let Err(e) = target.with_connection(|c| c.execute(&identity.on, &[]))
-    {
-        if let Some(toggle) = &toggle {
-            let _ = target.with_connection(|c| c.execute(&toggle.restore, &[]));
-        }
-        return Err(e);
+    if let Some(identity) = &identity {
+        target.with_connection(|c| c.execute(&identity.on, &[]))?;
     }
     // The source is read on a private connection, a batch at a time, so a large table is never
     // held in memory whole and the target (possibly the same session) stays free for the writes.
@@ -680,7 +821,7 @@ pub fn copy_table(
                     // A closed channel means the writer stopped on an error, reported below.
                     sender
                         .send(rows)
-                        .map_err(|_| GgsError::other("The target stopped accepting rows."))?;
+                        .map_err(|_| GgsError::from(TransferError::TargetStopped))?;
                     written += count;
                     progress(written);
                     Ok(())
@@ -690,7 +831,7 @@ pub fn copy_table(
         drop(sender);
         let wrote = writer
             .join()
-            .unwrap_or_else(|_| Err(GgsError::other("The target writer stopped unexpectedly.")));
+            .unwrap_or_else(|_| Err(TransferError::TargetStopped.into()));
         // The writer's own error explains a read that stopped because of it.
         wrote.and(read)
     });
@@ -699,19 +840,7 @@ pub fn copy_table(
     {
         tracing::warn!(target: "gogosql_transfer", "Switching IDENTITY_INSERT off failed: {e}");
     }
-    // Restored whatever happened. When the copy failed its own error is the one reported; when
-    // it succeeded a failed restore is an error too: on SQL Server it means the copied rows break
-    // a constraint, which would otherwise stay switched off (NOCHECK) for good.
-    let restored = match &toggle {
-        Some(toggle) => target.with_connection(|c| c.execute(&toggle.restore, &[])),
-        None => Ok(0),
-    };
     outcome?;
-    restored.map_err(|e| {
-        GgsError::other(format!(
-            "The rows were copied, but switching the constraint checks of {target_name} back on failed: {e}"
-        ))
-    })?;
     Ok(written)
 }
 
@@ -837,6 +966,23 @@ fn literal_row(dialect: &dyn Dialect, row: &[Value]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_switches_go_off_before_the_target_is_prepared() {
+        // Per-session switches go off before TRUNCATE / DELETE / DROP; SQL Server's is the
+        // table's own and waits for the table to exist.
+        for (engine, before) in [
+            (Engine::PostgreSql, true),
+            (Engine::MySql, true),
+            (Engine::Sqlite, true),
+            (Engine::SqlServer, false),
+        ] {
+            assert_eq!(
+                constraint_toggle(engine, "t", None).unwrap().session_wide,
+                before
+            );
+        }
+    }
 
     #[test]
     fn constraint_checks_return_to_the_previous_state() {
