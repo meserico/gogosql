@@ -176,13 +176,13 @@ impl MySqlDialect {
     }
 }
 
-/// Whether a session's dialect is one of MariaDB's (the provider hands out only the shared
-/// instances above, so their address tells them apart without a downcast).
+/// The [`Dialect::server_flavour`] of a MariaDB session.
+pub const MARIADB_FLAVOUR: &str = "mariadb";
+
+/// Whether a session's dialect is one of MariaDB's, as the dialect itself says: every instance,
+/// shared or bound to a session's time zone, carries its flavour.
 pub fn is_mariadb_dialect(dialect: &dyn Dialect) -> bool {
-    let address = dialect as *const dyn Dialect;
-    [&*MARIADB, &*MARIADB_NO_BACKSLASH]
-        .iter()
-        .any(|instance| std::ptr::addr_eq(address, Arc::as_ptr(instance)))
+    dialect.server_flavour() == Some(MARIADB_FLAVOUR)
 }
 
 pub const KEYWORDS: &[&str] = &[
@@ -314,6 +314,10 @@ impl Dialect for MySqlDialect {
 
     fn provider_id(&self) -> ProviderId {
         ProviderId::new(PROVIDER_KEY)
+    }
+
+    fn server_flavour(&self) -> Option<&'static str> {
+        self.mariadb.then_some(MARIADB_FLAVOUR)
     }
 
     fn splitter_options(&self) -> &SplitterOptions {

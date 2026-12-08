@@ -43,33 +43,41 @@ pub fn large_blobs_in_plsql(statement: String) -> Result<String, String> {
     let mut i = 0;
     let mut copied = 0;
     let opening = format!("{LARGE_BLOB_MARK}HEXTORAW('");
+    // Compared on bytes: every marker is ASCII, and the scan steps one byte at a time, so a
+    // non-ASCII character outside quotes never becomes a slice boundary.
+    let at = |i: usize, pattern: &[u8]| bytes[i..].starts_with(pattern);
+    let find_from = |from: usize, pattern: &[u8]| {
+        bytes[from..]
+            .windows(pattern.len())
+            .position(|w| w == pattern)
+            .map(|n| from + n)
+    };
     while i < bytes.len() {
         let b = bytes[i];
         match quote {
             Some(q) if b == q => quote = None,
             Some(_) => {}
             None if b == b'\'' || b == b'"' => quote = Some(b),
-            None if statement[i..].starts_with(&opening) => {
+            None if at(i, opening.as_bytes()) => {
                 let start = i + opening.len();
-                if let Some(len) = statement[start..].find('\'') {
+                if let Some(end) = find_from(start, b"'") {
+                    // Both ends sit on ASCII bytes, so these slices are on char boundaries.
                     body.push_str(&statement[copied..i]);
-                    blobs.push(&statement[start..start + len]);
+                    blobs.push(&statement[start..end]);
                     body.push_str(&format!("ggs_blob_{}", blobs.len()));
                     // Past the closing quote and parenthesis.
-                    i = start + len + 2;
+                    i = end + 2;
                     copied = i;
                     continue;
                 }
             }
             // Comments are skipped whole, so a quote inside one does not open a string.
-            None if statement[i..].starts_with("--") => {
-                i = statement[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            None if at(i, b"--") => {
+                i = find_from(i, b"\n").unwrap_or(bytes.len());
                 continue;
             }
-            None if statement[i..].starts_with("/*") => {
-                i = statement[i + 2..]
-                    .find("*/")
-                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+            None if at(i, b"/*") => {
+                i = find_from(i + 2, b"*/").map_or(bytes.len(), |n| n + 2);
                 continue;
             }
             None => {}
@@ -491,6 +499,17 @@ pub const KEYWORDS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_blob_scan_survives_non_ascii_outside_quotes() {
+        let hex = "AB".repeat(RAW_LITERAL_MAX_BYTES + 1);
+        let statement = format!(
+            "INSERT INTO tabellà_città (c) VALUES ({LARGE_BLOB_MARK}HEXTORAW('{hex}')) -- è\n/* ü */"
+        );
+        let block = large_blobs_in_plsql(statement).expect("one blob to build");
+        assert!(block.contains("INSERT INTO tabellà_città (c) VALUES (ggs_blob_1)"));
+        assert!(block.contains("DBMS_LOB.APPEND(ggs_blob_1"));
+    }
 
     fn routine(name: &str, is_function: bool) -> RoutineDefinition {
         RoutineDefinition {

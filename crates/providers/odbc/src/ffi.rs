@@ -1,6 +1,7 @@
-//! The two ODBC calls `odbc-api` does not wrap: `SQLStatistics` (a table's indexes) and the
-//! string fields of `SQLColAttribute` (where a result column comes from), and the reading of
-//! every catalogue result set in the system's wide encoding.
+//! The ODBC calls `odbc-api` does not wrap as the catalogue needs them: `SQLStatistics` (a
+//! table's indexes), `SQLForeignKeys` with absent (NULL) arguments, the string fields of
+//! `SQLColAttribute` (where a result column comes from), and the reading of every catalogue
+//! result set in the system's wide encoding.
 //!
 //! **Adapter** (GoF): both are exposed as safe functions over the handles `odbc-api` already
 //! owns. The text encoding matches the one `odbc-api` is built with ([`text`], and the `wide`
@@ -9,9 +10,9 @@
 
 use crate::driver::map_error;
 use gogosql_abstractions::{GgsError, GgsResult};
-use odbc_api::handles::{Record, Statement, StatementImpl};
+use odbc_api::handles::{AsStatementRef, Record, Statement};
 use odbc_api::sys::{Desc, HStmt, Len, Pointer, SqlReturn};
-use odbc_api::{Connection, Cursor, CursorImpl};
+use odbc_api::{Cursor, CursorImpl, Preallocated};
 
 /// The one place that knows how ODBC text is encoded on this system: the character unit, the
 /// matching entry points and the conversions.
@@ -37,6 +38,24 @@ pub(crate) mod text {
             table_length: i16,
             unique: u16,
             reserved: u16,
+        ) -> SqlReturn;
+
+        #[cfg_attr(not(target_os = "macos"), link_name = "SQLForeignKeysW")]
+        #[cfg_attr(target_os = "macos", link_name = "SQLForeignKeys")]
+        pub fn sql_foreign_keys(
+            statement: HStmt,
+            pk_catalog: *const Unit,
+            pk_catalog_length: i16,
+            pk_schema: *const Unit,
+            pk_schema_length: i16,
+            pk_table: *const Unit,
+            pk_table_length: i16,
+            fk_catalog: *const Unit,
+            fk_catalog_length: i16,
+            fk_schema: *const Unit,
+            fk_schema_length: i16,
+            fk_table: *const Unit,
+            fk_table_length: i16,
         ) -> SqlReturn;
     }
 
@@ -137,11 +156,24 @@ pub(crate) mod text {
             }
             let units = usize::try_from(written).unwrap_or(0) / UNIT_BYTES;
             // Truncated: room for the whole text and its terminator, once.
-            if units >= buffer.len() && buffer.len() < 4096 {
+            if units >= buffer.len() && buffer.len() < INFO_TEXT_CAP {
                 buffer = vec![0; units + 1];
                 continue;
             }
-            return Some(decode(&buffer[..units.min(buffer.len())]));
+            return Some(decode(written_text(&buffer, units)));
+        }
+    }
+
+    /// The longest `SQLGetInfo` text read, in character units.
+    pub const INFO_TEXT_CAP: usize = 4096;
+
+    /// The text a call wrote into `buffer` when it reports `units` characters: all of them when
+    /// they fit, otherwise what fits before the terminator the driver wrote in the last unit.
+    pub fn written_text(buffer: &[Unit], units: usize) -> &[Unit] {
+        if units < buffer.len() {
+            &buffer[..units]
+        } else {
+            &buffer[..buffer.len().saturating_sub(1)]
         }
     }
 
@@ -211,7 +243,7 @@ fn succeeded(ret: SqlReturn) -> bool {
 }
 
 /// The driver's first diagnostic on `statement`, as the application's database error.
-fn statement_error(statement: &StatementImpl<'_>, function: &'static str) -> GgsError {
+fn statement_error(statement: &impl Statement, function: &'static str) -> GgsError {
     let mut record = Record::with_capacity(512);
     if record.fill_from(statement, 1) {
         return map_error(odbc_api::Error::Diagnostics { record, function });
@@ -219,35 +251,53 @@ fn statement_error(statement: &StatementImpl<'_>, function: &'static str) -> Ggs
     GgsError::database(format!("{function} failed without a diagnostic."))
 }
 
-fn length(text: &[text::Unit]) -> i16 {
-    i16::try_from(text.len()).unwrap_or(i16::MAX)
+/// One catalogue-function argument: a null pointer for an absent one (ODBC reads NULL as
+/// "any", where an empty string means "objects with none"), otherwise the encoded text and its
+/// length in characters.
+struct Argument(Option<Vec<text::Unit>>);
+
+impl Argument {
+    fn new(value: Option<&str>) -> Self {
+        Self(value.filter(|v| !v.is_empty()).map(text::encode))
+    }
+
+    fn pointer(&self) -> *const text::Unit {
+        self.0.as_ref().map_or(std::ptr::null(), |t| t.as_ptr())
+    }
+
+    fn length(&self) -> i16 {
+        self.0
+            .as_ref()
+            .map_or(0, |t| i16::try_from(t.len()).unwrap_or(i16::MAX))
+    }
 }
 
-/// The index columns of `table` (catalogue and schema as the driver names them; empty for
-/// none), in index and key order, without table statistics rows ([`index_rows`]).
-pub fn statistics(
-    connection: &Connection<'_>,
-    catalog: &str,
-    schema: &str,
+/// The index columns of `table` (catalogue and schema as the driver names them; `None` or empty
+/// for "not given"), in index and key order, without table statistics rows ([`index_rows`]).
+/// The statement is the caller's, so it is published and bounded like every catalogue call.
+pub fn statistics<S: Statement + AsStatementRef>(
+    statement: Preallocated<S>,
+    catalog: Option<&str>,
+    schema: Option<&str>,
     table: &str,
 ) -> GgsResult<Vec<StatisticsRow>> {
-    let statement = connection.preallocate().map_err(map_error)?.into_handle();
+    let statement = statement.into_handle();
     let (catalog, schema, table) = (
-        text::encode(catalog),
-        text::encode(schema),
-        text::encode(table),
+        Argument::new(catalog),
+        Argument::new(schema),
+        Argument(Some(text::encode(table))),
     );
-    // SAFETY: the handle is a freshly allocated statement owned by `statement`; the buffers
-    // outlive the call and their lengths are given in characters, as SQLStatistics expects.
+    // SAFETY: a freshly allocated statement owned by `statement`; the buffers outlive the call,
+    // absent arguments are null with length zero, and lengths are in characters.
     let ret = unsafe {
         text::sql_statistics(
             statement.as_sys(),
-            catalog.as_ptr(),
-            length(&catalog),
-            schema.as_ptr(),
-            length(&schema),
-            table.as_ptr(),
-            length(&table),
+            catalog.pointer(),
+            catalog.length(),
+            schema.pointer(),
+            schema.length(),
+            table.pointer(),
+            table.length(),
             SQL_INDEX_ALL,
             SQL_QUICK,
         )
@@ -260,6 +310,48 @@ pub fn statistics(
     // NON_UNIQUE, INDEX_NAME, TYPE, ORDINAL_POSITION, COLUMN_NAME, ASC_OR_DESC.
     let rows = catalogue_rows(cursor, &[4, 6, 7, 8, 9, 10, 13])?;
     Ok(index_rows(rows))
+}
+
+/// The `SQLForeignKeys` rows of the keys `table` declares, read as `fields`: the referenced side
+/// is absent (NULL), not empty, and so are an empty catalogue and schema.
+pub fn foreign_keys<S: Statement + AsStatementRef>(
+    statement: Preallocated<S>,
+    catalog: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+    fields: &[u16],
+) -> GgsResult<Vec<Vec<Option<String>>>> {
+    let statement = statement.into_handle();
+    let none = Argument(None);
+    let (catalog, schema, table) = (
+        Argument::new(catalog),
+        Argument::new(schema),
+        Argument(Some(text::encode(table))),
+    );
+    // SAFETY: as in `statistics`.
+    let ret = unsafe {
+        text::sql_foreign_keys(
+            statement.as_sys(),
+            none.pointer(),
+            none.length(),
+            none.pointer(),
+            none.length(),
+            none.pointer(),
+            none.length(),
+            catalog.pointer(),
+            catalog.length(),
+            schema.pointer(),
+            schema.length(),
+            table.pointer(),
+            table.length(),
+        )
+    };
+    if !succeeded(ret) {
+        return Err(statement_error(&statement, "SQLForeignKeys"));
+    }
+    // SAFETY: the statement now has an open result set.
+    let cursor = unsafe { CursorImpl::new(statement) };
+    catalogue_rows(cursor, fields)
 }
 
 /// The index rows of `SQLStatistics` (fields 4, 6, 7, 8, 9, 10 and 13), without the table

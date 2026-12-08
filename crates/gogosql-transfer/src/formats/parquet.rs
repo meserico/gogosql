@@ -802,7 +802,6 @@ fn read_typed<T: DataType>(
 /// The most records asked of a column reader at once.
 const READ_STEP_ROWS: usize = 65_536;
 
-/// Reads one column of a row group as values.
 /// Reads `rows` values of one column; `first_row` (1-based) is the file row of the first, named
 /// when a text value is not UTF-8.
 fn read_column(

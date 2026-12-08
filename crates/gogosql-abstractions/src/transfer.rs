@@ -33,6 +33,48 @@ pub struct InferredColumn {
     pub source_index: Option<usize>,
 }
 
+/// A saved choice about one source column of an import: its position, when it was saved with
+/// one, and its name.
+pub trait SourceColumnChoice {
+    fn source_position(&self) -> Option<usize>;
+    fn source_name(&self) -> &str;
+}
+
+impl SourceColumnChoice for InferredColumn {
+    fn source_position(&self) -> Option<usize> {
+        self.source_index
+    }
+    fn source_name(&self) -> &str {
+        &self.name
+    }
+}
+
+impl SourceColumnChoice for ImportedColumn {
+    fn source_position(&self) -> Option<usize> {
+        self.source_index
+    }
+    fn source_name(&self) -> &str {
+        &self.source_column
+    }
+}
+
+/// The saved choice for the source column at `index` named `name`: the one saved with that
+/// position; else, among choices saved without positions (older definitions), the one with that
+/// exact name, then the one spelled alike ignoring case. The one lookup the import and its
+/// wizard share, so `Id` and `ID` keep their own choices.
+pub fn choice_for_source<'a, T: SourceColumnChoice>(
+    choices: &'a [T],
+    index: usize,
+    name: &str,
+) -> Option<&'a T> {
+    let unpositioned = || choices.iter().filter(|c| c.source_position().is_none());
+    choices
+        .iter()
+        .find(|c| c.source_position() == Some(index))
+        .or_else(|| unpositioned().find(|c| c.source_name() == name))
+        .or_else(|| unpositioned().find(|c| c.source_name().eq_ignore_ascii_case(name)))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataColumn {
     pub name: String,

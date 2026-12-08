@@ -6,8 +6,11 @@
 //! (`SQLForeignKeys`); CHECK constraints have no catalogue function, so none is listed. A native
 //! provider always describes its engine better; this exists so that an engine with no native
 //! provider is still usable.
+//!
+//! Every read runs inside [`OdbcConnection::catalogue`], which allocates each statement, so Stop
+//! and the catalogue timeout reach all of them.
 
-use crate::driver::{OdbcConnection, map_error, primary_key_columns};
+use crate::driver::{CatalogueStatements, OdbcConnection, map_error, primary_key_columns};
 use crate::ffi::{catalogue_rows, number};
 use gogosql_abstractions::{
     ColumnDefinition, ConnectionDescriptor, DetailProperty, DetailTable, ForeignKeyAction,
@@ -84,12 +87,20 @@ fn field(row: &[Option<String>], index: usize) -> String {
     row.get(index).cloned().flatten().unwrap_or_default()
 }
 
-/// The catalogue to look in. `odbc-api` takes no NULL for these arguments, and an empty catalogue
-/// means "objects with no catalogue" to drivers that have catalogues (SQL Server listed nothing),
-/// so the connection's current one is named. Drivers without catalogues report it empty and
-/// ignore the argument. Schema and table use `%`, which matches everything, for the same reason.
-fn current_catalog(odbc: &OdbcConnection) -> String {
-    odbc.native().current_catalog().unwrap_or_default()
+/// The catalogue to look in. `odbc-api` takes no NULL for the pattern arguments of `SQLTables`
+/// and `SQLColumns`, and an empty catalogue means "objects with no catalogue" to drivers that
+/// have catalogues (SQL Server listed nothing), so the connection's current one is named. Drivers
+/// without catalogues report it empty and ignore the argument. Schema and table use `%`, which
+/// matches everything, for the same reason. The exact-name calls (keys, indexes, foreign keys)
+/// pass an empty catalogue or schema as absent instead ([`absent_if_empty`]).
+fn current_catalog(statements: &CatalogueStatements) -> String {
+    statements.current_catalog()
+}
+
+/// An exact-name catalogue argument: absent (NULL, "any") when empty, never the empty string,
+/// which ODBC reads as "objects with none".
+pub fn absent_if_empty(value: &str) -> Option<&str> {
+    (!value.is_empty()).then_some(value)
 }
 
 impl OdbcCatalogReader {
@@ -100,18 +111,18 @@ impl OdbcCatalogReader {
         kind: MetadataNodeKind,
         dialect: &dyn Dialect,
     ) -> GgsResult<Vec<MetadataNode>> {
-        let odbc = native(conn)?;
-        let catalog = current_catalog(odbc);
-        // Every table is listed and filtered here: drivers disagree on whether the
-        // type filter must be quoted, and an empty answer is worse than a longer one.
-        let cursor = odbc
-            .native()
-            .preallocate()
-            .map_err(map_error)?
-            .into_tables_cursor(&catalog, "%", "%", "")
-            .map_err(map_error)?;
-        // TABLE_SCHEM, TABLE_NAME, TABLE_TYPE.
-        let rows: Vec<(String, String)> = catalogue_rows(cursor, &[2, 3, 4])?
+        let rows = native(conn)?.catalogue(|statements| {
+            let catalog = current_catalog(statements);
+            // Every table is listed and filtered here: drivers disagree on whether the
+            // type filter must be quoted, and an empty answer is worse than a longer one.
+            let cursor = statements
+                .statement()?
+                .into_tables_cursor(&catalog, "%", "%", "")
+                .map_err(map_error)?;
+            // TABLE_SCHEM, TABLE_NAME, TABLE_TYPE.
+            catalogue_rows(cursor, &[2, 3, 4])
+        })?;
+        let rows: Vec<(String, String)> = rows
             .into_iter()
             .filter(|row| field(row, 2).eq_ignore_ascii_case(table_type))
             .map(|row| (field(&row, 0), field(&row, 1)))
@@ -121,7 +132,7 @@ impl OdbcCatalogReader {
             .filter(|(_, name)| !name.is_empty())
             .map(|(owner, name)| relation_node(dialect, parent, &owner, &name, kind))
             .collect();
-        nodes.sort_by_key(|n| n.name.to_lowercase());
+        nodes.sort_by_cached_key(|n| n.name.to_lowercase());
         Ok(nodes)
     }
 
@@ -130,54 +141,57 @@ impl OdbcCatalogReader {
         conn: &mut dyn DriverConnection,
         node: &MetadataNode,
     ) -> GgsResult<Vec<OdbcColumn>> {
-        let odbc = native(conn)?;
-        let schema = node.schema_name.clone().unwrap_or_default();
-        let catalog = current_catalog(odbc);
-        let schema_pattern = if schema.is_empty() {
-            "%"
-        } else {
-            schema.as_str()
-        };
-        let cursor = odbc
-            .native()
-            .preallocate()
-            .map_err(map_error)?
-            .into_columns_cursor(&catalog, schema_pattern, &node.name, "%")
-            .map_err(map_error)?;
-        // TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, DATA_TYPE, TYPE_NAME, COLUMN_SIZE,
-        // DECIMAL_DIGITS, COLUMN_DEF, ORDINAL_POSITION, IS_NULLABLE.
-        let mut columns = Vec::new();
-        for row in catalogue_rows(cursor, &[2, 3, 4, 5, 6, 7, 9, 13, 17, 18])? {
-            let name = field(&row, 2);
-            if name.is_empty() {
-                continue;
-            }
-            // The arguments are search patterns, where an underscore stands for any character:
-            // the columns of order_item also listed those of orderXitem, and of a same-named table
-            // in another schema. Only the table asked for is kept.
-            if field(&row, 1) != node.name || (!schema.is_empty() && field(&row, 0) != schema) {
-                continue;
-            }
-            let default = field(&row, 7);
-            let small = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
-            columns.push((
-                number(&row[8]).unwrap_or(0),
-                OdbcColumn {
-                    name,
-                    type_name: declared_type(
-                        &field(&row, 4),
-                        small(3).unwrap_or(0),
-                        number(&row[5]).and_then(|n| i32::try_from(n).ok()),
-                        small(6),
-                    ),
-                    is_nullable: field(&row, 9).eq_ignore_ascii_case("YES"),
-                    default: (!default.is_empty()).then_some(default),
-                },
-            ));
-        }
-        columns.sort_by_key(|(ordinal, _)| *ordinal);
-        Ok(columns.into_iter().map(|(_, c)| c).collect())
+        let node = node.clone();
+        native(conn)?.catalogue(move |statements| columns_of(statements, &node))
     }
+}
+
+/// The columns of one table, in their declared order, on the statements of one catalogue read.
+fn columns_of(statements: &CatalogueStatements, node: &MetadataNode) -> GgsResult<Vec<OdbcColumn>> {
+    let schema = node.schema_name.clone().unwrap_or_default();
+    let catalog = current_catalog(statements);
+    let schema_pattern = if schema.is_empty() {
+        "%"
+    } else {
+        schema.as_str()
+    };
+    let cursor = statements
+        .statement()?
+        .into_columns_cursor(&catalog, schema_pattern, &node.name, "%")
+        .map_err(map_error)?;
+    // TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, DATA_TYPE, TYPE_NAME, COLUMN_SIZE,
+    // DECIMAL_DIGITS, COLUMN_DEF, ORDINAL_POSITION, IS_NULLABLE.
+    let mut columns = Vec::new();
+    for row in catalogue_rows(cursor, &[2, 3, 4, 5, 6, 7, 9, 13, 17, 18])? {
+        let name = field(&row, 2);
+        if name.is_empty() {
+            continue;
+        }
+        // The arguments are search patterns, where an underscore stands for any character:
+        // the columns of order_item also listed those of orderXitem, and of a same-named table
+        // in another schema. Only the table asked for is kept.
+        if field(&row, 1) != node.name || (!schema.is_empty() && field(&row, 0) != schema) {
+            continue;
+        }
+        let default = field(&row, 7);
+        let small = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
+        columns.push((
+            number(&row[8]).unwrap_or(0),
+            OdbcColumn {
+                name,
+                type_name: declared_type(
+                    &field(&row, 4),
+                    small(3).unwrap_or(0),
+                    number(&row[5]).and_then(|n| i32::try_from(n).ok()),
+                    small(6),
+                ),
+                is_nullable: field(&row, 9).eq_ignore_ascii_case("YES"),
+                default: (!default.is_empty()).then_some(default),
+            },
+        ));
+    }
+    columns.sort_by_key(|(ordinal, _)| *ordinal);
+    Ok(columns.into_iter().map(|(_, c)| c).collect())
 }
 
 /// The design of one table from the catalogue functions: columns, key, indexes (the key's
@@ -186,17 +200,20 @@ pub fn read_table_definition(
     conn: &mut dyn DriverConnection,
     node: &MetadataNode,
 ) -> GgsResult<TableDefinition> {
-    let columns = OdbcCatalogReader::read_columns(conn, node)?;
-    let odbc = native(conn)?;
-    let catalog = current_catalog(odbc);
+    let node = node.clone();
+    native(conn)?.catalogue(move |statements| definition_of(statements, &node))
+}
+
+/// [`read_table_definition`] on the statements of one catalogue read.
+fn definition_of(
+    statements: &CatalogueStatements,
+    node: &MetadataNode,
+) -> GgsResult<TableDefinition> {
+    let columns = columns_of(statements, node)?;
+    let catalog = current_catalog(statements);
     let schema = node.schema_name.clone().unwrap_or_default();
-    let native = odbc.native();
-    let key = primary_key_columns(
-        native.preallocate().map_err(map_error)?,
-        &catalog,
-        &schema,
-        &node.name,
-    )?;
+    let (catalog_arg, schema_arg) = (absent_if_empty(&catalog), absent_if_empty(&schema));
+    let key = primary_key_columns(statements.statement()?, catalog_arg, schema_arg, &node.name)?;
     let columns: Vec<ColumnDefinition> = columns
         .into_iter()
         .map(|c| {
@@ -215,16 +232,20 @@ pub fn read_table_definition(
         .map(|c: &ColumnDefinition| c.name.clone())
         .collect();
     let indexes = group_indexes(
-        crate::ffi::statistics(native, &catalog, &schema, &node.name)?,
+        crate::ffi::statistics(statements.statement()?, catalog_arg, schema_arg, &node.name)?,
         &key,
         &names,
     );
-    let cursor = native
-        .preallocate()
-        .map_err(map_error)?
-        .into_foreign_keys_cursor("", "", "", &catalog, &schema, &node.name)
-        .map_err(map_error)?;
-    let foreign_keys = group_foreign_keys(catalogue_rows(cursor, &FOREIGN_KEY_FIELDS)?, &node.name);
+    let foreign_keys = group_foreign_keys(
+        crate::ffi::foreign_keys(
+            statements.statement()?,
+            catalog_arg,
+            schema_arg,
+            &node.name,
+            &FOREIGN_KEY_FIELDS,
+        )?,
+        &node.name,
+    );
     Ok(TableDefinition {
         name: node.name.clone(),
         schema_name: node.schema_name.clone(),

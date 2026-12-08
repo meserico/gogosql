@@ -571,22 +571,11 @@ impl ImportModel {
         let pending = std::mem::take(&mut self.pending_columns);
         for mapping in &mut self.mappings {
             // By position; an entry saved without positions by name, exact first.
-            let Some(saved) = pending
-                .iter()
-                .find(|c| c.source_index == Some(mapping.source_index))
-                .or_else(|| {
-                    pending
-                        .iter()
-                        .filter(|c| c.source_index.is_none())
-                        .find(|c| c.source_column == mapping.source_column)
-                })
-                .or_else(|| {
-                    pending
-                        .iter()
-                        .filter(|c| c.source_index.is_none())
-                        .find(|c| c.source_column.eq_ignore_ascii_case(&mapping.source_column))
-                })
-            else {
+            let Some(saved) = gogosql_abstractions::choice_for_source(
+                &pending,
+                mapping.source_index,
+                &mapping.source_column,
+            ) else {
                 continue;
             };
             mapping.target_column = saved.target_column.clone();

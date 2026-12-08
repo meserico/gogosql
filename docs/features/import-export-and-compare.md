@@ -130,7 +130,8 @@ confirm; transfers and comparisons run in the background with a live log.
     `rowversion`) are not offered on the mapping page and are left out of the import, even
     when the file names them (a file exported from the same table); an identity generated
     `ALWAYS` keeps the file's values on PostgreSQL (`OVERRIDING SYSTEM VALUE`, in an upsert
-    too) and is left out on Oracle.
+    too) and is left out on Oracle. A target named with its database (`otherdb.dbo.t` on SQL
+    Server) is read from that database's catalogue.
   - Header names: a blank one becomes `columnN`, and names spelled alike ignoring case get
     `_2`, `_3`… (CSV, fixed-width text, Excel and Calc alike). The CSV delimiter must be one
     ASCII character other than a letter, a digit, the quote or a line break, for reading and
@@ -226,7 +227,12 @@ Copies tables from one connection to another, of the same engine or a different 
     generated `ALWAYS` too (`OVERRIDING SYSTEM VALUE`); on Oracle such a column is left out of
     the copy and numbered anew, as Oracle allows no explicit value in it. Computed and generated columns are not
     copied (the target computes its own), nor is a SQL Server `rowversion` copied into SQL
-    Server; into another engine it is copied as binary data.
+    Server; into another engine it is copied as binary data. Copying into an existing table
+    reads the target's own catalogue the same way an import does: a column the target computes
+    (a generated column, a computed column, a `rowversion`) is left out even when the source
+    column is plain data. An upsert keyed on such a column (or on an Oracle identity generated
+    `ALWAYS`) is refused before any row is written ("The upsert is keyed on column …, which the
+    target table fills itself…", `GGS-TRF-0033`); the same holds for an import.
   - Type translation reads a type as its source engine means it: an Oracle `DATE` holds a time
     and becomes a timestamp, and a SQL Server `timestamp` (`rowversion`) is binary. It keeps time zones (`TIMESTAMP(6) WITH TIME ZONE`), keeps a time with a zone a
     time, maps unsigned 64-bit integers to `NUMERIC(20, 0)` (DuckDB `UBIGINT` included) and DuckDB `HUGEINT` to `NUMERIC(38, 0)`, Oracle `INTEGER` (`NUMBER(*, 0)`) to `NUMERIC(38, 0)` and `NUMBER(*, s)` to `NUMERIC(38, s)`, a MySQL `BIT(n)` wider than one bit

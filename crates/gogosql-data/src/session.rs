@@ -711,16 +711,31 @@ impl Session {
         self.cursor_transaction.store(false, Ordering::SeqCst);
     }
 
+    /// The one check after work on the connection: a connection the driver abandoned (a call
+    /// that would not end, left to finish on its own thread) is dropped at once, whatever the
+    /// outcome; after any other failure but a cancellation the connection is probed.
+    fn after_work<R>(&self, gate: &mut Option<Box<dyn DriverConnection>>, outcome: &GgsResult<R>) {
+        if gate.as_ref().is_some_and(|c| c.is_abandoned()) {
+            self.drop_dead_connection(gate);
+        } else if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
+            self.check_alive(gate);
+        }
+    }
+
     /// After a failure: a connection that died takes the session to `Broken`.
     fn check_alive(&self, gate: &mut Option<Box<dyn DriverConnection>>) {
-        let dead = gate.as_mut().is_some_and(|c| !c.is_alive());
-        if dead {
-            gate.take();
-            *self.running_cancel.lock() = None;
-            self.mark_connection_lost();
-            self.forget_connection_state();
-            tracing::warn!(session = %self.id, "the connection died; the session is broken");
+        if gate.as_mut().is_some_and(|c| !c.is_alive()) {
+            self.drop_dead_connection(gate);
         }
+    }
+
+    /// Drops the session's connection as dead: the session is broken and reconnects on use.
+    fn drop_dead_connection(&self, gate: &mut Option<Box<dyn DriverConnection>>) {
+        gate.take();
+        *self.running_cancel.lock() = None;
+        self.mark_connection_lost();
+        self.forget_connection_state();
+        tracing::warn!(session = %self.id, "the connection died; the session is broken");
     }
 
     /// The one rule for a connection the session will not use again (it died, or it was
@@ -881,9 +896,7 @@ impl Session {
         // Raw access may write or change the schema: open cursors close first.
         self.close_cursors_before(conn.as_mut());
         let outcome = work(conn.as_mut());
-        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
-            self.check_alive(&mut gate);
-        }
+        self.after_work(&mut gate, &outcome);
         outcome
     }
 
@@ -899,9 +912,7 @@ impl Session {
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_a_read_would_end(conn.as_mut(), false);
         let outcome = work(conn.as_mut());
-        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
-            self.check_alive(&mut gate);
-        }
+        self.after_work(&mut gate, &outcome);
         outcome
     }
 
@@ -921,9 +932,7 @@ impl Session {
         if let Some(id) = registration {
             cancel.unregister(id);
         }
-        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
-            self.check_alive(&mut gate);
-        }
+        self.after_work(&mut gate, &outcome);
         outcome
     }
 
@@ -943,9 +952,7 @@ impl Session {
         if let Some(id) = registration {
             cancel.unregister(id);
         }
-        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
-            self.check_alive(&mut gate);
-        }
+        self.after_work(&mut gate, &outcome);
         outcome
     }
 
@@ -967,9 +974,7 @@ impl Session {
         if let Some(id) = registration {
             cancel.unregister(id);
         }
-        if outcome.as_ref().is_err_and(|e| !e.is_cancelled()) {
-            self.check_alive(&mut gate);
-        }
+        self.after_work(&mut gate, &outcome);
         outcome
     }
 

@@ -1,12 +1,17 @@
 //! Which columns of a table take explicit values in an INSERT: the one rule the data section of a
-//! script and the database copy share.
+//! script, an import and the database copy share (from a definition with [`insertable_columns`],
+//! from an existing target's catalogue with [`TargetColumns`]).
 //!
 //! A column the engine derives from the others (a computed or generated column, SQL Server's
 //! `rowversion`) never takes a value: writing one fails the INSERT. An identity the engine
 //! "always" generates takes one only where the engine has a clause to override it (PostgreSQL's
 //! `OVERRIDING SYSTEM VALUE`); elsewhere (Oracle) it is left out and numbered anew.
 
-use gogosql_abstractions::{ColumnDefinition, TableDefinition, Value};
+use crate::errors::TransferError;
+use gogosql_abstractions::{
+    CancellationToken, ColumnDefinition, GgsError, GgsResult, TableDefinition, Value,
+};
+use gogosql_data::DriverConnection;
 use gogosql_data::admin::Engine;
 use gogosql_sql::Dialect;
 
@@ -39,58 +44,77 @@ pub fn overriding_clause(engine: Engine) -> Option<&'static str> {
     (engine == Engine::PostgreSql).then_some("OVERRIDING SYSTEM VALUE")
 }
 
+/// A table an import or a copy writes into, by its unquoted parts. `database` is the catalogue
+/// part of a three-part name (`otherdb.dbo.t` on SQL Server): kept so the probes read the
+/// catalogue of that database, never the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetTable<'a> {
+    pub database: Option<&'a str>,
+    pub schema: Option<&'a str>,
+    pub table: &'a str,
+}
+
+impl<'a> TargetTable<'a> {
+    /// The name the engine's own functions take (`OBJECT_ID`, `regclass`), quoted.
+    fn quoted(&self, d: &dyn Dialect) -> String {
+        let name = d.qualified_name(self.schema, self.table);
+        match self.database {
+            Some(db) => format!("{}.{name}", d.quote_identifier(db)),
+            None => name,
+        }
+    }
+
+    /// The prefix that points a catalogue view at the target's database (`[db].`), or nothing.
+    fn catalogue_prefix(&self, d: &dyn Dialect) -> String {
+        self.database
+            .map(|db| format!("{}.", d.quote_identifier(db)))
+            .unwrap_or_default()
+    }
+}
+
 /// The query listing the columns of a table whose identity the engine generates "always":
 /// PostgreSQL (written with [`overriding_clause`]) and Oracle (left out, see
-/// [`split_always_identities`]). A server that predates identities fails it, which means none.
-pub fn always_identity_probe(
-    engine: Engine,
-    d: &dyn Dialect,
-    schema: Option<&str>,
-    table: &str,
-) -> Option<String> {
+/// [`TargetColumns::split`]). A server that predates identities fails it, which means none.
+fn always_identity_probe(engine: Engine, d: &dyn Dialect, target: &TargetTable) -> Option<String> {
     let literal = |text: &str| d.format_literal(&Value::Text(text.to_string()));
     match engine {
         Engine::PostgreSql => Some(format!(
             "SELECT a.attname FROM pg_catalog.pg_attribute a \
              WHERE a.attrelid = {}::regclass AND a.attidentity = 'a' \
              AND NOT a.attisdropped",
-            literal(&d.qualified_name(schema, table))
+            literal(&target.quoted(d))
         )),
         Engine::Oracle => Some(format!(
             "SELECT column_name FROM all_tab_identity_columns \
              WHERE owner = {} AND table_name = {} AND generation_type = 'ALWAYS'",
-            schema.map_or_else(
+            target.schema.map_or_else(
                 || "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')".to_string(),
                 literal
             ),
-            literal(table)
+            literal(target.table)
         )),
         _ => None,
     }
 }
 
 /// The query listing the columns of a table the engine computes itself (generated or computed
-/// columns, SQL Server's `rowversion`): an import into an existing table leaves them out, as
-/// [`is_derived`] does from a table definition. A server whose catalogue lacks the columns asked
-/// for fails it, which means none.
-pub fn derived_columns_probe(
-    engine: Engine,
-    d: &dyn Dialect,
-    schema: Option<&str>,
-    table: &str,
-) -> Option<String> {
+/// columns, SQL Server's `rowversion`), as [`is_derived`] tells from a table definition. A server
+/// whose catalogue lacks the columns asked for fails it, which means none.
+fn derived_columns_probe(engine: Engine, d: &dyn Dialect, target: &TargetTable) -> Option<String> {
     let literal = |text: &str| d.format_literal(&Value::Text(text.to_string()));
+    let (schema, table) = (target.schema, target.table);
     match engine {
         Engine::PostgreSql => Some(format!(
             "SELECT a.attname FROM pg_catalog.pg_attribute a \
              WHERE a.attrelid = {}::regclass AND a.attnum > 0 AND a.attgenerated <> '' \
              AND NOT a.attisdropped",
-            literal(&d.qualified_name(schema, table))
+            literal(&target.quoted(d))
         )),
         Engine::SqlServer => Some(format!(
-            "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID({}) \
+            "SELECT name FROM {}sys.columns WHERE object_id = OBJECT_ID({}) \
              AND (is_computed = 1 OR system_type_id = 189)",
-            gogosql_sql::unicode_literal(d, &d.qualified_name(schema, table))
+            target.catalogue_prefix(d),
+            gogosql_sql::unicode_literal(d, &target.quoted(d))
         )),
         Engine::MySql => Some(format!(
             "SELECT column_name FROM information_schema.columns \
@@ -127,26 +151,77 @@ pub fn derived_columns_probe(
     }
 }
 
-/// The shared rule for "always" identities among the columns an INSERT names (by their target
-/// names): where the engine has [`overriding_clause`] they keep their values and the clause is
-/// returned when one is among them; elsewhere (Oracle) they are left out and numbered anew, as
-/// [`insertable_columns`] does for scripts. Returns which columns to keep and the clause.
-pub fn split_always_identities<'a>(
-    engine: Engine,
-    names: impl IntoIterator<Item = &'a str>,
-    always: &[String],
-) -> (Vec<bool>, Option<&'static str>) {
-    let clause = overriding_clause(engine);
-    let mut any = false;
-    let keep = names
-        .into_iter()
-        .map(|n| {
-            let is_always = always.iter().any(|a| a == n);
-            any |= is_always;
-            !is_always || clause.is_some()
+/// What an existing target table says about its columns, read from its catalogue: those the
+/// engine computes itself and the identities it always generates. The one rule an import and a
+/// database copy follow for a table that is already there (scripts use [`insertable_columns`] on
+/// a definition instead).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TargetColumns {
+    derived: Vec<String>,
+    always: Vec<String>,
+}
+
+impl TargetColumns {
+    /// Asks the target's catalogue. A probe the server cannot answer (an older server, a table
+    /// not there yet) means none; a cancel or a lost connection stops the caller.
+    pub fn read(
+        conn: &mut dyn DriverConnection,
+        engine: Engine,
+        d: &dyn Dialect,
+        target: &TargetTable,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Self> {
+        let mut read = |probe: Option<String>| -> GgsResult<Vec<String>> {
+            let Some(probe) = probe else {
+                return Ok(Vec::new());
+            };
+            cancel.check()?;
+            match conn.query_strings(&probe, &[]) {
+                Ok(names) => Ok(names),
+                Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
+                Err(e) if e.is_connection_lost() => Err(e),
+                Err(_) => Ok(Vec::new()),
+            }
+        };
+        Ok(Self {
+            derived: read(derived_columns_probe(engine, d, target))?,
+            always: read(always_identity_probe(engine, d, target))?,
         })
-        .collect();
-    (keep, clause.filter(|_| any))
+    }
+
+    /// Which of the columns an INSERT names (by their target names) it may write, and the clause
+    /// it needs: a column the engine computes never; an "always" identity with the engine's
+    /// [`overriding_clause`], left out where it has none (Oracle: numbered anew).
+    pub fn split<'a>(
+        &self,
+        engine: Engine,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> (Vec<bool>, Option<&'static str>) {
+        let clause = overriding_clause(engine);
+        let mut any = false;
+        let keep = names
+            .into_iter()
+            .map(|n| {
+                if self.derived.iter().any(|d| d == n) {
+                    return false;
+                }
+                let is_always = self.always.iter().any(|a| a == n);
+                any |= is_always;
+                !is_always || clause.is_some()
+            })
+            .collect();
+        (keep, clause.filter(|_| any))
+    }
+
+    /// Refuses an upsert keyed on a column [`Self::split`] leaves out: the key would be missing
+    /// from every statement (an Oracle identity generated ALWAYS, a computed column).
+    pub fn check_upsert_keys(&self, engine: Engine, keys: &[String]) -> GgsResult<()> {
+        let (keep, _) = self.split(engine, keys.iter().map(String::as_str));
+        match keys.iter().zip(keep).find(|(_, keep)| !keep) {
+            Some((key, _)) => Err(TransferError::UpsertKeyNotWritable(key.clone()).into()),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The columns of a table an INSERT on `engine` writes, and the clause it needs for them.
@@ -228,15 +303,28 @@ mod tests {
     }
 
     #[test]
-    fn always_identities_are_overridden_or_left_out() {
-        let always = vec!["ID".to_string()];
-        let (keep, clause) = split_always_identities(Engine::Oracle, ["ID", "NAME"], &always);
-        assert_eq!(keep, [false, true]);
+    fn target_columns_drop_derived_and_split_always_identities() {
+        let target = TargetColumns {
+            derived: vec!["TOTAL".into()],
+            always: vec!["ID".into()],
+        };
+        let (keep, clause) = target.split(Engine::Oracle, ["ID", "NAME", "TOTAL"]);
+        assert_eq!(keep, [false, true, false]);
         assert_eq!(clause, None);
-        let (keep, clause) = split_always_identities(Engine::PostgreSql, ["ID", "NAME"], &always);
-        assert_eq!(keep, [true, true]);
+        let (keep, clause) = target.split(Engine::PostgreSql, ["ID", "NAME", "TOTAL"]);
+        assert_eq!(keep, [true, true, false]);
         assert_eq!(clause, Some("OVERRIDING SYSTEM VALUE"));
-        let (_, clause) = split_always_identities(Engine::PostgreSql, ["NAME"], &always);
+        let (_, clause) = target.split(Engine::PostgreSql, ["NAME"]);
         assert_eq!(clause, None);
+        // An upsert keyed on a column left out is refused with its own reason.
+        let error = target
+            .check_upsert_keys(Engine::Oracle, &["ID".into()])
+            .unwrap_err();
+        assert!(format!("{error:?}").contains("GGS-TRF-0033"), "{error:?}");
+        assert!(
+            target
+                .check_upsert_keys(Engine::PostgreSql, &["ID".into()])
+                .is_ok()
+        );
     }
 }

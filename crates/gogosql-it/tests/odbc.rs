@@ -493,3 +493,53 @@ fn connect_every_result_of_a_command_is_read() {
     ));
     assert!(failed.is_err(), "the duplicate key must be reported");
 }
+
+/// A catalogue read blocked on the server (another session holds pg_class exclusively), on a
+/// driver that does not pass `SQLCancel` on to its catalogue functions, ends at Stop at once as
+/// a cancellation: the connection is abandoned and the session reconnects on the next use.
+/// The read runs on a thread with its own limit, so the test itself can never hang.
+#[test]
+#[ignore = "needs an ODBC driver and server (GOGOSQL_IT_ODBC)"]
+fn metadata_catalogue_read_stops() {
+    use std::time::Duration;
+    let s = session();
+    let locker = session();
+    let folder = MetadataNode::folder(
+        gogosql_provider_odbc::catalog::TABLES_FOLDER_ID,
+        "Metadata_Tables",
+        None,
+    );
+    // Both connections are open (and the driver's own start-up reads done) before the lock.
+    assert!(s.children(&folder).is_ok());
+    exec_raw(&locker, "BEGIN");
+    exec_raw(
+        &locker,
+        "LOCK TABLE pg_catalog.pg_class IN ACCESS EXCLUSIVE MODE",
+    );
+    s.invalidate(None);
+    let cancel = CancellationToken::new();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    {
+        let (s, folder, cancel) = (s.clone(), folder.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let outcome = s.children_cancellable(&folder, &cancel);
+            let _ = sender.send((outcome, started.elapsed()));
+        });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    cancel.cancel();
+    let answer = receiver.recv_timeout(Duration::from_secs(20));
+    // Release the lock whatever happened, so the server (and the abandoned read) can go on.
+    exec_raw(&locker, "ROLLBACK");
+    let (outcome, elapsed) = answer.expect("the catalogue read did not end at Stop");
+    assert!(
+        matches!(outcome, Err(ref e) if e.is_cancelled()),
+        "{outcome:?}"
+    );
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+    // The next use reconnects and reads the catalogue again.
+    s.invalidate(None);
+    assert!(s.children(&folder).is_ok());
+    assert!(s.take_reconnected());
+}

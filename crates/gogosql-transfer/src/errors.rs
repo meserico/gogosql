@@ -31,6 +31,9 @@ pub enum TransferError {
     SavedFormatMissing(String),
     /// A database copy in upsert mode, into a table without a primary key.
     UpsertNeedsKey(String),
+    /// An upsert keyed on a column the target never takes a value for (an Oracle identity
+    /// generated ALWAYS, a computed column).
+    UpsertKeyNotWritable(String),
     /// The writer of a database copy stopped; its own error is reported with this one.
     TargetStopped,
     /// The rows were copied, but the target's constraint checks could not be switched back on.
@@ -143,6 +146,9 @@ impl From<TransferError> for GgsError {
                 detail("GGS-TRF-0032", "Error_ParquetValueLossy")
                     .arg(column)
                     .arg(value)
+            }
+            E::UpsertKeyNotWritable(column) => {
+                detail("GGS-TRF-0033", "Error_UpsertKeyNotWritable").arg(column)
             }
             E::Failed(d) => detail("GGS-TRF-0100", "Error_TransferFailed")
                 .arg(&d)

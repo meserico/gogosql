@@ -2668,6 +2668,7 @@
   "Error_CopyFormatUnknown": "Rows cannot be copied as {0}.",
   "Error_SavedExportFormatMissing": "The format of this saved export is not available.",
   "Error_CopyUpsertNeedsKey": "Upsert needs a primary key on the target table {0}.",
+  "Error_UpsertKeyNotWritable": "The upsert is keyed on column {0}, which the target table fills itself (an identity generated ALWAYS or a computed column), so no row can carry it: key the upsert on other columns or turn it off.",
   "Error_CopyTargetStopped": "The target stopped accepting rows.",
   "Error_CopyConstraintsNotRestored": "The rows were copied, but the constraint checks of {0} could not be switched back on.",
   "Error_SheetTooManyColumns": "A worksheet holds at most {0} columns; this table has {1}.",

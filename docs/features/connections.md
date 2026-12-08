@@ -208,7 +208,10 @@ Moves saved connections between machines.
   encryption they are readable by anyone with the file. An export file can come from anyone, so nothing in it runs when you connect:
   on import the **Password command** and the **SQL run after connecting** are removed (a
   password taken from a command becomes **Ask every time**), and so is an ODBC connection
-  string whose `Driver` or `Setup` names a library by path. The message after the import names
+  string that makes the driver manager load or write a file of its choosing: a `Driver` or
+  `Setup` naming a library by path or by library file (`.dll`, `.so`, `.dylib`), a `FileDSN`
+  (whose own `Driver` could name any library) or a `SaveFile` (which writes the whole string,
+  password included, to a path). The message after the import names
   the connections that had such settings ("Settings that run a command or SQL when connecting
   … were not imported for: …"); set them again by hand if you trust the file.
 
@@ -306,7 +309,15 @@ Reaches any engine that has an ODBC driver when GoGoSql has no native provider f
     `--` inside one does not end a statement.
   - The explorer lists **Tables** and **Views** (each annotated with its schema) and their
     columns, through the driver's catalogue functions, read in the wide (Unicode) encoding so
-    a name in any code page and of any length is listed whole.
+    a name in any code page and of any length is listed whole. Every catalogue read (a tree
+    level, a table's design, its details) runs on a worker thread with published statements:
+    Stop sends `SQLCancel` to it, and so does a 30-second deadline. When the driver has not
+    ended the read 2 seconds later (one that runs its catalogue functions on statements of its
+    own, as the PostgreSQL ODBC driver does, never passes the cancel on), the read is
+    abandoned: the explorer gets the cancellation (or the timeout error) at once, the blocked
+    call keeps its connection until the driver returns and then closes it, and the session
+    reconnects on the next use. Key, index and foreign-key lookups pass an empty
+    catalogue or schema as absent (any), not as "objects with none".
   - The connection shown in diagnostics masks every key that holds a secret (any key naming a
     password, passphrase, secret, token or credential).
   - **Design table** reads the columns (with length and precision), the primary key, the

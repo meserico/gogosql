@@ -733,25 +733,32 @@ fn copy_rows(
     let sd = source.dialect();
     let td = target.session().dialect();
 
-    // "Always" identities of the target: kept with the engine's clause where it has one,
-    // otherwise left out and numbered anew (servers older than identities have none).
-    let always = crate::insertable::always_identity_probe(
-        target_engine,
-        td.as_ref(),
-        map.target_schema.as_deref(),
-        &map.target_name,
-    )
-    .map(|probe| {
-        target
-            .run(cancel, |c| c.query_strings(&probe, &[]))
-            .unwrap_or_default()
-    })
-    .unwrap_or_default();
-    let (keep, overriding) = crate::insertable::split_always_identities(
-        target_engine,
-        columns.iter().map(|c| c.target.as_str()),
-        &always,
-    );
+    // What the target table says about its columns, read from its catalogue (the same rule an
+    // import follows): those it computes itself are left out, an "always" identity keeps its
+    // values with the engine's clause or is left out and numbered anew where there is none.
+    let target_columns = target.run(cancel, |c| {
+        crate::insertable::TargetColumns::read(
+            c,
+            target_engine,
+            td.as_ref(),
+            &crate::insertable::TargetTable {
+                database: None,
+                schema: map.target_schema.as_deref(),
+                table: &map.target_name,
+            },
+            cancel,
+        )
+    })?;
+    let upsert_keys: Vec<String> = target_definition(map)
+        .primary_key_columns()
+        .iter()
+        .map(|c| c.name.clone())
+        .collect();
+    if options.upsert {
+        target_columns.check_upsert_keys(target_engine, &upsert_keys)?;
+    }
+    let (keep, overriding) =
+        target_columns.split(target_engine, columns.iter().map(|c| c.target.as_str()));
     let columns: Vec<&ColumnMap> = columns
         .iter()
         .zip(&keep)
@@ -790,11 +797,6 @@ fn copy_rows(
     // The upsert names the columns written, without those left out above, keyed by the
     // target's primary key.
     let upsert_columns: Vec<String> = columns.iter().map(|c| c.target.clone()).collect();
-    let upsert_keys: Vec<String> = target_definition(map)
-        .primary_key_columns()
-        .iter()
-        .map(|c| c.name.clone())
-        .collect();
     let multi_row = !matches!(target_engine, Engine::Oracle) && !options.upsert;
     let chunk = if target_engine == Engine::SqlServer {
         900

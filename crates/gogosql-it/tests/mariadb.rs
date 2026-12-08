@@ -135,3 +135,32 @@ fn mcp_transactions_follow_the_session() {
     let t = table(&s, "mcp_tx");
     mcp_transaction_scenario(&s, &t, Some("START TRANSACTION"));
 }
+
+/// Audit cycle 19: with a fixed session time zone the session's dialect is its own instance;
+/// it must still be read as MariaDB, so the analyzed plan comes from `ANALYZE FORMAT=JSON`.
+#[test]
+#[ignore = "needs MariaDB (scripts/integration-tests.py mariadb)"]
+fn explain_analyze_with_a_session_zone() {
+    let admin = session();
+    exec_raw(&admin, "SET GLOBAL time_zone = '+00:00'");
+    let s = session();
+    exec_raw(&admin, "SET GLOBAL time_zone = 'SYSTEM'");
+    assert!(gogosql_provider_mysql::dialect::is_mariadb_dialect(
+        s.dialect().as_ref()
+    ));
+    let t = table(&s, "plan_zone");
+    let options = PlanOptions {
+        analyze: true,
+        ..Default::default()
+    };
+    let plan = s
+        .explain_with(
+            &format!("SELECT * FROM {t} WHERE name <> 'x'"),
+            options,
+            &CancellationToken::none(),
+            30,
+        )
+        .expect("ANALYZE FORMAT=JSON");
+    assert!(plan.has_tree(), "{}", plan.text);
+    assert_eq!(plan.roots[0].operation, "query_block");
+}

@@ -115,6 +115,13 @@ pub trait DriverConnection: Send {
         None
     }
 
+    /// Whether the driver gave the connection up: a call that would not end, even after a
+    /// cancel, was left to finish on its own thread. The session drops such a connection after
+    /// the work that abandoned it and reconnects on the next use; nothing else is called on it.
+    fn is_abandoned(&self) -> bool {
+        false
+    }
+
     /// Whether the connection is still usable.
     fn is_alive(&mut self) -> bool {
         true

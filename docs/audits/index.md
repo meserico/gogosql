@@ -173,3 +173,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Providers: PostgreSQL and SQL Server (cycle 18)](2026-12-08-c18-postgresql-sqlserver.md) | 1 | 6 | 6 | Fixed |
 | [Providers: MySQL, Oracle and ODBC (cycle 18)](2026-12-08-c18-mysql-oracle-odbc.md) | 1 | 4 | 3 | Fixed |
 | [Providers: DuckDB and SQLite (cycle 18)](2026-12-08-c18-duckdb-sqlite.md) | 1 | 2 | 2 | Fixed |
+
+## Cycle 19 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Providers: Oracle and MySQL dialects, DDL and plans, coverage pass (cycle 19)](2026-12-08-c19-oracle-mysql-coverage.md) | 0 | 1 | 1 | Fixed |
+| [Providers: ODBC catalogue, FFI and dialect, coverage pass (cycle 19)](2026-12-08-c19-odbc-coverage.md) | 0 | 2 | 3 | Fixed |
+| [Transfer: regressions from cycles 15 to 18 (cycle 19)](2026-12-08-c19-transfer-regressions.md) | 0 | 1 | 5 | Fixed |

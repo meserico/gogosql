@@ -620,6 +620,42 @@ fn a_driver_named_by_path_is_an_executable_parameter() {
 }
 
 #[test]
+fn file_dsns_save_files_and_library_files_are_executable_parameters() {
+    let provider = OdbcProvider;
+    let flagged = |text: &str| {
+        !provider
+            .executable_parameters(&descriptor(&[(CONNECTION_STRING_PARAMETER, text)]))
+            .is_empty()
+    };
+    assert!(flagged("FileDSN=\\\\host\\share\\x.dsn"));
+    assert!(flagged("filedsn=x.dsn;Uid=a"));
+    assert!(flagged("Dsn=x;SAVEFILE=out.dsn"));
+    assert!(flagged("Driver=evil.dll;Server=h"));
+    assert!(flagged("Driver={libevil.so.2};Server=h"));
+    assert!(flagged("Driver=x;Setup=libsetup.dylib"));
+    assert!(!flagged("Driver={PostgreSQL Unicode};Server=h;SaveFile="));
+    assert!(!flagged("Dsn=x;Server=so.example.com"));
+}
+
+#[test]
+fn exact_catalogue_arguments_are_absent_when_empty() {
+    assert_eq!(catalog::absent_if_empty(""), None);
+    assert_eq!(catalog::absent_if_empty("dbo"), Some("dbo"));
+}
+
+#[test]
+fn truncated_info_text_leaves_out_the_terminator() {
+    use ffi::text::{Unit, encode, written_text};
+    let mut buffer: Vec<Unit> = encode("abcd");
+    buffer.push(0);
+    // The whole text fits.
+    assert_eq!(written_text(&buffer, 4), &buffer[..4]);
+    // The driver reports more than fits: the last unit is its terminator.
+    assert_eq!(written_text(&buffer, 9), &buffer[..4]);
+    assert!(written_text(&[], 3).is_empty());
+}
+
+#[test]
 fn every_secret_looking_key_is_masked() {
     let parsed = OdbcConnectionString::parse(
         "Dsn=x;Uid=ada;Token=t1;AccessToken=t2;ClientSecret=s1;KeyPassword=k1;SecretKey=s2;PrivateKeyPassphrase=p1",

@@ -58,6 +58,8 @@ pub struct FakeServer {
     pub log: Mutex<Vec<String>>,
     pub params: Mutex<Vec<Vec<Parameter>>>,
     pub alive: AtomicBool,
+    /// What [`DriverConnection::is_abandoned`] answers.
+    pub abandoned: AtomicBool,
     pub cancelled: AtomicUsize,
     pub connects: AtomicUsize,
     pub last_options: Mutex<Option<CommandOptions>>,
@@ -83,6 +85,7 @@ impl FakeServer {
             log: Mutex::new(Vec::new()),
             params: Mutex::new(Vec::new()),
             alive: AtomicBool::new(true),
+            abandoned: AtomicBool::new(false),
             cancelled: AtomicUsize::new(0),
             connects: AtomicUsize::new(0),
             last_options: Mutex::new(None),
@@ -200,6 +203,9 @@ impl DriverConnection for FakeConnection {
     }
     fn is_alive(&mut self) -> bool {
         self.server.alive.load(Ordering::SeqCst)
+    }
+    fn is_abandoned(&self) -> bool {
+        self.server.abandoned.load(Ordering::SeqCst)
     }
     fn transaction_status(&mut self) -> Option<GgsResult<crate::driver::ServerTransaction>> {
         (*self.server.transaction_status.lock()).map(Ok)

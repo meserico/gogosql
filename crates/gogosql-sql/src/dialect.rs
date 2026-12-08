@@ -57,6 +57,13 @@ pub trait Dialect: Send + Sync {
 
     // ---- hooks with standard defaults ---------------------------------------------------------
 
+    /// The server family this dialect was read from, when one engine key serves several (MariaDB
+    /// under the MySQL provider); `None` for the engine's main line. The dialect owns it, so a
+    /// collaborator handed `&dyn Dialect` asks it rather than guessing.
+    fn server_flavour(&self) -> Option<&'static str> {
+        None
+    }
+
     fn row_limit_placement(&self) -> RowLimitPlacement {
         RowLimitPlacement::TrailingLimit
     }

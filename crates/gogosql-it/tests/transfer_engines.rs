@@ -724,3 +724,106 @@ fn transfer_mssql_to_duckdb_types() {
     exec_raw(&m, "DROP TABLE dbo.xfer_ms");
     finish(failures);
 }
+
+/// Appends the rows of `source_table` into the existing `target_table`, whose `total` the target
+/// computes itself: the copy must leave that column out (as the target's catalogue says), not
+/// fail every INSERT.
+fn append_into_generated(
+    source: &Session,
+    source_table: &str,
+    target: &Session,
+    target_schema: &str,
+    target_table: &str,
+) {
+    let n = node(source, source_table);
+    let definition = source.table_definition(&n).unwrap().unwrap();
+    let mut map = db_copy::plan_table(
+        &n,
+        definition,
+        Engine::of(&source.provider().id()),
+        Engine::of(&target.provider().id()),
+        Some(target_schema.to_string()),
+    );
+    map.target_name = target_table.to_string();
+    let options = CopyOptions {
+        mode: TargetMode::Append,
+        batch_size: 2,
+        ..CopyOptions::default()
+    };
+    let copy_target = db_copy::CopyTarget::open(target, &CancellationToken::none()).unwrap();
+    let written = db_copy::copy_table(
+        source,
+        &copy_target,
+        &map,
+        &options,
+        &CancellationToken::none(),
+        &mut |_| {},
+    )
+    .unwrap_or_else(|e| panic!("append into {target_table}: {e}"));
+    assert_eq!(written, 2);
+}
+
+#[test]
+#[ignore = "needs PostgreSQL and SQL Server (scripts/integration-tests.py)"]
+fn transfer_postgres_to_mssql_append_into_computed_column() {
+    let p = postgres();
+    let m = mssql();
+    try_raw(&p, "DROP TABLE IF EXISTS it.gen_src_pg");
+    exec_raw(
+        &p,
+        "CREATE TABLE it.gen_src_pg (id INT PRIMARY KEY, a INT, total INT)",
+    );
+    exec_raw(
+        &p,
+        "INSERT INTO it.gen_src_pg VALUES (1, 2, 99), (2, 5, 99)",
+    );
+    try_raw(&m, "DROP TABLE dbo.gen_dst_ms");
+    exec_raw(
+        &m,
+        "CREATE TABLE dbo.gen_dst_ms (id INT PRIMARY KEY, a INT, total AS (a * 2))",
+    );
+    append_into_generated(&p, "gen_src_pg", &m, "dbo", "gen_dst_ms");
+    let mut failures = Failures::new();
+    expect_row(
+        &mut failures,
+        &m,
+        "SELECT CAST(a AS VARCHAR(9)), CAST(total AS VARCHAR(9)) FROM dbo.gen_dst_ms WHERE id = 2",
+        &[Some("5"), Some("10")],
+    );
+    exec_raw(&m, "DROP TABLE dbo.gen_dst_ms");
+    exec_raw(&p, "DROP TABLE it.gen_src_pg");
+    finish(failures);
+}
+
+#[test]
+#[ignore = "needs SQL Server and PostgreSQL (scripts/integration-tests.py)"]
+fn transfer_mssql_to_postgres_append_into_generated_column() {
+    let m = mssql();
+    let p = postgres();
+    try_raw(&m, "DROP TABLE dbo.gen_src_ms");
+    exec_raw(
+        &m,
+        "CREATE TABLE dbo.gen_src_ms (id INT PRIMARY KEY, a INT, total INT)",
+    );
+    exec_raw(
+        &m,
+        "INSERT INTO dbo.gen_src_ms VALUES (1, 2, 99), (2, 5, 99)",
+    );
+    try_raw(&p, "DROP TABLE IF EXISTS it.gen_dst_pg");
+    exec_raw(
+        &p,
+        "CREATE TABLE it.gen_dst_pg (id INT PRIMARY KEY, a INT, \
+         total INT GENERATED ALWAYS AS (a * 2) STORED)",
+    );
+    append_into_generated(&m, "gen_src_ms", &p, "it", "gen_dst_pg");
+    let mut failures = Failures::new();
+    expect_row(
+        &mut failures,
+        &p,
+        "SELECT a::text, total::text FROM it.gen_dst_pg WHERE id = 2",
+        &[Some("5"), Some("10")],
+    );
+    exec_raw(&p, "DROP TABLE it.gen_dst_pg");
+    exec_raw(&m, "DROP TABLE dbo.gen_src_ms");
+    finish(failures);
+}

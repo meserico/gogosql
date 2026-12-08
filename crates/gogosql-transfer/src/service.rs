@@ -502,23 +502,18 @@ impl TransferService {
         // Columns no import may write are not offered as targets.
         let dialect = endpoint.dialect();
         let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
-        let (derived, always) = unwritable_columns(
+        let target = target_columns(
             conn.as_mut(),
             engine,
             dialect.as_ref(),
             qualified_name,
             cancel,
         )?;
-        let (keep, _) = crate::insertable::split_always_identities(
-            engine,
-            columns.iter().map(|c| c.name.as_str()),
-            &always,
-        );
+        let (keep, _) = target.split(engine, columns.iter().map(|c| c.name.as_str()));
         let columns: Vec<DriverColumn> = columns
             .into_iter()
             .zip(keep)
-            .filter(|(c, keep)| *keep && !derived.iter().any(|d| d == &c.name))
-            .map(|(c, _)| c)
+            .filter_map(|(c, keep)| keep.then_some(c))
             .collect();
         Ok(Some(schema_of(&columns, false)))
     }
@@ -638,6 +633,7 @@ impl TransferService {
             dialect.as_ref(),
             target,
             mappings,
+            &request.upsert_keys,
             cancel,
         )?;
         if mappings.is_empty() {
@@ -1809,23 +1805,12 @@ pub fn create_table_statement(
     let declarations: Vec<String> = mappings
         .iter()
         .map(|mapping| {
-            // By source position: `Id` and `ID` are two columns with their own types. A
-            // definition saved without positions falls back to the name, exact first.
-            let found = inferred
-                .iter()
-                .find(|c| c.source_index == Some(mapping.source_index))
-                .or_else(|| {
-                    inferred
-                        .iter()
-                        .filter(|c| c.source_index.is_none())
-                        .find(|c| c.name == mapping.source_column)
-                })
-                .or_else(|| {
-                    inferred
-                        .iter()
-                        .filter(|c| c.source_index.is_none())
-                        .find(|c| c.name.eq_ignore_ascii_case(&mapping.source_column))
-                });
+            // By source position: `Id` and `ID` are two columns with their own types.
+            let found = gogosql_abstractions::choice_for_source(
+                inferred,
+                mapping.source_index,
+                &mapping.source_column,
+            );
             let type_name = match found {
                 Some(c) if c.type_name.as_deref().is_some_and(|t| !t.trim().is_empty()) => c
                     .type_name
@@ -1901,7 +1886,6 @@ fn read_column_types(
         .collect())
 }
 
-/// The parameterized INSERT every row of an import runs, built once.
 /// The parts of a quoted, qualified name, unquoted: `"dw"."fact.sales"` gives `dw` and
 /// `fact.sales`. A dot inside quotes belongs to the name.
 fn name_parts(qualified_name: &str) -> Vec<String> {
@@ -1943,63 +1927,54 @@ fn name_parts(qualified_name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The columns of an existing target an import may write, for [`TransferService::import`] and
-/// the wizard's mapping page: those the engine computes itself are dropped, and so is an identity
-/// it always generates where it has no override clause. Returns the names left out and the
-/// clause the INSERT needs. A target that is not there yet, or whose catalogue cannot be read,
-/// leaves everything in.
-fn unwritable_columns(
+/// What an existing target says about its columns ([`crate::insertable::TargetColumns`]), from
+/// its quoted, qualified name as an import gives it: a three-part name keeps its database, so
+/// the probes read that database's catalogue. A target not there yet answers nothing.
+fn target_columns(
     conn: &mut dyn DriverConnection,
     engine: gogosql_data::admin::Engine,
     dialect: &dyn Dialect,
     qualified_name: &str,
     cancel: &CancellationToken,
-) -> GgsResult<(Vec<String>, Vec<String>)> {
+) -> GgsResult<crate::insertable::TargetColumns> {
     let parts = name_parts(qualified_name);
     let Some((table, rest)) = parts.split_last() else {
         return Ok(Default::default());
     };
-    let schema = rest.last().map(String::as_str);
-    let mut read = |probe: Option<String>| -> GgsResult<Vec<String>> {
-        let Some(probe) = probe else {
-            return Ok(Vec::new());
-        };
-        cancel.check()?;
-        match conn.query_strings(&probe, &[]) {
-            Ok(names) => Ok(names),
-            Err(GgsError::Cancelled) => Err(GgsError::Cancelled),
-            Err(e) if e.is_connection_lost() => Err(e),
-            Err(_) => Ok(Vec::new()),
-        }
+    let (schema, database) = match rest {
+        [] => (None, None),
+        [schema] => (Some(schema.as_str()), None),
+        [.., database, schema] => (Some(schema.as_str()), Some(database.as_str())),
     };
-    let derived = read(crate::insertable::derived_columns_probe(
-        engine, dialect, schema, table,
-    ))?;
-    let always = read(crate::insertable::always_identity_probe(
-        engine, dialect, schema, table,
-    ))?;
-    Ok((derived, always))
+    crate::insertable::TargetColumns::read(
+        conn,
+        engine,
+        dialect,
+        &crate::insertable::TargetTable {
+            database,
+            schema,
+            table,
+        },
+        cancel,
+    )
 }
 
-/// [`unwritable_columns`] applied to an import's mappings.
+/// The mappings of an import its existing target lets it write
+/// ([`crate::insertable::TargetColumns::split`]), and the clause the INSERT needs. An upsert
+/// keyed on a column left out is refused with its reason.
 fn insertable_mappings(
     conn: &mut dyn DriverConnection,
     engine: gogosql_data::admin::Engine,
     dialect: &dyn Dialect,
     qualified_name: &str,
     mappings: Vec<ColumnMapping>,
+    upsert_keys: &[String],
     cancel: &CancellationToken,
 ) -> GgsResult<(Vec<ColumnMapping>, Option<&'static str>)> {
-    let (derived, always) = unwritable_columns(conn, engine, dialect, qualified_name, cancel)?;
-    let mappings: Vec<ColumnMapping> = mappings
-        .into_iter()
-        .filter(|m| !derived.iter().any(|d| d == &m.target_column))
-        .collect();
-    let (keep, overriding) = crate::insertable::split_always_identities(
-        engine,
-        mappings.iter().map(|m| m.target_column.as_str()),
-        &always,
-    );
+    let target = target_columns(conn, engine, dialect, qualified_name, cancel)?;
+    target.check_upsert_keys(engine, upsert_keys)?;
+    let (keep, overriding) =
+        target.split(engine, mappings.iter().map(|m| m.target_column.as_str()));
     let mappings = mappings
         .into_iter()
         .zip(keep)
@@ -2008,6 +1983,7 @@ fn insertable_mappings(
     Ok((mappings, overriding))
 }
 
+/// The parameterized INSERT every row of an import runs, built once.
 fn insert_statement(
     dialect: &dyn Dialect,
     qualified_name: &str,

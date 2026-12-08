@@ -2668,6 +2668,7 @@
   "Error_CopyFormatUnknown": "Le righe non si possono copiare come {0}.",
   "Error_SavedExportFormatMissing": "Il formato di questa esportazione salvata non è disponibile.",
   "Error_CopyUpsertNeedsKey": "L'upsert richiede una chiave primaria sulla tabella di destinazione {0}.",
+  "Error_UpsertKeyNotWritable": "L'upsert usa come chiave la colonna {0}, che la tabella di destinazione riempie da sé (un'identity generata ALWAYS o una colonna calcolata), quindi nessuna riga può portarla: usa altre colonne come chiave o disattiva l'upsert.",
   "Error_CopyTargetStopped": "La destinazione ha smesso di accettare righe.",
   "Error_CopyConstraintsNotRestored": "Le righe sono state copiate, ma i controlli dei vincoli di {0} non sono stati riattivati.",
   "Error_SheetTooManyColumns": "Un foglio contiene al massimo {0} colonne; questa tabella ne ha {1}.",

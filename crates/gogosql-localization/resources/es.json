@@ -2668,6 +2668,7 @@
   "Error_CopyFormatUnknown": "Las filas no se pueden copiar como {0}.",
   "Error_SavedExportFormatMissing": "El formato de esta exportación guardada no está disponible.",
   "Error_CopyUpsertNeedsKey": "El upsert necesita una clave primaria en la tabla de destino {0}.",
+  "Error_UpsertKeyNotWritable": "El upsert usa como clave la columna {0}, que la tabla de destino rellena por sí misma (una identidad generada ALWAYS o una columna calculada), así que ninguna fila puede llevarla: usa otras columnas como clave o desactiva el upsert.",
   "Error_CopyTargetStopped": "El destino ha dejado de aceptar filas.",
   "Error_CopyConstraintsNotRestored": "Las filas se han copiado, pero no se han podido reactivar las comprobaciones de restricciones de {0}.",
   "Error_SheetTooManyColumns": "Una hoja contiene como máximo {0} columnas; esta tabla tiene {1}.",

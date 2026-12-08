@@ -334,6 +334,24 @@ fn a_lost_connection_is_reopened_on_the_next_use() {
 }
 
 #[test]
+fn an_abandoned_connection_is_dropped_even_when_cancelled_and_reopened() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    provider.server.abandoned.store(true, Ordering::SeqCst);
+    let outcome: GgsResult<()> = s.with_connection(|_| Err(GgsError::Cancelled));
+    assert!(outcome.unwrap_err().is_cancelled());
+    assert_eq!(s.state(), SessionState::Broken);
+    provider.server.abandoned.store(false, Ordering::SeqCst);
+    let connects = provider.server.connects.load(Ordering::SeqCst);
+    s.with_connection(|_| Ok(())).unwrap();
+    assert_eq!(s.state(), SessionState::Open);
+    assert_eq!(
+        provider.server.connects.load(Ordering::SeqCst),
+        connects + 1
+    );
+}
+
+#[test]
 fn a_lost_transaction_is_reported_once_before_reopening() {
     let provider = FakeProvider::new();
     let s = open(&provider, false);

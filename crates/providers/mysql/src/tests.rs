@@ -845,3 +845,17 @@ fn a_set_of_the_zone_or_mode_refreshes_the_dialect() {
     assert!(!changes_dialect("SETTINGS time_zone"));
     assert!(!changes_dialect("SELECT @@time_zone"));
 }
+
+/// Audit cycle 19: a MariaDB dialect bound to a session's time zone is a fresh instance, and it
+/// is still told apart as MariaDB (the plan reader picks `ANALYZE FORMAT=JSON` from it).
+#[test]
+fn mariadb_flavour_survives_a_session_zone() {
+    use crate::dialect::{SessionZone, is_mariadb_dialect};
+    let zoned = MySqlDialect::for_session(true, true, SessionZone::parse("UTC", ""));
+    assert!(is_mariadb_dialect(zoned.as_ref()));
+    let fixed = MySqlDialect::for_session(true, false, SessionZone::parse("+02:00", ""));
+    assert!(is_mariadb_dialect(fixed.as_ref()));
+    let mysql = MySqlDialect::for_session(false, true, SessionZone::parse("UTC", ""));
+    assert!(!is_mariadb_dialect(mysql.as_ref()));
+    assert!(!is_mariadb_dialect(MySqlDialect::instance().as_ref()));
+}

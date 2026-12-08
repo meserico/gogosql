@@ -87,6 +87,30 @@ impl OdbcConnectionString {
             .map(|(_, v)| v.as_str())
     }
 
+    /// Whether the driver manager would load or write a file of the string's choosing: a
+    /// `Driver` or `Setup` named by path or by library file, a file DSN (`FileDSN`, whose own
+    /// `Driver` can name any library), or `SaveFile` (which writes the whole string, password
+    /// included, to a path). The one rule for imported connection strings.
+    pub fn touches_files(&self) -> bool {
+        const LIBRARY_KEYS: [&str; 2] = ["Driver", "Setup"];
+        const FILE_KEYS: [&str; 2] = ["FileDSN", "SaveFile"];
+        const LIBRARY_EXTENSIONS: [&str; 3] = [".dll", ".so", ".dylib"];
+        let names_a_library = |v: &str| {
+            let v = v.trim().to_ascii_lowercase();
+            v.contains('/')
+                || v.contains('\\')
+                || LIBRARY_EXTENSIONS
+                    .iter()
+                    .any(|e| v.ends_with(e) || v.contains(&format!("{e}.")))
+        };
+        LIBRARY_KEYS
+            .iter()
+            .any(|k| self.get(k).is_some_and(names_a_library))
+            || FILE_KEYS
+                .iter()
+                .any(|k| self.get(k).is_some_and(|v| !v.trim().is_empty()))
+    }
+
     /// The string the driver manager receives.
     pub fn render(&self) -> String {
         self.render_with(|_, v| v.to_string())
@@ -225,19 +249,16 @@ impl DatabaseProvider for OdbcProvider {
         ]
     }
 
-    /// A connection string whose `Driver` (or `Setup`) names a library by path makes the driver
-    /// manager load that file: such a string is never taken from an imported file.
+    /// A connection string that makes the driver manager load or write a file is never taken
+    /// from an imported file ([`touches_files`]).
     fn executable_parameters(&self, descriptor: &ConnectionDescriptor) -> Vec<String> {
         let text = descriptor.parameter(CONNECTION_STRING_PARAMETER, "");
-        let by_path = |v: &str| v.contains('/') || v.contains('\\');
-        let loads_a_file = match OdbcConnectionString::parse(&text) {
-            Ok(parsed) => ["Driver", "Setup"]
-                .iter()
-                .any(|k| parsed.get(k).is_some_and(by_path)),
+        let flagged = match OdbcConnectionString::parse(&text) {
+            Ok(parsed) => parsed.touches_files(),
             // Unparsable: nothing proves it safe.
             Err(_) => !text.trim().is_empty(),
         };
-        if loads_a_file {
+        if flagged {
             vec![CONNECTION_STRING_PARAMETER.to_string()]
         } else {
             Vec::new()

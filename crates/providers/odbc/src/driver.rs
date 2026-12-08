@@ -18,6 +18,7 @@ use odbc_api::parameter::InputParameter;
 use odbc_api::{Bit, Connection, ConnectionOptions, Cursor, CursorRow, IntoParameter};
 use parking_lot::Mutex;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The process-wide ODBC environment. ODBC recommends exactly one per process.
 pub(crate) fn environment() -> GgsResult<&'static odbc_api::Environment> {
@@ -29,14 +30,41 @@ pub(crate) fn environment() -> GgsResult<&'static odbc_api::Environment> {
 /// a cancel never reaches a freed handle.
 type RunningStatement = Arc<Mutex<Option<usize>>>;
 
+/// The ODBC connection, shared with a catalogue read's worker thread so a read that will not end
+/// can be abandoned: the worker keeps it (and its statements) alive until the driver returns,
+/// and the last owner disconnects it.
+pub(crate) struct SharedConnection(Connection<'static>);
+
+// SAFETY: ODBC connection handles may be used from any thread as long as calls are not
+// concurrent. Only one thread ever calls into a connection: the owner, or while a catalogue
+// read runs its worker (the owner waits); once a read is abandoned the owner never calls into
+// the connection again (`OdbcConnection::abandoned`), so only the worker does.
+unsafe impl Send for SharedConnection {}
+unsafe impl Sync for SharedConnection {}
+
+impl std::ops::Deref for SharedConnection {
+    type Target = Connection<'static>;
+
+    fn deref(&self) -> &Connection<'static> {
+        &self.0
+    }
+}
+
 /// One live ODBC connection.
 pub struct OdbcConnection {
     /// The query kept open for "Load more". Declared before `connection`, which its statement
     /// borrows, so it is dropped (and the statement freed) first.
     cursor: Option<OdbcCursor>,
-    /// Boxed so its address is stable while the open cursor's statement refers to it.
-    connection: Box<Connection<'static>>,
+    /// Shared (stable address) while the open cursor's statement refers to it, and with a
+    /// catalogue read's worker ([`OdbcConnection::catalogue`]).
+    connection: Arc<SharedConnection>,
+    /// A catalogue read would not end even after `SQLCancel` and was left to its worker: the
+    /// connection is never called into again, and the session drops it.
+    abandoned: bool,
     running: RunningStatement,
+    /// Set by Stop ([`DriverConnection::cancel_handle`]), so a catalogue read, which has no
+    /// token of its own, reports what the driver failed with as [`GgsError::Cancelled`].
+    stop_requested: Arc<std::sync::atomic::AtomicBool>,
     /// The driver runs one active statement per connection (`SQL_MAX_CONCURRENT_ACTIVITIES` is
     /// 1), so an open cursor does not survive another command.
     single_statement: bool,
@@ -83,6 +111,79 @@ impl OdbcCursor {
     }
 }
 
+/// How long one catalogue read (a tree level, a design, a detail) may take before it is
+/// cancelled with the shared timeout error.
+pub const CATALOGUE_TIMEOUT_SECONDS: u32 = 30;
+
+/// After Stop or the deadline has sent `SQLCancel`, how long a catalogue read may still take
+/// before it is abandoned to its worker thread.
+pub const CATALOGUE_ABANDON_GRACE: Duration = Duration::from_secs(2);
+
+/// How often the owner looks at a running catalogue read.
+const CATALOGUE_POLL: Duration = Duration::from_millis(50);
+
+/// The statements of one catalogue read ([`OdbcConnection::catalogue`]), owned by its worker.
+pub(crate) struct CatalogueStatements {
+    connection: Arc<SharedConnection>,
+    running: RunningStatement,
+}
+
+impl CatalogueStatements {
+    /// A fresh statement, published for Stop and given the catalogue timeout.
+    pub(crate) fn statement(&self) -> GgsResult<odbc_api::Preallocated<PublishedStatement>> {
+        publish(
+            &self.connection,
+            &self.running,
+            &CommandOptions {
+                timeout_seconds: CATALOGUE_TIMEOUT_SECONDS,
+                ..CommandOptions::default()
+            },
+        )
+    }
+
+    /// The connection's current catalogue; empty where the driver has none or does not say.
+    pub(crate) fn current_catalog(&self) -> String {
+        self.connection.current_catalog().unwrap_or_default()
+    }
+}
+
+/// A fresh statement on `connection`, published in `running` for `SQLCancel` from now on, with
+/// the command timeout set, ready to execute.
+fn publish(
+    connection: &Arc<SharedConnection>,
+    running: &RunningStatement,
+    options: &CommandOptions,
+) -> GgsResult<odbc_api::Preallocated<PublishedStatement>> {
+    // SAFETY: the connection is shared (stable address) and outlives every statement on it: a
+    // kept cursor is dropped before its owner's reference (field order, and every replacement of
+    // `cursor`), a command's statement ends with the command, and a catalogue statement ends
+    // inside its worker, which holds its own reference.
+    let connection: &'static Connection<'static> =
+        unsafe { &*(&connection.0 as *const Connection<'static>) };
+    let mut statement = PublishedStatement {
+        statement: connection.preallocate().map_err(map_error)?.into_handle(),
+        running: running.clone(),
+        previous: None,
+    };
+    {
+        let mut running = running.lock();
+        statement.previous = running.replace(statement.address());
+    }
+    // SAFETY: a freshly allocated handle, nothing bound and nothing prepared.
+    let mut statement = unsafe { odbc_api::Preallocated::new(statement) };
+    if options.timeout_seconds > 0 {
+        let _ = statement.set_query_timeout_sec(options.timeout_seconds as usize);
+    }
+    Ok(statement)
+}
+
+/// How a running catalogue read was asked to end.
+#[derive(Clone, Copy)]
+enum CatalogueEnd {
+    Stop,
+    Deadline,
+}
+
 /// The login timeout asked of the driver (`SQL_ATTR_LOGIN_TIMEOUT`), in seconds.
 pub const LOGIN_TIMEOUT_SECONDS: u32 = 15;
 
@@ -117,7 +218,7 @@ impl Drop for RunningGuard {
 /// Publishing nests: a catalogue call made while a result set is still open (the key lookups of
 /// its origins) publishes its own statement and, when it ends, gives the published slot back to
 /// the statement that held it before.
-struct PublishedStatement {
+pub(crate) struct PublishedStatement {
     statement: odbc_api::handles::StatementImpl<'static>,
     running: RunningStatement,
     previous: Option<usize>,
@@ -175,8 +276,10 @@ impl OdbcConnection {
             .map_err(map_error)?;
         let mut opened = Self {
             cursor: None,
-            connection: Box::new(connection),
+            connection: Arc::new(SharedConnection(connection)),
+            abandoned: false,
             running: Arc::default(),
+            stop_requested: Arc::default(),
             single_statement: false,
         };
         opened.single_statement = crate::ffi::text::info_u16(
@@ -200,7 +303,7 @@ impl OdbcConnection {
         // (which runs no destructor) and its result is never dropped, so the handle is neither
         // disconnected nor freed; it stays owned by `self.connection` and lives as long as `self`.
         // Neither call can panic between the read and the `ManuallyDrop` wrap.
-        let duplicate = unsafe { std::ptr::read(&*self.connection) };
+        let duplicate = unsafe { std::ptr::read(&self.connection.0) };
         let handle = ManuallyDrop::new(duplicate.into_handle());
         handle.as_sys()
     }
@@ -213,9 +316,85 @@ impl OdbcConnection {
             .unwrap_or_default()
     }
 
-    /// The native connection, for the catalogue reader, which needs ODBC's catalogue functions.
+    /// The native connection, for what the driver reports about itself (name, quote).
     pub fn native(&self) -> &Connection<'static> {
         &self.connection
+    }
+
+    /// Runs one catalogue read on a worker thread: **Proxy** (GoF) over the connection, so the
+    /// caller never waits on a driver that will not end. Stop (the session's token reaches
+    /// [`DriverConnection::cancel_handle`]) and [`CATALOGUE_TIMEOUT_SECONDS`] send `SQLCancel`
+    /// to the published statement; when the read still has not ended
+    /// [`CATALOGUE_ABANDON_GRACE`] later (a driver that runs its catalogue functions on
+    /// statements of its own does not pass the cancel on), it is abandoned: the worker keeps the
+    /// connection until the driver returns, this connection reports itself abandoned, and the
+    /// session reconnects on the next use. `read` takes every statement it executes from
+    /// [`CatalogueStatements::statement`], the one place catalogue statements are allocated.
+    pub(crate) fn catalogue<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(&CatalogueStatements) -> GgsResult<T> + Send + 'static,
+    ) -> GgsResult<T> {
+        use std::sync::atomic::Ordering;
+        self.cursor = None;
+        self.stop_requested.store(false, Ordering::SeqCst);
+        let statements = CatalogueStatements {
+            connection: self.connection.clone(),
+            running: self.running.clone(),
+        };
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("odbc-catalogue".into())
+            .spawn(move || {
+                let _ = sender.send(read(&statements));
+            })
+            .map_err(|e| GgsError::other(format!("The catalogue read could not start: {e}")))?;
+        let deadline = Instant::now() + Duration::from_secs(u64::from(CATALOGUE_TIMEOUT_SECONDS));
+        let mut ending: Option<(Instant, CatalogueEnd)> = None;
+        loop {
+            match receiver.recv_timeout(CATALOGUE_POLL) {
+                Ok(outcome) => {
+                    return outcome.map_err(|error| match ending.map(|(_, end)| end) {
+                        Some(CatalogueEnd::Stop) => GgsError::Cancelled,
+                        Some(CatalogueEnd::Deadline) => timeout_error(CATALOGUE_TIMEOUT_SECONDS),
+                        None if self.stop_requested.load(Ordering::SeqCst) => GgsError::Cancelled,
+                        None => stopped(
+                            error,
+                            &CancellationToken::none(),
+                            false,
+                            CATALOGUE_TIMEOUT_SECONDS,
+                        ),
+                    });
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(GgsError::other(
+                        "The catalogue read ended without an answer from the driver.",
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            let now = Instant::now();
+            if ending.is_none() {
+                if self.stop_requested.load(Ordering::SeqCst) {
+                    // `cancel_handle` has already sent SQLCancel.
+                    ending = Some((now, CatalogueEnd::Stop));
+                } else if now >= deadline {
+                    cancel_running(&self.running);
+                    ending = Some((now, CatalogueEnd::Deadline));
+                }
+            }
+            if let Some((since, end)) = ending
+                && now.duration_since(since) >= CATALOGUE_ABANDON_GRACE
+            {
+                self.abandoned = true;
+                tracing::warn!(
+                    "an ODBC catalogue read did not end after SQLCancel; the connection is abandoned"
+                );
+                return Err(match end {
+                    CatalogueEnd::Stop => GgsError::Cancelled,
+                    CatalogueEnd::Deadline => timeout_error(CATALOGUE_TIMEOUT_SECONDS),
+                });
+            }
+        }
     }
 
     /// Reads from the open cursor, its statement published for `cancel_handle` meanwhile; the
@@ -264,33 +443,14 @@ impl OdbcConnection {
     }
 
     /// A fresh statement on this connection, published for `cancel_handle` from now on, with the
-    /// command timeout set, ready to execute. The driver's own timeout is only asked for: a
-    /// driver that refuses it (HYC00 on many file drivers) still runs the command, which the
+    /// command timeout set ([`publish`]). The driver's own timeout is only asked for: a driver
+    /// that refuses it (HYC00 on many file drivers) still runs the command, which the
     /// client-side deadline of [`OdbcConnection::bounded`] bounds.
     fn published_statement(
         &self,
         options: &CommandOptions,
     ) -> GgsResult<odbc_api::Preallocated<PublishedStatement>> {
-        // SAFETY: the connection is boxed (stable address) and outlives every statement on it:
-        // a kept cursor is dropped first (field order, and every replacement of `self.cursor`),
-        // and a command's statement ends with the command.
-        let connection: &'static Connection<'static> =
-            unsafe { &*(&*self.connection as *const Connection<'static>) };
-        let mut statement = PublishedStatement {
-            statement: connection.preallocate().map_err(map_error)?.into_handle(),
-            running: self.running.clone(),
-            previous: None,
-        };
-        {
-            let mut running = self.running.lock();
-            statement.previous = running.replace(statement.address());
-        }
-        // SAFETY: a freshly allocated handle, nothing bound and nothing prepared.
-        let mut statement = unsafe { odbc_api::Preallocated::new(statement) };
-        if options.timeout_seconds > 0 {
-            let _ = statement.set_query_timeout_sec(options.timeout_seconds as usize);
-        }
-        Ok(statement)
+        publish(&self.connection, &self.running, options)
     }
 
     /// Where the columns of `sql` come from and their tables' keys, read from the prepared (not
@@ -338,8 +498,8 @@ impl OdbcConnection {
             cancel.check()?;
             let key = primary_key_columns(
                 self.published_statement(options)?,
-                &table.0,
-                &table.1,
+                crate::catalog::absent_if_empty(&table.0),
+                crate::catalog::absent_if_empty(&table.1),
                 &table.2,
             );
             cancel.check()?;
@@ -452,7 +612,12 @@ impl OdbcConnection {
             let Ok(statement) = self.published_statement(options) else {
                 return Ok(None);
             };
-            let key = primary_key_columns(statement, &table.0, &table.1, &table.2);
+            let key = primary_key_columns(
+                statement,
+                crate::catalog::absent_if_empty(&table.0),
+                crate::catalog::absent_if_empty(&table.1),
+                &table.2,
+            );
             cancel.check()?;
             match key {
                 Ok(key) => keys.push((table, key)),
@@ -656,16 +821,12 @@ fn origin_of(
 /// The primary key's columns of one table, in key order (empty for none).
 pub(crate) fn primary_key_columns<S: Statement>(
     statement: odbc_api::Preallocated<S>,
-    catalog: &str,
-    schema: &str,
+    catalog: Option<&str>,
+    schema: Option<&str>,
     table: &str,
 ) -> GgsResult<Vec<String>> {
     let cursor = statement
-        .into_primary_keys_cursor(
-            (!catalog.is_empty()).then_some(catalog),
-            (!schema.is_empty()).then_some(schema),
-            table,
-        )
+        .into_primary_keys_cursor(catalog, schema, table)
         .map_err(map_error)?;
     // COLUMN_NAME, KEY_SEQ.
     let mut key: Vec<(i64, String)> = crate::ffi::catalogue_rows(cursor, &[4, 5])?
@@ -1033,12 +1194,19 @@ impl DriverConnection for OdbcConnection {
 
     /// `SQLCancel` on the statement in flight, which ODBC allows from another thread.
     fn cancel_handle(&self) -> Option<CancelHandle> {
-        let running = self.running.clone();
-        Some(Box::new(move || cancel_running(&running)))
+        let (running, stop) = (self.running.clone(), self.stop_requested.clone());
+        Some(Box::new(move || {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            cancel_running(&running);
+        }))
     }
 
     fn is_alive(&mut self) -> bool {
-        !self.connection.is_dead().unwrap_or(true)
+        !self.abandoned && !self.connection.is_dead().unwrap_or(true)
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.abandoned
     }
 
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {

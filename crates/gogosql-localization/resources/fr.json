@@ -2668,6 +2668,7 @@
   "Error_CopyFormatUnknown": "Les lignes ne peuvent pas être copiées en {0}.",
   "Error_SavedExportFormatMissing": "Le format de cette exportation enregistrée n'est pas disponible.",
   "Error_CopyUpsertNeedsKey": "L'upsert nécessite une clé primaire sur la table cible {0}.",
+  "Error_UpsertKeyNotWritable": "L'upsert a pour clé la colonne {0}, que la table cible remplit elle-même (une identité générée ALWAYS ou une colonne calculée), donc aucune ligne ne peut la porter : prenez d'autres colonnes comme clé ou désactivez l'upsert.",
   "Error_CopyTargetStopped": "La cible a cessé d'accepter des lignes.",
   "Error_CopyConstraintsNotRestored": "Les lignes ont été copiées, mais les contrôles de contraintes de {0} n'ont pas pu être réactivés.",
   "Error_SheetTooManyColumns": "Une feuille contient au plus {0} colonnes ; cette table en a {1}.",

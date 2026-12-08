@@ -2668,6 +2668,7 @@
   "Error_CopyFormatUnknown": "Zeilen können nicht als {0} kopiert werden.",
   "Error_SavedExportFormatMissing": "Das Format dieses gespeicherten Exports ist nicht verfügbar.",
   "Error_CopyUpsertNeedsKey": "Upsert braucht einen Primärschlüssel in der Zieltabelle {0}.",
+  "Error_UpsertKeyNotWritable": "Das Upsert verwendet die Spalte {0} als Schlüssel, die die Zieltabelle selbst füllt (eine mit ALWAYS generierte Identität oder eine berechnete Spalte), daher kann keine Zeile sie enthalten: Verwenden Sie andere Spalten als Schlüssel oder schalten Sie das Upsert aus.",
   "Error_CopyTargetStopped": "Das Ziel nimmt keine Zeilen mehr an.",
   "Error_CopyConstraintsNotRestored": "Die Zeilen wurden kopiert, aber die Constraint-Prüfungen von {0} konnten nicht wieder eingeschaltet werden.",
   "Error_SheetTooManyColumns": "Ein Arbeitsblatt fasst höchstens {0} Spalten; diese Tabelle hat {1}.",
