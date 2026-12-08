@@ -52,7 +52,8 @@ the **Plugins** menu: the settings dialog comes first, then the file to write, t
 runs in the background.
 
 - **Largest export file** (in the plugin's entry): the most one export may write, in MiB; `0`
-  means no limit. An export that goes past it stops with an error.
+  means no limit. An export that goes past it stops with an error that names the plugin
+  (`Plugin "{name}": …`, with the plugin error's own code).
 - A plugin built for streaming receives every row in batches, with no row limit; an older-style
   plugin receives at most 100 000 rows.
 

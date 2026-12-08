@@ -81,6 +81,10 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
   - A table tile shows its first 200 rows.
   - Refresh: By hand or every 2 s … 5 min; Pause / Resume. A dashboard file with another
     interval opens refreshed by hand.
+  - The run shortcuts (F5, Ctrl+Enter…) refresh every tile. The tiles' connections' safety
+    rules apply to a refresh as a whole: one confirmation for the tiles that ask, and a refresh
+    that is refused or asked about pauses the timer. A report's SQL is checked the same way,
+    and runs once the confirmation is accepted.
   - A single-value tile keeps its recent values and draws them as a sparkline, which makes it a
     live monitor.
   - Variables: "Add variable" puts a drop-down above the tiles. Each has a Name, "Written as"
@@ -108,6 +112,8 @@ highlighted.
   - Type the query in "Query run on every connection" and press "Run on every connection" (or
     any run shortcut: F5, Ctrl+Enter…, as set in the keyboard preferences); "Every" refreshes it
     on its own (By hand, 2 s … 5 min, the same choices as dashboards), with Pause / Resume.
+    The connections' safety rules apply to the run as a whole (see Environments and safety
+    rules in connections.md); a refresh that is refused or asked about pauses the timer.
   - Each connection gets a column with its rows. Cells, rows and columns that differ from the
     baseline are highlighted, and the header says "Same as the baseline" or "N differences"
     (with the baseline's rows missing). Columns are matched by name; rows by position, or by

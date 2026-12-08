@@ -2766,5 +2766,8 @@
   "Error_MssqlEntraAuthorityNotHttps": "La autoridad de Entra ID debe ser una dirección https://: {0}",
   "Error_PgReadOnlyRefused": "Esta conexión es de solo lectura; no se ejecuta una instrucción que permitiría escrituras.",
   "Error_PgServerVersionUnreadable": "El servidor informó una versión que no se puede leer: {0}",
-  "Error_InvalidPort": "'{0}' no es un número de puerto (de 1 a 65535)."
+  "Error_InvalidPort": "'{0}' no es un número de puerto (de 1 a 65535).",
+  "Debugger_Reconnect": "Reconectar",
+  "Debugger_SessionClosed": "La conexión de este depurador está cerrada. Reconéctate para volver a leer la rutina.",
+  "Error_PluginNamed": "Plugin \"{0}\": {1}"
 }

@@ -154,8 +154,9 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
     suggested alias differs from the tables and aliases of the statement and from the other
     suggestions (`cus`, then `cus1`, `cus2`…).
   - With more than one table, Expand * qualifies each column with the table's alias, or with
-    its name quoted for the engine when it has none (`"Order Lines"."id"`); Suggest JOINs does
-    the same. Switching the connection, database or schema drops the lookups still running
+    its name as the catalogue stores it, quoted for the engine, when it has none
+    (`"Order Lines"."id"`; `FROM Orders` on PostgreSQL gives `"orders"."id"`, never the typed
+    spelling quoted); Suggest JOINs does the same. Switching the connection, database or schema drops the lookups still running
     (Expand *, Suggest JOINs, Ctrl+click, hover cards), so none of them acts on the new one.
 
 ## Hover cards and Ctrl+click

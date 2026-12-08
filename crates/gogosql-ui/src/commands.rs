@@ -175,9 +175,11 @@ pub enum AppCommand {
 
     // ---- editor ------------------------------------------------------------------------------
     Execute(ExecuteScope),
-    /// Runs the SQL editor `document` without asking about unapplied grid edits (the user
-    /// already said to discard them, confirmed the run, or its SQLCMD expansion finished). It
-    /// names its editor: by the time it is handled another editor may be the active one.
+    /// Runs `document` again once the user said so: a SQL editor without asking about
+    /// unapplied grid edits (the user already said to discard them, confirmed the run, or its
+    /// SQLCMD expansion finished); a page that runs SQL (monitor, report, dashboard) through
+    /// its `Document::execute` after a confirmation. It names its document: by the time it is
+    /// handled another one may be the active one.
     ExecuteForced {
         document: crate::documents::DocumentId,
         scope: ExecuteScope,

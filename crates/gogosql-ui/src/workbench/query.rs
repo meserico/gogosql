@@ -1,11 +1,12 @@
 //! Running a query in the background for a panel or a widget (dashboards, monitors, reports,
 //! grid helpers): every statement's outcome is collected and handed back at once.
 
+use crate::commands::{AppCommand, ExecuteScope};
 use crate::state::AppState;
 use crate::tasks::Pending;
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ExecutionOptions, ExecutionRequest, GgsError,
-    ResultSet, StatementResult,
+    ResultSet, StatementInfo, StatementResult,
 };
 use gogosql_data::Session;
 use std::sync::Arc;
@@ -22,7 +23,58 @@ pub fn read_options(state: &AppState, max_rows: usize) -> ExecutionOptions {
     }
 }
 
+/// SQL the user wrote, to run from a page (a monitor lane, a report, a dashboard tile): split
+/// once by its session's dialect, reviewed by the safety rules, then run as it was reviewed.
+pub struct UserRun {
+    pub session: Arc<Session>,
+    pub statements: Vec<StatementInfo>,
+}
+
+impl UserRun {
+    pub fn new(session: Arc<Session>, sql: &str) -> Self {
+        let statements = session.dialect().split(sql);
+        Self {
+            session,
+            statements,
+        }
+    }
+
+    /// Starts the run on the task service; reads up to `max_rows`.
+    pub fn start(
+        self,
+        state: &AppState,
+        max_rows: usize,
+        title_key: &'static str,
+    ) -> Pending<Vec<StatementResult>> {
+        run_statements(state, self.session, self.statements, max_rows, title_key)
+    }
+}
+
+/// The safety rules on SQL the user wrote in a page, every connection of it at once (see
+/// [`crate::workspace::safety::review`]). Accepting a confirmation runs `document` again
+/// through [`crate::commands::AppCommand::ExecuteForced`] (its [`crate::documents::Document::execute`]).
+pub fn review(
+    state: &mut AppState,
+    runs: &[UserRun],
+    document: crate::documents::DocumentId,
+) -> crate::workspace::safety::Verdict {
+    let runs: Vec<(&Arc<Session>, &[StatementInfo])> = runs
+        .iter()
+        .map(|r| (&r.session, r.statements.as_slice()))
+        .collect();
+    crate::workspace::safety::review(
+        state,
+        &runs,
+        ExecuteScope::Script,
+        AppCommand::ExecuteForced {
+            document,
+            scope: ExecuteScope::Script,
+        },
+    )
+}
+
 /// Runs `sql` (split by the session's dialect) on the task service; reads up to `max_rows`.
+/// For SQL the application builds; SQL the user wrote goes through [`UserRun`] and [`review`].
 pub fn run(
     state: &AppState,
     session: Arc<Session>,
@@ -31,6 +83,16 @@ pub fn run(
     title_key: &'static str,
 ) -> Pending<Vec<StatementResult>> {
     let statements = session.dialect().split(sql);
+    run_statements(state, session, statements, max_rows, title_key)
+}
+
+fn run_statements(
+    state: &AppState,
+    session: Arc<Session>,
+    statements: Vec<StatementInfo>,
+    max_rows: usize,
+    title_key: &'static str,
+) -> Pending<Vec<StatementResult>> {
     let request = ExecutionRequest {
         repeats: Vec::new(),
         statements,

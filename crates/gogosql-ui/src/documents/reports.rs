@@ -466,6 +466,9 @@ pub struct ReportsDocument {
     session: Option<Arc<Session>>,
     selected: Option<Report>,
     pending: Option<Pending<Vec<StatementResult>>>,
+    /// The run waiting for the user's confirmation (report, SQL, rows), run when it is
+    /// accepted ([`Document::execute`]).
+    asked: Option<(Report, String, usize)>,
     shown: Option<Shown>,
     chart: Option<ChartState>,
     error: Option<String>,
@@ -489,6 +492,7 @@ impl ReportsDocument {
             session,
             selected: None,
             pending: None,
+            asked: None,
             shown: None,
             chart: None,
             error: None,
@@ -504,7 +508,7 @@ impl ReportsDocument {
 
     /// Runs a report; one with parameters asks for their values first (filled with the ones
     /// given last time).
-    fn run(&mut self, report: Report, state: &AppState) {
+    fn run(&mut self, report: Report, state: &mut AppState) {
         let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
             self.error = Some(t("Execution_NoConnection").to_string());
             return;
@@ -529,6 +533,7 @@ impl ReportsDocument {
     /// Stops the run in progress and forgets the result shown: the one place a result stops
     /// belonging to what is selected (another report, another connection).
     fn stop(&mut self) {
+        self.asked = None;
         if let Some(p) = self.pending.take() {
             p.cancel();
         }
@@ -538,13 +543,25 @@ impl ReportsDocument {
         self.ran_sql = None;
     }
 
-    fn start(&mut self, report: Report, sql: String, rows: usize, state: &AppState) {
+    /// Runs `sql` for `report` once the connection's safety rules let it; a run waiting for
+    /// the user's confirmation is kept in `asked` and runs when it is accepted.
+    fn start(&mut self, report: Report, sql: String, rows: usize, state: &mut AppState) {
         let Some(session) = self.session.clone().filter(|s| s.is_open()) else {
             self.error = Some(t("Execution_NoConnection").to_string());
             return;
         };
+        let run = query::UserRun::new(session, &sql);
+        match query::review(state, std::slice::from_ref(&run), self.id) {
+            crate::workspace::safety::Verdict::Run => {}
+            crate::workspace::safety::Verdict::Asked => {
+                self.asked = Some((report, sql, rows));
+                return;
+            }
+            crate::workspace::safety::Verdict::Refused => return,
+        }
+        self.asked = None;
         self.stop();
-        self.pending = Some(query::run(state, session, &sql, rows, "Reports_Running"));
+        self.pending = Some(run.start(state, rows, "Reports_Running"));
         self.ran_sql = Some(sql);
         self.selected = Some(report);
     }
@@ -1069,6 +1086,17 @@ impl Document for ReportsDocument {
         }
     }
 
+    /// Runs the report the user confirmed (see `start`); nothing else.
+    fn execute(&mut self, state: &mut AppState) -> bool {
+        match self.asked.take() {
+            Some((report, sql, rows)) => {
+                self.start(report, sql, rows, state);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn on_close(&mut self, _state: &mut AppState) {
         self.prompt = None;
         if let Some(p) = &self.pending {
@@ -1105,7 +1133,7 @@ mod tests {
     fn picking_a_report_with_parameters_stops_the_run_and_forgets_the_result() {
         use crate::documents::test_support::{raised, state, until_cancelled};
         let dir = tempfile::tempdir().unwrap();
-        let state = state(dir.path());
+        let mut state = state(dir.path());
         let descriptor = gogosql_abstractions::ConnectionDescriptor {
             id: uuid::Uuid::new_v4(),
             display_name: "r".into(),
@@ -1141,7 +1169,7 @@ mod tests {
             chart: String::new(),
             user: true,
         };
-        doc.run(report, &state);
+        doc.run(report, &mut state);
         assert!(doc.prompt.is_some(), "the values window opens");
         assert!(doc.pending.is_none() && doc.shown.is_none() && doc.ran_sql.is_none());
         assert!(raised(&cancelled), "the earlier run was cancelled");

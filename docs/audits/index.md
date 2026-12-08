@@ -199,3 +199,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface documents: query builder, object editors, debugger tab, coverage pass (cycle 21)](2026-12-08-c21-ui-object-editors.md) | 0 | 0 | 7 | Fixed |
 | [Interface documents: monitor, dashboards, reports, printing, coverage pass (cycle 21)](2026-12-08-c21-ui-monitor-dashboards.md) | 0 | 2 | 6 | Fixed |
 | [Debugger parser, JDWP and Oracle, coverage pass (cycle 21)](2026-12-08-c21-debugger-coverage.md) | 1 | 1 | 5 | Fixed |
+
+## Cycle 22 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: regressions from cycles 20 and 21 (cycle 22)](2026-12-08-c22-ui-regressions.md) | 0 | 2 | 3 | Fixed |
+| [Data, transfer and plugins: regressions from cycles 20 and 21 (cycle 22)](2026-12-08-c22-backend-regressions.md) | 1 | 1 | 2 | Fixed |
+| [Transfer, plugins and localization: regressions, coverage pass (cycle 22)](2026-12-08-c22-backend-regressions-coverage.md) | 0 | 0 | 2 | Fixed |

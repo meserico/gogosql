@@ -230,6 +230,10 @@ override them.
     every statement. The dialog counts the statements and the writes and offers **Run anyway**,
     which lets through only the run it was asked about (same connection, same statements): a
     run that stops before it starts (the parameter window cancelled) leaves nothing approved.
+    The same rules check SQL typed into a monitor, a report or a dashboard tile: a run on
+    several connections is asked about once, in one dialog, and a block on any of them refuses
+    the whole run. A monitor's or dashboard's timer stops when a refresh is refused or waits
+    for the answer, so no tick asks again.
   - **Confirm grid edits** before saving changes made in the data grid.
   - **Auto-commit** default; with it off, the status bar shows "Manual commit on …".
   - **Roll back idle transactions after (s, 0 = never)**: a warning comes first, then the open

@@ -2766,5 +2766,8 @@
   "Error_MssqlEntraAuthorityNotHttps": "L'autorità Entra ID deve essere un indirizzo https://: {0}",
   "Error_PgReadOnlyRefused": "Questa connessione è di sola lettura; un'istruzione che consentirebbe scritture non viene eseguita.",
   "Error_PgServerVersionUnreadable": "Il server ha indicato una versione illeggibile: {0}",
-  "Error_InvalidPort": "'{0}' non è un numero di porta (da 1 a 65535)."
+  "Error_InvalidPort": "'{0}' non è un numero di porta (da 1 a 65535).",
+  "Debugger_Reconnect": "Riconnetti",
+  "Debugger_SessionClosed": "La connessione di questo debugger è chiusa. Riconnettiti per rileggere la routine.",
+  "Error_PluginNamed": "Plugin \"{0}\": {1}"
 }

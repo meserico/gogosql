@@ -268,7 +268,7 @@ fn literals_are_cast_to_the_declared_type() {
         "0x01FF"
     );
     assert_eq!(
-        replace_ci("WHILE @@fetch_status = 0", "@@FETCH_STATUS", "(-1)"),
+        ScopeState::default().substitute("WHILE @@fetch_status = 0"),
         "WHILE (-1) = 0"
     );
 }
@@ -529,6 +529,43 @@ fn scope_functions_carry_from_one_batch_to_the_next() {
     assert_eq!(
         scope.substitute("SELECT ROWCOUNT_BIG()"),
         "SELECT CAST(1 AS bigint)"
+    );
+}
+
+#[test]
+fn scope_functions_are_not_replaced_inside_strings_or_comments() {
+    let mut scope = ScopeState::default();
+    scope.record(Value::Int(2), Value::Int(0), Value::Int(7));
+    assert_eq!(
+        scope.substitute(
+            "PRINT 'check @@ERROR and SCOPE_IDENTITY()' -- @@ROWCOUNT\nSELECT [@@ROWCOUNT], @@ROWCOUNT"
+        ),
+        "PRINT 'check @@ERROR and SCOPE_IDENTITY()' -- @@ROWCOUNT\nSELECT [@@ROWCOUNT], (2)"
+    );
+    assert_eq!(
+        scope.substitute("SELECT rowcount_big ( ), Scope_Identity( ) /* @@ERROR */"),
+        "SELECT CAST(2 AS bigint), CAST(7 AS numeric(38,0)) /* @@ERROR */"
+    );
+    // A column named like a function, without parentheses, is left alone.
+    assert_eq!(
+        scope.substitute("SELECT rowcount_big FROM t"),
+        "SELECT rowcount_big FROM t"
+    );
+}
+
+#[test]
+fn a_fetch_sets_the_row_count_like_the_server() {
+    let mut scope = ScopeState::default();
+    scope.record(Value::Int(500), Value::Int(0), Value::Null);
+    scope.fetched(true);
+    assert_eq!(
+        scope.substitute("IF @@ROWCOUNT = 0 OR @@FETCH_STATUS <> 0 BREAK"),
+        "IF (1) = 0 OR (0) <> 0 BREAK"
+    );
+    scope.fetched(false);
+    assert_eq!(
+        scope.substitute("IF @@ROWCOUNT = 0 OR @@FETCH_STATUS <> 0 BREAK"),
+        "IF (0) = 0 OR (-1) <> 0 BREAK"
     );
 }
 

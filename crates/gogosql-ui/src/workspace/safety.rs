@@ -135,13 +135,16 @@ const BYPASS: &str = "gogosql_safety_bypass";
 
 /// What a confirmation approved: the session and the exact statements. A run that does not
 /// match (another connection, other text) is never let through by it.
-pub fn approval_key(session: &Session, statements: &[StatementInfo], scope: ExecuteScope) -> u64 {
+pub fn approval_key(runs: &[(&Arc<Session>, &[StatementInfo])], scope: ExecuteScope) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    session.id().hash(&mut h);
     std::mem::discriminant(&scope).hash(&mut h);
-    for s in statements {
-        s.text.hash(&mut h);
+    for (session, statements) in runs {
+        session.id().hash(&mut h);
+        statements.len().hash(&mut h);
+        for s in *statements {
+            s.text.hash(&mut h);
+        }
     }
     h.finish()
 }
@@ -150,6 +153,17 @@ pub fn approval_key(session: &Session, statements: &[StatementInfo], scope: Exec
 /// confirmation). Any other run consumes it without being let through.
 pub fn approve_next_run(ctx: &egui::Context, key: u64) {
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(BYPASS), key));
+}
+
+/// What the safety rules say about a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// It may start now.
+    Run,
+    /// A rule refuses it (a notification said so); asking again changes nothing.
+    Refused,
+    /// A confirmation was queued: accepting it sends the run's `rerun` command.
+    Asked,
 }
 
 /// Checks a run against the connection's rules. Returns `false` when the run must not start now:
@@ -162,77 +176,91 @@ pub fn approve(
     scope: ExecuteScope,
     rerun: AppCommand,
 ) -> bool {
-    let key = approval_key(session, statements, scope);
+    review(state, &[(session, statements)], scope, rerun) == Verdict::Run
+}
+
+/// **Proxy** (GoF) in front of every run of SQL the user wrote, whatever starts it (the editor,
+/// a monitor over several connections, a report, a dashboard tile): the one place the rules of
+/// each connection are read. A refusal on any connection refuses the whole run; the
+/// connections that ask are asked about together, in one confirmation, and accepting it sends
+/// `rerun`, which lets exactly these statements on these connections through once.
+pub fn review(
+    state: &mut AppState,
+    runs: &[(&Arc<Session>, &[StatementInfo])],
+    scope: ExecuteScope,
+    rerun: AppCommand,
+) -> Verdict {
+    let key = approval_key(runs, scope);
     let bypass = state
         .ctx
         .data_mut(|d| d.remove_temp::<u64>(egui::Id::unique(BYPASS)))
         == Some(key);
-    let descriptor = session.descriptor();
-    let rules = rules(state, descriptor);
-    let refuse = |state: &AppState, key: &str| {
-        state.notify_simple(
-            NotificationSeverity::Warning,
-            "Safety_BlockedTitle",
-            Some(key),
-            &[crate::workspace::connection_name(descriptor)],
-        );
-        false
-    };
-    // Blocks are never lifted by a confirmation. The one rule of every operation decides
-    // ([`Operation::of_run`], [`Gate`]): an unclassified statement (`EXEC`, `CALL`) counts as a
-    // structure change, as everywhere else.
-    if let Some(key) = Gate::of(Operation::of_run(statements), &rules).refusal {
-        return refuse(state, key);
-    }
-    if bypass {
-        return true;
-    }
-    let unbounded: Vec<&StatementInfo> = if state.settings.ext.warn_unbounded_writes {
-        let dialect = session.dialect();
-        let options = dialect.splitter_options();
-        statements
-            .iter()
-            .filter(|s| is_unbounded_write(&s.text, options))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let writes = statements.iter().filter(|s| is_write(s.kind)).count();
-    let ask = match rules.confirm {
-        ConfirmStatements::Never => false,
-        ConfirmStatements::Writes => writes > 0,
-        ConfirmStatements::All => true,
-    };
-    if !ask && unbounded.is_empty() {
-        return true;
-    }
-    let mut message = if ask {
-        tf(
-            "Safety_ConfirmMessage",
-            &[
-                &statements.len(),
-                &writes,
-                &crate::workspace::connection_name(descriptor),
-                &t(descriptor.environment.key()),
-            ],
-        )
-    } else {
-        String::new()
-    };
-    if !unbounded.is_empty() {
-        if !message.is_empty() {
-            message.push_str("\n\n");
+    let mut refused = false;
+    let mut parts: Vec<String> = Vec::new();
+    for (session, statements) in runs {
+        let descriptor = session.descriptor();
+        let rules = rules(state, descriptor);
+        // Blocks are never lifted by a confirmation. The one rule of every operation decides
+        // ([`Operation::of_run`], [`Gate`]): an unclassified statement (`EXEC`, `CALL`) counts
+        // as a structure change, as everywhere else.
+        if let Some(refusal) = Gate::of(Operation::of_run(statements), &rules).refusal {
+            state.notify_simple(
+                NotificationSeverity::Warning,
+                "Safety_BlockedTitle",
+                Some(refusal),
+                &[crate::workspace::connection_name(descriptor)],
+            );
+            refused = true;
+            continue;
         }
-        let lines = unbounded
-            .iter()
-            .map(|s| s.start_line.to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
-        message.push_str(&tf("Safety_UnboundedMessage", &[&lines]));
+        if bypass || refused {
+            continue;
+        }
+        let unbounded: Vec<&StatementInfo> = if state.settings.ext.warn_unbounded_writes {
+            let dialect = session.dialect();
+            let options = dialect.splitter_options();
+            statements
+                .iter()
+                .filter(|s| is_unbounded_write(&s.text, options))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let writes = statements.iter().filter(|s| is_write(s.kind)).count();
+        let ask = match rules.confirm {
+            ConfirmStatements::Never => false,
+            ConfirmStatements::Writes => writes > 0,
+            ConfirmStatements::All => true,
+        };
+        if ask {
+            parts.push(tf(
+                "Safety_ConfirmMessage",
+                &[
+                    &statements.len(),
+                    &writes,
+                    &crate::workspace::connection_name(descriptor),
+                    &t(descriptor.environment.key()),
+                ],
+            ));
+        }
+        if !unbounded.is_empty() {
+            let lines = unbounded
+                .iter()
+                .map(|s| s.start_line.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(tf("Safety_UnboundedMessage", &[&lines]));
+        }
+    }
+    if refused {
+        return Verdict::Refused;
+    }
+    if bypass || parts.is_empty() {
+        return Verdict::Run;
     }
     let confirmation = Confirmation::new(
         t("Safety_ConfirmTitle"),
-        message,
+        parts.join("\n\n"),
         t("Execution_RunAnyway"),
         vec![
             crate::workspace::wb(crate::workspace::WorkbenchCommand::ApproveNextRun(key)),
@@ -240,7 +268,7 @@ pub fn approve(
         ],
     );
     state.send(AppCommand::ShowConfirmation(Box::new(confirmation)));
-    false
+    Verdict::Asked
 }
 
 /// What an operation that is not a typed script does to a connection (the deployment cart's

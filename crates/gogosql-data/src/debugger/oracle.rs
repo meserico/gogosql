@@ -269,6 +269,15 @@ fn quoted(name: &str) -> String {
 }
 
 /// Reads the probes into a verdict with the statement that would fix it.
+/// The statement probing the network ACL: an attach to a closed port of `callback_host`, the
+/// one host the readiness hint grants and the debugger's own `CONNECT_TCP` calls.
+pub fn probe_statement(callback_host: &str) -> String {
+    format!(
+        "BEGIN DBMS_DEBUG_JDWP.CONNECT_TCP({}, 1); END;",
+        sql_literal(callback_host)
+    )
+}
+
 pub fn oracle_readiness(p: &OracleProbe) -> DebugReadiness {
     let user = quoted(&p.user);
     let missing = |reason_key, hint: String| DebugReadiness::Missing {
@@ -395,10 +404,9 @@ impl RoutineDebugger for OracleDebugger {
         if p.debug_connect {
             // The network ACL cannot be read by the user it applies to; a connection attempt to
             // a closed port tells: ORA-24247 when the ACL refuses, a connection error otherwise.
-            p.connect_error = match conn.query(
-                "BEGIN DBMS_DEBUG_JDWP.CONNECT_TCP('127.0.0.1', 1); END;",
-                &[],
-            ) {
+            // The probe goes to the host the hint grants and the run calls back, so granting
+            // the hint is what clears it.
+            p.connect_error = match conn.query(&probe_statement(&p.callback_host), &[]) {
                 Ok(_) => {
                     let _ = conn.query("BEGIN DBMS_DEBUG_JDWP.DISCONNECT; END;", &[]);
                     None
@@ -1104,6 +1112,11 @@ mod tests {
         assert!(
             h.contains("host => '10.0.0.5'") && !h.contains("'*'"),
             "{h}"
+        );
+        // The probe tests the host the hint grants, so following the hint clears it.
+        assert_eq!(
+            probe_statement("10.0.0.5"),
+            "BEGIN DBMS_DEBUG_JDWP.CONNECT_TCP('10.0.0.5', 1); END;"
         );
         // A refused connection to the closed port means the ACL let it through.
         assert_eq!(

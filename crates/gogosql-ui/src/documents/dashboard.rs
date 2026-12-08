@@ -178,6 +178,9 @@ pub struct DashboardDocument {
     last_refresh: Option<Instant>,
     editing: Option<(Option<usize>, TileSpec)>,
     paused: bool,
+    /// The tiles of the run waiting for the user's confirmation: accepting it runs these again
+    /// ([`Document::execute`]), so the run let through is the one asked about.
+    asked: Vec<usize>,
     variables: Vec<VariableState>,
     /// The variable being edited.
     editing_variable: Option<VariableEditor>,
@@ -215,6 +218,7 @@ impl DashboardDocument {
             last_refresh: None,
             editing: None,
             paused: false,
+            asked: Vec::new(),
             variables,
             editing_variable: None,
             saving: None,
@@ -355,21 +359,49 @@ impl DashboardDocument {
         self.session = Some(session);
     }
 
-    fn refresh(&mut self, i: usize, state: &AppState) {
-        let Some(spec) = self.spec.tiles.get(i).cloned() else {
-            return;
-        };
-        let Some(tile) = self.tiles.get_mut(i) else {
-            return;
-        };
-        if tile.pending.is_some() || spec.sql.trim().is_empty() {
+    fn refresh(&mut self, i: usize, state: &mut AppState) {
+        self.refresh_tiles(&[i], state);
+    }
+
+    /// Runs the queries of `indices` (a tile already running is left alone), once the safety
+    /// rules of their connections let them: asked about together, a refusal runs none. A run
+    /// that was refused or waits for the user stops the timer, so no tick asks again.
+    fn refresh_tiles(&mut self, indices: &[usize], state: &mut AppState) {
+        let mut tiles = Vec::new();
+        let mut runs = Vec::new();
+        for &i in indices {
+            if let Some((run, rows)) = self.prepare(i, state) {
+                tiles.push((i, rows));
+                runs.push(run);
+            }
+        }
+        if runs.is_empty() {
             return;
         }
-        let session = match self.session_for(&spec, state) {
+        if query::review(state, &runs, self.id) != crate::workspace::safety::Verdict::Run {
+            self.asked = tiles.into_iter().map(|(i, _)| i).collect();
+            self.paused = true;
+            return;
+        }
+        self.asked.clear();
+        for ((i, rows), run) in tiles.into_iter().zip(runs) {
+            self.tiles[i].pending = Some(run.start(state, rows, "Dashboard_Refreshing"));
+        }
+    }
+
+    /// Tile `i`'s query with its variables filled in, and the rows it reads; `None` (with the
+    /// tile's error set when something is missing) when it does not run now.
+    fn prepare(&mut self, i: usize, state: &AppState) -> Option<(query::UserRun, usize)> {
+        let spec = self.spec.tiles.get(i)?;
+        let tile = self.tiles.get(i)?;
+        if tile.pending.is_some() || spec.sql.trim().is_empty() {
+            return None;
+        }
+        let session = match self.session_for(spec, state) {
             Ok(session) => session,
             Err(message) => {
                 self.tiles[i].error = Some(message);
-                return;
+                return None;
             }
         };
         let dialect = session.dialect();
@@ -377,17 +409,11 @@ impl DashboardDocument {
             Ok(sql) => sql,
             Err(name) => {
                 self.tiles[i].error = Some(tf("Dashboard_ChooseValue", &[&name]));
-                return;
+                return None;
             }
         };
         let rows = if spec.view == "value" { 1 } else { 5000 };
-        self.tiles[i].pending = Some(query::run(
-            state,
-            session,
-            &sql,
-            rows,
-            "Dashboard_Refreshing",
-        ));
+        Some((query::UserRun::new(session, &sql), rows))
     }
 
     /// Loads the choices of the variables that come from a query.
@@ -473,7 +499,7 @@ impl DashboardDocument {
     }
 
     /// A variable's value changed: the tiles that name it run again.
-    fn variable_changed(&mut self, i: usize, state: &AppState) {
+    fn variable_changed(&mut self, i: usize, state: &mut AppState) {
         let Some(name) = self.spec.variables.get(i).map(|v| v.name.clone()) else {
             return;
         };
@@ -492,7 +518,7 @@ impl DashboardDocument {
     }
 
     /// The variables bar: one drop-down per variable, with Edit / Remove, and Add variable.
-    fn variables_bar(&mut self, ui: &mut Ui, state: &AppState) {
+    fn variables_bar(&mut self, ui: &mut Ui, state: &mut AppState) {
         let p = Palette::of(ui.ctx());
         let mut changed = None;
         let mut edit = None;
@@ -588,7 +614,7 @@ impl DashboardDocument {
     }
 
     /// The variable editor: name, kind, and its choices (fixed, one per line, or a query).
-    fn variable_window(&mut self, ctx: &egui::Context, state: &AppState) {
+    fn variable_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
         let Some(VariableEditor {
             index,
             mut spec,
@@ -702,10 +728,9 @@ impl DashboardDocument {
         }
     }
 
-    fn refresh_all(&mut self, state: &AppState) {
-        for i in 0..self.tiles.len() {
-            self.refresh(i, state);
-        }
+    fn refresh_all(&mut self, state: &mut AppState) {
+        let all: Vec<usize> = (0..self.tiles.len()).collect();
+        self.refresh_tiles(&all, state);
         self.last_refresh = Some(Instant::now());
     }
 
@@ -926,7 +951,7 @@ impl DashboardDocument {
         action
     }
 
-    fn edit_window(&mut self, ctx: &egui::Context, state: &AppState) {
+    fn edit_window(&mut self, ctx: &egui::Context, state: &mut AppState) {
         let Some((index, mut spec)) = self.editing.take() else {
             return;
         };
@@ -1276,6 +1301,17 @@ impl Document for DashboardDocument {
                 }
             }
         }
+    }
+
+    /// The run gestures refresh every tile; after a confirmation, the tiles it asked about.
+    fn execute(&mut self, state: &mut AppState) -> bool {
+        if self.asked.is_empty() {
+            self.refresh_all(state);
+        } else {
+            let asked = std::mem::take(&mut self.asked);
+            self.refresh_tiles(&asked, state);
+        }
+        true
     }
 
     fn on_close(&mut self, _state: &mut AppState) {

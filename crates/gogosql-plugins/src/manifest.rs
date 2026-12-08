@@ -199,8 +199,10 @@ impl Manifest {
                 return Err(PluginError::TitleMissing(f.id.clone()));
             }
             for (i, setting) in f.settings.iter().enumerate() {
+                if f.settings[..i].iter().any(|o| o.id == setting.id) {
+                    return Err(PluginError::DuplicateId(setting.id.clone()));
+                }
                 let bad = !ok_id(&setting.id)
-                    || f.settings[..i].iter().any(|o| o.id == setting.id)
                     || match setting.kind {
                         SettingKind::Choice => {
                             setting.choices.is_empty()
@@ -323,6 +325,11 @@ mod tests {
         assert!(
             Manifest::parse(r#"{"id":"a","name":"n","permissions":["export"],"exportFormats":[{"id":"f","title":"","extension":"txt"}]}"#)
                 .is_err()
+        );
+        assert_eq!(
+            Manifest::parse(r#"{"id":"a","name":"n","permissions":["export"],"exportFormats":[{"id":"f","title":"F","extension":"txt","settings":[{"id":"s","type":"text"},{"id":"s","type":"text"}]}]}"#)
+                .unwrap_err(),
+            PluginError::DuplicateId("s".into())
         );
         assert!(Manifest::parse(r#"{"id":"Plugins","name":"n"}"#).is_err());
         assert!(

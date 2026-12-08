@@ -699,16 +699,30 @@ struct Kept {
 }
 
 /// The values of the T-SQL functions bound to one batch or scope (`@@ROWCOUNT`,
-/// `ROWCOUNT_BIG()`, `@@ERROR`, `SCOPE_IDENTITY()`). Each step runs as a batch of its own, where
-/// they would answer for the variable prologue, or nothing; they are read right after every
-/// statement of the routine instead, in the same batch, and written into the later steps as
-/// literals: a **Memento** (GoF) of the routine's scope, carried from batch to batch.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// `ROWCOUNT_BIG()`, `@@ERROR`, `SCOPE_IDENTITY()`, `@@FETCH_STATUS`). Each step runs as a batch
+/// of its own, where they would answer for the variable prologue, or nothing; they are read right
+/// after every statement of the routine instead (or set by the emulator for the statements it
+/// runs itself, OPEN and FETCH), and written into the later steps as literals: a **Memento**
+/// (GoF) of the routine's scope, carried from batch to batch.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ScopeState {
     pub rowcount: i64,
     pub error: i64,
     /// The last identity inserted in the routine's scope, as text.
     pub identity: Option<String>,
+    /// The outcome of the last FETCH: 0 fetched, -1 past the end (also before any FETCH).
+    pub fetch_status: i64,
+}
+
+impl Default for ScopeState {
+    fn default() -> Self {
+        Self {
+            rowcount: 0,
+            error: 0,
+            identity: None,
+            fetch_status: -1,
+        }
+    }
 }
 
 impl ScopeState {
@@ -723,20 +737,63 @@ impl ScopeState {
         }
     }
 
-    /// `sql` with the scope-bound functions replaced by the values carried here.
+    /// A FETCH the emulator answered from the open cursor: as on the server, it sets
+    /// `@@FETCH_STATUS`, and `@@ROWCOUNT` to 1 for a row fetched, 0 past the end.
+    pub fn fetched(&mut self, row: bool) {
+        self.fetch_status = if row { 0 } else { -1 };
+        self.rowcount = i64::from(row);
+        self.error = 0;
+    }
+
+    /// `sql` with the scope-bound functions replaced by the values carried here. The tokens
+    /// are matched, so text inside string literals, quoted names and comments is left alone, and
+    /// `ROWCOUNT_BIG ( )` is found with any blanks before or inside its parentheses.
     pub fn substitute(&self, sql: &str) -> String {
-        let identity = match &self.identity {
-            Some(v) => format!("CAST({v} AS numeric(38,0))"),
-            None => "CAST(NULL AS numeric(38,0))".into(),
+        let toks = parse::tokenize(sql, Flavor::SqlServer);
+        let text = |t: &parse::Tok| &sql[t.start..t.end];
+        let is_punct = |i: usize, p: &str| {
+            toks.get(i)
+                .is_some_and(|t| t.kind == TokKind::Punct && text(t) == p)
         };
-        let mut out = replace_ci(sql, "@@ROWCOUNT", &format!("({})", self.rowcount));
-        out = replace_ci(
-            &out,
-            "ROWCOUNT_BIG()",
-            &format!("CAST({} AS bigint)", self.rowcount),
-        );
-        out = replace_ci(&out, "@@ERROR", &format!("({})", self.error));
-        replace_ci(&out, "SCOPE_IDENTITY()", &identity)
+        let mut out = String::with_capacity(sql.len() + 16);
+        let mut copied = 0;
+        let mut i = 0;
+        while i < toks.len() {
+            let t = &toks[i];
+            let word = text(t);
+            let (with, last) = match t.kind {
+                TokKind::Var if word.eq_ignore_ascii_case("@@ROWCOUNT") => {
+                    (format!("({})", self.rowcount), i)
+                }
+                TokKind::Var if word.eq_ignore_ascii_case("@@ERROR") => {
+                    (format!("({})", self.error), i)
+                }
+                TokKind::Var if word.eq_ignore_ascii_case("@@FETCH_STATUS") => {
+                    (format!("({})", self.fetch_status), i)
+                }
+                TokKind::Word if is_punct(i + 1, "(") && is_punct(i + 2, ")") => {
+                    if word.eq_ignore_ascii_case("ROWCOUNT_BIG") {
+                        (format!("CAST({} AS bigint)", self.rowcount), i + 2)
+                    } else if word.eq_ignore_ascii_case("SCOPE_IDENTITY") {
+                        let v = self.identity.as_deref().unwrap_or("NULL");
+                        (format!("CAST({v} AS numeric(38,0))"), i + 2)
+                    } else {
+                        i += 1;
+                        continue;
+                    }
+                }
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            out.push_str(&sql[copied..t.start]);
+            out.push_str(&with);
+            copied = toks[last].end;
+            i = last + 1;
+        }
+        out.push_str(&sql[copied..]);
+        out
     }
 }
 
@@ -748,7 +805,6 @@ struct Run {
     /// T-SQL: the values held here.
     values: Vec<Value>,
     cursors: HashMap<usize, OpenCursor>,
-    fetch_status: i64,
     /// T-SQL: what the batch- and scope-bound functions answered after the last statement.
     scope: ScopeState,
     /// Result rows (as row sets in `outcome`) and messages of the whole run, bounded.
@@ -827,11 +883,7 @@ impl EmulatedProtocol {
     fn substitute(&self, sql: &str) -> String {
         match self.flavor {
             Flavor::MySql => sql.to_string(),
-            Flavor::SqlServer => self.run.scope.substitute(&replace_ci(
-                sql,
-                "@@FETCH_STATUS",
-                &format!("({})", self.run.fetch_status),
-            )),
+            Flavor::SqlServer => self.run.scope.substitute(sql),
         }
     }
 
@@ -1011,8 +1063,10 @@ impl EmulatedProtocol {
             Op::Jump { target } => self.run.pc = target,
             Op::Open { cursor, line } => {
                 let query = self.run.program.cursors[cursor].1.clone();
+                // The cursor's rows are read for the emulator; the scope's functions stay as
+                // the routine's last statement left them.
                 let (rows, truncated) = self
-                    .exec(&query)?
+                    .exec_in_scope(&query, false)?
                     .into_iter()
                     .find_map(|r| match r {
                         DriverResult::Rows {
@@ -1050,7 +1104,7 @@ impl EmulatedProtocol {
                 };
                 match row {
                     Some(row) => {
-                        self.run.fetch_status = 0;
+                        self.run.scope.fetched(true);
                         if row.len() < into.len() {
                             // The server's own error for it (MySQL 1328).
                             return Err(GgsError::Database {
@@ -1065,7 +1119,7 @@ impl EmulatedProtocol {
                         }
                     }
                     None => {
-                        self.run.fetch_status = -1;
+                        self.run.scope.fetched(false);
                         if self.flavor == Flavor::MySql {
                             let Some(h) = handler else {
                                 // The server's own error for it (MySQL 1329).
@@ -1438,21 +1492,6 @@ impl DebugProtocol for EmulatedProtocol {
     }
 }
 
-/// Replaces every case-insensitive occurrence of `needle`.
-fn replace_ci(haystack: &str, needle: &str, with: &str) -> String {
-    let lower = haystack.to_ascii_lowercase();
-    let n = needle.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut pos = 0;
-    while let Some(i) = lower[pos..].find(&n) {
-        out.push_str(&haystack[pos..pos + i]);
-        out.push_str(with);
-        pos += i + n.len();
-    }
-    out.push_str(&haystack[pos..]);
-    out
-}
-
 /// What follows "the first unsupported construct is at": the line number and the routine's own
 /// text on that line, which needs no translation (the parser's English description of the
 /// construct stays in the logs).
@@ -1632,7 +1671,6 @@ impl RoutineDebugger for EmulatedDebugger {
                 declared: vec![false; n],
                 values: vec![Value::Null; n],
                 cursors: HashMap::new(),
-                fetch_status: -1,
                 scope: ScopeState::default(),
                 messages: MessageLog::default(),
                 kept: Kept::default(),

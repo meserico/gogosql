@@ -228,6 +228,10 @@ Steps through a stored routine line by line.
   and the source is split into lines again only when the debugger's state changes, so a routine
   recompiled with a change of the same length is shown as it is now.
   If the routine's definition cannot be read, the debugger says so instead of waiting.
+  When its connection is closed the debugger stops and says "The connection of this debugger
+  is closed. Reconnect to read the routine again."; **Reconnect** connects it again, and the
+  routine is read again as soon as a session of that connection is open, keeping the values
+  typed in.
 - **Keys** (while the debugger tab is in front; the toolbar tooltips show the keys in force):
   Step into F11, Step over F10, Continue F5, Stop Shift+F5. Step into and Step over can be
   rebound in Preferences > Keyboard; Continue and Stop follow the keys of Execute and Cancel
@@ -248,7 +252,8 @@ Steps through a stored routine line by line.
     address of this computer) is accepted; others are closed and the wait goes on.
     `GOGOSQL_DEBUG_PEER_ADDRESS` (comma-separated) replaces the allowed addresses, and with a
     TNS alias, whose host is unknown, any peer is accepted. When the ACL is missing, the
-    suggested fix grants `jdwp` to that callback address only. Commands to the attached session
+    suggested fix grants `jdwp` to that callback address only, the same address the readiness
+    check probes, so applying the fix clears the check. Commands to the attached session
     wait at most 30 seconds for an answer (the wait for the next stop has no limit), so closing
     the debugger never hangs on a vanished server; Stop is honoured even while the session is
     attaching.
@@ -260,7 +265,8 @@ Steps through a stored routine line by line.
     stops the run with an error rather than ending its loop early. On SQL Server each statement
     runs as a batch of its own, and `@@ROWCOUNT`, `ROWCOUNT_BIG()`, `@@ERROR` and
     `SCOPE_IDENTITY()` are read right after every statement of the routine and carried to the
-    next ones, so they answer as in the routine. The result keeps at most 10,000 rows over at
+    next ones, so they answer as in the routine (a FETCH sets `@@ROWCOUNT` to 1, or 0 past the
+    end; text in strings and comments is left as written). The result keeps at most 10,000 rows over at
     most 100 result sets, and 10,000 server messages, for the whole run; what is left out is
     counted ("{0} more result rows of the run were not kept."). A routine the debugger cannot run
     names the line of the first unsupported construct, with the routine's text on that line.

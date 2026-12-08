@@ -2766,5 +2766,8 @@
   "Error_MssqlEntraAuthorityNotHttps": "Die Entra-ID-Autorität muss eine https://-Adresse sein: {0}",
   "Error_PgReadOnlyRefused": "Diese Verbindung ist schreibgeschützt; eine Anweisung, die Schreibzugriffe erlauben würde, wird nicht ausgeführt.",
   "Error_PgServerVersionUnreadable": "Der Server hat eine nicht lesbare Version gemeldet: {0}",
-  "Error_InvalidPort": "„{0}“ ist keine Portnummer (1 bis 65535)."
+  "Error_InvalidPort": "„{0}“ ist keine Portnummer (1 bis 65535).",
+  "Debugger_Reconnect": "Neu verbinden",
+  "Debugger_SessionClosed": "Die Verbindung dieses Debuggers ist geschlossen. Verbinden Sie sich neu, um die Routine erneut zu lesen.",
+  "Error_PluginNamed": "Plugin „{0}“: {1}"
 }

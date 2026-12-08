@@ -204,13 +204,16 @@ impl MonitorDocument {
         }
     }
 
-    /// Runs the query on every connection.
-    fn run_all(&mut self, state: &AppState) {
+    /// Runs the query on every connection, once the safety rules of all of them let it
+    /// (one confirmation for the lanes that ask; a refusal on any lane runs none).
+    fn run_all(&mut self, state: &mut AppState) {
         self.last_run = Some(Instant::now());
         if self.sql.trim().is_empty() {
             return;
         }
-        for lane in &mut self.lanes {
+        let mut lanes = Vec::new();
+        let mut runs = Vec::new();
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
             if lane.pending.is_some() {
                 continue;
             }
@@ -218,13 +221,20 @@ impl MonitorDocument {
                 lane.error = Some(t("Execution_NoConnection").to_string());
                 continue;
             }
-            lane.pending = Some(query::run(
-                state,
-                lane.session.clone(),
-                &self.sql,
-                MONITOR_ROWS,
-                "Monitor_Running",
-            ));
+            lanes.push(i);
+            runs.push(query::UserRun::new(lane.session.clone(), &self.sql));
+        }
+        if runs.is_empty() {
+            return;
+        }
+        if query::review(state, &runs, self.id) != crate::workspace::safety::Verdict::Run {
+            // Refused or waiting for the user: the timer stops, so it never queues the same
+            // question again on every tick.
+            self.paused = true;
+            return;
+        }
+        for (i, run) in lanes.into_iter().zip(runs) {
+            self.lanes[i].pending = Some(run.start(state, MONITOR_ROWS, "Monitor_Running"));
         }
     }
 

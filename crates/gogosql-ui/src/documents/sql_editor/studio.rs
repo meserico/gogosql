@@ -498,11 +498,11 @@ fn expand_star(
     let qualify = tables.len() > 1;
     let mut columns = Vec::new();
     for (schema, name, alias) in &tables {
-        if let Some((_, def)) = definition(session, schema.as_deref(), name)? {
+        if let Some((node, def)) = definition(session, schema.as_deref(), name)? {
             for c in &def.columns {
                 let col = dialect.quote_identifier(&c.name);
                 columns.push(if qualify {
-                    format!("{}.{col}", qualifier(dialect.as_ref(), name, alias))
+                    format!("{}.{col}", qualifier(dialect.as_ref(), &node, alias))
                 } else {
                     col
                 });
@@ -516,11 +516,12 @@ fn expand_star(
 }
 
 /// What names a table of the statement in front of a column: its alias as the user wrote it,
-/// or else its name quoted by the dialect (a name with a space or capitals would not parse, or
-/// would fold to another name, bare).
-fn qualifier(dialect: &dyn Dialect, name: &str, alias: &str) -> String {
+/// or else the catalogue's own name of the table (`node`), quoted by the dialect. The name the
+/// user typed is never quoted: an engine that folds unquoted names (`Orders` stored as `orders`
+/// or `ORDERS`) would read the quoted spelling as another table.
+fn qualifier(dialect: &dyn Dialect, node: &MetadataNode, alias: &str) -> String {
     if alias.is_empty() {
-        dialect.quote_identifier(name)
+        dialect.quote_identifier(&node.name)
     } else {
         alias.to_string()
     }
@@ -539,10 +540,10 @@ fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<S
         .collect();
     let mut out = Vec::new();
     for (schema, name, alias) in &tables {
-        let Some((_, def)) = definition(session, schema.as_deref(), name)? else {
+        let Some((node, def)) = definition(session, schema.as_deref(), name)? else {
             continue;
         };
-        let from = qualifier(dialect.as_ref(), name, alias);
+        let from = qualifier(dialect.as_ref(), &node, alias);
         for fk in &def.foreign_keys {
             let target = fk.referenced_table.clone();
             let short: String = target
@@ -2412,22 +2413,36 @@ mod qualifier_tests {
     use super::qualifier;
 
     #[test]
-    fn a_table_without_an_alias_is_quoted_by_the_dialect() {
+    fn a_table_without_an_alias_is_named_by_the_catalogue_quoted() {
         let providers = gogosql_providers::all();
-        let dialect = providers
-            .iter()
-            .find(|p| p.id().as_str() == "postgresql")
-            .expect("postgresql provider")
-            .dialect();
+        let dialect = |id: &str| {
+            providers
+                .iter()
+                .find(|p| p.id().as_str() == id)
+                .expect("provider")
+                .dialect()
+        };
+        let node = |name: &str| {
+            gogosql_abstractions::MetadataNode::new(
+                name,
+                name,
+                gogosql_abstractions::MetadataNodeKind::Table,
+            )
+        };
+        // PostgreSQL folds `Orders` to `orders`: the catalogue's name is the one quoted.
+        let pg = dialect("postgresql");
+        assert_eq!(qualifier(pg.as_ref(), &node("orders"), ""), "\"orders\"");
         assert_eq!(
-            qualifier(dialect.as_ref(), "Order Lines", ""),
-            dialect.quote_identifier("Order Lines")
-        );
-        assert_eq!(
-            qualifier(dialect.as_ref(), "Order Lines", ""),
+            qualifier(pg.as_ref(), &node("Order Lines"), ""),
             "\"Order Lines\""
         );
-        assert_eq!(qualifier(dialect.as_ref(), "Order Lines", "ol"), "ol");
+        assert_eq!(qualifier(pg.as_ref(), &node("orders"), "o"), "o");
+        // Oracle folds the other way: `orders` is stored as `ORDERS`.
+        let oracle = dialect("oracle");
+        assert_eq!(
+            qualifier(oracle.as_ref(), &node("ORDERS"), ""),
+            oracle.quote_identifier("ORDERS")
+        );
     }
 }
 

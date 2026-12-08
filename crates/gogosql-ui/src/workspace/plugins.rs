@@ -586,6 +586,24 @@ fn spawn_export(
     }
 }
 
+/// A failure of the plugin `name`: the plugin error's own code, its localized message after
+/// the plugin's name, and the name in front of the technical detail too.
+fn named_error(name: &str, error: PluginError) -> gogosql_abstractions::GgsError {
+    let inner = gogosql_abstractions::GgsError::from(error);
+    let gogosql_abstractions::GgsError::Detailed(detail) = &inner else {
+        return inner;
+    };
+    let mut named = gogosql_abstractions::ErrorDetail::new("Error_PluginNamed")
+        .arg(name)
+        .arg(crate::results::cards::error_text(detail));
+    named.code = detail.code.clone();
+    named.technical_message = detail
+        .technical_message
+        .as_ref()
+        .map(|technical| format!("{name}: {technical}"));
+    gogosql_abstractions::GgsError::detailed(named)
+}
+
 /// A plugin failure as the coded, localized text a view shows inline.
 fn plugin_error_text(error: PluginError) -> String {
     crate::results::file_io::error_text(&gogosql_abstractions::GgsError::from(error))
@@ -1099,6 +1117,37 @@ pub struct PluginsView {
     /// The shown name of each saved connection by id, rebuilt only when the saved connections
     /// or privacy mode change (never per frame).
     names: Option<(u64, bool, std::collections::HashMap<String, String>)>,
+    /// The line shown for each plugin that failed to load, built only when the store's list of
+    /// broken plugins or the language changes (never per frame).
+    broken: Option<BrokenLines>,
+}
+
+/// The lines shown for the plugins that failed to load, and what they were built from.
+struct BrokenLines {
+    source: Vec<(String, PluginError)>,
+    culture: &'static str,
+    lines: Vec<String>,
+}
+
+impl BrokenLines {
+    /// The lines for `broken` in the current language: the cached ones when nothing changed.
+    fn of<'a>(cache: &'a mut Option<Self>, broken: &[(String, PluginError)]) -> &'a [String] {
+        let culture = gogosql_localization::current_culture();
+        if cache
+            .as_ref()
+            .is_none_or(|c| c.source != broken || c.culture != culture)
+        {
+            *cache = Some(Self {
+                source: broken.to_vec(),
+                culture,
+                lines: broken
+                    .iter()
+                    .map(|(id, error)| format!("{id}: {}", plugin_error_text(error.clone())))
+                    .collect(),
+            });
+        }
+        cache.as_ref().map_or(&[], |c| &c.lines)
+    }
 }
 
 /// The manager in the preferences: install from a file, enable / disable, the permissions
@@ -1123,11 +1172,8 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
     let mut changed = false;
     let mut remove = None;
     let loaded = with_store(state, |store| {
-        for (id, error) in &store.broken {
-            ui.colored_label(
-                ui.visuals().error_fg_color,
-                format!("{id}: {}", plugin_error_text(error.clone())),
-            );
+        for line in BrokenLines::of(&mut view.broken, &store.broken) {
+            ui.colored_label(ui.visuals().error_fg_color, line.as_str());
         }
         let accordion = crate::accordion::Accordion::new("plugins");
         for p in &mut store.plugins {
@@ -1475,8 +1521,9 @@ struct PluginSink {
 }
 
 impl PluginSink {
+    /// A failure of this plugin, named: an export of several formats says which one failed.
     fn fail(&self, e: PluginError) -> gogosql_abstractions::GgsError {
-        gogosql_abstractions::GgsError::from(e)
+        named_error(&self.manifest.name, e)
     }
     fn emit(&mut self, bytes: &[u8]) -> gogosql_abstractions::GgsResult<()> {
         use std::io::Write;
@@ -1617,6 +1664,30 @@ impl gogosql_transfer::format::DataFormat for PluginFormat {
 mod tests {
     use super::*;
     use gogosql_abstractions::Value;
+
+    #[test]
+    fn a_plugin_error_names_its_plugin_and_keeps_its_code() {
+        let error = named_error("Sheets", PluginError::ExportTooLarge(4));
+        let text = crate::results::file_io::error_text(&error);
+        assert!(text.starts_with("GGS-PLG-0039"), "{text}");
+        assert!(text.contains("Sheets"), "{text}");
+        assert!(text.contains('4'), "{text}");
+    }
+
+    #[test]
+    fn broken_plugin_lines_are_built_once_until_the_list_changes() {
+        let mut cache = None;
+        let broken = vec![("a".to_string(), PluginError::ManifestMissing)];
+        let first = BrokenLines::of(&mut cache, &broken).as_ptr();
+        assert_eq!(BrokenLines::of(&mut cache, &broken).as_ptr(), first);
+        let more = vec![
+            ("a".to_string(), PluginError::ManifestMissing),
+            ("b".to_string(), PluginError::NameMissing),
+        ];
+        let lines = BrokenLines::of(&mut cache, &more);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].starts_with("b: GGS-PLG-0005"), "{}", lines[1]);
+    }
 
     #[test]
     fn a_forgotten_module_is_read_again() {

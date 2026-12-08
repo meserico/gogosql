@@ -6,7 +6,7 @@
 //! variables (editable while paused) and what the call returned.
 
 use super::{Document, DocumentId};
-use crate::commands::DebuggerAction;
+use crate::commands::{AppCommand, DebuggerAction};
 use crate::gestures;
 use crate::i18n::{t, tf};
 use crate::icons;
@@ -39,6 +39,13 @@ enum Stage {
     /// Asking for the input values.
     Parameters,
     Debugging(DebugController),
+    /// The session was closed. Nothing is read from it: the routine is read again once a
+    /// session of the same connection is open (the same one reopened, or a new one connected
+    /// with "Reconnect"). `seen` is the connection list's revision last looked at, so the list
+    /// is searched only when it changes, never on every frame.
+    Closed {
+        seen: Option<u64>,
+    },
 }
 
 pub struct RoutineDebuggerDocument {
@@ -547,6 +554,13 @@ impl RoutineDebuggerDocument {
                     self.stage = Some(Stage::Parameters);
                 }
             }
+            Some(Stage::Closed { seen }) => {
+                if let Some(session) = reopened(state, &self.session, seen) {
+                    self.session = session;
+                    self.load_error = None;
+                    self.stage = Some(Stage::Loading(None));
+                }
+            }
             Some(Stage::Debugging(c)) if c.revision() != self.snapshot.revision => {
                 let fresh = c.snapshot();
                 let before = self.current_line();
@@ -1012,21 +1026,19 @@ impl Document for RoutineDebuggerDocument {
     }
 
     fn on_session_closed(&mut self, session_id: uuid::Uuid) {
-        // Only a live session goes back to the form: a definition still being read is read
-        // again (its stage restarts), or the tab would say "cannot read" for good.
+        // Whatever ran stops (dropping the controller stops the target, a read in progress
+        // is cancelled), and the tab waits for the connection to be open again; the values
+        // typed in are kept for the routine read then.
         if session_id != self.session.id() {
             return;
         }
-        match self.stage.take() {
-            Some(Stage::Loading(pending)) => {
-                if let Some(pending) = pending {
-                    pending.cancel();
-                }
-                self.stage = Some(Stage::Loading(None));
-            }
-            Some(Stage::Debugging(_)) => self.stage = Some(Stage::Parameters),
-            other => self.stage = other,
+        if let Some(Stage::Loading(Some(pending))) = &self.stage {
+            pending.cancel();
         }
+        if !self.values.is_empty() {
+            self.restored_values = Some(self.values.clone());
+        }
+        self.stage = Some(Stage::Closed { seen: None });
     }
 
     fn snapshot(&self) -> Option<super::snapshot::DocumentSnapshot> {
@@ -1078,6 +1090,14 @@ impl Document for RoutineDebuggerDocument {
                     .request_repaint_after(std::time::Duration::from_millis(100));
             }
             Some(Stage::Parameters) => self.parameters_ui(ui),
+            Some(Stage::Closed { .. }) => {
+                widgets::placeholder(ui, t("Debugger_SessionClosed"));
+                ui.vertical_centered(|ui| {
+                    if ui.button(t("Debugger_Reconnect")).clicked() {
+                        state.send(AppCommand::Connect(self.session.descriptor().clone()));
+                    }
+                });
+            }
             Some(Stage::Debugging(_)) => {
                 self.toolbar(ui);
                 let outcome_shown = self.snapshot.outcome.is_some()
@@ -1109,6 +1129,29 @@ impl Document for RoutineDebuggerDocument {
     }
 }
 
+/// An open session of `closed`'s connection: `closed` itself when it was reopened, else one
+/// in the connection list. The list is read only when its revision differs from `seen`.
+fn reopened(
+    state: &AppState,
+    closed: &Arc<Session>,
+    seen: &mut Option<u64>,
+) -> Option<Arc<Session>> {
+    if closed.is_open() {
+        return Some(closed.clone());
+    }
+    let revision = state.connections.revision();
+    if *seen == Some(revision) {
+        return None;
+    }
+    *seen = Some(revision);
+    let connection = super::connection_id(closed);
+    state
+        .connections
+        .sessions()
+        .into_iter()
+        .find(|s| super::connection_id(s) == connection && s.is_open())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1133,13 +1176,54 @@ mod tests {
     }
 
     #[test]
-    fn a_session_closed_while_loading_reads_the_routine_again() {
-        let mut doc = debugger("postgresql");
-        let session = doc.session.id();
-        doc.on_session_closed(session);
+    fn a_closed_session_waits_and_a_reconnected_one_reads_the_routine_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::documents::test_support::state(dir.path());
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "d".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("sqlite"),
+            parameters: [(
+                "DataSource".to_string(),
+                dir.path().join("d.db").to_string_lossy().into_owned(),
+            )]
+            .into_iter()
+            .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let first = state
+            .connections
+            .connect(&descriptor, &Default::default())
+            .expect("sqlite opens");
+        let node = MetadataNode::new("f", "f", MetadataNodeKind::Function);
+        let mut doc = RoutineDebuggerDocument::new(1, first.clone(), node);
+        doc.values = vec!["7".into()];
+        state.connections.disconnect(first.id());
+        doc.on_session_closed(first.id());
+        assert!(matches!(doc.stage, Some(Stage::Closed { .. })));
+        // Polled while closed: nothing is read, no error is shown, and it keeps waiting.
+        for _ in 0..3 {
+            doc.poll(&state);
+        }
+        assert!(matches!(doc.stage, Some(Stage::Closed { seen: Some(_) })));
+        assert!(doc.load_error.is_none());
+        // "Reconnect" connects the same connection again: the tab moves to the new session.
+        let second = state
+            .connections
+            .connect(&descriptor, &Default::default())
+            .expect("sqlite opens again");
+        doc.poll(&state);
+        assert_eq!(doc.session.id(), second.id());
         assert!(matches!(doc.stage, Some(Stage::Loading(None))));
+        assert_eq!(doc.restored_values.as_deref(), Some(&["7".to_string()][..]));
+    }
+
+    #[test]
+    fn another_session_closing_changes_nothing() {
+        let mut doc = debugger("postgresql");
         doc.stage = Some(Stage::Parameters);
-        doc.on_session_closed(session);
+        doc.on_session_closed(uuid::Uuid::new_v4());
         assert!(matches!(doc.stage, Some(Stage::Parameters)));
     }
 

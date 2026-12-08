@@ -809,12 +809,15 @@ impl GoGoSqlApp {
                     }
                 }
             }
-            // Only the editor the run belongs to, whichever is active now.
+            // Only the document the run belongs to, whichever is active now.
             AppCommand::ExecuteForced { document, scope } => {
-                if let Some(doc) = docking::document_mut(&mut self.dock, document)
-                    && let Some(editor) = doc.as_sql_editor()
-                {
-                    editor.execute(scope, true, &mut self.state);
+                if let Some(doc) = docking::document_mut(&mut self.dock, document) {
+                    match doc.as_sql_editor() {
+                        Some(editor) => editor.execute(scope, true, &mut self.state),
+                        None => {
+                            doc.execute(&mut self.state);
+                        }
+                    }
                 }
             }
             AppCommand::Debugger(action) => {

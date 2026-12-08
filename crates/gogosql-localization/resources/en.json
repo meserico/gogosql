@@ -2766,5 +2766,8 @@
   "Error_MssqlEntraAuthorityNotHttps": "The Entra ID authority must be an https:// address: {0}",
   "Error_PgReadOnlyRefused": "This connection is read-only; a statement that would allow writes is not run.",
   "Error_PgServerVersionUnreadable": "The server reported a version that cannot be read: {0}",
-  "Error_InvalidPort": "'{0}' is not a port number (1 to 65535)."
+  "Error_InvalidPort": "'{0}' is not a port number (1 to 65535).",
+  "Debugger_Reconnect": "Reconnect",
+  "Debugger_SessionClosed": "The connection of this debugger is closed. Reconnect to read the routine again.",
+  "Error_PluginNamed": "Plugin \"{0}\": {1}"
 }

@@ -252,6 +252,13 @@ impl PluginStore {
         self.snapshot().write()
     }
 
+    /// [`Self::save`] for the store's own operations: a failure is the coded
+    /// [`PluginError::SaveFailed`], not a bare I/O error.
+    fn save_state(&self) -> Result<(), PluginError> {
+        self.save()
+            .map_err(|e| PluginError::SaveFailed(e.to_string()))
+    }
+
     /// The user's choices as they are now, to be written later (off the interface thread).
     pub fn snapshot(&self) -> StateSnapshot {
         StateSnapshot {
@@ -326,7 +333,7 @@ impl PluginStore {
         // Disabled first, and saved, while the old files are still in place.
         if let Some(old) = self.get_mut(&manifest.id) {
             old.state.enabled = false;
-            self.save().map_err(PluginError::from)?;
+            self.save_state()?;
         }
         let mut state =
             PluginState::for_module(previous.as_ref().map(|p| &p.state), &manifest.id, &hash);
@@ -340,7 +347,7 @@ impl PluginStore {
             state,
             path: target.clone(),
         });
-        self.save().map_err(PluginError::from)?;
+        self.save_state()?;
         std::fs::rename(&staged_manifest, target.with_extension("json"))
             .map_err(PluginError::from)?;
         std::fs::rename(&staged_module, &target).map_err(PluginError::from)?;
@@ -362,7 +369,7 @@ impl PluginStore {
         }
         self.plugins.retain(|p| p.manifest.id != id);
         self.orphans.retain(|s| s.id != id);
-        self.save().map_err(PluginError::from)
+        self.save_state()
     }
 
     pub fn get(&self, id: &str) -> Option<&Installed> {
@@ -592,6 +599,18 @@ mod tests {
                 .iter()
                 .all(|s| s.id != "demo.b")
         );
+    }
+
+    #[test]
+    fn a_state_that_cannot_be_written_is_a_save_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = PluginStore::open(dir.path());
+        // A folder where the state file goes: the write cannot replace it.
+        std::fs::create_dir(store.state_path()).unwrap();
+        assert!(matches!(
+            store.remove("demo.none"),
+            Err(PluginError::SaveFailed(_))
+        ));
     }
 
     #[test]
