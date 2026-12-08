@@ -43,6 +43,11 @@ impl DdlGenerator for OracleDdlGenerator {
         false
     }
 
+    /// `DEFERRABLE INITIALLY DEFERRED | IMMEDIATE`, read from all_constraints.
+    fn foreign_key_deferral_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
     fn append_add_column(
         &self,
         dialect: &dyn Dialect,
@@ -243,6 +248,8 @@ mod tests {
         let d = OracleDialect::instance();
         let mut table = sample();
         table.foreign_keys.push(ForeignKeyDefinition {
+            deferral: Default::default(),
+            match_kind: Default::default(),
             name: "fk_person_parent".into(),
             original_name: None,
             columns: vec!["id".into()],
@@ -288,5 +295,67 @@ mod tests {
             vec!["COMMENT ON COLUMN \"person\".\"name\" IS '';".to_string()]
         );
         assert!(script.limitations.is_empty());
+    }
+
+    /// An index another user owns is dropped and created again in that user's schema.
+    #[test]
+    fn an_index_owned_by_another_schema_is_qualified_with_its_owner() {
+        let d = OracleDialect::instance();
+        let mut original = sample();
+        original.schema_name = Some("APP".into());
+        original
+            .indexes
+            .push(gogosql_abstractions::IndexDefinition {
+                owner: Some("DBA_IDX".into()),
+                name: "IX_NAME".into(),
+                original_name: Some("IX_NAME".into()),
+                is_unique: false,
+                columns: vec![gogosql_abstractions::IndexColumn {
+                    name: "name".into(),
+                    is_descending: false,
+                }],
+            });
+        let mut modified = original.clone();
+        modified.indexes[0].is_unique = true;
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        let text = script.statements.join("\n");
+        assert!(
+            text.contains("DROP INDEX \"DBA_IDX\".\"IX_NAME\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("CREATE UNIQUE INDEX \"DBA_IDX\".\"IX_NAME\" ON \"APP\".\"person\""),
+            "{text}"
+        );
+    }
+
+    /// A deferred key is written with its deferral; Oracle has no MATCH, so one is reported.
+    #[test]
+    fn a_deferred_key_is_written_and_match_is_reported() {
+        use gogosql_abstractions::{ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch};
+        let d = OracleDialect::instance();
+        let mut table = sample();
+        table.foreign_keys.push(ForeignKeyDefinition {
+            name: "fk_p".into(),
+            columns: vec!["id".into()],
+            referenced_table: "other".into(),
+            referenced_columns: vec!["id".into()],
+            deferral: ForeignKeyDeferral::InitiallyDeferred,
+            ..Default::default()
+        });
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(
+            script.statements[0].contains("DEFERRABLE INITIALLY DEFERRED"),
+            "{:?}",
+            script.statements
+        );
+        table.foreign_keys[0].match_kind = ForeignKeyMatch::Full;
+        let script = d.ddl().generate_create(d.as_ref(), &table);
+        assert!(
+            script
+                .limitations
+                .iter()
+                .any(|l| l.message_key == "Designer_MatchUnsupported")
+        );
     }
 }

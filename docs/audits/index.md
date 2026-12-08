@@ -93,3 +93,13 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: editor, workspace and MCP server (cycle 9)](2026-12-08-c9-ui-editor-workspace-mcp.md) | 1 | 5 | 10 | Fixed |
 | [SQL: lexer, MCP guard and read-only classifier (cycle 9)](2026-12-08-c9-sql-guard.md) | 11 | 9 | 5 | Fixed |
 | [Interface: code view, keymap, preferences and connection form (cycle 9)](2026-12-08-c9-ui-code-view-prefs.md) | 1 | 4 | 5 | Fixed |
+
+## Cycle 10 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Providers: PostgreSQL, SQL Server, DuckDB (cycle 10)](2026-12-08-c10-providers-pg-mssql-duckdb.md) | 0 | 3 | 4 | Fixed |
+| [Providers: MySQL, Oracle, SQLite, ODBC drivers (cycle 10)](2026-12-08-c10-providers-mysql-oracle-sqlite-odbc-drivers.md) | 0 | 2 | 3 | Fixed |
+| [Providers: MySQL, Oracle, SQLite, ODBC catalogue and DDL (cycle 10)](2026-12-08-c10-providers-mysql-oracle-sqlite-odbc-catalogue.md) | 1 | 2 | 2 | Fixed |
+| [Data: session, MCP execution and persistence (cycle 10)](2026-12-08-c10-data-session-persistence.md) | 2 | 4 | 4 | Fixed |
+| [Data: administration, jobs, debugger, cancellation (cycle 10)](2026-12-08-c10-data-admin-debugger-cancel.md) | 0 | 5 | 5 | Fixed |

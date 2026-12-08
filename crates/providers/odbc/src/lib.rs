@@ -271,7 +271,8 @@ impl DatabaseProvider for OdbcProvider {
     }
 
     /// The engine behind the driver decides the identifier quote and the row-limit syntax:
-    /// `SQL_DBMS_NAME` and `SQL_IDENTIFIER_QUOTE_CHAR` are asked once the connection is open.
+    /// `SQL_DBMS_NAME`, `SQL_DBMS_VER` and `SQL_IDENTIFIER_QUOTE_CHAR` are asked once the
+    /// connection is open.
     fn dialect_for_connection(
         &self,
         server: &gogosql_abstractions::ServerInfo,
@@ -288,7 +289,8 @@ impl DatabaseProvider for OdbcProvider {
             .database_management_system_name()
             .unwrap_or_default();
         let quote = odbc.native().identifier_quote_char().ok().flatten();
-        Arc::new(OdbcDialect::for_dbms(&name, quote))
+        let version = odbc.dbms_version();
+        Arc::new(OdbcDialect::for_dbms_version(&name, &version, quote))
     }
 
     fn connection_parameters(&self) -> Vec<ConnectionParameter> {

@@ -53,8 +53,11 @@ pub struct IndexColumn {
     pub is_descending: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct IndexDefinition {
+    /// The schema that owns the index where it may differ from the table's (Oracle: an index
+    /// another user created on the table); `None` for the table's own schema.
+    pub owner: Option<String>,
     pub name: String,
     pub original_name: Option<String>,
     pub is_unique: bool,
@@ -109,7 +112,88 @@ impl ForeignKeyAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// When a foreign key is checked: at once (`NOT DEFERRABLE`, what every engine does when
+/// nothing is said), or deferrable, starting immediate or deferred to the commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum ForeignKeyDeferral {
+    #[default]
+    NotDeferrable,
+    InitiallyImmediate,
+    InitiallyDeferred,
+}
+
+impl ForeignKeyDeferral {
+    pub const ALL: [Self; 3] = [
+        Self::NotDeferrable,
+        Self::InitiallyImmediate,
+        Self::InitiallyDeferred,
+    ];
+    /// The clause written after the key's actions; empty for the default.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::NotDeferrable => "",
+            Self::InitiallyImmediate => "DEFERRABLE INITIALLY IMMEDIATE",
+            Self::InitiallyDeferred => "DEFERRABLE INITIALLY DEFERRED",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::NotDeferrable => "Enum_ForeignKeyDeferral_NotDeferrable",
+            Self::InitiallyImmediate => "Enum_ForeignKeyDeferral_Immediate",
+            Self::InitiallyDeferred => "Enum_ForeignKeyDeferral_Deferred",
+        }
+    }
+    /// From the two flags catalogues report (deferrable, initially deferred).
+    pub fn from_flags(deferrable: bool, deferred: bool) -> Self {
+        match (deferrable, deferred) {
+            (false, _) => Self::NotDeferrable,
+            (true, false) => Self::InitiallyImmediate,
+            (true, true) => Self::InitiallyDeferred,
+        }
+    }
+}
+
+/// How a multi-column foreign key treats a row with some of its columns null.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum ForeignKeyMatch {
+    /// `MATCH SIMPLE`, the default: any null column exempts the row.
+    #[default]
+    Simple,
+    /// `MATCH FULL`: all columns null, or none.
+    Full,
+    /// `MATCH PARTIAL`.
+    Partial,
+}
+
+impl ForeignKeyMatch {
+    pub const ALL: [Self; 3] = [Self::Simple, Self::Full, Self::Partial];
+    /// The clause written after the referenced columns; empty for the default.
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Simple => "",
+            Self::Full => "MATCH FULL",
+            Self::Partial => "MATCH PARTIAL",
+        }
+    }
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Simple => "Enum_ForeignKeyMatch_Simple",
+            Self::Full => "Enum_ForeignKeyMatch_Full",
+            Self::Partial => "Enum_ForeignKeyMatch_Partial",
+        }
+    }
+    /// Reads `FULL`, `PARTIAL`, `SIMPLE` or a catalogue's letter (`f`, `p`, `s`); anything
+    /// else is the default.
+    pub fn parse(text: &str) -> Self {
+        match text.trim().to_ascii_uppercase().as_str() {
+            "FULL" | "F" => Self::Full,
+            "PARTIAL" | "P" => Self::Partial,
+            _ => Self::Simple,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForeignKeyDefinition {
     pub name: String,
     pub original_name: Option<String>,
@@ -119,6 +203,8 @@ pub struct ForeignKeyDefinition {
     pub referenced_columns: Vec<String>,
     pub on_delete: ForeignKeyAction,
     pub on_update: ForeignKeyAction,
+    pub deferral: ForeignKeyDeferral,
+    pub match_kind: ForeignKeyMatch,
 }
 
 /// What a table constraint other than the primary key and the foreign keys checks.
@@ -244,6 +330,31 @@ pub struct TableDefinition {
     /// What lies outside the table but depends on it, read for engines that rebuild a table to
     /// change it.
     pub dependents: TableDependents,
+    /// How the engine stores the table (SQLite `WITHOUT ROWID` and `STRICT`).
+    pub storage: TableStorage,
+}
+
+/// Storage choices written after a table's column list (SQLite).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub struct TableStorage {
+    /// `WITHOUT ROWID`: the rows are kept in the primary key's order, with no row id.
+    pub without_rowid: bool,
+    /// `STRICT`: every value must have its column's declared type.
+    pub strict: bool,
+}
+
+impl TableStorage {
+    /// The options as written after the column list (`WITHOUT ROWID, STRICT`); empty for none.
+    pub fn sql(self) -> String {
+        let mut parts = Vec::new();
+        if self.without_rowid {
+            parts.push("WITHOUT ROWID");
+        }
+        if self.strict {
+            parts.push("STRICT");
+        }
+        parts.join(", ")
+    }
 }
 
 /// What a rebuild (create, copy, drop, rename) of a table has to care for besides the table.

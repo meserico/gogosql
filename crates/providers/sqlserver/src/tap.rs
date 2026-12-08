@@ -8,8 +8,9 @@
 //! (the per-connection runtime is current-thread, so every token is decoded on this thread), and
 //! reads the events back in order. Observer pattern over tiberius' own instrumentation.
 //!
-//! The parsing depends on tiberius' event texts, which is why the crate is pinned to 0.12.3; the
-//! unit tests below fix the texts this module expects.
+//! The vendored tiberius emits ENVCHANGE tokens on their own target with structured fields
+//! (`kind`, `database`) and server messages on another, so the two are never told apart by text;
+//! only the DONE count is still read from its text, fixed by the unit tests below.
 
 use parking_lot::Mutex;
 use std::fmt::Write as _;
@@ -77,58 +78,28 @@ impl TdsTap {
     }
 }
 
-/// Environment changes share the INFO level with real messages; these are their texts.
-const ENV_CHANGE_PREFIXES: &[&str] = &[
-    "Database change from",
-    "Packet size change from",
-    "SQL collation change",
-    "SQL collation changed",
-    "Begin transaction",
-    "Commit transaction",
-    "Rollback transaction",
-    "Defect transaction",
-    "Server requested routing",
-    "Fallback mirror server",
-    "Ignored env change",
-];
+/// The target of the vendored tiberius' ENVCHANGE events (fields `kind` and `database`).
+pub const ENVCHANGE_TARGET: &str = "tiberius::tds::envchange";
+/// The target of the server's INFO messages (PRINT, low-severity RAISERROR).
+pub const INFO_TARGET: &str = "tiberius::tds::info";
+/// The target of the DONE tokens.
+pub const STREAM_TARGET: &str = "tiberius::tds::stream";
 
-/// The new database of a `Database change from '<old>' to '<new>'` text; `None` when a name
-/// itself contains `' to '`, so the split would be a guess.
-pub fn new_database(text: &str) -> Option<String> {
-    let names = text
-        .strip_prefix("Database change from '")?
-        .strip_suffix('\'')?;
-    let mut parts = names.split("' to '");
-    let (_old, new) = (parts.next()?, parts.next()?);
-    (parts.next().is_none() && !new.is_empty()).then(|| new.to_string())
+/// Classifies an ENVCHANGE event from its structured fields; the message text is never read,
+/// so a PRINT that looks like an environment change cannot pass for one.
+pub fn classify_env_change(kind: &str, database: &str) -> Option<TapEvent> {
+    match kind {
+        "database" => Some(TapEvent::Context(ContextChange::Database(
+            (!database.is_empty()).then(|| database.to_string()),
+        ))),
+        "begin_transaction" => Some(TapEvent::Context(ContextChange::TransactionBegun)),
+        "end_transaction" => Some(TapEvent::Context(ContextChange::TransactionEnded)),
+        _ => None,
+    }
 }
 
-/// Classifies one event text. Public for the tests.
+/// Classifies one event of the stream target (DONE tokens). Public for the tests.
 pub fn classify(level: Level, text: &str) -> Option<TapEvent> {
-    if level == Level::INFO {
-        if text.starts_with("Database change from") {
-            return Some(TapEvent::Context(ContextChange::Database(new_database(
-                text,
-            ))));
-        }
-        if text.starts_with("Begin transaction") {
-            return Some(TapEvent::Context(ContextChange::TransactionBegun));
-        }
-        if [
-            "Commit transaction",
-            "Rollback transaction",
-            "Defect transaction",
-        ]
-        .iter()
-        .any(|p| text.starts_with(p))
-        {
-            return Some(TapEvent::Context(ContextChange::TransactionEnded));
-        }
-        if ENV_CHANGE_PREFIXES.iter().any(|p| text.starts_with(p)) {
-            return None;
-        }
-        return Some(TapEvent::Info(text.to_string()));
-    }
     if level == Level::TRACE && text.starts_with("Done with status") {
         // `Done with status BitFlags<DoneStatus>(0b10000, Count) (3 rows left)`; the count is
         // meaningful only when the Count flag is set.
@@ -149,17 +120,30 @@ pub fn classify(level: Level, text: &str) -> Option<TapEvent> {
 #[derive(Default)]
 struct MessageVisitor {
     message: String,
+    kind: String,
+    database: String,
+}
+
+impl MessageVisitor {
+    fn slot(&mut self, field: &Field) -> Option<&mut String> {
+        match field.name() {
+            "message" => Some(&mut self.message),
+            "kind" => Some(&mut self.kind),
+            "database" => Some(&mut self.database),
+            _ => None,
+        }
+    }
 }
 
 impl Visit for MessageVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "message" {
-            self.message.push_str(value);
+        if let Some(slot) = self.slot(field) {
+            slot.push_str(value);
         }
     }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        if field.name() == "message" {
-            let _ = write!(self.message, "{value:?}");
+        if let Some(slot) = self.slot(field) {
+            let _ = write!(slot, "{value:?}");
         }
     }
 }
@@ -174,7 +158,11 @@ impl Subscriber for TdsTap {
     }
 
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metadata.is_event() && metadata.target().starts_with("tiberius::tds::stream")
+        let target = metadata.target();
+        metadata.is_event()
+            && (target == ENVCHANGE_TARGET
+                || target == INFO_TARGET
+                || target.starts_with(STREAM_TARGET))
     }
 
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
@@ -192,7 +180,13 @@ impl Subscriber for TdsTap {
     fn event(&self, event: &Event<'_>) {
         let mut visitor = MessageVisitor::default();
         event.record(&mut visitor);
-        if let Some(found) = classify(*event.metadata().level(), &visitor.message) {
+        let metadata = event.metadata();
+        let found = match metadata.target() {
+            ENVCHANGE_TARGET => classify_env_change(&visitor.kind, &visitor.database),
+            INFO_TARGET => Some(TapEvent::Info(visitor.message)),
+            _ => classify(*metadata.level(), &visitor.message),
+        };
+        if let Some(found) = found {
             self.log.push(found);
         }
     }
@@ -245,32 +239,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn info_messages_are_kept_and_environment_changes_are_not() {
+    fn environment_changes_come_from_their_fields() {
         assert_eq!(
-            classify(Level::INFO, "hello"),
-            Some(TapEvent::Info("hello".into()))
+            classify_env_change("database", "My Sales"),
+            Some(TapEvent::Context(ContextChange::Database(Some(
+                "My Sales".into()
+            ))))
         );
         assert_eq!(
-            classify(Level::INFO, "Database change from 'a' to 'b'"),
-            Some(TapEvent::Context(ContextChange::Database(Some("b".into()))))
-        );
-        assert_eq!(
-            new_database("Database change from 'master' to 'My Sales'"),
-            Some("My Sales".into())
-        );
-        assert_eq!(new_database("Database change from 'a' to 'b' to 'c'"), None);
-        assert_eq!(
-            classify(Level::INFO, "Begin transaction"),
+            classify_env_change("begin_transaction", ""),
             Some(TapEvent::Context(ContextChange::TransactionBegun))
         );
         assert_eq!(
-            classify(Level::INFO, "Rollback transaction"),
+            classify_env_change("end_transaction", ""),
             Some(TapEvent::Context(ContextChange::TransactionEnded))
         );
-        assert_eq!(
-            classify(Level::INFO, "Packet size change from 4096 to 8000"),
-            None
-        );
+        assert_eq!(classify_env_change("other", ""), None);
     }
 
     #[test]
@@ -332,7 +316,12 @@ mod tests {
         let log = TapLog::default();
         let dispatch = TdsTap::dispatch(log.clone());
         tracing::dispatcher::with_default(&dispatch, || {
-            tracing::event!(target: "tiberius::tds::stream::token", Level::INFO, "{}", "from the server");
+            tracing::event!(target: "tiberius::tds::info", Level::INFO, "{}", "from the server");
+            // A PRINT whose text looks like an environment change stays a message.
+            tracing::event!(target: "tiberius::tds::info", Level::INFO, "{}", "Commit transaction");
+            tracing::event!(target: "tiberius::tds::info", Level::INFO, "{}", "Database change from 'a' to 'prod'");
+            tracing::event!(target: "tiberius::tds::envchange", Level::INFO, kind = "begin_transaction", database = "", "{}", "Begin transaction");
+            tracing::event!(target: "tiberius::tds::envchange", Level::INFO, kind = "other", database = "", "{}", "Packet size change");
             tracing::event!(target: "tiberius::tds::stream::token", Level::TRACE, "{}", "Done with status BitFlags<DoneStatus>(0b10000, Count) (5 rows left)");
             tracing::event!(target: "somewhere_else", Level::INFO, "ignored");
         });
@@ -340,6 +329,9 @@ mod tests {
             log.take(),
             vec![
                 TapEvent::Info("from the server".into()),
+                TapEvent::Info("Commit transaction".into()),
+                TapEvent::Info("Database change from 'a' to 'prod'".into()),
+                TapEvent::Context(ContextChange::TransactionBegun),
                 TapEvent::Done(Some(5))
             ]
         );

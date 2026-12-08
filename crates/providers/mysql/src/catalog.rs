@@ -255,6 +255,7 @@ impl CatalogReader for MySqlCatalog {
             &node.name,
         );
         Ok(Some(TableDefinition {
+            storage: Default::default(),
             triggers: Vec::new(),
             dependents: Default::default(),
             name: node.name.clone(),
@@ -348,15 +349,6 @@ pub fn read_design_columns(
         .collect())
 }
 
-/// One designer column from an `information_schema.columns` row (see [`read_design_columns`]).
-pub fn design_column(
-    r: &[Value],
-    is_mariadb: bool,
-    dialect: &dyn Dialect,
-) -> Option<ColumnDefinition> {
-    design_column_for(r, is_mariadb, is_mariadb, dialect)
-}
-
 /// MariaDB quotes a literal default in the catalogue from 10.2.7 on; before, it reported it
 /// bare, as MySQL does.
 pub fn mariadb_quotes_defaults(version: &str) -> bool {
@@ -369,8 +361,8 @@ pub fn mariadb_quotes_defaults(version: &str) -> bool {
     (at(0), at(1), at(2)) >= (10, 2, 7)
 }
 
-/// [`design_column`], with whether literal defaults arrive already quoted known apart from
-/// which engine answered.
+/// One designer column from an `information_schema.columns` row (see [`read_design_columns`]),
+/// with whether literal defaults arrive already quoted known apart from which engine answered.
 pub fn design_column_for(
     r: &[Value],
     is_mariadb: bool,
@@ -520,7 +512,7 @@ mod tests {
     #[test]
     fn the_declared_type_auto_increment_comment_and_generation_are_kept() {
         let d = MySqlDialect::instance();
-        let column = design_column(
+        let column = design_column_for(
             &row(&[
                 Some("id"),
                 Some("int unsigned"),
@@ -531,6 +523,7 @@ mod tests {
                 Some("the key"),
                 Some(""),
             ]),
+            false,
             false,
             d.as_ref(),
         )
@@ -545,7 +538,7 @@ mod tests {
         assert_eq!(column.comment.as_deref(), Some("the key"));
         assert_eq!(column.computed_expression, None);
 
-        let generated = design_column(
+        let generated = design_column_for(
             &row(&[
                 Some("g"),
                 Some("varchar(10)"),
@@ -556,6 +549,7 @@ mod tests {
                 Some(""),
                 Some("concat(\\'a\\',`b`)"),
             ]),
+            false,
             false,
             d.as_ref(),
         )

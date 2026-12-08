@@ -129,11 +129,14 @@ pub struct Job {
     pub body: String,
     /// The database the first step runs in (SQL Server Agent only; empty elsewhere).
     pub database: String,
+    /// The scheduler's own id of the job, where names are not unique (pgAgent's `jobid`);
+    /// empty elsewhere.
+    pub id: String,
 }
 
 impl Job {
     /// A row of a flavour's [`JobFlavour::list_query`]: name, enabled, schedule, description,
-    /// body and, for SQL Server Agent, the first step's database.
+    /// body, the first step's database (SQL Server Agent) and the job's id (pgAgent).
     pub fn from_row(row: &[Option<String>]) -> Self {
         let text = |i: usize| row.get(i).cloned().flatten().unwrap_or_default();
         Self {
@@ -143,6 +146,7 @@ impl Job {
             description: text(3),
             body: text(4),
             database: text(5),
+            id: text(6),
         }
     }
 }
@@ -194,6 +198,42 @@ fn pg_cron_job(d: &dyn Dialect, name: &str) -> String {
     let n = d.escape_literal(name);
     format!(
         "(jobname = {n} OR (jobname IS NULL AND jobid::text = {n} AND NOT EXISTS (SELECT 1 FROM cron.job named WHERE named.jobname = {n})))"
+    )
+}
+
+/// The pgAgent job a listed job stands for: by `jobid`, since pgAgent lets two jobs share a
+/// name; by name only for a job listed without its id.
+fn pgagent_job(d: &dyn Dialect, job: &Job) -> String {
+    match job.id.trim().parse::<i64>() {
+        Ok(id) => format!("jobid = {id}"),
+        Err(_) => format!("jobname = {}", d.escape_literal(job.name.trim())),
+    }
+}
+
+/// One SQL Server batch running `statements` in a transaction: when one fails (a step's
+/// database that does not exist, a schedule the Agent refuses), everything before it is rolled
+/// back, so no half-made job is left behind to block the next attempt.
+fn agent_transaction(statements: &[String]) -> String {
+    let body = statements
+        .iter()
+        .map(|s| format!("  {};", s.trim_end_matches(';')))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "SET XACT_ABORT ON;\nBEGIN TRY\n  BEGIN TRANSACTION;\n{body}\n  COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n  IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n  THROW;\nEND CATCH"
+    )
+}
+
+/// Removes every schedule attached to the Agent job named `job`, one by one by id, whoever made
+/// them: a schedule the editor replaces must not be left running beside the new one.
+fn agent_detach_schedules(d: &dyn Dialect, job: &str) -> String {
+    let next = format!(
+        "SELECT TOP (1) @schedule_id = js.schedule_id FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysjobs j ON j.job_id = js.job_id WHERE j.name = {} ORDER BY js.schedule_id",
+        nlit(d, job)
+    );
+    format!(
+        "DECLARE @schedule_id int;\n  {next};\n  WHILE @schedule_id IS NOT NULL\n  BEGIN\n    EXEC msdb.dbo.sp_detach_schedule @job_name = {}, @schedule_id = @schedule_id, @delete_unused_schedule = 1;\n    SET @schedule_id = NULL;\n    {next};\n  END",
+        nlit(d, job)
     )
 }
 
@@ -343,7 +383,7 @@ fn agent_schedule(d: &dyn Dialect, job: &str, schedule: &Schedule) -> Result<Str
     ))
 }
 
-/// The name of the Agent schedule the editor makes (and replaces on a change).
+/// The name of the Agent schedule the editor makes.
 const AGENT_SCHEDULE: &str = "GoGoSql schedule";
 
 /// An Oracle `repeat_interval` (or `NULL`).
@@ -469,10 +509,10 @@ impl JobFlavour {
     pub fn list_query(self) -> &'static str {
         match self {
             Self::SqlServerAgent => {
-                "SELECT j.name, j.enabled, ISNULL((SELECT TOP (1) CASE s.freq_subday_type WHEN 4 THEN CONCAT('every ', s.freq_subday_interval, ' minutes') WHEN 8 THEN CONCAT('every ', s.freq_subday_interval, ' hours') ELSE CONCAT('every ', s.freq_interval, ' days') END FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id WHERE js.job_id = j.job_id), '') AS schedule, ISNULL(j.description, '') AS description, ISNULL((SELECT TOP (1) st.command FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS body, ISNULL((SELECT TOP (1) st.database_name FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS step_database FROM msdb.dbo.sysjobs j ORDER BY j.name"
+                "SELECT j.name, j.enabled, ISNULL((SELECT TOP (1) CASE s.freq_subday_type WHEN 4 THEN CONCAT('every ', s.freq_subday_interval, ' minutes') WHEN 8 THEN CONCAT('every ', s.freq_subday_interval, ' hours') ELSE CONCAT('every ', s.freq_interval, ' days') END FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id WHERE js.job_id = j.job_id ORDER BY js.schedule_id), '') AS schedule, ISNULL(j.description, '') AS description, ISNULL((SELECT TOP (1) st.command FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS body, ISNULL((SELECT TOP (1) st.database_name FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS step_database FROM msdb.dbo.sysjobs j ORDER BY j.name"
             }
             Self::PgAgent => {
-                "SELECT j.jobname AS name, j.jobenabled AS enabled, COALESCE((SELECT string_agg(s.jscname, ', ') FROM pgagent.pga_schedule s WHERE s.jscjobid = j.jobid), '') AS schedule, COALESCE(j.jobdesc, '') AS description, COALESCE((SELECT st.jstcode FROM pgagent.pga_jobstep st WHERE st.jstjobid = j.jobid ORDER BY st.jstid LIMIT 1), '') AS body FROM pgagent.pga_job j ORDER BY j.jobname"
+                "SELECT j.jobname AS name, j.jobenabled AS enabled, COALESCE((SELECT string_agg(s.jscname, ', ') FROM pgagent.pga_schedule s WHERE s.jscjobid = j.jobid), '') AS schedule, COALESCE(j.jobdesc, '') AS description, COALESCE((SELECT st.jstcode FROM pgagent.pga_jobstep st WHERE st.jstjobid = j.jobid ORDER BY st.jstid LIMIT 1), '') AS body, '' AS step_database, j.jobid::text AS job_id FROM pgagent.pga_job j ORDER BY j.jobname, j.jobid"
             }
             Self::PgCron => {
                 "SELECT COALESCE(jobname, jobid::text) AS name, active AS enabled, schedule, '' AS description, command AS body FROM cron.job ORDER BY 1"
@@ -484,6 +524,15 @@ impl JobFlavour {
                 "SELECT owner || '.' || job_name AS name, CASE WHEN enabled = 'TRUE' THEN 1 ELSE 0 END AS enabled, NVL(repeat_interval, ' ') AS schedule, NVL(comments, ' ') AS description, NVL(job_action, ' ') AS body FROM all_scheduler_jobs WHERE owner NOT IN ('SYS', 'SYSTEM', 'ORACLE_OCM', 'EXFSYS', 'XDB', 'DBSNMP', 'AUDSYS', 'GSMADMIN_INTERNAL', 'APEX_PUBLIC_USER') ORDER BY owner, job_name"
             }
         }
+    }
+
+    /// Whether the dialog runs the statements in one transaction. PostgreSQL's schedulers keep
+    /// their jobs in ordinary tables, so a failed step rolls the whole change back (a pg_cron
+    /// rename never loses the job). SQL Server Agent's statements carry their own transaction
+    /// (see `agent_transaction`), and MySQL and Oracle commit DDL and scheduler calls on their
+    /// own.
+    pub fn atomic(self) -> bool {
+        matches!(self, Self::PgAgent | Self::PgCron)
     }
 
     fn check(self, spec: &JobSpec) -> Result<(), &'static str> {
@@ -540,7 +589,7 @@ impl JobFlavour {
                     "EXEC msdb.dbo.sp_add_jobserver @job_name = {}",
                     nlit(d, name)
                 ));
-                out
+                vec![agent_transaction(&out)]
             }
             Self::PgAgent => {
                 let schedule = match spec.schedule.set() {
@@ -565,7 +614,10 @@ impl JobFlavour {
                     d.escape_literal(&spec.body)
                 )];
                 if !spec.enabled {
-                    out.push(self.set_enabled(d, name, false));
+                    out.push(format!(
+                        "SELECT cron.alter_job(jobid, active := false) FROM cron.job WHERE {}",
+                        pg_cron_job(d, name)
+                    ));
                 }
                 out
             }
@@ -602,10 +654,11 @@ impl JobFlavour {
     pub fn alter(
         self,
         d: &dyn Dialect,
-        old: &str,
+        job: &Job,
         spec: &JobSpec,
     ) -> Result<Vec<String>, &'static str> {
         self.check(spec)?;
+        let old = job.name.as_str();
         let name = spec.name.trim();
         let renamed = name != old.trim();
         if spec.schedule == ScheduleChange::Remove && !self.supports_unscheduled() {
@@ -637,16 +690,12 @@ impl JobFlavour {
                     ),
                 ];
                 if spec.schedule != ScheduleChange::Keep {
-                    out.push(format!(
-                        "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id JOIN msdb.dbo.sysjobs j ON j.job_id = js.job_id WHERE j.name = {n} AND s.name = {s}) EXEC msdb.dbo.sp_delete_jobschedule @job_name = {n}, @name = {s}",
-                        n = nlit(d, name),
-                        s = nlit(d, AGENT_SCHEDULE)
-                    ));
+                    out.push(agent_detach_schedules(d, name));
                 }
                 if let Some(s) = spec.schedule.set() {
                     out.push(agent_schedule(d, name, s)?);
                 }
-                out
+                vec![agent_transaction(&out)]
             }
             Self::PgAgent => {
                 let schedule = match &spec.schedule {
@@ -660,8 +709,8 @@ impl JobFlavour {
                     ScheduleChange::Keep => String::new(),
                 };
                 vec![format!(
-                    "DO {PG_DO}\nDECLARE jid integer;\nBEGIN\n  SELECT jobid INTO jid FROM pgagent.pga_job WHERE jobname = {};\n  UPDATE pgagent.pga_job SET jobname = {}, jobdesc = {}, jobenabled = {} WHERE jobid = jid;\n  UPDATE pgagent.pga_jobstep SET jstcode = {} WHERE jstid = (SELECT min(jstid) FROM pgagent.pga_jobstep WHERE jstjobid = jid);\n  {schedule}\nEND\n{PG_DO}",
-                    d.escape_literal(old.trim()),
+                    "DO {PG_DO}\nDECLARE jid integer;\nBEGIN\n  SELECT jobid INTO STRICT jid FROM pgagent.pga_job WHERE {};\n  UPDATE pgagent.pga_job SET jobname = {}, jobdesc = {}, jobenabled = {} WHERE jobid = jid;\n  UPDATE pgagent.pga_jobstep SET jstcode = {} WHERE jstid = (SELECT min(jstid) FROM pgagent.pga_jobstep WHERE jstjobid = jid);\n  {schedule}\nEND\n{PG_DO}",
+                    pgagent_job(d, job),
                     d.escape_literal(name),
                     d.escape_literal(&spec.description),
                     sql_bool(spec.enabled),
@@ -669,10 +718,12 @@ impl JobFlavour {
                 )]
             }
             Self::PgCron if renamed => {
-                // pg_cron cannot rename: the job is scheduled again under the new name.
+                // pg_cron cannot rename: the job is scheduled under the new name first and the
+                // old one unscheduled last, in one transaction (see [`JobFlavour::atomic`]), so a
+                // cron line the server refuses leaves the old job in place.
                 spec.schedule.set().ok_or("Jobs_RenameNeedsSchedule")?;
-                let mut out = vec![self.drop(d, old)];
-                out.extend(self.create(d, spec)?);
+                let mut out = self.create(d, spec)?;
+                out.push(self.drop(d, job));
                 out
             }
             Self::PgCron => {
@@ -731,8 +782,8 @@ impl JobFlavour {
     }
 
     /// The statement turning a job on or off.
-    pub fn set_enabled(self, d: &dyn Dialect, name: &str, on: bool) -> String {
-        let name = name.trim();
+    pub fn set_enabled(self, d: &dyn Dialect, job: &Job, on: bool) -> String {
+        let name = job.name.trim();
         match self {
             Self::SqlServerAgent => format!(
                 "EXEC msdb.dbo.sp_update_job @job_name = {}, @enabled = {}",
@@ -740,9 +791,9 @@ impl JobFlavour {
                 u8::from(on)
             ),
             Self::PgAgent => format!(
-                "UPDATE pgagent.pga_job SET jobenabled = {} WHERE jobname = {}",
+                "UPDATE pgagent.pga_job SET jobenabled = {} WHERE {}",
                 sql_bool(on),
-                d.escape_literal(name)
+                pgagent_job(d, job)
             ),
             Self::PgCron => format!(
                 "SELECT cron.alter_job(jobid, active := {}) FROM cron.job WHERE {}",
@@ -765,7 +816,7 @@ impl JobFlavour {
     /// The statement running a job now. pg_cron and MySQL have no such command: the job's
     /// body is run in this session instead (not a MySQL compound `BEGIN … END` body, which
     /// only runs inside a stored program).
-    pub fn run_now(self, job: &Job) -> Result<String, &'static str> {
+    pub fn run_now(self, d: &dyn Dialect, job: &Job) -> Result<String, &'static str> {
         // Agent, pgAgent and the Oracle scheduler all take standard literals.
         let name = job.name.trim();
         match self {
@@ -774,8 +825,8 @@ impl JobFlavour {
                 standard_literal(name)
             )),
             Self::PgAgent => Ok(format!(
-                "UPDATE pgagent.pga_job SET jobnextrun = now() WHERE jobname = {}",
-                standard_literal(name)
+                "UPDATE pgagent.pga_job SET jobnextrun = now() WHERE {}",
+                pgagent_job(d, job)
             )),
             Self::OracleScheduler => Ok(format!(
                 "BEGIN DBMS_SCHEDULER.RUN_JOB(job_name => {}, use_current_session => FALSE); END;",
@@ -797,16 +848,13 @@ impl JobFlavour {
     }
 
     /// The statement deleting a job.
-    pub fn drop(self, d: &dyn Dialect, name: &str) -> String {
-        let name = name.trim();
+    pub fn drop(self, d: &dyn Dialect, job: &Job) -> String {
+        let name = job.name.trim();
         match self {
             Self::SqlServerAgent => {
                 format!("EXEC msdb.dbo.sp_delete_job @job_name = {}", nlit(d, name))
             }
-            Self::PgAgent => format!(
-                "DELETE FROM pgagent.pga_job WHERE jobname = {}",
-                d.escape_literal(name)
-            ),
+            Self::PgAgent => format!("DELETE FROM pgagent.pga_job WHERE {}", pgagent_job(d, job)),
             // The bigint overload: it also removes a job that has no name.
             Self::PgCron => format!(
                 "SELECT cron.unschedule(jobid) FROM cron.job WHERE {}",
@@ -827,6 +875,14 @@ mod tests {
     use crate::testing::TestDialect as AnsiDialect;
 
     /// A spec setting `schedule`, or keeping the current one.
+    /// A listed job with only a name.
+    fn named(name: &str) -> Job {
+        Job {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
     fn spec(schedule: Option<Schedule>) -> JobSpec {
         JobSpec {
             name: "nightly".into(),
@@ -869,11 +925,12 @@ mod tests {
         let sql = JobFlavour::SqlServerAgent
             .create(&d, &spec(Some(Schedule::Every(15, IntervalUnit::Minute))))
             .unwrap();
-        assert_eq!(sql.len(), 4);
-        assert!(sql[0].starts_with("EXEC msdb.dbo.sp_add_job @job_name = N'nightly'"));
-        assert!(sql[1].contains("@database_name = N'shop'"));
-        assert!(sql[2].contains("@freq_subday_type = 4, @freq_subday_interval = 15"));
-        assert!(sql[3].contains("sp_add_jobserver"));
+        assert_eq!(sql.len(), 1);
+        let lines: Vec<&str> = sql[0].lines().map(str::trim).collect();
+        assert!(lines[3].starts_with("EXEC msdb.dbo.sp_add_job @job_name = N'nightly'"));
+        assert!(lines[4].contains("@database_name = N'shop'"));
+        assert!(lines[5].contains("@freq_subday_type = 4, @freq_subday_interval = 15"));
+        assert!(lines[6].contains("sp_add_jobserver"));
         let err = JobFlavour::SqlServerAgent
             .create(&d, &spec(Some(Schedule::Native("x".into()))))
             .unwrap_err();
@@ -895,7 +952,7 @@ mod tests {
             "Jobs_ScheduleRequired"
         );
         let alter = JobFlavour::PgCron
-            .alter(&d, "nightly", &spec(None))
+            .alter(&d, &named("nightly"), &spec(None))
             .unwrap();
         assert!(alter[0].starts_with("SELECT cron.alter_job(jobid, command := "));
         assert!(alter[0].contains(
@@ -903,13 +960,13 @@ mod tests {
         ));
         // A job scheduled without a name is listed (and addressed) by its id; dropping it uses
         // the bigint overload, which needs no name.
-        let drop = JobFlavour::PgCron.drop(&d, "42");
+        let drop = JobFlavour::PgCron.drop(&d, &named("42"));
         assert!(
             drop.starts_with("SELECT cron.unschedule(jobid) FROM cron.job WHERE (jobname = '42'")
         );
         assert!(
             JobFlavour::PgCron
-                .set_enabled(&d, "42", false)
+                .set_enabled(&d, &named("42"), false)
                 .contains("jobid::text = '42'")
         );
     }
@@ -922,33 +979,36 @@ mod tests {
             ..spec(None)
         };
         let agent = JobFlavour::SqlServerAgent
-            .alter(&d, "nightly", &remove)
+            .alter(&d, &named("nightly"), &remove)
             .unwrap();
-        assert!(agent.iter().any(|s| s.contains("sp_delete_jobschedule")));
+        assert!(agent.iter().any(|s| s.contains("sp_detach_schedule")));
         assert!(!agent.iter().any(|s| s.contains("sp_add_jobschedule")));
-        assert!(agent[1].contains("@database_name = N'shop'"));
+        assert!(agent[0].contains("@step_id = 1, @command = N'DELETE"));
+        assert!(agent[0].contains("@database_name = N'shop'"));
         let unnamed = JobSpec {
             database: String::new(),
             ..spec(None)
         };
         let agent = JobFlavour::SqlServerAgent
-            .alter(&d, "nightly", &unnamed)
+            .alter(&d, &named("nightly"), &unnamed)
             .unwrap();
-        assert!(!agent[1].contains("@database_name"));
+        assert!(!agent[0].contains("@database_name"));
         let kept = JobFlavour::SqlServerAgent
-            .alter(&d, "nightly", &spec(None))
+            .alter(&d, &named("nightly"), &spec(None))
             .unwrap();
-        assert!(!kept.iter().any(|s| s.contains("sp_delete_jobschedule")));
-        let pga = JobFlavour::PgAgent.alter(&d, "nightly", &remove).unwrap();
+        assert!(!kept.iter().any(|s| s.contains("sp_detach_schedule")));
+        let pga = JobFlavour::PgAgent
+            .alter(&d, &named("nightly"), &remove)
+            .unwrap();
         assert!(pga[0].contains("DELETE FROM pgagent.pga_schedule WHERE jscjobid = jid;"));
         let ora = JobFlavour::OracleScheduler
-            .alter(&d, "nightly", &remove)
+            .alter(&d, &named("nightly"), &remove)
             .unwrap();
         assert!(ora[0].contains("SET_ATTRIBUTE_NULL('nightly', 'repeat_interval')"));
         assert!(ora[0].contains("DBMS_SCHEDULER.DISABLE('nightly')"));
         for f in [JobFlavour::PgCron, JobFlavour::MySqlEvents] {
             assert_eq!(
-                f.alter(&d, "nightly", &remove).unwrap_err(),
+                f.alter(&d, &named("nightly"), &remove).unwrap_err(),
                 "Jobs_ScheduleRequired"
             );
         }
@@ -958,7 +1018,7 @@ mod tests {
     fn an_oracle_rename_copies_then_drops_the_old_job_last() {
         let d = AnsiDialect;
         let sql = JobFlavour::OracleScheduler
-            .alter(&d, "HR.OLD_JOB", &spec(None))
+            .alter(&d, &named("HR.OLD_JOB"), &spec(None))
             .unwrap();
         assert_eq!(sql.len(), 1);
         let block = &sql[0];
@@ -1019,7 +1079,7 @@ mod tests {
             "CREATE EVENT \"shop\".\"nightly\" ON SCHEDULE EVERY 1 DAY ON COMPLETION PRESERVE ENABLE"
         ));
         assert_eq!(
-            JobFlavour::MySqlEvents.set_enabled(&d, "shop.nightly", false),
+            JobFlavour::MySqlEvents.set_enabled(&d, &named("shop.nightly"), false),
             "ALTER EVENT \"shop\".\"nightly\" DISABLE"
         );
         let job = Job {
@@ -1028,7 +1088,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            JobFlavour::MySqlEvents.run_now(&job).unwrap_err(),
+            JobFlavour::MySqlEvents.run_now(&d, &job).unwrap_err(),
             "Jobs_RunCompound"
         );
     }
@@ -1044,7 +1104,7 @@ mod tests {
         let unscheduled = JobFlavour::OracleScheduler.create(&d, &spec(None)).unwrap();
         assert!(unscheduled[0].contains("enabled => FALSE"));
         let renamed = JobFlavour::OracleScheduler
-            .alter(&d, "old_job", &spec(None))
+            .alter(&d, &named("old_job"), &spec(None))
             .unwrap();
         assert!(renamed[0].contains("DROP_JOB(job_name => 'old_job', force => TRUE)"));
         let job = Job {
@@ -1053,7 +1113,7 @@ mod tests {
         };
         assert!(
             JobFlavour::OracleScheduler
-                .run_now(&job)
+                .run_now(&d, &job)
                 .unwrap()
                 .contains("RUN_JOB(job_name => 'SCOTT.NIGHTLY'")
         );
@@ -1063,10 +1123,86 @@ mod tests {
     fn every_flavour_drops_and_toggles() {
         let d = AnsiDialect;
         for f in JobFlavour::ALL {
-            assert!(!f.drop(&d, "x").is_empty());
-            assert!(!f.set_enabled(&d, "x", true).is_empty());
+            assert!(!f.drop(&d, &named("x")).is_empty());
+            assert!(!f.set_enabled(&d, &named("x"), true).is_empty());
             assert_eq!(JobFlavour::from_token(f.token()), Some(f));
             assert!(!f.list_query().is_empty());
         }
+    }
+
+    #[test]
+    fn agent_changes_run_in_one_transaction_and_replace_every_schedule() {
+        let d = AnsiDialect;
+        let created = JobFlavour::SqlServerAgent
+            .create(&d, &spec(Some(Schedule::Every(5, IntervalUnit::Minute))))
+            .unwrap();
+        assert_eq!(created.len(), 1);
+        assert!(created[0].starts_with("SET XACT_ABORT ON;"));
+        assert!(created[0].contains("ROLLBACK TRANSACTION"));
+        assert!(
+            created[0].find("sp_add_job ").unwrap() < created[0].find("sp_add_jobserver").unwrap()
+        );
+        let changed = JobFlavour::SqlServerAgent
+            .alter(
+                &d,
+                &named("nightly"),
+                &spec(Some(Schedule::Every(15, IntervalUnit::Minute))),
+            )
+            .unwrap();
+        assert_eq!(changed.len(), 1);
+        // Every schedule of the job goes by id, not only one with a given name.
+        assert!(changed[0].contains("@schedule_id = @schedule_id"));
+        assert!(changed[0].contains("ORDER BY js.schedule_id"));
+        assert!(
+            changed[0].find("sp_detach_schedule").unwrap()
+                < changed[0].find("sp_add_jobschedule").unwrap()
+        );
+        assert!(!JobFlavour::SqlServerAgent.atomic());
+        assert!(JobFlavour::PgCron.atomic() && JobFlavour::PgAgent.atomic());
+    }
+
+    #[test]
+    fn a_pg_cron_rename_schedules_the_new_name_before_dropping_the_old() {
+        let d = AnsiDialect;
+        let mut renamed = spec(Some(Schedule::Native("*/5 * * * *".into())));
+        renamed.name = "fresh".into();
+        let sql = JobFlavour::PgCron
+            .alter(&d, &named("nightly"), &renamed)
+            .unwrap();
+        assert!(sql[0].starts_with("SELECT cron.schedule('fresh'"));
+        assert!(sql.last().unwrap().starts_with("SELECT cron.unschedule"));
+    }
+
+    #[test]
+    fn pgagent_jobs_are_addressed_by_id() {
+        let d = AnsiDialect;
+        let job = Job {
+            name: "twin".into(),
+            id: "7".into(),
+            ..Default::default()
+        };
+        assert!(
+            JobFlavour::PgAgent
+                .drop(&d, &job)
+                .ends_with("WHERE jobid = 7")
+        );
+        assert!(
+            JobFlavour::PgAgent
+                .set_enabled(&d, &job, true)
+                .ends_with("WHERE jobid = 7")
+        );
+        assert!(
+            JobFlavour::PgAgent
+                .run_now(&d, &job)
+                .unwrap()
+                .ends_with("WHERE jobid = 7")
+        );
+        let alter = JobFlavour::PgAgent.alter(&d, &job, &spec(None)).unwrap();
+        assert!(alter[0].contains("INTO STRICT jid FROM pgagent.pga_job WHERE jobid = 7"));
+        let row: Vec<Option<String>> = ["twin", "1", "", "", "", "", "7"]
+            .iter()
+            .map(|s| Some(s.to_string()))
+            .collect();
+        assert_eq!(Job::from_row(&row).id, "7");
     }
 }

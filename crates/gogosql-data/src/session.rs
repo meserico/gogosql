@@ -597,13 +597,20 @@ impl Session {
         if dead {
             gate.take();
             *self.running_cancel.lock() = None;
-            let pending = self.transaction.lock().pending();
-            self.lost_transaction.store(pending, Ordering::SeqCst);
-            self.reopen_on_use.store(true, Ordering::SeqCst);
+            self.mark_connection_lost();
             self.forget_connection_state();
-            self.set_state(SessionState::Broken);
             tracing::warn!(session = %self.id, "the connection died; the session is broken");
         }
+    }
+
+    /// The one rule for a connection the session will not use again (it died, or it was
+    /// discarded): a transaction pending on it is lost, which the next use reports
+    /// (GGS-TX-0002) before anything reconnects; the session is broken and reopens on use.
+    fn mark_connection_lost(&self) {
+        let pending = self.transaction.lock().pending();
+        self.lost_transaction.store(pending, Ordering::SeqCst);
+        self.reopen_on_use.store(true, Ordering::SeqCst);
+        self.set_state(SessionState::Broken);
     }
 
     /// Never reuses the connection held now: called, with the gate held, by work that may have
@@ -611,8 +618,7 @@ impl Session {
     /// next use drops it, which ends its transaction on the server, and connects again.
     pub(crate) fn discard_connection(&self) {
         self.close_requested.store(true, Ordering::SeqCst);
-        self.reopen_on_use.store(true, Ordering::SeqCst);
-        self.set_state(SessionState::Broken);
+        self.mark_connection_lost();
         tracing::warn!(session = %self.id, "the connection is discarded and will be reopened");
     }
 
@@ -1173,6 +1179,30 @@ impl Session {
         detail
     }
 
+    /// Runs one statement outside [`Session::execute`] (an MCP client's statement) under the
+    /// same transaction rules as the editor: a transaction is begun first in manual-commit mode,
+    /// the driver is told whether a transaction is open, and what the statement does to the
+    /// transaction is followed afterwards. Called with the gate held; the caller ends its batch
+    /// with [`Session::sync_transaction_with_server`]. The session stays the one owner of its
+    /// transaction state.
+    pub(crate) fn run_tracked(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        statement: &StatementInfo,
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Vec<DriverResult>> {
+        self.begin_if_manual(conn, dialect, statement)?;
+        let options = CommandOptions {
+            in_transaction: self.transaction.lock().in_transaction(),
+            ..options.clone()
+        };
+        let (results, _) = conn.run(&statement.text, &[], &options, cancel)?;
+        self.track_transaction(dialect, statement);
+        Ok(results)
+    }
+
     /// In manual-commit mode, opens a transaction before the first statement that can change
     /// something and leaves it open for the user to commit or roll back.
     fn begin_if_manual(
@@ -1259,7 +1289,7 @@ impl Session {
     /// After a batch: takes in what the server says about the transaction
     /// ([`DriverConnection::transaction_status`]). Skipped while a cursor keeps a result open on
     /// the connection.
-    fn sync_transaction_with_server(&self, conn: &mut dyn DriverConnection) {
+    pub(crate) fn sync_transaction_with_server(&self, conn: &mut dyn DriverConnection) {
         if !self.cursors.lock().is_empty() {
             return;
         }
@@ -2338,7 +2368,16 @@ pub fn job_node(
     job: crate::jobs::Job,
 ) -> MetadataNode {
     let mut node = MetadataNode::new(
-        MetadataNode::child_id(&format!("{}/{}", folder.id, flavour.token()), &job.name),
+        // A scheduler that lets two jobs share a name (pgAgent) lists its id: the node is told
+        // apart by it.
+        MetadataNode::child_id(
+            &format!("{}/{}", folder.id, flavour.token()),
+            if job.id.is_empty() {
+                &job.name
+            } else {
+                &job.id
+            },
+        ),
         job.name.clone(),
         gogosql_abstractions::MetadataNodeKind::Job,
     );
@@ -2356,6 +2395,9 @@ pub fn job_node(
     a.insert("body".into(), job.body);
     if !job.database.is_empty() {
         a.insert("database".into(), job.database);
+    }
+    if !job.id.is_empty() {
+        a.insert("job_id".into(), job.id);
     }
     node
 }
@@ -2377,6 +2419,7 @@ pub fn job_of(node: &MetadataNode) -> Option<(crate::jobs::JobFlavour, crate::jo
             description: text("description"),
             body: text("body"),
             database: text("database"),
+            id: text("job_id"),
         },
     ))
 }

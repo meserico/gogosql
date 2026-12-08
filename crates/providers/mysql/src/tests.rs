@@ -143,6 +143,32 @@ fn mariadb_gets_its_own_dialect() {
 }
 
 #[test]
+fn mariadb_replace_in_place_skips_leading_comments() {
+    let provider = MySqlProvider::new();
+    let maria = ServerInfo::new("MariaDB", "11.4.2-MariaDB-ubu2404", "shop");
+    let dialect = provider.dialect_for_server(&maria);
+    let routine = function("double_it", "app");
+    for (body, expected) in [
+        (
+            "-- header\nCREATE FUNCTION app.double_it(p INT) RETURNS INT RETURN p * 2",
+            "-- header\nCREATE OR REPLACE FUNCTION app.double_it",
+        ),
+        (
+            "/* note */ CREATE DEFINER = `u`@`%` FUNCTION app.double_it() RETURNS INT RETURN 1",
+            "/* note */ CREATE OR REPLACE DEFINER",
+        ),
+        (
+            "# hash\n create or replace FUNCTION app.double_it() RETURNS INT RETURN 1",
+            "# hash\n CREATE OR REPLACE FUNCTION",
+        ),
+    ] {
+        let script = dialect.write_routine_replace_in_place(&routine, body);
+        assert!(script.starts_with(expected), "{script}");
+        assert!(!script.contains("OR REPLACE OR"), "{script}");
+    }
+}
+
+#[test]
 fn activity_and_kill_are_offered_for_connection_ids_only() {
     let provider = MySqlProvider::new();
     assert!(provider.activity_query().unwrap().contains("processlist"));

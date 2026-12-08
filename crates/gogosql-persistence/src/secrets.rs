@@ -389,6 +389,12 @@ mod secret_tool {
         }
     }
 
+    /// Whether `secret-tool clear` did its job: exit 0, or exit 1 with nothing on the output,
+    /// which is how it says there was nothing to clear.
+    pub(crate) fn clear_succeeded(ok: bool, output: &str) -> bool {
+        ok || output.trim().is_empty()
+    }
+
     impl Default for SecretToolStore {
         fn default() -> Self {
             Self::new()
@@ -432,10 +438,17 @@ mod secret_tool {
             }
         }
         fn delete(&self, key: &str) -> GgsResult<()> {
-            if self.available {
-                self.run(&["clear", "service", SERVICE_NAME, "account", key], None)?;
+            if !self.available {
+                return Ok(());
             }
-            Ok(())
+            let (ok, output) =
+                self.run(&["clear", "service", SERVICE_NAME, "account", key], None)?;
+            if clear_succeeded(ok, &output) {
+                Ok(())
+            } else {
+                // Reported, so a fallback store does not hand the forgotten password back.
+                Err(crate::errors::secret_store_failed(output))
+            }
         }
     }
 }
@@ -754,5 +767,18 @@ mod tests {
             // A locked keychain on a developer box is not a code failure.
             eprintln!("skipped: the platform store refused: {error}");
         }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_failed_secret_tool_clear_is_reported() {
+        use super::secret_tool::clear_succeeded;
+        assert!(clear_succeeded(true, ""));
+        // Exit 1 with nothing said: there was nothing to clear.
+        assert!(clear_succeeded(false, ""));
+        assert!(!clear_succeeded(
+            false,
+            "Cannot autolaunch D-Bus without X11"
+        ));
     }
 }

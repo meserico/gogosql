@@ -472,6 +472,17 @@ impl Stores {
         }
     }
 
+    /// The scheduled tasks' store: the one instance for the process, so a file that could not
+    /// be read is never saved over by another.
+    pub fn scheduled_tasks(&self) -> Arc<gogosql_persistence::scheduler::ScheduledTaskStore> {
+        self.persistence.scheduled_tasks.clone()
+    }
+
+    /// The saved exports' store, shared like [`Self::scheduled_tasks`].
+    pub fn saved_exports(&self) -> Arc<gogosql_persistence::scheduler::SavedExportStore> {
+        self.persistence.saved_exports.clone()
+    }
+
     /// A handle that searches the query history, for a background task.
     pub fn history_search(&self) -> HistorySearch {
         HistorySearch(self.persistence.queries.clone())

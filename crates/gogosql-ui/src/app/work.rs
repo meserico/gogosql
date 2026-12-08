@@ -154,7 +154,9 @@ const CLOSED_KEEP: usize = 30;
 
 /// Loads the work sessions and shows the sessions page, the last session's card selected.
 pub fn startup(app: &mut GoGoSqlApp) {
-    app.state.connections.start_keep_alive();
+    if let Err(error) = app.state.connections.start_keep_alive() {
+        app.state.report(&error, "DataError_KeepAliveNoThread");
+    }
     crate::workspace::prefs::apply(&app.state.ctx, &app.state.settings);
     let mut sessions = app.state.stores.work.load();
     if sessions.sessions.is_empty() {

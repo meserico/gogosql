@@ -48,6 +48,16 @@ pub fn cannot_end_sessions() -> GgsError {
     raise(error("DataError_CannotEndSessions", "GGS-SES-0006"))
 }
 
+/// The system refused the thread that keeps idle connections alive.
+pub fn keep_alive_no_thread(reason: impl std::fmt::Display) -> GgsError {
+    let reason = reason.to_string();
+    raise(
+        error("DataError_KeepAliveNoThread", "GGS-SES-0008")
+            .arg(&reason)
+            .technical(format!("cannot start the keep-alive thread: {reason}")),
+    )
+}
+
 // ---- plans ---------------------------------------------------------------------------------
 
 pub fn no_plan_support() -> GgsError {
@@ -296,6 +306,16 @@ pub fn debugger_failed_at(line: i64, reason: &GgsError) -> GgsError {
 
 pub fn debugger_bad_bind_address(value: &str) -> GgsError {
     raise(error("Debugger_Error_BadBindAddress", "GGS-DBG-0015").arg(value))
+}
+
+/// The system refused a thread the debugger needs (`reason` is the system's text).
+pub fn debugger_no_thread(reason: impl std::fmt::Display) -> GgsError {
+    let reason = reason.to_string();
+    raise(
+        error("Debugger_Error_NoThread", "GGS-DBG-0017")
+            .arg(&reason)
+            .technical(format!("cannot start a debugger thread: {reason}")),
+    )
 }
 
 /// The failure as the debugger shows it: a coded error as it is, any other wrapped in a coded

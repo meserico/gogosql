@@ -283,6 +283,8 @@ pub fn group_foreign_keys(
                 let rule = |i: usize| number(&row[i]).and_then(|n| i16::try_from(n).ok());
                 keys.push((
                     ForeignKeyDefinition {
+                        deferral: Default::default(),
+                        match_kind: Default::default(),
                         original_name: Some(name.clone()),
                         name: name.clone(),
                         columns: vec![column],
@@ -330,6 +332,7 @@ pub fn group_indexes(rows: Vec<crate::ffi::StatisticsRow>, key: &[String]) -> Ve
             }
             None => grouped.push((
                 IndexDefinition {
+                    owner: Default::default(),
                     original_name: Some(row.index_name.clone()),
                     name: row.index_name,
                     is_unique: row.is_unique,

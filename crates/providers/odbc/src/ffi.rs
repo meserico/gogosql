@@ -70,6 +70,52 @@ pub(crate) mod text {
         }
     }
 
+    /// `SQLGetInfo` for a text item, in this system's encoding; `None` when the driver does not
+    /// answer.
+    pub fn info_text(
+        connection: odbc_api::sys::HDbc,
+        item: odbc_api::sys::InfoType,
+    ) -> Option<String> {
+        let mut buffer: Vec<Unit> = vec![0; 128];
+        loop {
+            let mut written: i16 = 0;
+            let capacity = i16::try_from(buffer.len() * UNIT_BYTES).unwrap_or(i16::MAX);
+            // SAFETY: a live connection handle and a buffer of `capacity` bytes.
+            let ret = unsafe {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    odbc_api::sys::SQLGetInfoW(
+                        connection,
+                        item,
+                        buffer.as_mut_ptr().cast(),
+                        capacity,
+                        &mut written,
+                    )
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    odbc_api::sys::SQLGetInfo(
+                        connection,
+                        item,
+                        buffer.as_mut_ptr().cast(),
+                        capacity,
+                        &mut written,
+                    )
+                }
+            };
+            if ret != SqlReturn::SUCCESS && ret != SqlReturn::SUCCESS_WITH_INFO {
+                return None;
+            }
+            let units = usize::try_from(written).unwrap_or(0) / UNIT_BYTES;
+            // Truncated: room for the whole text and its terminator, once.
+            if units >= buffer.len() && buffer.len() < 4096 {
+                buffer = vec![0; units + 1];
+                continue;
+            }
+            return Some(decode(&buffer[..units.min(buffer.len())]));
+        }
+    }
+
     pub fn encode(text: &str) -> Vec<Unit> {
         #[cfg(not(target_os = "macos"))]
         {

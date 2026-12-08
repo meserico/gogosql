@@ -119,7 +119,7 @@ pub fn to_value(data: &ColumnData<'_>) -> Value {
         ColumnData::I16(v) => v.map_or(Value::Null, |v| Value::Int(i64::from(v))),
         ColumnData::I32(v) => v.map_or(Value::Null, |v| Value::Int(i64::from(v))),
         ColumnData::I64(v) => v.map_or(Value::Null, Value::Int),
-        ColumnData::F32(v) => v.map_or(Value::Null, |v| Value::Float(f64::from(v))),
+        ColumnData::F32(v) => v.map_or(Value::Null, Value::from_f32),
         // Money arrives as an exact scale-4 `Numeric` (patched tiberius), so it needs no case.
         ColumnData::F64(v) => v.map_or(Value::Null, Value::Float),
         ColumnData::Bit(v) => v.map_or(Value::Null, Value::Bool),

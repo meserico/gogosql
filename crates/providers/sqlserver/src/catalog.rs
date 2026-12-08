@@ -333,6 +333,7 @@ impl SqlServerCatalog {
             referenced_column: col(r, 4),
             on_delete: action(int(r.get(5))),
             on_update: action(int(r.get(6))),
+            ..Default::default()
         })))
     }
 
@@ -737,6 +738,7 @@ impl CatalogReader for SqlServerCatalog {
             }
         }
         Ok(Some(TableDefinition {
+            storage: Default::default(),
             triggers: Vec::new(),
             dependents: Default::default(),
             name: node.name.clone(),

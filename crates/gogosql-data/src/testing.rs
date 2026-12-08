@@ -347,6 +347,9 @@ pub struct FakeProvider {
     pub fail_connect: AtomicBool,
     /// Offers a plan reader whose EXPLAIN ANALYZE runs the statement (logged), as real engines do.
     pub explains: AtomicBool,
+    /// The provider id it answers: `fake`, or a real engine's id so engine-specific paths (the
+    /// MCP wrappers) run over the fake driver.
+    pub id: &'static str,
 }
 
 /// A plan reader that runs the statement it explains, like an analyzed plan does.
@@ -378,13 +381,27 @@ impl FakeProvider {
             capabilities: ProviderCapabilities::TRANSACTIONS | ProviderCapabilities::CANCEL_QUERY,
             fail_connect: AtomicBool::new(false),
             explains: AtomicBool::new(false),
+            id: "fake",
+        })
+    }
+
+    /// A fake answering a real engine's provider id.
+    pub fn as_engine(id: &'static str) -> Arc<Self> {
+        let fake = Self::new();
+        Arc::new(Self {
+            server: fake.server.clone(),
+            catalog: fake.catalog.clone(),
+            capabilities: fake.capabilities,
+            fail_connect: AtomicBool::new(false),
+            explains: AtomicBool::new(false),
+            id,
         })
     }
 }
 
 impl DatabaseProvider for FakeProvider {
     fn id(&self) -> ProviderId {
-        ProviderId::new("fake")
+        ProviderId::new(self.id)
     }
     fn display_name_key(&self) -> &'static str {
         "Provider_Fake"

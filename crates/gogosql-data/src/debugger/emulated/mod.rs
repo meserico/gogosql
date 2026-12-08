@@ -709,6 +709,10 @@ struct EmulatedProtocol {
     /// `(parameter, the call's argument)` for copying OUT values back.
     out_targets: Vec<(usize, String)>,
     outcome: Option<DebugOutcome>,
+    /// Stop: cancels the statement running now and ends a run that goes from statement to
+    /// statement (a loop with no breakpoint), which a cancel between two statements alone
+    /// would not stop.
+    stop: CancellationToken,
 }
 
 /// The most rows a cursor of the emulated run holds: the run reads each cursor whole when it is
@@ -724,8 +728,7 @@ fn options() -> CommandOptions {
 
 impl EmulatedProtocol {
     fn exec_raw(&mut self, sql: &str) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
-        self.conn
-            .run(sql, &[], &options(), &CancellationToken::none())
+        self.conn.run(sql, &[], &options(), &self.stop)
     }
 
     /// The T-SQL prologue declaring and setting the variables declared so far.
@@ -1037,7 +1040,11 @@ impl EmulatedProtocol {
                 .map(|v| format!("{} = NULL", v.sql_name))
                 .collect();
             if !names.is_empty() {
-                let _ = self.exec_raw(&format!("SET {}", names.join(", ")));
+                // Also after Stop, whose token would refuse the statement.
+                let sql = format!("SET {}", names.join(", "));
+                let _ = self
+                    .conn
+                    .run(&sql, &[], &options(), &CancellationToken::none());
             }
         }
     }
@@ -1071,6 +1078,9 @@ impl EmulatedProtocol {
         }
         let mut first = true;
         loop {
+            if self.stop.is_cancelled() {
+                return Err(self.fail(None, errors::debugger_stopped()));
+            }
             if self.run.pc >= self.run.program.ops.len() {
                 self.finish();
                 return Err(errors::debugger_routine_ended());
@@ -1176,6 +1186,11 @@ impl EmulatedProtocol {
 }
 
 impl DebugProtocol for EmulatedProtocol {
+    fn interrupt_handle(&self) -> Option<crate::driver::CancelHandle> {
+        let stop = self.stop.clone();
+        Some(Box::new(move || stop.cancel()))
+    }
+
     fn wait_for_target(&mut self) -> GgsResult<DebugLocation> {
         let first = self
             .run
@@ -1460,6 +1475,7 @@ impl RoutineDebugger for EmulatedDebugger {
             breakpoints: Vec::new(),
             out_targets: Vec::new(),
             outcome: None,
+            stop: CancellationToken::new(),
         };
         protocol.bind(call_sql)?;
         Ok(Box::new(protocol))

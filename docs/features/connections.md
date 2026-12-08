@@ -78,7 +78,7 @@ Reaches a database server through an SSH host.
   only by the statement timeout. Oracle's host, port and service (or SID) are sent as a full
   connect descriptor with `CONNECT_TIMEOUT=15`; a bad port or role in the form, or a host or
   service holding parentheses, `=` or spaces, is reported as `GGS-ORA-0005`, a call that ran past
-  its timeout as `GGS-ORA-0003`.
+  its timeout as `GGS-ORA-0003`. On Oracle the statement timeout bounds the whole command, every fetch of a large read included: once it passes, the call is broken off and reported as timed out with the connection kept; the client's own call timeout, a little longer, only catches a round trip that never answers (and then the connection must be reopened). A PL/SQL block that fails while its result sets are read is rolled back outside a transaction; with an Oracle Client older than 12.1 its implicit result sets are not read.
 
 ## SOCKS proxy
 
@@ -112,7 +112,10 @@ Where the password comes from.
 
 - **Where:** Session tab, **Password**.
 - **How:**
-  - **Saved in the keychain**: stored in the system's secure store.
+  - **Saved in the keychain**: stored in the system's secure store. A connection remembers
+    which of its parameters live there even while its provider is not installed, so deleting it
+    still clears them; on Linux a `secret-tool clear` that fails is reported, so a password the
+    user removed does not come back from an older store.
   - **Ask every time**: asked at each connect; used for that connection only, never saved.
     A password typed in the connection editor is used by **Test** and **Connect** and dropped
     when the connection is saved; with none typed, Connect asks for it. Every other way of
@@ -265,6 +268,15 @@ Reaches any engine that has an ODBC driver when GoGoSql has no native provider f
     and the command timeout reach it while the driver asks the server.
   - Foreign keys the driver reports without a name are told apart by their key sequence and
     referenced table, so each keeps its own columns.
+    The designer leaves such a key alone when the design keeps it; changing or removing it is
+    reported ("A foreign key to "…" has no name, so it cannot be changed or dropped here; it is
+    left as it is.") rather than written as a drop by name.
+  - The server version is the driver's `SQL_DBMS_VER`. Through an Oracle driver, a server older
+    than 12c gets `WHERE ROWNUM <= n` in previews (the rule the native Oracle provider uses) and
+    pages capped by the row limit; statements written for Oracle carry no `;`.
+  - The command timeout is asked of the driver (`SQL_ATTR_QUERY_TIMEOUT`) and also enforced by
+    the client, which cancels the statement (`SQLCancel`) when it runs past it: a driver that
+    refuses or ignores the attribute still runs and stops the command in time.
   - Driver failures carry the code `GGS-ODBC-0001` and a remedy chosen from the SQLSTATE (driver
     not installed, wrong user or password, unknown table or column). A connection string that
     cannot be parsed is `GGS-ODBC-0002`; neither a DSN nor a connection string is

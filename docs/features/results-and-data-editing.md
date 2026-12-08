@@ -231,7 +231,11 @@ Results of a single table edit in place; changes are held as pending until appli
   the table's database (SQL Server, and ODBC for a database other than the current one), edits
   are written to `database.schema.table`, never to a same-named table of the current database.
   Table names are compared exactly as the engine reports them: a join of `"Orders"` and
-  `orders` (two tables on a case-sensitive engine) is read-only.
+  `orders` (two tables on a case-sensitive engine) is read-only. A key counts only when the
+  result holds all of it: selecting one column of a two-column primary key leaves the result
+  read-only ("no key"), on every engine that edits results (PostgreSQL, SQL Server, Oracle, SQLite from its table
+  information, MySQL/MariaDB from `information_schema` read once per table on a side
+  connection, ODBC from the driver's primary keys).
   Running again with
   unapplied changes asks "Discard and run".
 

@@ -19,8 +19,8 @@ use crate::widgets::{self, AccentButton, IconButton};
 use egui::{Margin, RichText, Ui};
 use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ColumnDefinition, ForeignKeyAction,
-    ForeignKeyDefinition, IndexColumn, IndexDefinition, InferredColumnType, MetadataNode,
-    TableDefinition,
+    ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch, IndexColumn, IndexDefinition,
+    InferredColumnType, MetadataNode, TableDefinition, TableStorage,
 };
 use gogosql_data::Session;
 use gogosql_sql::{DdlGenerator, Dialect};
@@ -136,6 +136,8 @@ fn strip_auto_increment(attributes: Option<&str>) -> Option<String> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexRow {
+    /// The schema owning the index where it is not the table's (Oracle), kept as read.
+    pub owner: Option<String>,
     pub name: String,
     pub original_name: Option<String>,
     pub is_unique: bool,
@@ -150,6 +152,8 @@ pub struct ForeignKeyRow {
     pub referenced_table: String,
     pub on_delete: ForeignKeyAction,
     pub on_update: ForeignKeyAction,
+    pub deferral: ForeignKeyDeferral,
+    pub match_kind: ForeignKeyMatch,
     /// (column of this table, referenced column)
     pub pairs: Vec<(String, String)>,
 }
@@ -228,6 +232,8 @@ pub struct TableDesign {
     /// so this is empty: a typed comment is always written).
     pub original_comment: String,
     pub options: Vec<(gogosql_data::admin::TableOptionKind, String)>,
+    /// WITHOUT ROWID and STRICT (SQLite), edited on the Options tab.
+    pub storage: TableStorage,
     pub original: Option<TableDefinition>,
     pub table_name: String,
     pub schema_name: String,
@@ -282,6 +288,7 @@ impl TableDesign {
                 .indexes
                 .iter()
                 .map(|i| IndexRow {
+                    owner: i.owner.clone(),
                     name: i.name.clone(),
                     original_name: i.original_name.clone().or_else(|| Some(i.name.clone())),
                     is_unique: i.is_unique,
@@ -302,6 +309,8 @@ impl TableDesign {
                     referenced_table: f.referenced_table.clone(),
                     on_delete: f.on_delete,
                     on_update: f.on_update,
+                    deferral: f.deferral,
+                    match_kind: f.match_kind,
                     pairs: f
                         .columns
                         .iter()
@@ -320,6 +329,7 @@ impl TableDesign {
                 .iter()
                 .map(ConstraintRow::from_definition)
                 .collect();
+            design.storage = original.storage;
         }
         design.original = original;
         design
@@ -386,6 +396,7 @@ impl TableDesign {
             .map(|c| vec![(c.clone(), false)])
             .unwrap_or_default();
         self.indexes.push(IndexRow {
+            owner: None,
             name,
             original_name: None,
             is_unique: false,
@@ -408,6 +419,8 @@ impl TableDesign {
             referenced_table: String::new(),
             on_delete: ForeignKeyAction::NoAction,
             on_update: ForeignKeyAction::NoAction,
+            deferral: ForeignKeyDeferral::NotDeferrable,
+            match_kind: ForeignKeyMatch::Simple,
             pairs: vec![(first, String::new())],
         });
     }
@@ -505,6 +518,7 @@ impl TableDesign {
 
     pub fn to_definition(&self) -> TableDefinition {
         TableDefinition {
+            storage: self.storage,
             triggers: Vec::new(),
             dependents: Default::default(),
             name: self.table_name.trim().to_string(),
@@ -526,6 +540,7 @@ impl TableDesign {
                 .indexes
                 .iter()
                 .map(|i| IndexDefinition {
+                    owner: i.owner.clone(),
                     name: i.name.trim().to_string(),
                     original_name: i.original_name.clone(),
                     is_unique: i.is_unique,
@@ -543,6 +558,8 @@ impl TableDesign {
                 .foreign_keys
                 .iter()
                 .map(|f| ForeignKeyDefinition {
+                    deferral: f.deferral,
+                    match_kind: f.match_kind,
                     name: f.name.trim().to_string(),
                     original_name: f.original_name.clone(),
                     columns: f.pairs.iter().map(|(c, _)| c.trim().to_string()).collect(),
@@ -1162,20 +1179,41 @@ impl TableDesignerDocument {
         changed
     }
 
-    fn options_ui(
+    pub fn options_ui(
         design: &mut TableDesign,
         ui: &mut Ui,
         kinds: &[gogosql_data::admin::TableOptionKind],
+        ddl: &dyn DdlGenerator,
     ) -> bool {
         let mut changed = false;
+        // Storage: offered where the engine has it, shown disabled with the reason elsewhere.
+        let unsupported = ddl.table_storage_unsupported();
+        ui.add_enabled_ui(unsupported.is_none(), |ui| {
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .checkbox(
+                        &mut design.storage.without_rowid,
+                        t("Designer_WithoutRowid"),
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(&mut design.storage.strict, t("Designer_Strict"))
+                    .changed();
+            });
+        });
+        if let Some(reason) = unsupported {
+            widgets::hint(ui, t(reason));
+        }
         widgets::field(ui, t("Designer_TableComment"), None, |ui| {
-            changed |= ui
-                .add(
+            changed |= widgets::name_field(
+                ui.add(
                     egui::TextEdit::multiline(&mut design.comment)
                         .desired_rows(2)
                         .desired_width(480.0),
-                )
-                .changed();
+                ),
+                t("Designer_TableComment"),
+            )
+            .changed();
         });
         if kinds.is_empty() {
             widgets::hint(ui, t("Designer_NoTableOptions"));
@@ -1337,7 +1375,9 @@ impl TableDesignerDocument {
         changed
     }
 
-    fn foreign_keys_ui(design: &mut TableDesign, ui: &mut Ui) -> bool {
+    pub fn foreign_keys_ui(design: &mut TableDesign, ui: &mut Ui, ddl: &dyn DdlGenerator) -> bool {
+        let deferral_unsupported = ddl.foreign_key_deferral_unsupported();
+        let match_unsupported = ddl.foreign_key_match_unsupported();
         let p = Palette::of(ui.ctx());
         let names = design.column_names();
         let mut changed = false;
@@ -1407,6 +1447,36 @@ impl TableDesignerDocument {
                         150.0,
                         |a| t(a.key()).to_string(),
                     );
+                });
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(deferral_unsupported.is_none(), |ui| {
+                        ui.label(t("Designer_Deferral"));
+                        changed |= widgets::combo(
+                            ui,
+                            ("fk_defer", index),
+                            t("Designer_Deferral"),
+                            &mut key.deferral,
+                            &ForeignKeyDeferral::ALL,
+                            200.0,
+                            |d| t(d.key()).to_string(),
+                        );
+                    })
+                    .response
+                    .on_disabled_hover_text(deferral_unsupported.map(t).unwrap_or_default());
+                    ui.add_enabled_ui(match_unsupported.is_none(), |ui| {
+                        ui.label(t("Designer_Match"));
+                        changed |= widgets::combo(
+                            ui,
+                            ("fk_match", index),
+                            t("Designer_Match"),
+                            &mut key.match_kind,
+                            &ForeignKeyMatch::ALL,
+                            120.0,
+                            |m| t(m.key()).to_string(),
+                        );
+                    })
+                    .response
+                    .on_disabled_hover_text(match_unsupported.map(t).unwrap_or_default());
                 });
                 let mut remove_pair = None;
                 for (pi, (column, referenced)) in key.pairs.iter_mut().enumerate() {
@@ -1759,7 +1829,8 @@ impl Document for TableDesignerDocument {
                                 return;
                             }
                             if tab == DesignerTab::Options {
-                                changed |= Self::options_ui(design, ui, &self.option_kinds);
+                                changed |=
+                                    Self::options_ui(design, ui, &self.option_kinds, dialect.ddl());
                                 return;
                             }
                             if Self::columns_ui(
@@ -1798,7 +1869,7 @@ impl Document for TableDesignerDocument {
                                 .family(theme::semibold_family())
                                 .size(14.0),
                             );
-                            changed |= Self::foreign_keys_ui(design, ui);
+                            changed |= Self::foreign_keys_ui(design, ui, dialect.ddl());
                         })
                 });
             });
@@ -1870,6 +1941,7 @@ mod tests {
         id.key_ordinal = Some(1);
         id.is_nullable = false;
         TableDefinition {
+            storage: Default::default(),
             triggers: Vec::new(),
             dependents: Default::default(),
             name: "orders".into(),
@@ -1880,6 +1952,7 @@ mod tests {
                 ColumnDefinition::new("note", "TEXT"),
             ],
             indexes: vec![IndexDefinition {
+                owner: Default::default(),
                 name: "ix_customer".into(),
                 original_name: None,
                 is_unique: false,
@@ -1889,6 +1962,8 @@ mod tests {
                 }],
             }],
             foreign_keys: vec![ForeignKeyDefinition {
+                deferral: Default::default(),
+                match_kind: Default::default(),
                 name: "fk_customer".into(),
                 original_name: None,
                 columns: vec!["customer".into()],

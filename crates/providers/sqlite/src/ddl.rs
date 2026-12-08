@@ -19,16 +19,30 @@ pub const COLUMN_TYPES: &[&str] = &["INTEGER", "REAL", "TEXT", "BLOB", "NUMERIC"
 pub struct SqliteDdlGenerator;
 
 impl DdlGenerator for SqliteDdlGenerator {
+    fn table_storage_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn foreign_key_deferral_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// SQLite parses MATCH and keeps it in the statement (it checks every key as SIMPLE).
+    fn foreign_key_match_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
     /// SQLite takes CHECK and UNIQUE constraints only in CREATE TABLE.
     fn supports_constraint_changes(&self) -> bool {
         false
     }
 
-    /// SQLite's ALTER TABLE only adds, drops and renames columns and renames the table: a CHECK,
-    /// UNIQUE or foreign-key change, or a changed column (type, nullability, default, computed
+    /// SQLite's ALTER TABLE only adds, drops and renames columns and renames the table: a storage
+    /// (WITHOUT ROWID, STRICT), CHECK, UNIQUE or foreign-key change, or a changed column (type, nullability, default, computed
     /// expression, auto-increment), rebuilds the table.
     fn needs_rebuild(&self, original: &TableDefinition, modified: &TableDefinition) -> bool {
         constraints_differ(original, modified)
+            || original.storage != modified.storage
             || !foreign_keys_unchanged(original, modified)
             || column_sources(original, modified)
                 .iter()
@@ -84,7 +98,20 @@ impl DdlGenerator for SqliteDdlGenerator {
                 dialect.quote_identifier(&column.name)
             );
         }
-        ansi::column_clause(self, dialect, column)
+        // The column's collation (kept in `engine_attributes` as `COLLATE name`, read from
+        // the statement SQLite stored) is restated, or a rebuild would make the column compare
+        // case-sensitively again.
+        let mut clause = ansi::column_clause(self, dialect, column);
+        if let Some(extra) = column
+            .engine_attributes
+            .as_deref()
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        {
+            clause.push(' ');
+            clause.push_str(extra);
+        }
+        clause
     }
 
     /// Numbering lives in the column's own clause here, so there is nothing to append.

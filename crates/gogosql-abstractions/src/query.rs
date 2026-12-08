@@ -293,4 +293,19 @@ impl RowLimitPlacement {
     pub fn can_page(self) -> bool {
         self != RowLimitPlacement::WrappingRownum
     }
+
+    /// Oracle's row limit for a server of this version (`11.2.0.4.0`, or `11.02.0040` as an
+    /// ODBC driver reports it): FETCH FIRST from 12c, ROWNUM before. A version that does not
+    /// parse is taken as a current server. The one rule for the native provider and ODBC.
+    pub fn for_oracle_version(version: &str) -> Self {
+        let major = version
+            .trim()
+            .split('.')
+            .next()
+            .and_then(|m| m.trim().parse::<u32>().ok());
+        match major {
+            Some(major) if major < 12 => RowLimitPlacement::WrappingRownum,
+            _ => RowLimitPlacement::TrailingFetchFirst,
+        }
+    }
 }

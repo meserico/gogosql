@@ -229,15 +229,30 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   read is cancelled or stopped; if it fails, the connection is dropped (which ends the
   transaction on the server) and reopened on the next use, never left inside the read's
   transaction. Looking up a bare SQL Server name and checking Oracle functions for autonomous
-  transactions are catalogue reads: they leave the user's open result cursors alone.
+  transactions are catalogue reads: they leave the user's open result cursors alone. Refusing is
+  the rule on every engine: a savepoint cannot make a read read-only, and running the read inside
+  the user's transaction would leave only the classifier between a function and the user's data.
+  What the read's wrapper changes on the connection is put back afterwards: MySQL's client
+  character set and collation as they were before `SET NAMES utf8mb4`, SQLite's `query_only` as
+  it was (it stays on for a connection tagged read-only). On Oracle the read-only transaction is
+  never committed away by the driver, so a write inside it fails on the server (ORA-01456).
+- **One transaction state for the editor and MCP clients.** Every statement an MCP client runs
+  outside a read wrapper (writes, transaction control) goes through the same steps as the
+  editor's: in manual-commit mode a transaction is begun before the first statement that can
+  change something, and stays pending (with the pending indicator) until the user commits or
+  rolls back; `BEGIN`, `START TRANSACTION`, `COMMIT` and `ROLLBACK` sent by an MCP client move the
+  pending indicator as the editor's do, so a later MCP read is refused rather than ending that
+  transaction, and closing the app rolls it back. When the work of a read wrapper could not be
+  closed and the connection is dropped, a transaction pending on it is reported as lost
+  (`GGS-TX-0002`) on the next use, before reconnecting.
 
   | Engine | How a read runs | What is still possible |
   |---|---|---|
   | PostgreSQL | read-only transaction, rolled back | extensions that open their own connection are blocked by name only (`dblink*`) |
-  | MySQL, MariaDB | `SET NAMES utf8mb4`, then a read-only transaction, rolled back | non-transactional and temporary tables can still be written |
+  | MySQL, MariaDB | `SET NAMES utf8mb4`, then a read-only transaction, rolled back; the character set variables are restored | non-transactional and temporary tables can still be written |
   | Oracle | read-only transaction, rolled back | functions with autonomous transactions are refused beforehand: every name of the statement is checked (a function without parameters is called without brackets), and so is everything a named view depends on |
   | SQL Server | transaction, rolled back | extended procedures and OPENQUERY are not covered |
-  | SQLite | transaction with `PRAGMA query_only` on, rolled back (and `query_only` off again) | functions cannot write |
+  | SQLite | transaction with `PRAGMA query_only` on, rolled back (and `query_only` back to what it was) | functions cannot write |
   | DuckDB | transaction, rolled back | functions cannot write |
   | ODBC | the connection is switched to read-only for the read, and back after it; if switching back fails the connection is dropped and reopened on the next use | some drivers take it as a hint; the settings page shows what each driver answered |
 

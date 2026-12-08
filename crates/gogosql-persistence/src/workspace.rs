@@ -124,26 +124,34 @@ impl BookmarkStore {
     }
 
     pub fn save_all(&self, bookmarks: Vec<Bookmark>) -> GgsResult<()> {
-        self.file.save(&bookmarks)?;
-        *self.cache.lock() = Some(bookmarks);
-        self.revision
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Ok(())
+        self.change(|all| *all = bookmarks)
     }
 
     pub fn add(&self, bookmark: Bookmark) -> GgsResult<()> {
-        let mut all = self.load();
-        all.retain(|b| {
-            !(b.kind == bookmark.kind && b.target == bookmark.target && b.line == bookmark.line)
-        });
-        all.insert(0, bookmark);
-        self.save_all(all)
+        self.change(|all| {
+            all.retain(|b| {
+                !(b.kind == bookmark.kind && b.target == bookmark.target && b.line == bookmark.line)
+            });
+            all.insert(0, bookmark);
+        })
     }
 
     pub fn remove(&self, id: uuid::Uuid) -> GgsResult<()> {
-        let mut all = self.load();
-        all.retain(|b| b.id != id);
-        self.save_all(all)
+        self.change(|all| all.retain(|b| b.id != id))
+    }
+
+    /// Every change goes through here: read, edit and write under the cache lock, so two
+    /// changes at once (the interface and an MCP client) never start from the same list and
+    /// drop each other's work. The cache keeps the old list when the write fails.
+    fn change(&self, edit: impl FnOnce(&mut Vec<Bookmark>)) -> GgsResult<()> {
+        let mut cache = self.cache.lock();
+        let mut all = cache.get_or_insert_with(|| self.file.load()).clone();
+        edit(&mut all);
+        self.file.save(&all)?;
+        *cache = Some(all);
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Ok(())
     }
 }
 
@@ -436,6 +444,33 @@ mod tests {
     use gogosql_abstractions::connection_options::{
         PASSWORD_COMMAND, PASSWORD_SOURCE, STARTUP_SQL,
     };
+
+    /// Audit cycle 10: adds from several threads at once all land.
+    #[test]
+    fn concurrent_bookmark_adds_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path().to_path_buf());
+        let store = std::sync::Arc::new(BookmarkStore::new(&paths));
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .add(Bookmark {
+                            id: uuid::Uuid::new_v4(),
+                            target: format!("t{i}"),
+                            ..Bookmark::default()
+                        })
+                        .unwrap();
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(store.load().len(), 8);
+        assert_eq!(BookmarkStore::new(&paths).load().len(), 8, "on disk too");
+    }
 
     fn no_executable(_: &ConnectionDescriptor) -> Vec<String> {
         Vec::new()

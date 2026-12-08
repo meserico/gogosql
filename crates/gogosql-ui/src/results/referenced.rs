@@ -269,6 +269,8 @@ mod tests {
 
     fn key(columns: &[&str], referenced: &[&str]) -> ForeignKeyDefinition {
         ForeignKeyDefinition {
+            deferral: Default::default(),
+            match_kind: Default::default(),
             name: "fk".into(),
             original_name: None,
             columns: columns.iter().map(|c| c.to_string()).collect(),
@@ -300,6 +302,7 @@ mod tests {
     #[test]
     fn only_keys_wholly_in_the_result_are_followed() {
         let definition = TableDefinition {
+            storage: Default::default(),
             triggers: Vec::new(),
             dependents: Default::default(),
             name: "orders".into(),

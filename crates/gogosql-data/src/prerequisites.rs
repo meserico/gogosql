@@ -117,8 +117,11 @@ EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = 'pgagent') AS inst
 current_database() AS database, current_user AS \"user\", \
 coalesce(inet_server_addr()::text, 'localhost') AS host, current_setting('port') AS port";
 
+// pg_current_logfile() is never called here: PostgreSQL checks EXECUTE on every function of
+// a statement before running it, so a login without the grant would fail the whole check.
 const PG_LOG_CHECK: &str = "SELECT \
 current_setting('logging_collector') = 'on' AS collector, \
+(pg_catalog.has_function_privilege('pg_catalog.pg_current_logfile()', 'EXECUTE') AND current_setting('log_destination') ~ '(^|,)\\s*(stderr|csvlog|jsonlog)') AS log_file, \
 (pg_catalog.pg_has_role(current_user, 'pg_read_server_files', 'MEMBER') OR (SELECT rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user)) AS read_files, \
 quote_ident(current_user) AS \"user\"";
 
@@ -218,6 +221,18 @@ pub fn for_view(engine: Engine, view: AdminView) -> Option<ViewPrerequisites> {
                          -- or in postgresql.conf:\n\
                          logging_collector = on\n\
                          -- then restart PostgreSQL",
+                    ),
+                    optional: false,
+                },
+                Requirement {
+                    id: "log_file",
+                    label_key: "Prereq_PgLogFile",
+                    run: vec![],
+                    manual: Some(
+                        "-- as a superuser: write the log to a file, and let this login find it\n\
+                         ALTER SYSTEM SET log_destination = 'stderr';\n\
+                         SELECT pg_reload_conf();\n\
+                         GRANT EXECUTE ON FUNCTION pg_catalog.pg_current_logfile() TO {user};",
                     ),
                     optional: false,
                 },

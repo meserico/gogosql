@@ -670,6 +670,7 @@ pub fn read_table_definition(
     }
     let columns = rows.iter().map(column_from_row).collect();
     Ok(Some(TableDefinition {
+        storage: Default::default(),
         triggers: Vec::new(),
         dependents: Default::default(),
         name: name.to_string(),
@@ -783,7 +784,8 @@ fn read_foreign_keys(
     // they point at, and reading them apart pairs them wrongly.
     let rows = query(
         conn,
-        "SELECT con.conname, att.attname, rn.nspname, rc.relname, ratt.attname, con.confdeltype, con.confupdtype \
+        "SELECT con.conname, att.attname, rn.nspname, rc.relname, ratt.attname, con.confdeltype, con.confupdtype, \
+         con.condeferrable, con.condeferred, con.confmatchtype \
          FROM pg_catalog.pg_constraint con \
          JOIN pg_catalog.pg_class c ON c.oid = con.conrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -804,6 +806,11 @@ fn read_foreign_keys(
         referenced_column: r.text(4),
         on_delete: action_letter(&r.text(5)),
         on_update: action_letter(&r.text(6)),
+        deferral: gogosql_abstractions::ForeignKeyDeferral::from_flags(
+            gogosql_data::jobs::is_true(&r.text(7)),
+            gogosql_data::jobs::is_true(&r.text(8)),
+        ),
+        match_kind: gogosql_abstractions::ForeignKeyMatch::parse(&r.text(9)),
     })))
 }
 

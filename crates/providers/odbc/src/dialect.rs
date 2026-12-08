@@ -21,6 +21,9 @@ pub struct OdbcDialect {
     /// How a row limit is written; `None` where the engine's syntax is unknown, in which case no
     /// limit is written and the driver's `max_rows` cap trims the result on the client.
     row_limit: Option<RowLimitPlacement>,
+    /// What ends a statement written for this engine: nothing for Oracle, which rejects a
+    /// semicolon on a plain query, `;` elsewhere.
+    terminator: &'static str,
 }
 
 static INSTANCE: LazyLock<Arc<OdbcDialect>> =
@@ -36,6 +39,16 @@ impl OdbcDialect {
     /// reports (`SQL_IDENTIFIER_QUOTE_CHAR`; a space or nothing means "no quoting", where the
     /// standard double quote is the least bad guess).
     pub fn for_dbms(dbms_name: &str, quote: Option<char>) -> OdbcDialect {
+        Self::for_dbms_version(dbms_name, "", quote)
+    }
+
+    /// [`OdbcDialect::for_dbms`] knowing the DBMS version as well (`SQL_DBMS_VER`), which
+    /// decides the row-limit syntax where an engine changed it (Oracle before 12c).
+    pub fn for_dbms_version(
+        dbms_name: &str,
+        dbms_version: &str,
+        quote: Option<char>,
+    ) -> OdbcDialect {
         let quote = quote
             .filter(|c| !c.is_whitespace() && *c != '\0')
             .unwrap_or('"');
@@ -47,7 +60,12 @@ impl OdbcDialect {
             splitter,
             ddl: OdbcDdlGenerator,
             quote,
-            row_limit: row_limit_for(dbms_name),
+            row_limit: row_limit_for(dbms_name, dbms_version),
+            terminator: if dbms_name.to_ascii_lowercase().contains("oracle") {
+                ""
+            } else {
+                ";"
+            },
         }
     }
 
@@ -57,14 +75,17 @@ impl OdbcDialect {
     }
 }
 
-/// The row-limit syntax of a DBMS by the name its driver reports; `None` when unknown (Access,
-/// Firebird, Informix, ...), so no syntax the engine may reject is ever written.
-pub fn row_limit_for(dbms_name: &str) -> Option<RowLimitPlacement> {
+/// The row-limit syntax of a DBMS by the name and version its driver reports; `None` when
+/// unknown (Access, Firebird, Informix, ...), so no syntax the engine may reject is ever written.
+/// Oracle follows the native provider's rule: ROWNUM before 12c, FETCH FIRST after.
+pub fn row_limit_for(dbms_name: &str, dbms_version: &str) -> Option<RowLimitPlacement> {
     let name = dbms_name.to_ascii_lowercase();
     let has = |needle: &str| name.contains(needle);
     if has("sql server") || has("sybase") || has("adaptive server") {
         Some(RowLimitPlacement::LeadingTop)
-    } else if has("oracle") || has("db2") {
+    } else if has("oracle") {
+        Some(RowLimitPlacement::for_oracle_version(dbms_version))
+    } else if has("db2") {
         Some(RowLimitPlacement::TrailingFetchFirst)
     } else if [
         "postgres",
@@ -114,9 +135,14 @@ impl Dialect for OdbcDialect {
         self.row_limit.unwrap_or(RowLimitPlacement::TrailingLimit)
     }
 
-    /// An unknown engine gets no SQL limit for paging either: `max_rows` caps the read.
+    /// An unknown engine gets no SQL limit for paging either, nor one whose limit has no OFFSET
+    /// form (ROWNUM): `max_rows` caps the read.
     fn page_row_limit(&self) -> Option<RowLimitPlacement> {
-        self.row_limit
+        self.row_limit.filter(|p| p.can_page())
+    }
+
+    fn statement_terminator(&self) -> &'static str {
+        self.terminator
     }
 
     /// No limit is written for an unknown engine: the driver's `max_rows` cap trims the rows.

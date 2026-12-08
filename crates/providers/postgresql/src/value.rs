@@ -176,12 +176,7 @@ fn decode_value(ty: &Type, raw: &[u8], money_scale: u32) -> Option<Value> {
         Type::INT4 => Value::Int(i64::from(be_i32(raw, 0)?)),
         Type::INT8 => Value::Int(be_i64(raw, 0)?),
         Type::OID | Type::XID | Type::CID | Type::REGPROC => Value::Int(i64::from(be_u32(raw, 0)?)),
-        Type::FLOAT4 => {
-            let f = f32::from_be_bytes(raw.get(0..4)?.try_into().ok()?);
-            // Through the shortest text of the f32, so 0.1 reads back as 0.1 and not as the
-            // f64 nearest to the f32 nearest to 0.1.
-            Value::Float(f.to_string().parse::<f64>().unwrap_or(f64::from(f)))
-        }
+        Type::FLOAT4 => Value::from_f32(f32::from_be_bytes(raw.get(0..4)?.try_into().ok()?)),
         Type::FLOAT8 => Value::Float(f64::from_be_bytes(raw.get(0..8)?.try_into().ok()?)),
         Type::NUMERIC => decode_numeric(raw)?,
         Type::MONEY => Value::Decimal(money_text(be_i64(raw, 0)?, money_scale)),

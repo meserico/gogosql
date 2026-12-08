@@ -72,15 +72,7 @@ impl SqliteCatalogReader {
         dialect: &dyn Dialect,
         parent: &MetadataNode,
     ) -> GgsResult<Vec<MetadataNode>> {
-        // PRAGMA does not accept bound parameters, so the identifier is quoted through the
-        // dialect instead. The name comes from sqlite_master, never from user input.
-        let (_, rows) = conn.query(
-            &format!(
-                "PRAGMA table_info({})",
-                dialect.quote_identifier(&parent.name)
-            ),
-            &[],
-        )?;
+        let rows = Self::read_xinfo(conn, dialect, &parent.name)?;
         Ok(rows
             .iter()
             .map(|row| {
@@ -95,6 +87,7 @@ impl SqliteCatalogReader {
                     &text_at(row, 2),
                     int_at(row, 3) == 1,
                     int_at(row, 5) > 0,
+                    generation(row),
                 ));
                 node
             })
@@ -114,15 +107,29 @@ impl SqliteCatalogReader {
         Ok(rows.first().and_then(|r| opt_text_at(r, 0)))
     }
 
+    /// The table's columns from `PRAGMA table_xinfo`, which (unlike `table_info`) lists
+    /// generated columns, with `hidden` (column 6) 2 for a virtual and 3 for a stored one; the
+    /// hidden columns of a virtual table (`hidden` 1) are left out. PRAGMA does not accept bound
+    /// parameters, so the identifier is quoted through the dialect instead; the name comes from
+    /// sqlite_master, never from user input.
+    fn read_xinfo(
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        name: &str,
+    ) -> GgsResult<Vec<Vec<Value>>> {
+        let (_, rows) = conn.query(
+            &format!("PRAGMA table_xinfo({})", dialect.quote_identifier(name)),
+            &[],
+        )?;
+        Ok(rows.into_iter().filter(|r| int_at(r, 6) != 1).collect())
+    }
+
     fn read_column_table(
         conn: &mut dyn DriverConnection,
         dialect: &dyn Dialect,
         name: &str,
     ) -> GgsResult<DetailTable> {
-        let (_, rows) = conn.query(
-            &format!("PRAGMA table_info({})", dialect.quote_identifier(name)),
-            &[],
-        )?;
+        let rows = Self::read_xinfo(conn, dialect, name)?;
         Ok(DetailTable {
             title_key: "Detail_Columns".into(),
             column_name_keys: [
@@ -139,7 +146,7 @@ impl SqliteCatalogReader {
                 .map(|row| {
                     vec![
                         text_at(row, 1),
-                        text_at(row, 2),
+                        build_annotation(&text_at(row, 2), false, false, generation(row)),
                         if int_at(row, 3) == 1 { "NO" } else { "YES" }.to_string(),
                         text_at(row, 4),
                         if int_at(row, 5) > 0 { "PK" } else { "" }.to_string(),
@@ -272,6 +279,7 @@ impl SqliteCatalogReader {
                 referenced_column: to,
                 on_delete: action_of(opt_text_at(row, 4).as_deref()),
                 on_update: action_of(opt_text_at(row, 5).as_deref()),
+                ..Default::default()
             }
         })))
     }
@@ -298,6 +306,7 @@ impl SqliteCatalogReader {
             let index = text_at(row, 0);
             if stored.last().is_none_or(|s| s.name != index) {
                 indexes.push(gogosql_abstractions::IndexDefinition {
+                    owner: Default::default(),
                     original_name: Some(index.clone()),
                     name: index.clone(),
                     is_unique: int_at(row, 1) != 0,
@@ -335,12 +344,32 @@ fn int_at(row: &[Value], index: usize) -> i64 {
 }
 
 /// `type [PK] [NOT NULL]`, `?` for a column declared without a type.
-pub fn build_annotation(type_name: &str, not_null: bool, is_primary_key: bool) -> String {
+/// Whether a `table_xinfo` row is a generated column: `Some(true)` stored, `Some(false)`
+/// virtual, `None` an ordinary column.
+pub fn generation(row: &[Value]) -> Option<bool> {
+    match int_at(row, 6) {
+        2 => Some(false),
+        3 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn build_annotation(
+    type_name: &str,
+    not_null: bool,
+    is_primary_key: bool,
+    generated: Option<bool>,
+) -> String {
     let mut annotation = if type_name.is_empty() {
         "?".to_string()
     } else {
         type_name.to_string()
     };
+    match generated {
+        Some(true) => annotation.push_str(" GENERATED STORED"),
+        Some(false) => annotation.push_str(" GENERATED VIRTUAL"),
+        None => {}
+    }
     if is_primary_key {
         annotation.push_str(" PK");
     }
@@ -460,16 +489,18 @@ impl CatalogReader for SqliteCatalogReader {
         if node.kind != MetadataNodeKind::Table {
             return Ok(None);
         }
-        let (_, rows) = conn.query(
-            &format!(
-                "PRAGMA table_info({})",
-                dialect.quote_identifier(&node.name)
-            ),
-            &[],
-        )?;
+        let rows = Self::read_xinfo(conn, dialect, &node.name)?;
         if rows.is_empty() {
             return Ok(None);
         }
+        // What only the CREATE TABLE says: generation expressions, collations, WITHOUT ROWID
+        // and STRICT, and the keys' deferral and MATCH; the designer shows and edits them, and
+        // a rebuild writes them back.
+        let created = Self::read_source(conn, &node.name, "table")?.unwrap_or_default();
+        let stored = gogosql_sql::ddl_reader::read_stored_table(
+            &created,
+            Some(crate::SqliteDialect::instance().splitter_options()),
+        );
         let mut columns: Vec<ColumnDefinition> = rows
             .iter()
             .map(|row| {
@@ -492,6 +523,17 @@ impl CatalogReader for SqliteCatalogReader {
                 // table_info's pk is the column's 1-based position within the key.
                 column.key_ordinal = if pk > 0 { u32::try_from(pk).ok() } else { None };
                 column.default_expression = opt_text_at(row, 4);
+                let declared = stored.column(&column.name);
+                if let Some(stored_value) = generation(row) {
+                    column.computed_expression = declared
+                        .and_then(|d| d.generated.as_ref())
+                        .map(|(expression, _)| expression.clone());
+                    column.is_computed_stored = stored_value;
+                }
+                // The collation is restated with the column (see the SQLite column clause).
+                column.engine_attributes = declared
+                    .and_then(|d| d.collation.as_deref())
+                    .map(|c| format!("COLLATE {c}"));
                 column
             })
             .collect();
@@ -499,7 +541,6 @@ impl CatalogReader for SqliteCatalogReader {
         // SQLite says AUTOINCREMENT only in the statement that created the table: the pragma does
         // not report it. Read as an ordinary column, the key would be written back as one and
         // the table would stop filling it in.
-        let created = Self::read_source(conn, &node.name, "table")?.unwrap_or_default();
         if declares_autoincrement(&created) {
             for column in columns.iter_mut().filter(|c| c.is_primary_key) {
                 column.identity = Some(ColumnIdentity {
@@ -536,7 +577,16 @@ impl CatalogReader for SqliteCatalogReader {
             foreign_keys_enforced: enforced.first().map(|r| int_at(r, 0) != 0),
             indexes: stored_indexes,
         };
+        // Deferral and MATCH are only in the statement: the pragma reports neither.
+        let mut foreign_keys = Self::read_foreign_keys(conn, &node.name)?;
+        for key in &mut foreign_keys {
+            if let Some(declared) = stored.foreign_key(key) {
+                key.deferral = declared.deferral;
+                key.match_kind = declared.match_kind;
+            }
+        }
         Ok(Some(TableDefinition {
+            storage: stored.storage,
             dependents,
             triggers: trigger_rows
                 .iter()
@@ -546,7 +596,7 @@ impl CatalogReader for SqliteCatalogReader {
             schema_name: None,
             columns,
             indexes,
-            foreign_keys: Self::read_foreign_keys(conn, &node.name)?,
+            foreign_keys,
             // SQLite keeps CHECK and UNIQUE constraints only in the CREATE TABLE statement.
             constraints: gogosql_sql::ddl_reader::read_table_constraints(&created),
         }))

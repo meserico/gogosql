@@ -486,6 +486,7 @@ mod tests {
             "RENAME TABLE `db2`.`person` TO `db2`.`u`;"
         );
         let index = IndexDefinition {
+            owner: Default::default(),
             name: "ix".into(),
             original_name: None,
             is_unique: false,

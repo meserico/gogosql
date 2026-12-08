@@ -27,6 +27,7 @@ use gogosql_data::{
 };
 use parking_lot::Mutex;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -366,7 +367,7 @@ impl SqlServerConnection {
             && !self.transaction_open
             && wants_description(sql)
             && !cancel.is_cancelled()
-            && let Some(origins) = self.describe(sql)
+            && let Some(origins) = self.describe(sql, options, cancel)
             && let DriverResult::Rows {
                 columns,
                 describes_source,
@@ -384,11 +385,23 @@ impl SqlServerConnection {
 
     /// Asks the engine where the first result's columns come from. Errors mean "it cannot say"
     /// (a temporary table, a dynamic statement), never a failure of the user's statement.
-    fn describe(&mut self, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+    ///
+    /// It runs under the statement's Stop token and a short timeout (the statement's own when
+    /// shorter), since it is optional work that a schema lock could otherwise hold forever.
+    fn describe(
+        &mut self,
+        sql: &str,
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<Option<ColumnOrigin>>> {
         if let Some(cached) = self.describe_cache.get(sql) {
             return cached.clone();
         }
-        let described = self.describe_uncached(sql);
+        let described = self.describe_uncached(sql, describe_timeout(options), cancel);
+        if cancel.is_cancelled() {
+            // A Stop is not an answer: try again next time.
+            return described;
+        }
         if self.describe_cache.len() >= DESCRIBE_CACHE_LIMIT {
             self.describe_cache.clear();
         }
@@ -397,14 +410,23 @@ impl SqlServerConnection {
         described
     }
 
-    fn describe_uncached(&mut self, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+    fn describe_uncached(
+        &mut self,
+        sql: &str,
+        timeout_seconds: u32,
+        cancel: &CancellationToken,
+    ) -> Option<Vec<Option<ColumnOrigin>>> {
+        let options = CommandOptions {
+            timeout_seconds,
+            ..CommandOptions::default()
+        };
         let params: Vec<Parameter> = vec![("@describe_sql".into(), Value::Text(sql.to_string()))];
         let (results, _) = self
             .execute(
                 "EXEC sp_describe_first_result_set @tsql = @describe_sql, @params = NULL, @browse_information_mode = 1",
                 &params,
-                &CommandOptions::default(),
-                &CancellationToken::none(),
+                &options,
+                cancel,
             )
             .ok()?;
         let DriverResult::Rows { columns, rows, .. } = results
@@ -414,6 +436,17 @@ impl SqlServerConnection {
             return None;
         };
         Some(origins_from_description(&columns, &rows))
+    }
+}
+
+/// The longest the optional result description may take, in seconds.
+pub const DESCRIBE_TIMEOUT_SECONDS: u32 = 10;
+
+/// The description's timeout: the fixed bound, or the statement's own when that is shorter.
+pub fn describe_timeout(options: &CommandOptions) -> u32 {
+    match options.timeout_seconds {
+        0 => DESCRIBE_TIMEOUT_SECONDS,
+        own => own.min(DESCRIBE_TIMEOUT_SECONDS),
     }
 }
 
@@ -451,6 +484,18 @@ pub fn origins_from_description(
         index("is_computed_column"),
     );
 
+    // Browse mode lists every column of the key it uses, adding the ones the query left out as
+    // hidden rows: the key's size per table, so a result holding only part of it is not
+    // taken for keyed.
+    let mut key_sizes: std::collections::HashMap<(Option<String>, Option<String>, String), usize> =
+        Default::default();
+    for row in rows.iter().filter(|row| flag(row, unique)) {
+        if let Some(table) = text(row, table) {
+            *key_sizes
+                .entry((text(row, database), text(row, schema), table))
+                .or_default() += 1;
+        }
+    }
     let mut visible: Vec<(i64, Option<ColumnOrigin>)> = rows
         .iter()
         // Browse mode adds the key columns the query left out as hidden ones; they are not part
@@ -463,6 +508,13 @@ pub fn origins_from_description(
             };
             let origin = match (text(row, table), text(row, column)) {
                 (Some(table), Some(column)) => Some(ColumnOrigin {
+                    key_columns: flag(row, unique)
+                        .then(|| {
+                            key_sizes
+                                .get(&(text(row, database), text(row, schema), table.clone()))
+                                .copied()
+                        })
+                        .flatten(),
                     catalog: text(row, database),
                     schema: text(row, schema),
                     table,
@@ -670,6 +722,10 @@ fn assemble(sets: Vec<CollectedSet>, outcomes: &[Outcome]) -> Vec<DriverResult> 
 /// outside strings, quoted identifiers and comments, as the shared tokenizer places them with
 /// SQL Server's rules (`N'…'`, brackets, nested comments). Text the tokenizer cannot place (an
 /// unterminated string) is copied as is.
+///
+/// A NULL value is written as the literal `NULL` instead of being bound: a bound NULL needs a
+/// declared type, and no type converts implicitly to every column type (an `nvarchar` NULL is
+/// refused by `varbinary` and `image` columns). Only the non-NULL values are bound.
 pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<values::Bound>) {
     use gogosql_sql::Dialect;
     use gogosql_sql::tokenizer::{TokenKind, tokenize_checked};
@@ -679,6 +735,17 @@ pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<value
     let names: Vec<&str> = params
         .iter()
         .map(|(name, _)| name.trim_start_matches('@'))
+        .collect();
+    // The positional number of each bound (non-NULL) parameter.
+    let mut bound = 0;
+    let slots: Vec<Option<usize>> = params
+        .iter()
+        .map(|(_, value)| {
+            (!matches!(value, gogosql_abstractions::Value::Null)).then(|| {
+                bound += 1;
+                bound
+            })
+        })
         .collect();
     let dialect = crate::dialect::SqlServerDialect::instance();
     let (tokens, _) = tokenize_checked(sql, Some(dialect.splitter_options()));
@@ -699,7 +766,12 @@ pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<value
             continue;
         };
         out.push_str(&sql[copied..token.start]);
-        out.push_str(&format!("@P{}", position + 1));
+        match slots[position] {
+            Some(n) => {
+                let _ = write!(out, "@P{n}");
+            }
+            None => out.push_str("NULL"),
+        }
         copied = token.start + token.text.len();
     }
     out.push_str(&sql[copied..]);
@@ -707,6 +779,7 @@ pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<value
         out,
         params
             .iter()
+            .filter(|(_, value)| !matches!(value, gogosql_abstractions::Value::Null))
             .map(|(_, value)| values::to_parameter(value))
             .collect(),
     )
@@ -1059,6 +1132,25 @@ mod tests {
     use gogosql_abstractions::ValueKind;
 
     #[test]
+    fn the_description_is_always_bounded() {
+        let mut options = CommandOptions::default();
+        assert_eq!(describe_timeout(&options), DESCRIBE_TIMEOUT_SECONDS);
+        options.timeout_seconds = 3;
+        assert_eq!(describe_timeout(&options), 3);
+        options.timeout_seconds = 600;
+        assert_eq!(describe_timeout(&options), DESCRIBE_TIMEOUT_SECONDS);
+    }
+
+    #[test]
+    fn null_parameters_are_written_as_literals_and_not_bound() {
+        let params: Vec<Parameter> =
+            vec![("@p0".into(), Value::Null), ("@p1".into(), Value::Int(7))];
+        let (sql, binds) = rewrite_parameters("UPDATE t SET blob = @p0 WHERE id = @p1", &params);
+        assert_eq!(sql, "UPDATE t SET blob = NULL WHERE id = @P1");
+        assert_eq!(binds.len(), 1);
+    }
+
+    #[test]
     fn named_parameters_become_positional_outside_strings_and_comments() {
         let params: Vec<Parameter> = vec![
             ("@p0".into(), Value::Int(1)),
@@ -1181,6 +1273,8 @@ mod tests {
             ("orders", "id", Some("dbo"))
         );
         assert!(id.is_key && id.is_auto_increment && id.is_read_only);
+        // The hidden `k` is the rest of the key: the visible `id` alone is only part of it.
+        assert_eq!(id.key_columns, Some(2));
         assert!(origins[1].is_none());
     }
 

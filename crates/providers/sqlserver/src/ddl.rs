@@ -61,6 +61,28 @@ fn description_exists(dialect: &dyn Dialect, table: &TableDefinition, column: &s
     )
 }
 
+/// The name given to a default constraint the designer adds.
+fn default_constraint_name(table: &TableDefinition, column: &str) -> String {
+    format!("DF_{}_{}", table.name, column)
+}
+
+/// Drops the column's default constraint, whatever its (often generated) name: the name is read
+/// from `sys.default_constraints` when the script runs. One statement, so it survives being
+/// split from its neighbours; nothing happens when the column has no default.
+fn drop_default_statement(dialect: &dyn Dialect, table_name: &str, column: &str) -> String {
+    let inner = format!(
+        "DECLARE @df sysname = (SELECT dc.name FROM sys.default_constraints dc \
+         JOIN sys.columns c ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id \
+         WHERE dc.parent_object_id = OBJECT_ID({}) AND c.name = {}); \
+         DECLARE @drop nvarchar(max) = {} + QUOTENAME(@df); \
+         IF @df IS NOT NULL EXEC (@drop);",
+        dialect.escape_literal(table_name),
+        dialect.escape_literal(column),
+        dialect.escape_literal(&format!("ALTER TABLE {table_name} DROP CONSTRAINT "))
+    );
+    format!("EXEC ({});", dialect.escape_literal(&inner))
+}
+
 impl DdlGenerator for SqlServerDdlGenerator {
     fn column_types(&self) -> &[&'static str] {
         COLUMN_TYPES
@@ -127,15 +149,20 @@ impl DdlGenerator for SqlServerDdlGenerator {
         &self,
         dialect: &dyn Dialect,
         statements: &mut Vec<String>,
-        limitations: &mut Vec<DdlLimitation>,
+        _limitations: &mut Vec<DdlLimitation>,
         table: &TableDefinition,
         before: &ColumnDefinition,
         after: &ColumnDefinition,
     ) {
         let name = dialect.quote_identifier(&after.name);
-        if !before.type_name.eq_ignore_ascii_case(&after.type_name)
-            || before.is_nullable != after.is_nullable
-        {
+        let table_name = self.qualified_name(dialect, table);
+        let type_changes = !before.type_name.eq_ignore_ascii_case(&after.type_name);
+        // A type change is refused while a default constraint depends on the column, so the
+        // default is dropped first and added back after it.
+        if type_changes && !is_blank(before.default_expression.as_deref()) {
+            statements.push(drop_default_statement(dialect, &table_name, &after.name));
+        }
+        if type_changes || before.is_nullable != after.is_nullable {
             // One statement carries both, because SQL Server resets the nullability of a column
             // whose type is altered without it being restated.
             let nullability = if after.is_nullable {
@@ -144,19 +171,46 @@ impl DdlGenerator for SqlServerDdlGenerator {
                 "NOT NULL"
             };
             statements.push(format!(
-                "ALTER TABLE {} ALTER COLUMN {name} {} {nullability};",
-                self.qualified_name(dialect, table),
+                "ALTER TABLE {table_name} ALTER COLUMN {name} {} {nullability};",
                 after.type_name
             ));
         }
-        if before.default_expression != after.default_expression {
-            // A default lives in a constraint whose generated name the catalogue does not report,
-            // so it cannot be dropped without knowing it.
-            limitations.push(DdlLimitation::new(
-                "Ddl_SqlServerDefaultChangeUnsupported",
-                &[&after.name],
-            ));
+        let default_changes = before.default_expression != after.default_expression;
+        if default_changes || type_changes {
+            // A default lives in a named constraint; it is dropped (by the name the catalogue
+            // reports) and added back with the new expression.
+            if default_changes && !type_changes && !is_blank(before.default_expression.as_deref()) {
+                statements.push(drop_default_statement(dialect, &table_name, &after.name));
+            }
+            if let Some(default) = after
+                .default_expression
+                .as_deref()
+                .filter(|d| !d.trim().is_empty())
+            {
+                statements.push(format!(
+                    "ALTER TABLE {table_name} ADD CONSTRAINT {} DEFAULT {default} FOR {name};",
+                    dialect.quote_identifier(&default_constraint_name(table, &after.name))
+                ));
+            }
         }
+    }
+
+    /// A column with a default cannot be dropped while its constraint depends on it: the
+    /// constraint goes first.
+    fn append_drop_column(
+        &self,
+        dialect: &dyn Dialect,
+        statements: &mut Vec<String>,
+        _limitations: &mut Vec<DdlLimitation>,
+        table: &TableDefinition,
+        column: &ColumnDefinition,
+    ) {
+        let table_name = self.qualified_name(dialect, table);
+        statements.push(drop_default_statement(dialect, &table_name, &column.name));
+        statements.push(format!(
+            "ALTER TABLE {table_name} DROP COLUMN {};",
+            dialect.quote_identifier(&column.name)
+        ));
     }
 
     /// A column comment is the `MS_Description` extended property: it is dropped when present.
@@ -400,6 +454,7 @@ mod tests {
         let d = SqlServerDialect::instance();
         let mut original = sample();
         original.indexes.push(IndexDefinition {
+            owner: Default::default(),
             name: "ix_t_a".into(),
             original_name: Some("ix_t_a".into()),
             is_unique: false,
@@ -419,16 +474,55 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_default_is_reported_rather_than_guessed() {
+    fn a_default_is_added_changed_and_dropped_through_its_named_constraint() {
         let d = SqlServerDialect::instance();
         let original = sample();
         let mut modified = original.clone();
         modified.columns[1].default_expression = Some("N'x'".into());
         let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
-        assert!(script.statements.is_empty());
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
         assert_eq!(
-            script.limitations[0].message_key,
-            "Ddl_SqlServerDefaultChangeUnsupported"
+            script.statements,
+            vec!["ALTER TABLE [person] ADD CONSTRAINT [DF_person_name] DEFAULT N'x' FOR [name];"]
+        );
+
+        // Changing it drops the current constraint, whatever its name, then adds the new one.
+        let mut changed = modified.clone();
+        changed.columns[1].default_expression = Some("N'y'".into());
+        let script = d.ddl().generate_alter(d.as_ref(), &modified, &changed);
+        assert_eq!(script.statements.len(), 2, "{:?}", script.statements);
+        assert!(script.statements[0].starts_with("EXEC (N'DECLARE @df sysname"));
+        assert!(script.statements[0].contains("sys.default_constraints"));
+        assert!(script.statements[1].contains("DEFAULT N'y' FOR [name]"));
+
+        // Removing it only drops the constraint.
+        let script = d.ddl().generate_alter(d.as_ref(), &modified, &original);
+        assert_eq!(script.statements.len(), 1);
+        assert!(script.statements[0].contains("DROP CONSTRAINT"));
+
+        // A type change drops the default first and puts it back after.
+        let mut retyped = modified.clone();
+        retyped.columns[1].type_name = "nvarchar(200)".into();
+        let script = d.ddl().generate_alter(d.as_ref(), &modified, &retyped);
+        assert_eq!(script.statements.len(), 3, "{:?}", script.statements);
+        assert!(script.statements[0].contains("DROP CONSTRAINT"));
+        assert!(script.statements[1].contains("ALTER COLUMN [name] nvarchar(200) NOT NULL"));
+        assert!(script.statements[2].contains("DEFAULT N'x' FOR [name]"));
+    }
+
+    #[test]
+    fn a_dropped_column_loses_its_default_constraint_first() {
+        let d = SqlServerDialect::instance();
+        let original = sample();
+        let mut modified = original.clone();
+        modified.columns.pop();
+        let script = d.ddl().generate_alter(d.as_ref(), &original, &modified);
+        assert_eq!(script.statements.len(), 2, "{:?}", script.statements);
+        assert!(script.statements[0].contains("OBJECT_ID(N''[person]'')"));
+        assert!(script.statements[0].contains("c.name = N''name''"));
+        assert_eq!(
+            script.statements[1],
+            "ALTER TABLE [person] DROP COLUMN [name];"
         );
     }
 

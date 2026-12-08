@@ -11,16 +11,20 @@ use serde::{Deserialize, Serialize};
 use crate::json::{JsonFile, write_atomic};
 
 /// A list of records kept in one JSON file; a file that could not be read is never saved over
-/// (see [`JsonFile`]).
+/// (see [`JsonFile`]). That rule is remembered by the instance, so each file has one instance
+/// for the process, opened by [`crate::Persistence`] and shared.
 pub struct JsonListStore<T> {
     file: JsonFile,
+    /// Serializes read-modify-write changes ([`Self::update`]).
+    gate: parking_lot::Mutex<()>,
     _t: std::marker::PhantomData<fn() -> T>,
 }
 
 impl<T: Serialize + DeserializeOwned + Clone> JsonListStore<T> {
-    pub fn at(path: PathBuf) -> Self {
+    pub(crate) fn at(path: PathBuf) -> Self {
         Self {
             file: JsonFile::new(path),
+            gate: parking_lot::Mutex::new(()),
             _t: std::marker::PhantomData,
         }
     }
@@ -30,7 +34,17 @@ impl<T: Serialize + DeserializeOwned + Clone> JsonListStore<T> {
     }
 
     pub fn save(&self, list: &[T]) -> GgsResult<()> {
+        let _gate = self.gate.lock();
         self.file.save(list)
+    }
+
+    /// Reads the list, edits it and writes it back as one step: two changes at once never
+    /// start from the same list and drop each other's work.
+    pub fn update(&self, edit: impl FnOnce(&mut Vec<T>)) -> GgsResult<()> {
+        let _gate = self.gate.lock();
+        let mut list = self.file.try_load::<Vec<T>>()?.unwrap_or_default();
+        edit(&mut list);
+        self.file.save(&list)
     }
 }
 
@@ -46,8 +60,11 @@ pub struct SavedExport {
 
 pub type SavedExportStore = JsonListStore<SavedExport>;
 
-pub fn saved_exports(paths: &gogosql_core::AppPaths) -> SavedExportStore {
-    JsonListStore::at(paths.user_data_dir().join("saved-exports.json"))
+impl SavedExportStore {
+    /// The store's file; opened once, by [`crate::Persistence`].
+    pub(crate) fn new(paths: &gogosql_core::AppPaths) -> Self {
+        JsonListStore::at(paths.user_data_dir().join("saved-exports.json"))
+    }
 }
 
 // ---- scheduled tasks ---------------------------------------------------------------------------
@@ -243,8 +260,11 @@ fn local_to_utc(naive: chrono::NaiveDateTime) -> Option<DateTime<Utc>> {
 
 pub type ScheduledTaskStore = JsonListStore<ScheduledTask>;
 
-pub fn scheduled_tasks(paths: &gogosql_core::AppPaths) -> ScheduledTaskStore {
-    JsonListStore::at(paths.user_data_dir().join("scheduled-tasks.json"))
+impl ScheduledTaskStore {
+    /// The store's file; opened once, by [`crate::Persistence`].
+    pub(crate) fn new(paths: &gogosql_core::AppPaths) -> Self {
+        JsonListStore::at(paths.user_data_dir().join("scheduled-tasks.json"))
+    }
 }
 
 // ---- deployment cart ---------------------------------------------------------------------------
@@ -385,5 +405,35 @@ mod tests {
         std::fs::write(&path, b"[\"old\"]").unwrap();
         assert_eq!(again.load(), vec!["old".to_string()]);
         again.save(&["old".to_string(), "new".to_string()]).unwrap();
+    }
+
+    /// Audit cycle 10: the shared store remembers that its file could not be read, so a save
+    /// later (from any caller holding the same instance) does not write over the tasks.
+    #[cfg(unix)]
+    #[test]
+    fn the_shared_task_store_refuses_to_save_over_an_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = gogosql_core::AppPaths::with_user_data_dir(dir.path().to_path_buf());
+        let persistence = crate::Persistence::with_secret_store(
+            &paths,
+            std::sync::Arc::new(|_: &gogosql_abstractions::ProviderId| Vec::new()),
+            std::sync::Arc::new(crate::MemorySecretStore::new("Secrets_Test")),
+        );
+        let path = dir.path().join("scheduled-tasks.json");
+        std::fs::write(&path, b"[]").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Running as root: permissions do not stop the read.
+            return;
+        }
+        let shared = persistence.scheduled_tasks.clone();
+        assert!(persistence.scheduled_tasks.load().is_empty());
+        let refused = shared.save(&[]).unwrap_err();
+        match refused {
+            GgsError::Detailed(d) => assert_eq!(d.code.as_deref(), Some("GGS-STORE-0002")),
+            other => panic!("{other:?}"),
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 }

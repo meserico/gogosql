@@ -347,6 +347,7 @@ fn table_designer_through_the_catalogue() {
         .columns
         .push(ColumnDefinition::new("extra", "VARCHAR(255)"));
     modified.indexes.push(IndexDefinition {
+        owner: Default::default(),
         name: "design_uq_name".into(),
         original_name: None,
         is_unique: true,
@@ -359,6 +360,8 @@ fn table_designer_through_the_catalogue() {
     check.original_name = None;
     modified.constraints.push(check);
     modified.foreign_keys.push(ForeignKeyDefinition {
+        deferral: Default::default(),
+        match_kind: Default::default(),
         name: "design_fk".into(),
         original_name: None,
         columns: vec!["qty".into()],
@@ -435,4 +438,12 @@ fn export_import_roundtrip() {
         "it.xfer_json",
         "SELECT id, name, qty FROM {t} ORDER BY id",
     );
+}
+
+#[test]
+#[ignore = "needs an ODBC driver and server (GOGOSQL_IT_ODBC)"]
+fn data_editor_partial_composite_key_is_not_editable() {
+    let s = session();
+    exec_raw(&s, "CREATE SCHEMA IF NOT EXISTS it");
+    partial_composite_key_scenario(&s, "it.ck_part", "DROP TABLE IF EXISTS it.ck_part");
 }

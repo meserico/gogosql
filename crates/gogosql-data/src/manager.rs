@@ -134,9 +134,9 @@ impl ConnectionManager {
     /// Starts the keep-alive thread: every few seconds each open session whose connection asks
     /// for keep-alive pings its idle connection (and reconnects a dead one, by its policy). The
     /// thread ends when the manager is dropped.
-    pub fn start_keep_alive(self: &Arc<Self>) {
+    pub fn start_keep_alive(self: &Arc<Self>) -> GgsResult<()> {
         let weak = Arc::downgrade(self);
-        let _ = std::thread::Builder::new()
+        std::thread::Builder::new()
             .name("gogosql-keepalive".into())
             .spawn(move || {
                 loop {
@@ -148,7 +148,9 @@ impl ConnectionManager {
                         session.keep_alive_tick();
                     }
                 }
-            });
+            })
+            .map(drop)
+            .map_err(crate::errors::keep_alive_no_thread)
     }
 
     pub fn disconnect_all(&self) {

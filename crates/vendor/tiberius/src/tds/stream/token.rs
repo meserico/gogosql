@@ -184,14 +184,31 @@ where
             _ => (),
         }
 
-        event!(Level::INFO, "{}", change);
+        // Environment changes get their own target and a structured `kind` field, so a
+        // subscriber never has to tell them apart from server messages by their text.
+        let (kind, database) = match &change {
+            TokenEnvChange::Database(new, _) => ("database", new.as_str()),
+            TokenEnvChange::BeginTransaction(_) => ("begin_transaction", ""),
+            TokenEnvChange::CommitTransaction
+            | TokenEnvChange::RollbackTransaction
+            | TokenEnvChange::DefectTransaction => ("end_transaction", ""),
+            _ => ("other", ""),
+        };
+        event!(
+            target: "tiberius::tds::envchange",
+            Level::INFO,
+            kind,
+            database,
+            "{}",
+            change
+        );
 
         Ok(ReceivedToken::EnvChange(change))
     }
 
     async fn get_info(&mut self) -> crate::Result<ReceivedToken> {
         let info = TokenInfo::decode(self.conn).await?;
-        event!(Level::INFO, "{}", info.message);
+        event!(target: "tiberius::tds::info", Level::INFO, "{}", info.message);
         Ok(ReceivedToken::Info(info))
     }
 

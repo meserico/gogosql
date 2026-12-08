@@ -379,10 +379,30 @@ fn the_row_limit_follows_the_engine_and_is_omitted_when_unknown() {
         "SELECT TOP (5) *\nFROM \"t\";"
     );
     let oracle = OdbcDialect::for_dbms("Oracle", Some('"'));
-    assert!(
-        oracle
-            .build_row_limited_select("\"t\"", 5)
-            .contains("FETCH FIRST 5 ROWS ONLY")
+    assert_eq!(
+        oracle.build_row_limited_select("\"t\"", 5),
+        "SELECT *\nFROM \"t\"\nFETCH FIRST 5 ROWS ONLY",
+        "Oracle rejects a semicolon on a plain query"
+    );
+    // The version the driver reports (SQL_DBMS_VER) decides, by the native provider's rule.
+    let oracle_19 = OdbcDialect::for_dbms_version("Oracle", "19.00.0000", Some('"'));
+    assert_eq!(
+        oracle_19.page_row_limit(),
+        Some(RowLimitPlacement::TrailingFetchFirst)
+    );
+    let oracle_11 = OdbcDialect::for_dbms_version("Oracle", "11.02.0040", Some('"'));
+    assert_eq!(
+        oracle_11.row_limit(),
+        Some(RowLimitPlacement::WrappingRownum)
+    );
+    assert_eq!(
+        oracle_11.build_row_limited_select("\"t\"", 5),
+        "SELECT *\nFROM (\nSELECT *\nFROM \"t\"\n)\nWHERE ROWNUM <= 5"
+    );
+    assert_eq!(
+        oracle_11.page_row_limit(),
+        None,
+        "ROWNUM has no OFFSET: pages are capped by max_rows"
     );
     assert_eq!(
         OdbcDialect::for_dbms("DB2/LINUXX8664", None).row_limit(),
@@ -544,20 +564,37 @@ fn an_interrupted_operation_reads_as_cancelled() {
     };
     let none = CancellationToken::none();
     assert!(matches!(
-        crate::driver::stopped(interrupted, &none),
+        crate::driver::stopped(interrupted.clone(), &none, false, 0),
         GgsError::Cancelled
     ));
     let other = GgsError::database("syntax");
     assert!(matches!(
-        crate::driver::stopped(other.clone(), &none),
+        crate::driver::stopped(other.clone(), &none, false, 5),
         GgsError::Database { .. }
     ));
     let stopped = CancellationToken::new();
     stopped.cancel();
     assert!(matches!(
-        crate::driver::stopped(other, &stopped),
+        crate::driver::stopped(other.clone(), &stopped, true, 5),
         GgsError::Cancelled
     ));
+    // The client-side deadline sent SQLCancel (HY008): it reads as the shared timeout error.
+    let timeout = gogosql_data::cancel::timeout_error(5).to_string();
+    assert_eq!(
+        crate::driver::stopped(interrupted, &none, true, 5).to_string(),
+        timeout
+    );
+    // The driver's own query timeout (HYT00) reads the same way.
+    let driver_timeout = GgsError::Database {
+        message: "Timeout expired".into(),
+        sql_state: Some("HYT00".into()),
+        engine_code: None,
+        position: None,
+    };
+    assert_eq!(
+        crate::driver::stopped(driver_timeout, &none, false, 5).to_string(),
+        timeout
+    );
 }
 
 #[test]
@@ -653,4 +690,76 @@ fn unnamed_foreign_keys_are_kept_apart() {
             ("named".into(), s(&["n1", "n2"]), s(&["k1", "k2"])),
         ]
     );
+}
+
+/// A key the driver reports without a name is never dropped by name: left alone it generates
+/// nothing, and a change or removal of it is reported instead of `DROP CONSTRAINT ""`.
+#[test]
+fn an_unnamed_foreign_key_is_never_dropped_by_name() {
+    let dialect = OdbcDialect::instance();
+    let row = |pk_table: &str, pk_col: &str, fk_col: &str| {
+        vec![
+            None,
+            Some(pk_table.to_string()),
+            Some(pk_col.to_string()),
+            Some("order_line".to_string()),
+            Some(fk_col.to_string()),
+            Some("1".to_string()),
+            Some("1".to_string()),
+            Some("1".to_string()),
+            None,
+        ]
+    };
+    let foreign_keys = catalog::group_foreign_keys(
+        vec![
+            row("orders", "id", "order_id"),
+            row("products", "id", "product_id"),
+        ],
+        "order_line",
+    );
+    let original = TableDefinition {
+        name: "order_line".into(),
+        columns: vec![
+            ColumnDefinition::new("order_id", "INTEGER"),
+            ColumnDefinition::new("product_id", "INTEGER"),
+        ],
+        foreign_keys,
+        ..Default::default()
+    };
+    let ddl = dialect.ddl();
+    let unchanged = ddl.generate_alter(dialect.as_ref(), &original, &original);
+    assert!(
+        unchanged.statements.is_empty(),
+        "{:?}",
+        unchanged.statements
+    );
+    assert!(
+        unchanged.limitations.is_empty(),
+        "{:?}",
+        unchanged.limitations
+    );
+
+    let mut added = original.clone();
+    added
+        .columns
+        .push(ColumnDefinition::new("note", "VARCHAR(20)"));
+    let script = ddl.generate_alter(dialect.as_ref(), &original, &added);
+    assert_eq!(script.statements.len(), 1, "{:?}", script.statements);
+    assert!(
+        script.statements[0].contains("ADD"),
+        "{:?}",
+        script.statements
+    );
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+
+    let mut removed = original.clone();
+    removed.foreign_keys.remove(0);
+    let script = ddl.generate_alter(dialect.as_ref(), &original, &removed);
+    assert!(
+        script.statements.iter().all(|s| !s.contains("DROP")),
+        "{:?}",
+        script.statements
+    );
+    assert_eq!(script.limitations.len(), 1, "{:?}", script.limitations);
+    assert_eq!(script.limitations[0].message_key, "Ddl_ForeignKeyUnnamed");
 }

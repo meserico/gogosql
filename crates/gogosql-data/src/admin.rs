@@ -636,7 +636,7 @@ pub trait ObjectAdmin: Send + Sync {
             ),
             (Engine::SqlServer, RelaxKind::Indexes) => {
                 // Only non-clustered indexes: a disabled clustered index makes the table unreadable.
-                let object = gogosql_sql::unicode_literal(d, &qualified_text(node));
+                let object = gogosql_sql::unicode_literal(d, &object_text(d, node));
                 v(
                     &[format!(
                         "DECLARE @s nvarchar(max) = N''; SELECT @s = @s + N'ALTER INDEX ' + QUOTENAME(i.name) + N' ON {} DISABLE; ' FROM sys.indexes i WHERE i.object_id = OBJECT_ID({object}) AND i.type = 2 AND i.is_primary_key = 0 AND i.is_unique_constraint = 0; EXEC sp_executesql @s",
@@ -1394,11 +1394,15 @@ fn q(dialect: &dyn Dialect, node: &MetadataNode) -> String {
     crate::scripting::qualified_name(dialect, node)
 }
 
-fn qualified_text(node: &MetadataNode) -> String {
-    match &node.schema_name {
-        Some(s) if !s.is_empty() => format!("{s}.{}", node.name),
-        _ => node.name.clone(),
-    }
+/// `schema.name` quoted by the dialect, without the catalogue: the text procedures and
+/// functions take as an object name (`sp_rename`, `OBJECT_ID`, `DBCC CHECKTABLE`,
+/// `DBMS_MVIEW.REFRESH`). Quoted, a name holding a dot or a closing bracket still resolves to
+/// its own object.
+fn object_text(d: &dyn Dialect, node: &MetadataNode) -> String {
+    d.qualified_name(
+        node.schema_name.as_deref().filter(|s| !s.is_empty()),
+        &node.name,
+    )
 }
 
 fn param(d: &ConnectionDescriptor, name: &str) -> String {
@@ -1422,7 +1426,7 @@ impl ObjectAdmin for EngineAdmin {
             (Engine::SqlServer, K::Table | K::View | K::Procedure | K::Function | K::Sequence) => {
                 Some(format!(
                     "EXEC sp_rename {}, {}",
-                    d.escape_literal(&qualified_text(node)),
+                    d.escape_literal(&object_text(d, node)),
                     d.escape_literal(new_name)
                 ))
             }
@@ -1582,7 +1586,7 @@ impl ObjectAdmin for EngineAdmin {
             Engine::PostgreSql => Some(format!("REFRESH MATERIALIZED VIEW {}", q(d, node))),
             Engine::Oracle => Some(format!(
                 "BEGIN DBMS_MVIEW.REFRESH({}); END;",
-                d.escape_literal(&qualified_text(node))
+                d.escape_literal(&object_text(d, node))
             )),
             _ => None,
         }
@@ -1628,7 +1632,7 @@ impl ObjectAdmin for EngineAdmin {
             (Engine::SqlServer, Check) => {
                 format!(
                     "DBCC CHECKTABLE ({})",
-                    d.escape_literal(&qualified_text(node))
+                    d.escape_literal(&object_text(d, node))
                 )
             }
             (Engine::Oracle, Analyze) => format!(
@@ -1922,7 +1926,14 @@ impl ObjectAdmin for EngineAdmin {
                 "SELECT r.rolname AS role_name, r.rolcanlogin AS can_login, r.rolsuper AS superuser, r.rolcreatedb AS create_db, r.rolcreaterole AS create_role, r.rolvaliduntil AS valid_until, ARRAY(SELECT m.rolname FROM pg_catalog.pg_auth_members am JOIN pg_catalog.pg_roles m ON m.oid = am.roleid WHERE am.member = r.oid) AS member_of FROM pg_catalog.pg_roles r WHERE r.rolname NOT LIKE 'pg\\_%' ORDER BY r.rolname"
             }
             (Engine::PostgreSql, ServerLog) => {
-                "SELECT pg_catalog.pg_read_file(pg_catalog.pg_current_logfile()) AS log"
+                // The last MiB of the current log file, newest line first: a busy server's log
+                // runs to gigabytes, and reading it whole would buffer all of it in one cell. The
+                // tail starts after the first line break, so it never begins mid-character.
+                "WITH f AS (SELECT pg_catalog.pg_current_logfile() AS name), \
+                 s AS (SELECT f.name, (pg_catalog.pg_stat_file(f.name)).size AS size FROM f WHERE f.name IS NOT NULL), \
+                 b AS (SELECT pg_catalog.pg_read_binary_file(s.name, greatest(s.size - 1048576, 0), least(s.size, 1048576)) AS bytes, s.size > 1048576 AS cut FROM s), \
+                 t AS (SELECT pg_catalog.convert_from(CASE WHEN b.cut THEN substring(b.bytes FROM position('\\x0a'::bytea IN b.bytes) + 1) ELSE b.bytes END, current_setting('server_encoding')) AS text FROM b) \
+                 SELECT l.n AS line, l.text AS log FROM t, regexp_split_to_table(t.text, E'\\n') WITH ORDINALITY AS l(text, n) WHERE l.text <> '' ORDER BY l.n DESC LIMIT 1000"
             }
             (Engine::PostgreSql, ScheduledJobs) => {
                 "SELECT jobid, jobname, jobenabled, jobnextrun, joblastrun, jobdesc FROM pgagent.pga_job ORDER BY jobname"
@@ -2058,7 +2069,7 @@ impl ObjectAdmin for EngineAdmin {
             ),
             Engine::SqlServer => format!(
                 "SELECT SUM(CASE WHEN p.index_id IN (0, 1) THEN p.row_count END) AS row_count, CAST(SUM(p.reserved_page_count) * 8.0 / 1024 AS decimal(18,2)) AS reserved_mb, CAST(SUM(p.used_page_count) * 8.0 / 1024 AS decimal(18,2)) AS used_mb, (SELECT MAX(STATS_DATE(s.object_id, s.stats_id)) FROM sys.stats s WHERE s.object_id = OBJECT_ID({obj})) AS stats_updated FROM sys.dm_db_partition_stats p WHERE p.object_id = OBJECT_ID({obj})",
-                obj = gogosql_sql::unicode_literal(d, &qualified_text(node))
+                obj = gogosql_sql::unicode_literal(d, &object_text(d, node))
             ),
             Engine::Oracle => format!(
                 "SELECT num_rows, blocks, avg_row_len, last_analyzed, tablespace_name FROM all_tables WHERE owner = {} AND table_name = {name}",
@@ -2111,7 +2122,7 @@ impl ObjectAdmin for EngineAdmin {
             Engine::SqlServer => {
                 let obj = format!(
                     "OBJECT_ID({})",
-                    gogosql_sql::unicode_literal(d, &qualified_text(node))
+                    gogosql_sql::unicode_literal(d, &object_text(d, node))
                 );
                 format!(
                     // Catalogue names (sysname, the server's collation) and literals or

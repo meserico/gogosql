@@ -846,3 +846,167 @@ fn mcp_cycle_nine_batches_are_read_statement_by_statement() {
     }
     read_only("SET NOCOUNT ON SELECT id, name FROM dbo.mcp_cycle9").expect("a plain read");
 }
+
+/// Audit cycle 10: the user's pending work survives an MCP read, and manual-commit mode
+/// applies to MCP writes.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn mcp_transactions_follow_the_session() {
+    let s = session();
+    let t = table(&s, "mcp_tx");
+    mcp_transaction_scenario(&s, &t, Some("BEGIN TRANSACTION"));
+}
+
+/// A PRINT whose text looks like an environment change is a message, not a context change: the
+/// transaction it seems to commit is still open, so a timeout afterwards reports it lost instead
+/// of silently resetting the session.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn cursor_print_that_looks_like_an_env_change_changes_nothing() {
+    let s = session();
+    let t = table(&s, "print_env");
+    let none = gogosql_abstractions::CancellationToken::none();
+    let quick = gogosql_data::CommandOptions::default();
+    let result = s.with_connection(|c| {
+        let (_, messages) = c.run(
+            &format!(
+                "BEGIN TRAN; UPDATE {t} SET qty = 9 WHERE id = 1; \
+                 PRINT 'Commit transaction pending review'; \
+                 PRINT 'Database change from ''it'' to ''master'''"
+            ),
+            &[],
+            &quick,
+            &none,
+        )?;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m == "Commit transaction pending review"),
+            "{messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.starts_with("Database change from")),
+            "{messages:?}"
+        );
+        let slow = gogosql_data::CommandOptions {
+            timeout_seconds: 1,
+            ..Default::default()
+        };
+        assert!(
+            c.run("WAITFOR DELAY '00:00:10'", &[], &slow, &none)
+                .is_err()
+        );
+        Ok(c.run("SELECT DB_NAME()", &[], &quick, &none))
+    });
+    let after = result.expect("the batch ran");
+    let error = after.expect_err("the open transaction must be reported lost");
+    assert!(error.to_string().contains("rolled back"), "{error}");
+    let db = rows(&s, "SELECT DB_NAME()");
+    assert_eq!(db[0][0].as_deref(), Some("it"));
+}
+
+/// NULL written from the grid into a varbinary column: a bound NULL would be typed nvarchar,
+/// which the column refuses (Msg 257).
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn grid_edit_null_into_varbinary() {
+    use gogosql_abstractions::{RowChange, RowChangeKind, Value};
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.blobs");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.blobs (id int PRIMARY KEY, data varbinary(max), pic image)",
+    );
+    exec_raw(&s, "INSERT INTO dbo.blobs VALUES (1, 0x0102, 0x03)");
+    let rs = result_set(&s, "SELECT id, data, pic FROM dbo.blobs");
+    assert!(rs.identity.is_editable(), "{:?}", rs.identity);
+    let update = RowChange {
+        kind: RowChangeKind::Update,
+        original_values: Some(rs.rows.rows[0].clone()),
+        changed_values: std::collections::BTreeMap::from([(1, Value::Null), (2, Value::Null)]),
+        original_is_complete: true,
+    };
+    let insert = RowChange {
+        kind: RowChangeKind::Insert,
+        original_values: None,
+        changed_values: std::collections::BTreeMap::from([
+            (0, Value::Int(2)),
+            (1, Value::Null),
+            (2, Value::Null),
+        ]),
+        original_is_complete: true,
+    };
+    apply_grid(&s, &rs, &[update, insert]).expect("apply");
+    let after = rows(
+        &s,
+        "SELECT COUNT(*) FROM dbo.blobs WHERE data IS NULL AND pic IS NULL",
+    );
+    assert_eq!(after[0][0].as_deref(), Some("2"));
+}
+
+/// A default is a named constraint: the designer changes it, retypes its column and drops the
+/// column, each time removing the constraint by the name the catalogue reports.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn table_designer_default_constraints() {
+    use gogosql_abstractions::{ColumnDefinition, TableDefinition};
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.defaults");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.defaults (id int NOT NULL PRIMARY KEY, qty int NULL DEFAULT 0)",
+    );
+    let mut id = ColumnDefinition::new("id", "int");
+    id.is_primary_key = true;
+    id.key_ordinal = Some(0);
+    id.is_nullable = false;
+    id.original_name = Some("id".into());
+    let mut qty = ColumnDefinition::new("qty", "int");
+    qty.default_expression = Some("0".into());
+    qty.original_name = Some("qty".into());
+    let original = TableDefinition {
+        name: "defaults".into(),
+        schema_name: Some("dbo".into()),
+        columns: vec![id, qty],
+        ..Default::default()
+    };
+    let dialect = provider().dialect();
+    let apply = |before: &TableDefinition, after: &TableDefinition| {
+        let script = dialect
+            .ddl()
+            .generate_alter(dialect.as_ref(), before, after);
+        assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+        for statement in &script.statements {
+            exec_raw(&s, statement);
+        }
+    };
+    let default_of = || {
+        rows(
+            &s,
+            "SELECT dc.definition FROM sys.default_constraints dc \
+             WHERE dc.parent_object_id = OBJECT_ID(N'dbo.defaults')",
+        )
+    };
+
+    let mut changed = original.clone();
+    changed.columns[1].default_expression = Some("5".into());
+    apply(&original, &changed);
+    assert_eq!(default_of()[0][0].as_deref(), Some("((5))"));
+
+    let mut retyped = changed.clone();
+    retyped.columns[1].type_name = "bigint".into();
+    apply(&changed, &retyped);
+    assert_eq!(default_of()[0][0].as_deref(), Some("((5))"));
+
+    let mut dropped = retyped.clone();
+    dropped.columns.pop();
+    apply(&retyped, &dropped);
+    assert!(default_of().is_empty());
+    let left = rows(
+        &s,
+        "SELECT COUNT(*) FROM sys.columns WHERE object_id = OBJECT_ID(N'dbo.defaults')",
+    );
+    assert_eq!(left[0][0].as_deref(), Some("1"));
+}

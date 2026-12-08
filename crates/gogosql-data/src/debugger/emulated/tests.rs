@@ -342,3 +342,56 @@ fn mysql_text_with_a_backslash_reads_the_same_in_every_sql_mode() {
         "'ab'"
     );
 }
+
+#[test]
+fn stop_ends_a_run_between_two_statements() {
+    use crate::testing::{FakeConnection, FakeServer};
+    const PROC: &str = "CREATE PROCEDURE `p`()
+BEGIN
+  DECLARE v INT DEFAULT 0;
+  SET v = v + 1;
+  SET v = v + 1;
+END";
+    let server = FakeServer::new();
+    server.respond(|sql, _| {
+        let row = |cells: Vec<Value>| DriverResult::Rows {
+            columns: Vec::new(),
+            rows: vec![cells],
+            truncated: false,
+            describes_source: false,
+        };
+        Ok(if sql.contains("information_schema.ROUTINES") {
+            (vec![row(vec![Value::Text("PROCEDURE".into())])], vec![])
+        } else if sql.starts_with("SHOW CREATE") {
+            (
+                vec![row(vec![
+                    Value::Text("p".into()),
+                    Value::Text(String::new()),
+                    Value::Text(PROC.into()),
+                ])],
+                vec![],
+            )
+        } else {
+            (vec![DriverResult::Affected(0)], vec![])
+        })
+    });
+    let debugger = EmulatedDebugger {
+        flavor: Flavor::MySql,
+    };
+    let mut protocol = debugger
+        .prepare(
+            Box::new(FakeConnection { server }),
+            "",
+            "it.p",
+            "CALL `it`.`p`();",
+            None,
+        )
+        .unwrap();
+    protocol.wait_for_target().unwrap();
+    // Stop pressed while no statement runs: the run still ends at the next step.
+    (protocol.interrupt_handle().unwrap())();
+    match protocol.resume().unwrap_err() {
+        GgsError::Detailed(d) => assert_eq!(d.code.as_deref(), Some("GGS-DBG-0007")),
+        other => panic!("{other:?}"),
+    }
+}

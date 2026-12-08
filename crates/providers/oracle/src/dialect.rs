@@ -28,11 +28,6 @@ static INSTANCE: LazyLock<Arc<OracleDialect>> =
 static INSTANCE_11G: LazyLock<Arc<OracleDialect>> =
     LazyLock::new(|| Arc::new(OracleDialect::new(true)));
 
-/// The major release of a version text such as `11.2.0.4.0`; `None` when it does not parse.
-pub fn major_version(version: &str) -> Option<u32> {
-    version.trim().split('.').next()?.trim().parse().ok()
-}
-
 impl OracleDialect {
     fn new(pre_12c: bool) -> Self {
         Self {
@@ -52,8 +47,8 @@ impl OracleDialect {
 
     /// The dialect for a server of this version: before 12c, without FETCH FIRST.
     pub fn for_version(version: &str) -> Arc<OracleDialect> {
-        match major_version(version) {
-            Some(major) if major < 12 => INSTANCE_11G.clone(),
+        match RowLimitPlacement::for_oracle_version(version) {
+            RowLimitPlacement::WrappingRownum => INSTANCE_11G.clone(),
             _ => INSTANCE.clone(),
         }
     }

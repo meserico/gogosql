@@ -374,6 +374,7 @@ pub fn designer(session: &Session, node: &MetadataNode, p: &str, unique_as_index
         modified
             .indexes
             .push(gogosql_abstractions::IndexDefinition {
+                owner: Default::default(),
                 name: n("uq_name"),
                 original_name: None,
                 is_unique: true,
@@ -904,7 +905,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
 
     let short = "it_job";
     if let Some(old) = find_job(session, flavour, short) {
-        try_raw(session, &flavour.drop(d, &old.name));
+        try_raw(session, &flavour.drop(d, &old));
     }
     let spec = JobSpec {
         name: short.into(),
@@ -960,7 +961,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         database: job.database.clone(),
         ..spec.clone()
     };
-    match flavour.alter(d, &job.name, &changed) {
+    match flavour.alter(d, &job, &changed) {
         Ok(s) => {
             run_all(s, "alter", failures);
         }
@@ -992,7 +993,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     }
 
     for on in [false, true] {
-        if let Err(e) = exec_result(session, &flavour.set_enabled(d, &job.name, on)) {
+        if let Err(e) = exec_result(session, &flavour.set_enabled(d, &job, on)) {
             failures.check("enable/disable", false, e);
         }
         let now = find_job(session, flavour, short).map(|j| j.enabled);
@@ -1000,7 +1001,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
     }
 
     let before = count(session, case.count_sql);
-    match flavour.run_now(&job) {
+    match flavour.run_now(d, &job) {
         Ok(sql) => {
             if let Err(e) = exec_result(session, &sql) {
                 failures.check("run now", false, e);
@@ -1021,7 +1022,7 @@ pub fn job_scenario(session: &Session, case: &JobCase, failures: &mut Failures) 
         Err(k) => failures.check("run now", false, k),
     }
 
-    if let Err(e) = exec_result(session, &flavour.drop(d, &job.name)) {
+    if let Err(e) = exec_result(session, &flavour.drop(d, &job)) {
         failures.check("drop", false, e);
     }
     failures.check(
@@ -1326,4 +1327,110 @@ pub fn apply_with(
         options,
         gogosql_data::writer::WriteLimits::none(),
     )
+}
+
+/// Audit cycle 10: the session owns the transaction state for the MCP path too. On a table
+/// `t` with rows 1..=3 named `one`, `two`, `three`:
+/// - an MCP read while the user's work is pending is refused, and that work survives it;
+/// - manual-commit mode applies to an MCP write (it stays pending until the user ends it);
+/// - an MCP `begin` (when the engine has one) is followed: a later MCP read is refused rather
+///   than wrapped in a transaction whose ROLLBACK would end it, and an MCP ROLLBACK ends it.
+pub fn mcp_transaction_scenario(s: &Session, t: &str, begin: Option<&str>) {
+    use gogosql_abstractions::McpMode;
+    use gogosql_data::mcp_exec::{McpGrant, run_checked};
+    let mcp = |sql: &str| {
+        run_checked(
+            s,
+            sql,
+            McpGrant {
+                powers: McpMode::Administrator.preset(),
+                allow_procedures: false,
+            },
+            10,
+            &CancellationToken::new(),
+            |p| format!("{p:?}"),
+        )
+    };
+    let name = |id: i32| rows(s, &format!("SELECT name FROM {t} WHERE id = {id}"))[0][0].clone();
+    let read = format!("SELECT name FROM {t} WHERE id = 1");
+
+    s.set_auto_commit(false).expect("manual commit");
+    run(s, &format!("UPDATE {t} SET name = 'pending' WHERE id = 1"));
+    assert!(s.has_pending_transaction());
+    let refused = mcp(&read).unwrap_err();
+    assert!(refused.contains("transaction is open"), "{refused}");
+    assert_eq!(
+        name(1).as_deref(),
+        Some("pending"),
+        "the user's work survives"
+    );
+    s.rollback().expect("rollback");
+    assert_eq!(name(1).as_deref(), Some("one"));
+
+    mcp(&format!("UPDATE {t} SET name = 'mcp' WHERE id = 2")).expect("an MCP write");
+    assert!(
+        s.has_pending_transaction(),
+        "manual commit applies to MCP writes"
+    );
+    s.rollback().expect("rollback");
+    assert_eq!(
+        name(2).as_deref(),
+        Some("two"),
+        "the MCP write was not committed"
+    );
+    s.set_auto_commit(true).expect("auto commit");
+
+    if let Some(begin) = begin {
+        mcp(begin).expect("an MCP begin");
+        mcp(&format!("UPDATE {t} SET name = 'mcp' WHERE id = 3")).expect("an MCP write");
+        assert!(s.has_pending_transaction(), "the MCP begin is followed");
+        let refused = mcp(&read).unwrap_err();
+        assert!(refused.contains("transaction is open"), "{refused}");
+        assert_eq!(
+            name(3).as_deref(),
+            Some("mcp"),
+            "still pending, not rolled back"
+        );
+        mcp("ROLLBACK").expect("an MCP rollback");
+        assert!(!s.has_pending_transaction());
+        assert_eq!(name(3).as_deref(), Some("three"));
+    }
+
+    assert!(
+        !mcp(&read)
+            .expect("a read once nothing is pending")
+            .is_empty()
+    );
+    assert!(!s.in_transaction());
+}
+
+/// Part of a composite key does not identify a row: a result holding only one of its columns
+/// is not editable, one holding all of them is. `table` is the qualified name to (re)create,
+/// `drop` the statement that drops it first.
+pub fn partial_composite_key_scenario(session: &Session, table: &str, drop: &str) {
+    exec_raw(session, drop);
+    exec_raw(
+        session,
+        &format!(
+            "CREATE TABLE {table} (a int NOT NULL, b int NOT NULL, v int, PRIMARY KEY (a, b))"
+        ),
+    );
+    exec_raw(
+        session,
+        &format!("INSERT INTO {table} VALUES (1, 1, 10), (1, 2, 20)"),
+    );
+    let partial = result_set(session, &format!("SELECT a, v FROM {table}"));
+    assert_eq!(
+        partial.identity.reason,
+        gogosql_abstractions::ResultEditability::NoKey,
+        "{:?}",
+        partial.identity
+    );
+    let whole = result_set(session, &format!("SELECT a, b, v FROM {table}"));
+    assert_eq!(
+        whole.identity.reason,
+        gogosql_abstractions::ResultEditability::Editable,
+        "{:?}",
+        whole.identity
+    );
 }

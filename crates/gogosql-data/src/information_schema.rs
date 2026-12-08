@@ -871,6 +871,7 @@ pub fn table_definition<H: InformationSchemaHooks + ?Sized>(
     let dependents = hooks.read_dependents(conn, dialect, &schema, &node.name)?;
 
     Ok(Some(TableDefinition {
+        storage: Default::default(),
         triggers: Vec::new(),
         dependents,
         name: node.name.clone(),
@@ -878,7 +879,9 @@ pub fn table_definition<H: InformationSchemaHooks + ?Sized>(
         columns: columns
             .into_iter()
             .map(|mut c| {
-                let position = key.iter().position(|k| k.eq_ignore_ascii_case(&c.name));
+                // Exact: both names come from the same catalogue, and on a case-sensitive engine
+                // "ID" and id are two columns.
+                let position = key.iter().position(|k| *k == c.name);
                 c.is_primary_key = position.is_some();
                 c.key_ordinal = position.map(|p| p as u32);
                 if c.original_name.is_none() {
@@ -1059,12 +1062,13 @@ pub fn read_foreign_keys<H: InformationSchemaHooks + ?Sized>(
             referenced_column: text(r, 4)?,
             on_delete: action_of(text(r, 5).as_deref()),
             on_update: action_of(text(r, 6).as_deref()),
+            ..Default::default()
         })
     })))
 }
 
 /// One column pair of a foreign key, as catalogues report them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ForeignKeyRow {
     pub name: String,
     pub column: String,
@@ -1073,6 +1077,8 @@ pub struct ForeignKeyRow {
     pub referenced_column: String,
     pub on_delete: ForeignKeyAction,
     pub on_update: ForeignKeyAction,
+    pub deferral: gogosql_abstractions::ForeignKeyDeferral,
+    pub match_kind: gogosql_abstractions::ForeignKeyMatch,
 }
 
 /// Turns the flat rows a catalogue reports a foreign key as — one per column pair — into one
@@ -1088,6 +1094,8 @@ pub fn group_foreign_keys(
                 key.referenced_columns.push(row.referenced_column);
             }
             None => keys.push(ForeignKeyDefinition {
+                deferral: row.deferral,
+                match_kind: row.match_kind,
                 original_name: Some(row.name.clone()),
                 name: row.name,
                 columns: vec![row.column],
@@ -1125,6 +1133,7 @@ pub fn group_indexes(rows: impl IntoIterator<Item = IndexRow>) -> Vec<IndexDefin
             // Loaded from the table, so editing the name is a rename rather than a drop of the
             // index and a new one beside it.
             None => indexes.push(IndexDefinition {
+                owner: Default::default(),
                 original_name: Some(row.index.clone()),
                 name: row.index,
                 is_unique: row.is_unique,

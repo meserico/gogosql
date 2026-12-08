@@ -79,9 +79,12 @@ The start screen and the place where sessions are managed.
   written. A damaged file is set aside the same way. Bookmarks, the query history, the export
   and import histories, the saved connections, the window placement, scheduled tasks, saved
   exports, the preferences and `workbench.json` (templates, reports, saved filters, virtual keys,
-  run and formatter options) follow the same rule. The MCP server reads the work sessions,
-  bookmarks and query history through the window's own stores, so it always sees what the
-  window wrote.
+  run and formatter options) follow the same rule: each file has one store for the whole
+  process, so a failed read is remembered by every later save of that file. The MCP server reads
+  the work sessions, bookmarks and query history through the window's own stores, so it always
+  sees what the window wrote. Adding or removing a bookmark, and adding a saved export, read and
+  write the file as one step, so two changes at once (the window and an MCP client) both land.
+  Two preference saves at once leave the file and the settings in use agreeing on the last one.
 
 ## Reconnecting a session's connections
 

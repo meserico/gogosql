@@ -6,7 +6,6 @@
 
 use crate::ddl::MySqlDdlGenerator;
 use gogosql_abstractions::{InferredColumnType, ProviderId, RoutineDefinition, SplitterOptions};
-use gogosql_sql::dialect::starts_with_ci;
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::{Arc, LazyLock};
 
@@ -338,10 +337,25 @@ pub fn scratch_name(name: &str) -> String {
 /// `CREATE …` becomes `CREATE OR REPLACE …` (MariaDB), keeping any DEFINER after it.
 fn or_replace(body: &str) -> String {
     let plain = gogosql_sql::dialect::as_plain_create(body);
-    if starts_with_ci(&plain, "CREATE") {
-        format!("CREATE OR REPLACE{}", &plain["CREATE".len()..])
-    } else {
-        body.to_string()
+    // Comments the editor keeps above the statement are skipped the same way the MySQL
+    // header rename skips them.
+    let mut lexer = HeaderLexer {
+        text: &plain,
+        at: 0,
+    };
+    lexer.skip_space();
+    let start = lexer.at;
+    let created = lexer.expect_word("CREATE").map(|()| {
+        // An `OR REPLACE` already there (behind a `#` comment the shared reading does not
+        // know) is not written twice.
+        let after_create = lexer.at;
+        if !(lexer.expect_word("OR").is_some() && lexer.expect_word("REPLACE").is_some()) {
+            lexer.at = after_create;
+        }
+    });
+    match created {
+        Some(()) => format!("{}CREATE OR REPLACE{}", &plain[..start], &plain[lexer.at..]),
+        None => body.to_string(),
     }
 }
 

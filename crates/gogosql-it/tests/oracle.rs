@@ -922,3 +922,32 @@ fn mcp_cycle_nine_bare_autonomous_calls_are_refused() {
     }
     read_only(&format!("SELECT name FROM {t} WHERE id = 1")).expect("a plain read");
 }
+
+/// Audit cycle 10: the user's pending work survives an MCP read, and manual-commit mode
+/// applies to MCP writes.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn mcp_transactions_follow_the_session() {
+    let s = session();
+    let t = table(&s, "mcp_tx");
+    mcp_transaction_scenario(&s, &t, None);
+}
+
+/// Audit cycle 10: the read-only transaction of an MCP export connection is not committed
+/// away by the driver: a write on it is refused by the server (ORA-01456).
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn mcp_read_only_transaction_holds() {
+    use gogosql_abstractions::CancellationToken;
+    use gogosql_data::mcp_exec::{classify, open_read_only};
+    let s = session();
+    let t = table(&s, "mcp_ro_hold");
+    let select = format!("SELECT name FROM {t}");
+    let req = classify(&s, &select);
+    let mut conn = open_read_only(&s, &req, &CancellationToken::new()).expect("read-only");
+    let refused = conn
+        .execute(&format!("UPDATE {t} SET name = 'x' WHERE id = 1"), &[])
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("1456"), "{refused}");
+}

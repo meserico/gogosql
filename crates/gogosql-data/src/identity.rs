@@ -4,7 +4,7 @@
 //! touched, or that identifies a row by matching all of its values, will eventually update rows
 //! the user never selected. When the engine does not say, the answer is no.
 
-use crate::driver::DriverColumn;
+use crate::driver::{ColumnOrigin, DriverColumn};
 use gogosql_abstractions::{ConnectionDescriptor, ResultEditability, ResultIdentity};
 use gogosql_sql::Dialect;
 use std::collections::HashSet;
@@ -24,6 +24,7 @@ pub fn resolve(
         return ResultIdentity::not_editable(ResultEditability::UnknownSource);
     }
 
+    let incomplete = incomplete_keys(columns);
     let mut tables: HashSet<String> = HashSet::new();
     let mut keys = Vec::new();
     let mut writable = Vec::new();
@@ -48,13 +49,15 @@ pub fn resolve(
             }
         };
 
+        let table = table_key(origin);
+        let is_key = (origin.is_key && !incomplete.contains(&table)) || origin.is_auto_increment;
         base_names[ordinal] = Some(origin.column.clone());
         origins[ordinal] = Some(gogosql_abstractions::ColumnSource {
             catalog: origin.catalog.clone().filter(|c| !c.is_empty()),
             schema: origin.schema.clone().filter(|s| !s.is_empty()),
             table: origin.table.clone(),
             column: origin.column.clone(),
-            is_key: origin.is_key || origin.is_auto_increment,
+            is_key,
             writable: !origin.is_expression && !origin.is_read_only,
         });
 
@@ -63,12 +66,7 @@ pub fn resolve(
         // The names are kept exactly as the engine reported them: on a case-sensitive engine
         // "Orders" and orders are two tables, and an engine reports one table the same way for
         // every column of it.
-        tables.insert(format!(
-            "{}\u{1f}{}\u{1f}{}",
-            origin.catalog.as_deref().unwrap_or_default(),
-            origin.schema.as_deref().unwrap_or_default(),
-            origin.table
-        ));
+        tables.insert(table);
         if table_name.is_none() {
             table_name = Some(origin.table.clone());
         }
@@ -79,7 +77,7 @@ pub fn resolve(
             catalog_name = origin.catalog.clone().filter(|c| !c.is_empty());
         }
 
-        if origin.is_key || origin.is_auto_increment {
+        if is_key {
             keys.push(ordinal);
             continue;
         }
@@ -146,10 +144,41 @@ pub fn resolve(
     }
 }
 
+/// The one rule for every engine: a table's key columns in the result count as its key only
+/// when the whole key is there. Part of a composite key does not identify a row: an UPDATE
+/// written with it would match every row sharing that part. A driver that knows the key's size
+/// reports it in [`ColumnOrigin::key_columns`]; the result must then hold that many distinct
+/// key columns of the table (names compared exactly, as the engine reported them).
+pub fn incomplete_keys(columns: &[DriverColumn]) -> HashSet<String> {
+    let mut needed: std::collections::HashMap<String, (usize, HashSet<&str>)> = Default::default();
+    for origin in columns.iter().filter_map(|c| c.origin.as_ref()) {
+        if !origin.is_key {
+            continue;
+        }
+        let entry = needed.entry(table_key(origin)).or_default();
+        entry.0 = entry.0.max(origin.key_columns.unwrap_or(0));
+        entry.1.insert(origin.column.as_str());
+    }
+    needed
+        .into_iter()
+        .filter(|(_, (size, present))| present.len() < *size)
+        .map(|(table, _)| table)
+        .collect()
+}
+
+/// A table named with its catalogue and schema, exactly as the engine reported it.
+fn table_key(origin: &ColumnOrigin) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        origin.catalog.as_deref().unwrap_or_default(),
+        origin.schema.as_deref().unwrap_or_default(),
+        origin.table
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::driver::ColumnOrigin;
     use crate::testing::{TestDialect, descriptor};
     use gogosql_abstractions::ValueKind;
 
@@ -302,5 +331,38 @@ mod tests {
             id.origins[0].as_ref().and_then(|o| o.catalog.as_deref()),
             Some("archive")
         );
+    }
+
+    fn key_part(column: &str, size: usize) -> DriverColumn {
+        let mut c = col(column, "order_lines", column, true);
+        c.origin.as_mut().unwrap().key_columns = Some(size);
+        c
+    }
+
+    #[test]
+    fn part_of_a_composite_key_is_no_key() {
+        let id = resolve_plain(&[
+            key_part("order_id", 2),
+            col("qty", "order_lines", "qty", false),
+        ]);
+        assert_eq!(id.reason, ResultEditability::NoKey);
+        assert!(!id.origins[0].as_ref().unwrap().is_key);
+    }
+
+    #[test]
+    fn the_whole_composite_key_is_a_key() {
+        let id = resolve_plain(&[
+            key_part("order_id", 2),
+            key_part("line_no", 2),
+            col("qty", "order_lines", "qty", false),
+        ]);
+        assert!(id.is_editable());
+        assert_eq!(id.key_ordinals, vec![0, 1]);
+    }
+
+    #[test]
+    fn one_key_column_selected_twice_does_not_complete_the_key() {
+        let id = resolve_plain(&[key_part("order_id", 2), key_part("order_id", 2)]);
+        assert_eq!(id.reason, ResultEditability::NoKey);
     }
 }

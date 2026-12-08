@@ -78,6 +78,28 @@ fn explain_plan_within_stop() {
     scenario_explain(&session(), "SELECT 1");
 }
 
+/// With `standard_conforming_strings = off` the server reads `'a\''` as one string while the
+/// editor's splitter reads it differently: an Explain of such a text is refused instead of
+/// running the statements after the first.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn explain_refuses_text_the_server_reads_as_several_statements() {
+    let s = session();
+    let t = table(&s, "explain_split");
+    exec_raw(&s, "SET standard_conforming_strings = off");
+    let sql = format!("SELECT 'a\\''; DELETE FROM {t}; SELECT 'b'");
+    let none = gogosql_abstractions::CancellationToken::none();
+    let refused = s.explain(&sql, &none, 30);
+    exec_raw(&s, "SET standard_conforming_strings = on");
+    let error = refused.expect_err("the explain must be refused");
+    assert!(
+        format!("{error:?}").contains("Error_PgExplainOneStatement"),
+        "{error:?}"
+    );
+    let left = rows(&s, &format!("SELECT COUNT(*) FROM {t}"));
+    assert_eq!(left[0][0].as_deref(), Some("3"));
+}
+
 #[test]
 #[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
 fn connect_and_query() {
@@ -904,4 +926,14 @@ fn mcp_cycle_nine_bypasses_are_refused() {
     }
     read_only("SELECT name FROM it.mcp_cycle9").expect("a plain read");
     read_only("SELECT $tag$x$tag$ AS v").expect("an ASCII dollar tag");
+}
+
+/// Audit cycle 10: the user's pending work survives an MCP read, and manual-commit mode
+/// applies to MCP writes.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn mcp_transactions_follow_the_session() {
+    let s = session();
+    let t = table(&s, "mcp_tx");
+    mcp_transaction_scenario(&s, &t, Some("BEGIN"));
 }

@@ -134,7 +134,14 @@ impl PgConnection {
             }
             // A batch of several statements cannot be prepared; the simple protocol runs it whole
             // and returns one outcome per statement, at the price of untyped (text) values.
+            //
+            // Never for a plan: the editor's splitter and the server can read a text differently
+            // (`standard_conforming_strings = off`), and running the whole text would execute the
+            // statements after the one being explained.
             Err(error) if parameters.is_empty() && is_multiple_commands(&error) => {
+                if is_explain(sql) {
+                    return Err(explain_one_statement_error());
+                }
                 self.run_simple(sql, options, cancel, on_result)
             }
             Err(error) => Err(remap(map_error(&error, Some(&text)))),
@@ -407,12 +414,16 @@ impl PgConnection {
             }
         }?;
         let column = relation.columns.get(&attnum)?;
+        let key_columns = column
+            .is_key
+            .then(|| relation.columns.values().filter(|c| c.is_key).count());
         Some(ColumnOrigin {
             catalog: None,
             schema: Some(relation.schema.clone()),
             table: relation.table.clone(),
             column: column.name.clone(),
             is_key: column.is_key,
+            key_columns,
             is_auto_increment: column.is_auto_increment,
             is_expression: false,
             is_read_only: column.is_generated,
@@ -633,6 +644,23 @@ fn is_multiple_commands(error: &postgres::Error) -> bool {
         .is_some_and(|db| is_multiple_commands_parts(db.code().code(), db.position().is_some()))
 }
 
+/// Whether a text is a plan request (`EXPLAIN …`), which must never fall back to running a batch.
+pub(crate) fn is_explain(sql: &str) -> bool {
+    sql.trim_start()
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("EXPLAIN"))
+}
+
+/// The server read the explained text as several statements.
+pub(crate) fn explain_one_statement_error() -> GgsError {
+    GgsError::detailed(
+        gogosql_abstractions::ErrorDetail::new("Error_PgExplainOneStatement")
+            .code("GGS-PG-0002")
+            .technical("EXPLAIN reached the server as several statements"),
+    )
+}
+
 pub(crate) fn is_multiple_commands_parts(sql_state: &str, has_position: bool) -> bool {
     sql_state == "42601" && !has_position
 }
@@ -694,6 +722,18 @@ pub fn map_error(error: &postgres::Error, sql: Option<&str>) -> GgsError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plan_request_never_falls_back_to_running_a_batch() {
+        assert!(is_explain("EXPLAIN (FORMAT JSON) SELECT 1"));
+        assert!(is_explain("  explain select 1"));
+        assert!(!is_explain("SELECT 'EXPLAIN'"));
+        assert!(!is_explain("EXPLAINED"));
+        let GgsError::Detailed(detail) = explain_one_statement_error() else {
+            panic!("a detailed error");
+        };
+        assert_eq!(detail.message_key, "Error_PgExplainOneStatement");
+    }
 
     #[test]
     fn positions_go_back_to_the_text_the_user_wrote() {

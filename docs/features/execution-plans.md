@@ -22,7 +22,11 @@ Show the plan the engine would use, or run the statement and show what really ha
   anyway" explains it again) and, on a read-only connection, the refusal of anything not known to
   only read (`GGS-RO-0001`), on every engine. Cancel
   Execution (Shift+F5) stops an explain, and the **Statement timeout** of Preferences bounds it as
-  it bounds a query.
+  it bounds a query. A plan-mode switch (SQL Server's `SHOWPLAN_XML` and `STATISTICS XML`) is
+  always turned off afterwards, even after a failure or Stop, within a bounded time. A plain
+  Explain never runs anything: on PostgreSQL a text the server reads as several statements (for
+  example under `standard_conforming_strings = off`) is refused with "Only one statement can be
+  explained: the server reads this text as several statements." (`GGS-PG-0002`) rather than run.
 
 ## Plan views
 

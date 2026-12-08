@@ -3490,6 +3490,8 @@ mod tests {
         let providers = gogosql_providers::all();
         let dialect = providers[0].dialect();
         let mut key = ForeignKeyDefinition {
+            deferral: Default::default(),
+            match_kind: Default::default(),
             name: "fk".into(),
             original_name: None,
             columns: vec!["customer".into()],

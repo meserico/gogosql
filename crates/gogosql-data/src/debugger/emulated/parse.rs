@@ -75,6 +75,10 @@ pub fn tokenize(src: &str, flavor: Flavor) -> Vec<Tok> {
                     line += 1;
                 }
                 if flavor == Flavor::MySql && b[i] == b'\\' {
+                    // An escaped line break still starts a new line.
+                    if b.get(i + 1) == Some(&b'\n') {
+                        line += 1;
+                    }
                     i += 2;
                     continue;
                 }

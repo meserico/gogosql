@@ -192,16 +192,24 @@ impl JobEditor {
                 Err("Jobs_ScheduleRequired")
             }
             None => self.flavour.create(dialect.as_ref(), &spec),
-            Some(job) => self.flavour.alter(dialect.as_ref(), &job.name, &spec),
+            Some(job) => self.flavour.alter(dialect.as_ref(), job, &spec),
         }
     }
 }
 
 /// The preview-and-run dialog for a job's statements; read-only connections refuse them there.
-fn apply(session: &Arc<Session>, title: String, statements: Vec<String>, drop: bool) -> AppCommand {
+/// `atomic` runs them in one transaction (the editor's changes, where the scheduler allows it).
+fn apply(
+    session: &Arc<Session>,
+    title: String,
+    statements: Vec<String>,
+    drop: bool,
+    atomic: bool,
+) -> AppCommand {
     let shown = statements.join(";\n\n");
-    let mut dialog =
-        ApplySql::new(session.clone(), title, shown.clone()).statements(shown, statements);
+    let mut dialog = ApplySql::new(session.clone(), title, shown.clone())
+        .statements(shown, statements)
+        .atomic(atomic);
     if drop {
         dialog = dialog.destructive();
     }
@@ -252,11 +260,12 @@ pub fn job_menu(
         out.push(apply(
             session,
             t(key).to_string(),
-            vec![flavour.set_enabled(d.as_ref(), &job.name, on)],
+            vec![flavour.set_enabled(d.as_ref(), &job, on)],
+            false,
             false,
         ));
     }
-    let run = flavour.run_now(&job);
+    let run = flavour.run_now(d.as_ref(), &job);
     if entry(
         ui,
         icons::PLAY,
@@ -269,14 +278,16 @@ pub fn job_menu(
             tf("Jobs_RunTitle", &[&job.name]),
             vec![sql],
             false,
+            false,
         ));
     }
     if entry(ui, icons::DELETE, "Jobs_Delete", None) {
         out.push(apply(
             session,
             tf("Jobs_DeleteTitle", &[&job.name]),
-            vec![flavour.drop(d.as_ref(), &job.name)],
+            vec![flavour.drop(d.as_ref(), &job)],
             true,
+            false,
         ));
     }
 }
@@ -521,7 +532,13 @@ impl Overlay for JobEditor {
                     } else {
                         t("Jobs_NewTitle")
                     };
-                    state.send(apply(&self.session, title.to_string(), list, false));
+                    state.send(apply(
+                        &self.session,
+                        title.to_string(),
+                        list,
+                        false,
+                        self.flavour.atomic(),
+                    ));
                     result = OverlayResult::Close;
                 }
                 if ui.button(t("Common_Cancel")).clicked() {

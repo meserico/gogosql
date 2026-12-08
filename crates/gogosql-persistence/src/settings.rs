@@ -25,6 +25,9 @@ pub struct SettingsStore {
     /// could not be read.
     file: JsonFile,
     current: RwLock<UserSettings>,
+    /// Held for a whole [`Self::save`], so the settings made current last are the ones written
+    /// last: two saves at once never leave the file and [`Self::current`] disagreeing.
+    save_gate: Mutex<()>,
     listeners: Arc<Mutex<Listeners>>,
 }
 
@@ -33,6 +36,7 @@ impl SettingsStore {
         Self {
             file: JsonFile::new(paths.user_data_dir().join(FILE_NAME)),
             current: RwLock::new(UserSettings::default()),
+            save_gate: Mutex::new(()),
             listeners: Arc::new(Mutex::new(Listeners::default())),
         }
     }
@@ -73,11 +77,14 @@ impl SettingsStore {
     /// Makes `settings` current and writes them. The new settings are current even when the
     /// write fails; subscribers hear only of a save that landed.
     pub fn save(&self, settings: UserSettings) -> GgsResult<()> {
-        *self.current.write() = settings.clone();
-        let value = serde_json::to_value(&settings)
-            .map_err(|e| crate::errors::file_failed(self.file.path(), e))?;
-        self.file
-            .write(&to_pretty_bytes(&to_pascal_case(value, &[])))?;
+        {
+            let _gate = self.save_gate.lock();
+            *self.current.write() = settings.clone();
+            let value = serde_json::to_value(&settings)
+                .map_err(|e| crate::errors::file_failed(self.file.path(), e))?;
+            self.file
+                .write(&to_pretty_bytes(&to_pascal_case(value, &[])))?;
+        }
         self.raise(&settings);
         Ok(())
     }

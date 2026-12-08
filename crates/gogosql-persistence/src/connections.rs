@@ -103,8 +103,14 @@ impl ConnectionStore {
         {
             let _gate = self.gate.lock();
             let mut stored = self.read_file()?;
+            // A provider that is not installed names no secrets: the names the entry had are
+            // kept, so forgetting the connection later still clears its keychain entries.
+            let names = match stored.iter().find(|entry| entry.id == descriptor.id) {
+                Some(old) if secret_names.is_empty() => old.secret_parameters.clone(),
+                _ => secret_names,
+            };
             stored.retain(|entry| entry.id != descriptor.id);
-            stored.push(StoredConnection::from_descriptor(descriptor, &secret_names));
+            stored.push(StoredConnection::from_descriptor(descriptor, &names));
             self.write_file(&stored)?;
         }
 
@@ -329,6 +335,32 @@ mod tests {
 
     fn file(f: &Fixture) -> PathBuf {
         f.paths.user_data_dir().join(FILE_NAME)
+    }
+
+    /// Audit cycle 10: renaming a connection whose provider is not installed keeps the names of
+    /// its secrets, so forgetting it later still clears the keychain.
+    #[test]
+    fn an_uninstalled_provider_keeps_its_secret_names() {
+        let f = fixture();
+        let s = store(&f, f.secrets.clone());
+        let mut d = descriptor();
+        s.save(&d).unwrap();
+        let key = secret_key(d.id, "Password");
+        assert!(f.secrets.get(&key).unwrap().is_some());
+        let uninstalled = ConnectionStore::new(
+            &f.paths,
+            Arc::new(|_: &ProviderId| Vec::new()),
+            f.secrets.clone(),
+            f.settings.clone(),
+        );
+        d.parameters.remove("Password");
+        d.display_name = "renamed".into();
+        uninstalled.save(&d).unwrap();
+        uninstalled.delete(d.id).unwrap();
+        assert!(
+            f.secrets.get(&key).unwrap().is_none(),
+            "the password went with it"
+        );
     }
 
     #[test]

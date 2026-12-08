@@ -248,8 +248,16 @@ impl<'a> In<'a> {
         let n = usize::try_from(self.i32()?).map_err(|_| short())?;
         Ok(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
+    /// A list's length. It comes from the wire, and collecting a list sizes its vector from
+    /// it up front: every element takes at least one byte, so a count larger than what is left
+    /// of the packet is refused before a garbage value can ask for gigabytes (an allocation
+    /// failure aborts the app).
     pub fn count(&mut self) -> GgsResult<usize> {
-        usize::try_from(self.i32()?).map_err(|_| short())
+        let n = usize::try_from(self.i32()?).map_err(|_| short())?;
+        if n > self.bytes.len() - self.at {
+            return Err(short());
+        }
+        Ok(n)
     }
     pub fn location(&mut self) -> GgsResult<Location> {
         Ok(Location {
@@ -410,8 +418,8 @@ impl<S: Read + Write> Client<S> {
         // The sizes come from the peer: an id is at most 8 bytes (`Id` is a `u64`), so anything
         // else would overflow the id readers and writers.
         let mut n = || {
-            r.count().and_then(|size| match size {
-                1..=8 => Ok(size),
+            r.i32().and_then(|size| match size {
+                1..=8 => Ok(size as usize),
                 _ => Err(debugger_protocol(format!("unsupported id size {size}"))),
             })
         };
@@ -432,7 +440,7 @@ impl<S: Read + Write> Client<S> {
     /// Sends a command and answers its reply body.
     pub fn command(&mut self, set: u8, command: u8, body: &[u8]) -> GgsResult<Vec<u8>> {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.wrapping_add(1);
         self.stream
             .write_all(&command_packet(id, set, command, body))
             .map_err(debugger_protocol)?;
@@ -759,6 +767,15 @@ mod tests {
         // policy, then a count of i32::MAX and nothing else.
         let body = [0u8, 0x7F, 0xFF, 0xFF, 0xFF];
         assert!(parse_events(&body, SIZES).is_err());
+    }
+
+    #[test]
+    fn a_list_count_past_the_packet_is_an_error_not_an_allocation() {
+        // A method table claiming 2^31 entries in a reply of four bytes.
+        let reply = [0x7F, 0xFF, 0xFF, 0xFF];
+        assert!(In::new(&reply, SIZES).count().is_err());
+        let fits = [0, 0, 0, 1, 9];
+        assert_eq!(In::new(&fits, SIZES).count().unwrap(), 1);
     }
 
     #[test]

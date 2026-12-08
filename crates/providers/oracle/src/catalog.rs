@@ -7,9 +7,9 @@
 use crate::util::{int, text};
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, ConnectionDescriptor, DetailProperty, DetailTable,
-    ForeignKeyAction, ForeignKeyDefinition, GgsResult, IndexColumn, IndexDefinition, MetadataNode,
-    MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, RoutineParameterDirection,
-    TableDefinition, Value,
+    ForeignKeyAction, ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch, GgsResult,
+    IndexColumn, IndexDefinition, MetadataNode, MetadataNodeKind, ObjectDetail, RoutineDefinition,
+    RoutineParameter, RoutineParameterDirection, TableDefinition, Value,
 };
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
@@ -229,7 +229,8 @@ impl OracleCatalog {
         name: &str,
     ) -> GgsResult<Vec<ForeignKeyDefinition>> {
         let (_, rows) = conn.query(
-            "SELECT c.constraint_name, cc.column_name, rc.owner, rc.table_name, rcc.column_name, c.delete_rule \
+            "SELECT c.constraint_name, cc.column_name, rc.owner, rc.table_name, rcc.column_name, c.delete_rule, \
+                    c.deferrable, c.deferred \
              FROM all_constraints c \
              JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name \
              JOIN all_constraints rc ON rc.owner = c.r_owner AND rc.constraint_name = c.r_constraint_name \
@@ -248,6 +249,11 @@ impl OracleCatalog {
                     key.referenced_columns.push(col(r, 4));
                 }
                 None => keys.push(ForeignKeyDefinition {
+                    deferral: ForeignKeyDeferral::from_flags(
+                        col(r, 6).eq_ignore_ascii_case("DEFERRABLE"),
+                        col(r, 7).eq_ignore_ascii_case("DEFERRED"),
+                    ),
+                    match_kind: ForeignKeyMatch::Simple,
                     original_name: Some(key_name.clone()),
                     name: key_name,
                     columns: vec![col(r, 1)],
@@ -270,9 +276,10 @@ impl OracleCatalog {
         owner: &str,
         name: &str,
     ) -> GgsResult<Vec<IndexDefinition>> {
-        // The backing constraint belongs to the table's owner, the index possibly to another, so
-        // they are matched through the constraint's index_owner. A descending key makes the index
-        // FUNCTION-BASED NORMAL; it is kept when every expression is a bare column.
+        // An index may belong to another user than the table's (a DBA's index on the table): it
+        // keeps its owner, so the designer drops and recreates it in that schema. The backing
+        // constraint belongs to the table's owner and is matched through its index_owner. A descending key makes the index FUNCTION-BASED NORMAL; it is
+        // kept when every expression is a bare column.
         let (_, rows) = conn.query(
             "SELECT i.index_name, i.uniqueness, c.column_name, c.descend, i.index_type, c.column_position, i.owner \
              FROM all_indexes i \
@@ -346,6 +353,7 @@ impl OracleCatalog {
             match indexes.iter_mut().find(|i| i.name == index_name) {
                 Some(index) => index.columns.push(column),
                 None => indexes.push(IndexDefinition {
+                    owner: Some(col(r, 6)).filter(|o| o.as_str() != owner),
                     original_name: Some(index_name.clone()),
                     name: index_name,
                     is_unique: col(r, 1).eq_ignore_ascii_case("UNIQUE"),
@@ -790,6 +798,7 @@ impl CatalogReader for OracleCatalog {
         }
         let columns = rows.iter().map(|r| read_design_column(r)).collect();
         Ok(Some(TableDefinition {
+            storage: Default::default(),
             triggers: Vec::new(),
             dependents: Default::default(),
             name: node.name.clone(),

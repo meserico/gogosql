@@ -620,9 +620,14 @@ impl DebugController {
             target_cancel: target_cancel.clone(),
             proxy_cancel: proxy_cancel.clone(),
         };
-        let _ = std::thread::Builder::new()
+        let failed = worker.clone();
+        let spawned = std::thread::Builder::new()
             .name("routine-debugger".into())
             .spawn(move || worker.run(debugger, open, call, rx));
+        if let Err(error) = spawned {
+            // Without its thread the session would stay "starting" forever.
+            failed.fail(crate::errors::debugger_no_thread(error));
+        }
         Self {
             shared,
             commands: tx,
@@ -671,7 +676,6 @@ impl Drop for DebugController {
     }
 }
 
-/// What a session debugs.
 /// What a debugging session runs.
 #[derive(Debug, Clone, Default)]
 pub struct DebugCall {
@@ -798,7 +802,7 @@ impl Worker {
             let worker = self.clone();
             let done = target_done.clone();
             let (prelude, epilogue) = (protocol.target_prelude(), protocol.target_epilogue());
-            let _ = std::thread::Builder::new()
+            let spawned = std::thread::Builder::new()
                 .name("routine-debug-target".into())
                 .spawn(move || {
                     let options = CommandOptions {
@@ -837,6 +841,14 @@ impl Worker {
                         cancel();
                     }
                 });
+            if let Err(error) = spawned {
+                // The proxy would wait for an attach that never comes.
+                self.fail(crate::errors::debugger_no_thread(error));
+                if let Some(cancel) = self.proxy_cancel.lock().as_ref() {
+                    cancel();
+                }
+                return;
+            }
         }
 
         let first = protocol.wait_for_target();

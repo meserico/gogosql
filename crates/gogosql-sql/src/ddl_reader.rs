@@ -167,7 +167,15 @@ fn references(tokens: &[Tok], columns: Vec<String>, name: String) -> Option<Fore
         referenced_columns,
         on_delete: ForeignKeyAction::NoAction,
         on_update: ForeignKeyAction::NoAction,
+        ..Default::default()
     };
+    // MATCH and deferral, read by the one rule statement-only engines use.
+    let mut stored = Vec::new();
+    push_stored_key(&mut stored, tokens, Vec::new());
+    if let Some(key) = stored.pop() {
+        fk.deferral = key.deferral;
+        fk.match_kind = key.match_kind;
+    }
     while i + 1 < tokens.len() {
         if tokens[i].is("ON") && tokens[i + 1].is("DELETE") {
             let (a, used) = action(tokens, i + 2);
@@ -304,6 +312,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             i = item.len();
         } else if t.is("UNIQUE") {
             table.indexes.push(IndexDefinition {
+                owner: Default::default(),
                 name: format!("uq_{}_{}", table.name, name),
                 original_name: None,
                 is_unique: true,
@@ -411,6 +420,7 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
                     )
                 });
                 table.indexes.push(IndexDefinition {
+                    owner: Default::default(),
                     name,
                     original_name: None,
                     is_unique: unique,
@@ -468,6 +478,7 @@ fn read_create_index(tokens: &[Tok], tables: &mut [TableDefinition]) -> bool {
         return false;
     };
     target.indexes.push(IndexDefinition {
+        owner: Default::default(),
         name,
         original_name: None,
         is_unique: unique,
@@ -624,9 +635,237 @@ pub fn read_table_constraints(create_sql: &str) -> Vec<TableConstraintDefinition
     out
 }
 
+/// A column clause the catalogue of a statement-only engine (SQLite) does not report.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredColumn {
+    pub name: String,
+    /// `COLLATE name`, the name as written.
+    pub collation: Option<String>,
+    /// The generation expression and whether the value is stored (`STORED`) rather than
+    /// computed on read (`VIRTUAL`, the default).
+    pub generated: Option<(String, bool)>,
+}
+
+/// The deferral and MATCH a CREATE TABLE gives the key with these columns and referenced table.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredForeignKey {
+    pub columns: Vec<String>,
+    pub referenced_table: String,
+    pub deferral: gogosql_abstractions::ForeignKeyDeferral,
+    pub match_kind: gogosql_abstractions::ForeignKeyMatch,
+}
+
+/// What a CREATE TABLE says beyond what the catalogue of a statement-only engine reports: each
+/// column's collation and generation, the table's storage and the foreign keys' deferral.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredTable {
+    pub columns: Vec<StoredColumn>,
+    pub storage: gogosql_abstractions::TableStorage,
+    pub foreign_keys: Vec<StoredForeignKey>,
+}
+
+impl StoredTable {
+    /// The clauses of the column with this name, if the statement declares it.
+    pub fn column(&self, name: &str) -> Option<&StoredColumn> {
+        self.columns
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(name))
+    }
+
+    /// What the statement says of the key with these columns and referenced table.
+    pub fn foreign_key(&self, key: &ForeignKeyDefinition) -> Option<&StoredForeignKey> {
+        self.foreign_keys.iter().find(|k| {
+            k.referenced_table
+                .eq_ignore_ascii_case(&key.referenced_table)
+                && k.columns.len() == key.columns.len()
+                && k.columns
+                    .iter()
+                    .zip(&key.columns)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+    }
+}
+
+/// Reads [`StoredTable`] from a CREATE TABLE written with the lexical rules `options`; an
+/// empty one when the text is not a CREATE TABLE with a column list.
+pub fn read_stored_table(create_sql: &str, options: Option<&SplitterOptions>) -> StoredTable {
+    let tokens: Vec<Tok> = tokenize(create_sql, options)
+        .into_iter()
+        .filter(|t| t.is_significant())
+        .map(|t| Tok {
+            text: t.text.to_string(),
+            kind: t.kind,
+            literal: None,
+        })
+        .collect();
+    let mut out = StoredTable::default();
+    let Some(table_at) = tokens.iter().position(|t| t.is("TABLE")) else {
+        return out;
+    };
+    let mut i = table_at + 1;
+    if tokens.get(i).is_some_and(|t| t.is("IF")) {
+        i += 3;
+    }
+    let Some((_, _, used)) = tokens.get(i..).and_then(read_name) else {
+        return out;
+    };
+    i += used;
+    if !tokens.get(i).is_some_and(|t| t.punct("(")) {
+        return out;
+    }
+    let Some(close) = matching(&tokens, i) else {
+        return out;
+    };
+    for (at, t) in tokens[close + 1..].iter().enumerate() {
+        if t.is("STRICT") {
+            out.storage.strict = true;
+        } else if t.is("WITHOUT") && tokens.get(close + 2 + at).is_some_and(|n| n.is("ROWID")) {
+            out.storage.without_rowid = true;
+        }
+    }
+    for item in split_top(&tokens[i + 1..close], |t| t.punct(",")) {
+        let mut body: &[Tok] = &item;
+        if body.first().is_some_and(|t| t.is("CONSTRAINT")) {
+            body = &body[2.min(body.len())..];
+        }
+        let Some(first) = body.first() else { continue };
+        if first.is("FOREIGN") && body.get(1).is_some_and(|t| t.is("KEY")) {
+            if let Some((columns, used)) = body.get(2..).and_then(name_list) {
+                let columns = columns.into_iter().map(|c| c.name).collect();
+                push_stored_key(&mut out.foreign_keys, &body[2 + used..], columns);
+            }
+            continue;
+        }
+        if ["PRIMARY", "UNIQUE", "CHECK"].iter().any(|w| first.is(w)) {
+            continue;
+        }
+        let name = unquote(&first.text).into_owned();
+        let mut column = StoredColumn {
+            name: name.clone(),
+            ..Default::default()
+        };
+        let mut j = 1;
+        while j < body.len() {
+            let t = &body[j];
+            if t.is("COLLATE") {
+                column.collation = body.get(j + 1).map(|n| n.text.clone());
+                j += 2;
+            } else if t.is("AS") && body.get(j + 1).is_some_and(|t| t.punct("(")) {
+                // `GENERATED ALWAYS AS (expr)` or the short `AS (expr)`.
+                let Some(end) = matching(body, j + 1) else {
+                    break;
+                };
+                let stored = body.get(end + 1).is_some_and(|t| t.is("STORED"));
+                column.generated = Some((text_of(&body[j + 2..end]), stored));
+                j = end + 1;
+            } else if t.is("REFERENCES") {
+                push_stored_key(&mut out.foreign_keys, &body[j..], vec![name.clone()]);
+                j += 1;
+            } else if t.punct("(") {
+                j = matching(body, j).map_or(body.len(), |end| end + 1);
+            } else {
+                j += 1;
+            }
+        }
+        out.columns.push(column);
+    }
+    out
+}
+
+/// The `MATCH` and deferral of the key whose `REFERENCES` opens `tokens`.
+fn push_stored_key(keys: &mut Vec<StoredForeignKey>, tokens: &[Tok], columns: Vec<String>) {
+    use gogosql_abstractions::{ForeignKeyDeferral, ForeignKeyMatch};
+    if !tokens.first().is_some_and(|t| t.is("REFERENCES")) {
+        return;
+    }
+    let Some((_, referenced_table, _)) = read_name(&tokens[1..]) else {
+        return;
+    };
+    let mut key = StoredForeignKey {
+        columns,
+        referenced_table,
+        ..Default::default()
+    };
+    let mut j = 1;
+    while j < tokens.len() {
+        let t = &tokens[j];
+        if t.is("MATCH") {
+            if let Some(kind) = tokens.get(j + 1) {
+                key.match_kind = ForeignKeyMatch::parse(&kind.text);
+            }
+            j += 2;
+        } else if t.is("NOT") && tokens.get(j + 1).is_some_and(|n| n.is("DEFERRABLE")) {
+            key.deferral = ForeignKeyDeferral::NotDeferrable;
+            j += 2;
+        } else if t.is("DEFERRABLE") {
+            // Deferrable with no INITIALLY starts immediate.
+            let deferred = tokens.get(j + 1).is_some_and(|w| w.is("INITIALLY"))
+                && tokens.get(j + 2).is_some_and(|w| w.is("DEFERRED"));
+            key.deferral = ForeignKeyDeferral::from_flags(true, deferred);
+            j += 1;
+        } else if t.punct("(") {
+            j = matching(tokens, j).map_or(tokens.len(), |end| end + 1);
+        } else {
+            j += 1;
+        }
+    }
+    keys.push(key);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What SQLite keeps only in the statement: collations, generated columns, the table
+    /// options and the foreign keys' deferral and MATCH.
+    #[test]
+    fn the_stored_clauses_of_a_create_table_are_read() {
+        let stored = read_stored_table(
+            "CREATE TABLE \"t\" (id INTEGER PRIMARY KEY, email TEXT COLLATE NOCASE UNIQUE, \
+             b INT, g INT GENERATED ALWAYS AS (b * 2) STORED, v INT AS (b + 1), \
+             p INT REFERENCES parent (id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED NOT NULL, \
+             q INT, r INT, \
+             CONSTRAINT fk FOREIGN KEY (q, r) REFERENCES other (a, b) MATCH FULL NOT DEFERRABLE) \
+             WITHOUT ROWID, STRICT;",
+            None,
+        );
+        assert!(stored.storage.without_rowid && stored.storage.strict);
+        assert_eq!(
+            stored.column("email").unwrap().collation.as_deref(),
+            Some("NOCASE")
+        );
+        assert_eq!(
+            stored.column("g").unwrap().generated,
+            Some(("b * 2".to_string(), true))
+        );
+        assert_eq!(
+            stored.column("v").unwrap().generated,
+            Some(("b + 1".to_string(), false))
+        );
+        assert_eq!(stored.column("b").unwrap().generated, None);
+        use gogosql_abstractions::{ForeignKeyDeferral, ForeignKeyMatch};
+        let keys: Vec<(&str, ForeignKeyDeferral, ForeignKeyMatch)> = stored
+            .foreign_keys
+            .iter()
+            .map(|k| (k.referenced_table.as_str(), k.deferral, k.match_kind))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![
+                (
+                    "parent",
+                    ForeignKeyDeferral::InitiallyDeferred,
+                    ForeignKeyMatch::Simple
+                ),
+                (
+                    "other",
+                    ForeignKeyDeferral::NotDeferrable,
+                    ForeignKeyMatch::Full
+                ),
+            ]
+        );
+        assert_eq!(stored.foreign_keys[1].columns, vec!["q", "r"]);
+    }
 
     /// Every prefix of a script, and random sequences of its words, read without panicking:
     /// the schema compare loads half-written files.

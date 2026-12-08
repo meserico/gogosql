@@ -12,6 +12,7 @@ use crate::source;
 use gogosql_abstractions::{
     CancellationToken, ErrorDetail, GgsError, GgsResult, Interval, ServerInfo, Value, ValueKind,
 };
+use gogosql_data::cancel::{CancelWatch, timeout_error};
 use gogosql_data::{
     CancelHandle, CommandOptions, DriverColumn, DriverConnection, DriverResult, Parameter,
 };
@@ -63,14 +64,30 @@ impl OracleConnection {
             return Err(broken_connection());
         }
         let connection = self.connection.clone();
+        let mut executed = false;
         let outcome = bounded(&connection, options.timeout_seconds, cancel, || {
-            run_statement(&connection, sql, params, options)
+            run_statement(&connection, sql, params, options, &mut executed)
         });
-        let (results, was_query) = outcome.map_err(|error| self.failure(error, cancel))?;
+        let (results, was_query) = match outcome {
+            Ok(done) => done,
+            Err(failure) => {
+                // The statement ran but reading what it handed back (a PL/SQL block's implicit
+                // results) failed: outside a transaction its work is rolled back, so the error
+                // leaves nothing pending for the next statement to commit unseen.
+                let autocommit = !self.in_transaction && !options.in_transaction;
+                if executed && autocommit && failure.error.dpi_code() != Some(CALL_TIMEOUT_DPI_CODE)
+                {
+                    let _ = connection.rollback();
+                }
+                return Err(self.failure(failure, cancel));
+            }
+        };
         // Autocommit: a statement run outside a transaction is final. A SELECT ... FOR UPDATE
         // takes row locks that nothing would ever release, so it is ended the same way (its
-        // rows are already read).
-        if !self.in_transaction && (!was_query || locks_rows(sql)) {
+        // rows are already read). A caller that says a transaction is open
+        // (`CommandOptions::in_transaction`: a `SET TRANSACTION` it ends itself, the user's
+        // pending work) is never committed behind its back.
+        if !self.in_transaction && !options.in_transaction && (!was_query || locks_rows(sql)) {
             connection.commit().map_err(translate)?;
         }
         Ok(results)
@@ -105,13 +122,23 @@ impl OracleConnection {
     }
 
     /// The one translation of an error from a bounded call: a call timeout (DPI-1067) leaves the
-    /// connection unusable, so it is marked broken; a break is a cancellation.
-    fn failure(&mut self, error: oracle::Error, cancel: &CancellationToken) -> GgsError {
+    /// connection unusable, so it is marked broken; a break by the command's deadline is the
+    /// shared timeout error; any other break is a cancellation.
+    fn failure(&mut self, failure: Failure, cancel: &CancellationToken) -> GgsError {
+        let Failure {
+            error,
+            timed_out,
+            timeout_seconds,
+        } = failure;
         if error.dpi_code() == Some(CALL_TIMEOUT_DPI_CODE) {
             self.broken = true;
             self.in_transaction = false;
             call_timeout(&error.to_string())
-        } else if cancel.is_cancelled() || error.oci_code() == Some(1013) {
+        } else if cancel.is_cancelled() {
+            GgsError::Cancelled
+        } else if timed_out {
+            timeout_error(timeout_seconds)
+        } else if error.oci_code() == Some(1013) {
             GgsError::Cancelled
         } else {
             translate(error)
@@ -119,29 +146,49 @@ impl OracleConnection {
     }
 }
 
-/// Runs one server call inside the command's limits: **Decorator** (GoF) over the call, which
-/// registers `break_execution` on the token and sets the call timeout for its whole length, then
-/// withdraws both. Every path (a plain command, opening a cursor, reading from it) goes through
-/// here, so the timeout and Stop cover execution as well as fetching. The call timeout needs an
-/// 18c client; with an older one the command simply has none.
+/// A bounded call that failed, with whether the command's deadline broke it.
+struct Failure {
+    error: oracle::Error,
+    timed_out: bool,
+    timeout_seconds: u32,
+}
+
+/// How much longer than the command's own deadline ODPI-C's call timeout waits: the deadline
+/// breaks the call cleanly (ORA-01013) and keeps the connection; the call timeout is only the
+/// hard bound for a round trip the break could not reach, and costs the connection.
+const CALL_TIMEOUT_GRACE_SECONDS: u64 = 15;
+
+/// Runs one server call inside the command's limits: **Decorator** (GoF) over the call. A
+/// [`CancelWatch`] sends `break_execution` on Stop and once the deadline for the *whole* call
+/// has passed, however many round trips it makes (every 500-row fetch of a large read is one);
+/// ODPI-C's call timeout, which bounds a single round trip, stays armed a little longer as the
+/// hard bound for a round trip that never answers the break. Every path (a plain command,
+/// opening a cursor, reading from it) goes through here, so the timeout and Stop cover
+/// execution as well as fetching. The call timeout needs an 18c client; with an older one the
+/// deadline alone bounds the command.
 fn bounded<T>(
     connection: &Arc<Connection>,
     timeout_seconds: u32,
     cancel: &CancellationToken,
     call: impl FnOnce() -> oracle::Result<T>,
-) -> oracle::Result<T> {
-    let registration = {
+) -> Result<T, Failure> {
+    let watch = {
         let connection = connection.clone();
-        cancel.on_cancel(move || {
+        CancelWatch::start(cancel, timeout_seconds, move || {
             let _ = connection.break_execution();
         })
     };
-    let timeout = (timeout_seconds > 0).then(|| Duration::from_secs(u64::from(timeout_seconds)));
-    let _ = connection.set_call_timeout(timeout);
+    let hard_bound = (timeout_seconds > 0)
+        .then(|| Duration::from_secs(u64::from(timeout_seconds) + CALL_TIMEOUT_GRACE_SECONDS));
+    let _ = connection.set_call_timeout(hard_bound);
     let outcome = call();
-    cancel.unregister(registration);
+    let timed_out = watch.finish(cancel);
     let _ = connection.set_call_timeout(None);
-    outcome
+    outcome.map_err(|error| Failure {
+        error,
+        timed_out,
+        timeout_seconds,
+    })
 }
 
 /// Whether a query takes row locks (`SELECT ... FOR UPDATE`).
@@ -232,6 +279,7 @@ fn run_statement(
     sql: &str,
     params: &[Parameter],
     options: &CommandOptions,
+    executed: &mut bool,
 ) -> oracle::Result<(Vec<DriverResult>, bool)> {
     let max_rows = options.max_rows;
     let mut statement = connection
@@ -268,6 +316,7 @@ fn run_statement(
     }
 
     statement.execute_named(&named)?;
+    *executed = true;
     let mut results = Vec::new();
     if statement.is_dml() {
         results.push(DriverResult::Affected(
@@ -275,8 +324,9 @@ fn run_statement(
         ));
     }
     // A PL/SQL block may hand back cursors through DBMS_SQL.RETURN_RESULT (12c and later), which
-    // is Oracle's way of returning several result sets.
-    if statement.is_plsql() {
+    // is Oracle's way of returning several result sets. Reading them needs a 12.1 client (an
+    // older one fails with DPI-1050), so with one the block simply returns none.
+    if statement.is_plsql() && client_reads_implicit_results() {
         while let Some(mut cursor) = statement.implicit_result()? {
             let rows = cursor.query()?;
             let columns: Vec<DriverColumn> = rows
@@ -295,6 +345,13 @@ fn run_statement(
         }
     }
     Ok((results, false))
+}
+
+/// Whether the loaded Oracle Client can read implicit results (12.1 and later).
+fn client_reads_implicit_results() -> bool {
+    static READS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *READS
+        .get_or_init(|| oracle::Version::client().is_ok_and(|v| (v.major(), v.minor()) >= (12, 1)))
 }
 
 /// A query executed with its result set open and its columns described.
@@ -734,7 +791,7 @@ impl DriverConnection for OracleConnection {
             return Err(error);
         }
         // As in `execute`: a locking read outside a transaction would hold its locks forever.
-        if !self.in_transaction && locks_rows(sql) {
+        if !self.in_transaction && !options.in_transaction && locks_rows(sql) {
             connection.commit().map_err(translate)?;
         }
         batcher.finish(&columns)

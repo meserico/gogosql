@@ -55,7 +55,10 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **Notes:** views that need server setup (pg_stat_statements, pgAgent, `pg_read_server_files`,
   the Oracle alert log, `SELECT_CATALOG_ROLE`…) check it first. What is missing is listed with
   a Fix… button that runs the statements needed, or the exact commands to copy for a DBA when a
-  restart is required; Open anyway skips the check.
+  restart is required; Open anyway skips the check. The PostgreSQL server log shows the last
+  1000 lines of the last MiB of the current log file, newest first, so a large log is never read
+  whole; it needs the log written to a file the login can find (`pg_current_logfile()`), and says
+  so when it is not.
 
 ## Server variables
 
@@ -198,13 +201,17 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
   job removes its schedule), Description, and the SQL to
   run; the statements are previewed as they are typed and Review and apply… shows them again,
   with the acknowledgement a Production connection needs. The job context menu also has
-  Enable/Disable, Run now and Delete job (each previewed first).
+  Enable/Disable, Run now and Delete job (each previewed first). A change is all or nothing:
+  SQL Server Agent's statements run in one transaction rolled back when one fails (a step
+  database that does not exist leaves no half-made job), and pgAgent and pg_cron changes run in
+  one transaction too. Changing or removing an Agent job's schedule replaces every schedule
+  attached to the job, whoever made it.
 - **Engines:**
 
 | Engine | Scheduler | Notes |
 |---|---|---|
 | SQL Server | SQL Server Agent (`msdb` jobs) | one T-SQL step; the editor shows its **Step database** (the current database for a new job, the step's own database when changing one) and runs the step there; intervals only |
-| PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only, and no name, description or body may contain `$gogosql_job$`; pg_cron: no description, needs a schedule, a rename schedules the job again, Run now runs its command in this session; a job scheduled without a name is listed under its id and is enabled, changed and dropped by it |
+| PostgreSQL | pgAgent, pg_cron (when installed) | pgAgent: intervals only, and no name, description or body may contain `$gogosql_job$`; jobs are addressed by their id, so two jobs sharing a name stay apart; pg_cron: no description, needs a schedule, a rename schedules the job under the new name before dropping the old one (a refused schedule leaves the old job), Run now runs its command in this session; a job scheduled without a name is listed under its id and is enabled, changed and dropped by it |
 | MySQL, MariaDB | events | needs a schedule (No schedule is refused); Run now runs a single-statement body in this session (a `BEGIN … END` body only runs inside the event) |
 | Oracle | `DBMS_SCHEDULER` | a statement is wrapped in a PL/SQL block; a job without a schedule (new, or after No schedule) is kept disabled and runs with Run now; a rename copies the job under the new name, changes the copy and drops the old job last, so a failure leaves the old job as it was |
 | SQLite, DuckDB | — | no Jobs folder |

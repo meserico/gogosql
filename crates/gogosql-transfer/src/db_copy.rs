@@ -362,6 +362,7 @@ pub fn target_definition(map: &TableMap) -> TableDefinition {
         })
         .collect();
     TableDefinition {
+        storage: Default::default(),
         triggers: Vec::new(),
         dependents: Default::default(),
         name: map.target_name.clone(),

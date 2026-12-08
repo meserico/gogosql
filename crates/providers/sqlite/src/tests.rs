@@ -972,6 +972,8 @@ mod ddl_tests {
         modified
             .foreign_keys
             .push(gogosql_abstractions::ForeignKeyDefinition {
+                deferral: Default::default(),
+                match_kind: Default::default(),
                 name: "fk_person_boss".into(),
                 original_name: None,
                 columns: vec!["id".into()],
@@ -1944,4 +1946,153 @@ fn a_view_saved_with_an_error_keeps_the_old_view() {
             ["2"]
         );
     }
+}
+
+/// A rebuild on a real file keeps generated columns (stored and virtual), collations, WITHOUT
+/// ROWID and STRICT, the keys' deferral, and the indexes, views and triggers that use them.
+#[test]
+fn a_rebuild_keeps_generated_columns_collations_options_and_deferral() {
+    use gogosql_abstractions::TableConstraintDefinition;
+    use gogosql_data::DriverConnection;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rebuild.db");
+    let mut conn = crate::driver::SqliteConnection::open(
+        path.to_str().unwrap(),
+        crate::driver::OpenMode::ReadWriteCreate,
+    )
+    .unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE t (id INTEGER PRIMARY KEY, email TEXT COLLATE NOCASE UNIQUE, b INT,
+             g INT GENERATED ALWAYS AS (b * 2) STORED, v INT AS (b + 1),
+             p INTEGER REFERENCES parent (id) DEFERRABLE INITIALLY DEFERRED) WITHOUT ROWID, STRICT;
+         CREATE INDEX ix_g ON t (g);
+         CREATE VIEW vt AS SELECT id, g, v FROM t;
+         CREATE TABLE audit (n INT);
+         CREATE TRIGGER t_ins AFTER INSERT ON t BEGIN INSERT INTO audit VALUES (NEW.v); END;
+         INSERT INTO parent VALUES (1);
+         INSERT INTO t (id, email, b, p) VALUES (1, 'a@x.com', 3, 1);",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "t", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    let names: Vec<&str> = original.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["id", "email", "b", "g", "v", "p"]);
+    let g = &original.columns[3];
+    assert_eq!(g.computed_expression.as_deref(), Some("b * 2"));
+    assert!(g.is_computed_stored);
+    assert!(!original.columns[4].is_computed_stored);
+    assert_eq!(
+        original.columns[1].engine_attributes.as_deref(),
+        Some("COLLATE NOCASE")
+    );
+    // Read back unchanged, nothing is generated.
+    let same = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &original);
+    assert!(same.statements.is_empty(), "{:?}", same.statements);
+
+    let mut modified = original.clone();
+    modified
+        .constraints
+        .push(TableConstraintDefinition::check("ck_b", "b > 0"));
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    let sql = conn
+        .query_strings("SELECT sql FROM sqlite_master WHERE name = 't'", &[])
+        .unwrap()
+        .join("");
+    for part in [
+        "COLLATE NOCASE",
+        "GENERATED ALWAYS AS (b * 2) STORED",
+        "GENERATED ALWAYS AS (b + 1)",
+        "DEFERRABLE INITIALLY DEFERRED",
+        "WITHOUT ROWID, STRICT",
+    ] {
+        assert!(sql.contains(part), "{part} lost: {sql}");
+    }
+    assert_eq!(
+        conn.query_strings("SELECT g || ',' || v FROM vt", &[])
+            .unwrap(),
+        ["6,4"]
+    );
+    // NOCASE uniqueness still holds; STRICT still rejects a wrong type.
+    assert!(
+        conn.execute("INSERT INTO t (id, email, b) VALUES (2, 'A@X.COM', 1)", &[])
+            .is_err()
+    );
+    assert!(
+        conn.execute("INSERT INTO t (id, email, b) VALUES (3, 'z', 'text')", &[])
+            .is_err()
+    );
+    // The deferred key is checked only at commit.
+    run(
+        &mut conn,
+        "PRAGMA foreign_keys = ON; BEGIN; INSERT INTO t (id, email, b, p) VALUES (4, 'q', 1, 2);
+         INSERT INTO parent VALUES (2); COMMIT;",
+    );
+    assert_eq!(
+        conn.query_strings(
+            "SELECT name FROM sqlite_master WHERE type IN ('index', 'trigger', 'view') AND sql IS NOT NULL ORDER BY name",
+            &[]
+        )
+        .unwrap(),
+        ["ix_g", "t_ins", "vt"]
+    );
+    // The designer turns STRICT off and makes the key immediate: a rebuild writes just that.
+    let node = find(&mut conn, "t", MetadataNodeKind::Table);
+    let read = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    assert!(read.storage.strict && read.storage.without_rowid);
+    assert_eq!(
+        read.foreign_keys[0].deferral,
+        gogosql_abstractions::ForeignKeyDeferral::InitiallyDeferred
+    );
+    let mut relaxed = read.clone();
+    relaxed.storage.strict = false;
+    relaxed.foreign_keys[0].deferral = gogosql_abstractions::ForeignKeyDeferral::NotDeferrable;
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &read, &relaxed);
+    assert!(script.limitations.is_empty(), "{:?}", script.limitations);
+    for statement in &script.statements {
+        run(&mut conn, statement);
+    }
+    let sql = conn
+        .query_strings("SELECT sql FROM sqlite_master WHERE name = 't'", &[])
+        .unwrap()
+        .join("");
+    assert!(
+        sql.contains("WITHOUT ROWID") && !sql.contains("STRICT"),
+        "{sql}"
+    );
+    assert!(!sql.contains("DEFERRABLE"), "{sql}");
+}
+
+/// Part of a composite key does not identify a row: SQLite reports the key's size, so a result
+/// with one of its two columns is not editable and one with both is.
+#[test]
+fn a_partial_composite_key_is_not_editable() {
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    run(
+        &mut conn,
+        "CREATE TABLE lines (a INT, b INT, v INT, PRIMARY KEY (a, b));
+         INSERT INTO lines VALUES (1, 1, 10), (1, 2, 20);",
+    );
+    let partial = columns_of(&mut conn, "SELECT a, v FROM lines");
+    assert_eq!(partial[0].origin.as_ref().unwrap().key_columns, Some(2));
+    assert!(!gogosql_data::identity::incomplete_keys(&partial).is_empty());
+    let whole = columns_of(&mut conn, "SELECT a, b, v FROM lines");
+    assert!(gogosql_data::identity::incomplete_keys(&whole).is_empty());
 }

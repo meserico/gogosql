@@ -169,8 +169,7 @@ pub fn convert(shape: &ColumnShape, value: MyValue) -> Value {
             .ok()
             .filter(|_| kind_of(shape) == ValueKind::Int)
             .map_or(Value::UInt(u), Value::Int),
-        // Through the shortest text of the f32, so 0.1 reads back as 0.1.
-        MyValue::Float(f) => Value::Float(f.to_string().parse().unwrap_or(f64::from(f))),
+        MyValue::Float(f) => Value::from_f32(f),
         MyValue::Double(d) => Value::Float(d),
         MyValue::Date(y, m, d, h, i, s, us) => {
             let date_only = matches!(shape.ty, MYSQL_TYPE_DATE | MYSQL_TYPE_NEWDATE);

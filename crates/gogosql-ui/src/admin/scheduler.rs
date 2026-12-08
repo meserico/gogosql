@@ -22,9 +22,7 @@ use gogosql_abstractions::{
     GgsError, GgsResult, Notification, NotificationSeverity,
 };
 use gogosql_data::Session;
-use gogosql_persistence::scheduler::{
-    Recurrence, SavedExport, ScheduledTask, TaskAction, TaskRun, saved_exports, scheduled_tasks,
-};
+use gogosql_persistence::scheduler::{Recurrence, SavedExport, ScheduledTask, TaskAction, TaskRun};
 use parking_lot::Mutex;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
@@ -53,7 +51,7 @@ static SCHEDULER: LazyLock<Mutex<Scheduler>> = LazyLock::new(Default::default);
 /// Writes the tasks on the ordered background writer: a snapshot is taken here, the file is
 /// written off the UI thread, after every write queued before it.
 fn save(state: &AppState, tasks: &[ScheduledTask]) {
-    let store = scheduled_tasks(&state.paths);
+    let store = state.stores.scheduled_tasks();
     let tasks = tasks.to_vec();
     state
         .stores
@@ -70,7 +68,7 @@ pub fn tasks(state: &AppState) -> Vec<ScheduledTask> {
 /// The saved exports (read from disk on first use only).
 fn saved_list<'a>(s: &'a mut Scheduler, state: &AppState) -> &'a [SavedExport] {
     s.saved
-        .get_or_insert_with(|| saved_exports(&state.paths).load())
+        .get_or_insert_with(|| state.stores.saved_exports().load())
 }
 
 /// The saved exports, for the task editor.
@@ -87,16 +85,13 @@ pub fn saved_exports_changed() {
 /// on a background task, so a slow profile folder never stalls a frame; a failure is reported
 /// by the task service, success by a notification.
 pub fn add_saved_export(state: &AppState, export: SavedExport) {
-    let paths = state.paths.clone();
+    let store = state.stores.saved_exports();
     let notifications = state.notifications.clone();
     let descriptor = gogosql_abstractions::BackgroundTaskDescriptor::new("Export_SaveAsTask")
         .category(gogosql_abstractions::BackgroundTaskCategory::Export);
     state
         .spawn(descriptor, move |_, _| {
-            let store = saved_exports(&paths);
-            let mut list = store.load();
-            list.push(export);
-            store.save(&list)?;
+            store.update(|list| list.push(export))?;
             saved_exports_changed();
             notifications.notify(crate::state::simple_notification(
                 gogosql_abstractions::NotificationSeverity::Success,
@@ -111,7 +106,7 @@ pub fn add_saved_export(state: &AppState, export: SavedExport) {
 
 /// Replaces the saved exports and writes them.
 fn save_exports(state: &AppState, list: Vec<SavedExport>) {
-    let store = saved_exports(&state.paths);
+    let store = state.stores.saved_exports();
     let written = list.clone();
     state
         .stores
@@ -140,7 +135,7 @@ fn schedule_error(key: &str, code: &str) -> GgsError {
 fn ensure_loaded(s: &mut Scheduler, state: &AppState) {
     if !s.loaded {
         s.loaded = true;
-        s.tasks = scheduled_tasks(&state.paths).load();
+        s.tasks = state.stores.scheduled_tasks().load();
         s.launched_at = Some(Utc::now());
     }
 }

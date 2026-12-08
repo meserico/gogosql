@@ -125,3 +125,13 @@ fn mcp_cycle_nine_executable_comments_are_refused() {
     }
     read_only(&format!("SELECT name FROM {t}")).expect("a plain read");
 }
+
+/// Audit cycle 10: the user's pending work survives an MCP read, and manual-commit mode
+/// applies to MCP writes.
+#[test]
+#[ignore = "needs MariaDB (scripts/integration-tests.py mariadb)"]
+fn mcp_transactions_follow_the_session() {
+    let s = session();
+    let t = table(&s, "mcp_tx");
+    mcp_transaction_scenario(&s, &t, Some("START TRANSACTION"));
+}

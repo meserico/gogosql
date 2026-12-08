@@ -455,7 +455,7 @@ pub fn convert(value: ValueRef<'_>, id: LogicalTypeId) -> Value {
         ValueRef::USmallInt(u) => Value::UInt(u64::from(u)),
         ValueRef::UInt(u) => Value::UInt(u64::from(u)),
         ValueRef::UBigInt(u) => Value::UInt(u),
-        ValueRef::Float(f) => Value::Float(f64::from(f)),
+        ValueRef::Float(f) => Value::from_f32(f),
         ValueRef::Double(f) => Value::Float(f),
         ValueRef::Decimal(d) => Value::Decimal(d.to_string()),
         ValueRef::Timestamp(unit, v) => {
@@ -558,7 +558,7 @@ fn convert_owned(value: &DuckValue) -> Value {
         DuckValue::USmallInt(u) => Value::UInt(u64::from(*u)),
         DuckValue::UInt(u) => Value::UInt(u64::from(*u)),
         DuckValue::UBigInt(u) => Value::UInt(*u),
-        DuckValue::Float(f) => Value::Float(f64::from(*f)),
+        DuckValue::Float(f) => Value::from_f32(*f),
         DuckValue::Double(f) => Value::Float(*f),
         DuckValue::Decimal(d) => Value::Decimal(d.to_string()),
         DuckValue::Timestamp(unit, v) => timestamp_from_micros(unit.to_micros(*v))

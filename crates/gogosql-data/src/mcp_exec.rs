@@ -8,7 +8,7 @@
 //! [`Session`].
 
 use crate::{CommandOptions, DriverConnection, DriverResult, Session};
-use gogosql_abstractions::{CancellationToken, GgsResult, McpPower, McpPowers};
+use gogosql_abstractions::{CancellationToken, GgsResult, McpPower, McpPowers, Value};
 use gogosql_sql::mcp_guard::{McpEngine, Refusal, Requirement};
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -102,7 +102,8 @@ fn rollback_wrapper(engine: McpEngine) -> Option<Wrapper> {
     match engine {
         McpEngine::PostgreSql => Some((&["START TRANSACTION"], &["ROLLBACK"])),
         // The client character set is pinned first: a multi-byte set such as gbk would make the
-        // server read backslashes the guard read otherwise.
+        // server read backslashes the guard read otherwise. The user's set is put back on close
+        // ([`session_settings_restore`]).
         McpEngine::MySql => Some((&["SET NAMES utf8mb4", "START TRANSACTION"], &["ROLLBACK"])),
         McpEngine::Oracle => Some((&["SET TRANSACTION READ WRITE"], &["ROLLBACK"])),
         McpEngine::SqlServer => Some((&["BEGIN TRANSACTION"], &["IF @@TRANCOUNT > 0 ROLLBACK"])),
@@ -123,10 +124,11 @@ fn read_only_wrapper(engine: McpEngine) -> Option<Wrapper> {
         McpEngine::Oracle => Some((&["SET TRANSACTION READ ONLY"], &["ROLLBACK"])),
         // No read-only transactions: whatever a function did is rolled back.
         McpEngine::SqlServer => Some((&["BEGIN TRANSACTION"], &["IF @@TRANCOUNT > 0 ROLLBACK"])),
-        // SQLite refuses every write while `query_only` is on; switched off again on close.
+        // SQLite refuses every write while `query_only` is on; its value from before the read
+        // is put back on close ([`session_settings_restore`]).
         McpEngine::Sqlite => Some((
             &["BEGIN TRANSACTION", "PRAGMA query_only = ON"],
-            &["PRAGMA query_only = OFF", "ROLLBACK"],
+            &["ROLLBACK"],
         )),
         // DuckDB has no per-transaction read-only mode: whatever ran is rolled back.
         McpEngine::DuckDb => Some((&["BEGIN TRANSACTION"], &["ROLLBACK"])),
@@ -134,8 +136,75 @@ fn read_only_wrapper(engine: McpEngine) -> Option<Wrapper> {
     }
 }
 
+/// What a wrapper changes on the user's connection beyond its transaction, read before it opens
+/// so its close puts it back: MySQL's client character set and collation (changed by
+/// `SET NAMES`), SQLite's `query_only` (on for a connection tagged read-only, which must stay
+/// on). Returns the statements that restore them, run after the wrapper's own close.
+fn session_settings_restore(
+    conn: &mut dyn DriverConnection,
+    engine: McpEngine,
+    wrapper: Wrapper,
+) -> GgsResult<Vec<String>> {
+    let (open, _) = wrapper;
+    let first_value = |conn: &mut dyn DriverConnection, sql: &str| -> GgsResult<Vec<Value>> {
+        let (_, rows) = conn.query(sql, &[])?;
+        Ok(rows.into_iter().next().unwrap_or_default())
+    };
+    match engine {
+        McpEngine::MySql if open.iter().any(|s| s.starts_with("SET NAMES")) => {
+            let row = first_value(
+                conn,
+                "SELECT @@character_set_client, @@character_set_connection, \
+                 @@character_set_results, @@collation_connection",
+            )?;
+            Ok(mysql_charset_restore(&row).into_iter().collect())
+        }
+        McpEngine::Sqlite => {
+            let row = first_value(conn, "PRAGMA query_only")?;
+            Ok(vec![sqlite_query_only_restore(row.first())])
+        }
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// The `SET` that puts MySQL's character set variables back, from
+/// `@@character_set_client, @@character_set_connection, @@character_set_results,
+/// @@collation_connection`; `None` when the row is not what was asked for.
+fn mysql_charset_restore(row: &[Value]) -> Option<String> {
+    let [client, connection, results, collation] = row else {
+        return None;
+    };
+    let literal = |v: &Value| match v {
+        Value::Null => "NULL".to_string(),
+        other => format!("'{}'", other.to_string().replace('\'', "''")),
+    };
+    // The collation comes last: setting `character_set_connection` resets it to that set's
+    // default collation.
+    Some(format!(
+        "SET character_set_client = {}, character_set_connection = {}, \
+         character_set_results = {}, collation_connection = {}",
+        literal(client),
+        literal(connection),
+        literal(results),
+        literal(collation)
+    ))
+}
+
+/// The pragma that puts SQLite's `query_only` back to what it was (off when unknown).
+fn sqlite_query_only_restore(value: Option<&Value>) -> String {
+    let on = value.is_some_and(|v| matches!(v.to_string().trim(), "1" | "true" | "on" | "ON"));
+    format!("PRAGMA query_only = {}", if on { "ON" } else { "OFF" })
+}
+
 /// Runs SQL that [`check`] accepted. Statements that only read run in a read-only transaction
 /// that is rolled back; `max_rows` bounds each result set (zero = unlimited).
+///
+/// The session owns the transaction state: a wrapper is never opened while the user (or an
+/// earlier MCP `BEGIN`) has a transaction open on the connection, because its `ROLLBACK` would
+/// end that transaction too; such a read is refused (GGS-MCP-0001). Every statement run
+/// without a wrapper (writes, transaction control, ODBC reads) goes through
+/// [`Session::run_tracked`], like the editor's: manual-commit mode begins a transaction first
+/// and `BEGIN` / `COMMIT` / `ROLLBACK` move the pending indicator.
 pub fn run(
     session: &Session,
     sql: &str,
@@ -157,18 +226,18 @@ pub fn run(
     };
     // ODBC: the driver's read-only access mode, where it has one.
     let odbc_read_only = read && engine == McpEngine::Odbc;
-    let statements = session.dialect().split(sql);
+    let dialect = session.dialect();
+    let statements = dialect.split(sql);
     let name = session.descriptor().display_name.clone();
     let work = |conn: &mut dyn DriverConnection| {
         // Read while the gate is held: a script cannot begin a transaction in between.
-        let in_transaction = session.in_transaction();
-        if wrapper.is_some() && in_transaction {
+        if wrapper.is_some() && session.in_transaction() {
             return Err(crate::errors::mcp_transaction_open());
         }
         let options = CommandOptions {
             max_rows,
             timeout_seconds: COMMAND_TIMEOUT_SECONDS,
-            in_transaction: in_transaction || wrapper.is_some(),
+            in_transaction: wrapper.is_some(),
             ..CommandOptions::default()
         };
         if odbc_read_only {
@@ -177,11 +246,20 @@ pub fn run(
                 m.insert(name.clone(), honoured);
             }
         }
-        if let Some((open, close)) = wrapper {
+        let mut close: Vec<String> = Vec::new();
+        if let Some(w @ (open, static_close)) = wrapper {
+            close.extend(static_close.iter().map(ToString::to_string));
+            close.extend(session_settings_restore(conn, engine, w)?);
+            // The wrapper's own transaction: a driver that commits on its own outside a
+            // transaction (Oracle) must not commit `SET TRANSACTION` away.
+            let open_options = CommandOptions {
+                in_transaction: true,
+                ..CommandOptions::default()
+            };
             for step in open {
-                if let Err(error) = conn.run(step, &[], &CommandOptions::default(), cancel) {
+                if let Err(error) = conn.run(step, &[], &open_options, cancel) {
                     // Half open: closed (or the connection dropped) before reporting.
-                    if close_wrapper(conn, close).is_err() {
+                    if close_wrapper(conn, &close).is_err() {
                         session.discard_connection();
                     }
                     return Err(error);
@@ -191,16 +269,25 @@ pub fn run(
         let mut out = Vec::new();
         let mut outcome = Ok(());
         for statement in &statements {
-            match conn.run(&statement.text, &[], &options, cancel) {
-                Ok((results, _)) => out.extend(results),
+            let step = if wrapper.is_some() {
+                conn.run(&statement.text, &[], &options, cancel)
+                    .map(|(results, _)| results)
+            } else {
+                session.run_tracked(conn, dialect.as_ref(), statement, &options, cancel)
+            };
+            match step {
+                Ok(results) => out.extend(results),
                 Err(e) => {
                     outcome = Err(e);
                     break;
                 }
             }
         }
-        if let Some((_, close)) = wrapper
-            && let Err(error) = close_wrapper(conn, close)
+        if wrapper.is_none() {
+            session.sync_transaction_with_server(conn);
+        }
+        if wrapper.is_some()
+            && let Err(error) = close_wrapper(conn, &close)
         {
             // The wrapper's transaction may still be open on the user's connection: it is
             // never reused; the next use reconnects (closing it rolls the transaction back).
@@ -236,7 +323,7 @@ const CLOSE_TIMEOUT_SECONDS: u32 = 10;
 /// Ends a wrapper's transaction. It runs with a token of its own, never the work's: after a
 /// cancel the ROLLBACK must still reach the server, or the read-only (or open) transaction
 /// would stay on the user's connection.
-fn close_wrapper(conn: &mut dyn DriverConnection, close: &[&str]) -> GgsResult<()> {
+fn close_wrapper(conn: &mut dyn DriverConnection, close: &[impl AsRef<str>]) -> GgsResult<()> {
     let options = CommandOptions {
         timeout_seconds: CLOSE_TIMEOUT_SECONDS,
         ..CommandOptions::default()
@@ -244,7 +331,7 @@ fn close_wrapper(conn: &mut dyn DriverConnection, close: &[&str]) -> GgsResult<(
     // Every step runs even after one fails; the first error is reported.
     let mut outcome = Ok(());
     for step in close {
-        if let Err(error) = conn.run(step, &[], &options, &CancellationToken::none())
+        if let Err(error) = conn.run(step.as_ref(), &[], &options, &CancellationToken::none())
             && outcome.is_ok()
         {
             outcome = Err(error);
@@ -267,8 +354,13 @@ pub fn open_read_only(
         refuse_autonomous(conn.as_mut(), req)?;
     }
     if let Some((open, _)) = read_only_wrapper(engine) {
+        // Never committed by a driver that commits outside a transaction (Oracle).
+        let options = CommandOptions {
+            in_transaction: true,
+            ..CommandOptions::default()
+        };
         for step in open {
-            conn.run(step, &[], &CommandOptions::default(), cancel)?;
+            conn.run(step, &[], &options, cancel)?;
         }
     } else if engine == McpEngine::Odbc {
         let _ = conn.set_read_only(true);
@@ -330,7 +422,136 @@ pub fn run_checked(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{FakeConnection, FakeServer};
+    use crate::testing::{FakeConnection, FakeProvider, FakeServer, descriptor};
+    use gogosql_abstractions::McpMode;
+    use std::sync::Arc;
+
+    fn admin() -> McpGrant {
+        McpGrant {
+            powers: McpMode::Administrator.preset(),
+            allow_procedures: false,
+        }
+    }
+
+    fn mcp(session: &Session, sql: &str) -> Result<Vec<DriverResult>, String> {
+        run_checked(session, sql, admin(), 10, &CancellationToken::new(), |p| {
+            format!("{p:?}")
+        })
+    }
+
+    fn open_as(id: &'static str, read_only: bool) -> (Arc<FakeProvider>, Session) {
+        let provider = FakeProvider::as_engine(id);
+        let session = Session::new(provider.clone(), descriptor(read_only));
+        session.open(&CancellationToken::none()).unwrap();
+        provider.server.log.lock().clear();
+        (provider, session)
+    }
+
+    #[test]
+    fn an_mcp_begin_is_followed_and_a_later_read_is_refused() {
+        let (provider, s) = open_as("postgresql", false);
+        mcp(&s, "BEGIN").unwrap();
+        mcp(&s, "UPDATE t SET a = 1").unwrap();
+        assert!(
+            s.has_pending_transaction(),
+            "the MCP BEGIN opened a transaction"
+        );
+        let refused = mcp(&s, "SELECT a FROM t").unwrap_err();
+        assert!(refused.contains("transaction is open"), "{refused}");
+        assert!(
+            !provider.server.log().iter().any(|l| l.contains("ROLLBACK")),
+            "nothing may end the open transaction: {:?}",
+            provider.server.log()
+        );
+        mcp(&s, "COMMIT").unwrap();
+        assert!(!s.has_pending_transaction());
+        mcp(&s, "SELECT a FROM t").expect("a read once the transaction is over");
+    }
+
+    #[test]
+    fn manual_commit_mode_applies_to_mcp_writes() {
+        let (provider, s) = open_as("postgresql", false);
+        s.set_auto_commit(false).unwrap();
+        mcp(&s, "UPDATE t SET a = 1").unwrap();
+        assert_eq!(
+            provider.server.log(),
+            vec!["BEGIN".to_string(), "UPDATE t SET a = 1".to_string()]
+        );
+        assert!(s.has_pending_transaction());
+        assert!(
+            provider
+                .server
+                .last_options
+                .lock()
+                .clone()
+                .unwrap()
+                .in_transaction
+        );
+    }
+
+    #[test]
+    fn a_read_only_sqlite_connection_keeps_query_only_after_an_mcp_read() {
+        let (provider, s) = open_as("sqlite", true);
+        provider.server.respond(|sql, _| {
+            if sql == "PRAGMA query_only" {
+                Ok((
+                    vec![DriverResult::Rows {
+                        columns: Vec::new(),
+                        rows: vec![vec![Value::Int(1)]],
+                        truncated: false,
+                        describes_source: false,
+                    }],
+                    vec![],
+                ))
+            } else {
+                crate::testing::default_handler(sql, &[])
+            }
+        });
+        mcp(&s, "SELECT a FROM t").unwrap();
+        let log = provider.server.log();
+        assert_eq!(
+            log.last().map(String::as_str),
+            Some("PRAGMA query_only = ON"),
+            "{log:?}"
+        );
+        assert!(
+            !log.iter().any(|l| l == "PRAGMA query_only = OFF"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn mysql_character_sets_are_put_back() {
+        let set = mysql_charset_restore(&[
+            Value::Text("latin1".into()),
+            Value::Text("latin1".into()),
+            Value::Null,
+            Value::Text("latin1_swedish_ci".into()),
+        ])
+        .unwrap();
+        assert_eq!(
+            set,
+            "SET character_set_client = 'latin1', character_set_connection = 'latin1', \
+             character_set_results = NULL, collation_connection = 'latin1_swedish_ci'"
+        );
+        assert!(mysql_charset_restore(&[]).is_none());
+        assert_eq!(sqlite_query_only_restore(None), "PRAGMA query_only = OFF");
+    }
+
+    #[test]
+    fn a_discarded_connection_reports_the_lost_transaction() {
+        let (_, s) = open_as("postgresql", false);
+        mcp(&s, "BEGIN").unwrap();
+        s.with_connection(|_| {
+            s.discard_connection();
+            Ok(())
+        })
+        .unwrap();
+        let error = s.with_connection(|_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("TransactionLost"), "{error}");
+        s.with_connection(|_| Ok(()))
+            .expect("reopened after the report");
+    }
 
     #[test]
     fn the_wrapper_closes_even_after_a_cancel() {

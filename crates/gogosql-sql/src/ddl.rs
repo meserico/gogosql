@@ -13,8 +13,8 @@
 use crate::Dialect;
 use gogosql_abstractions::{
     ColumnDefinition, ColumnIdentity, DdlLimitation, DdlScript, ForeignKeyAction,
-    ForeignKeyDefinition, IndexDefinition, InferredColumnType, TableConstraintDefinition,
-    TableConstraintKind, TableDefinition,
+    ForeignKeyDeferral, ForeignKeyDefinition, ForeignKeyMatch, IndexDefinition, InferredColumnType,
+    TableConstraintDefinition, TableConstraintKind, TableDefinition,
 };
 
 /// Which half of an ALTER a key or index hook is asked for.
@@ -199,6 +199,24 @@ pub trait DdlGenerator: Send + Sync {
     /// designer shows it on the Constraints tab, so an empty list is not taken for "none".
     fn unread_constraints_reason(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Why this engine has no table storage options (`WITHOUT ROWID`, `STRICT`), as a
+    /// localization key the designer shows beside the disabled boxes; `None` where it has them.
+    fn table_storage_unsupported(&self) -> Option<&'static str> {
+        Some("Designer_StorageUnsupported")
+    }
+
+    /// Why this engine's foreign keys cannot be deferred, as a localization key; `None` where
+    /// they can (`DEFERRABLE INITIALLY …`).
+    fn foreign_key_deferral_unsupported(&self) -> Option<&'static str> {
+        Some("Designer_DeferralUnsupported")
+    }
+
+    /// Why this engine's foreign keys take no `MATCH`, as a localization key; `None` where they
+    /// do.
+    fn foreign_key_match_unsupported(&self) -> Option<&'static str> {
+        Some("Designer_MatchUnsupported")
     }
 
     /// Whether the change from `original` to `modified` needs the table rebuilt (see
@@ -531,6 +549,8 @@ pub fn foreign_keys_match(left: &ForeignKeyDefinition, right: &ForeignKeyDefinit
         )
         && left.on_delete == right.on_delete
         && left.on_update == right.on_update
+        && left.deferral == right.deferral
+        && left.match_kind == right.match_kind
         && seq_eq_ci(&left.columns, &right.columns)
         && seq_eq_ci(&left.referenced_columns, &right.referenced_columns)
 }
@@ -763,6 +783,28 @@ pub fn describes_foreign_key(
     true
 }
 
+/// Whether the engine can write the key's MATCH and deferral; reports each one it cannot.
+pub fn foreign_key_options_supported<G: DdlGenerator + ?Sized>(
+    g: &G,
+    foreign_key: &ForeignKeyDefinition,
+    limitations: &mut Vec<DdlLimitation>,
+) -> bool {
+    let mut supported = true;
+    if foreign_key.deferral != ForeignKeyDeferral::NotDeferrable
+        && let Some(reason) = g.foreign_key_deferral_unsupported()
+    {
+        limitations.push(DdlLimitation::new(reason, &[]));
+        supported = false;
+    }
+    if foreign_key.match_kind != ForeignKeyMatch::Simple
+        && let Some(reason) = g.foreign_key_match_unsupported()
+    {
+        limitations.push(DdlLimitation::new(reason, &[]));
+        supported = false;
+    }
+    supported
+}
+
 /// Whether an index says enough to be created: an index over no columns, or over a column the
 /// table does not have, is a statement the engine would refuse.
 pub fn describes_index(
@@ -884,7 +926,9 @@ pub mod ansi {
         // The keys are declared with the table. Added afterwards they would be a second statement
         // that fails on its own if the table it points at is not there yet.
         for foreign_key in &table.foreign_keys {
-            if describes_foreign_key(foreign_key, table, &mut limitations) {
+            if describes_foreign_key(foreign_key, table, &mut limitations)
+                && foreign_key_options_supported(g, foreign_key, &mut limitations)
+            {
                 lines.push(g.foreign_key_clause(dialect, foreign_key));
             }
         }
@@ -895,10 +939,18 @@ pub mod ansi {
             }
         }
 
+        let mut options = table.storage.sql();
+        if !options.is_empty()
+            && let Some(reason) = g.table_storage_unsupported()
+        {
+            limitations.push(DdlLimitation::new(reason, &[]));
+            options.clear();
+        }
         statements.push(format!(
-            "CREATE TABLE {} (\n    {}\n);",
+            "CREATE TABLE {} (\n    {}\n){}{options};",
             g.qualified_name(dialect, table),
-            lines.join(",\n    ")
+            lines.join(",\n    "),
+            if options.is_empty() { "" } else { " " }
         ));
         g.append_auto_increment_limitations(dialect, &mut limitations, table);
         g.append_comments(dialect, &mut statements, &mut limitations, table);
@@ -1199,6 +1251,12 @@ pub mod ansi {
             quote_all(&foreign_key.columns),
             quote_all(&foreign_key.referenced_columns)
         );
+        // MATCH comes straight after the referenced columns (PostgreSQL takes it nowhere
+        // else); the defaults are left unsaid.
+        if g.foreign_key_match_unsupported().is_none() && !foreign_key.match_kind.sql().is_empty() {
+            clause.push(' ');
+            clause.push_str(foreign_key.match_kind.sql());
+        }
 
         // NO ACTION is what an engine does when nothing is said, so it is left unsaid: written
         // out, it differs from RESTRICT on some engines and reads as a decision nobody made.
@@ -1213,6 +1271,11 @@ pub mod ansi {
                 " ON UPDATE {}",
                 action_text(foreign_key.on_update)
             ));
+        }
+        if g.foreign_key_deferral_unsupported().is_none() && !foreign_key.deferral.sql().is_empty()
+        {
+            clause.push(' ');
+            clause.push_str(foreign_key.deferral.sql());
         }
         clause
     }
@@ -1255,11 +1318,23 @@ pub mod ansi {
         modified: &TableDefinition,
         phase: AlterPhase,
     ) {
+        // A key the engine reports without a name (some ODBC file drivers) cannot be dropped
+        // by name: it is told apart by its content instead, kept while the design leaves it
+        // as it was, and a change or removal of it is reported, never written as a
+        // `DROP CONSTRAINT ""`.
+        let is_unnamed = |k: &ForeignKeyDefinition| k.name.trim().is_empty();
         let before: HashMap<String, &ForeignKeyDefinition> = original
             .foreign_keys
             .iter()
+            .filter(|k| !is_unnamed(k))
             .map(|k| (k.name.to_lowercase(), k))
             .collect();
+        let unnamed: Vec<&ForeignKeyDefinition> = original
+            .foreign_keys
+            .iter()
+            .filter(|k| is_unnamed(k))
+            .collect();
+        let mut unnamed_kept = vec![false; unnamed.len()];
         let mut kept = HashSet::new();
         let mut replaced = Vec::new();
         let mut added = Vec::new();
@@ -1267,6 +1342,24 @@ pub mod ansi {
         let mut found = Vec::new();
 
         for foreign_key in &modified.foreign_keys {
+            if foreign_key
+                .original_name
+                .as_deref()
+                .is_some_and(str::is_empty)
+            {
+                let same = unnamed
+                    .iter()
+                    .enumerate()
+                    .position(|(i, k)| !unnamed_kept[i] && foreign_keys_match(k, foreign_key));
+                match same {
+                    Some(i) => unnamed_kept[i] = true,
+                    None => found.push(DdlLimitation::new(
+                        "Ddl_ForeignKeyUnnamed",
+                        &[&foreign_key.referenced_table],
+                    )),
+                }
+                continue;
+            }
             let existing = foreign_key
                 .original_name
                 .as_deref()
@@ -1278,13 +1371,33 @@ pub mod ansi {
                     continue;
                 }
             }
-            if !describes_foreign_key(foreign_key, modified, &mut found) {
+            if !describes_foreign_key(foreign_key, modified, &mut found)
+                || !foreign_key_options_supported(g, foreign_key, &mut found)
+            {
                 continue;
             }
             if let Some(existing) = existing {
                 replaced.push(existing);
             }
             added.push(foreign_key);
+        }
+        // An unnamed key the design removed would need a name to be dropped by.
+        for (key, _) in unnamed
+            .iter()
+            .zip(&unnamed_kept)
+            .filter(|(_, kept)| !**kept)
+        {
+            let already = found.iter().any(|l: &DdlLimitation| {
+                l.message_key == "Ddl_ForeignKeyUnnamed"
+                    && l.arguments.first().map(String::as_str)
+                        == Some(key.referenced_table.as_str())
+            });
+            if !already {
+                found.push(DdlLimitation::new(
+                    "Ddl_ForeignKeyUnnamed",
+                    &[&key.referenced_table],
+                ));
+            }
         }
 
         match phase {
@@ -1296,7 +1409,7 @@ pub mod ansi {
                 for dropped in original
                     .foreign_keys
                     .iter()
-                    .filter(|k| !kept.contains(&k.name.to_lowercase()))
+                    .filter(|k| !is_unnamed(k) && !kept.contains(&k.name.to_lowercase()))
                 {
                     statements.push(g.drop_foreign_key_statement(dialect, modified, dropped));
                 }
@@ -1425,7 +1538,11 @@ pub mod ansi {
         format!(
             "CREATE {}INDEX {} ON {} ({});",
             if index.is_unique { "UNIQUE " } else { "" },
-            dialect.quote_identifier(&index.name),
+            // An index another schema owns (Oracle) is created back in that schema.
+            match index.owner.as_deref() {
+                Some(owner) => dialect.qualified_name(Some(owner), &index.name),
+                None => dialect.quote_identifier(&index.name),
+            },
             g.qualified_name(dialect, table),
             columns.join(", ")
         )
@@ -1441,7 +1558,10 @@ pub mod ansi {
     ) -> String {
         format!(
             "DROP INDEX {};",
-            dialect.qualified_name(table.schema_name.as_deref(), &index.name)
+            dialect.qualified_name(
+                index.owner.as_deref().or(table.schema_name.as_deref()),
+                &index.name
+            )
         )
     }
 
@@ -1966,6 +2086,7 @@ mod tests {
 
     fn index(name: &str, unique: bool, columns: &[(&str, bool)]) -> IndexDefinition {
         IndexDefinition {
+            owner: Default::default(),
             name: name.into(),
             original_name: Some(name.into()),
             is_unique: unique,
@@ -1981,6 +2102,8 @@ mod tests {
 
     fn foreign_key(name: &str, column: &str, on_delete: ForeignKeyAction) -> ForeignKeyDefinition {
         ForeignKeyDefinition {
+            deferral: Default::default(),
+            match_kind: Default::default(),
             name: name.into(),
             original_name: Some(name.into()),
             columns: vec![column.into()],

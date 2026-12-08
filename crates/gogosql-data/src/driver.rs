@@ -16,6 +16,10 @@ pub struct ColumnOrigin {
     pub table: String,
     pub column: String,
     pub is_key: bool,
+    /// How many columns the table's key has, when the driver knows it. A key column counts as
+    /// the key only when the result holds all of them (see [`crate::identity::resolve`]);
+    /// `None` means the driver already vouched for the whole key when it set `is_key`.
+    pub key_columns: Option<usize>,
     pub is_auto_increment: bool,
     pub is_expression: bool,
     pub is_read_only: bool,

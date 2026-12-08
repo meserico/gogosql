@@ -107,6 +107,8 @@ impl InformationSchemaHooks for DuckDbCatalogHooks {
             .filter_map(|r| {
                 let name = text(r, 0).unwrap_or_default();
                 Some(ForeignKeyDefinition {
+                    deferral: Default::default(),
+                    match_kind: Default::default(),
                     original_name: Some(name.clone()),
                     name,
                     columns: split(text(r, 2)?),
@@ -299,6 +301,7 @@ fn read_stored_indexes(
             let sql = text(r, 2)?;
             let parsed = index_columns(&sql);
             let index = IndexDefinition {
+                owner: Default::default(),
                 original_name: Some(name.clone()),
                 name: name.clone(),
                 is_unique: matches!(r.get(1), Some(Value::Bool(true))),

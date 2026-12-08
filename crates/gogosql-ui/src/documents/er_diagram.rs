@@ -722,6 +722,8 @@ impl PendingTable {
         modified
             .foreign_keys
             .push(gogosql_abstractions::ForeignKeyDefinition {
+                deferral: Default::default(),
+                match_kind: Default::default(),
                 name,
                 original_name: None,
                 columns,
@@ -2407,6 +2409,7 @@ mod tests {
     fn table(name: &str, references: &[&str]) -> ErTable {
         ErTable {
             definition: TableDefinition {
+                storage: Default::default(),
                 triggers: Vec::new(),
                 dependents: Default::default(),
                 name: name.into(),
@@ -2420,6 +2423,8 @@ mod tests {
                 foreign_keys: references
                     .iter()
                     .map(|r| ForeignKeyDefinition {
+                        deferral: Default::default(),
+                        match_kind: Default::default(),
                         name: format!("fk_{name}_{r}"),
                         original_name: None,
                         columns: vec!["ref_id".into()],

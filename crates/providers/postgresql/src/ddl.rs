@@ -43,6 +43,16 @@ impl DdlGenerator for PostgreSqlDdlGenerator {
         COLUMN_TYPES
     }
 
+    /// Read from pg_constraint (condeferrable, condeferred).
+    fn foreign_key_deferral_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Read from pg_constraint (confmatchtype).
+    fn foreign_key_match_unsupported(&self) -> Option<&'static str> {
+        None
+    }
+
     /// A NULL comment removes it.
     fn append_comment_removal(
         &self,

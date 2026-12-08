@@ -25,7 +25,9 @@ appears in the results area as soon as it finishes, so a long script fills in ta
 - The statement that Ctrl+Enter would run is underlined in the editor as the caret moves.
 - **Notes:** a cancelled run keeps the results already received. Cancel Execution and the
   command timeout stop the command on every engine and show it as cancelled, never as an error;
-  a timeout reports "The command did not finish within N seconds and was cancelled.". On SQL
+  a timeout reports "The command did not finish within N seconds and was cancelled.". The
+  interrupt is sent from a background thread, so the window never waits for a server that does
+  not answer. On SQL
   Server, stopping a command resets the connection: the next command reconnects to the database
   chosen with `USE`, and says that session settings (SET options) and temporary tables were lost. Running a script that opens
   straight on a production connection asks first ("Run on production?") with "Run anyway" or

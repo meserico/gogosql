@@ -5,13 +5,12 @@
 //! turned off even when the plan fails, or every later statement in the session would silently
 //! stop executing.
 //!
-//! The plan is asked for as SHOWPLAN_XML,
+//! The shared plan runner (`gogosql_data::plan`) owns that rule. The plan is asked for as SHOWPLAN_XML,
 //! the showplan format, and builds the operator tree from it, so the plan view can draw it.
 
-use gogosql_abstractions::{
-    CancellationToken, ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult,
-};
-use gogosql_data::{CommandOptions, DriverConnection, DriverResult, PlanLimits, PlanReader};
+use gogosql_abstractions::{ExecutionPlan, ExecutionPlanNode, GgsError, GgsResult, PlanOptions};
+use gogosql_data::plan::{PlanStatement, StatementPlanReader, run_plan_statements_with};
+use gogosql_data::{DriverConnection, PlanLimits, PlanReader};
 use gogosql_sql::Dialect;
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
@@ -19,116 +18,65 @@ use quick_xml::events::{BytesStart, Event};
 #[derive(Debug, Default)]
 pub struct SqlServerPlanReader;
 
-impl PlanReader for SqlServerPlanReader {
-    fn explain_with(
+/// The statements of a plan: the mode switched on, the statement, the mode switched off. The
+/// shared runner owns running them and always switching the mode off, with a bounded timeout and
+/// a fresh token, even after a failure or Stop.
+struct PlanStatements;
+
+impl StatementPlanReader for PlanStatements {
+    fn prepare_statements(&self, dialect: &dyn Dialect, sql: &str) -> Vec<PlanStatement> {
+        self.prepare_statements_with(dialect, sql, PlanOptions::default())
+    }
+
+    fn prepare_statements_with(
         &self,
-        conn: &mut dyn DriverConnection,
-        dialect: &dyn Dialect,
+        _dialect: &dyn Dialect,
         sql: &str,
-        options: gogosql_abstractions::PlanOptions,
-        limits: PlanLimits<'_>,
-    ) -> GgsResult<ExecutionPlan> {
-        if options.analyze {
-            self.actual_plan(conn, sql, limits)
+        options: PlanOptions,
+    ) -> Vec<PlanStatement> {
+        // SET SHOWPLAN must be the only statement in its batch.
+        let mode = if options.analyze {
+            "STATISTICS XML"
         } else {
-            self.explain(conn, dialect, sql, limits)
-        }
+            "SHOWPLAN_XML"
+        };
+        vec![
+            PlanStatement::command(format!("SET {mode} ON")),
+            PlanStatement::rows(sql),
+            PlanStatement::command(format!("SET {mode} OFF")),
+        ]
     }
 
     fn supports_analyze(&self) -> bool {
         true
     }
+}
 
+impl PlanReader for SqlServerPlanReader {
     fn explain(
         &self,
         conn: &mut dyn DriverConnection,
-        _dialect: &dyn Dialect,
+        dialect: &dyn Dialect,
         sql: &str,
         limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
-        let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
-        if statement.trim().is_empty() {
-            return Err(GgsError::other("There is no statement to explain."));
-        }
-        // SET SHOWPLAN must be the only statement in its batch.
-        limits.run(conn, "SET SHOWPLAN_XML ON")?;
-        let described = limits.run(conn, statement);
-        // The mode goes off even after Stop: the switch is not the user's statement.
-        let reset = conn.run(
-            "SET SHOWPLAN_XML OFF",
-            &[],
-            &CommandOptions::default(),
-            &CancellationToken::none(),
-        );
-        let (results, _) = described?;
-        // When the connection is gone the mode went with it; the failure worth reporting is the
-        // one that broke it, which an error from the reset would replace.
-        if let Err(error) = reset
-            && !matches!(error, GgsError::Cancelled)
-        {
-            tracing::warn!("SHOWPLAN_XML could not be turned off: {error}");
-        }
-
-        // A batch of several statements returns one plan per statement, each its own result.
-        let documents: Vec<String> = results
-            .into_iter()
-            .filter_map(|r| match r {
-                DriverResult::Rows { rows, .. } => Some(rows),
-                DriverResult::Affected(_) => None,
-            })
-            .flatten()
-            .filter_map(|row| row.into_iter().next().and_then(|v| v.to_invariant_string()))
-            .collect();
-
-        let mut roots = Vec::new();
-        for document in &documents {
-            roots.extend(parse_showplan(document)?);
-        }
-        Ok(ExecutionPlan {
-            text: render(&roots),
-            roots,
-            is_estimated: true,
-            native: Some(documents.join("\n")).filter(|d| !d.is_empty()),
-            ..Default::default()
-        })
+        self.explain_with(conn, dialect, sql, PlanOptions::default(), limits)
     }
-}
 
-impl SqlServerPlanReader {
-    /// The actual plan: the statement runs with
-    /// STATISTICS XML on, and the plan documents come back after its own results.
-    fn actual_plan(
+    fn explain_with(
         &self,
         conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
         sql: &str,
+        options: PlanOptions,
         limits: PlanLimits<'_>,
     ) -> GgsResult<ExecutionPlan> {
-        let statement = sql.trim_end_matches([';', ' ', '\n', '\r', '\t']);
-        if statement.trim().is_empty() {
-            return Err(GgsError::other("There is no statement to explain."));
-        }
-        limits.run(conn, "SET STATISTICS XML ON")?;
-        let ran = limits.run(conn, statement);
-        // The mode goes off even after Stop: the switch is not the user's statement.
-        let reset = conn.run(
-            "SET STATISTICS XML OFF",
-            &[],
-            &CommandOptions::default(),
-            &CancellationToken::none(),
-        );
-        let (results, _) = ran?;
-        if let Err(error) = reset
-            && !matches!(error, GgsError::Cancelled)
-        {
-            tracing::warn!("STATISTICS XML could not be turned off: {error}");
-        }
-        let documents: Vec<String> = results
+        let (_, rows) =
+            run_plan_statements_with(&PlanStatements, conn, dialect, sql, options, limits)?;
+        // A batch of several statements returns one plan per statement, each its own result;
+        // with STATISTICS XML the statement's own results come first and are skipped.
+        let documents: Vec<String> = rows
             .into_iter()
-            .filter_map(|r| match r {
-                DriverResult::Rows { rows, .. } => Some(rows),
-                DriverResult::Affected(_) => None,
-            })
-            .flatten()
             .filter_map(|row| row.into_iter().next().and_then(|v| v.to_invariant_string()))
             .filter(|text| text.trim_start().starts_with("<ShowPlanXML"))
             .collect();
@@ -136,23 +84,29 @@ impl SqlServerPlanReader {
         for document in &documents {
             roots.extend(parse_showplan(document)?);
         }
-        // SQL Server counts rows and time over every execution; the plan model keeps them per
-        // loop, as PostgreSQL reports them.
-        fn per_loop(node: &mut ExecutionPlanNode) {
-            if let Some(loops) = node.loops.filter(|l| *l > 1.0) {
-                node.actual_rows = node.actual_rows.map(|r| r / loops);
-                node.actual_time_ms = node.actual_time_ms.map(|t| t / loops);
+        if options.analyze {
+            // SQL Server counts rows and time over every execution; the plan model keeps them
+            // per loop, as PostgreSQL reports them.
+            fn per_loop(node: &mut ExecutionPlanNode) {
+                if let Some(loops) = node.loops.filter(|l| *l > 1.0) {
+                    node.actual_rows = node.actual_rows.map(|r| r / loops);
+                    node.actual_time_ms = node.actual_time_ms.map(|t| t / loops);
+                }
+                node.children.iter_mut().for_each(per_loop);
             }
-            node.children.iter_mut().for_each(per_loop);
+            roots.iter_mut().for_each(per_loop);
         }
-        roots.iter_mut().for_each(per_loop);
         Ok(ExecutionPlan {
             text: render(&roots),
             roots,
-            is_estimated: false,
+            is_estimated: !options.analyze,
             native: Some(documents.join("\n")).filter(|d| !d.is_empty()),
             ..Default::default()
         })
+    }
+
+    fn supports_analyze(&self) -> bool {
+        true
     }
 }
 

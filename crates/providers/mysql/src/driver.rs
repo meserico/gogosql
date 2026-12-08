@@ -26,6 +26,8 @@ pub struct MySqlConnection {
     /// Set when this run sent its own `KILL QUERY`, after which the session is cleared of a
     /// kill that arrived too late to stop anything (see [`MySqlConnection::absorb_late_kill`]).
     killed: Arc<AtomicBool>,
+    /// The size of each result table's key, read on a side connection and cached.
+    key_sizes: crate::keys::KeySizes,
 }
 
 impl MySqlConnection {
@@ -34,6 +36,7 @@ impl MySqlConnection {
         Self {
             session: session::Session::new(conn),
             connection_id,
+            key_sizes: crate::keys::KeySizes::new(opts.clone()),
             opts,
             killed: Arc::new(AtomicBool::new(false)),
         }
@@ -139,13 +142,25 @@ impl MySqlConnection {
         stream: Option<gogosql_data::RowBatcher<'_>>,
     ) -> GgsResult<u16> {
         let interrupt = self.interrupter();
+        let keys = self.key_sizes.clone();
         if parameters.is_empty() {
             let result = self
                 .session
                 .conn()
                 .query_iter(sql)
                 .map_err(|e| map_error_in(e, sql))?;
-            read_results(result, sql, options, cancel, &interrupt, on_result, stream)?;
+            read_results(
+                result,
+                &Command {
+                    sql,
+                    options,
+                    cancel,
+                },
+                &interrupt,
+                &keys,
+                on_result,
+                stream,
+            )?;
         } else {
             let names: Vec<String> = parameters.iter().map(|(n, _)| n.clone()).collect();
             let (text, order) = params::rewrite_named(sql, &names);
@@ -156,7 +171,18 @@ impl MySqlConnection {
                 .conn()
                 .exec_iter(text, mysql::Params::Positional(values))
                 .map_err(|e| map_error_in(e, sql))?;
-            read_results(result, sql, options, cancel, &interrupt, on_result, stream)?;
+            read_results(
+                result,
+                &Command {
+                    sql,
+                    options,
+                    cancel,
+                },
+                &interrupt,
+                &keys,
+                on_result,
+                stream,
+            )?;
         }
         // The connection keeps the last OK (or end-of-rows) packet, which is the last
         // statement's: the one SHOW WARNINGS describes. A row set's own count is not readable
@@ -310,17 +336,28 @@ impl MySqlCursor {
     }
 }
 
+/// The command whose results are read.
+struct Command<'a> {
+    sql: &'a str,
+    options: &'a CommandOptions,
+    cancel: &'a CancellationToken,
+}
+
 /// Reads every result set of a statement, stopping each at `max_rows`, and hands each over as
 /// soon as it is read: a procedure whose third result fails still shows the first two.
 fn read_results<P: Protocol>(
     mut result: QueryResult<'_, '_, '_, P>,
-    sql: &str,
-    options: &CommandOptions,
-    cancel: &CancellationToken,
+    command: &Command<'_>,
     interrupt: &impl Fn(),
+    keys: &crate::keys::KeySizes,
     on_result: &mut dyn FnMut(DriverResult),
     mut stream: Option<gogosql_data::RowBatcher<'_>>,
 ) -> GgsResult<()> {
+    let Command {
+        sql,
+        options,
+        cancel,
+    } = *command;
     while let Some(mut set) = result.iter() {
         let columns: Vec<mysql::Column> = set.columns().as_ref().to_vec();
         if columns.is_empty() {
@@ -340,11 +377,12 @@ fn read_results<P: Protocol>(
             continue;
         }
         let shapes: Vec<ColumnShape> = columns.iter().map(ColumnShape::of).collect();
-        let driver_columns: Vec<DriverColumn> = columns
+        let mut driver_columns: Vec<DriverColumn> = columns
             .iter()
             .zip(&shapes)
             .map(|(c, s)| describe(c, s))
             .collect();
+        keys.fill(&mut driver_columns);
         if let Some(mut batcher) = stream.take() {
             // The first row set, streamed a batch at a time (DriverConnection::stream_rows).
             let mut read = 0usize;
@@ -433,6 +471,8 @@ fn describe(column: &mysql::Column, shape: &ColumnShape) -> DriverColumn {
             table: table.into_owned(),
             column: name.into_owned(),
             is_key: flags.contains(ColumnFlags::PRI_KEY_FLAG),
+            // Filled from the side connection (`KeySizes::fill`).
+            key_columns: None,
             is_auto_increment: flags.contains(ColumnFlags::AUTO_INCREMENT_FLAG),
             is_expression: false,
             is_read_only: false,
@@ -548,17 +588,19 @@ impl DriverConnection for MySqlConnection {
         // One watch covers sending the query (the server runs it before the result header comes
         // back) and the first read, so the timeout bounds the execution too.
         let watch = self.watch(cancel, options.timeout_seconds);
+        let keys = self.key_sizes.clone();
         let opened = self.session.open(sql, |result| {
             let columns: Vec<mysql::Column> = result.columns().as_ref().to_vec();
             if columns.is_empty() {
                 return None;
             }
             let shapes: Vec<ColumnShape> = columns.iter().map(ColumnShape::of).collect();
-            let driver_columns: Vec<DriverColumn> = columns
+            let mut driver_columns: Vec<DriverColumn> = columns
                 .iter()
                 .zip(&shapes)
                 .map(|(c, s)| describe(c, s))
                 .collect();
+            keys.fill(&mut driver_columns);
             Some((shapes, stoppable, driver_columns))
         });
         let driver_columns = match opened {

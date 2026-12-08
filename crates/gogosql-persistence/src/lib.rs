@@ -101,6 +101,9 @@ pub struct Persistence {
     pub exports: Arc<ExportHistoryStore>,
     pub imports: Arc<ImportHistoryStore>,
     pub queries: Arc<QueryHistoryStore>,
+    /// Exports saved under a name, shared by every reader and writer (one owner per file).
+    pub saved_exports: Arc<scheduler::SavedExportStore>,
+    pub scheduled_tasks: Arc<scheduler::ScheduledTaskStore>,
 }
 
 impl Persistence {
@@ -133,6 +136,8 @@ impl Persistence {
             exports: Arc::new(ExportHistoryStore::new(paths)),
             imports: Arc::new(ImportHistoryStore::new(paths)),
             queries: Arc::new(QueryHistoryStore::new(paths)),
+            saved_exports: Arc::new(scheduler::SavedExportStore::new(paths)),
+            scheduled_tasks: Arc::new(scheduler::ScheduledTaskStore::new(paths)),
         }
     }
 }

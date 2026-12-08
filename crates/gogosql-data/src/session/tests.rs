@@ -514,6 +514,7 @@ fn manual_commit_is_refused_without_transactions() {
         capabilities: ProviderCapabilities::empty(),
         fail_connect: Default::default(),
         explains: Default::default(),
+        id: "fake",
     });
     let s = open(&provider, false);
     assert!(s.set_auto_commit(false).is_err());
@@ -800,6 +801,7 @@ fn a_job_node_carries_its_job_back() {
         description: String::new(),
         body: "SELECT 1".into(),
         database: "shop".into(),
+        id: "7".into(),
     };
     let node = super::job_node(&folder, crate::jobs::JobFlavour::PgCron, job.clone());
     assert_eq!(node.kind, MetadataNodeKind::Job);

@@ -59,6 +59,13 @@ pub enum Value {
 }
 
 impl Value {
+    /// A single-precision float, widened through its shortest text so `0.1f32` reads back as
+    /// 0.1 and not as the f64 nearest to the f32 nearest to 0.1. Every engine's `real` decoder
+    /// goes through here.
+    pub fn from_f32(f: f32) -> Self {
+        Value::Float(f.to_string().parse::<f64>().unwrap_or(f64::from(f)))
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
@@ -470,6 +477,12 @@ pub mod base64_lite {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_real_is_widened_through_its_shortest_text() {
+        assert_eq!(Value::from_f32(0.1), Value::Float(0.1));
+        assert_eq!(Value::from_f32(-1.5e-7), Value::Float(-1.5e-7));
+    }
 
     #[test]
     fn base64_refuses_padding_in_the_middle() {

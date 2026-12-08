@@ -761,3 +761,19 @@ fn mcp_cycle_nine_bypasses_are_refused() {
     read_only(&format!("SELECT name FROM {t} WHERE id = 1")).expect("a plain read");
     read_only("SET @a = 1").expect("a user variable");
 }
+
+/// Audit cycle 10: the user's pending work survives an MCP read, and manual-commit mode
+/// applies to MCP writes.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn mcp_transactions_follow_the_session() {
+    let s = session();
+    let t = table(&s, "mcp_tx");
+    mcp_transaction_scenario(&s, &t, Some("START TRANSACTION"));
+}
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn data_editor_partial_composite_key_is_not_editable() {
+    partial_composite_key_scenario(&session(), "it.ck_part", "DROP TABLE IF EXISTS it.ck_part");
+}

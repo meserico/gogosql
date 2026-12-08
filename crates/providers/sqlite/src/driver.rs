@@ -457,6 +457,8 @@ fn describe_columns(conn: &Connection, stmt: &rusqlite::Statement<'_>) -> Vec<De
         })
         .collect();
 
+    // The size of each table's key, read once per table of the result.
+    let mut key_sizes: Vec<(KeyedTable, Option<usize>)> = Vec::new();
     declared
         .into_iter()
         .zip(origins)
@@ -467,6 +469,19 @@ fn describe_columns(conn: &Connection, stmt: &rusqlite::Statement<'_>) -> Vec<De
                         .column_metadata(database.as_deref(), table.as_str(), column.as_str())
                         .map(|(_, _, _, pk, auto)| (pk, auto))
                         .unwrap_or((false, false));
+                    let key_columns = if is_key {
+                        let at = (database.clone(), table.clone());
+                        match key_sizes.iter().find(|(t, _)| *t == at) {
+                            Some((_, size)) => *size,
+                            None => {
+                                let size = key_size(conn, database.as_deref(), &table);
+                                key_sizes.push((at, size));
+                                size
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     Some(ColumnOrigin {
                         // SQLite names the attached database (main, temp, ...), which is what keeps
                         // a same-named table in two attached files apart.
@@ -475,6 +490,7 @@ fn describe_columns(conn: &Connection, stmt: &rusqlite::Statement<'_>) -> Vec<De
                         table,
                         column,
                         is_key,
+                        key_columns,
                         is_auto_increment,
                         is_expression: false,
                         is_read_only: false,
@@ -492,6 +508,22 @@ fn describe_columns(conn: &Connection, stmt: &rusqlite::Statement<'_>) -> Vec<De
             }
         })
         .collect()
+}
+
+/// A table of a result: its attached database and its name.
+type KeyedTable = (Option<String>, String);
+
+/// How many columns the primary key of `table` (in the attached `database`) has; `None` when
+/// it cannot be read.
+fn key_size(conn: &Connection, database: Option<&str>, table: &str) -> Option<usize> {
+    conn.query_row(
+        "SELECT count(*) FROM pragma_table_info(?1, ?2) WHERE pk > 0",
+        rusqlite::params![table, database.unwrap_or("main")],
+        |r| r.get::<_, i64>(0),
+    )
+    .ok()
+    .and_then(|n| usize::try_from(n).ok())
+    .filter(|n| *n > 0)
 }
 
 /// The kind a declared type stands for, by SQLite's affinity rules; `None` where only the
