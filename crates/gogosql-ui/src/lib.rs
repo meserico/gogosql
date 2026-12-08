@@ -29,8 +29,6 @@ pub mod widgets;
 pub mod workbench;
 pub mod workspace;
 
-use gogosql_core::AppPaths;
-
 const ICON_PNG: &[u8] = include_bytes!("../assets/gogosql-256.png");
 
 /// The application icon, decoded once for the whole run (the window icon and the title bar
@@ -57,10 +55,7 @@ pub fn icon_image() -> Option<egui::ColorImage> {
 /// Starts the application and blocks until its window closes.
 pub fn run() -> eframe::Result<()> {
     // A throwaway profile for scripted runs (screenshots, tests): nothing touches the user's own.
-    let paths = match std::env::var_os("GOGOSQL_DATA_DIR") {
-        Some(dir) => AppPaths::with_user_data_dir(dir),
-        None => AppPaths::new(),
-    };
+    let paths = crate::stores::app_paths();
     if let Err(error) = paths.ensure_created() {
         eprintln!("GoGoSql could not create its folders: {error}");
     }

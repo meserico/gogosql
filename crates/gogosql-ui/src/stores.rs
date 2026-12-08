@@ -12,6 +12,16 @@ use gogosql_persistence::{
 };
 use std::sync::Arc;
 
+/// The profile folders of this process: `GOGOSQL_DATA_DIR` when set (a throwaway profile for
+/// scripted runs, tests and screenshots), else the platform's. The window and the stdio MCP
+/// server both start from here.
+pub fn app_paths() -> AppPaths {
+    match std::env::var_os("GOGOSQL_DATA_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => AppPaths::with_user_data_dir(dir),
+        None => AppPaths::new(),
+    }
+}
+
 /// One executed statement as the query history panel shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HistoryItem {
@@ -269,22 +279,18 @@ impl Stores {
                 })
                 .unwrap_or_default()
         });
-        let mut stores =
-            Self::from_persistence(Persistence::open(paths, resolver), registry_for_save);
-        stores.work = Arc::new(gogosql_persistence::WorkSessionStore::new(paths));
-        stores.bookmarks = Arc::new(gogosql_persistence::BookmarkStore::new(paths));
-        stores.local_history = Arc::new(gogosql_persistence::LocalHistoryStore::new(paths));
-        stores
+        Self::from_persistence(Persistence::open(paths, resolver), paths, registry_for_save)
     }
 
-    fn from_persistence(persistence: Persistence, registry: Arc<ProviderRegistry>) -> Self {
-        let scratch = gogosql_core::AppPaths::with_user_data_dir(
-            std::env::temp_dir().join("gogosql-scratch"),
-        );
+    fn from_persistence(
+        persistence: Persistence,
+        paths: &AppPaths,
+        registry: Arc<ProviderRegistry>,
+    ) -> Self {
         Self {
-            work: Arc::new(gogosql_persistence::WorkSessionStore::new(&scratch)),
-            bookmarks: Arc::new(gogosql_persistence::BookmarkStore::new(&scratch)),
-            local_history: Arc::new(gogosql_persistence::LocalHistoryStore::new(&scratch)),
+            work: Arc::new(gogosql_persistence::WorkSessionStore::new(paths)),
+            bookmarks: Arc::new(gogosql_persistence::BookmarkStore::new(paths)),
+            local_history: Arc::new(gogosql_persistence::LocalHistoryStore::new(paths)),
             persistence,
             writer: std::sync::Mutex::new(None),
             history_written: Arc::default(),
@@ -455,12 +461,11 @@ impl Stores {
 
     pub fn add_history(&self, item: HistoryItem) {
         // A statement carrying a password is left out entirely when the preference says so.
-        if self
+        let skip = self
             .persistence
             .settings
-            .with_current(|s| s.ext.history_skip_secrets)
-            && gogosql_persistence::carries_secret(&item.sql)
-        {
+            .with_current(|s| s.ext.history_skip_secrets);
+        if gogosql_persistence::keep_statement(&item.sql, skip).is_none() {
             return;
         }
         self.write(StoreWrite::History(item.to_entry()));
@@ -514,23 +519,10 @@ impl Stores {
         self.persistence.imports.clone()
     }
 
-    /// A secret of the application itself (the assistant's API key) from the system keychain.
-    pub fn app_secret(&self, name: &str) -> Option<String> {
-        self.persistence
-            .secrets
-            .get(&format!("app:{name}"))
-            .ok()
-            .flatten()
-    }
-
     /// A handle on the keychain's application secrets for a background task: a failed read is
     /// an error (`Err`), told apart from a secret that is not there (`Ok(None)`).
     pub fn app_secrets(&self) -> AppSecrets {
         AppSecrets(self.persistence.secrets.clone())
-    }
-
-    pub fn set_app_secret(&self, name: &str, value: &str) -> GgsResult<()> {
-        self.app_secrets().write(name, value)
     }
 
     /// The names of a connection's secret parameters (engine password and tunnel secrets).

@@ -110,10 +110,15 @@ Programs of your own, started from the editor with the connection and the text i
 
 - **Where:** Preferences > **Extensions**: **Export pack…** and **Import pack…**.
 - **How:** a pack is a `*.gogosql-pack.json` file with the external tools, the editor templates
-  and the user reports. Importing merges by name: an item with the same name is replaced, the
-  others are added ("3 items imported."). The file is written and read in the background. A
-  file that is not a pack is refused with "The file
-  is not a GoGoSql extension pack.".
+  and the user reports. Importing merges templates and reports by name at once: an item with the
+  same name is replaced, the others are added ("3 items imported."). External tools are programs
+  the app starts, so a pack never adds or changes one on its own: the tools it would add or
+  change are listed under "The pack also adds or changes these external tools (programs the app
+  starts). They were not applied:", one line per tool with the program it starts ("psql starts
+  powershell"); **Apply them too** takes them, **Keep mine** leaves the list as it was. The file
+  is built, written and read in the background. A file that is not a pack is refused with "The
+  file is not a GoGoSql extension pack."; one that is not valid JSON with "The file is not a
+  valid extensions pack." (`GGS-SET-0002`) and the parser's message.
 
 ## Export and import of settings
 
@@ -127,8 +132,10 @@ Programs of your own, started from the editor with the connection and the text i
   keychain**, **External tools (programs
   the app starts)**, **Lock PIN**, **Safety rules per environment and the warning about writes
   without WHERE**, **History privacy and privacy mode** and **Idle lock and idle disconnection
-  timers**. **Apply them too** takes them from the file; **Keep mine**
-  leaves the current values. If a file job stops without an answer, "The file operation stopped
+  timers**; under the external tools, each tool the file adds or changes is listed with the
+  program it starts. **Apply them too** takes them from the file; **Keep mine**
+  leaves the current values. A file that is not valid settings JSON is refused with "The file is
+  not a valid GoGoSql settings file." (`GGS-SET-0001`) and the parser's message. If a file job stops without an answer, "The file operation stopped
   unexpectedly. Try again." is shown and the buttons are usable again. An API key that the system
   keychain refuses on **Save** is reported as "The API key could not be saved in the system
   keychain", with the keychain's message.
@@ -156,7 +163,7 @@ reach.
 
 - **Where:** Preferences > Privacy and security; Tools > Lock now (Ctrl+Alt+L) once a PIN is set.
 - **How:**
-  - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash and checked in constant time; when the system gives no random bytes for the salt, Set PIN shows the coded error (`GGS-SEC-0003`) and keeps the old PIN. It is a
+  - **Set PIN** (at least 4 characters) / **Remove PIN**. The PIN is stored as a salted, iterated hash, computed in the background (a spinner shows meanwhile), and checked in constant time; when the system gives no random bytes for the salt, Set PIN shows the coded error (`GGS-SEC-0003`) and keeps the old PIN. It is a
     convenience lock for an unattended window, not protection of the data: a short PIN read from
     a copied settings file can be found by trying them all.
   - **Lock after idle** (minutes, 0 = never) covers the window until the PIN is typed. The PIN

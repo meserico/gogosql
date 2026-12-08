@@ -313,6 +313,12 @@
   "Agg_Sum": "Somme",
   "Agg_SumShort": "somme {0}",
   "Agg_Title": "Agrégats de la sélection",
+  "Agg_Computing": "Calcul sur les cellules sélectionnées…",
+  "Compare_KeyNotOnRight": "{0} n'a pas de colonne du même nom à droite : il ne peut pas apparier les lignes.",
+  "Compare_KeysUnmatched": "Une colonne clé manque à droite : les lignes sont comparées par position.",
+  "Compare_DuplicateLeftKeys": "{0, plural, one {# ligne de gauche partage sa clé avec une autre} other {# lignes de gauche partagent leur clé avec d'autres}}",
+  "Grid_ReferenceNull": "La clé étrangère de cette ligne est NULL : elle ne désigne aucun enregistrement.",
+  "Grid_ValueHexCut": "Seuls les {0} premiers octets sont affichés en hexadécimal. Copier et Enregistrer dans un fichier prennent la valeur entière.",
   "App_StartFailed": "GoGoSql n’a pas pu ouvrir sa fenêtre : {0}",
   "App_Tagline": "EDI SQL multi-dialecte",
   "App_Title": "GoGoSql",
@@ -2669,5 +2675,12 @@
   "Ssh_JumpAuthAgent": "Agent SSH et fichiers de clé",
   "Plugins_Running": "En cours",
   "Plugins_StopRun": "Arrêter {0}",
-  "Plugins_Stopped": "{0} a été arrêté."
+  "Plugins_Stopped": "{0} a été arrêté.",
+  "Settings_ImportToolLine": "{0} lance {1}",
+  "Tools_PackHeldTitle": "Le pack ajoute ou modifie aussi ces outils externes (programmes lancés par l'application). Ils n'ont pas été appliqués :",
+  "Ai_KeyReadFailed": "Impossible de lire la clé d'API dans le trousseau du système.",
+  "Plugins_SaveFailed": "Impossible d'enregistrer les choix des plugins.",
+  "Plugins_StoreBusy": "Le magasin de plugins est occupé (chargement ou installation) ; réessayez dans un instant.",
+  "Settings_ImportInvalid": "Le fichier n'est pas un fichier de paramètres GoGoSql valide.",
+  "Tools_PackInvalid": "Le fichier n'est pas un pack d'extensions valide."
 }

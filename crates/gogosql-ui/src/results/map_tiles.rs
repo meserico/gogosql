@@ -29,10 +29,14 @@ enum Slot {
     Failed(Instant),
 }
 
+/// One tile: the hash of the URL template, then zoom, x and y. The URL itself is written only
+/// when the tile is fetched, never for every tile on every frame.
+type TileKey = (u64, u32, u32, u32);
+
 /// **Proxy** (GoF): a bounded, least-recently-used cache in front of the tile server.
 #[derive(Default)]
 struct TileCache {
-    tiles: HashMap<String, (Slot, u64)>,
+    tiles: HashMap<TileKey, (Slot, u64)>,
     /// Bumped on every use; an entry's stamp says when it was last used.
     clock: u64,
 }
@@ -47,19 +51,19 @@ impl TileCache {
 
     /// Stores a slot, dropping the least recently used tiles (never one still loading) beyond
     /// [`MAX_TILES`].
-    fn put(&mut self, url: String, slot: Slot) {
+    fn put(&mut self, key: TileKey, slot: Slot) {
         self.clock += 1;
-        self.tiles.insert(url, (slot, self.clock));
+        self.tiles.insert(key, (slot, self.clock));
         while self.tiles.len() > MAX_TILES {
             let oldest = self
                 .tiles
                 .iter()
                 .filter(|(_, (s, _))| !matches!(s, Slot::Loading))
                 .min_by_key(|(_, (_, used))| *used)
-                .map(|(url, _)| url.clone());
+                .map(|(key, _)| *key);
             match oldest {
-                Some(url) => {
-                    self.tiles.remove(&url);
+                Some(key) => {
+                    self.tiles.remove(&key);
                 }
                 None => break,
             }
@@ -150,6 +154,12 @@ impl MapView {
     /// Paints the tiles under the view (those not yet fetched are requested).
     pub fn paint_tiles(&self, ui: &Ui, template: &str) {
         let painter = ui.painter_at(self.rect);
+        let template_id = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            template.hash(&mut h);
+            h.finish()
+        };
         let n = 1i64 << self.zoom;
         let s = self.scale();
         let left = self.center.0 * s - f64::from(self.rect.width()) / 2.0;
@@ -162,8 +172,8 @@ impl MapView {
                 let wx = tx.rem_euclid(n) as u32;
                 let min = self.to_screen((tx as f64 / n as f64, ty as f64 / n as f64));
                 let rect = Rect::from_min_size(min, egui::vec2(TILE as f32, TILE as f32));
-                if let Some(texture) = tile(ui.ctx(), &tile_url(template, self.zoom, wx, ty as u32))
-                {
+                let key = (template_id, self.zoom, wx, ty as u32);
+                if let Some(texture) = tile(ui.ctx(), template, key) {
                     painter.image(
                         texture.id(),
                         rect,
@@ -178,11 +188,11 @@ impl MapView {
 
 /// The tile's texture once fetched; starts the fetch the first time (and again once a failure
 /// has expired).
-fn tile(ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
+fn tile(ctx: &egui::Context, template: &str, key: TileKey) -> Option<TextureHandle> {
     let mut tiles = cache().lock();
     tiles.clock += 1;
     let now = tiles.clock;
-    match tiles.tiles.get_mut(url) {
+    match tiles.tiles.get_mut(&key) {
         Some((Slot::Ready(t), used)) => {
             *used = now;
             return Some(t.clone());
@@ -192,7 +202,9 @@ fn tile(ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
             let Slot::Decoded(image) = std::mem::replace(slot, Slot::Loading) else {
                 return None;
             };
-            let texture = ctx.load_texture(format!("map_tile:{url}"), image, Default::default());
+            let (_, z, x, y) = key;
+            let texture =
+                ctx.load_texture(format!("map_tile:{z}/{x}/{y}"), image, Default::default());
             *slot = Slot::Ready(texture.clone());
             return Some(texture);
         }
@@ -204,14 +216,14 @@ fn tile(ctx: &egui::Context, url: &str) -> Option<TextureHandle> {
         ctx.request_repaint_after(Duration::from_millis(200));
         return None;
     }
-    tiles.put(url.to_string(), Slot::Loading);
-    let url = url.to_string();
+    tiles.put(key, Slot::Loading);
+    let url = tile_url(template, key.1, key.2, key.3);
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let slot = fetch(&url)
             .map(Slot::Decoded)
             .unwrap_or_else(|| Slot::Failed(Instant::now()));
-        cache().lock().put(url, slot);
+        cache().lock().put(key, slot);
         ctx.request_repaint();
     });
     None
@@ -273,13 +285,15 @@ mod tests {
     #[test]
     fn cache_is_bounded_and_keeps_recent_and_loading_tiles() {
         let mut cache = TileCache::default();
-        cache.put("loading".into(), Slot::Loading);
+        let loading = (1, 0, 0, 0);
+        cache.put(loading, Slot::Loading);
+        let key = |i: usize| (0, 5, i as u32, 0);
         for i in 0..MAX_TILES + 10 {
-            cache.put(format!("t{i}"), Slot::Failed(Instant::now()));
+            cache.put(key(i), Slot::Failed(Instant::now()));
         }
         assert_eq!(cache.tiles.len(), MAX_TILES);
-        assert!(cache.tiles.contains_key("loading"));
-        assert!(cache.tiles.contains_key(&format!("t{}", MAX_TILES + 9)));
-        assert!(!cache.tiles.contains_key("t0"));
+        assert!(cache.tiles.contains_key(&loading));
+        assert!(cache.tiles.contains_key(&key(MAX_TILES + 9)));
+        assert!(!cache.tiles.contains_key(&key(0)));
     }
 }

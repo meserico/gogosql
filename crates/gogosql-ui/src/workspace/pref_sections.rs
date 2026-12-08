@@ -12,14 +12,21 @@ use crate::state::AppState;
 use egui::{RichText, Ui};
 use gogosql_abstractions::{
     AiProvider, ConfirmStatements, ConnectionEnvironment, ExplorerLayout, ExtendedSettings,
-    ThemeChoice, UserSettings,
+    ExternalTool, ThemeChoice, UserSettings,
 };
 
 /// View state that is not a setting.
 #[derive(Default)]
 pub struct PrefView {
     pin: String,
+    /// The assistant's key, once read from the keychain.
     api_key: Option<String>,
+    /// The keychain read of the key, off the UI thread (a locked keychain may prompt and block).
+    api_key_job: Option<super::file_job::FileJob<gogosql_abstractions::GgsResult<Option<String>>>>,
+    /// Why the key could not be read, with its code.
+    api_key_error: Option<String>,
+    /// The PIN's salted hash, computed off the UI thread (a deliberately slow derivation).
+    pin_job: Option<super::file_job::FileJob<gogosql_abstractions::GgsResult<String>>>,
     /// Whether the key was edited: it is written with the other settings on Save, never on a
     /// focus change or on Cancel.
     api_key_edited: bool,
@@ -30,11 +37,39 @@ pub struct PrefView {
     file_job: Option<super::file_job::FileJob<SettingsIo>>,
     /// The guarded settings an imported file would change, waiting for the user's answer.
     held: Option<HeldImport>,
+    /// What the held card lists, built once per import.
+    held_lines: Option<Vec<String>>,
     extensions: super::extensions::ExtensionsView,
+    /// The keychain the dialog reads the assistant's key from; the profile's when `None`.
+    secrets: Option<crate::stores::AppSecrets>,
     plugins: super::plugins::PluginsView,
 }
 
 impl PrefView {
+    /// Reads the assistant's key from `secrets` instead of the profile's keychain (a headless
+    /// test drives a keychain that is slow or fails).
+    pub fn with_secrets(secrets: crate::stores::AppSecrets) -> Self {
+        Self {
+            secrets: Some(secrets),
+            ..Self::default()
+        }
+    }
+
+    /// The pack import of the Extensions section, as if its file had just been read.
+    pub fn receive_pack(&mut self, pack: super::extensions::Pack, tools: &[ExternalTool]) {
+        self.extensions.receive_pack(pack, tools);
+    }
+
+    /// A settings file just read: the one import rule applies it, holding back the guarded
+    /// settings for the user's answer. Returns the message the footer shows.
+    pub fn receive_settings(&mut self, file: UserSettings, edited: &mut UserSettings) -> String {
+        let (applied, held) = imported_from(file, edited);
+        *edited = applied;
+        self.held = held;
+        self.held_lines = None;
+        t("Settings_Imported").to_string()
+    }
+
     /// Writes what the dialog keeps outside the settings file (the assistant's key, in the
     /// keychain) when the user saves: on a background thread (a keychain call may block), and
     /// a failure is posted as a notification with the keychain's message.
@@ -601,17 +636,29 @@ fn privacy(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mut
                     t("Settings_Lock"),
                 );
                 if ui
-                    .add_enabled(view.pin.len() >= 4, egui::Button::new(t("Settings_SetPin")))
+                    .add_enabled(
+                        view.pin.len() >= 4 && view.pin_job.is_none(),
+                        egui::Button::new(t("Settings_SetPin")),
+                    )
                     .clicked()
                 {
-                    view.message = Some(match gogosql_persistence::salted_hash(&view.pin) {
-                        Ok(hash) => {
+                    let pin = std::mem::take(&mut view.pin);
+                    view.pin_job = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
+                        gogosql_persistence::salted_hash(&pin)
+                    }));
+                }
+                if view.pin_job.is_some() {
+                    ui.add(egui::Spinner::new());
+                }
+                if let Some(done) = super::file_job::take_finished(&mut view.pin_job) {
+                    view.message = Some(match done {
+                        Ok(Ok(hash)) => {
                             ext.lock_pin_hash = hash;
                             t("Settings_PinSet").to_string()
                         }
-                        Err(error) => crate::results::file_io::error_text(&error),
+                        Ok(Err(error)) => crate::results::file_io::error_text(&error),
+                        Err(lost) => lost,
                     });
-                    view.pin.clear();
                 }
                 if !ext.lock_pin_hash.is_empty() && ui.button(t("Settings_ClearPin")).clicked() {
                     ext.lock_pin_hash.clear();
@@ -679,13 +726,34 @@ fn assistant(
                 t("Settings_AiModel"),
             );
         });
-        let key = view.api_key.get_or_insert_with(|| {
-            state
-                .stores
-                .app_secret(super::ai::KEY_SECRET)
-                .unwrap_or_default()
-        });
+        if let Some(done) = super::file_job::take_finished(&mut view.api_key_job) {
+            match done {
+                Ok(Ok(key)) => view.api_key = Some(key.unwrap_or_default()),
+                Ok(Err(e)) => view.api_key_error = Some(key_read_error(&e)),
+                Err(lost) => view.api_key_error = Some(lost),
+            }
+        }
+        if view.api_key.is_none() && view.api_key_job.is_none() && view.api_key_error.is_none() {
+            let secrets = view
+                .secrets
+                .clone()
+                .unwrap_or_else(|| state.stores.app_secrets());
+            view.api_key_job = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
+                secrets.read(super::ai::KEY_SECRET)
+            }));
+        }
         f.row(ui, t("Settings_AiKey"), |ui| {
+            if let Some(error) = &view.api_key_error {
+                ui.colored_label(crate::theme::Palette::of(ui.ctx()).danger, error.as_str());
+                if ui.button(t("Common_Retry")).clicked() {
+                    view.api_key_error = None;
+                }
+                return;
+            }
+            let Some(key) = view.api_key.as_mut() else {
+                ui.add(egui::Spinner::new());
+                return;
+            };
             if crate::widgets::name_field(
                 ui.add(
                     egui::TextEdit::singleline(key)
@@ -704,6 +772,21 @@ fn assistant(
         f.check(ui, &mut ai.send_schema, t("Settings_AiSendSchema"));
         f.check(ui, &mut ai.auto_run_reads, t("Settings_AiAutoRun"));
     });
+}
+
+/// A file the user picked that is not what it should be, as a coded, localized message with the
+/// parser's own words as the technical detail. Shared by the settings and pack imports.
+pub fn coded_error(key: &str, code: &str, e: &dyn std::fmt::Display) -> String {
+    crate::results::file_io::error_text(&gogosql_abstractions::GgsError::detailed(
+        gogosql_abstractions::ErrorDetail::new(key)
+            .code(code)
+            .technical(e.to_string()),
+    ))
+}
+
+/// A failed keychain read of the assistant's key, with its code.
+fn key_read_error(e: &gogosql_abstractions::GgsError) -> String {
+    coded_error("Ai_KeyReadFailed", "GGS-AI-0006", e)
 }
 
 /// The largest settings file an import reads.
@@ -745,7 +828,60 @@ pub fn imported_from(
     (applied, held)
 }
 
+/// The lines a held import shows for external tools: every tool the import adds or changes,
+/// named with the program it would start. Shared by the settings import and the pack import.
+pub fn tool_changes(current: &[ExternalTool], incoming: &[ExternalTool]) -> Vec<String> {
+    incoming
+        .iter()
+        .filter(|tool| !current.contains(tool))
+        .map(|tool| {
+            crate::i18n::tf_strings(
+                "Settings_ImportToolLine",
+                &[tool.name.clone(), tool.program.clone()],
+            )
+        })
+        .collect()
+}
+
+/// The card of a held import: the title, one line per held item, then "Apply them too" or
+/// "Keep mine". Returns the user's answer. Shared by the settings import and the pack import.
+pub fn held_card(ui: &mut Ui, title: &str, lines: &[String]) -> Option<bool> {
+    let mut answer = None;
+    card(ui, None, |ui| {
+        ui.label(RichText::new(title).strong());
+        for line in lines {
+            ui.label(format!("• {line}"));
+        }
+        ui.horizontal(|ui| {
+            if ui.button(t("Settings_ImportApplyHeld")).clicked() {
+                answer = Some(true);
+            }
+            if ui.button(t("Settings_ImportKeepHeld")).clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    answer
+}
+
 impl HeldImport {
+    /// What the held card lists: each guarded setting, and under the external tools each tool
+    /// the file adds or changes.
+    pub fn lines(&self, current: &UserSettings) -> Vec<String> {
+        let mut lines = Vec::new();
+        for g in &self.guarded {
+            lines.push(t(g.label_key()).to_string());
+            if *g == Guarded::ExternalTools {
+                lines.extend(
+                    tool_changes(&current.ext.external_tools, &self.file.ext.external_tools)
+                        .into_iter()
+                        .map(|l| format!("  {l}")),
+                );
+            }
+        }
+        lines
+    }
+
     /// Applies the held settings too (the user agreed).
     pub fn apply(&self, into: &mut UserSettings) {
         for g in &self.guarded {
@@ -793,9 +929,16 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
         view.dialog = None;
         match (purpose, answer) {
             (DialogPurpose::Other(tag), Some(path)) if tag == "settings_export" => {
-                let json = serde_json::to_string_pretty(edited).unwrap_or_default();
+                // Serialized with the write, off the UI thread.
+                let settings = edited.clone();
                 view.file_job = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
-                    SettingsIo::Exported(std::fs::write(&path, json).map_err(|e| e.to_string()))
+                    SettingsIo::Exported(
+                        serde_json::to_vec_pretty(&settings)
+                            .map_err(|e| e.to_string())
+                            .and_then(|json| {
+                                std::fs::write(&path, json).map_err(|e| e.to_string())
+                            }),
+                    )
                 }));
             }
             (DialogPurpose::Other(tag), Some(path)) if tag == "settings_import" => {
@@ -806,7 +949,9 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
                             .and_then(|bytes| {
                                 serde_json::from_slice::<UserSettings>(&bytes)
                                     .map(Box::new)
-                                    .map_err(|e| e.to_string())
+                                    .map_err(|e| {
+                                        coded_error("Settings_ImportInvalid", "GGS-SET-0001", &e)
+                                    })
                             }),
                     )
                 }));
@@ -822,33 +967,16 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
             Err(lost) => lost,
             Ok(done) => match done {
                 SettingsIo::Exported(Ok(())) => t("Settings_Exported").to_string(),
-                SettingsIo::Imported(Ok(file)) => {
-                    let (applied, held) = imported_from(*file, edited);
-                    *edited = applied;
-                    view.held = held;
-                    t("Settings_Imported").to_string()
-                }
+                SettingsIo::Imported(Ok(file)) => view.receive_settings(*file, edited),
                 SettingsIo::Exported(Err(e)) | SettingsIo::Imported(Err(e)) => e,
             },
         });
     }
     if let Some(held) = &view.held {
-        let mut answer = None;
-        card(ui, None, |ui| {
-            ui.label(RichText::new(t("Settings_ImportHeldTitle")).strong());
-            for g in &held.guarded {
-                ui.label(format!("• {}", t(g.label_key())));
-            }
-            ui.horizontal(|ui| {
-                if ui.button(t("Settings_ImportApplyHeld")).clicked() {
-                    answer = Some(true);
-                }
-                if ui.button(t("Settings_ImportKeepHeld")).clicked() {
-                    answer = Some(false);
-                }
-            });
-        });
-        if let Some(apply) = answer {
+        // The lines are built when the import arrives, not every frame.
+        let lines = view.held_lines.get_or_insert_with(|| held.lines(edited));
+        if let Some(apply) = held_card(ui, t("Settings_ImportHeldTitle"), lines) {
+            view.held_lines = None;
             if apply {
                 held.apply(edited);
             }

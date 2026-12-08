@@ -313,6 +313,12 @@
   "Agg_Sum": "Sum",
   "Agg_SumShort": "sum {0}",
   "Agg_Title": "Selection aggregates",
+  "Agg_Computing": "Summing the selected cells…",
+  "Compare_KeyNotOnRight": "{0} has no column of the same name on the right, so it cannot match rows.",
+  "Compare_KeysUnmatched": "A key column is missing on the right: rows are compared by position.",
+  "Compare_DuplicateLeftKeys": "{0, plural, one {# left row shares its key with another} other {# left rows share their key with another}}",
+  "Grid_ReferenceNull": "The foreign key of this row is NULL: it points at no record.",
+  "Grid_ValueHexCut": "Only the first {0} bytes are shown in hex. Copy and Save to file take the whole value.",
   "App_StartFailed": "GoGoSql could not open its window: {0}",
   "App_Tagline": "Multi-dialect SQL IDE",
   "App_Title": "GoGoSql",
@@ -2669,5 +2675,12 @@
   "Ssh_JumpAuthAgent": "SSH agent and key files",
   "Plugins_Running": "Running",
   "Plugins_StopRun": "Stop {0}",
-  "Plugins_Stopped": "{0} was stopped."
+  "Plugins_Stopped": "{0} was stopped.",
+  "Settings_ImportToolLine": "{0} starts {1}",
+  "Tools_PackHeldTitle": "The pack also adds or changes these external tools (programs the app starts). They were not applied:",
+  "Ai_KeyReadFailed": "The API key could not be read from the system keychain.",
+  "Plugins_SaveFailed": "The plugin choices could not be saved.",
+  "Plugins_StoreBusy": "The plugin store is busy (loading or installing); try again in a moment.",
+  "Settings_ImportInvalid": "The file is not a valid GoGoSql settings file.",
+  "Tools_PackInvalid": "The file is not a valid extensions pack."
 }

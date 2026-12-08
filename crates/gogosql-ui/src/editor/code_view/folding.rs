@@ -405,16 +405,14 @@ impl DisplayMap {
         if self.hidden.is_empty() {
             return text.to_string();
         }
-        let chars: Vec<char> = text.chars().collect();
-        let mut out = String::with_capacity(text.len());
-        let mut at = 0;
-        for &(from, to) in self.hidden.iter() {
-            out.extend(&chars[at.min(chars.len())..from.min(chars.len())]);
-            out.push_str(PLACEHOLDER);
-            at = to;
-        }
-        out.extend(&chars[at.min(chars.len())..]);
-        out
+        // One walk over the text (no copy of it as chars): each hidden range becomes the
+        // placeholder.
+        let edits: Vec<(usize, usize, String)> = self
+            .hidden
+            .iter()
+            .map(|&(from, to)| (from, to, PLACEHOLDER.to_string()))
+            .collect();
+        super::edit::apply(text, &edits).0
     }
 }
 

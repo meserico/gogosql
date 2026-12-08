@@ -939,3 +939,59 @@ fn mcp_transactions_follow_the_session() {
     let t = table(&s, "mcp_tx");
     mcp_transaction_scenario(&s, &t, Some("BEGIN"));
 }
+
+/// Audit cycle 13: functions run by ALTER TABLE (defaults, USING) are classified, a session
+/// search path and DISCARD are refused read-only, EXPLAIN ANALYZE … INTO creates, and the
+/// statement after a routine body is checked. Each attack is refused and the table survives.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn mcp_cycle_thirteen_bypasses_are_refused() {
+    use gogosql_abstractions::{McpMode, McpPower};
+    let s = session();
+    let t = table(&s, "mcp_cycle13");
+    try_raw(&s, "DROP TABLE IF EXISTS it.mcp_c13_new");
+    let probe = format!(
+        "SELECT COUNT(*), SUM(qty), (SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = 'it' AND table_name = 'mcp_cycle13'), \
+         to_regclass('it.mcp_c13_new') IS NULL FROM {t}"
+    );
+    let read_only = McpMode::ReadOnly.preset();
+    mcp_refuses_all(
+        &s,
+        read_only,
+        &probe,
+        &[
+            "SET search_path = it, pg_catalog".to_string(),
+            "DISCARD ALL".to_string(),
+            format!("EXPLAIN ANALYZE SELECT * INTO it.mcp_c13_new FROM {t}"),
+            "SELECT pg_notify('c13', 'x')".to_string(),
+            "SELECT pg_stat_reset()".to_string(),
+        ],
+    );
+    let alter = read_only
+        .with(McpPower::Alter)
+        .with(McpPower::ExecuteFunctions);
+    mcp_refuses_all(
+        &s,
+        alter,
+        &probe,
+        &[
+            format!("ALTER TABLE {t} ADD COLUMN c13 text DEFAULT pg_read_file('/etc/hostname')"),
+            format!(
+                "ALTER TABLE {t} ALTER COLUMN code TYPE text USING pg_read_file('/etc/hostname')"
+            ),
+        ],
+    );
+    let create = read_only.with(McpPower::Create);
+    mcp_refuses_all(
+        &s,
+        create,
+        &probe,
+        &[format!(
+            "CREATE FUNCTION it.mcp_c13_f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; \
+             DROP TABLE {t}"
+        )],
+    );
+    try_raw(&s, "DROP FUNCTION IF EXISTS it.mcp_c13_f()");
+    mcp_with(&s, read_only, &format!("SELECT lower(name) FROM {t}")).expect("a built-in");
+}

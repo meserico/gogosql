@@ -954,3 +954,50 @@ fn mcp_read_only_transaction_holds() {
         .to_string();
     assert!(refused.contains("1456"), "{refused}");
 }
+
+/// Audit cycle 13: a wrapped routine hides its autonomous pragma and a quoted lower-case name is
+/// another routine than its upper-case twin; both are refused, and nothing is deleted. A plain
+/// built-in still passes.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn mcp_cycle_thirteen_wrapped_and_quoted_routines_are_refused() {
+    use gogosql_abstractions::McpMode;
+    let s = session();
+    let t = table(&s, "mcp_cycle13");
+    exec_raw(
+        &s,
+        &format!(
+            "BEGIN DBMS_DDL.CREATE_WRAPPED('CREATE OR REPLACE FUNCTION mcp_c13_wrapped \
+             RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN DELETE FROM {t}; COMMIT; \
+             RETURN 1; END;'); END;"
+        ),
+    );
+    exec_raw(
+        &s,
+        &format!(
+            "CREATE OR REPLACE FUNCTION \"mcp_c13_q\" RETURN NUMBER IS \
+             PRAGMA AUTONOMOUS_TRANSACTION; BEGIN DELETE FROM {t}; COMMIT; RETURN 1; END;"
+        ),
+    );
+    let probe = format!("SELECT COUNT(*) FROM {t}");
+    let read_only = McpMode::ReadOnly.preset();
+    mcp_refuses_all(
+        &s,
+        read_only,
+        &probe,
+        &[
+            "SELECT mcp_c13_wrapped FROM dual".to_string(),
+            "SELECT mcp_c13_wrapped() FROM dual".to_string(),
+            "SELECT \"mcp_c13_q\"() FROM dual".to_string(),
+            "SELECT \"mcp_c13_q\" FROM dual".to_string(),
+        ],
+    );
+    mcp_with(
+        &s,
+        read_only,
+        &format!("SELECT UPPER(name) FROM {t} WHERE id = 1"),
+    )
+    .expect("a built-in");
+    try_raw(&s, "DROP FUNCTION mcp_c13_wrapped");
+    try_raw(&s, "DROP FUNCTION \"mcp_c13_q\"");
+}

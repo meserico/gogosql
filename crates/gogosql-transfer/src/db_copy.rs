@@ -412,19 +412,27 @@ pub fn prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) ->
 /// `DROP TABLE IF EXISTS`: there the drop of "drop and create" runs only when a
 /// `SELECT * … WHERE 1 = 0` probe finds the table, so a target without it is created rather than
 /// failing on the drop.
-pub fn run_prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) -> GgsResult<()> {
+/// `cancel` stops the wait for the target's session and, through the driver, a statement that
+/// waits (on a lock, say).
+pub fn run_prepare_statements(
+    target: &Session,
+    map: &TableMap,
+    mode: TargetMode,
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
     let mut statements = prepare_statements(target, map, mode);
     if mode == TargetMode::Recreate && Engine::of(&target.provider().id()) == Engine::Generic {
         let dialect = target.dialect();
         let name = dialect.qualified_name(map.target_schema.as_deref(), &map.target_name);
-        let probe = target
-            .with_connection(|c| c.execute(&format!("SELECT * FROM {name} WHERE 1 = 0"), &[]));
+        let probe = target.with_connection_cancellable(cancel, |c| {
+            c.execute(&format!("SELECT * FROM {name} WHERE 1 = 0"), &[])
+        });
         if crate::service::table_probe(probe)?.is_none() && !statements.is_empty() {
             statements.remove(0);
         }
     }
     for sql in statements {
-        target.with_connection(|c| c.execute(&sql, &[]))?;
+        target.with_connection_cancellable(cancel, |c| c.execute(&sql, &[]))?;
     }
     Ok(())
 }
@@ -536,17 +544,25 @@ enum CopyPhase {
 /// whatever path the copy leaves by.
 struct ConstraintGuard<'a> {
     target: &'a Session,
+    /// Stops the reads and switches; the restore runs whatever the token says.
+    cancel: &'a CancellationToken,
     toggle: Option<ConstraintToggle>,
     off: bool,
 }
 
 impl<'a> ConstraintGuard<'a> {
     /// Reads the session's current setting (to restore it later); switches nothing yet.
-    fn new(target: &'a Session, engine: Engine, table: &str, enabled: bool) -> GgsResult<Self> {
+    fn new(
+        target: &'a Session,
+        cancel: &'a CancellationToken,
+        engine: Engine,
+        table: &str,
+        enabled: bool,
+    ) -> GgsResult<Self> {
         let toggle = if enabled {
             let previous = match constraint_state_query(engine) {
                 Some(sql) => target
-                    .with_connection(|c| c.query_strings(sql, &[]))?
+                    .with_connection_cancellable(cancel, |c| c.query_strings(sql, &[]))?
                     .into_iter()
                     .next(),
                 None => None,
@@ -557,6 +573,7 @@ impl<'a> ConstraintGuard<'a> {
         };
         Ok(Self {
             target,
+            cancel,
             toggle,
             off: false,
         })
@@ -573,7 +590,7 @@ impl<'a> ConstraintGuard<'a> {
         };
         if due && !self.off {
             self.target
-                .with_connection(|c| c.execute(&toggle.off, &[]))?;
+                .with_connection_cancellable(self.cancel, |c| c.execute(&toggle.off, &[]))?;
             self.off = true;
         }
         Ok(())
@@ -617,13 +634,14 @@ pub fn copy_table(
     // Switched off before the target is prepared and restored on every way out.
     let mut guard = ConstraintGuard::new(
         target,
+        cancel,
         target_engine,
         &target_name,
         options.disable_constraints,
     )?;
     let outcome = guard
         .switch_off(CopyPhase::BeforePrepare)
-        .and_then(|()| run_prepare_statements(target, map, options.mode))
+        .and_then(|()| run_prepare_statements(target, map, options.mode, cancel))
         .and_then(|()| guard.switch_off(CopyPhase::AfterPrepare))
         .and_then(|()| {
             copy_rows(
@@ -696,7 +714,7 @@ fn copy_rows(
     ) {
         Some(probe) => {
             let always = target
-                .with_connection(|c| c.query_strings(&probe, &[]))
+                .with_connection_cancellable(cancel, |c| c.query_strings(&probe, &[]))
                 .unwrap_or_default();
             columns
                 .iter()
@@ -721,9 +739,10 @@ fn copy_rows(
     let batch = options.batch_size.max(1);
     let mut written = 0u64;
 
-    // One block of rows, in its own transaction on the target.
+    // One block of rows, in its own transaction on the target. The token also stops a write
+    // that waits on a lock in the target, which may be the session the user's editor shares.
     let write_block = |block: &[Vec<Value>]| -> GgsResult<()> {
-        target.with_connection(|c| {
+        target.with_connection_cancellable(cancel, |c| {
             c.begin()?;
             let step = (|| -> GgsResult<()> {
                 if multi_row {
@@ -774,8 +793,8 @@ fn copy_rows(
     // Explicit values for an identity column, which the engine may refuse without being asked.
     let identity = match admin.identity_insert(td.as_ref(), target_name) {
         Some(identity) => {
-            let identity_columns =
-                target.with_connection(|c| c.query_strings(&identity.probe, &[]))?;
+            let identity_columns = target
+                .with_connection_cancellable(cancel, |c| c.query_strings(&identity.probe, &[]))?;
             columns
                 .iter()
                 .any(|c| {
@@ -788,7 +807,7 @@ fn copy_rows(
         None => None,
     };
     if let Some(identity) = &identity {
-        target.with_connection(|c| c.execute(&identity.on, &[]))?;
+        target.with_connection_cancellable(cancel, |c| c.execute(&identity.on, &[]))?;
     }
     // The source is read on a private connection, a batch at a time, so a large table is never
     // held in memory whole and the target (possibly the same session) stays free for the writes.

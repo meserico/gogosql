@@ -1459,3 +1459,39 @@ pub fn partial_composite_key_scenario(session: &Session, table: &str, drop: &str
         whole.identity
     );
 }
+
+/// Runs `sql` through the MCP guard with `powers` granted (procedures not allowed).
+#[allow(dead_code)]
+pub fn mcp_with(
+    s: &Session,
+    powers: gogosql_abstractions::McpPowers,
+    sql: &str,
+) -> Result<Vec<gogosql_data::DriverResult>, String> {
+    gogosql_data::mcp_exec::run_checked(
+        s,
+        sql,
+        gogosql_data::mcp_exec::McpGrant {
+            powers,
+            allow_procedures: false,
+        },
+        10,
+        &gogosql_abstractions::CancellationToken::new(),
+        |p| format!("{p:?}"),
+    )
+}
+
+/// Asserts that each statement is refused by the MCP guard with `powers`, and that `probe`
+/// (a query over the target table) reads the same before and after each attempt.
+#[allow(dead_code)]
+pub fn mcp_refuses_all(
+    s: &Session,
+    powers: gogosql_abstractions::McpPowers,
+    probe: &str,
+    statements: &[String],
+) {
+    let before = rows(s, probe);
+    for sql in statements {
+        assert!(mcp_with(s, powers, sql).is_err(), "must be refused: {sql}");
+        assert_eq!(rows(s, probe), before, "the table survives: {sql}");
+    }
+}

@@ -179,11 +179,12 @@ fn until(h: &mut Harness<'_, Screen>, mut done: impl FnMut(&Harness<'_, Screen>)
 fn plugin_dialogs_and_menu_exports_run_through_the_shell() {
     let mut h = harness();
     h.run_steps(2);
-    assert!(
+    // The plugin folder is opened in the background on first use.
+    until(&mut h, |h| {
         plugins::offers(h.state().app.as_ref().unwrap())
             .iter()
             .any(|o| o.title == "Ask")
-    );
+    });
 
     // ---- a declarative dialog, answered by the user -------------------------------------
     h.state_mut()

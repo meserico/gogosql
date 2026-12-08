@@ -124,13 +124,17 @@ pub fn xml_escape(s: &str) -> String {
 pub fn html(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
     let mut out = String::from("<table>\n  <thead>\n    <tr>");
     for c in columns {
-        out.push_str(&format!("<th>{}</th>", xml_escape(&c.name)));
+        out.push_str("<th>");
+        out.push_str(&xml_escape(&c.name));
+        out.push_str("</th>");
     }
     out.push_str("</tr>\n  </thead>\n  <tbody>\n");
     for row in rows {
         out.push_str("    <tr>");
         for v in row {
-            out.push_str(&format!("<td>{}</td>", xml_escape(&text_of(v, ""))));
+            out.push_str("<td>");
+            out.push_str(&xml_escape(&text_of(v, "")));
+            out.push_str("</td>");
         }
         out.push_str("</tr>\n");
     }
@@ -164,10 +168,11 @@ fn xml_forbidden(c: char) -> bool {
 /// An XML document, one element per row.
 pub fn xml(columns: &[&ResultColumn], rows: &[Vec<&Value>]) -> String {
     let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rows>\n");
+    // The element names, made once rather than for every cell.
+    let names: Vec<String> = columns.iter().map(|c| xml_name(&c.name)).collect();
     for row in rows {
         out.push_str("  <row>");
-        for (c, v) in columns.iter().zip(row) {
-            let name = xml_name(&c.name);
+        for (name, v) in names.iter().zip(row) {
             if v.is_null() {
                 out.push_str(&format!("<{name} null=\"true\"/>"));
             } else {
@@ -219,60 +224,52 @@ pub fn in_list(values: &[&Value], dialect: Option<&dyn Dialect>) -> String {
     out
 }
 
-/// A fixed-width text table.
+/// A fixed-width text table. Two passes over the rows (widths, then the lines), each cell's
+/// text made again in the second: the table is never held twice in memory.
 pub fn fixed_width(columns: &[&ResultColumn], rows: &[Vec<&Value>], null: &str) -> String {
-    let cells: Vec<Vec<String>> = rows
+    use std::fmt::Write;
+    const MAX_WIDTH: usize = 80;
+    let cell = |v: &Value| text_of(v, null).replace(['\n', '\r', '\t'], " ");
+    let mut widths: Vec<usize> = columns
         .iter()
-        .map(|r| {
-            r.iter()
-                .map(|v| text_of(v, null).replace(['\n', '\r', '\t'], " "))
-                .collect()
-        })
+        .map(|c| c.name.chars().count().min(MAX_WIDTH))
         .collect();
-    let widths: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, c)| {
-            cells
-                .iter()
-                .map(|r| r.get(i).map(|s| s.chars().count()).unwrap_or(0))
-                .chain(std::iter::once(c.name.chars().count()))
-                .max()
-                .unwrap_or(0)
-                .min(80)
-        })
-        .collect();
-    let pad = |s: &str, w: usize| {
-        let truncated: String = s.chars().take(w).collect();
-        format!("{truncated:<w$}")
+    for r in rows {
+        for (w, v) in widths.iter_mut().zip(r) {
+            if *w < MAX_WIDTH {
+                *w = (*w).max(cell(v).chars().count().min(MAX_WIDTH));
+            }
+        }
+    }
+    let pad = |out: &mut String, s: &str, w: usize| {
+        let at = s.char_indices().nth(w).map_or(s.len(), |(i, _)| i);
+        let shown = &s[..at];
+        let _ = write!(out, "{shown:<w$}");
     };
     let mut out = String::new();
-    out.push_str(
-        &columns
-            .iter()
-            .zip(&widths)
-            .map(|(c, w)| pad(&c.name, *w))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    for (i, (c, w)) in columns.iter().zip(&widths).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        pad(&mut out, &c.name, *w);
+    }
     out.push('\n');
-    out.push_str(
-        &widths
-            .iter()
-            .map(|w| "-".repeat(*w))
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
+    for (i, w) in widths.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.extend(std::iter::repeat_n('-', *w));
+    }
     out.push('\n');
-    for r in &cells {
-        out.push_str(
-            r.iter()
-                .zip(&widths)
-                .map(|(s, w)| pad(s, *w))
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim_end(),
-        );
+    for r in rows {
+        let line_start = out.len();
+        for (i, (v, w)) in r.iter().zip(&widths).enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            pad(&mut out, &cell(v), *w);
+        }
+        out.truncate(line_start + out[line_start..].trim_end().len());
         out.push('\n');
     }
     out
@@ -302,11 +299,17 @@ impl TextResult {
         let (tx, rx) = std::sync::mpsc::channel();
         let columns = set.columns.clone();
         let rows = set.rows.clone();
-        let table = set
-            .identity
-            .table_name
-            .clone()
-            .unwrap_or_else(|| "result".to_string());
+        // The INSERT target as the grid's "Copy as" names it: the engine's quoted, qualified
+        // name, or the bare table name quoted by the dialect, never a raw name.
+        let identity = &set.identity;
+        let table = match (&identity.qualified_name, &identity.table_name) {
+            (Some(qualified), _) if !qualified.is_empty() => qualified.clone(),
+            (_, Some(name)) if !name.is_empty() => match dialect.as_deref() {
+                Some(d) => d.quote_identifier(name),
+                None => gogosql_sql::dialect::ansi_quote_identifier(name),
+            },
+            _ => "result".to_string(),
+        };
         std::thread::spawn(move || {
             let _ = tx.send(by_hint(
                 hint,
@@ -342,22 +345,35 @@ impl TextResult {
 }
 
 /// A result written in the format a `/*hint*/` asked for.
-pub fn by_hint(
+/// Writes `rows` as `hint` asks. The internal columns (a hidden ROWID) are left out by the rule
+/// every result view shares (`shown_ordinals`): an INSERT naming them could not run. Only the
+/// transfer writers, which take owned rows, get a projected copy, and only when there is
+/// something to drop.
+fn by_hint(
     hint: FormatHint,
     columns: &[ResultColumn],
     rows: &[Vec<Value>],
     table: &str,
     dialect: Option<&dyn Dialect>,
 ) -> String {
-    let cols: Vec<&ResultColumn> = columns.iter().collect();
-    let refs: Vec<Vec<&Value>> = rows.iter().map(|r| r.iter().collect()).collect();
+    let shown = gogosql_abstractions::shown_ordinals(columns);
+    let cols: Vec<&ResultColumn> = shown.iter().map(|&c| &columns[c]).collect();
+    let refs: Vec<Vec<&Value>> = rows
+        .iter()
+        .map(|r| shown.iter().filter_map(|&c| r.get(c)).collect())
+        .collect();
     let via_transfer = |id: &str| {
         let context = gogosql_transfer::TransferContext {
             dialect: None,
             source_name: (!table.is_empty()).then(|| table.to_string()),
             ..Default::default()
         };
-        gogosql_transfer::copy_rows_as(id, columns, rows, &context)
+        if shown.len() == columns.len() {
+            gogosql_transfer::copy_rows_as(id, columns, rows, &context)
+        } else {
+            let (columns, rows) = gogosql_abstractions::project_shown(columns, rows);
+            gogosql_transfer::copy_rows_as(id, &columns, &rows, &context)
+        }
     };
     match hint {
         FormatHint::Csv => via_transfer("csv").unwrap_or_else(|_| {
@@ -424,6 +440,48 @@ mod tests {
             kind: ValueKind::Text,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn text_results_leave_out_hidden_columns() {
+        let mut rowid = col("ROWID");
+        rowid.hidden = true;
+        let mut name = col("name");
+        name.ordinal = 1;
+        let rows = vec![vec![Value::Text("AAAx".into()), Value::Text("ann".into())]];
+        for hint in [
+            FormatHint::Insert,
+            FormatHint::Csv,
+            FormatHint::Text,
+            FormatHint::Json,
+        ] {
+            let text = by_hint(hint, &[rowid.clone(), name.clone()], &rows, "emp", None);
+            assert!(!text.contains("ROWID"), "{text}");
+            assert!(!text.contains("AAAx"), "{text}");
+            assert!(text.contains("ann"), "{text}");
+        }
+    }
+
+    #[test]
+    fn fixed_width_pads_cuts_and_trims() {
+        let (a, b) = (col("id"), col("name"));
+        let long = Value::Text("x".repeat(100));
+        let rows = [Value::Int(7), Value::Text("a\tb".into())];
+        let text = fixed_width(
+            &[&a, &b],
+            &[
+                vec![&rows[0], &rows[1]],
+                vec![&rows[0], &Value::Null],
+                vec![&rows[0], &long],
+            ],
+            "NULL",
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], format!("id {:<80}", "name"));
+        assert_eq!(lines[1], format!("-- {}", "-".repeat(80)));
+        assert_eq!(lines[2], "7  a b");
+        assert_eq!(lines[3], "7  NULL");
+        assert_eq!(lines[4], format!("7  {}", "x".repeat(80)));
     }
 
     #[test]

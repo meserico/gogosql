@@ -495,9 +495,9 @@ impl Palette {
         }
     }
 
-    /// The hairline that separates the session strip from the title bar's gradient.
+    /// The faint hairline that separates the session strip from the title bar's gradient.
     pub fn title_bar_separator(&self) -> Color32 {
-        Color32::from_white_alpha(150)
+        Color32::from_white_alpha(50)
     }
 
     /// The colour of an environment badge, so production is never mistaken for development.

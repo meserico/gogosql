@@ -18,6 +18,9 @@ pub(crate) const HIGHLIGHT_LIMIT: usize = 512 * 1024;
 #[derive(Debug, Clone, Default)]
 pub struct Keywords {
     words: HashSet<String>,
+    /// A digest of the words, computed once: caches over the coloured text key on it, so two
+    /// lists with the same words share a layout and a new list always rebuilds it.
+    content_id: u64,
 }
 
 impl Keywords {
@@ -27,7 +30,25 @@ impl Keywords {
         for w in BASE_KEYWORDS {
             set.insert((*w).to_string());
         }
-        Self { words: set }
+        // Order-independent: the sum of each word's hash, plus the count.
+        let content_id = set
+            .iter()
+            .map(|w| {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                w.hash(&mut h);
+                h.finish()
+            })
+            .fold(set.len() as u64, u64::wrapping_add);
+        Self {
+            words: set,
+            content_id,
+        }
+    }
+
+    /// What the list holds, as a number: equal lists give equal ids.
+    pub fn content_id(&self) -> u64 {
+        self.content_id
     }
 
     pub fn contains(&self, word: &str) -> bool {
@@ -282,6 +303,11 @@ mod tests {
     fn the_job_holds_every_character() {
         let p = crate::theme::Palette::for_dark(false);
         let kw = Keywords::new(["SELECT"]);
+        assert_eq!(kw.content_id(), Keywords::new(["select"]).content_id());
+        assert_ne!(
+            kw.content_id(),
+            Keywords::new(["SELECT", "MERGE"]).content_id()
+        );
         let text = "select 'a' -- c\nfrom t where x = 1.5;";
         let job = layout_job(
             text,

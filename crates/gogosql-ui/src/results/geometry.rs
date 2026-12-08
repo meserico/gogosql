@@ -477,11 +477,16 @@ fn sqlserver(bytes: &[u8], geography: bool) -> Option<Geometry> {
 /// GEOMETRYCOLLECTION, with Z / M / ZM coordinates), optionally after an `SRID=…;` prefix.
 pub fn parse_wkt(text: &str) -> Option<Vec<Vec<(f64, f64)>>> {
     let t = text.trim();
+    // Prefixes compared in place: any text cell comes here, and copying a long one in upper
+    // case only to read its first word would cost as much as the text.
+    let starts_with = |text: &str, word: &str| {
+        text.get(..word.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(word))
+    };
     let t = match t.split_once(';') {
-        Some((srid, rest)) if srid.to_uppercase().starts_with("SRID=") => rest.trim(),
+        Some((srid, rest)) if starts_with(srid, "SRID=") => rest.trim(),
         _ => t,
     };
-    let upper = t.to_uppercase();
     let known = [
         "POINT",
         "LINESTRING",
@@ -493,7 +498,7 @@ pub fn parse_wkt(text: &str) -> Option<Vec<Vec<(f64, f64)>>> {
         "CIRCULARSTRING",
         "TRIANGLE",
     ];
-    if !known.iter().any(|k| upper.starts_with(k)) {
+    if !known.iter().any(|k| starts_with(t, k)) {
         return None;
     }
     let body = &t[t.find('(')?..];
@@ -556,6 +561,11 @@ mod tests {
         assert_eq!(g.parts, vec![vec![(1.0, 2.0)]]);
         assert_eq!(parse_wkt("POINT (1 2)").unwrap(), vec![vec![(1.0, 2.0)]]);
         assert!(parse_wkt("hello").is_none());
+        assert_eq!(
+            parse_wkt("srid=4326;point(3 4)").unwrap(),
+            vec![vec![(3.0, 4.0)]]
+        );
+        assert!(parse_wkt("é").is_none());
     }
 
     #[test]

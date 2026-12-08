@@ -152,12 +152,13 @@ pub fn text_result(
         super::text_formats::TextResult::Writing(_) => None,
     };
     crate::widgets::toolbar(ui, |ui| {
-        ui.label(
-            RichText::new(statement.text.lines().next().unwrap_or_default())
-                .monospace()
-                .size(12.0)
-                .color(p.muted),
-        );
+        // The first line, cut at 200 chars: a minified script can be one line of megabytes.
+        let first = statement.text.lines().next().unwrap_or_default();
+        let first = &first[..first
+            .char_indices()
+            .nth(200)
+            .map_or(first.len(), |(i, _)| i)];
+        ui.label(RichText::new(first).monospace().size(12.0).color(p.muted));
         if let Some((text, shown)) = ready
             && shown < text.len()
         {
@@ -227,14 +228,19 @@ pub fn error(ui: &mut Ui, statement: &StatementInfo, error: &ErrorDetail) -> Opt
     let p = Palette::of(ui.ctx());
     let mut event = None;
     card(ui, p.danger, icons::ERROR, t("Results_Failed"), |ui| {
+        let message = error_text(error);
+        let differs = |technical: &&str| *technical != message;
+        let technical = error
+            .technical_message
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .filter(differs);
         ui.add(
-            egui::Label::new(RichText::new(error_text(error)).color(p.foreground))
+            egui::Label::new(RichText::new(&message).color(p.foreground))
                 .wrap()
                 .selectable(true),
         );
-        if let Some(technical) = error.technical_message.as_deref().filter(|m| !m.is_empty())
-            && technical != error_text(error)
-        {
+        if let Some(technical) = technical {
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(

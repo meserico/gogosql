@@ -778,3 +778,41 @@ fn mcp_transactions_follow_the_session() {
 fn data_editor_partial_composite_key_is_not_editable() {
     partial_composite_key_scenario(&session(), "it.ck_part", "DROP TABLE IF EXISTS it.ck_part");
 }
+
+/// Audit cycle 13: CREATE TABLE … SELECT without AS is read as a query, ALTER TABLE defaults are
+/// classified, and the statement after a routine body is checked. Each attack is refused and
+/// the table survives.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn mcp_cycle_thirteen_bypasses_are_refused() {
+    use gogosql_abstractions::{McpMode, McpPower};
+    let s = session();
+    let t = table(&s, "mcp_cycle13");
+    try_raw(&s, "DROP TABLE IF EXISTS it.mcp_c13_loot");
+    try_raw(&s, "DROP PROCEDURE IF EXISTS it.mcp_c13_p");
+    let probe = format!(
+        "SELECT COUNT(*), SUM(qty), (SELECT COUNT(*) FROM information_schema.columns \
+         WHERE table_schema = 'it' AND table_name = 'mcp_cycle13'), \
+         (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'it' \
+         AND table_name = 'mcp_c13_loot') FROM {t}"
+    );
+    let read_only = McpMode::ReadOnly.preset();
+    let ddl = read_only
+        .with(McpPower::Create)
+        .with(McpPower::Alter)
+        .with(McpPower::ExecuteFunctions);
+    mcp_refuses_all(
+        &s,
+        ddl,
+        &probe,
+        &[
+            "CREATE TABLE it.mcp_c13_loot SELECT LOAD_FILE('/etc/hostname') AS x".to_string(),
+            "CREATE TABLE it.mcp_c13_loot (x text) SELECT LOAD_FILE('/etc/hostname') AS x"
+                .to_string(),
+            format!("ALTER TABLE {t} ADD COLUMN c13 text DEFAULT (LOAD_FILE('/etc/hostname'))"),
+            format!("CREATE PROCEDURE it.mcp_c13_p() SELECT 1 AS begin; DROP TABLE {t}"),
+        ],
+    );
+    try_raw(&s, "DROP PROCEDURE IF EXISTS it.mcp_c13_p");
+    mcp_with(&s, read_only, &format!("SELECT name FROM {t} WHERE id = 1")).expect("a plain read");
+}

@@ -328,7 +328,7 @@ fn is_routine_start(words: &[String], options: &SplitterOptions) -> bool {
 }
 
 /// One word's effect on the open block count: the new count and how many words it consumed.
-fn block_step(depth: usize, word: &str, next: &str) -> (usize, usize) {
+pub(crate) fn block_step(depth: usize, word: &str, next: &str) -> (usize, usize) {
     match word {
         "BEGIN"
             if !matches!(

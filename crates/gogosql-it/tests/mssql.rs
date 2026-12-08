@@ -1011,3 +1011,40 @@ fn table_designer_default_constraints() {
     );
     assert_eq!(left[0][0].as_deref(), Some("1"));
 }
+
+/// Audit cycle 13: no statement ends the scan of a batch, foreign-key words are matched by their
+/// whole shape, system procedures need their system name, and a number glued to a keyword is
+/// read apart, as the server reads it. Each attack is refused and the table survives.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn mcp_cycle_thirteen_bypasses_are_refused() {
+    use gogosql_abstractions::{McpMode, McpPower};
+    let s = session();
+    let t = table(&s, "mcp_cycle13");
+    let probe = format!("SELECT COUNT(*), SUM(qty) FROM {t}");
+    let read_only = McpMode::ReadOnly.preset();
+    let attacks: Vec<String> = [
+        format!("EXEC sp_help N'{t}' DROP TABLE {t}"),
+        format!("sp_help '{t}' COMMIT DROP TABLE {t}"),
+        format!("EXEC sp_who EXEC ('DROP TABLE {t}')"),
+        format!("SET NOCOUNT ON DELETE NO FROM {t} AS NO"),
+        format!("SET ANSI_NULLS ON UPDATE NO SET qty = 0 FROM {t} AS NO"),
+        format!("SELECT 1DELETE FROM {t}"),
+        format!("SELECT 1.DELETE FROM {t}"),
+        format!("SELECT 1 SET IDENTITY_INSERT {t} ON"),
+        "EXEC it.dbo.sp_who2".to_string(),
+        format!("DECLARE c CURSOR FOR SELECT id FROM {t} FOR UPDATE SET IDENTITY_INSERT {t} ON"),
+    ]
+    .into();
+    mcp_refuses_all(&s, read_only, &probe, &attacks);
+    // With Create granted, a later DROP in the batch still needs Drop.
+    let create = read_only.with(McpPower::Create);
+    mcp_refuses_all(
+        &s,
+        create,
+        &probe,
+        &[format!("CREATE TABLE #c13 (a int) DROP TABLE {t}")],
+    );
+    mcp_with(&s, read_only, &format!("EXEC sp_help N'{t}'")).expect("a system read");
+    mcp_with(&s, read_only, "SELECT 1e1 AS x, 0x1F AS y").expect("plain numbers");
+}

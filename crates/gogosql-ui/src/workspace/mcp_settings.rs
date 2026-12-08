@@ -254,14 +254,17 @@ fn status_ui(ui: &mut egui::Ui, state: &AppState, danger: egui::Color32) {
             .max_height(200.0)
             .show(ui, |ui| {
                 mcp::visit_log(100, |e| {
+                    // Privacy mode masks the client's address and the connection names the
+                    // client sent, as the approval window does.
+                    let detail = crate::workspace::redact_sessions(state, &e.detail);
                     ui.label(
                         egui::RichText::new(format!(
                             "{}  {}  {}  {}  → {}",
                             e.at.format("%H:%M:%S"),
-                            e.peer,
+                            crate::workspace::private_text(state, &e.peer),
                             e.tool,
-                            e.detail.replace('\n', " "),
-                            e.outcome
+                            detail.replace('\n', " "),
+                            crate::workspace::redact_sessions(state, &e.outcome)
                         ))
                         .monospace()
                         .small(),

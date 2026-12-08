@@ -109,6 +109,8 @@ struct StdioHost {
     saved: Vec<ConnectionDescriptor>,
     manager: ConnectionManager,
     open: Mutex<Vec<Arc<Session>>>,
+    /// The history's "Don't keep statements with passwords" preference, for the log file.
+    skip_secrets: bool,
 }
 
 impl StdioHost {
@@ -184,6 +186,9 @@ impl McpHost for StdioHost {
         let detail: String = detail.chars().take(300).collect();
         tracing::info!(target: "gogosql_ui", "MCP {peer} {tool} {detail:?} -> {outcome}");
     }
+    fn skip_secrets(&self) -> bool {
+        self.skip_secrets
+    }
     fn instructions(&self) -> &'static str {
         "GoGoSql database client. Use list_connections first: it lists the saved connections \
          you may use, each opened on first use. Only the tools the user's MCP powers allow are \
@@ -197,6 +202,9 @@ pub fn serve(
     input: impl BufRead,
     mut output: impl Write,
 ) -> std::io::Result<()> {
+    // The calls stop when the process does; each call also has its own deadline. A closed
+    // input is not a cancellation: a client may send its requests and close the pipe at once.
+    let cancel = CancellationToken::new();
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
@@ -207,11 +215,11 @@ pub fn serve(
             Ok(Json::Array(batch)) => {
                 let answers: Vec<Json> = batch
                     .iter()
-                    .filter_map(|m| mcp_tools::rpc(m, "stdio", host))
+                    .filter_map(|m| mcp_tools::rpc(m, "stdio", host, &cancel))
                     .collect();
                 (!answers.is_empty()).then_some(Json::Array(answers))
             }
-            Ok(m) => mcp_tools::rpc(&m, "stdio", host),
+            Ok(m) => mcp_tools::rpc(&m, "stdio", host, &cancel),
         };
         if let Some(answer) = answer {
             writeln!(output, "{answer}")?;
@@ -233,10 +241,7 @@ pub fn run(args: Vec<String>) -> i32 {
             return 2;
         }
     };
-    let paths = match std::env::var_os("GOGOSQL_DATA_DIR") {
-        Some(dir) => gogosql_core::AppPaths::with_user_data_dir(dir),
-        None => gogosql_core::AppPaths::new(),
-    };
+    let paths = crate::stores::app_paths();
     let _ = paths.ensure_created();
     let _logging = gogosql_core::init_logging(&paths);
     let registry = gogosql_providers::registry();
@@ -261,6 +266,7 @@ pub fn run(args: Vec<String>) -> i32 {
         saved,
         manager: ConnectionManager::new(registry),
         open: Mutex::new(Vec::new()),
+        skip_secrets: stores.current_settings().ext.history_skip_secrets,
     };
     tracing::info!(target: "gogosql_ui", "MCP stdio server started");
     let result = serve(&host, std::io::stdin().lock(), std::io::stdout().lock());
@@ -301,6 +307,46 @@ mod tests {
         fn instructions(&self) -> &'static str {
             "test"
         }
+    }
+
+    /// Keeps what reaches the log.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+    impl McpHost for Recorder {
+        fn settings(&self) -> McpSettings {
+            Fake.settings()
+        }
+        fn connections(&self) -> Vec<Json> {
+            Vec::new()
+        }
+        fn session(&self, key: &str) -> Result<Arc<Session>, String> {
+            Fake.session(key)
+        }
+        fn approve(&self, _: &str, _: &str) -> bool {
+            false
+        }
+        fn record(&self, _: &str, _: &str, detail: &str, _: &str) {
+            self.0.lock().push(detail.to_string());
+        }
+        fn instructions(&self) -> &'static str {
+            "test"
+        }
+    }
+
+    #[test]
+    fn a_statement_with_a_password_never_reaches_the_log() {
+        let host = Recorder::default();
+        let input = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_query","arguments":{"connection":"x","sql":"ALTER USER app PASSWORD 'S3cret!'"}}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_query","arguments":{"connection":"x","sql":"SELECT 1"}}}"#,
+            "\n",
+        );
+        serve(&host, input.as_bytes(), &mut Vec::new()).unwrap();
+        let log = host.0.lock();
+        assert_eq!(log.len(), 2);
+        assert!(!log[0].contains("S3cret"), "{}", log[0]);
+        assert_eq!(log[1], "SELECT 1");
     }
 
     #[test]

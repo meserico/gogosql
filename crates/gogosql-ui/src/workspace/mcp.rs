@@ -68,6 +68,10 @@ struct Shared {
     next_id: AtomicU64,
     ctx: egui::Context,
     library: super::mcp_tools::Library,
+    /// The server's lifetime: cancelled on stop, it stops every call still running.
+    cancel: gogosql_abstractions::CancellationToken,
+    /// The history's "Don't keep statements with passwords" preference, for the log.
+    skip_secrets: AtomicBool,
 }
 
 struct Running {
@@ -88,6 +92,7 @@ impl Running {
     /// 100 ms), so the port is free for the next bind.
     fn shut_down(mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.shared.cancel.cancel();
         reject_all(&self.shared);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -262,6 +267,10 @@ pub fn frame(state: &mut AppState, ctx: &egui::Context) {
         *running.shared.sessions.lock() = state.sessions().to_vec();
         running.pushed = Some((settings.clone(), fingerprint.0, fingerprint.1));
     }
+    running
+        .shared
+        .skip_secrets
+        .store(state.settings.ext.history_skip_secrets, Ordering::Relaxed);
     let shared = running.shared.clone();
     drop(guard);
     approvals_ui(ctx, &shared);
@@ -403,6 +412,8 @@ fn start(
         next_id: AtomicU64::new(1),
         ctx: ctx.clone(),
         library,
+        cancel: gogosql_abstractions::CancellationToken::new(),
+        skip_secrets: AtomicBool::new(true),
     });
     let stop = Arc::new(AtomicBool::new(false));
     let host = if bind.1 { "0.0.0.0" } else { "127.0.0.1" };
@@ -586,11 +597,14 @@ fn handle(mut stream: TcpStream, peer: &str, shared: &Shared) -> std::io::Result
         let error = super::mcp_tools::parse_error();
         return respond(&mut stream, "400 Bad Request", Some(&error));
     };
+    // The calls of this request stop with the server, or when the client hangs up.
+    let watch = ClientWatch::start(&stream, &shared.cancel);
+    let cancel = watch.token();
     match message {
         Json::Array(batch) => {
             let answers: Vec<Json> = batch
                 .iter()
-                .filter_map(|m| super::mcp_tools::rpc(m, peer, shared))
+                .filter_map(|m| super::mcp_tools::rpc(m, peer, shared, cancel))
                 .collect();
             if answers.is_empty() {
                 respond(&mut stream, "202 Accepted", None)
@@ -598,10 +612,66 @@ fn handle(mut stream: TcpStream, peer: &str, shared: &Shared) -> std::io::Result
                 respond(&mut stream, "200 OK", Some(&Json::Array(answers)))
             }
         }
-        m => match super::mcp_tools::rpc(&m, peer, shared) {
+        m => match super::mcp_tools::rpc(&m, peer, shared, cancel) {
             Some(answer) => respond(&mut stream, "200 OK", Some(&answer)),
             None => respond(&mut stream, "202 Accepted", None),
         },
+    }
+}
+
+/// Watches a request's connection while its calls run: when the client closes it, the
+/// request's token is cancelled, so the calls stop instead of holding the user's session for a
+/// client that is gone. Dropping the watch stops it.
+struct ClientWatch {
+    token: gogosql_abstractions::CancellationToken,
+    done: Arc<AtomicBool>,
+}
+
+impl ClientWatch {
+    fn start(stream: &TcpStream, server: &gogosql_abstractions::CancellationToken) -> Self {
+        let token = gogosql_abstractions::CancellationToken::child_of(server);
+        let done = Arc::new(AtomicBool::new(false));
+        if let Ok(probe) = stream.try_clone() {
+            let (t, d) = (token.clone(), done.clone());
+            let _ = std::thread::Builder::new()
+                .name("gogosql-mcp-watch".into())
+                .spawn(move || {
+                    let _ = probe.set_read_timeout(Some(Duration::from_millis(250)));
+                    let mut byte = [0u8; 1];
+                    while !d.load(Ordering::SeqCst) {
+                        match probe.peek(&mut byte) {
+                            Ok(0) => {
+                                t.cancel();
+                                return;
+                            }
+                            // Bytes after the request (a pipelined one): nothing to judge.
+                            Ok(_) => std::thread::sleep(Duration::from_millis(250)),
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock
+                                        | std::io::ErrorKind::TimedOut
+                                        | std::io::ErrorKind::Interrupted
+                                ) => {}
+                            Err(_) => {
+                                t.cancel();
+                                return;
+                            }
+                        }
+                    }
+                });
+        }
+        Self { token, done }
+    }
+
+    fn token(&self) -> &gogosql_abstractions::CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for ClientWatch {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
     }
 }
 
@@ -671,6 +741,9 @@ impl super::mcp_tools::McpHost for Shared {
     }
     fn record(&self, peer: &str, tool: &str, detail: &str, outcome: &str) {
         record(self, peer, tool, detail, outcome);
+    }
+    fn skip_secrets(&self) -> bool {
+        self.skip_secrets.load(Ordering::Relaxed)
     }
     fn library(&self) -> Option<&super::mcp_tools::Library> {
         Some(&self.library)

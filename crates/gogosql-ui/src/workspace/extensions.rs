@@ -452,7 +452,8 @@ pub fn export_pack(tools: &[ExternalTool]) -> Pack {
 
 /// Reads a pack; refuses files that are not packs.
 pub fn read_pack(text: &str) -> Result<Pack, String> {
-    let pack: Pack = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let pack: Pack = serde_json::from_str(text)
+        .map_err(|e| super::pref_sections::coded_error("Tools_PackInvalid", "GGS-SET-0002", &e))?;
     if pack.format != PACK_FORMAT {
         return Err(t("Tools_NotAPack").to_string());
     }
@@ -469,14 +470,33 @@ fn merge<T: Clone>(into: &mut Vec<T>, from: &[T], name: impl Fn(&T) -> &str) -> 
     from.len()
 }
 
-/// Merges a pack (same names are replaced); returns how many items it brought.
-pub fn import_pack(pack: &Pack, tools: &mut Vec<ExternalTool>) -> usize {
-    let mut count = merge(tools, &pack.tools, |t| t.name.as_str());
+/// What a pack import did: the templates and reports it merged at once, and the external tools
+/// it would add or change, held back like a settings import holds them (programs the app
+/// starts never change without the user agreeing).
+pub struct PackImport {
+    pub applied: usize,
+    /// The tool list with the pack merged in, when it differs from the current one.
+    pub held_tools: Option<Vec<ExternalTool>>,
+}
+
+/// Merges a pack (same names are replaced): templates and reports at once, the tools held.
+pub fn import_pack(pack: &Pack, tools: &[ExternalTool]) -> PackImport {
+    let mut applied = 0;
     crate::workbench::prefs::update(|p| {
-        count += merge(&mut p.templates, &pack.templates, |t| t.name.as_str());
-        count += merge(&mut p.reports, &pack.reports, |r| r.name.as_str());
+        applied += merge(&mut p.templates, &pack.templates, |t| t.name.as_str());
+        applied += merge(&mut p.reports, &pack.reports, |r| r.name.as_str());
     });
-    count
+    PackImport {
+        applied,
+        held_tools: merged_tools(tools, &pack.tools),
+    }
+}
+
+/// `tools` with `incoming` merged by name, or `None` when that changes nothing.
+fn merged_tools(tools: &[ExternalTool], incoming: &[ExternalTool]) -> Option<Vec<ExternalTool>> {
+    let mut merged = tools.to_vec();
+    merge(&mut merged, incoming, |t| t.name.as_str());
+    (merged != tools).then_some(merged)
 }
 
 /// The preferences section: the tools' editor and the packs.
@@ -486,6 +506,24 @@ pub struct ExtensionsView {
     /// The pack file being written or read off the UI thread.
     file_job: Option<super::file_job::FileJob<PackIo>>,
     message: Option<String>,
+    /// The tool list a pack would bring, waiting for the user's answer, with the lines the
+    /// card lists (each new or changed tool and its program).
+    held: Option<(Vec<ExternalTool>, Vec<String>)>,
+}
+
+impl ExtensionsView {
+    /// A pack just read: templates and reports merge at once, the tools wait for the user's
+    /// answer. Returns the message the section shows (also kept for it).
+    pub fn receive_pack(&mut self, pack: Pack, tools: &[ExternalTool]) -> String {
+        let done = import_pack(&pack, tools);
+        self.held = done.held_tools.map(|merged| {
+            let lines = super::pref_sections::tool_changes(tools, &merged);
+            (merged, lines)
+        });
+        let message = tf_strings("Tools_PackImported", &[done.applied.to_string()]);
+        self.message = Some(message.clone());
+        message
+    }
 }
 
 pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &mut ExtensionsView) {
@@ -599,9 +637,16 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
         view.dialog = None;
         if let (DialogPurpose::Other(tag), Some(path)) = (purpose, answer) {
             view.file_job = Some(if tag == "pack_export" {
-                let json = serde_json::to_string_pretty(&export_pack(tools)).unwrap_or_default();
+                // Serialized with the write, off the UI thread.
+                let pack = export_pack(tools);
                 super::file_job::FileJob::spawn(ui.ctx(), move || {
-                    PackIo::Exported(std::fs::write(&path, json).map_err(|e| e.to_string()))
+                    PackIo::Exported(
+                        serde_json::to_vec_pretty(&pack)
+                            .map_err(|e| e.to_string())
+                            .and_then(|json| {
+                                std::fs::write(&path, json).map_err(|e| e.to_string())
+                            }),
+                    )
                 })
             } else {
                 super::file_job::FileJob::spawn(ui.ctx(), move || {
@@ -621,13 +666,18 @@ pub fn preferences_ui(ui: &mut egui::Ui, tools: &mut Vec<ExternalTool>, view: &m
             Err(lost) => lost,
             Ok(done) => match done {
                 PackIo::Exported(Ok(())) => t("Tools_PackExported").to_string(),
-                PackIo::Read(Ok(pack)) => tf_strings(
-                    "Tools_PackImported",
-                    &[import_pack(&pack, tools).to_string()],
-                ),
+                PackIo::Read(Ok(pack)) => view.receive_pack(pack, tools),
                 PackIo::Exported(Err(e)) | PackIo::Read(Err(e)) => e,
             },
         });
+    }
+    if let Some((merged, lines)) = &view.held
+        && let Some(apply) = super::pref_sections::held_card(ui, t("Tools_PackHeldTitle"), lines)
+    {
+        if apply {
+            *tools = merged.clone();
+        }
+        view.held = None;
     }
     if let Some(m) = &view.message {
         crate::widgets::hint(ui, m.clone());
@@ -661,6 +711,35 @@ mod tests {
             substitute("${database} ${text} ${", &v),
             "${text} secret ${"
         );
+    }
+
+    #[test]
+    fn a_pack_never_replaces_a_tool_on_its_own() {
+        let mine = ExternalTool {
+            name: "psql".into(),
+            program: "psql".into(),
+            ..Default::default()
+        };
+        let other = ExternalTool {
+            program: "powershell".into(),
+            ..mine.clone()
+        };
+        let pack = Pack {
+            format: PACK_FORMAT.into(),
+            version: 1,
+            name: "p".into(),
+            tools: vec![other.clone()],
+            templates: Vec::new(),
+            reports: Vec::new(),
+        };
+        let current = vec![mine.clone()];
+        let done = import_pack(&pack, &current);
+        assert_eq!(current, vec![mine.clone()], "unchanged until confirmed");
+        assert_eq!(done.held_tools, Some(vec![other.clone()]));
+        let lines = crate::workspace::pref_sections::tool_changes(&current, &[other]);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("powershell"), "{lines:?}");
+        assert!(merged_tools(&current, &current).is_none());
     }
 
     #[test]

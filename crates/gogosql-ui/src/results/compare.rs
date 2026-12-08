@@ -225,6 +225,9 @@ fn diff_until(
         .map(|k| pairs.get(*k).and_then(|p| Some((p.left?, p.right?))))
         .collect();
     let mut out = Vec::new();
+    // A key column missing on the right cannot match rows: the comparison goes by position and
+    // says so (the keys menu offers only matched columns, but the engine's key may not be).
+    let keys_unmatched = !keys.is_empty() && key_columns.is_none();
     let key_columns = match key_columns {
         Some(k) if !k.is_empty() => k,
         _ => {
@@ -241,7 +244,9 @@ fn diff_until(
                     (l, r) => only(l, r, RowDiff::OnlyRight),
                 });
             }
-            return Some(Diffed::new(out, 0));
+            let mut done = Diffed::new(out, 0, 0);
+            done.keys_unmatched = keys_unmatched;
+            return Some(done);
         }
     };
     fn key_of<'a>(
@@ -272,14 +277,19 @@ fn diff_until(
     }
     let duplicates = right_index.values().map(|rows| rows.len() - 1).sum();
     let mut matched = vec![false; right.rows.rows.len()];
+    // Left keys seen, to count the left rows sharing one.
+    let mut left_seen: HashSet<Vec<KeyPart<'_>>> = HashSet::new();
+    let mut left_duplicates = 0;
     for (l, row) in left.rows.rows.iter().enumerate() {
         if stop(l) {
             return None;
         }
-        match right_index
-            .get_mut(&key_of(row, &key_columns, false))
-            .and_then(|rows| rows.pop_front())
-        {
+        let key = key_of(row, &key_columns, false);
+        let paired = right_index.get_mut(&key).and_then(|rows| rows.pop_front());
+        if !left_seen.insert(key) {
+            left_duplicates += 1;
+        }
+        match paired {
             Some(r) => {
                 matched[r] = true;
                 out.push(matched_row(l, r));
@@ -292,7 +302,7 @@ fn diff_until(
             out.push(only(None, Some(r), RowDiff::OnlyRight));
         }
     }
-    Some(Diffed::new(out, duplicates))
+    Some(Diffed::new(out, left_duplicates, duplicates))
 }
 
 /// A finished diff, made on a background task.
@@ -300,12 +310,16 @@ struct Diffed {
     rows: Vec<DiffRow>,
     /// Rows of each kind (Same, Changed, OnlyLeft, OnlyRight).
     counts: [usize; 4],
+    /// Left rows whose key is not unique.
+    left_duplicates: usize,
     /// Right rows whose key is not unique (paired in order with the left rows of that key).
     duplicates: usize,
+    /// Some key column has no counterpart on the right: rows were compared by position.
+    keys_unmatched: bool,
 }
 
 impl Diffed {
-    fn new(rows: Vec<DiffRow>, duplicates: usize) -> Self {
+    fn new(rows: Vec<DiffRow>, left_duplicates: usize, duplicates: usize) -> Self {
         let mut counts = [0; 4];
         for r in &rows {
             counts[match r.kind {
@@ -318,7 +332,9 @@ impl Diffed {
         Self {
             rows,
             counts,
+            left_duplicates,
             duplicates,
+            keys_unmatched: false,
         }
     }
 }
@@ -336,12 +352,15 @@ pub struct CompareView {
     rows: Vec<DiffRow>,
     dirty: bool,
     counts: [usize; 4],
-    /// Right rows sharing a key, from the last diff.
-    duplicates: usize,
+    /// Left and right rows sharing a key, from the last diff.
+    duplicates: (usize, usize),
+    /// The last diff went by position because a key column is missing on the right.
+    keys_unmatched: bool,
     /// The diff being made, when one is running.
     pending: Option<Pending<Diffed>>,
-    /// Indexes into `rows` of the rows shown, and the "only differences" they were taken for.
-    shown: (Vec<usize>, bool),
+    /// Indexes into `rows` of the rows shown, and the "only differences" they were taken for;
+    /// `None` until taken from the latest diff (an empty list is a valid answer, not a miss).
+    shown: Option<(Vec<usize>, bool)>,
 }
 
 impl CompareView {
@@ -360,9 +379,10 @@ impl CompareView {
             rows: Vec::new(),
             dirty: true,
             counts: [0; 4],
-            duplicates: 0,
+            duplicates: (0, 0),
+            keys_unmatched: false,
             pending: None,
-            shown: (Vec::new(), true),
+            shown: None,
         }
     }
 
@@ -389,8 +409,9 @@ impl CompareView {
         if let Some(Ok(done)) = crate::tasks::take_finished(&mut self.pending) {
             self.rows = done.rows;
             self.counts = done.counts;
-            self.duplicates = done.duplicates;
-            self.shown.0.clear();
+            self.duplicates = (done.left_duplicates, done.duplicates);
+            self.keys_unmatched = done.keys_unmatched;
+            self.shown = None;
         }
     }
 
@@ -407,7 +428,14 @@ impl CompareView {
             ui.menu_button(t("Compare_Keys"), |ui| {
                 for (i, c) in self.left.1.columns.iter().enumerate() {
                     let mut on = self.keys.contains(&i);
-                    if ui.checkbox(&mut on, &c.name).changed() {
+                    // A column with no counterpart on the right cannot match rows.
+                    let matched = self.columns.get(i).is_some_and(|p| p.right.is_some());
+                    let reason = tf("Compare_KeyNotOnRight", &[&c.name]);
+                    if ui
+                        .add_enabled(matched || on, egui::Checkbox::new(&mut on, &c.name))
+                        .on_disabled_hover_text(reason)
+                        .changed()
+                    {
                         if on {
                             self.keys.push(i);
                         } else {
@@ -456,9 +484,23 @@ impl CompareView {
                 .size(12.0)
                 .color(p.muted),
             );
-            if self.duplicates > 0 {
+            if self.duplicates.0 > 0 {
                 ui.label(
-                    RichText::new(tf("Compare_DuplicateKeys", &[&self.duplicates]))
+                    RichText::new(tf("Compare_DuplicateLeftKeys", &[&self.duplicates.0]))
+                        .size(12.0)
+                        .color(p.warning),
+                );
+            }
+            if self.duplicates.1 > 0 {
+                ui.label(
+                    RichText::new(tf("Compare_DuplicateKeys", &[&self.duplicates.1]))
+                        .size(12.0)
+                        .color(p.warning),
+                );
+            }
+            if self.keys_unmatched {
+                ui.label(
+                    RichText::new(t("Compare_KeysUnmatched"))
                         .size(12.0)
                         .color(p.warning),
                 );
@@ -471,11 +513,13 @@ impl CompareView {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(100));
         }
-        if self.shown.1 != self.only_differences
-            || (self.shown.0.is_empty() && !self.rows.is_empty())
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|(_, only)| *only != self.only_differences)
         {
             let only = self.only_differences;
-            self.shown = (
+            self.shown = Some((
                 self.rows
                     .iter()
                     .enumerate()
@@ -483,9 +527,9 @@ impl CompareView {
                     .map(|(i, _)| i)
                     .collect(),
                 only,
-            );
+            ));
         }
-        let shown = &self.shown.0;
+        let shown = self.shown.as_ref().map_or(&[][..], |(s, _)| s.as_slice());
         let rows = &self.rows;
         let columns = &self.columns;
         let (left_rows, right_rows) = (&self.left.1.rows.rows, &self.right.1.rows.rows);
@@ -642,7 +686,19 @@ mod tests {
         let kinds: Vec<_> = done.rows.iter().map(|r| r.kind).collect();
         assert_eq!(kinds, vec![RowDiff::Same, RowDiff::Same, RowDiff::OnlyLeft]);
         assert_eq!(done.duplicates, 1);
+        assert_eq!(done.left_duplicates, 2);
         assert_eq!(done.counts, [2, 0, 1, 0]);
+    }
+
+    #[test]
+    fn a_key_missing_on_the_right_is_said() {
+        let a = set(vec![vec![Value::Int(1), Value::Float(1.0)]]);
+        let mut b = a.clone();
+        b.columns[0].name = "other".into();
+        let done = diff_until(&a, &b, &[0], &HashSet::new(), 0.0, &|| false).unwrap();
+        assert!(done.keys_unmatched);
+        let done = diff_until(&a, &a, &[0], &HashSet::new(), 0.0, &|| false).unwrap();
+        assert!(!done.keys_unmatched);
     }
 
     #[test]

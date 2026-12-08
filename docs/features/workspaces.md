@@ -55,7 +55,7 @@ The start screen and the place where sessions are managed.
 - Each session has one of eight colours (Blue, Teal, Green, Amber, Orange, Red, Pink, Violet),
   lighter in the dark theme. A new or duplicated session takes the first colour no other session
   uses; sessions saved by older versions get one by position.
-- The colour draws a thin strip along the bottom of the title bar (with a light hairline above it,
+- The colour draws a thin strip along the bottom of the title bar (with a faint hairline above it,
   so every colour stays visible on the title bar's blue), rings the title-bar selector,
   tints the session's segment at the left of the status bar (a click on it shows every session)
   and marks the session's card and tree entry.

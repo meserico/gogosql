@@ -2,20 +2,30 @@
 //! out, per engine, which powers ([`McpPowers`]) running it needs, whether it runs a stored
 //! procedure or dynamic SQL, and which user functions it calls.
 //!
-//! It reads the words of every statement, not just the first one, so a SQL Server batch without
-//! semicolons, a data-modifying CTE or `SELECT … INTO` are caught; string literals, comments and
-//! quoted identifiers are never read as keywords. Anything it does not recognise is refused
-//! (fail closed). Each statement keyword is handled by its own rule: a Chain of Responsibility
-//! keyed on the leading word, re-entered for every statement keyword met inside a statement.
+//! The requirement of a text is the union of two readings, neither of which ever stops early:
 //!
-//! Function calls are read by their unquoted, schema-aware name ([`crate::callee`]), so a quoted
-//! or qualified name is classified like the bare one; the query of `CREATE TABLE … AS`, a view
-//! or a materialized view and the expressions of an index are read like any query. The guard
-//! never panics: malformed input is classified as needing every power.
+//! - the rule of every statement keyword met, wherever a statement can start: at the start of a
+//!   statement, inside a CTE or EXPLAIN ANALYZE, and anywhere in a T-SQL batch (which needs no
+//!   separator). Each keyword is handled by its own rule, a Chain of Responsibility keyed on the
+//!   leading word; a rule never ends the reading of the rest of the text;
+//! - a scan of every token for function calls (DEFAULT, CHECK, USING and generated expressions,
+//!   view bodies and `CREATE TABLE … SELECT` included), `SELECT … INTO`, locking clauses and file
+//!   scans.
+//!
+//! Words that belong to a statement's own grammar (`ON DELETE SET NULL` in a foreign key,
+//! `WITH GRANT OPTION`, `FOR UPDATE`, a column's type) are recognised by the clause's whole shape,
+//! never by a pair of words; in doubt a word is read as a statement keyword or a call. String
+//! literals, comments and quoted identifiers are never read as keywords. Anything not recognised
+//! is refused (fail closed). ODBC drivers naming SQL Server get the T-SQL rules; an unknown
+//! backend gets the union of every engine's rules.
+//!
+//! Function calls are read by their schema-aware name ([`crate::callee`]); a name is a built-in
+//! only when unqualified (or in the engine's own schema) and written the way the server folds
+//! it. The guard never panics: malformed input is classified as needing every power.
 
 use crate::functions::Effect;
 use crate::splitter::split;
-use crate::tokenizer::{Token, TokenKind, tokenize, tokenize_checked};
+use crate::tokenizer::{Token, TokenKind, tokenize_checked};
 use gogosql_abstractions::{McpPower as P, McpPowers, SplitterOptions};
 
 /// The engine whose rules apply.
@@ -57,8 +67,9 @@ pub struct Requirement {
     pub dynamic: bool,
     /// The first statement whose leading word is not recognised.
     pub unrecognised: Option<String>,
-    /// User functions called (as written, schema-qualified where they were; upper case), for engine checks such as Oracle's
-    /// autonomous transactions.
+    /// User functions called, schema-qualified where they were, each part in the engine's
+    /// dictionary form (Oracle: unquoted parts upper case, quoted parts as written), for engine
+    /// checks such as Oracle's autonomous transactions.
     pub functions: Vec<String>,
     /// Takes row locks without changing data (`SELECT … FOR UPDATE`, `FOR SHARE`, `LOCK IN SHARE
     /// MODE`, T-SQL `UPDLOCK`/`XLOCK` hints): needs the row-locking power, never UPDATE.
@@ -160,6 +171,7 @@ pub(crate) fn classify_unguarded(
     options: &SplitterOptions,
 ) -> Requirement {
     let mut req = Requirement::default();
+    let rules = Rules::of(engine, options);
     // Fail closed on the lexing itself: every reading the server could make (a session setting
     // can switch backslash escapes or `"` strings) is classified and the needs are added up, and
     // a text with an unterminated string, comment or quote is refused outright, since the server
@@ -170,22 +182,53 @@ pub(crate) fn classify_unguarded(
                 .get_or_insert_with(|| sql.chars().take(40).collect());
             return req;
         }
-        classify_reading(sql, engine, &reading, &mut req);
+        classify_reading(sql, rules, &reading, &mut req);
     }
     req
 }
 
-fn classify_reading(
-    sql: &str,
+/// The statement rules a text is read with: the engine's own, SQL Server's batch rules for an
+/// ODBC driver that names SQL Server (the same `SQL_DBMS_NAME` detection the lexer uses), and
+/// the union of every engine's rules for a backend that is not known.
+#[derive(Debug, Clone, Copy)]
+struct Rules {
     engine: McpEngine,
-    options: &SplitterOptions,
-    req: &mut Requirement,
-) {
+    /// SQL Server's own rules (procedures, options, impersonation) apply.
+    mssql: bool,
+    /// The backend is not known: every engine's rules apply at once (fail closed).
+    any: bool,
+}
+
+impl Rules {
+    fn of(engine: McpEngine, options: &SplitterOptions) -> Self {
+        let generic = matches!(engine, McpEngine::Odbc | McpEngine::Other);
+        Self {
+            engine,
+            mssql: engine == McpEngine::SqlServer
+                || (generic
+                    && options
+                        .batch_separator_word
+                        .is_some_and(|w| w.eq_ignore_ascii_case("GO"))),
+            any: generic && options.any_backend,
+        }
+    }
+
+    /// T-SQL's batch rules: a statement needs no separator, so a statement keyword anywhere in
+    /// the text may start a new one.
+    fn tsql(self) -> bool {
+        self.mssql || self.any
+    }
+
+    /// Whether `engine`'s rules apply: its own engine, or any engine for an unknown backend.
+    fn on(self, engine: McpEngine) -> bool {
+        self.engine == engine || self.any || (engine == McpEngine::SqlServer && self.mssql)
+    }
+}
+
+fn classify_reading(sql: &str, rules: Rules, options: &SplitterOptions, req: &mut Requirement) {
     for statement in split(sql, options) {
-        let tokens: Vec<Token> = tokenize(&statement.text, Some(options))
-            .into_iter()
-            .filter(Token::is_significant)
-            .collect();
+        let tokens: Vec<Token> =
+            crate::tokenizer::significant_for_checks(&statement.text, Some(options));
         if tokens.is_empty() {
             continue;
         }
@@ -199,21 +242,76 @@ fn classify_reading(
                 }
             })
             .collect();
+        // The bracket depth before each token.
+        let mut depth = Vec::with_capacity(tokens.len());
+        let mut d = 0usize;
+        for t in &tokens {
+            if t.kind == TokenKind::Punctuation && t.text == ")" {
+                d = d.saturating_sub(1);
+            }
+            depth.push(d);
+            if t.kind == TokenKind::Punctuation && t.text == "(" {
+                d += 1;
+            }
+        }
+        let n = tokens.len();
         Statement {
-            engine,
+            rules,
             tokens: &tokens,
             words: &words,
+            depth: &depth,
+            not_lead: vec![false; n],
+            not_call: vec![false; n],
+            block: false,
             req,
         }
         .run();
     }
 }
 
+/// One statement of the splitter (on SQL Server, a whole batch): read by a whole-text scan that
+/// sees every token and never stops early. The requirement is the union of the rule of every
+/// statement keyword met (a **Chain of Responsibility** keyed on the leading word, re-entered at
+/// every word that can start a statement) and of every function call met anywhere.
 struct Statement<'a, 'r> {
-    engine: McpEngine,
+    rules: Rules,
     tokens: &'a [Token<'a>],
     words: &'a [String],
+    depth: &'a [usize],
+    /// Words a statement's own grammar claims (`GRANT … WITH GRANT OPTION`, a foreign key's
+    /// `ON DELETE SET NULL`, `ALTER TABLE t SET (…)`): never the start of another statement.
+    not_lead: Vec<bool>,
+    /// Names a statement's grammar claims (a PRAGMA's name, the names of a GRANT): never calls.
+    not_call: Vec<bool>,
+    /// An anonymous block was met: its `;` separate the block's own statements.
+    block: bool,
     req: &'r mut Requirement,
+}
+
+/// How the words after a statement keyword are read, up to the next statement keyword.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ctx<'a> {
+    /// The leading keyword.
+    word: &'a str,
+    /// CREATE / ALTER / DROP: the object keyword (`TABLE`, `INDEX`…).
+    object: &'a str,
+    /// A definition (CREATE, ALTER, DROP): column types and structural words before a bracket
+    /// are not calls, and on engines that separate statements a nested DROP/ALTER/CREATE belongs
+    /// to it. Every other call (DEFAULT, CHECK, USING, generated expressions) is classified.
+    def: bool,
+    /// Where the definition's query starts (`CREATE TABLE … AS`, a view): read as a query.
+    query_from: Option<usize>,
+    /// CREATE TABLE: the bracket of the column list.
+    columns: Option<usize>,
+    /// UPDATE: the next top-level SET assigns columns (only the first one).
+    assigns: bool,
+    /// DuckDB: inside a FROM list, where a string literal is a file scan.
+    from_list: bool,
+    /// A routine body: stored, not run now, up to `body_until`. On SQL Server and Oracle it runs
+    /// to the end of the batch or unit (the servers' own rule); elsewhere to where the server
+    /// ends it ([`Statement::body_end`]).
+    body: bool,
+    body_until: usize,
 }
 
 /// Words that start a statement inside another one (a T-SQL batch, a CTE, EXPLAIN ANALYZE).
@@ -242,6 +340,114 @@ const NESTED_LEADS: &[&str] = &[
     "USE",
 ];
 
+/// The object keywords of a T-SQL DROP or ALTER statement: after one of these a nested DROP or
+/// ALTER starts a statement of its own; after anything else (`DROP COLUMN`, `DROP MEMBER`,
+/// `ALTER COLUMN`) it continues the ALTER it stands in.
+const OBJECT_KEYWORDS: &[&str] = &[
+    "AGGREGATE",
+    "APPLICATION",
+    "ASSEMBLY",
+    "ASYMMETRIC",
+    "AUDIT",
+    "AUTHORIZATION",
+    "AVAILABILITY",
+    "BROKER",
+    "CERTIFICATE",
+    "CLUSTERED",
+    "COLUMNSTORE",
+    "CONTRACT",
+    "COUNTERSIGNATURE",
+    "CREDENTIAL",
+    "CRYPTOGRAPHIC",
+    "DATABASE",
+    "DEFAULT",
+    "DIAGNOSTICS",
+    "ENDPOINT",
+    "EVENT",
+    "EXTERNAL",
+    "FEDERATION",
+    "FULLTEXT",
+    "FUNCTION",
+    "INDEX",
+    "JSON",
+    "LOGIN",
+    "MASTER",
+    "MATERIALIZED",
+    "MESSAGE",
+    "NONCLUSTERED",
+    "OR",
+    "PARTITION",
+    "POLICY",
+    "PRIMARY",
+    "PROC",
+    "PROCEDURE",
+    "QUEUE",
+    "REMOTE",
+    "RESOURCE",
+    "ROLE",
+    "ROUTE",
+    "RULE",
+    "SCHEMA",
+    "SEARCH",
+    "SECURITY",
+    "SELECTIVE",
+    "SENSITIVITY",
+    "SEQUENCE",
+    "SERVER",
+    "SERVICE",
+    "SIGNATURE",
+    "SPATIAL",
+    "STATISTICS",
+    "SYMMETRIC",
+    "SYNONYM",
+    "TABLE",
+    "TRIGGER",
+    "TYPE",
+    "UNIQUE",
+    "USER",
+    "VECTOR",
+    "VIEW",
+    "WORKLOAD",
+    "XML",
+];
+
+/// Objects whose creation or change is a matter of security: principals, keys, policies.
+const SECURITY_OBJECTS: &[&str] = &[
+    "USER",
+    "ROLE",
+    "LOGIN",
+    "GROUP",
+    "SECRET",
+    "CREDENTIAL",
+    "CERTIFICATE",
+    "PROFILE",
+    "FOREIGN",
+    "APPLICATION",
+    "MASTER",
+    "SYMMETRIC",
+    "ASYMMETRIC",
+    "POLICY",
+    "AUDIT",
+    "AUTHORIZATION",
+    "SIGNATURE",
+    "COUNTERSIGNATURE",
+];
+
+/// Objects that change the server itself: extensions, native code, storage, endpoints.
+const SERVER_OBJECTS: &[&str] = &[
+    "EXTENSION",
+    "LANGUAGE",
+    "ASSEMBLY",
+    "TABLESPACE",
+    "DIRECTORY",
+    "ENDPOINT",
+    "EXTERNAL",
+    "CRYPTOGRAPHIC",
+    "AVAILABILITY",
+    "RESOURCE",
+    "WORKLOAD",
+];
+
 impl<'a> Statement<'a, '_> {
     fn w(&self, i: usize) -> &'a str {
         self.words.get(i).map_or("", String::as_str)
@@ -262,8 +468,35 @@ impl<'a> Statement<'a, '_> {
     fn has_word(&self, from: usize, w: &str) -> bool {
         self.words_from(from).iter().any(|x| x == w)
     }
-    fn mssql(&self) -> bool {
-        self.engine == McpEngine::SqlServer
+    fn depth(&self, i: usize) -> usize {
+        self.depth.get(i).copied().unwrap_or(0)
+    }
+    fn tsql(&self) -> bool {
+        self.rules.tsql()
+    }
+    fn on(&self, engine: McpEngine) -> bool {
+        self.rules.on(engine)
+    }
+    /// A token that can be a name: a word that is no variable or number, or a quoted name.
+    fn is_name(&self, i: usize) -> bool {
+        self.tokens.get(i).is_some_and(|t| match t.kind {
+            TokenKind::QuotedIdentifier => true,
+            TokenKind::Word => !t
+                .text
+                .starts_with(|c: char| c.is_ascii_digit() || c == '@' || c == ':'),
+            _ => false,
+        })
+    }
+    fn claim(&mut self, range: std::ops::Range<usize>, lead: bool, call: bool) {
+        let end = range.end.min(self.tokens.len());
+        for k in range.start.min(end)..end {
+            if lead {
+                self.not_lead[k] = true;
+            }
+            if call {
+                self.not_call[k] = true;
+            }
+        }
     }
 
     fn run(mut self) {
@@ -271,290 +504,65 @@ impl<'a> Statement<'a, '_> {
         while self.punct(lead, "(") || self.punct(lead, "{") {
             lead += 1;
         }
-        if self.w(lead).is_empty() {
+        let mut ctx = if self.w(lead).is_empty() {
             let text = self.tokens.get(lead).map_or("(", |t| t.text);
             self.req
                 .unrecognised
                 .get_or_insert_with(|| text.to_string());
-            return;
-        }
-        let Some(scan) = self.lead(lead) else {
-            return;
+            Ctx::default()
+        } else {
+            self.lead(lead)
         };
-        self.scan(lead, scan);
-    }
-
-    /// The rule of a statement keyword at `i`. Returns whether the rest is to be scanned (and
-    /// how), `None` when the statement is done (a routine body, an unknown word).
-    fn lead(&mut self, i: usize) -> Option<Scan> {
-        let e = self.engine;
-        let next = self.w(i + 1).to_string();
-        let word = self.w(i).to_string();
-        let has_into = self.has_word(i, "INTO");
-        let read_write = self.has_word(i, "WRITE");
-        let r = &mut *self.req;
-        match word.as_str() {
-            "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM" | "SUMMARIZE" | "EXPLAIN" => {
-                r.need(&[P::ReadData]);
+        // The whole-text scan: every token after the first statement keyword is either the
+        // start of another statement or read within the current one; nothing is skipped.
+        for k in lead + 1..self.tokens.len() {
+            if ctx.body && k >= ctx.body_until {
+                ctx = Ctx::default();
             }
-            "SHOW" | "DESCRIBE" | "DESC" | "HELP" => r.need(&[P::ReadMetadata]),
-            "PRAGMA" => {
-                self.pragma(i);
-                return None;
-            }
-            "INSERT" => r.need(&[P::Insert]),
-            "UPDATE" if next == "STATISTICS" => r.need(&[P::Maintenance]),
-            "UPDATE" => r.need(&[P::Update]),
-            "DELETE" => r.need(&[P::Delete]),
-            "MERGE" | "UPSERT" => r.need(&[P::Merge]),
-            "REPLACE" => r.need(&[P::Insert, P::Delete]),
-            "TRUNCATE" => r.need(&[P::Truncate]),
-            "CREATE" => return self.create(i),
-            "ALTER" => return self.alter(i),
-            "DROP" => self.drop(i),
-            "RENAME" if next == "USER" => r.need(&[P::Security]),
-            "RENAME" | "COMMENT" => r.need(&[P::Alter]),
-            "GRANT" | "REVOKE" | "DENY" => {
-                r.need(&[P::Security]);
-                return None;
-            }
-            "BEGIN" | "DECLARE" if e == McpEngine::Oracle => {
-                self.block();
-                return None;
-            }
-            "BEGIN" if e == McpEngine::SqlServer => match next.as_str() {
-                "TRAN" | "TRANSACTION" | "DISTRIBUTED" => r.need(&[P::Transactions]),
-                "DIALOG" | "CONVERSATION" => r.need(&[P::Insert]),
-                _ => {}
-            },
-            "END" if e == McpEngine::SqlServer && next == "CONVERSATION" => r.need(&[P::Delete]),
-            // START REPLICA, START SLAVE, START GROUP_REPLICATION.
-            "START" if next != "TRANSACTION" => {
-                r.need(&[P::ServerConfig]);
-                if e == McpEngine::MySql {
-                    r.need(&[P::MySetGlobal]);
-                }
-            }
-            "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END"
-            | "ABORT" | "SAVE" => {
-                r.need(&[P::Transactions]);
-                // `BEGIN READ WRITE`, `START TRANSACTION READ WRITE` lift a read-only session.
-                if read_write {
-                    r.outside_read_only = true;
-                }
-            }
-            "LOCK" | "UNLOCK" => {
-                r.need(&[P::Transactions]);
-                r.outside_read_only = true;
-            }
-            // PostgreSQL resets session settings; MySQL's RESET MASTER / REPLICA / BINARY LOGS
-            // deletes logs and replication state, DuckDB's resets instance settings.
-            "RESET" if e == McpEngine::PostgreSql => {
-                r.need(&[P::Transactions]);
-                r.outside_read_only = true;
-            }
-            "RESET" => r.need(&[P::ServerConfig]),
-            "DECLARE" => r.need(&[P::ReadData]),
-            "SET" => self.set(i),
-            "USE" | "DEALLOCATE" | "DISCARD" | "LISTEN" | "UNLISTEN" => r.need(&[P::ReadData]),
-            "NOTIFY" => r.need(&[P::Update]),
-            "EXEC" | "EXECUTE" => {
-                self.exec(i);
-                return None;
-            }
-            "CALL" => {
-                self.procedure();
-                return None;
-            }
-            "DO" if e == McpEngine::PostgreSql => {
-                self.block();
-                return None;
-            }
-            "PREPARE" => {
-                self.dynamic();
-                return None;
-            }
-            "COPY" => self.copy(i),
-            "LOAD" => match e {
-                McpEngine::MySql => r.need(&[P::MyLoadData, P::Files, P::Insert]),
-                McpEngine::DuckDb => r.need(&[P::DuckExtensions]),
-                _ => r.need(&[P::ServerConfig]),
-            },
-            "INSTALL" if e == McpEngine::DuckDb => r.need(&[P::DuckExtensions]),
-            "FORCE" if next == "INSTALL" && e == McpEngine::DuckDb => r.need(&[P::DuckExtensions]),
-            // MySQL INSTALL PLUGIN … SONAME loads native code into the server.
-            "INSTALL" | "UNINSTALL" => r.need(&[P::ServerConfig]),
-            "FORCE" | "CHECKPOINT" | "ANALYZE" | "ANALYSE" | "REINDEX" | "CLUSTER" | "OPTIMIZE"
-            | "REPAIR" | "CHECKSUM" | "CHECK" | "REFRESH" => r.need(&[P::Maintenance]),
-            "VACUUM" => {
-                if e == McpEngine::Sqlite && has_into {
-                    r.need(&[P::LiteVacuumInto, P::Files]);
-                    return None;
-                }
-                r.need(&[P::Maintenance]);
-            }
-            "ATTACH" | "DETACH" => match e {
-                McpEngine::Sqlite => r.need(&[P::LiteAttach]),
-                McpEngine::DuckDb => r.need(&[P::DuckAttach]),
-                _ => r.need(&[P::ServerConfig]),
-            },
-            "BACKUP" | "RESTORE" => {
-                r.need(&[P::BackupRestore]);
-                if e == McpEngine::SqlServer {
-                    r.need(&[P::MsBackupRestore]);
-                }
-                return None;
-            }
-            "KILL" => {
-                r.need(&[P::Sessions]);
-                if e == McpEngine::MySql {
-                    r.need(&[P::MyKill]);
-                }
-            }
-            "SHUTDOWN" | "STARTUP" => {
-                r.need(&[P::ServerConfig]);
-                match e {
-                    McpEngine::SqlServer => r.need(&[P::MsShutdown]),
-                    McpEngine::Oracle => r.need(&[P::OraShutdown]),
-                    _ => {}
-                }
-            }
-            "DBCC" => {
-                r.need(&[P::Maintenance]);
-                if !DBCC_READS.contains(&next.as_str()) {
-                    r.need(&[P::MsDbccWrite]);
-                }
-            }
-            "RECONFIGURE" => r.need(&[P::ServerConfig, P::MsSpConfigure]),
-            "FLUSH" => r.need(&[P::Maintenance, P::MyFlush]),
-            "PURGE" => r.need(&[P::Drop, P::OraPurge]),
-            "FLASHBACK" => r.need(&[P::Alter, P::OraFlashback]),
-            "EXPORT" => r.need(&[P::Files, P::DuckFileWrite]),
-            "IMPORT" => r.need(&[P::Files, P::Create, P::Insert]),
-            "BULK" => r.need(&[P::Insert, P::Files]),
-            "OPEN" | "CLOSE"
-                if e == McpEngine::SqlServer
-                    && matches!(next.as_str(), "MASTER" | "SYMMETRIC" | "ALL") =>
-            {
-                r.need(&[P::Security]);
-            }
-            "PRINT" | "RAISERROR" | "THROW" | "IF" | "ELSE" | "WHILE" | "WAITFOR" | "RETURN"
-            | "BREAK" | "CONTINUE" | "GOTO" | "OPEN" | "FETCH" | "CLOSE" | "READTEXT"
-            | "REVERT"
-                if e == McpEngine::SqlServer =>
-            {
-                r.need(&[P::ReadData]);
-            }
-            "WRITETEXT" | "UPDATETEXT" | "MOVE" | "GET" if e == McpEngine::SqlServer => {
-                r.need(&[P::Update]);
-            }
-            "SEND" if e == McpEngine::SqlServer => r.need(&[P::Insert]),
-            "RECEIVE" if e == McpEngine::SqlServer => r.need(&[P::Delete]),
-            "SETUSER" if e == McpEngine::SqlServer => r.need(&[P::Security]),
-            "ENABLE" | "DISABLE" if e == McpEngine::SqlServer => r.need(&[P::Alter]),
-            // T-SQL: a procedure name alone at the start of a batch runs it; the catalog says
-            // later whether it is one (`resolve_bare_calls`).
-            _ if e == McpEngine::SqlServer && i == 0 => {
-                if self.exec_name(i) {
-                    let name = self.tokens[i].text.to_string();
-                    self.req.bare_calls.push(name);
-                }
-                return None;
-            }
-            other => {
-                r.unrecognised.get_or_insert_with(|| other.to_string());
-                return None;
+            if self.starts_statement(k, &ctx) {
+                ctx = self.lead(k);
+            } else {
+                self.token(k, &mut ctx);
             }
         }
-        Some(Scan::Full)
     }
 
-    /// Reads the words after a leading keyword for nested statements, `SELECT … INTO`, locking
-    /// clauses and function calls.
-    fn scan(&mut self, lead: usize, scan: Scan) {
-        let lead_word = self.w(lead).to_string();
-        let (mut ddl, query_at) = match scan {
-            Scan::Full => (false, None),
-            Scan::Ddl { query_at } => (true, query_at),
-        };
-        let duck = self.engine == McpEngine::DuckDb;
-        let oracle = self.engine == McpEngine::Oracle;
-        // DuckDB: inside a FROM list, where a string literal is a file scan.
-        let mut from_list = matches!(lead_word.as_str(), "FROM" | "DESCRIBE" | "SUMMARIZE");
-        // SQL Server: a SET after an UPDATE (or MERGE) assigns columns; anywhere else it starts
-        // a statement of its own.
-        let mut assigns = matches!(lead_word.as_str(), "UPDATE" | "MERGE");
-        let mut i = lead + 1;
-        while i < self.tokens.len() {
-            if query_at == Some(i) {
-                ddl = false;
+    /// Whether the word at `k` starts a statement of its own inside the current one.
+    fn starts_statement(&self, k: usize, ctx: &Ctx<'a>) -> bool {
+        let word = self.w(k);
+        if ctx.body || word.is_empty() || self.not_lead[k] {
+            return false;
+        }
+        // A semicolon the splitter kept inside a statement (a routine's body as it reads it):
+        // whatever follows the routine's real end is a statement of its own to the server.
+        if !self.block && k > 0 && self.punct(k - 1, ";") && self.depth(k) == 0 {
+            return true;
+        }
+        match word {
+            "CREATE" if self.wb(k, 1) == "SHOW" => false,
+            "UPDATE" if self.lock_clause(k) => false,
+            // An upsert's UPDATE belongs to its INSERT; on T-SQL batch rules no such clause
+            // exists, so the word is read as the statement it would be there.
+            "UPDATE" if self.upsert_update(k) => self.tsql(),
+            // `ALTER DATABASE … WITH ROLLBACK IMMEDIATE` is no ROLLBACK statement.
+            "ROLLBACK"
+                if self.wb(k, 1) == "WITH" && matches!(self.w(k + 1), "IMMEDIATE" | "AFTER") =>
+            {
+                false
             }
-            let word = self.w(i);
-            let prev = self.wb(i, 1);
-            if oracle && !ddl {
-                self.bare_name(i);
-            }
-            if matches!(word, "UPDATE" | "MERGE") {
-                assigns = true;
-            }
-            if duck {
-                if matches!(word, "FROM" | "JOIN") {
-                    from_list = true;
-                } else if FROM_LIST_ENDS.contains(&word) {
-                    from_list = false;
-                } else if from_list && self.file_literal(i) {
-                    self.req.need(&[P::Files]);
+            "DROP" | "ALTER" | "CREATE" if ctx.def && self.def_at(k, ctx) => {
+                if !self.tsql() {
+                    // Statements are separated: `ALTER TABLE … DROP COLUMN`, `ADD CONSTRAINT`.
+                    false
+                } else if word == "CREATE" || ctx.word == "CREATE" {
+                    // Nothing in a T-SQL CREATE takes a nested DROP, ALTER or CREATE.
+                    true
+                } else {
+                    OBJECT_KEYWORDS.contains(&self.w(k + 1))
                 }
             }
-            match word {
-                "" => {
-                    if !ddl && self.punct(i + 1, "(") {
-                        self.function(i);
-                    }
-                }
-                // `ON DELETE CASCADE`, `ON UPDATE SET NULL` in a foreign key.
-                "UPDATE" | "DELETE"
-                    if prev == "ON"
-                        && matches!(self.w(i + 1), "CASCADE" | "SET" | "RESTRICT" | "NO") => {}
-                "CREATE" if prev == "SHOW" => {}
-                // Locking reads: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE,
-                // LOCK IN SHARE MODE, T-SQL lock hints.
-                "UPDATE" if prev == "FOR" => self.row_lock(),
-                "UPDATE" if prev == "KEY" && self.wb(i, 2) == "NO" && self.wb(i, 3) == "FOR" => {
-                    self.row_lock()
-                }
-                "SHARE"
-                    if prev == "FOR"
-                        || (prev == "KEY" && self.wb(i, 2) == "FOR")
-                        || (prev == "IN" && self.wb(i, 2) == "LOCK") =>
-                {
-                    self.row_lock()
-                }
-                "UPDLOCK" | "XLOCK" | "TABLOCKX" if self.mssql() => self.row_lock(),
-                "UPDATE" if prev == "DO" || prev == "KEY" => self.req.need(&[P::Merge]),
-                "INTO" => self.into(i, &lead_word, prev),
-                "IMMEDIATE" if prev == "EXECUTE" => {
-                    self.dynamic();
-                    return;
-                }
-                w if (NESTED_LEADS.contains(&w)
-                    && !(ddl && matches!(w, "DROP" | "ALTER" | "CREATE")))
-                    || (self.mssql() && !ddl && self.sql_server_lead(i, assigns)) =>
-                {
-                    // `GRANT … WITH GRANT OPTION`, `ALTER TABLE … ALTER COLUMN` are the same
-                    // statement; anything else starts a new one.
-                    // A statement that runs its query switches function checks back on; one
-                    // never switches them off.
-                    match self.lead(i) {
-                        Some(Scan::Full) => ddl = false,
-                        Some(Scan::Ddl { .. }) => {}
-                        None => return,
-                    }
-                }
-                _ if !ddl && self.punct(i + 1, "(") => self.function(i),
-                _ => {}
-            }
-            i += 1;
+            _ if NESTED_LEADS.contains(&word) => true,
+            _ => self.tsql() && self.sql_server_lead(k, ctx.assigns),
         }
     }
 
@@ -564,7 +572,8 @@ impl<'a> Statement<'a, '_> {
     fn sql_server_lead(&self, i: usize, assigns: bool) -> bool {
         let next = self.w(i + 1);
         match self.w(i) {
-            "SET" => !assigns,
+            // A SET inside brackets is an option (`event_file(SET filename = …)`).
+            "SET" => !assigns && self.depth(i) == 0,
             "CHECKPOINT" | "WRITETEXT" | "UPDATETEXT" | "READTEXT" | "SETUSER" | "RECEIVE"
             | "REVERT" | "SAVE" | "COMMIT" | "ROLLBACK" | "OPEN" | "CLOSE" | "DEALLOCATE"
             | "PRINT" | "RAISERROR" | "THROW" | "WAITFOR" | "DECLARE" | "GOTO" => true,
@@ -576,12 +585,362 @@ impl<'a> Statement<'a, '_> {
                 "TRAN" | "TRANSACTION" | "DISTRIBUTED" | "DIALOG" | "CONVERSATION"
             ),
             "END" => next == "CONVERSATION",
+            "ADD" => matches!(next, "SIGNATURE" | "COUNTERSIGNATURE"),
+            "COPY" => next == "INTO",
+            "RENAME" => matches!(next, "OBJECT" | "DATABASE"),
             _ => false,
         }
     }
 
+    /// Whether the word at `i` can start a statement, whatever statement it stands in.
+    fn statement_word(&self, i: usize) -> bool {
+        let w = self.w(i);
+        NESTED_LEADS.contains(&w)
+            || matches!(
+                w,
+                "SELECT" | "WITH" | "SET" | "IF" | "WHILE" | "BEGIN" | "END"
+            )
+            || (self.tsql() && self.sql_server_lead(i, false))
+    }
+
+    /// A locking clause: `FOR UPDATE`, `FOR NO KEY UPDATE`, followed by what may follow one
+    /// (`OF`, `NOWAIT`, `SKIP LOCKED`, the end, or another statement). `FOR UPDATE t SET …` is
+    /// not one.
+    fn lock_clause(&self, k: usize) -> bool {
+        let chain = self.wb(k, 1) == "FOR"
+            || (self.wb(k, 1) == "KEY" && self.wb(k, 2) == "NO" && self.wb(k, 3) == "FOR");
+        if !chain {
+            return false;
+        }
+        match self.tokens.get(k + 1) {
+            None => true,
+            Some(t) if t.kind == TokenKind::Punctuation => matches!(t.text, ")" | ";"),
+            Some(_) => {
+                matches!(
+                    self.w(k + 1),
+                    "OF" | "NOWAIT" | "SKIP" | "WAIT" | "FOR" | "LIMIT" | "OFFSET" | "FETCH"
+                ) || self.statement_word(k + 1)
+            }
+        }
+    }
+
+    /// An upsert's UPDATE: MySQL's `ON DUPLICATE KEY UPDATE`, or `ON CONFLICT … DO UPDATE`.
+    fn upsert_update(&self, k: usize) -> bool {
+        (self.wb(k, 1) == "KEY"
+            && self.wb(k, 2) == "DUPLICATE"
+            && self.wb(k, 3) == "ON"
+            && self.on(McpEngine::MySql))
+            || (self.wb(k, 1) == "DO"
+                && !self.rules.mssql
+                && self.words[..k].iter().any(|w| w == "CONFLICT"))
+    }
+
+    /// Whether `k` is in the definition part of a definition statement (before its query).
+    fn def_at(&self, k: usize, ctx: &Ctx<'a>) -> bool {
+        ctx.def && ctx.query_from.is_none_or(|q| k < q)
+    }
+
+    /// The rule of the statement keyword at `i`; returns how the words after it are read.
+    fn lead(&mut self, i: usize) -> Ctx<'a> {
+        let e = self.rules.engine;
+        let tsql = self.tsql();
+        let any = self.rules.any;
+        let next = self.w(i + 1);
+        let word = self.w(i);
+        let mut ctx = Ctx {
+            word,
+            from_list: self.on(McpEngine::DuckDb)
+                && matches!(word, "FROM" | "DESCRIBE" | "SUMMARIZE" | "SHOW"),
+            ..Ctx::default()
+        };
+        let has_into = self.has_word(i, "INTO");
+        let read_write = self.has_word(i, "WRITE");
+        match word {
+            "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM" | "SUMMARIZE" | "EXPLAIN" => {
+                self.req.need(&[P::ReadData]);
+            }
+            "SHOW" | "DESCRIBE" | "DESC" | "HELP" => self.req.need(&[P::ReadMetadata]),
+            "PRAGMA" => self.pragma(i),
+            "INSERT" => self.req.need(&[P::Insert]),
+            "UPDATE" if next == "STATISTICS" => self.req.need(&[P::Maintenance]),
+            "UPDATE" => {
+                self.req.need(&[P::Update]);
+                if self.upsert_update(i) {
+                    self.req.need(&[P::Merge]);
+                }
+                ctx.assigns = true;
+            }
+            "DELETE" => self.req.need(&[P::Delete]),
+            "MERGE" | "UPSERT" => self.req.need(&[P::Merge]),
+            "REPLACE" => self.req.need(&[P::Insert, P::Delete]),
+            "TRUNCATE" => self.req.need(&[P::Truncate]),
+            "CREATE" => self.create(i, &mut ctx),
+            "ALTER" => self.alter(i, &mut ctx),
+            "DROP" => self.drop(i, &mut ctx),
+            "RENAME" if next == "USER" => self.req.need(&[P::Security]),
+            "RENAME" | "COMMENT" => self.req.need(&[P::Alter]),
+            "GRANT" | "REVOKE" | "DENY" => {
+                self.req.need(&[P::Security]);
+                self.grant(i);
+            }
+            "ADD" if tsql && matches!(next, "SIGNATURE" | "COUNTERSIGNATURE") => {
+                self.req.need(&[P::Security]);
+            }
+            "BEGIN" | "DECLARE" if e == McpEngine::Oracle => self.block(),
+            "BEGIN" if tsql && matches!(next, "TRAN" | "TRANSACTION" | "DISTRIBUTED") => {
+                self.req.need(&[P::Transactions]);
+            }
+            "BEGIN" if tsql && matches!(next, "DIALOG" | "CONVERSATION") => {
+                self.req.need(&[P::Insert]);
+            }
+            // An unknown backend may read BEGIN / DECLARE as an anonymous block.
+            "BEGIN"
+                if any
+                    && !matches!(
+                        next,
+                        "" | "WORK" | "DEFERRED" | "IMMEDIATE" | "EXCLUSIVE" | "ISOLATION" | "READ"
+                    ) =>
+            {
+                self.block();
+            }
+            "DECLARE" if any && !next.starts_with('@') => self.block(),
+            // A T-SQL BEGIN … END block: its statements are read one by one.
+            "BEGIN" if self.rules.mssql => {}
+            "END" if tsql && next == "CONVERSATION" => self.req.need(&[P::Delete]),
+            // START REPLICA, START SLAVE, START GROUP_REPLICATION.
+            "START" if next != "TRANSACTION" => {
+                self.req.need(&[P::ServerConfig]);
+                if self.on(McpEngine::MySql) {
+                    self.req.need(&[P::MySetGlobal]);
+                }
+            }
+            "BEGIN" | "START" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END"
+            | "ABORT" | "SAVE" => {
+                self.req.need(&[P::Transactions]);
+                // `BEGIN READ WRITE`, `START TRANSACTION READ WRITE` lift a read-only session.
+                if read_write {
+                    self.req.outside_read_only = true;
+                }
+            }
+            "LOCK" | "UNLOCK" => {
+                self.req.need(&[P::Transactions]);
+                self.req.outside_read_only = true;
+            }
+            // PostgreSQL resets session settings (DISCARD ALL also runs RESET ALL and resets
+            // the session authorization); MySQL's RESET MASTER / REPLICA / BINARY LOGS deletes
+            // logs and replication state, DuckDB's resets instance settings.
+            "RESET" | "DISCARD" if self.on(McpEngine::PostgreSql) || word == "DISCARD" => {
+                self.req.need(&[P::Transactions]);
+                self.req.outside_read_only = true;
+                if any && word == "RESET" {
+                    self.req.need(&[P::ServerConfig]);
+                }
+            }
+            "RESET" => self.req.need(&[P::ServerConfig]),
+            "DECLARE" => self.req.need(&[P::ReadData]),
+            "SET" => self.set(i),
+            "USE" | "DEALLOCATE" | "LISTEN" | "UNLISTEN" => self.req.need(&[P::ReadData]),
+            "NOTIFY" => self.req.need(&[P::Update]),
+            "EXEC" | "EXECUTE" => self.exec(i),
+            "CALL" => self.procedure(),
+            "DO" if self.on(McpEngine::PostgreSql) => self.block(),
+            "PREPARE" => self.dynamic(),
+            "COPY" => self.copy(i),
+            "LOAD" => {
+                if self.on(McpEngine::MySql) {
+                    self.req.need(&[P::MyLoadData, P::Files, P::Insert]);
+                }
+                if self.on(McpEngine::DuckDb) {
+                    self.req.need(&[P::DuckExtensions]);
+                }
+                if !matches!(e, McpEngine::MySql | McpEngine::DuckDb) {
+                    self.req.need(&[P::ServerConfig]);
+                }
+            }
+            "INSTALL" if self.on(McpEngine::DuckDb) => {
+                self.req.need(&[P::DuckExtensions]);
+                if any {
+                    self.req.need(&[P::ServerConfig]);
+                }
+            }
+            "FORCE" if next == "INSTALL" && self.on(McpEngine::DuckDb) => {
+                self.req.need(&[P::DuckExtensions]);
+            }
+            // MySQL INSTALL PLUGIN … SONAME loads native code into the server.
+            "INSTALL" | "UNINSTALL" => self.req.need(&[P::ServerConfig]),
+            "FORCE" | "CHECKPOINT" | "ANALYZE" | "ANALYSE" | "REINDEX" | "CLUSTER" | "OPTIMIZE"
+            | "REPAIR" | "CHECKSUM" | "CHECK" | "REFRESH" => self.req.need(&[P::Maintenance]),
+            "VACUUM" => {
+                self.req.need(&[P::Maintenance]);
+                if self.on(McpEngine::Sqlite) && has_into {
+                    self.req.need(&[P::LiteVacuumInto, P::Files]);
+                }
+            }
+            "ATTACH" | "DETACH" => {
+                if self.on(McpEngine::Sqlite) {
+                    self.req.need(&[P::LiteAttach]);
+                }
+                if self.on(McpEngine::DuckDb) {
+                    self.req.need(&[P::DuckAttach]);
+                }
+                if !matches!(e, McpEngine::Sqlite | McpEngine::DuckDb) {
+                    self.req.need(&[P::ServerConfig]);
+                }
+            }
+            "BACKUP" | "RESTORE" => {
+                self.req.need(&[P::BackupRestore]);
+                if tsql {
+                    self.req.need(&[P::MsBackupRestore]);
+                }
+            }
+            "KILL" => {
+                self.req.need(&[P::Sessions]);
+                if self.on(McpEngine::MySql) {
+                    self.req.need(&[P::MyKill]);
+                }
+            }
+            "SHUTDOWN" | "STARTUP" => {
+                self.req.need(&[P::ServerConfig]);
+                if tsql {
+                    self.req.need(&[P::MsShutdown]);
+                }
+                if self.on(McpEngine::Oracle) {
+                    self.req.need(&[P::OraShutdown]);
+                }
+            }
+            "DBCC" => {
+                self.req.need(&[P::Maintenance]);
+                if !DBCC_READS.contains(&next) {
+                    self.req.need(&[P::MsDbccWrite]);
+                }
+            }
+            "RECONFIGURE" => self.req.need(&[P::ServerConfig, P::MsSpConfigure]),
+            "FLUSH" => self.req.need(&[P::Maintenance, P::MyFlush]),
+            "PURGE" => self.req.need(&[P::Drop, P::OraPurge]),
+            "FLASHBACK" => self.req.need(&[P::Alter, P::OraFlashback]),
+            "EXPORT" => self.req.need(&[P::Files, P::DuckFileWrite]),
+            "IMPORT" => self.req.need(&[P::Files, P::Create, P::Insert]),
+            "BULK" => self.req.need(&[P::Insert, P::Files]),
+            "OPEN" | "CLOSE" if tsql && matches!(next, "MASTER" | "SYMMETRIC" | "ALL") => {
+                self.req.need(&[P::Security]);
+            }
+            "PRINT" | "RAISERROR" | "THROW" | "IF" | "ELSE" | "WHILE" | "WAITFOR" | "RETURN"
+            | "BREAK" | "CONTINUE" | "GOTO" | "OPEN" | "FETCH" | "CLOSE" | "READTEXT"
+            | "REVERT"
+                if tsql =>
+            {
+                self.req.need(&[P::ReadData]);
+            }
+            "WRITETEXT" | "UPDATETEXT" | "MOVE" | "GET" if tsql => {
+                self.req.need(&[P::Update]);
+            }
+            "SEND" if tsql => self.req.need(&[P::Insert]),
+            "RECEIVE" if tsql => self.req.need(&[P::Delete]),
+            "SETUSER" if tsql => self.req.need(&[P::Security]),
+            "ENABLE" | "DISABLE" if tsql => self.req.need(&[P::Alter]),
+            // T-SQL: a procedure name alone at the start of a batch runs it; the catalog says
+            // later whether it is one (`resolve_bare_calls`).
+            _ if e == McpEngine::SqlServer && i == 0 => {
+                if self.exec_name(i) {
+                    let name = self.tokens[i].text.to_string();
+                    self.req.bare_calls.push(name);
+                }
+            }
+            // Unknown leading words fail closed; the rest of the text is still read.
+            other => {
+                self.req
+                    .unrecognised
+                    .get_or_insert_with(|| other.to_string());
+            }
+        }
+        ctx
+    }
+
+    /// Reads a word inside the current statement: `SELECT … INTO`, locking clauses, upserts,
+    /// foreign-key actions, DuckDB file scans, Oracle bare names and function calls.
+    fn token(&mut self, k: usize, ctx: &mut Ctx<'a>) {
+        if ctx.body {
+            return;
+        }
+        let word = self.w(k);
+        let prev = self.wb(k, 1);
+        if self.rules.engine == McpEngine::Oracle && !self.def_at(k, ctx) {
+            self.bare_name(k);
+        }
+        if self.on(McpEngine::DuckDb) {
+            if matches!(word, "FROM" | "JOIN") {
+                ctx.from_list = true;
+            } else if FROM_LIST_ENDS.contains(&word) {
+                ctx.from_list = false;
+            } else if ctx.from_list && self.file_literal(k) {
+                self.req.need(&[P::Files]);
+            }
+        }
+        match word {
+            // Locking reads: FOR UPDATE, FOR NO KEY UPDATE, FOR SHARE, FOR KEY SHARE,
+            // LOCK IN SHARE MODE, T-SQL lock hints.
+            "UPDATE" if self.lock_clause(k) => self.row_lock(),
+            "UPDATE" if self.upsert_update(k) => {
+                self.req.need(&[P::Merge]);
+                ctx.assigns = true;
+            }
+            "SHARE"
+                if prev == "FOR"
+                    || (prev == "KEY" && self.wb(k, 2) == "FOR")
+                    || (prev == "IN" && self.wb(k, 2) == "LOCK") =>
+            {
+                self.row_lock()
+            }
+            "UPDLOCK" | "XLOCK" | "TABLOCKX" if self.tsql() => self.row_lock(),
+            "INTO" => self.into(k, ctx.word, prev),
+            "IMMEDIATE" if prev == "EXECUTE" => self.dynamic(),
+            "REFERENCES" => self.references(k),
+            // The first top-level SET after UPDATE assigns its columns.
+            "SET" if ctx.assigns && self.depth(k) == 0 => ctx.assigns = false,
+            _ => {}
+        }
+        if !self.not_call[k] && self.punct(k + 1, "(") && self.is_name(k) {
+            self.function(k, ctx);
+        }
+    }
+
+    /// A foreign key's `REFERENCES t [(cols)] [MATCH …] ON DELETE|UPDATE action…`: the words of
+    /// its actions are the clause's own, never statements. Matched by the clause's whole shape:
+    /// anything else after `ON` is read as it stands.
+    fn references(&mut self, k: usize) {
+        let (_, mut j) = crate::callee::name_at(self.tokens, k + 1);
+        if self.punct(j, "(") {
+            match self.matching(j) {
+                Some(close) => j = close + 1,
+                None => return,
+            }
+        }
+        if self.w(j) == "MATCH" {
+            j += 2;
+        }
+        while self.w(j) == "ON" && matches!(self.w(j + 1), "DELETE" | "UPDATE") {
+            let action = j + 2;
+            let mut end = match (self.w(action), self.w(action + 1)) {
+                ("CASCADE" | "RESTRICT", _) => action + 1,
+                ("SET", "NULL" | "DEFAULT") => action + 2,
+                ("NO", "ACTION") => action + 2,
+                _ => return,
+            };
+            // PostgreSQL: `ON DELETE SET NULL (col)`.
+            if self.w(action) == "SET"
+                && self.punct(end, "(")
+                && let Some(close) = self.matching(end)
+            {
+                end = close + 1;
+            }
+            self.claim(j..end, true, true);
+            j = end;
+        }
+    }
+
     /// Oracle: records the dotted name at `i` (when it starts one and is not a call, whose
-    /// brackets the function rule reads) as a possible call of a parameterless function.
+    /// brackets the function rule reads) as a possible call of a parameterless function, in
+    /// the form the data dictionary stores it.
     fn bare_name(&mut self, i: usize) {
         let Some(t) = self.tokens.get(i) else {
             return;
@@ -594,11 +953,11 @@ impl<'a> Statement<'a, '_> {
         {
             return;
         }
-        let (parts, after) = crate::callee::name_at(self.tokens, i);
+        let (parts, after) = crate::callee::parts_at(self.tokens, i);
         if parts.is_empty() || self.punct(after, "(") {
             return;
         }
-        let name = parts.join(".");
+        let name = crate::callee::dictionary_name(self.tokens, i);
         if !self.req.names.contains(&name) {
             self.req.names.push(name);
         }
@@ -615,8 +974,16 @@ impl<'a> Statement<'a, '_> {
         }
         if !matches!(
             lead,
-            "SELECT" | "WITH" | "FROM" | "VALUES" | "TABLE" | "DECLARE" | "IF" | "WHILE"
-        ) && !self.mssql()
+            "SELECT"
+                | "WITH"
+                | "FROM"
+                | "VALUES"
+                | "TABLE"
+                | "DECLARE"
+                | "IF"
+                | "WHILE"
+                | "EXPLAIN"
+        ) && !self.tsql()
         {
             return;
         }
@@ -631,7 +998,8 @@ impl<'a> Statement<'a, '_> {
     }
 
     /// DuckDB: a string literal at `i` that names a file to scan, or a quoted name that looks
-    /// like a path: DuckDB's replacement scans read `FROM "data.csv"` as a file.
+    /// like a path: DuckDB's replacement scans read `FROM "data.csv"` as a file, and `SHOW` is
+    /// `DESCRIBE`.
     fn file_literal(&self, i: usize) -> bool {
         let Some(t) = self.tokens.get(i) else {
             return false;
@@ -643,18 +1011,113 @@ impl<'a> Statement<'a, '_> {
             }
             _ => false,
         };
-        file && (matches!(self.wb(i, 1), "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE")
-            || i.checked_sub(1).is_some_and(|k| self.punct(k, ",")))
+        file && (matches!(
+            self.wb(i, 1),
+            "FROM" | "JOIN" | "DESCRIBE" | "SUMMARIZE" | "SHOW"
+        ) || i.checked_sub(1).is_some_and(|k| self.punct(k, ",")))
     }
 
-    fn function(&mut self, i: usize) {
+    /// Whether a column definition starts right after token `q`: the column list's bracket of
+    /// CREATE TABLE or a comma directly in it, or ALTER TABLE's `ADD`, `MODIFY`, `[ALTER] COLUMN`,
+    /// `ADD (` and a top-level comma.
+    fn column_slot(&self, q: usize, ctx: &Ctx<'a>) -> bool {
+        if let Some(open) = ctx.columns {
+            let close = self.matching(open).unwrap_or(self.tokens.len());
+            if q == open
+                || (self.punct(q, ",")
+                    && q > open
+                    && q < close
+                    && self.depth(q) == self.depth(open) + 1)
+            {
+                return true;
+            }
+        }
+        if ctx.word != "ALTER" {
+            return false;
+        }
+        matches!(self.w(q), "ADD" | "MODIFY" | "COLUMN")
+            || (self.punct(q, "(") && matches!(self.wb(q, 1), "ADD" | "MODIFY"))
+            || (self.punct(q, ",") && self.depth(q) == 0)
+    }
+
+    /// Definitions: whether the call-like name starting at `start` (name token `i`) is a column
+    /// type (`n numeric(10, 2)`, `TYPE varchar(20)`) or a structural word before a bracket
+    /// (`PRIMARY KEY (`, `INCLUDE (`, `USING gin (`, `ON t (` of an index). Matched by shape
+    /// only: anywhere else the name is a call.
+    fn not_a_call(&self, start: usize, i: usize, ctx: &Ctx<'a>) -> bool {
+        let prev = self.wb(start, 1);
+        let before = start.checked_sub(1);
+        // A column type: right after the column's name, where a column definition starts.
+        if prev == "TYPE" {
+            return true;
+        }
+        if let Some(p) = before
+            && self.is_name(p)
+            && let Some(q) = crate::callee::name_start(self.tokens, p).checked_sub(1)
+            && self.column_slot(q, ctx)
+        {
+            return true;
+        }
+        let close_before = before.is_some_and(|k| self.punct(k, ")"));
+        let structural = start == i
+            && match self.w(i) {
+                "KEY" => {
+                    matches!(prev, "PRIMARY" | "FOREIGN" | "UNIQUE")
+                        || (prev == "BY" && self.wb(start, 2) == "PARTITION")
+                }
+                "UNIQUE" => {
+                    before.is_some_and(|k| self.punct(k, ",") || self.punct(k, "("))
+                        || prev == "ADD"
+                        || self.wb(start, 2) == "CONSTRAINT"
+                }
+                "CLUSTERED" | "NONCLUSTERED" => {
+                    matches!(prev, "KEY" | "UNIQUE") || self.wb(start, 2) == "INDEX"
+                }
+                "HASH" => matches!(prev, "CLUSTERED" | "NONCLUSTERED" | "BY"),
+                "COLUMNS" => matches!(prev, "RANGE" | "LIST"),
+                "INCLUDE" | "INHERITS" | "TO" => close_before,
+                "PARTITIONS" => prev == "ON",
+                "SYSTEM_TIME" => prev == "FOR" && self.wb(start, 2) == "PERIOD",
+                "OPTIONS" => close_before || before.is_some_and(|k| self.is_name(k)),
+                _ => false,
+            };
+        if structural {
+            return true;
+        }
+        // `… ) ON partition_scheme(col)`, and the table of an index or statistics.
+        if prev == "ON" && start >= 2 && self.punct(start - 2, ")") {
+            return true;
+        }
+        let index = matches!(
+            ctx.object,
+            "INDEX" | "STATISTICS" | "COLUMNSTORE" | "FULLTEXT" | "SPATIAL" | "XML" | "PRIMARY"
+        );
+        if index && (prev == "ON" || (prev == "ONLY" && self.wb(start, 2) == "ON")) {
+            return true;
+        }
+        // An index method: `ON t USING gin (`, `INDEX i USING BTREE (`, `EXCLUDE USING gist (`.
+        if prev == "USING" && start >= 2 {
+            if self.w(start - 2) == "EXCLUDE" {
+                return true;
+            }
+            let name = crate::callee::name_start(self.tokens, start - 2);
+            if self.is_name(start - 2)
+                && matches!(self.wb(name, 1), "ON" | "ONLY" | "INDEX" | "KEY")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn function(&mut self, i: usize, ctx: &Ctx<'a>) {
         let Some(call) = crate::callee::call_at(self.tokens, i) else {
             return;
         };
         let prev = self.wb(call.start, 1);
         if matches!(
             prev,
-            "INTO" | "TABLE" | "AS" | "REFERENCES" | "INDEX" | "KEY" | "VIEW" | "USING"
+            "INTO" | "TABLE" | "REFERENCES" | "INDEX" | "KEY" | "VIEW"
         ) || call
             .start
             .checked_sub(1)
@@ -662,8 +1125,27 @@ impl<'a> Statement<'a, '_> {
         {
             return;
         }
-        let name = call.full();
-        let bare = call.bare();
+        // T-SQL `FOR XML PATH('row'), ROOT('rows')`, `FOR JSON PATH`: clause words, not calls.
+        if self.tsql() && call.start == i && self.for_xml_option(i) {
+            return;
+        }
+        let def = self.def_at(i, ctx);
+        // `CAST(x AS numeric(10, 2))`, `f() AS t(a, b)`: a type or an alias. A computed column
+        // (`c AS f(x)`) is a call, run for every row.
+        if prev == "AS" {
+            let computed = def
+                && call.start >= 2
+                && self.is_name(call.start - 2)
+                && crate::callee::name_start(self.tokens, call.start - 2)
+                    .checked_sub(1)
+                    .is_some_and(|q| self.column_slot(q, ctx));
+            if !computed {
+                return;
+            }
+        }
+        if def && self.not_a_call(call.start, i, ctx) {
+            return;
+        }
         // A CTE header `x(a, b) AS (` in a WITH list. Elsewhere `f(…) AS (x int)` is a call of a
         // function returning records with a column definition list (PostgreSQL), so it runs.
         if self.in_with_list(call.start)
@@ -673,7 +1155,13 @@ impl<'a> Statement<'a, '_> {
         {
             return;
         }
-        if let Some(effect) = crate::functions::special(self.engine, &call.parts) {
+        let oracle = self.rules.engine == McpEngine::Oracle;
+        let name = if oracle {
+            crate::callee::dictionary_name(self.tokens, call.start)
+        } else {
+            call.full()
+        };
+        if let Some(effect) = crate::functions::special(self.rules.engine, &call.parts) {
             match effect {
                 Effect::Dynamic => self.dynamic(),
                 Effect::Needs(p) => self.req.need(p),
@@ -684,19 +1172,58 @@ impl<'a> Statement<'a, '_> {
             }
             return;
         }
-        // A built-in only when unqualified or qualified by the engine's own schema: `app.upper`
-        // is a user function that happens to share the name.
+        // A built-in only when unqualified or qualified by the engine's own schema, and written
+        // the way the server folds its names: `app.upper` and PostgreSQL's `"Lower"` are user
+        // functions that happen to share the name.
         let system = match call.parts.len() {
             1 => true,
             2 => SYSTEM_SCHEMAS.contains(&call.parts[0].as_str()),
             _ => false,
         };
-        if system && BUILTINS.binary_search(&bare).is_ok() {
+        let folded = call.written.iter().all(|p| self.folds_as_written(p));
+        if system && folded && BUILTINS.binary_search(&call.bare()).is_ok() {
+            // Oracle: a quoted call is handed to the autonomous-transaction check all the same.
+            if oracle
+                && call.written.iter().any(|p| p.quoted)
+                && !self.req.functions.contains(&name)
+            {
+                self.req.functions.push(name);
+            }
             return;
         }
         self.req.need(&[P::ExecuteFunctions]);
         if !self.req.functions.contains(&name) {
             self.req.functions.push(name);
+        }
+    }
+
+    /// T-SQL: `PATH` right after `FOR XML` / `FOR JSON`, or `ROOT` after a comma of such a clause.
+    fn for_xml_option(&self, i: usize) -> bool {
+        let prev = self.wb(i, 1);
+        let for_xml = |k: usize| matches!(self.w(k), "XML" | "JSON") && self.wb(k, 1) == "FOR";
+        match self.w(i) {
+            "PATH" => i >= 1 && for_xml(i - 1),
+            "ROOT" => {
+                prev.is_empty()
+                    && i >= 1
+                    && self.punct(i - 1, ",")
+                    && (0..i).rev().take(12).any(for_xml)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a name part reaches the same object as its unquoted, folded form: always for an
+    /// unquoted part; for a quoted one only when written in the case the server folds to (lower
+    /// on PostgreSQL, upper on Oracle). Elsewhere a quoted name is never taken for a built-in.
+    fn folds_as_written(&self, part: &crate::callee::Part) -> bool {
+        if !part.quoted {
+            return true;
+        }
+        match self.rules.engine {
+            McpEngine::PostgreSql => part.text == part.text.to_ascii_lowercase(),
+            McpEngine::Oracle => part.text == part.text.to_ascii_uppercase(),
+            _ => false,
         }
     }
 
@@ -778,11 +1305,79 @@ impl<'a> Statement<'a, '_> {
     fn pragma(&mut self, i: usize) {
         if crate::pragma::is_read(self.tokens, i) {
             self.req.need(&[P::ReadMetadata]);
-        } else if self.engine == McpEngine::Sqlite {
+        } else if self.rules.engine == McpEngine::Sqlite {
             self.req.need(&[P::LitePragmaWrite]);
         } else {
             self.req.need(&[P::ServerConfig]);
         }
+        // The pragma's own name is no call (`PRAGMA table_info(t)`); its argument is read.
+        let (_, after) = crate::callee::name_at(self.tokens, i + 1);
+        self.claim(i + 1..after, false, true);
+    }
+
+    /// GRANT / REVOKE / DENY: the privileges, objects and principals are the statement's own
+    /// words. Where statements are separated that is the rest of the statement; under T-SQL
+    /// batch rules it ends after the principal list and its options, where anything else is a
+    /// statement of its own.
+    fn grant(&mut self, i: usize) {
+        let n = self.tokens.len();
+        if !self.tsql() {
+            self.claim(i + 1..n, true, true);
+            return;
+        }
+        let revoke = self.w(i) == "REVOKE";
+        let Some(to) = (i + 1..n).find(|&k| {
+            self.depth(k) == 0 && (self.w(k) == "TO" || (revoke && self.w(k) == "FROM"))
+        }) else {
+            // Not a shape the grammar knows: nothing is claimed, every word is read (fail
+            // closed).
+            return;
+        };
+        let mut k = to + 1;
+        let mut expect_name = true;
+        while k < n {
+            if expect_name {
+                let t = &self.tokens[k];
+                let principal = match t.kind {
+                    TokenKind::QuotedIdentifier | TokenKind::Literal => true,
+                    TokenKind::Word => !self.statement_word(k),
+                    _ => false,
+                };
+                if !principal {
+                    break;
+                }
+                k = if t.kind == TokenKind::Literal {
+                    k + 1
+                } else {
+                    crate::callee::name_at(self.tokens, k).1.max(k + 1)
+                };
+                expect_name = false;
+                continue;
+            }
+            match self.w(k) {
+                "" if self.punct(k, ",") => {
+                    k += 1;
+                    expect_name = true;
+                }
+                "WITH"
+                    if matches!(self.w(k + 1), "GRANT" | "ADMIN" | "INHERIT" | "SET")
+                        && self.w(k + 2) == "OPTION" =>
+                {
+                    k += 3
+                }
+                "AS" => {
+                    k += 1;
+                    expect_name = true;
+                }
+                "GRANTED" if self.w(k + 1) == "BY" => {
+                    k += 2;
+                    expect_name = true;
+                }
+                "CASCADE" | "RESTRICT" => k += 1,
+                _ => break,
+            }
+        }
+        self.claim(i + 1..k, true, true);
     }
 
     /// The object after CREATE/ALTER/DROP, past modifiers.
@@ -815,109 +1410,288 @@ impl<'a> Statement<'a, '_> {
         }
     }
 
-    fn create(&mut self, i: usize) -> Option<Scan> {
+    fn create(&mut self, i: usize, ctx: &mut Ctx<'a>) {
         let (j, replace) = self.object(i);
         let obj = self.w(j);
-        let r = &mut *self.req;
-        r.need(&[P::Create]);
+        let tsql = self.tsql();
+        ctx.object = obj;
+        ctx.def = true;
+        self.req.need(&[P::Create]);
         if replace {
-            r.need(&[P::Alter]);
+            self.req.need(&[P::Alter]);
         }
         match obj {
-            "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" | "PACKAGE" | "TYPE" | "EVENT"
-            | "RULE" | "LIBRARY" | "JAVA" | "MACRO" => None,
-            "USER" | "ROLE" | "LOGIN" | "GROUP" | "SERVER" | "SECRET" | "CREDENTIAL"
-            | "CERTIFICATE" | "PROFILE" => {
-                r.need(&[P::Security]);
-                None
+            // Routine bodies: stored, run later by whoever calls them. On T-SQL they run to the
+            // end of the batch (the server's own rule).
+            "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" => self.body(j, ctx),
+            "PACKAGE" | "TYPE" | "EVENT" | "RULE" | "LIBRARY" | "JAVA" | "MACRO" if !tsql => {
+                self.body(j, ctx)
             }
-            "FOREIGN" => {
-                r.need(&[P::Security]);
-                None
+            // SQL Server event sessions write their targets to server files.
+            "EVENT" => self.req.need(&[P::ServerConfig, P::Files]),
+            "DATABASE" if self.w(j + 1) == "SCOPED" => self.req.need(&[P::Security]),
+            o if SECURITY_OBJECTS.contains(&o) || o == "SERVER" => {
+                self.req.need(&[P::Security]);
+                // A certificate or key loaded from a server file.
+                if matches!(o, "CERTIFICATE" | "ASYMMETRIC")
+                    && (self.has_word(j, "FILE") || self.has_word(j, "EXECUTABLE"))
+                {
+                    self.req.need(&[P::Files]);
+                }
             }
-            "EXTENSION" | "LANGUAGE" | "ASSEMBLY" | "TABLESPACE" | "DIRECTORY" => {
-                r.need(&[P::ServerConfig]);
-                None
+            o if SERVER_OBJECTS.contains(&o) => self.req.need(&[P::ServerConfig]),
+            "TABLE" | "VIEW" => {
+                ctx.query_from = self.query_after(j);
+                if obj == "TABLE" {
+                    let mut k = j + 1;
+                    if self.w(k) == "IF" {
+                        k += 3;
+                    }
+                    let (_, after) = crate::callee::name_at(self.tokens, k);
+                    if self.punct(after, "(") && ctx.query_from != Some(after) {
+                        ctx.columns = Some(after);
+                    }
+                    // Oracle external tables read server files.
+                    if self
+                        .words_from(j)
+                        .windows(2)
+                        .any(|w| w[0] == "ORGANIZATION" && w[1] == "EXTERNAL")
+                    {
+                        self.req.need(&[P::Files]);
+                    }
+                }
             }
-            "TABLE" | "VIEW" => Some(Scan::Ddl {
-                query_at: self.query_after(j),
-            }),
-            "INDEX" => Some(Scan::Ddl {
-                query_at: self.index_expressions(j),
-            }),
-            _ => Some(Scan::Ddl { query_at: None }),
+            _ => {}
+        }
+        // A policy's `FOR SELECT|INSERT|UPDATE|DELETE` names the commands it applies to.
+        if obj == "POLICY"
+            && let Some(f) = (j..self.tokens.len()).find(|&k| self.w(k) == "FOR")
+        {
+            self.claim(f + 1..f + 2, true, false);
         }
     }
 
-    /// The token where the query of `CREATE TABLE … AS`, a view or a materialized view starts:
-    /// the first top-level `AS` followed by a query. That query runs (now, or whenever the
-    /// view is read), so it is scanned like one.
-    fn query_after(&self, from: usize) -> Option<usize> {
+    /// Marks the rest of a routine statement (object keyword at `j`) as its body, up to where the
+    /// server ends it.
+    fn body(&self, j: usize, ctx: &mut Ctx<'a>) {
+        ctx.body = true;
+        ctx.body_until = if self.tsql() || self.rules.engine == McpEngine::Oracle {
+            self.tokens.len()
+        } else {
+            self.body_end(j)
+        };
+    }
+
+    /// Where the server ends a routine's body that the splitter kept in one text with what
+    /// follows it (it counts BEGIN … END by words, and a routine named `begin` or a table
+    /// aliased `begin` fools it; the drivers then send the whole text as a batch). A compound
+    /// body — MySQL's `[label:] BEGIN … END` right after the routine's header, PostgreSQL's
+    /// `BEGIN ATOMIC … END`, a SQLite trigger's `BEGIN … END` — ends at its matching END;
+    /// any other body ends at the first top-level semicolon. Without such a semicolon the body
+    /// is the rest of the statement.
+    fn body_end(&self, j: usize) -> usize {
+        let n = self.tokens.len();
+        let Some(semi) = (j..n).find(|&k| self.punct(k, ";") && self.depth(k) == 0) else {
+            return n;
+        };
+        let opener = self.compound_body_start(j).filter(|&b| b < semi);
+        let Some(open) = opener else {
+            return semi;
+        };
         let mut depth = 0usize;
-        for k in from..self.tokens.len() {
-            if self.punct(k, "(") {
-                depth += 1;
-            } else if self.punct(k, ")") {
-                depth = depth.saturating_sub(1);
-            } else if depth == 0
-                && self.w(k) == "AS"
-                && (self.punct(k + 1, "(")
-                    || matches!(
-                        self.w(k + 1),
-                        "SELECT" | "WITH" | "VALUES" | "TABLE" | "FROM"
-                    ))
+        let mut k = open;
+        while k < n {
+            let word = self.w(k);
+            if word.is_empty() {
+                k += 1;
+                continue;
+            }
+            let next = (k + 1..n)
+                .map(|x| self.w(x))
+                .find(|w| !w.is_empty())
+                .unwrap_or("");
+            let (d, step) = crate::splitter::block_step(depth, word, next);
+            let closed = depth > 0 && d == 0 && word == "END";
+            depth = d;
+            if closed {
+                // `END label`.
+                let after = k + 1;
+                return if self.is_name(after) && !self.statement_word(after) {
+                    after + 1
+                } else {
+                    after
+                };
+            }
+            // `block_step` consumes `END IF` and the like as two words.
+            k = if step == 2 {
+                (k + 1..n)
+                    .find(|&x| !self.w(x).is_empty())
+                    .map_or(n, |x| x + 1)
+            } else {
+                k + 1
+            };
+        }
+        semi
+    }
+
+    /// The BEGIN that opens a compound body, found by the header's grammar (never by the word
+    /// alone): `None` when the body is a single statement or the header is not understood.
+    fn compound_body_start(&self, j: usize) -> Option<usize> {
+        let n = self.tokens.len();
+        let first_begin =
+            |from: usize| (from..n).find(|&k| self.w(k) == "BEGIN" && self.depth(k) == 0);
+        // PostgreSQL's SQL-standard body.
+        if self.on(McpEngine::PostgreSql)
+            && let Some(b) = (j..n).find(|&k| self.w(k) == "BEGIN" && self.w(k + 1) == "ATOMIC")
+        {
+            return Some(b);
+        }
+        let obj = self.w(j);
+        if self.on(McpEngine::Sqlite) && obj == "TRIGGER" {
+            // `… ON table [FOR EACH ROW] [WHEN expr] BEGIN`.
+            let on = (j..n).find(|&k| self.w(k) == "ON" && self.depth(k) == 0)?;
+            return first_begin(on + 1);
+        }
+        if !self.on(McpEngine::MySql) {
+            return None;
+        }
+        let mut k = match obj {
+            "PROCEDURE" | "FUNCTION" => {
+                let mut k = j + 1;
+                if self.w(k) == "IF" {
+                    k += 3;
+                }
+                let (_, after) = crate::callee::name_at(self.tokens, k);
+                if !self.punct(after, "(") {
+                    return None;
+                }
+                let mut k = self.matching(after)? + 1;
+                if self.w(k) == "RETURNS" {
+                    k += 2;
+                    if self.punct(k, "(") {
+                        k = self.matching(k)? + 1;
+                    }
+                    loop {
+                        match self.w(k) {
+                            "UNSIGNED" | "SIGNED" | "ZEROFILL" | "BINARY" => k += 1,
+                            "CHARSET" | "COLLATE" => k += 2,
+                            "CHARACTER" if self.w(k + 1) == "SET" => k += 3,
+                            _ => break,
+                        }
+                    }
+                }
+                k
+            }
+            "TRIGGER" => {
+                let each = (j..n).find(|&k| self.w(k) == "EACH" && self.w(k + 1) == "ROW")?;
+                let mut k = each + 2;
+                if matches!(self.w(k), "FOLLOWS" | "PRECEDES") {
+                    k = crate::callee::name_at(self.tokens, k + 1).1;
+                }
+                k
+            }
+            "EVENT" => (j..n).find(|&k| self.w(k) == "DO" && self.depth(k) == 0)? + 1,
+            _ => return None,
+        };
+        // Characteristics.
+        loop {
+            match (self.w(k), self.w(k + 1)) {
+                ("COMMENT" | "LANGUAGE", _) => k += 2,
+                ("NOT", "DETERMINISTIC") | ("CONTAINS" | "NO", "SQL") => k += 2,
+                ("DETERMINISTIC", _) => k += 1,
+                ("READS" | "MODIFIES", "SQL") | ("SQL", "SECURITY") => k += 3,
+                _ => break,
+            }
+        }
+        // `[label:] BEGIN`.
+        if self.is_name(k) && self.punct(k + 1, ":") {
+            k += 2;
+        }
+        (self.w(k) == "BEGIN").then_some(k)
+    }
+
+    /// The token where the query of `CREATE TABLE … AS`, a view or a materialized view starts:
+    /// the first top-level `AS` followed by a query, or (MySQL) a top-level query keyword after
+    /// the table's name and column list, `IGNORE` or `REPLACE`. That query runs (now, or whenever
+    /// the view is read), so it is scanned like one.
+    fn query_after(&self, from: usize) -> Option<usize> {
+        for k in from + 1..self.tokens.len() {
+            if self.depth(k) != 0 {
+                continue;
+            }
+            let query_word = |k: usize| match self.w(k) {
+                "SELECT" | "TABLE" => true,
+                "VALUES" => !matches!(self.wb(k, 1), "FOR" | "IN"),
+                // A CTE, not `WITH (options)`.
+                "WITH" => self.is_name(k + 1) && !self.punct(k + 1, "("),
+                _ => false,
+            };
+            if self.w(k) == "AS"
+                && (self.punct(k + 1, "(") || query_word(k + 1) || self.w(k + 1) == "FROM")
             {
                 return Some(k + 1);
+            }
+            if query_word(k) {
+                return Some(k);
+            }
+            if self.punct(k, "(") && matches!(self.w(k + 1), "SELECT" | "WITH") {
+                return Some(k);
             }
         }
         None
     }
 
-    /// The token where an index's key expressions start (after `ON table`): an expression
-    /// index runs its functions when it is built.
-    fn index_expressions(&self, from: usize) -> Option<usize> {
-        let on = (from..self.tokens.len()).find(|&k| self.w(k) == "ON")?;
-        let (_, after) = crate::callee::name_at(self.tokens, on + 1);
-        Some(after)
-    }
-
-    fn alter(&mut self, i: usize) -> Option<Scan> {
+    fn alter(&mut self, i: usize, ctx: &mut Ctx<'a>) {
         let (j, _) = self.object(i);
         let obj = self.w(j);
+        ctx.object = obj;
+        ctx.def = true;
         let kill = self
             .words_from(j)
             .iter()
             .any(|w| w == "KILL" || w == "DISCONNECT");
-        let r = &mut *self.req;
         match obj {
             "SYSTEM" => {
-                r.need(&[P::ServerConfig]);
-                match self.engine {
-                    McpEngine::PostgreSql => r.need(&[P::PgAlterSystem]),
+                self.req.need(&[P::ServerConfig]);
+                match self.rules.engine {
+                    McpEngine::PostgreSql => self.req.need(&[P::PgAlterSystem]),
                     McpEngine::Oracle => {
-                        r.need(&[P::OraAlterSystem]);
+                        self.req.need(&[P::OraAlterSystem]);
                         if kill {
-                            r.need(&[P::Sessions]);
+                            self.req.need(&[P::Sessions]);
                         }
                     }
                     _ => {}
                 }
-                None
+                // `ALTER SYSTEM KILL SESSION`, `SET …`: the statement's own words where
+                // statements are separated.
+                if !self.tsql() {
+                    self.claim(j + 1..self.tokens.len(), true, true);
+                }
             }
-            "USER" | "ROLE" | "LOGIN" | "GROUP" | "PROFILE" => {
-                r.need(&[P::Security]);
-                None
-            }
+            o if SECURITY_OBJECTS.contains(&o) => self.req.need(&[P::Security]),
             "PROCEDURE" | "PROC" | "FUNCTION" | "TRIGGER" | "PACKAGE" | "TYPE" | "EVENT" => {
-                r.need(&[P::Alter]);
-                None
+                self.req.need(&[P::Alter]);
+                self.body(j, ctx);
             }
-            "DATABASE" | "SERVER" | "INSTANCE" => {
-                r.need(&[P::Alter, P::ServerConfig]);
-                None
+            "SERVER" => {
+                self.req.need(&[P::Alter, P::ServerConfig]);
+                if self.w(j + 1) == "ROLE" {
+                    self.req.need(&[P::Security]);
+                }
+            }
+            "DATABASE" | "INSTANCE" => {
+                self.req.need(&[P::Alter, P::ServerConfig]);
+                if self.w(j + 1) == "SCOPED" && self.w(j + 2) == "CREDENTIAL" {
+                    self.req.need(&[P::Security]);
+                }
+            }
+            "VIEW" => {
+                self.req.need(&[P::Alter]);
+                ctx.query_from = self.query_after(j);
             }
             _ => {
-                r.need(&[P::Alter]);
+                self.req.need(&[P::Alter]);
                 // `ALTER TABLE … DROP COLUMN/CONSTRAINT/INDEX/PARTITION…` removes something and
                 // also needs DROP; `ALTER COLUMN … DROP DEFAULT/NOT NULL/IDENTITY` does not.
                 let drops = self.words_from(j).iter().enumerate().any(|(k, w)| {
@@ -930,47 +1704,83 @@ impl<'a> Statement<'a, '_> {
                 if drops {
                     self.req.need(&[P::Drop]);
                 }
-                Some(Scan::Ddl { query_at: None })
             }
+        }
+        self.claim_option_set(j);
+    }
+
+    /// `ALTER TABLE t SET (…)`, `ALTER DATABASE d SET …`, `ALTER INDEX i ON t SET (…)`,
+    /// `ALTER DATABASE SCOPED CONFIGURATION [FOR SECONDARY] SET`, `ALTER SERVER CONFIGURATION
+    /// SET`: a SET right after the object's name is the ALTER's own, never a SET statement.
+    fn claim_option_set(&mut self, j: usize) {
+        let k = if self.w(j + 1) == "SCOPED" && self.w(j + 2) == "CONFIGURATION" {
+            if self.w(j + 3) == "FOR" { j + 5 } else { j + 3 }
+        } else {
+            let (_, mut k) = crate::callee::name_at(self.tokens, j + 1);
+            if self.w(k) == "ON" {
+                k = crate::callee::name_at(self.tokens, k + 1).1;
+            }
+            k
+        };
+        if self.w(k) == "SET" {
+            self.claim(k..k + 1, true, false);
         }
     }
 
-    fn drop(&mut self, i: usize) {
+    fn drop(&mut self, i: usize, ctx: &mut Ctx<'a>) {
         let (j, _) = self.object(i);
-        let e = self.engine;
         let cascade = self.has_word(j, "CASCADE");
         let obj = self.w(j);
-        let r = &mut *self.req;
-        r.need(&[P::Drop]);
+        ctx.object = obj;
+        ctx.def = true;
+        self.req.need(&[P::Drop]);
         match obj {
-            "DATABASE" => match e {
-                McpEngine::PostgreSql => r.need(&[P::PgDropDatabase]),
-                McpEngine::SqlServer => r.need(&[P::MsDropDatabase]),
-                McpEngine::MySql => r.need(&[P::MyDropDatabase]),
-                McpEngine::Oracle => r.need(&[P::OraShutdown, P::ServerConfig]),
-                _ => {}
-            },
-            "SCHEMA" if e == McpEngine::MySql => r.need(&[P::MyDropDatabase]),
-            "USER" | "ROLE" | "LOGIN" | "GROUP" => {
-                r.need(&[P::Security]);
-                if e == McpEngine::Oracle && cascade {
-                    r.need(&[P::OraDropUserCascade]);
+            "DATABASE" => {
+                if self.on(McpEngine::PostgreSql) {
+                    self.req.need(&[P::PgDropDatabase]);
+                }
+                if self.on(McpEngine::SqlServer) {
+                    self.req.need(&[P::MsDropDatabase]);
+                }
+                if self.on(McpEngine::MySql) {
+                    self.req.need(&[P::MyDropDatabase]);
+                }
+                if self.on(McpEngine::Oracle) {
+                    self.req.need(&[P::OraShutdown, P::ServerConfig]);
                 }
             }
-            "EXTENSION" | "LANGUAGE" | "ASSEMBLY" | "TABLESPACE" => r.need(&[P::ServerConfig]),
-            "SECRET" | "CREDENTIAL" | "SERVER" | "PROFILE" => r.need(&[P::Security]),
+            "SCHEMA" if self.on(McpEngine::MySql) => self.req.need(&[P::MyDropDatabase]),
+            "USER" | "ROLE" | "LOGIN" | "GROUP" => {
+                self.req.need(&[P::Security]);
+                if self.on(McpEngine::Oracle) && cascade {
+                    self.req.need(&[P::OraDropUserCascade]);
+                }
+            }
+            o if SERVER_OBJECTS.contains(&o) => self.req.need(&[P::ServerConfig]),
+            o if SECURITY_OBJECTS.contains(&o) || o == "SERVER" => self.req.need(&[P::Security]),
             _ => {}
+        }
+        // A DROP names objects only (`DROP FUNCTION f(int)`); where statements are separated
+        // nothing after it is a call.
+        if !self.tsql() {
+            self.claim(j + 1..self.tokens.len(), false, true);
         }
     }
 
     /// Every assignment of a `SET`, through the rule shared with the read-only check.
     fn set(&mut self, i: usize) {
         use crate::settings::SetEffect;
-        let engine = self.engine;
+        let engine = if self.rules.mssql {
+            McpEngine::SqlServer
+        } else {
+            self.rules.engine
+        };
+        let mysql = self.on(McpEngine::MySql);
         let r = &mut *self.req;
         for effect in crate::settings::set_effects(self.tokens, i, engine) {
             match effect {
                 SetEffect::Harmless => r.need(&[P::ReadData]),
+                SetEffect::SearchPath => r.need(&[P::ReadData, P::ExecuteFunctions]),
                 SetEffect::Session => {
                     r.need(&[P::ReadData]);
                     r.outside_read_only = true;
@@ -983,7 +1793,7 @@ impl<'a> Statement<'a, '_> {
                 SetEffect::IdentityInsert => r.need(&[P::Insert]),
                 SetEffect::ServerConfig => {
                     r.need(&[P::ServerConfig]);
-                    if engine == McpEngine::MySql {
+                    if mysql {
                         r.need(&[P::MySetGlobal]);
                     }
                 }
@@ -996,25 +1806,26 @@ impl<'a> Statement<'a, '_> {
         let to = self.has_word(i, "TO");
         let program = self.has_word(i, "PROGRAM");
         let std = self.has_word(i, "STDIN") || self.has_word(i, "STDOUT");
+        let any = self.rules.any;
         let r = &mut *self.req;
-        match self.engine {
-            McpEngine::PostgreSql => {
-                if program {
-                    r.need(&[P::PgCopyProgram, P::Files]);
-                }
-                if !std {
-                    r.need(&[P::Files]);
-                }
-                r.need(if from { &[P::Insert] } else { &[P::ReadData] });
+        if self.rules.engine == McpEngine::PostgreSql || any {
+            if program {
+                r.need(&[P::PgCopyProgram, P::Files]);
             }
-            McpEngine::DuckDb => {
-                if to {
-                    r.need(&[P::DuckCopyTo, P::Files, P::ReadData]);
-                } else {
-                    r.need(&[P::Insert, P::Files]);
-                }
+            if !std {
+                r.need(&[P::Files]);
             }
-            _ => r.need(&[P::Files, P::Insert]),
+            r.need(if from { &[P::Insert] } else { &[P::ReadData] });
+        }
+        if self.rules.engine == McpEngine::DuckDb || any {
+            if to {
+                r.need(&[P::DuckCopyTo, P::Files, P::ReadData]);
+            } else {
+                r.need(&[P::Insert, P::Files]);
+            }
+        }
+        if !matches!(self.rules.engine, McpEngine::PostgreSql | McpEngine::DuckDb) {
+            r.need(&[P::Files, P::Insert]);
         }
     }
 
@@ -1031,11 +1842,17 @@ impl<'a> Statement<'a, '_> {
                 .get(j)
                 .is_some_and(|t| t.kind == TokenKind::Literal)
             || self.w(j) == "IMMEDIATE"
-            || self.engine == McpEngine::PostgreSql
         {
-            // A string run as SQL, or (PostgreSQL) a prepared statement.
+            // A string run as SQL.
             self.dynamic();
             return;
+        }
+        if self.on(McpEngine::PostgreSql) {
+            // PostgreSQL runs a prepared statement.
+            self.dynamic();
+            if self.rules.engine == McpEngine::PostgreSql {
+                return;
+            }
         }
         self.exec_name(j);
     }
@@ -1046,16 +1863,30 @@ impl<'a> Statement<'a, '_> {
         if self.w(j).starts_with('@') && self.punct(j + 1, "=") {
             j += 2;
         }
-        let (parts, _) = crate::callee::name_at(self.tokens, j);
+        let (parts, end) = crate::callee::name_at(self.tokens, j);
         let bare = parts
             .last()
             .map_or(String::new(), |p| p.to_ascii_lowercase());
-        if self.engine == McpEngine::SqlServer {
+        if self.rules.mssql {
+            // A system procedure only when unqualified, in `sys`, or in master's `dbo`/`sys`
+            // (`master..sp_who`): `app.sp_help` is the user's own procedure.
+            let double_dot = self
+                .tokens
+                .get(j..end)
+                .unwrap_or(&[])
+                .iter()
+                .any(|t| t.text.contains(".."));
+            let system = match parts.as_slice() {
+                [_] => true,
+                [schema, _] => schema == "SYS" || (schema == "MASTER" && double_dot),
+                [db, schema, _] => db == "MASTER" && matches!(schema.as_str(), "DBO" | "SYS"),
+                _ => false,
+            };
             if bare == "sp_executesql" {
                 self.dynamic();
                 return false;
             }
-            if SP_READS.contains(&bare.as_str()) {
+            if system && SP_READS.contains(&bare.as_str()) {
                 self.req.need(&[P::ReadMetadata]);
                 return false;
             }
@@ -1068,14 +1899,11 @@ impl<'a> Statement<'a, '_> {
                     .any(|t| t.text == ",")
             {
                 self.req.need(&[P::ServerConfig, P::MsSpConfigure]);
-            } else if bare == "sp_configure" {
+            } else if bare == "sp_configure" && system {
                 self.req.need(&[P::ReadMetadata]);
                 return false;
             } else if bare == "xp_cmdshell" {
                 self.req.need(&[P::MsXpCmdshell, P::ServerConfig, P::Files]);
-            } else if matches!(bare.as_str(), "sp_who" | "sp_lock") {
-                self.req.need(&[P::ReadMetadata]);
-                return false;
             } else if bare.starts_with("sp_add")
                 || bare.starts_with("sp_drop")
                 || bare.contains("login")
@@ -1097,6 +1925,7 @@ impl<'a> Statement<'a, '_> {
 
     /// An anonymous block (PL/SQL BEGIN/DECLARE, PostgreSQL DO): any statement may run.
     fn block(&mut self) {
+        self.block = true;
         self.req.procedure = true;
         self.dynamic();
     }
@@ -1106,17 +1935,6 @@ impl<'a> Statement<'a, '_> {
         self.req.dynamic = true;
         self.req.powers = self.req.powers.union(McpPowers::ALL);
     }
-}
-
-#[derive(Clone, Copy)]
-enum Scan {
-    Full,
-    /// DDL: nested DROP/ALTER/CREATE belong to the statement and function calls in column
-    /// definitions are not run, up to `query_at`, where a query (or index expressions) starts
-    /// and is scanned in full.
-    Ddl {
-        query_at: Option<usize>,
-    },
 }
 
 /// Schemas whose functions are the engine's own: a built-in name qualified by one stays a
@@ -1307,6 +2125,7 @@ const BUILTINS: &[&str] = &[
     "BETWEEN",
     "BIGINT",
     "BINARY",
+    "BIT",
     "BIT_LENGTH",
     "BOOL_AND",
     "BOOL_OR",
@@ -1323,6 +2142,8 @@ const BUILTINS: &[&str] = &[
     "CHAR_LENGTH",
     "CHECK",
     "CHR",
+    "CLOB",
+    "CLOCK_TIMESTAMP",
     "COALESCE",
     "COLLATE",
     "CONCAT",
@@ -1338,6 +2159,7 @@ const BUILTINS: &[&str] = &[
     "CUME_DIST",
     "CURRENT_DATE",
     "CURRENT_SETTING",
+    "CURRENT_TIME",
     "CURRENT_TIMESTAMP",
     "DATALENGTH",
     "DATE",
@@ -1348,6 +2170,7 @@ const BUILTINS: &[&str] = &[
     "DATEPART",
     "DATETIME",
     "DATETIME2",
+    "DATETIMEOFFSET",
     "DATE_ADD",
     "DATE_FORMAT",
     "DATE_PART",
@@ -1374,6 +2197,7 @@ const BUILTINS: &[&str] = &[
     "FROM",
     "FROM_UNIXTIME",
     "GENERATE_SERIES",
+    "GEN_RANDOM_UUID",
     "GETDATE",
     "GETUTCDATE",
     "GREATEST",
@@ -1384,6 +2208,7 @@ const BUILTINS: &[&str] = &[
     "HASHBYTES",
     "HAVING",
     "HOUR",
+    "IDENTITY",
     "IF",
     "IFNULL",
     "IIF",
@@ -1421,6 +2246,7 @@ const BUILTINS: &[&str] = &[
     "LIST",
     "LISTAGG",
     "LN",
+    "LOCALTIME",
     "LOCALTIMESTAMP",
     "LOG",
     "LOG10",
@@ -1437,6 +2263,7 @@ const BUILTINS: &[&str] = &[
     "MONTHS_BETWEEN",
     "NCHAR",
     "NEWID",
+    "NEWSEQUENTIALID",
     "NOT",
     "NOW",
     "NTH_VALUE",
@@ -1445,6 +2272,7 @@ const BUILTINS: &[&str] = &[
     "NUMBER",
     "NUMERIC",
     "NVARCHAR",
+    "NVARCHAR2",
     "NVL",
     "NVL2",
     "OBJECT_ID",
@@ -1496,11 +2324,13 @@ const BUILTINS: &[&str] = &[
     "SETS",
     "SIGN",
     "SIN",
+    "SMALLDATETIME",
     "SMALLINT",
     "SOME",
     "SPACE",
     "SPLIT_PART",
     "SQRT",
+    "STATEMENT_TIMESTAMP",
     "STDDEV",
     "STDDEV_POP",
     "STDDEV_SAMP",
@@ -1515,14 +2345,19 @@ const BUILTINS: &[&str] = &[
     "SUM",
     "SYSDATE",
     "SYSDATETIME",
+    "SYSDATETIMEOFFSET",
+    "SYSTIMESTAMP",
+    "SYSUTCDATETIME",
     "TAN",
     "THEN",
     "TIME",
     "TIMESTAMP",
+    "TINYINT",
     "TO_CHAR",
     "TO_DATE",
     "TO_NUMBER",
     "TO_TIMESTAMP",
+    "TRANSACTION_TIMESTAMP",
     "TRANSLATE",
     "TRIM",
     "TRUNC",
@@ -1533,12 +2368,14 @@ const BUILTINS: &[&str] = &[
     "UNNEST",
     "UPPER",
     "USING",
+    "UTC_TIMESTAMP",
     "UUID",
     "VALUES",
     "VARBINARY",
     "VARCHAR",
     "VARCHAR2",
     "VARIANCE",
+    "VARYING",
     "VAR_POP",
     "VAR_SAMP",
     "WHEN",

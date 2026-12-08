@@ -3,7 +3,8 @@
 //! read-only classifier so the two cannot drift apart.
 //!
 //! `pg_catalog.pg_read_file`, `pg_catalog."pg_read_file"`, `"pg_read_file"`, `` `load_file` ``,
-//! `[master]..[xp_cmdshell]` all read as upper-case unquoted parts.
+//! `[master]..[xp_cmdshell]` all read as upper-case unquoted parts; [`parts_at`] keeps the case
+//! and the quoting for the checks that depend on them (built-in names, Oracle's dictionary).
 
 use crate::lex::unquote_identifier;
 use crate::tokenizer::{Token, TokenKind};
@@ -37,27 +38,36 @@ pub(crate) fn name_start(tokens: &[Token<'_>], end: usize) -> usize {
     k
 }
 
-/// The upper-case unquoted parts of the dotted name starting at `start`, and the index right
-/// after it. Empty parts (`master..proc`) are skipped; no name gives no parts.
-pub(crate) fn name_at(tokens: &[Token<'_>], start: usize) -> (Vec<String>, usize) {
+/// One part of a dotted name: its text without quotes, in the case it was written, and whether
+/// it was quoted (a quoted part keeps its case on the server; an unquoted one is folded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub text: String,
+    pub quoted: bool,
+}
+
+/// The parts of the dotted name starting at `start`, as written, and the index right after it.
+/// Empty parts (`master..proc`) are skipped; no name gives no parts.
+pub(crate) fn parts_at(tokens: &[Token<'_>], start: usize) -> (Vec<Part>, usize) {
     let mut parts = Vec::new();
     let mut k = start;
     while let Some(t) = tokens.get(k) {
         match t.kind {
             TokenKind::Word => {
-                parts.extend(
-                    t.text
-                        .split('.')
-                        .filter(|p| !p.is_empty())
-                        .map(str::to_ascii_uppercase),
-                );
+                parts.extend(t.text.split('.').filter(|p| !p.is_empty()).map(|p| Part {
+                    text: p.to_string(),
+                    quoted: false,
+                }));
                 k += 1;
                 if t.text.ends_with('.') {
                     continue;
                 }
             }
             TokenKind::QuotedIdentifier => {
-                parts.push(unquote_identifier(t.text).to_ascii_uppercase());
+                parts.push(Part {
+                    text: unquote_identifier(t.text).into_owned(),
+                    quoted: true,
+                });
                 k += 1;
             }
             _ => break,
@@ -75,10 +85,43 @@ pub(crate) fn name_at(tokens: &[Token<'_>], start: usize) -> (Vec<String>, usize
     (parts, k)
 }
 
+/// The upper-case unquoted parts of the dotted name starting at `start`, and the index right
+/// after it. Empty parts (`master..proc`) are skipped; no name gives no parts.
+pub(crate) fn name_at(tokens: &[Token<'_>], start: usize) -> (Vec<String>, usize) {
+    let (parts, k) = parts_at(tokens, start);
+    (
+        parts
+            .into_iter()
+            .map(|p| p.text.to_ascii_uppercase())
+            .collect(),
+        k,
+    )
+}
+
+/// The name an Oracle data dictionary stores for the dotted name starting at `start`: unquoted
+/// parts in upper case, quoted parts exactly as written (`"evil"` is the routine `evil`, not
+/// `EVIL`).
+pub(crate) fn dictionary_name(tokens: &[Token<'_>], start: usize) -> String {
+    parts_at(tokens, start)
+        .0
+        .iter()
+        .map(|p| {
+            if p.quoted {
+                p.text.clone()
+            } else {
+                p.text.to_ascii_uppercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
 /// A routine call: the name token at `i` is followed by `(`.
 pub(crate) struct Call {
     /// Upper-case unquoted parts, schema first.
     pub parts: Vec<String>,
+    /// The same parts as written, with their quoting.
+    pub written: Vec<Part>,
     /// The first token of the name.
     pub start: usize,
 }
@@ -106,8 +149,16 @@ pub(crate) fn call_at(tokens: &[Token<'_>], i: usize) -> Option<Call> {
         return None;
     }
     let start = name_start(tokens, i);
-    let (parts, _) = name_at(tokens, start);
-    (!parts.is_empty()).then_some(Call { parts, start })
+    let (written, _) = parts_at(tokens, start);
+    let parts: Vec<String> = written
+        .iter()
+        .map(|p| p.text.to_ascii_uppercase())
+        .collect();
+    (!parts.is_empty()).then_some(Call {
+        parts,
+        written,
+        start,
+    })
 }
 
 #[cfg(test)]

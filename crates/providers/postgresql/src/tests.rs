@@ -157,7 +157,7 @@ fn identifiers_are_double_quoted_and_rows_limited_with_limit() {
 fn bytes_are_written_as_bytea_rather_than_a_bit_string() {
     assert_eq!(
         dialect().format_literal(&Value::Bytes(vec![0xDE, 0xAD])),
-        "'\\xDEAD'::bytea"
+        r"E'\\xDEAD'::bytea"
     );
     assert_eq!(dialect().format_literal(&Value::Bool(true)), "TRUE");
 }

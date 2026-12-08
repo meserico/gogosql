@@ -33,7 +33,16 @@ use std::time::Duration;
 /// exports have no cap).
 const ROW_LIMIT: usize = 100_000;
 
-static STORE: Mutex<Option<PluginStore>> = Mutex::new(None);
+/// **State** (GoF) of the plugin store: opened on a background thread on first use (it lists
+/// the folder and reads every module), and taken out while a job swaps or removes files.
+enum Slot {
+    Idle,
+    /// Being opened, or in the hands of a [`store_job`].
+    Busy,
+    Ready(PluginStore),
+}
+
+static STORE: Mutex<Slot> = Mutex::new(Slot::Idle);
 
 /// A plugin run on its worker. Its token stops it (see [`stop`]).
 struct Job {
@@ -119,12 +128,77 @@ impl Runtime {
 
 static RUNTIME: Mutex<Option<Runtime>> = Mutex::new(None);
 
-/// The store, opened on first use in `<user data>/plugins`.
-fn with_store<R>(state: &AppState, f: impl FnOnce(&mut PluginStore) -> R) -> R {
+/// The store, opened on first use in `<user data>/plugins` off the UI thread: `None` until it
+/// is ready (the interface repaints then), or while a job holds it.
+fn with_store<R>(state: &AppState, f: impl FnOnce(&mut PluginStore) -> R) -> Option<R> {
     let mut guard = STORE.lock();
-    let store =
-        guard.get_or_insert_with(|| PluginStore::open(state.paths.user_data_dir().join("plugins")));
-    f(store)
+    match &mut *guard {
+        Slot::Ready(store) => return Some(f(store)),
+        Slot::Busy => return None,
+        Slot::Idle => *guard = Slot::Busy,
+    }
+    drop(guard);
+    let dir = state.paths.user_data_dir().join("plugins");
+    let ctx = state.ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-plugin-store".into())
+        .spawn(move || {
+            let store = PluginStore::open(dir);
+            *STORE.lock() = Slot::Ready(store);
+            ctx.request_repaint();
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(target: "gogosql_ui", "The plugin store could not be opened: {e}");
+        *STORE.lock() = Slot::Idle;
+    }
+    None
+}
+
+/// Puts the store back when a job ends, however it ends (a panic included).
+struct StoreBack(Option<PluginStore>);
+
+impl Drop for StoreBack {
+    fn drop(&mut self) {
+        if let Some(store) = self.0.take() {
+            *STORE.lock() = Slot::Ready(store);
+        }
+    }
+}
+
+/// Runs `work` on the store off the UI thread (an install's swap, a removal: renames, deletes
+/// and saves). The store is out of reach while it runs; `None` when it is not ready.
+fn store_job<T: Send + 'static>(
+    ctx: &egui::Context,
+    work: impl FnOnce(&mut PluginStore) -> T + Send + 'static,
+) -> Option<super::file_job::FileJob<T>> {
+    let mut guard = STORE.lock();
+    let Slot::Ready(_) = &*guard else {
+        return None;
+    };
+    let Slot::Ready(store) = std::mem::replace(&mut *guard, Slot::Busy) else {
+        return None;
+    };
+    drop(guard);
+    let mut back = StoreBack(Some(store));
+    Some(super::file_job::FileJob::spawn(ctx, move || {
+        let store = back.0.as_mut().expect("the store is held by its job");
+        work(store)
+    }))
+}
+
+/// Saves the users' choices on the background writer; a failed write is reported with its
+/// code (once per file, like every store write), never dropped.
+fn save_store(state: &AppState, store: &PluginStore) {
+    let snapshot = store.snapshot();
+    state.stores.write_file("plugin store", move || {
+        snapshot.write().map_err(|e| {
+            gogosql_abstractions::GgsError::detailed(
+                gogosql_abstractions::ErrorDetail::new("Plugins_SaveFailed")
+                    .code("GGS-PLG-0001")
+                    .technical(e.to_string()),
+            )
+        })
+    });
 }
 
 /// A command or export format of an enabled plugin, for menus and the palette.
@@ -165,6 +239,7 @@ pub fn offers(state: &AppState) -> Vec<Offer> {
         }
         out
     })
+    .unwrap_or_default()
 }
 
 /// What the shell hands to a run: copied on the UI thread, before the plugin starts.
@@ -259,11 +334,13 @@ pub fn consent(state: &AppState, plugin: &str, connection: &str) -> Option<bool>
             None
         }
     })
+    .flatten()
 }
 
-/// Records the user's answer about a connection.
+/// Records the user's answer about a connection, saved on the background writer. An answer
+/// that cannot be recorded (the store is busy with an install) is told, never dropped.
 pub fn set_consent(state: &AppState, plugin: &str, connection: &str, allow: bool) {
-    with_store(state, |store| {
+    let recorded = with_store(state, |store| {
         if let Some(p) = store.get_mut(plugin) {
             p.state.query_consents.retain(|c| c != connection);
             p.state.query_refusals.retain(|c| c != connection);
@@ -273,8 +350,16 @@ pub fn set_consent(state: &AppState, plugin: &str, connection: &str, allow: bool
                 p.state.query_refusals.push(connection.to_string());
             }
         }
-        let _ = store.save();
+        save_store(state, store);
     });
+    if recorded.is_none() {
+        state.notify_simple(
+            NotificationSeverity::Error,
+            "Plugins_SaveFailed",
+            Some("Plugins_StoreBusy"),
+            &[],
+        );
+    }
 }
 
 /// Starts an entry of a plugin. A plugin that may query and has not been answered about the
@@ -284,7 +369,8 @@ pub fn run(state: &mut AppState, plugin: &str, entry: Entry, context: RunContext
         s.get(plugin)
             .filter(|p| p.state.enabled)
             .map(|p| (p.manifest.clone(), p.path.clone()))
-    }) else {
+    })
+    .flatten() else {
         return;
     };
     let connection = context
@@ -428,7 +514,8 @@ fn start_export(
     };
     let limit = with_store(state, |s| {
         s.get(&manifest.id).and_then(|p| p.state.export_limit())
-    });
+    })
+    .flatten();
     let request = Box::new(ExportRequest {
         name: manifest.name.clone(),
         manifest: manifest.clone(),
@@ -1002,6 +1089,8 @@ pub struct PluginsView {
     dialog: Option<crate::file_dialogs::PendingDialog>,
     /// The module being read, validated and copied off the UI thread.
     install: Option<super::file_job::FileJob<Result<gogosql_plugins::PreparedInstall, String>>>,
+    /// The store's own file work (an install's swap, a removal), with the message it ends with.
+    store_job: Option<super::file_job::FileJob<String>>,
     message: Option<String>,
 }
 
@@ -1017,7 +1106,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
         .collect();
     let mut changed = false;
     let mut remove = None;
-    with_store(state, |store| {
+    let loaded = with_store(state, |store| {
         for (id, error) in &store.broken {
             ui.colored_label(ui.visuals().error_fg_color, format!("{id}: {error}"));
         }
@@ -1095,20 +1184,27 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
                 }
             });
         }
-        if let Some(id) = remove {
+        if changed {
+            save_store(state, store);
+        }
+    });
+    if loaded.is_none() {
+        ui.add(egui::Spinner::new());
+    }
+    if let Some(id) = remove {
+        view.store_job = store_job(ui.ctx(), move |store| {
             if let Some(p) = store.get(&id) {
                 modules::forget(&p.path);
             }
-            if let Err(e) = store.remove(&id) {
-                view.message = Some(e);
-            }
-        } else if changed && let Err(e) = store.save() {
-            view.message = Some(e.to_string());
-        }
-    });
+            store.remove(&id).err().unwrap_or_default()
+        });
+    }
     if ui
         .add_enabled(
-            view.dialog.is_none() && view.install.is_none(),
+            view.dialog.is_none()
+                && view.install.is_none()
+                && view.store_job.is_none()
+                && loaded.is_some(),
             egui::Button::new(t("Plugins_Install")),
         )
         .clicked()
@@ -1124,7 +1220,7 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
     if let Some(answer) = answer {
         view.dialog = None;
         if let Some(path) = answer {
-            let dir = with_store(state, |store| store.dir().to_path_buf());
+            let dir = state.paths.user_data_dir().join("plugins");
             view.install = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
                 PluginStore::prepare_install(&dir, &path)
             }));
@@ -1133,16 +1229,27 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
     if let Some(done) = super::file_job::take_finished(&mut view.install) {
-        view.message = Some(
-            match done.and_then(|done| done).and_then(|prepared| {
-                // The old module (an update) is dropped from the cache: the next run reads the copy.
-                modules::forget(&prepared.target);
-                with_store(state, |store| store.register(prepared))
-            }) {
-                Ok(m) => tf_strings("Plugins_Installed", &[m.name]),
-                Err(e) => e,
-            },
-        );
+        match done.and_then(|done| done) {
+            Ok(prepared) => {
+                // The swap renames files and saves the store: off the UI thread too.
+                view.store_job = store_job(ui.ctx(), move |store| {
+                    // The old module (an update) is dropped from the cache: the next run reads
+                    // the copy.
+                    modules::forget(&prepared.target);
+                    match store.register(prepared) {
+                        Ok(m) => tf_strings("Plugins_Installed", &[m.name]),
+                        Err(e) => e,
+                    }
+                });
+                if view.store_job.is_none() {
+                    view.message = Some(t("Plugins_StoreBusy").to_string());
+                }
+            }
+            Err(e) => view.message = Some(e),
+        }
+    }
+    if let Some(done) = super::file_job::take_finished(&mut view.store_job) {
+        view.message = Some(done.unwrap_or_else(|lost| lost)).filter(|m| !m.is_empty());
     }
     if let Some(m) = &view.message {
         crate::widgets::hint(ui, m.clone());
@@ -1190,6 +1297,9 @@ mod modules {
     struct Cache {
         loaded: HashMap<PathBuf, Module>,
         loading: HashSet<PathBuf>,
+        /// Bumped by [`forget`]: a read that began before an install replaced the file does
+        /// not cache the old bytes.
+        generations: HashMap<PathBuf, u64>,
     }
 
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
@@ -1200,9 +1310,15 @@ mod modules {
 
     /// The module, read now if it is not cached. Called only off the UI thread.
     pub fn load(path: &Path) -> Result<Module, String> {
-        if let Some(m) = with(|c| c.loaded.get(path).cloned()) {
-            return Ok(m);
-        }
+        let generation = match with(|c| {
+            c.loaded
+                .get(path)
+                .cloned()
+                .ok_or_else(|| c.generations.get(path).copied().unwrap_or(0))
+        }) {
+            Ok(m) => return Ok(m),
+            Err(generation) => generation,
+        };
         let wasm = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
         let module = wasm.map(|w| {
             let streaming = gogosql_plugins::host::supports_streaming(&w);
@@ -1210,7 +1326,10 @@ mod modules {
         });
         with(|c| {
             c.loading.remove(path);
-            if let Ok(m) = &module {
+            let current = c.generations.get(path).copied().unwrap_or(0);
+            if let Ok(m) = &module
+                && current == generation
+            {
                 c.loaded.insert(path.to_path_buf(), m.clone());
             }
         });
@@ -1251,6 +1370,7 @@ mod modules {
     pub fn forget(path: &Path) {
         with(|c| {
             c.loaded.remove(path);
+            *c.generations.entry(path.to_path_buf()).or_default() += 1;
         });
     }
 }
@@ -1308,6 +1428,7 @@ pub fn export_formats(state: &AppState) -> Vec<Arc<dyn gogosql_transfer::format:
         }
         out
     })
+    .unwrap_or_default()
 }
 
 struct PluginSink {
@@ -1472,6 +1593,18 @@ impl gogosql_transfer::format::DataFormat for PluginFormat {
 mod tests {
     use super::*;
     use gogosql_abstractions::Value;
+
+    #[test]
+    fn a_forgotten_module_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.wasm");
+        std::fs::write(&path, b"one").unwrap();
+        assert_eq!(modules::load(&path).unwrap().0.as_slice(), b"one");
+        std::fs::write(&path, b"two").unwrap();
+        assert_eq!(modules::load(&path).unwrap().0.as_slice(), b"one", "cached");
+        modules::forget(&path);
+        assert_eq!(modules::load(&path).unwrap().0.as_slice(), b"two");
+    }
 
     #[test]
     fn plugin_formats_have_their_own_ids_and_interned_names() {

@@ -77,14 +77,24 @@ fn flag(ui: &mut Ui, v: &mut Values, k: &str, label: &str) -> bool {
 fn tri(ui: &mut Ui, v: &mut Values, k: &str, label: &str) {
     ui.horizontal(|ui| {
         field_label(ui, label);
-        let current = get(v, k).to_ascii_lowercase();
-        for (value, key) in [
+        const CHOICES: [(&str, &str); 3] = [
             ("", "ConnectionForm_Inherit"),
             ("true", "Common_Yes"),
             ("false", "Common_No"),
-        ] {
-            if ui.selectable_label(current == value, t(key)).clicked() {
-                v.insert(k.to_string(), value.to_string());
+        ];
+        // Compared in place: no lower-cased copy per row and frame.
+        let current = get(v, k).trim();
+        let selected = CHOICES
+            .iter()
+            .position(|(value, _)| current.eq_ignore_ascii_case(value));
+        for (i, (value, key)) in CHOICES.into_iter().enumerate() {
+            if ui.selectable_label(selected == Some(i), t(key)).clicked() {
+                // "Inherit" removes the override, as the Confirm menu does: no empty parameter.
+                if value.is_empty() {
+                    v.remove(k);
+                } else {
+                    v.insert(k.to_string(), value.to_string());
+                }
             }
         }
     });

@@ -25,14 +25,19 @@ enum Mode {
     Compare,
 }
 
-/// Plans pinned for comparison, shared by every result pane: (label, plan).
-/// Shared, so pinning and reading the list never copy a plan (nor its native document).
-static PINNED: Mutex<Vec<(String, Arc<ExecutionPlan>)>> = Mutex::new(Vec::new());
+/// Plans pinned for comparison, shared by every result pane: (pin id, label, plan).
+/// Shared, so pinning and reading the list never copy a plan (nor its native document). The pin
+/// id is never reused, so caches over a pinned plan key on it, never on its address.
+static PINNED: Mutex<Vec<(u64, String, Arc<ExecutionPlan>)>> = Mutex::new(Vec::new());
+/// The next pin id.
+static NEXT_PIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct PlanView {
     pub plan: Arc<ExecutionPlan>,
-    /// The diagram's and the flame graph's layout, made once: the plan never changes.
-    layout: Option<plan_graph::PlanLayout>,
+    /// The diagram's and the flame graph's layout, made once (the plan never changes) and again
+    /// only when the language changes (its subtitles are localized), with that language's
+    /// version.
+    layout: Option<(u64, plan_graph::PlanLayout)>,
     pub statement: String,
     mode: Mode,
     zoom: f32,
@@ -47,9 +52,9 @@ pub struct PlanView {
     svg_status: Option<Result<String, String>>,
     /// The table mode's lines, made the first time it is shown.
     table: Option<PlanTable>,
-    /// This plan's totals, and the pinned plan's last compared (by address), for Compare.
+    /// This plan's totals, and the pinned plan's last compared (by pin id), for Compare.
     totals: Option<Totals>,
-    other_totals: Option<(usize, Totals)>,
+    other_totals: Option<(u64, Totals)>,
 }
 
 /// One operator flattened for the table: its depth and its path of child indexes from the
@@ -81,7 +86,8 @@ struct PlanTable {
     analyzed: bool,
     /// The sum of the operators' own shares, the base of each one's percentage.
     total: f64,
-    headers: Vec<String>,
+    /// The columns' localization keys (empty for none), read in the current language on draw.
+    headers: [&'static str; 6],
 }
 
 impl PlanTable {
@@ -95,23 +101,23 @@ impl PlanTable {
         };
         let analyzed = nodes().any(|n| n.actual_time_ms.is_some());
         let total: f64 = nodes().map(plan_graph::own).sum::<f64>().max(f64::EPSILON);
-        let headers: Vec<String> = if analyzed {
-            vec![
-                t("Plan_Exclusive").to_string(),
-                t("Plan_Inclusive").to_string(),
-                t("Plan_RowsActual").to_string(),
-                t("Plan_RowsEstimated").to_string(),
-                t("Plan_Loops").to_string(),
-                t("Plan_Operation").to_string(),
+        let headers = if analyzed {
+            [
+                "Plan_Exclusive",
+                "Plan_Inclusive",
+                "Plan_RowsActual",
+                "Plan_RowsEstimated",
+                "Plan_Loops",
+                "Plan_Operation",
             ]
         } else {
-            vec![
-                t("Plan_ExclusiveCost").to_string(),
-                t("Plan_CostHeader").to_string(),
-                t("Plan_RowsEstimated").to_string(),
-                String::new(),
-                String::new(),
-                t("Plan_Operation").to_string(),
+            [
+                "Plan_ExclusiveCost",
+                "Plan_CostHeader",
+                "Plan_RowsEstimated",
+                "",
+                "",
+                "Plan_Operation",
             ]
         };
         Self {
@@ -243,16 +249,22 @@ impl PlanView {
                     ))
                     .clicked()
                 {
-                    let label: String = self
-                        .statement
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .chars()
-                        .take(60)
-                        .collect();
+                    // The first 60 chars of the statement with its spaces collapsed, read only as
+                    // far as needed (a statement can be megabytes long).
+                    let mut label = String::new();
+                    for word in self.statement.split_whitespace() {
+                        if !label.is_empty() {
+                            label.push(' ');
+                        }
+                        label.push_str(word);
+                        if label.chars().count() >= 60 {
+                            break;
+                        }
+                    }
+                    let label: String = label.chars().take(60).collect();
                     let mut pinned = PINNED.lock();
-                    pinned.push((label, Arc::clone(&self.plan)));
+                    let id = NEXT_PIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    pinned.push((id, label, Arc::clone(&self.plan)));
                     if pinned.len() > 10 {
                         pinned.remove(0);
                     }
@@ -284,15 +296,11 @@ impl PlanView {
             Mode::Table => self.table(ui),
             Mode::Diagram => {
                 self.diagram_bar(ui, app, p);
-                let layout = self
-                    .layout
-                    .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+                let layout = Self::layout(&mut self.layout, &self.plan);
                 plan_graph::diagram(ui, &self.plan, layout, &mut self.zoom, self.heavy);
             }
             Mode::Flame => {
-                let layout = self
-                    .layout
-                    .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+                let layout = Self::layout(&mut self.layout, &self.plan);
                 plan_graph::flame(ui, &self.plan, layout);
             }
             Mode::Compare => self.compare(ui),
@@ -312,7 +320,7 @@ impl PlanView {
                                     );
                                 } else {
                                     for (i, node) in self.plan.roots.iter().enumerate() {
-                                        node_ui(ui, node, &format!("{i}"), p);
+                                        node_ui(ui, node, i, p);
                                     }
                                 }
                             });
@@ -322,11 +330,23 @@ impl PlanView {
         open
     }
 
+    /// The plan's layout in the current language, made when missing or stale.
+    fn layout<'a>(
+        slot: &'a mut Option<(u64, plan_graph::PlanLayout)>,
+        plan: &ExecutionPlan,
+    ) -> &'a plan_graph::PlanLayout {
+        let culture = gogosql_localization::version();
+        if slot.as_ref().is_some_and(|(v, _)| *v != culture) {
+            *slot = None;
+        }
+        &slot
+            .get_or_insert_with(|| (culture, plan_graph::PlanLayout::new(plan)))
+            .1
+    }
+
     /// Renders the diagram as SVG and writes it through the file facade (a Task Center task).
     fn export_svg(&mut self, app: &AppState, path: std::path::PathBuf, p: &Palette) {
-        let layout = self
-            .layout
-            .get_or_insert_with(|| plan_graph::PlanLayout::new(&self.plan));
+        let layout = Self::layout(&mut self.layout, &self.plan);
         let svg = plan_graph::to_svg(&self.plan, layout, p, self.heavy);
         self.svg_write = Some(super::file_io::spawn_write_with(app, path, move || {
             Ok(svg.into_bytes())
@@ -411,9 +431,11 @@ impl PlanView {
             .columns(Column::initial(90.0), 5)
             .column(Column::remainder().clip(true))
             .header(22.0, |mut h| {
-                for title in headers {
+                for key in headers {
                     h.col(|ui| {
-                        ui.strong(title);
+                        if !key.is_empty() {
+                            ui.strong(t(key));
+                        }
                     });
                 }
             })
@@ -499,18 +521,26 @@ impl PlanView {
 
     fn compare(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
-        // The list of shared plans is copied (cheap) so the lock is not held while drawing.
-        let pinned = PINNED.lock().clone();
-        if pinned.is_empty() {
-            return;
-        }
-        self.compare_with = self.compare_with.min(pinned.len() - 1);
+        // Only the plan compared with is taken from the shared list (its Arc, not a copy), so the
+        // lock is not held while drawing; the labels are read when the list is opened.
+        let (key, selected, other) = {
+            let pinned = PINNED.lock();
+            if pinned.is_empty() {
+                // Cleared from another pane: nothing left to compare with.
+                self.mode = Mode::Table;
+                return;
+            }
+            self.compare_with = self.compare_with.min(pinned.len() - 1);
+            let (id, label, plan) = &pinned[self.compare_with];
+            (*id, label.clone(), Arc::clone(plan))
+        };
         ui.horizontal(|ui| {
             ui.label(t("Plan_CompareWith"));
             let named = egui::ComboBox::from_id_salt("plan_compare")
-                .selected_text(pinned[self.compare_with].0.clone())
+                .selected_text(selected)
                 .show_ui(ui, |ui| {
-                    for (i, (label, _)) in pinned.iter().enumerate() {
+                    let pinned = PINNED.lock().clone();
+                    for (i, (_, label, _)) in pinned.iter().enumerate() {
                         ui.selectable_value(&mut self.compare_with, i, label);
                     }
                 });
@@ -520,12 +550,10 @@ impl PlanView {
                 self.mode = Mode::Table;
             }
         });
-        let other = &pinned[self.compare_with].1;
-        let key = Arc::as_ptr(other) as usize;
         let (n_a, cost_a, time_a, exec_a) = match self.other_totals {
             Some((k, t)) if k == key => t,
             _ => {
-                let t = totals(other);
+                let t = totals(&other);
                 self.other_totals = Some((key, t));
                 t
             }
@@ -599,13 +627,17 @@ fn estimate(node: &ExecutionPlanNode) -> Option<String> {
     }
 }
 
-fn node_ui(ui: &mut Ui, node: &ExecutionPlanNode, path: &str, p: &Palette) {
+/// One operator of the tree view. Its id comes from the parent's and its index among the
+/// siblings, so no path text is written per node per frame.
+fn node_ui(ui: &mut Ui, node: &ExecutionPlanNode, index: usize, p: &Palette) {
     let header = RichText::new(&node.operation).family(crate::theme::semibold_family());
+    let estimated = estimate(node);
+    let leaf = node.children.is_empty() && node.detail.is_none() && estimated.is_none();
     let body = |ui: &mut Ui| {
         if let Some(detail) = &node.detail {
             ui.label(RichText::new(detail).size(12.0).color(p.muted));
         }
-        if let Some(e) = estimate(node) {
+        if let Some(e) = estimated {
             ui.label(RichText::new(e).size(12.0).color(p.accent));
         }
         if let (Some(rows), Some(ms)) = (node.actual_rows, node.total_time_ms()) {
@@ -619,14 +651,14 @@ fn node_ui(ui: &mut Ui, node: &ExecutionPlanNode, path: &str, p: &Palette) {
             );
         }
         for (i, child) in node.children.iter().enumerate() {
-            node_ui(ui, child, &format!("{path}/{i}"), p);
+            node_ui(ui, child, i, p);
         }
     };
-    if node.children.is_empty() && node.detail.is_none() && estimate(node).is_none() {
+    if leaf {
         ui.label(format!("{}  {}", icons::CARET_RIGHT, node.operation));
     } else {
         egui::CollapsingHeader::new(header)
-            .id_salt(("plan", path.to_string()))
+            .id_salt(("plan", index))
             .default_open(true)
             .show(ui, body);
     }

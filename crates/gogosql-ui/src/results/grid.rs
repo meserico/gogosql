@@ -126,6 +126,10 @@ pub struct ResultGrid {
     /// The pending edits as the running Apply sent them (**Memento** (GoF)): only these are
     /// folded into the rows when it succeeds.
     pub(crate) apply_snapshot: Option<super::grid_tools::Memento>,
+    /// Rows read while an Apply ran ("Load more" that had to run the statement again, a data
+    /// editor page): replacing the rows then would fold the Apply's snapshot into other rows, so
+    /// they wait here and land when the Apply ends. `true` keeps the pending edits by key.
+    pub(crate) deferred_result: Option<(ResultSet, bool)>,
     /// Edits kept for rows of other pages (the data editor): counted in the pending total and
     /// written by the same Apply.
     pub other_pages_pending: usize,
@@ -183,6 +187,7 @@ impl ResultGrid {
             applied_text: None,
             applying: false,
             apply_snapshot: None,
+            deferred_result: None,
             other_pages_pending: 0,
             reverted: false,
             show_export: true,
@@ -216,6 +221,10 @@ impl ResultGrid {
     /// result could not stay open): the pending edits are carried over by the rows' key values,
     /// and new rows always. Edits that cannot be carried (no key, or the row is gone) are said.
     pub fn reload_keeping_edits(&mut self, result: ResultSet) {
+        if self.applying {
+            self.deferred_result = Some((result, true));
+            return;
+        }
         let had_edits = self.pending_count() > 0 || self.new_rows > 0;
         let edits = self.export_pending();
         self.set_result(result);
@@ -233,6 +242,10 @@ impl ResultGrid {
 
     /// Replaces the rows (a data editor page, a re-run); edits and selection go with the old rows.
     pub fn set_result(&mut self, result: ResultSet) {
+        if self.applying {
+            self.deferred_result = Some((result, false));
+            return;
+        }
         let same_columns = self.result.columns.len() == result.columns.len()
             && self
                 .result
@@ -699,15 +712,24 @@ impl ResultGrid {
             Some(count) => self.mark_applied(count),
             None => self.apply_snapshot = None,
         }
+        // Rows read meanwhile land now, against the rows the Apply was folded into.
+        match self.deferred_result.take() {
+            Some((result, true)) => self.reload_keeping_edits(result),
+            Some((result, false)) => self.set_result(result),
+            None => {}
+        }
     }
 
     /// The changes were written: the edits the Apply sent (its snapshot, or every pending edit
     /// when none was taken) become the rows. An edit made after the snapshot stays pending, moved
     /// onto the row's new id, and so do the targets of file reads still running.
     pub fn mark_applied(&mut self, count: usize) {
+        // A snapshot of rows since replaced names other rows: what is pending now is folded.
+        let generation = self.rows_generation;
         let sent = self
             .apply_snapshot
             .take()
+            .filter(|m| m.rows_generation == generation)
             .unwrap_or_else(|| self.snapshot());
         let columns = self.result.columns.len();
         let mut remap: HashMap<usize, usize> = HashMap::new();
@@ -1029,6 +1051,10 @@ impl ResultGrid {
             .iter()
             .map(|&o| self.value(row, o).clone())
             .collect();
+        if values.iter().any(Value::is_null) {
+            self.tools.message = Some(t("Grid_ReferenceNull").to_string());
+            return;
+        }
         if let Some(record) =
             super::referenced::ReferencedRecord::follow(state, session, reference, values)
         {
@@ -1041,13 +1067,17 @@ impl ResultGrid {
         let mut events = Vec::new();
         self.poll_references(state);
         self.poll_tools(state);
+        // A remembered key waits for the engine's dialect, which quotes the table's name; a
+        // grid with no connection never writes, so it stops asking.
         if !self.tools.key_checked {
-            self.tools.key_checked = true;
-            let dialect = self
-                .session_id
-                .and_then(|id| state.find_session(id))
-                .map(|s| s.dialect());
-            self.apply_remembered_key(dialect.as_deref());
+            match self.session_id.map(|id| state.find_session(id)) {
+                None => self.tools.key_checked = true,
+                Some(None) => {}
+                Some(Some(session)) => {
+                    self.tools.key_checked = true;
+                    self.apply_remembered_key(session.dialect().as_ref());
+                }
+            }
         }
         self.choose_key_window(ui.ctx(), state);
         self.advanced_copy_window(ui.ctx());
@@ -1775,7 +1805,13 @@ impl ResultGrid {
                                         {
                                             menu_commands.push(CellAction::Select(view_row, dc));
                                         }
-                                        let followable = self.reference_of(c).is_some();
+                                        // A key with a NULL part points at nothing: the entry is
+                                        // shown disabled, with that reason.
+                                        let followable = self.reference_of(c).map(|r| {
+                                            !r.ordinals
+                                                .iter()
+                                                .any(|&o| self.value(row, o).is_null())
+                                        });
                                         cell_menu(
                                             ui,
                                             &mut menu_commands,
@@ -1973,7 +2009,7 @@ fn cell_menu(
     actions: &mut Vec<CellAction>,
     cell_writable: bool,
     editable: bool,
-    followable: bool,
+    followable: Option<bool>,
     (row, c): (usize, usize),
     tool_actions: &mut Vec<super::grid_tools::ToolAction>,
 ) {
@@ -2009,9 +2045,13 @@ fn cell_menu(
         actions.push(CellAction::ViewValue(row, c));
         ui.close();
     }
-    if followable
+    if let Some(has_key) = followable
         && ui
-            .button(format!("{}  {}", icons::LINK, t("Results_ShowReferenced")))
+            .add_enabled(
+                has_key,
+                egui::Button::new(format!("{}  {}", icons::LINK, t("Results_ShowReferenced"))),
+            )
+            .on_disabled_hover_text(t("Grid_ReferenceNull"))
             .clicked()
     {
         actions.push(CellAction::FollowReference(row, c));
@@ -2428,6 +2468,39 @@ mod tests {
         assert_eq!(g.new_rows, 1);
         assert_eq!(g.value(NEW_ROW_BASE, 1), &Value::Text("new later".into()));
         assert_eq!(g.pending_count(), 2);
+    }
+
+    #[test]
+    fn rows_read_during_an_apply_land_after_it() {
+        let mut g = grid(rows());
+        g.set_value(0, 1, Value::Text("sent".into()));
+        g.begin_apply();
+        // A reload lands mid-Apply, with the rows in another order.
+        let mut other = g.result.clone();
+        let mut store = (*other.rows).clone();
+        store.rows.reverse();
+        other.rows = Arc::new(store);
+        let reversed = other.rows.rows.clone();
+        g.reload_keeping_edits(other);
+        assert!(g.deferred_result.is_some());
+        g.end_apply(Some(1));
+        // The snapshot was folded into the rows it named, then the reload replaced them.
+        assert!(g.deferred_result.is_none());
+        assert_eq!(g.result.rows.rows, reversed);
+        assert_eq!(g.pending_count(), 0);
+    }
+
+    #[test]
+    fn a_snapshot_of_older_rows_is_not_folded() {
+        let mut g = grid(rows());
+        g.set_value(0, 1, Value::Text("sent".into()));
+        let mut m = g.snapshot();
+        m.rows_generation = g.rows_generation.wrapping_add(5);
+        g.apply_snapshot = Some(m);
+        g.applying = true;
+        g.end_apply(Some(1));
+        assert_eq!(g.result.rows.rows[0][1], Value::Text("sent".into()));
+        assert_eq!(g.pending_count(), 0);
     }
 
     #[test]

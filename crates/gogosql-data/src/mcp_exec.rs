@@ -58,7 +58,9 @@ pub fn classify(session: &Session, sql: &str) -> Requirement {
                 name.replace('\'', "''")
             );
             // A catalogue read: the user's open cursors stay open.
-            let (_, rows) = session.with_reader(|c| c.query(&sql, &[])).ok()?;
+            let rows = session
+                .with_reader(|c| catalog_rows(c, &sql, &CancellationToken::none()))
+                .ok()?;
             Some(
                 rows.first()
                     .and_then(|r| r.first())
@@ -147,7 +149,7 @@ fn session_settings_restore(
 ) -> GgsResult<Vec<String>> {
     let (open, _) = wrapper;
     let first_value = |conn: &mut dyn DriverConnection, sql: &str| -> GgsResult<Vec<Value>> {
-        let (_, rows) = conn.query(sql, &[])?;
+        let rows = catalog_rows(conn, sql, &CancellationToken::none())?;
         Ok(rows.into_iter().next().unwrap_or_default())
     };
     match engine {
@@ -215,7 +217,7 @@ pub fn run(
     let engine = engine_of(session);
     let read = req.is_read();
     if read && engine == McpEngine::Oracle {
-        session.with_reader(|conn| refuse_autonomous(conn, req))?;
+        session.with_reader(|conn| refuse_autonomous(conn, req, cancel))?;
     }
     let wrapper = if read {
         read_only_wrapper(engine)
@@ -320,6 +322,32 @@ pub const COMMAND_TIMEOUT_SECONDS: u32 = 120;
 /// How long the statement that ends a wrapper may take.
 const CLOSE_TIMEOUT_SECONDS: u32 = 10;
 
+/// The bound on a catalogue read the guard makes before running anything (a bare SQL Server
+/// name, Oracle's autonomous-transaction check, the settings a wrapper restores): every MCP
+/// statement is bounded, its checks included.
+const CATALOG_TIMEOUT_SECONDS: u32 = 30;
+
+/// The first row set of a guard's catalogue read, bounded by [`CATALOG_TIMEOUT_SECONDS`] and
+/// the caller's cancel.
+fn catalog_rows(
+    conn: &mut dyn DriverConnection,
+    sql: &str,
+    cancel: &CancellationToken,
+) -> GgsResult<Vec<Vec<Value>>> {
+    let options = CommandOptions {
+        timeout_seconds: CATALOG_TIMEOUT_SECONDS,
+        ..CommandOptions::default()
+    };
+    let (results, _) = conn.run(sql, &[], &options, cancel)?;
+    Ok(results
+        .into_iter()
+        .find_map(|r| match r {
+            DriverResult::Rows { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .unwrap_or_default())
+}
+
 /// Ends a wrapper's transaction. It runs with a token of its own, never the work's: after a
 /// cancel the ROLLBACK must still reach the server, or the read-only (or open) transaction
 /// would stay on the user's connection.
@@ -351,7 +379,7 @@ pub fn open_read_only(
     let engine = engine_of(session);
     let mut conn = session.open_private_connection(cancel)?;
     if engine == McpEngine::Oracle {
-        refuse_autonomous(conn.as_mut(), req)?;
+        refuse_autonomous(conn.as_mut(), req, cancel)?;
     }
     if let Some((open, _)) = read_only_wrapper(engine) {
         // Never committed by a driver that commits outside a transaction (Oracle).
@@ -368,36 +396,83 @@ pub fn open_read_only(
     Ok(conn)
 }
 
+/// Oracle packages whose wrapped bodies are known not to commit on their own: the language's
+/// own packages every routine depends on, and pure utilities. Any other wrapped unit is refused.
+const ORACLE_WRAPPED_ALLOWED: &[&str] = &[
+    "STANDARD",
+    "DBMS_STANDARD",
+    "SYS_STUB_FOR_PURITY_ANALYSIS",
+    "PLITBLM",
+    "DBMS_OUTPUT",
+    "DBMS_ASSERT",
+    "DBMS_RANDOM",
+    "DBMS_UTILITY",
+    "DBMS_DB_VERSION",
+    "UTL_RAW",
+    "UTL_I18N",
+    "UTL_ENCODE",
+    "UTL_MATCH",
+    "UTL_URL",
+];
+
+/// The dictionary query that finds, among `list` (quoted names) and everything they depend on,
+/// a routine that may commit on its own: one declared `PRAGMA AUTONOMOUS_TRANSACTION`, or one
+/// whose source is wrapped (obfuscated), which hides the pragma (fail closed), unless it is an
+/// Oracle package known not to commit. The dependency walk stops at the `SYS` schema: what it
+/// reaches there is checked itself, never what it depends on in turn.
+fn autonomous_query(list: &str) -> String {
+    let allowed = ORACLE_WRAPPED_ALLOWED
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // The routines are found first (by name, then the dependency walk), and only their own
+    // source lines are read: matching the source of the whole dictionary against the patterns
+    // first made the check scan every line the user can see.
+    format!(
+        "WITH n AS (SELECT /*+ MATERIALIZE */ DISTINCT owner, name FROM ( \
+             SELECT o.owner, o.object_name AS name FROM all_objects o \
+             WHERE o.object_name IN ({list}) \
+             UNION ALL \
+             SELECT d.referenced_owner, d.referenced_name FROM all_dependencies d \
+             START WITH d.name IN ({list}) \
+             CONNECT BY NOCYCLE PRIOR d.referenced_name = d.name \
+             AND PRIOR d.referenced_owner = d.owner \
+             AND PRIOR d.referenced_owner <> 'SYS')) \
+         SELECT DISTINCT s.owner || '.' || s.name FROM all_source s \
+         JOIN n ON s.owner = n.owner AND s.name = n.name \
+         WHERE s.type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE BODY', 'TYPE BODY', 'TRIGGER') \
+         AND (REGEXP_LIKE(s.text, 'PRAGMA\\s+AUTONOMOUS_TRANSACTION', 'i') \
+              OR (s.line = 1 AND REGEXP_LIKE(s.text, '\\swrapped(\\s|$)', 'i') \
+                  AND NOT (s.owner = 'SYS' AND s.name IN ({allowed}))))"
+    )
+}
+
 /// Refuses an Oracle routine (or the package it lives in) declared with
 /// `PRAGMA AUTONOMOUS_TRANSACTION`: it commits on its own, outside the read-only transaction.
 /// Every name the statements mention is checked, not only bracketed calls (Oracle calls a
 /// parameterless function written bare), and so is everything those names depend on, so a view
-/// selecting such a function is refused too.
-fn refuse_autonomous(conn: &mut dyn DriverConnection, req: &Requirement) -> GgsResult<()> {
+/// selecting such a function is refused too. A wrapped routine, whose source cannot be read, is
+/// refused as well. Names are compared as the dictionary stores them: a quoted lower-case
+/// routine (`"evil"`) is looked up as written.
+fn refuse_autonomous(
+    conn: &mut dyn DriverConnection,
+    req: &Requirement,
+    cancel: &CancellationToken,
+) -> GgsResult<()> {
     let mut names: Vec<String> = req
         .functions
         .iter()
         .chain(&req.names)
         .flat_map(|f| f.split('.'))
         .filter(|p| !p.is_empty())
-        .map(|p| format!("'{}'", p.trim_matches('"').replace('\'', "''")))
+        .map(|p| format!("'{}'", p.replace('\'', "''")))
         .collect();
     names.sort();
     names.dedup();
     // Oracle takes at most 1000 items in an IN list.
     for chunk in names.chunks(500) {
-        let list = chunk.join(", ");
-        let sql = format!(
-            "SELECT DISTINCT s.name FROM all_source s \
-             WHERE s.type IN ('FUNCTION', 'PROCEDURE', 'PACKAGE BODY', 'TYPE BODY', 'TRIGGER') \
-             AND REGEXP_LIKE(s.text, 'PRAGMA\\s+AUTONOMOUS_TRANSACTION', 'i') \
-             AND (s.name IN ({list}) OR s.name IN ( \
-                 SELECT d.referenced_name FROM all_dependencies d \
-                 START WITH d.name IN ({list}) \
-                 CONNECT BY NOCYCLE PRIOR d.referenced_name = d.name \
-                 AND PRIOR d.referenced_owner = d.owner))"
-        );
-        let (_, rows) = conn.query(&sql, &[])?;
+        let rows = catalog_rows(conn, &autonomous_query(&chunk.join(", ")), cancel)?;
         if let Some(row) = rows.first() {
             let name = row.first().map(ToString::to_string).unwrap_or_default();
             return Err(crate::errors::mcp_autonomous_transaction(&name));
@@ -551,6 +626,58 @@ mod tests {
         assert!(error.to_string().contains("TransactionLost"), "{error}");
         s.with_connection(|_| Ok(()))
             .expect("reopened after the report");
+    }
+
+    /// Audit cycle 13: a wrapped routine hides its pragma, so it is refused; quoted names are
+    /// looked up in the case they were written.
+    #[test]
+    fn oracle_wrapped_and_quoted_routines_are_refused() {
+        let (provider, s) = open_as("oracle", false);
+        provider.server.respond(|sql, _| {
+            // A dictionary holding one wrapped routine, `APP.evil`.
+            if sql.contains("all_source") {
+                let found = sql.contains("wrapped") && sql.contains("'evil'");
+                Ok((
+                    vec![DriverResult::Rows {
+                        columns: Vec::new(),
+                        rows: if found {
+                            vec![vec![Value::Text("APP.evil".into())]]
+                        } else {
+                            Vec::new()
+                        },
+                        truncated: false,
+                        describes_source: false,
+                    }],
+                    vec![],
+                ))
+            } else {
+                crate::testing::default_handler(sql, &[])
+            }
+        });
+        let grant = McpGrant {
+            powers: McpMode::ReadWrite.preset(),
+            allow_procedures: false,
+        };
+        let run = |sql: &str| {
+            run_checked(&s, sql, grant, 10, &CancellationToken::new(), |p| {
+                format!("{p:?}")
+            })
+        };
+        let refused = run("SELECT \"evil\"(1) FROM dual").unwrap_err();
+        assert!(refused.contains("evil"), "{refused}");
+        assert!(
+            !provider
+                .server
+                .log()
+                .iter()
+                .any(|l| l.contains("\"evil\"(1)")),
+            "the call never reached the server: {:?}",
+            provider.server.log()
+        );
+        // Unquoted, the name is EVIL, another routine.
+        run("SELECT evil(1) FROM dual").expect("EVIL is not the wrapped routine");
+        let query = autonomous_query("'X'");
+        assert!(query.contains("wrapped") && query.contains("'STANDARD'"));
     }
 
     #[test]

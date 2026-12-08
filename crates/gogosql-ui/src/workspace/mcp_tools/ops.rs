@@ -71,12 +71,8 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
             let plan = s
                 // Bounded like every MCP statement: a planner stuck on a lock must not hold the
                 // session the user's editor shares.
-                .explain(
-                    &sql,
-                    &gogosql_abstractions::CancellationToken::new(),
-                    mcp_exec::COMMAND_TIMEOUT_SECONDS,
-                )
-                .map_err(|e| e.to_string())?;
+                .explain(&sql, c.cancel(), mcp_exec::COMMAND_TIMEOUT_SECONDS)
+                .map_err(|e| c.deadline.stopped(e.to_string()))?;
             Ok(json!({"text": plan.text, "native": plan.native, "estimated": plan.is_estimated}))
         }
         "classify_sql" => classify(c),
@@ -654,13 +650,12 @@ fn edit_rows(c: &Ctx) -> Result<Json, String> {
     }
     c.approve_write(&s, &preview)?;
     // Within a timeout: a write waiting on a row lock must not hold the session for ever.
-    let cancel = gogosql_abstractions::CancellationToken::new();
     let limits = writer::WriteLimits {
-        cancel: &cancel,
+        cancel: c.cancel(),
         timeout_seconds: mcp_exec::COMMAND_TIMEOUT_SECONDS,
     };
-    let done =
-        writer::apply_limited(&s, &result, &changes, options, limits).map_err(|e| e.to_string())?;
+    let done = writer::apply_limited(&s, &result, &changes, options, limits)
+        .map_err(|e| c.deadline.stopped(e.to_string()))?;
     Ok(json!({
         "applied": true,
         "affectedRows": done.affected_rows,
@@ -765,9 +760,9 @@ fn export_query(c: &Ctx) -> Result<Json, String> {
             &ReadOnlyEndpoint { session: &s, req },
             &request,
             &gogosql_abstractions::NullTaskContext,
-            &gogosql_abstractions::CancellationToken::new(),
+            c.cancel(),
         )
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+        .map_err(|e| c.deadline.stopped(format!("{}: {e}", path.display())))?;
     Ok(json!({"path": path.display().to_string(), "rows": result.row_count}))
 }
 
@@ -800,7 +795,7 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
         needs.push(P::Update);
     }
     c.require(&needs)?;
-    let cancel = gogosql_abstractions::CancellationToken::new();
+    let cancel = c.cancel();
     let target = format!(
         "Import into {}{}",
         qualified(&s, &def),
@@ -819,9 +814,9 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
                 request.format.as_ref(),
                 &request.options,
                 20,
-                &cancel,
+                cancel,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| c.deadline.stopped(e.to_string()))?;
         let columns: Vec<&str> = schema.columns.iter().map(|col| col.name.as_str()).collect();
         let mapped: Vec<&str> = columns
             .iter()
@@ -844,8 +839,8 @@ fn import_csv(c: &Ctx) -> Result<Json, String> {
     }
     c.approve_write(&s, &file.approval_text(&target))?;
     let done = service
-        .import(&*s, &request, &NullTaskContext, &cancel)
-        .map_err(|e| e.to_string())?;
+        .import(&*s, &request, &NullTaskContext, cancel)
+        .map_err(|e| c.deadline.stopped(e.to_string()))?;
     Ok(json!({
         "applied": true,
         "rows": done.inserted_rows,
@@ -957,15 +952,8 @@ fn data_compare(c: &Ctx) -> Result<Json, String> {
         tolerance: c.args["tolerance"].as_f64().unwrap_or(0.0).max(0.0),
         ignored: list_arg(c, "ignore"),
     };
-    let out = compare_rows(
-        &a,
-        &def,
-        &b,
-        &target_table,
-        &options,
-        &gogosql_abstractions::CancellationToken::new(),
-    )
-    .map_err(|e| e.to_string())?;
+    let out = compare_rows(&a, &def, &b, &target_table, &options, c.cancel())
+        .map_err(|e| c.deadline.stopped(e.to_string()))?;
     let flag_or = |k: &str, default: bool| c.args[k].as_bool().unwrap_or(default);
     let kinds = (
         flag_or("inserts", true),
@@ -1122,15 +1110,8 @@ fn transfer(c: &Ctx) -> Result<Json, String> {
         source_filter: filter,
         ..CopyOptions::default()
     };
-    let rows = db_copy::copy_table(
-        &a,
-        &b,
-        &map,
-        &options,
-        &gogosql_abstractions::CancellationToken::none(),
-        &mut |_| {},
-    )
-    .map_err(|e| e.to_string())?;
+    let rows = db_copy::copy_table(&a, &b, &map, &options, c.cancel(), &mut |_| {})
+        .map_err(|e| c.deadline.stopped(e.to_string()))?;
     Ok(json!({"applied": true, "rows": rows, "target": target_name}))
 }
 
@@ -1162,14 +1143,8 @@ fn admin_view(c: &Ctx) -> Result<Json, String> {
     // The app's own catalogue query: the tool's power is the gate, and it runs through the
     // guarded path (a read in a rolled-back read-only transaction), at most `max_rows` rows.
     let req = mcp_exec::classify(&s, &sql);
-    let results = mcp_exec::run(
-        &s,
-        &sql,
-        &req,
-        c.max_rows(),
-        &gogosql_abstractions::CancellationToken::new(),
-    )
-    .map_err(|e| e.to_string())?;
+    let results = mcp_exec::run(&s, &sql, &req, c.max_rows(), c.cancel())
+        .map_err(|e| c.deadline.stopped(e.to_string()))?;
     let (cols, rows) = results
         .into_iter()
         .find_map(|r| match r {
@@ -1199,10 +1174,6 @@ fn kill(c: &Ctx) -> Result<Json, String> {
     s.kill_session(&id).map_err(|e| e.to_string())?;
     Ok(json!({"killed": id}))
 }
-
-/// How long an MCP backup or restore may run before it is stopped: a dump of a large database
-/// takes far longer than one statement, but never holds the session (or a child) for good.
-const BACKUP_TIMEOUT_SECONDS: u64 = 3600;
 
 fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
     let s = c.session("connection")?;
@@ -1244,22 +1215,19 @@ fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
         return Ok(json!({"plan": shown, "applied": false}));
     }
     c.approve_write(&s, &file.approval_text(&shown))?;
-    let deadline = Deadline::start(std::time::Duration::from_secs(BACKUP_TIMEOUT_SECONDS));
-    let timed_out = |e: String| {
-        if deadline.token.is_cancelled() {
-            format!("Stopped after {BACKUP_TIMEOUT_SECONDS} seconds.")
-        } else {
-            e
-        }
-    };
+    // The call's deadline (see `time_limit`): a dump of a large database takes far longer
+    // than one statement, but never holds the session (or a child) for good.
+    let token = c.cancel();
+    let timed_out = |e: String| c.deadline.stopped(e);
     match plan {
         BackupPlan::Sql(sql) => {
             let options = gogosql_data::CommandOptions {
-                timeout_seconds: u32::try_from(BACKUP_TIMEOUT_SECONDS).unwrap_or(u32::MAX),
+                timeout_seconds: u32::try_from(super::time_limit("backup").as_secs())
+                    .unwrap_or(u32::MAX),
                 ..Default::default()
             };
-            s.with_connection_cancellable(&deadline.token, |conn| {
-                conn.run(&sql, &[], &options, &deadline.token).map(|_| ())
+            s.with_connection_cancellable(token, |conn| {
+                conn.run(&sql, &[], &options, token).map(|_| ())
             })
             .map_err(|e| timed_out(e.to_string()))?;
             Ok(json!({"plan": shown, "applied": true}))
@@ -1268,13 +1236,9 @@ fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
             let log = std::sync::Arc::new(parking_lot::Mutex::new(
                 crate::admin::run_log::RunLog::default(),
             ));
-            let code = crate::admin::backup::run_native(
-                &cmd,
-                &log,
-                &egui::Context::default(),
-                &deadline.token,
-            )
-            .map_err(|e| timed_out(e.to_string()))?;
+            let code =
+                crate::admin::backup::run_native(&cmd, &log, &egui::Context::default(), token)
+                    .map_err(|e| timed_out(e.to_string()))?;
             let output = {
                 let log = log.lock();
                 let rows = log.rows();
@@ -1288,39 +1252,6 @@ fn backup(c: &Ctx, restore: bool) -> Result<Json, String> {
             }
             Ok(json!({"plan": shown, "applied": true, "output": output}))
         }
-    }
-}
-
-/// A token cancelled once `limit` has passed, unless the work ends first (dropping the
-/// deadline stops its watcher).
-struct Deadline {
-    token: gogosql_abstractions::CancellationToken,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Deadline {
-    fn start(limit: std::time::Duration) -> Self {
-        use std::sync::atomic::Ordering;
-        let token = gogosql_abstractions::CancellationToken::new();
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (t, d) = (token.clone(), done.clone());
-        std::thread::spawn(move || {
-            let end = std::time::Instant::now() + limit;
-            while !d.load(Ordering::SeqCst) {
-                if std::time::Instant::now() >= end {
-                    t.cancel();
-                    return;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-            }
-        });
-        Self { token, done }
-    }
-}
-
-impl Drop for Deadline {
-    fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

@@ -428,7 +428,7 @@ fn copy_to(
                 )?;
                 log.push(tf("Cart_LogRows", &[&item.node.name, &rows]));
             } else if item.include_ddl {
-                gogosql_transfer::db_copy::run_prepare_statements(target, &map, mode)?;
+                gogosql_transfer::db_copy::run_prepare_statements(target, &map, mode, cancel)?;
                 log.push(tf("Cart_LogCreated", &[&item.node.name]));
             }
         } else if item.include_ddl {

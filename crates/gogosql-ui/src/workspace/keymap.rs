@@ -164,39 +164,71 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
     ]
 }
 
-/// The installed overrides, keyed by the default shortcut they replace. `None` = unbound.
-static OVERRIDES: RwLock<Vec<(KeyboardShortcut, Option<KeyboardShortcut>)>> =
-    RwLock::new(Vec::new());
+/// A set of overrides built from the user's bindings: the one value [`install`] puts in force,
+/// and what a test builds on its own without touching the installed set.
+#[derive(Debug, Default)]
+pub struct Overrides {
+    /// Keyed by the default shortcut they replace. `None` = unbound.
+    keys: Vec<(KeyboardShortcut, Option<KeyboardShortcut>)>,
+    /// The result grid's, keyed by id: the grid's keys share defaults with the editor's
+    /// (Find, Undo…), so a default cannot tell them apart.
+    grid: Vec<(&'static str, Option<KeyboardShortcut>)>,
+}
 
-/// The result grid's overrides, keyed by id: the grid's keys share defaults with the editor's
-/// (Find, Undo…), so a default cannot tell them apart.
-static GRID_OVERRIDES: RwLock<Vec<(&'static str, Option<KeyboardShortcut>)>> =
-    RwLock::new(Vec::new());
+impl Overrides {
+    /// Reads `id -> "Ctrl+Shift+P"` bindings; unknown ids and unreadable keys are skipped.
+    pub fn from_bindings(bindings: &BTreeMap<String, String>) -> Self {
+        let defaults = bindable();
+        let mut out = Self::default();
+        for (id, text) in bindings {
+            if let Some((bound_id, _, default)) = defaults.iter().find(|(i, _, _)| i == id) {
+                let parsed = if text.trim().is_empty() {
+                    None
+                } else {
+                    match parse(text) {
+                        Some(s) => Some(s),
+                        None => continue,
+                    }
+                };
+                if g::GRID_GESTURES.iter().any(|k| k.id == *bound_id) {
+                    out.grid.push((*bound_id, parsed));
+                } else {
+                    out.keys.push((*default, parsed));
+                }
+            }
+        }
+        out
+    }
+
+    /// The shortcut in force for a key of the result grid.
+    pub fn grid(&self, gesture: &g::GridGesture) -> KeyboardShortcut {
+        match self.grid.iter().find(|(id, _)| *id == gesture.id) {
+            Some((_, None)) => unbound(),
+            Some((_, Some(s))) => *s,
+            None => gesture.default,
+        }
+    }
+
+    /// The shortcut in force for a default one.
+    pub fn key(&self, default: &KeyboardShortcut) -> KeyboardShortcut {
+        match self.keys.iter().find(|(d, _)| d == default) {
+            // An unbound action gets a shortcut no keyboard sends.
+            Some((_, None)) => unbound(),
+            Some((_, Some(s))) => *s,
+            None => *default,
+        }
+    }
+}
+
+/// The overrides in force.
+static INSTALLED: RwLock<Overrides> = RwLock::new(Overrides {
+    keys: Vec::new(),
+    grid: Vec::new(),
+});
 
 /// Installs the user's bindings.
 pub fn install(bindings: &BTreeMap<String, String>) {
-    let defaults = bindable();
-    let mut out = Vec::new();
-    let mut grid = Vec::new();
-    for (id, text) in bindings {
-        if let Some((bound_id, _, default)) = defaults.iter().find(|(i, _, _)| i == id) {
-            let parsed = if text.trim().is_empty() {
-                None
-            } else {
-                match parse(text) {
-                    Some(s) => Some(s),
-                    None => continue,
-                }
-            };
-            if g::GRID_GESTURES.iter().any(|k| k.id == *bound_id) {
-                grid.push((*bound_id, parsed));
-            } else {
-                out.push((*default, parsed));
-            }
-        }
-    }
-    *OVERRIDES.write() = out;
-    *GRID_OVERRIDES.write() = grid;
+    *INSTALLED.write() = Overrides::from_bindings(bindings);
 }
 
 /// A shortcut no keyboard sends, for an action the user left unbound.
@@ -209,25 +241,12 @@ fn unbound() -> KeyboardShortcut {
 
 /// The shortcut in force for a key of the result grid.
 pub fn effective_grid(gesture: &g::GridGesture) -> KeyboardShortcut {
-    match GRID_OVERRIDES
-        .read()
-        .iter()
-        .find(|(id, _)| *id == gesture.id)
-    {
-        Some((_, None)) => unbound(),
-        Some((_, Some(s))) => *s,
-        None => gesture.default,
-    }
+    INSTALLED.read().grid(gesture)
 }
 
 /// The shortcut in force for a default one.
 pub fn effective(default: &KeyboardShortcut) -> KeyboardShortcut {
-    match OVERRIDES.read().iter().find(|(d, _)| d == default) {
-        // An unbound action gets a shortcut no keyboard sends.
-        Some((_, None)) => unbound(),
-        Some((_, Some(s))) => *s,
-        None => *default,
-    }
+    INSTALLED.read().key(default)
 }
 
 /// Reads `Ctrl+Shift+P` (also `Cmd`, `Option`, `Alt`).
@@ -295,6 +314,7 @@ mod tests {
     }
 
     /// A grid key rebinding is honoured by the grid alone: the editor's Find keeps its key.
+    /// Built as a local set: the installed one, which other tests read, is never touched.
     #[test]
     fn grid_rebinding_is_honoured_and_separate() {
         use crate::gestures as g;
@@ -302,17 +322,14 @@ mod tests {
         let mut b = std::collections::BTreeMap::new();
         b.insert("gridFind".to_string(), "Ctrl+Shift+G".to_string());
         b.insert("gridDeleteRows".to_string(), String::new());
-        super::install(&b);
-        let find = super::effective_grid(&g::GRID_FIND);
+        let o = super::Overrides::from_bindings(&b);
+        let find = o.grid(&g::GRID_FIND);
         assert_eq!(find.logical_key, egui::Key::G);
         assert!(find.modifiers.shift);
-        assert_eq!(super::effective(&g::FIND), g::FIND);
-        assert_eq!(
-            super::effective_grid(&g::GRID_DELETE_ROWS).logical_key,
-            egui::Key::F35
-        );
-        assert_eq!(super::effective_grid(&g::GRID_UNDO), g::UNDO);
-        super::install(&std::collections::BTreeMap::new());
-        assert_eq!(super::effective_grid(&g::GRID_FIND), g::FIND);
+        assert_eq!(o.key(&g::FIND), g::FIND);
+        assert_eq!(o.grid(&g::GRID_DELETE_ROWS).logical_key, egui::Key::F35);
+        assert_eq!(o.grid(&g::GRID_UNDO), g::UNDO);
+        let none = super::Overrides::from_bindings(&std::collections::BTreeMap::new());
+        assert_eq!(none.grid(&g::GRID_FIND), g::FIND);
     }
 }

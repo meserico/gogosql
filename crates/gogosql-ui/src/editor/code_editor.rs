@@ -194,6 +194,9 @@ pub struct CodeEditor {
     scroll_to_caret: bool,
     request_focus: bool,
     pending_actions: Vec<EditorAction>,
+    /// The Edit menu's Paste, reading the clipboard off the frame; its text becomes a paste
+    /// event in the frame it lands.
+    paste_read: Option<Receiver<Option<String>>>,
     find: FindBar,
     goto: GoToLine,
     generation: u64,
@@ -270,6 +273,7 @@ impl CodeEditor {
             scroll_to_caret: false,
             request_focus: true,
             pending_actions: Vec::new(),
+            paste_read: None,
             find: FindBar::default(),
             goto: GoToLine::default(),
             generation: 0,
@@ -680,6 +684,21 @@ impl CodeEditor {
         }
         let mut explicit_complete = false;
 
+        // The Edit menu's Paste lands as the paste event the view already understands.
+        if let Some(rx) = &self.paste_read {
+            match rx.try_recv() {
+                Ok(text) => {
+                    self.paste_read = None;
+                    if let Some(text) = text {
+                        ui.memory_mut(|m| m.request_focus(self.id));
+                        ui.input_mut(|i| i.events.push(Event::Paste(text)));
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.paste_read = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         // Edit-menu actions arrive as the events the view already understands.
         if !self.pending_actions.is_empty() {
             ui.memory_mut(|m| m.request_focus(self.id));
@@ -692,7 +711,10 @@ impl CodeEditor {
                         EditorAction::SelectAll => Some(key_event(Key::A, Modifiers::COMMAND)),
                         EditorAction::Cut => Some(Event::Cut),
                         EditorAction::Copy => Some(Event::Copy),
-                        EditorAction::Paste => read_clipboard().map(Event::Paste),
+                        EditorAction::Paste => {
+                            self.paste_read = Some(super::clipboard::read_text(ui.ctx()));
+                            None
+                        }
                         EditorAction::Complete => {
                             explicit_complete = true;
                             None
@@ -737,10 +759,10 @@ impl CodeEditor {
                 (revision, needle, case).hash(&mut h);
             }
             current.hash(&mut h);
-            (keywords as *const Keywords as usize).hash(&mut h);
-            splitter
-                .map(|s| s as *const SplitterOptions as usize)
-                .hash(&mut h);
+            // By content, never by address: a list replaced in place or a per-frame clone of the
+            // options must rebuild exactly when the words or the rules differ.
+            keywords.content_id().hash(&mut h);
+            splitter.hash(&mut h);
             layout_font.size.to_bits().hash(&mut h);
             [p.foreground, p.syntax_keyword, p.syntax_comment, p.warning].hash(&mut h);
             h.finish()
@@ -1628,13 +1650,6 @@ fn key_event(key: Key, modifiers: Modifiers) -> Event {
         repeat: false,
         modifiers,
     }
-}
-
-/// The clipboard's text, for the Edit menu's Paste (keyboard paste reaches egui by itself).
-fn read_clipboard() -> Option<String> {
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.get_text())
-        .ok()
 }
 
 #[cfg(test)]

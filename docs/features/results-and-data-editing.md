@@ -38,8 +38,11 @@ Read more of a result than the row limit allowed.
   with a higher limit; that replaces the rows, so the buttons are disabled while edits are
   pending ("apply or revert the pending changes first"). When an open result was closed meanwhile
   (another statement ran), the statement runs again and pending edits are carried to the new rows
-  by their key; any that cannot be matched are reported. How the result stays open depends on
-  the engine:
+  by their key; any that cannot be matched are reported. While changes are being applied both
+  buttons are disabled ("Changes are being applied; make this edit again once they are
+  written."), and rows read again meanwhile (a page of the data editor, a reload already under
+  way) wait for the Apply to end and replace the rows only then, so the changes written always
+  land on the rows they were made on. How the result stays open depends on the engine:
   - PostgreSQL: a `DECLARE … CURSOR`, inside the user's transaction or one of its own.
   - SQL Server: an API cursor (`sp_cursoropen` / `sp_cursorfetch`).
   - Oracle: the statement's result set stays open and is fetched further.
@@ -97,7 +100,11 @@ cells.
 
 - **Where:** status line under the grid (count, sum, average) and the side panel's "Selection
   aggregates".
-- **Notes:** Distinct tells values apart by their full content (binary values byte by byte).
+- **Notes:** Distinct tells values apart by their full content (binary values byte by byte;
+  numbers, dates and times by value, without formatting them). A selection of up to 50,000 cells
+  is summed at once; a larger one is summed in the background ("Summing the selected cells…",
+  with a spinner in the status line and the side panel), and changing the selection meanwhile
+  cancels it.
 
 ## Column filters and quick filters
 
@@ -181,7 +188,8 @@ A cell in full, for what the grid cannot show.
   (formatted), Hex, Image (PNG, JPEG, GIF, WebP, BMP) and Geometry.
 - The views are prepared in the background (the JSON is parsed once). Text, JSON and XML show at
   most the first 1,048,576 characters and Hex the first 64 KiB, with a note when the value is
-  longer; the XML view stops indenting past 64 levels (unclosed HTML tags such as `<br>`). The
+  longer ("Only the first 65536 bytes are shown in hex. Copy and Save to file take the whole
+  value."); the XML view stops indenting past 64 levels (unclosed HTML tags such as `<br>`). The
   Tree shows the first 5000 items of an array, then "… N more items"; its search is worked out
   once per text typed; Copy and "Save value to file…" (also in the viewer) always take the whole value.
 - "Load from file…" and "Save value to file…" for BLOBs and long text. Both run in the
@@ -250,14 +258,18 @@ columns that identify a row.
 
 - **Where:** read-only notice > "Choose key…".
 - **How:** pick the table and key columns; "Remember for this table" keeps the choice.
-- **Notes:** non-unique columns would change more than one row: the change is stopped.
+- **Notes:** non-unique columns would change more than one row: the change is stopped. The
+  table name is always written quoted by the engine's dialect: a key chosen or remembered while
+  the connection is closed waits for it ("The connection of these results is closed: the change
+  cannot be applied." for a choice made then).
 
 ## Following foreign keys
 
 - **Where:** foreign-key cells (marked) and the cell context menu.
 - **How:**
   - "Show the linked record" shows the referenced row in a small window. The lookup leaves the
-    grid's open cursor alone, so "Load more" still works afterwards.
+    grid's open cursor alone, so "Load more" still works afterwards. On a row whose key is NULL
+    the entry is disabled: "The foreign key of this row is NULL: it points at no record."
   - "Open the referenced row's table" opens the data editor already filtered to it.
   - "Rows referencing this one…" lists the tables that point at the row and opens them filtered.
     Every table of the schema is searched, in the background; closing the window, closing the
@@ -282,7 +294,12 @@ columns that identify a row.
   tolerance cancels the comparison running and starts a new one; dragging the tolerance compares
   again when the drag ends. Key columns need not be unique: the rows of a key are paired in
   order (the first left row with the first right row, and so on), the rows left over are only
-  left or only right, and the bar says how many right rows share their key with another. Columns are matched by name; a column only the
+  left or only right, and the bar says how many left rows and how many right rows share their
+  key with another. A key column the right result does not have is disabled in Key columns ("…
+  has no column of the same name on the right, so it cannot match rows."); when the engine's key
+  is such a column, rows are compared by position and the bar says "A key column is missing on
+  the right: rows are compared by position.". With "Only differences" on, the rows shown are
+  picked once per comparison, also when no row differs. Columns are matched by name; a column only the
   right result has is added at the end and counts as changed on matched rows. Binary values
   compare byte by byte and keys use the full value, never the shortened text shown. NaN equals
   NaN, and an infinity equals the same infinity, with or without a tolerance. Without a tolerance, integers and decimals compare digit by digit (ids past 2^53 and

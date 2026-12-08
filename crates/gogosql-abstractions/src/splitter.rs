@@ -2,7 +2,7 @@
 //! four never disagree about where a string or a comment ends.
 
 /// How a routine body is kept in one statement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum RoutineBodyRule {
     #[default]
     None,
@@ -12,7 +12,7 @@ pub enum RoutineBodyRule {
     BeginEnd,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct SplitterOptions {
     pub supports_dollar_quoting: bool,
     pub supports_backtick_identifiers: bool,

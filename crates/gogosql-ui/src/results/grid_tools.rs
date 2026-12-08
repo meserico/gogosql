@@ -203,6 +203,8 @@ pub struct Memento {
     pub(crate) new_rows: usize,
     pub(crate) changes: HashMap<usize, BTreeMap<usize, Value>>,
     pub(crate) deleted: HashSet<usize>,
+    /// The grid's `rows_generation` when taken: the row ids above name rows of that read only.
+    pub(crate) rows_generation: u64,
     weight: usize,
 }
 
@@ -331,6 +333,8 @@ pub struct GridTools {
     pub find: FindReplace,
     /// The selection aggregates and what they were computed for.
     aggregates: Option<(AggregatesKey, Arc<aggregates::Aggregates>)>,
+    /// Aggregates of a large selection being computed in the background, and for what.
+    aggregates_running: Option<(AggregatesKey, aggregates::RunningAggregates)>,
     /// The grouping panel's groups and what they were computed for.
     groups: Option<(GroupsKey, Arc<Vec<Group>>)>,
     history: History,
@@ -620,6 +624,7 @@ impl ResultGrid {
             new_rows: self.new_rows,
             changes: self.changes.clone(),
             deleted: self.deleted.clone(),
+            rows_generation: self.rows_generation,
             weight: 1 + self.deleted.len() + self.changes.values().map(|c| c.len()).sum::<usize>(),
         }
     }
@@ -702,46 +707,78 @@ impl ResultGrid {
 
     /// The selected cells as (original row, column ordinal).
     pub fn selected_cells(&self) -> Vec<(usize, usize)> {
+        let (rows, cols) = self.selected_rows_and_columns();
+        rows.iter()
+            .flat_map(|&r| cols.iter().map(move |&c| (r, c)))
+            .collect()
+    }
+
+    /// The selection as its rows (original ids, in view order) and its columns (ordinals, in
+    /// display order): the cells are their product, never listed one by one.
+    fn selected_rows_and_columns(&self) -> (Vec<usize>, Vec<usize>) {
         let Some(sel) = self.selection else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let visible = self.visible_columns();
         let (c0, c1) = sel.cols_range(visible.len());
-        let rows = self.selected_view_rows();
-        let mut out = Vec::new();
-        for row in rows {
-            for &col in visible
-                .iter()
-                .take(c1.min(visible.len().saturating_sub(1)) + 1)
-                .skip(c0)
-            {
-                out.push((row, col));
-            }
-        }
-        out
+        let cols = visible
+            .iter()
+            .take(c1.min(visible.len().saturating_sub(1)) + 1)
+            .skip(c0)
+            .copied()
+            .collect();
+        (self.selected_view_rows(), cols)
     }
 
     /// The aggregates of the selected cells, computed again only when the selection, the view
-    /// (rebuilt after every edit) or the columns change: a selection of millions of cells is
-    /// not summed on every frame.
-    pub fn selection_aggregates(&mut self) -> Arc<aggregates::Aggregates> {
+    /// (rebuilt after every edit) or the columns change. A selection over more than
+    /// [`aggregates::INLINE_CELLS`] cells is summed on a background thread, cancelled when the
+    /// selection changes: `None` while it runs.
+    pub fn selection_aggregates(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<Arc<aggregates::Aggregates>> {
         let key = (self.selection, self.view_generation, self.table_generation);
         if let Some((cached, a)) = &self.tools.aggregates
             && *cached == key
         {
-            return a.clone();
+            return Some(a.clone());
         }
-        let cells = self.selected_cells();
-        let a = if cells.len() > 1 {
-            let values: Vec<&Value> = cells.iter().map(|(r, c)| self.value(*r, *c)).collect();
-            Arc::new(aggregates::compute(&values))
-        } else if let [(r, c)] = cells.as_slice() {
-            Arc::new(aggregates::compute(&[self.value(*r, *c)]))
+        if let Some((running, job)) = &self.tools.aggregates_running
+            && *running == key
+        {
+            let a = Arc::new(job.poll()?);
+            self.tools.aggregates_running = None;
+            self.tools.aggregates = Some((key, a.clone()));
+            return Some(a);
+        }
+        // Anything older is dropped, which cancels it.
+        self.tools.aggregates_running = None;
+        let (view_rows, columns) = self.selected_rows_and_columns();
+        let a = if view_rows.len().saturating_mul(columns.len()) > aggregates::INLINE_CELLS {
+            let changes = view_rows
+                .iter()
+                .filter_map(|r| self.changes.get(r).map(|c| (*r, c.clone())))
+                .collect();
+            let source = aggregates::CellSource {
+                rows: self.result.rows.clone(),
+                changes,
+                view_rows,
+                columns,
+            };
+            let job = aggregates::RunningAggregates::spawn(source, ctx);
+            self.tools.aggregates_running = Some((key, job));
+            return None;
         } else {
-            Arc::default()
+            Arc::new(aggregates::compute(
+                view_rows
+                    .iter()
+                    .flat_map(|&r| columns.iter().map(move |&c| (r, c)))
+                    .map(|(r, c)| self.value(r, c)),
+            ))
         };
         self.tools.aggregates = Some((key, a.clone()));
-        a
+        Some(a)
     }
 
     /// Moves a column one place left (`d < 0`) or right among the columns shown: it swaps with
@@ -1080,8 +1117,14 @@ impl ResultGrid {
         match self.tools.side {
             SidePanel::None => {}
             SidePanel::Aggregates => {
-                let a = self.selection_aggregates();
                 widgets::section_header(ui, t("Agg_Title"));
+                let Some(a) = self.selection_aggregates(ui.ctx()) else {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new(t("Agg_Computing")).color(p.muted));
+                    });
+                    return;
+                };
                 egui::Grid::new((self.id, "agg"))
                     .num_columns(2)
                     .show(ui, |ui| {
@@ -1338,16 +1381,18 @@ impl ResultGrid {
             self.tools.find.open = !self.tools.find.open;
             self.tools.find.focus = true;
         }
-        ui.menu_button(RichText::new(ph::PALETTE).size(16.0), |ui| {
-            if ui.button(t("Grid_ClearColors")).clicked() {
-                self.tools.heatmap.clear();
-                self.tools.rules.clear();
-                ui.close();
-            }
-            ui.label(RichText::new(t("Grid_ColorsHint")).size(11.0));
-        })
-        .response
-        .on_hover_text(t("Grid_Colors"));
+        // An icon-only button: its accessible name is the word the tooltip shows.
+        let colors = ui
+            .menu_button(RichText::new(ph::PALETTE).size(16.0), |ui| {
+                if ui.button(t("Grid_ClearColors")).clicked() {
+                    self.tools.heatmap.clear();
+                    self.tools.rules.clear();
+                    ui.close();
+                }
+                ui.label(RichText::new(t("Grid_ColorsHint")).size(11.0));
+            })
+            .response;
+        widgets::name_field(colors, t("Grid_Colors")).on_hover_text(t("Grid_Colors"));
         if self.is_editable() {
             widgets::toolbar_separator(ui);
             if ui
@@ -2317,9 +2362,7 @@ impl ResultGrid {
         let descriptor = BackgroundTaskDescriptor::new("Grid_ReadingClipboard")
             .category(BackgroundTaskCategory::General);
         let pending = state.spawn(descriptor, |_, _| {
-            Ok(arboard::Clipboard::new()
-                .and_then(|mut cb| cb.get_text())
-                .ok())
+            Ok(crate::editor::clipboard::read_text_blocking())
         });
         self.tools.clipboard_read = Some((pending, purpose));
     }
@@ -2653,7 +2696,7 @@ impl ResultGrid {
         &mut self,
         table: &gogosql_abstractions::SourceTable,
         keys: &[usize],
-        dialect: Option<&dyn gogosql_sql::Dialect>,
+        dialect: &dyn gogosql_sql::Dialect,
     ) {
         let identity = &self.result.identity;
         let members = self.columns_of_table(table);
@@ -2681,14 +2724,12 @@ impl ResultGrid {
                     .is_none_or(|x| x.writable)
             })
             .collect();
-        let qualified = match dialect {
-            Some(d) => d.qualified_name_in(
-                table.catalog.as_deref(),
-                table.schema.as_deref(),
-                &table.table,
-            ),
-            None => table.table.clone(),
-        };
+        // Always quoted by the engine's dialect: the writers use this name as it is.
+        let qualified = dialect.qualified_name_in(
+            table.catalog.as_deref(),
+            table.schema.as_deref(),
+            &table.table,
+        );
         self.result.identity = ResultIdentity {
             reason: ResultEditability::Editable,
             qualified_name: Some(qualified),
@@ -2765,7 +2806,12 @@ impl ResultGrid {
             let table = choice.tables[choice.table].clone();
             let mut keys: Vec<usize> = choice.keys.iter().copied().collect();
             keys.sort();
-            let dialect = self.session(state).map(|s| s.dialect());
+            let Some(dialect) = self.session(state).map(|s| s.dialect()) else {
+                // Without the engine the table name cannot be quoted: the window stays open.
+                self.tools.message = Some(t("Grid_SessionGone").to_string());
+                self.tools.choose_key = Some(choice);
+                return;
+            };
             if choice.remember {
                 let names: Vec<String> = keys
                     .iter()
@@ -2776,14 +2822,14 @@ impl ResultGrid {
                     p.virtual_keys.insert(key, names);
                 });
             }
-            self.apply_virtual_key(&table, &keys, dialect.as_deref());
+            self.apply_virtual_key(&table, &keys, dialect.as_ref());
         } else if open {
             self.tools.choose_key = Some(choice);
         }
     }
 
     /// A key remembered for this table is applied when the engine gave none.
-    pub fn apply_remembered_key(&mut self, dialect: Option<&dyn gogosql_sql::Dialect>) {
+    pub fn apply_remembered_key(&mut self, dialect: &dyn gogosql_sql::Dialect) {
         if self.result.identity.reason != ResultEditability::NoKey {
             return;
         }
@@ -2896,25 +2942,30 @@ impl ResultGrid {
     /// The footer's extras: selection aggregates and load more / load all.
     pub fn footer_extras(&mut self, ui: &mut Ui, events: &mut Vec<GridEvent>) {
         let p = Palette::of(ui.ctx());
-        let a = self.selection_aggregates();
-        if a.count > 1 {
-            let mut parts = vec![tf("Agg_CountShort", &[&a.count])];
-            if let Some(sum) = a.sum {
-                parts.push(tf("Agg_SumShort", &[&aggregates::short(sum)]));
-                parts.push(tf(
-                    "Agg_AvgShort",
-                    &[&aggregates::short(a.avg.unwrap_or_default())],
-                ));
+        match self.selection_aggregates(ui.ctx()) {
+            None => {
+                ui.spinner().on_hover_text(t("Agg_Computing"));
             }
-            if let (Some(min), Some(max)) = (&a.min, &a.max) {
-                parts.push(format!("{min} … {max}"));
+            Some(a) if a.count > 1 => {
+                let mut parts = vec![tf("Agg_CountShort", &[&a.count])];
+                if let Some(sum) = a.sum {
+                    parts.push(tf("Agg_SumShort", &[&aggregates::short(sum)]));
+                    parts.push(tf(
+                        "Agg_AvgShort",
+                        &[&aggregates::short(a.avg.unwrap_or_default())],
+                    ));
+                }
+                if let (Some(min), Some(max)) = (&a.min, &a.max) {
+                    parts.push(format!("{min} … {max}"));
+                }
+                ui.label(
+                    RichText::new(parts.join("  ·  "))
+                        .size(12.0)
+                        .color(p.accent),
+                )
+                .on_hover_text(t("Agg_Title"));
             }
-            ui.label(
-                RichText::new(parts.join("  ·  "))
-                    .size(12.0)
-                    .color(p.accent),
-            )
-            .on_hover_text(t("Agg_Title"));
+            Some(_) => {}
         }
         if self.result.rows.is_truncated && self.show_export {
             let read = self.result.rows.rows.len();
@@ -2922,8 +2973,11 @@ impl ResultGrid {
             // Without a cursor the statement runs again and its rows replace these: pending
             // edits would have nothing left to point at, so the buttons wait for them. Rows
             // read from a cursor are appended and never move the edits (see `NEW_ROW_BASE`).
-            let blocked = !cursor && (self.pending_count() > 0 || self.new_rows > 0);
-            let tip = if blocked {
+            let blocked =
+                self.applying || (!cursor && (self.pending_count() > 0 || self.new_rows > 0));
+            let tip = if self.applying {
+                t("Grid_EditWhileApplying").to_string()
+            } else if blocked {
                 t("Grid_LoadMoreBlocked").to_string()
             } else if cursor {
                 tf("Grid_LoadMoreCursorTip", &[&read])

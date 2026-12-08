@@ -42,8 +42,11 @@ fn decode(text: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
+        // Two hex digits exactly: `from_str_radix` alone would take a sign (`%+1`).
         if bytes[i] == b'%'
             && i + 3 <= bytes.len()
+            && bytes[i + 1].is_ascii_hexdigit()
+            && bytes[i + 2].is_ascii_hexdigit()
             && let Ok(b) = u8::from_str_radix(text.get(i + 1..i + 3).unwrap_or(""), 16)
         {
             out.push(b);
@@ -329,6 +332,8 @@ mod tests {
         assert_eq!(super::decode("secret%40"), "secret@");
         assert_eq!(super::decode("/tmp/a%20"), "/tmp/a ");
         assert_eq!(super::decode("a%4"), "a%4");
+        assert_eq!(super::decode("a%+1"), "a%+1");
+        assert_eq!(super::decode("a%-1z"), "a%-1z");
     }
 
     #[test]

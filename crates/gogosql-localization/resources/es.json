@@ -313,6 +313,12 @@
   "Agg_Sum": "Suma",
   "Agg_SumShort": "suma {0}",
   "Agg_Title": "Agregados de la selección",
+  "Agg_Computing": "Calculando sobre las celdas seleccionadas…",
+  "Compare_KeyNotOnRight": "{0} no tiene una columna con el mismo nombre a la derecha, así que no puede emparejar filas.",
+  "Compare_KeysUnmatched": "Falta una columna clave a la derecha: las filas se comparan por posición.",
+  "Compare_DuplicateLeftKeys": "{0, plural, one {# fila de la izquierda comparte su clave con otra} other {# filas de la izquierda comparten su clave con otras}}",
+  "Grid_ReferenceNull": "La clave externa de esta fila es NULL: no apunta a ningún registro.",
+  "Grid_ValueHexCut": "En hexadecimal solo se muestran los primeros {0} bytes. Copiar y Guardar en archivo toman el valor completo.",
   "App_StartFailed": "GoGoSql no pudo abrir su ventana: {0}",
   "App_Tagline": "IDE SQL multidialecto",
   "App_Title": "GoGoSql",
@@ -2669,5 +2675,12 @@
   "Ssh_JumpAuthAgent": "Agente SSH y archivos de clave",
   "Plugins_Running": "En ejecución",
   "Plugins_StopRun": "Detener {0}",
-  "Plugins_Stopped": "{0} se ha detenido."
+  "Plugins_Stopped": "{0} se ha detenido.",
+  "Settings_ImportToolLine": "{0} inicia {1}",
+  "Tools_PackHeldTitle": "El paquete también añade o cambia estas herramientas externas (programas que inicia la aplicación). No se aplicaron:",
+  "Ai_KeyReadFailed": "No se pudo leer la clave de API del llavero del sistema.",
+  "Plugins_SaveFailed": "No se pudieron guardar las elecciones de los plugins.",
+  "Plugins_StoreBusy": "El almacén de plugins está ocupado (cargando o instalando); inténtelo de nuevo en un momento.",
+  "Settings_ImportInvalid": "El archivo no es un archivo de configuración de GoGoSql válido.",
+  "Tools_PackInvalid": "El archivo no es un paquete de extensiones válido."
 }

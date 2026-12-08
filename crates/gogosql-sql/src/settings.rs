@@ -15,7 +15,7 @@ use crate::tokenizer::{Token, TokenKind};
 /// What one assignment of a `SET` changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SetEffect {
-    /// A harmless session setting known to the allow-list (search path, time zone, timeouts,
+    /// A harmless session setting known to the allow-list (time zone, timeouts,
     /// output formats, user variables): allowed on a read-only connection.
     Harmless,
     /// Another session setting: a read for the MCP guard, refused on a read-only connection.
@@ -29,6 +29,10 @@ pub(crate) enum SetEffect {
     ServerConfig,
     /// SQL Server `IDENTITY_INSERT`.
     IdentityInsert,
+    /// The schemas unqualified names resolve in (PostgreSQL `search_path`, `SET SCHEMA`): writes
+    /// nothing, but a user function can then answer to a built-in's name (`lower`), so it needs
+    /// the power that runs user functions. Allowed on a read-only connection.
+    SearchPath,
 }
 
 /// Session settings that change nothing but how this session reads, formats or times out.
@@ -74,8 +78,6 @@ const HARMLESS: &[&str] = &[
     "QUERY_GOVERNOR_COST_LIMIT",
     "QUOTED_IDENTIFIER",
     "ROWCOUNT",
-    "SCHEMA",
-    "SEARCH_PATH",
     "SHOWPLAN_ALL",
     "SHOWPLAN_TEXT",
     "SHOWPLAN_XML",
@@ -162,7 +164,10 @@ pub(crate) fn set_effects(
     if engine == McpEngine::DuckDb {
         // Every DuckDB setting is the database instance's (file access, extensions).
         for e in &mut effects {
-            if matches!(e, SetEffect::Harmless | SetEffect::Session) {
+            if matches!(
+                e,
+                SetEffect::Harmless | SetEffect::Session | SetEffect::SearchPath
+            ) {
                 *e = SetEffect::ServerConfig;
             }
         }
@@ -266,6 +271,9 @@ fn item_effect(item: &[Token<'_>]) -> SetEffect {
     if first == "IDENTITY_INSERT" {
         return SetEffect::IdentityInsert;
     }
+    if matches!(first.as_str(), "SEARCH_PATH" | "SCHEMA") {
+        return SetEffect::SearchPath;
+    }
     if HARMLESS.binary_search(&first.as_str()).is_ok() {
         // `SET TIME ZONE`, `SET STATISTICS IO ON` and the like.
         return SetEffect::Harmless;
@@ -328,7 +336,7 @@ mod tests {
         use SetEffect::*;
         assert_eq!(
             effects("SET search_path = a, b", McpEngine::PostgreSql, &pg),
-            vec![Harmless]
+            vec![SearchPath]
         );
         assert_eq!(
             effects(

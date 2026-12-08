@@ -72,6 +72,8 @@ struct Prepared {
     json: Option<String>,
     tree: Option<serde_json::Value>,
     hex: Option<String>,
+    /// The hex dump stops at [`HEX_DUMP_BYTES`] and the value is longer.
+    hex_cut: bool,
     xml: Option<String>,
     geometry: Option<super::geometry::Geometry>,
 }
@@ -115,11 +117,13 @@ impl Prepared {
             _ => None,
         }
         .map(&mut capped);
-        let hex = match value {
-            Value::Bytes(b) => Some(hex_dump(b)),
-            Value::Text(s) if !s.is_empty() => Some(hex_dump(s.as_bytes())),
+        let hex_bytes = match value {
+            Value::Bytes(b) => Some(b.as_slice()),
+            Value::Text(s) if !s.is_empty() => Some(s.as_bytes()),
             _ => None,
         };
+        let hex_cut = hex_bytes.is_some_and(|b| b.len() > HEX_DUMP_BYTES);
+        let hex = hex_bytes.map(hex_dump);
         let chars = match value {
             Value::Text(s) => s.chars().count(),
             _ => 0,
@@ -131,6 +135,7 @@ impl Prepared {
             json,
             tree,
             hex,
+            hex_cut,
             xml,
             geometry: super::geometry::decode(value, type_name),
         }
@@ -145,7 +150,9 @@ pub struct ValueViewer {
     preparing: Option<Receiver<Prepared>>,
     prepared: Prepared,
     tree_search: String,
-    /// The tree search's text and the nodes it shows, worked out once per text.
+    /// The tree search's text and the nodes it shows, worked out once per text. The nodes are
+    /// named by their place in `prepared.tree`, which never changes once prepared (the matches
+    /// are dropped when it is replaced).
     tree_matches: Option<(String, HashSet<usize>)>,
     image: Option<ImageState>,
     /// The map settings, read once when the geometry is first shown (not every frame).
@@ -200,6 +207,8 @@ impl ValueViewer {
         match rx.try_recv() {
             Ok(prepared) => {
                 self.prepared = prepared;
+                // The matches name nodes of the tree they were found in: a new tree drops them.
+                self.tree_matches = None;
                 self.preparing = None;
                 if self.image.is_none() {
                     if self.prepared.geometry.is_some() {
@@ -277,26 +286,34 @@ pub fn pretty_json(value: &Value) -> Option<String> {
 }
 
 /// A classic 16-bytes-per-line hex dump with the printable characters beside it.
+/// The most bytes the hex dump shows (4,096 lines of 16).
+pub const HEX_DUMP_BYTES: usize = 64 * 1024;
+
 pub fn hex_dump(bytes: &[u8]) -> String {
-    let mut out = String::new();
-    // A viewer, not an editor: past 64 KiB the dump stops, the copy keeps the full value.
-    for (line, chunk) in bytes.chunks(16).take(4096).enumerate() {
-        let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02X}")).collect();
-        let ascii: String = chunk
-            .iter()
-            .map(|b| {
-                if b.is_ascii_graphic() || *b == b' ' {
-                    *b as char
-                } else {
-                    '.'
+    use std::fmt::Write;
+    // A viewer, not an editor: past `HEX_DUMP_BYTES` the dump stops (the viewer says so), the
+    // copy keeps the full value. One line is 78 bytes; written in place, no string per byte.
+    let shown = &bytes[..bytes.len().min(HEX_DUMP_BYTES)];
+    let mut out = String::with_capacity(shown.len().div_ceil(16) * 78);
+    for (line, chunk) in shown.chunks(16).enumerate() {
+        let _ = write!(out, "{:08X} ", line * 16);
+        for i in 0..16 {
+            match chunk.get(i) {
+                Some(b) => {
+                    let _ = write!(out, " {b:02X}");
                 }
-            })
-            .collect();
-        out.push_str(&format!(
-            "{:08X}  {:<47}  {ascii}\n",
-            line * 16,
-            hex.join(" ")
-        ));
+                None => out.push_str("   "),
+            }
+        }
+        out.push_str("  ");
+        out.extend(chunk.iter().map(|b| {
+            if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '.'
+            }
+        }));
+        out.push('\n');
     }
     out
 }
@@ -394,7 +411,13 @@ impl Overlay for ValueViewer {
             }
         });
         ui.add_space(6.0);
-        if self.prepared.text_cut {
+        if self.mode == Mode::Hex && self.prepared.hex_cut {
+            ui.label(
+                RichText::new(tf("Grid_ValueHexCut", &[&HEX_DUMP_BYTES]))
+                    .size(12.0)
+                    .color(p.warning),
+            );
+        } else if self.prepared.text_cut {
             ui.label(
                 RichText::new(tf("Grid_ValueCut", &[&MAX_SHOWN_CHARS]))
                     .size(12.0)
@@ -483,7 +506,16 @@ impl Overlay for ValueViewer {
                         .max_height(420.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            json_node(ui, "$", tree, "$", matches, p);
+                            json_node(
+                                ui,
+                                tree,
+                                &JsonPath {
+                                    parent: None,
+                                    step: JsonStep::Root,
+                                },
+                                matches,
+                                p,
+                            );
                         });
                 });
         } else {
@@ -583,11 +615,46 @@ pub(crate) fn json_matches(tree: &serde_json::Value, needle: &str) -> HashSet<us
 /// Array items the tree shows; the rest are counted on one last row.
 const MAX_TREE_ITEMS: usize = 5000;
 
+/// One step of a node's path in the JSON tree, linked to its parent: the path text is written
+/// only when a node is hovered, never for every node on every frame.
+struct JsonPath<'a> {
+    parent: Option<&'a JsonPath<'a>>,
+    step: JsonStep<'a>,
+}
+
+enum JsonStep<'a> {
+    Root,
+    Key(&'a str),
+    Index(usize),
+}
+
+impl JsonPath<'_> {
+    fn depth(&self) -> usize {
+        self.parent.map_or(0, |p| p.depth() + 1)
+    }
+
+    fn write(&self, out: &mut String) {
+        if let Some(parent) = self.parent {
+            parent.write(out);
+        }
+        match self.step {
+            JsonStep::Root => out.push('$'),
+            JsonStep::Key(k) => {
+                out.push('.');
+                out.push_str(k);
+            }
+            JsonStep::Index(i) => {
+                use std::fmt::Write;
+                let _ = write!(out, "[{i}]");
+            }
+        }
+    }
+}
+
 fn json_node(
     ui: &mut Ui,
-    key: &str,
     value: &serde_json::Value,
-    path: &str,
+    path: &JsonPath<'_>,
     matches: Option<&HashSet<usize>>,
     p: &Palette,
 ) {
@@ -597,35 +664,50 @@ fn json_node(
         return;
     }
     let searching = matches.is_some();
+    let key = || -> String {
+        match path.step {
+            JsonStep::Root => "$".to_string(),
+            JsonStep::Key(k) => k.to_string(),
+            JsonStep::Index(i) => format!("[{i}]"),
+        }
+    };
+    // Ids from the parent's id and this step: unique among siblings, no path text needed.
+    let salt: (&str, &str, usize) = match path.step {
+        JsonStep::Root => ("json", "$", 0),
+        JsonStep::Key(k) => ("json", k, 0),
+        JsonStep::Index(i) => ("json", "", i),
+    };
+    let open = path.depth() < 2 || searching;
     match value {
         serde_json::Value::Object(map) => {
             egui::CollapsingHeader::new(
-                RichText::new(format!("{key}  {{{}}}", map.len())).monospace(),
+                RichText::new(format!("{}  {{{}}}", key(), map.len())).monospace(),
             )
-            .id_salt(("json", path.to_string()))
-            .default_open(path.matches('.').count() < 2 || searching)
+            .id_salt(salt)
+            .default_open(open)
             .show(ui, |ui| {
                 for (k, v) in map {
-                    json_node(ui, k, v, &format!("{path}.{k}"), matches, p);
+                    let child = JsonPath {
+                        parent: Some(path),
+                        step: JsonStep::Key(k),
+                    };
+                    json_node(ui, v, &child, matches, p);
                 }
             });
         }
         serde_json::Value::Array(items) => {
             egui::CollapsingHeader::new(
-                RichText::new(format!("{key}  [{}]", items.len())).monospace(),
+                RichText::new(format!("{}  [{}]", key(), items.len())).monospace(),
             )
-            .id_salt(("json", path.to_string()))
-            .default_open(path.matches('.').count() < 2 || searching)
+            .id_salt(salt)
+            .default_open(open)
             .show(ui, |ui| {
                 for (i, v) in items.iter().enumerate().take(MAX_TREE_ITEMS) {
-                    json_node(
-                        ui,
-                        &format!("[{i}]"),
-                        v,
-                        &format!("{path}[{i}]"),
-                        matches,
-                        p,
-                    );
+                    let child = JsonPath {
+                        parent: Some(path),
+                        step: JsonStep::Index(i),
+                    };
+                    json_node(ui, v, &child, matches, p);
                 }
                 if items.len() > MAX_TREE_ITEMS {
                     ui.label(
@@ -643,13 +725,21 @@ fn json_node(
                 _ => p.syntax_keyword,
             };
             let r = ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{key}:")).monospace().color(p.muted));
+                ui.label(
+                    RichText::new(format!("{}:", key()))
+                        .monospace()
+                        .color(p.muted),
+                );
                 ui.add(
                     egui::Label::new(RichText::new(leaf.to_string()).monospace().color(color))
                         .selectable(true),
                 );
             });
-            r.response.on_hover_text(path);
+            r.response.on_hover_ui(|ui| {
+                let mut text = String::new();
+                path.write(&mut text);
+                ui.label(text);
+            });
         }
     }
 }
@@ -1030,5 +1120,11 @@ mod tests {
         let dump = hex_dump(b"AB\x00");
         assert!(dump.starts_with("00000000  41 42 00"));
         assert!(dump.trim_end().ends_with("AB."));
+        // The same layout as before: offset, 47 columns of hex, two spaces, the text.
+        assert_eq!(dump, format!("00000000  {:<47}  AB.\n", "41 42 00"));
+        let long = vec![0u8; HEX_DUMP_BYTES + 1];
+        assert_eq!(hex_dump(&long).lines().count(), HEX_DUMP_BYTES / 16);
+        assert!(Prepared::build(&Value::Bytes(long), "blob").hex_cut);
+        assert!(!Prepared::build(&Value::Bytes(vec![1; 10]), "blob").hex_cut);
     }
 }

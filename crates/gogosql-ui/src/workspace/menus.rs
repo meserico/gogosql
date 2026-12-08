@@ -150,34 +150,33 @@ pub fn tools_menu(ui: &mut Ui, state: &mut AppState) {
     ) {
         state.send(wb(W::Lock));
     }
-    // The user's external tools (Preferences ▸ Extensions).
-    let tools: Vec<String> = state
-        .settings
-        .ext
-        .external_tools
-        .iter()
-        .map(|t| t.name.clone())
-        .collect();
+    // The user's external tools (Preferences ▸ Extensions), read in place: the command is
+    // queued after the list is drawn.
     ui.separator();
+    let mut chosen = None;
     ui.menu_button(format!("{}  {}", ph::WRENCH, t("Tools_Title")), |ui| {
+        let tools = &state.settings.ext.external_tools;
         if tools.is_empty() {
             ui.label(RichText::new(t("Tools_None")).weak());
         }
-        for (i, name) in tools.iter().enumerate() {
+        for (i, tool) in tools.iter().enumerate() {
             if ui
-                .button(format!("{}  {name}", ph::TERMINAL_WINDOW))
+                .button(format!("{}  {}", ph::TERMINAL_WINDOW, tool.name))
                 .clicked()
             {
-                state.send(wb(W::RunExternalTool(i)));
+                chosen = Some(wb(W::RunExternalTool(i)));
                 ui.close();
             }
         }
         ui.separator();
         if ui.button(t("Tools_Configure")).clicked() {
-            state.send(AppCommand::ShowPreferences);
+            chosen = Some(AppCommand::ShowPreferences);
             ui.close();
         }
     });
+    if let Some(command) = chosen {
+        state.send(command);
+    }
     crate::workspace::plugins::menu(ui, state);
 }
 
@@ -324,15 +323,18 @@ pub fn status_badges(ui: &mut Ui, state: &AppState) {
         .ctx
         .data(|d| d.get_temp(egui::Id::unique(crate::workspace::UNBOUNDED_KEY)));
     if let Some(lines) = lines.filter(|l| !l.is_empty()) {
-        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        // The line list is joined only while the badge is hovered, not every frame.
         crate::widgets::soft_badge(
             ui,
             &format!("{} {}", ph::WARNING, t("Safety_UnboundedBadge")),
             p.danger,
         )
-        .on_hover_text(crate::i18n::tf(
-            "Safety_UnboundedMessage",
-            &[&text.join(", ")],
-        ));
+        .on_hover_ui(|ui| {
+            let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+            ui.label(crate::i18n::tf(
+                "Safety_UnboundedMessage",
+                &[&text.join(", ")],
+            ));
+        });
     }
 }

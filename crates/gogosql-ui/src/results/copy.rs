@@ -96,16 +96,57 @@ fn csv_field(text: &str, separator: char) -> String {
     }
 }
 
-fn json_value(value: &Value) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => serde_json::Value::Bool(*b),
-        Value::Int(i) => serde_json::Value::from(*i),
-        Value::UInt(u) => serde_json::Value::from(*u),
-        Value::Float(f) => serde_json::Number::from_f64(*f)
-            .map(serde_json::Value::Number)
-            .unwrap_or(serde_json::Value::Null),
-        other => serde_json::Value::String(full_text(other).unwrap_or_default()),
+/// The rows as a JSON array of objects, written straight to the serializer.
+struct JsonRows<'a> {
+    names: &'a [String],
+    rows: &'a [Vec<&'a Value>],
+}
+
+impl serde::Serialize for JsonRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = s.serialize_seq(Some(self.rows.len()))?;
+        for row in self.rows {
+            seq.serialize_element(&JsonRow {
+                names: self.names,
+                row,
+            })?;
+        }
+        seq.end()
+    }
+}
+
+struct JsonRow<'a> {
+    names: &'a [String],
+    row: &'a [&'a Value],
+}
+
+impl serde::Serialize for JsonRow<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = s.serialize_map(Some(self.names.len().min(self.row.len())))?;
+        for (name, v) in self.names.iter().zip(self.row) {
+            map.serialize_entry(name, &JsonCell(v))?;
+        }
+        map.end()
+    }
+}
+
+/// One value as JSON: numbers and booleans as such (a non-finite float as null), the rest as
+/// its full text.
+struct JsonCell<'a>(&'a Value);
+
+impl serde::Serialize for JsonCell<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Null => s.serialize_none(),
+            Value::Bool(b) => s.serialize_bool(*b),
+            Value::Int(i) => s.serialize_i64(*i),
+            Value::UInt(u) => s.serialize_u64(*u),
+            Value::Float(f) if f.is_finite() => s.serialize_f64(*f),
+            Value::Float(_) => s.serialize_none(),
+            other => s.serialize_str(&full_text(other).unwrap_or_default()),
+        }
     }
 }
 
@@ -154,19 +195,14 @@ pub fn format_rows(
             }
         }
         CopyFormat::Json => {
-            // Duplicate names (`SELECT a.id, b.id`) get a suffix, so no column is lost.
+            // Duplicate names (`SELECT a.id, b.id`) get a suffix, so no column is lost. The
+            // rows are serialized as they are read: no JSON tree of the whole selection is built.
             let names = unique_names(columns);
-            let array: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|row| {
-                    let mut object = serde_json::Map::new();
-                    for (name, v) in names.iter().zip(row) {
-                        object.insert(name.clone(), json_value(v));
-                    }
-                    serde_json::Value::Object(object)
-                })
-                .collect();
-            out = serde_json::to_string_pretty(&array).unwrap_or_default();
+            out = serde_json::to_string_pretty(&JsonRows {
+                names: &names,
+                rows,
+            })
+            .unwrap_or_default();
         }
         CopyFormat::Markdown => {
             let cell = |s: &str| s.replace('|', "\\|").replace(['\n', '\r'], " ");

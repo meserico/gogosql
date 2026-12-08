@@ -154,6 +154,83 @@ pub fn tokenize_checked<'a>(
     (tokens, complete)
 }
 
+/// The tokens a fail-closed check reads: [`tokenize`]'s significant tokens, with a number glued
+/// to the word after it read as two tokens. SQL Server and PostgreSQL end a number where its
+/// digits end (`SELECT 1DELETE FROM t` is `SELECT 1` and a DELETE; `0xFFDROP` is `0xFFD` and
+/// `ROP`; `$DELETE` is the money literal `$` and DELETE), while the tokenizer keeps such a run as
+/// one word for the editor (MySQL names may start with a digit). Reading two words where a
+/// server reads one only adds keywords, so the split is safe on every engine.
+pub(crate) fn significant_for_checks<'a>(
+    sql: &'a str,
+    options: Option<&SplitterOptions>,
+) -> Vec<Token<'a>> {
+    let mut out = Vec::new();
+    for t in tokenize(sql, options) {
+        if !t.is_significant() {
+            continue;
+        }
+        let mut rest = t;
+        while rest.kind == TokenKind::Word {
+            let cut = number_end(rest.text);
+            if cut == 0 || cut >= rest.text.len() {
+                break;
+            }
+            out.push(Token {
+                kind: TokenKind::Word,
+                text: &rest.text[..cut],
+                start: rest.start,
+            });
+            rest = Token {
+                kind: TokenKind::Word,
+                text: &rest.text[cut..],
+                start: rest.start + cut,
+            };
+        }
+        out.push(rest);
+    }
+    out
+}
+
+/// Where the number (or money sign) at the start of a word ends: `0` when the word does not
+/// start with one. Digits with an optional fraction and exponent, `0x` and hex digits, or `$`.
+fn number_end(word: &str) -> usize {
+    let b = word.as_bytes();
+    let digits = |mut k: usize| {
+        while b.get(k).is_some_and(u8::is_ascii_digit) {
+            k += 1;
+        }
+        k
+    };
+    match b.first() {
+        // `$1` (a parameter, or money) and `$1.50` stay whole; what follows them splits off.
+        Some(b'$') => 1 + number_end(&word[1..]),
+        Some(b'0') if matches!(b.get(1), Some(b'x' | b'X')) => {
+            let mut k = 2;
+            while b.get(k).is_some_and(u8::is_ascii_hexdigit) {
+                k += 1;
+            }
+            k
+        }
+        Some(c) if c.is_ascii_digit() => {
+            let mut k = digits(0);
+            if b.get(k) == Some(&b'.') {
+                k = digits(k + 1);
+            }
+            if matches!(b.get(k), Some(b'e' | b'E')) {
+                let mut e = k + 1;
+                if matches!(b.get(e), Some(b'+' | b'-')) {
+                    e += 1;
+                }
+                if b.get(e).is_some_and(u8::is_ascii_digit) {
+                    k = digits(e);
+                }
+            }
+            k
+        }
+        _ => 0,
+    }
+}
+
 pub(crate) fn is_word_char(c: char) -> bool {
     crate::lex::is_identifier_char(c) || matches!(c, '@' | '#')
 }
@@ -262,6 +339,26 @@ mod tests {
         assert_eq!(tokens[0], (TokenKind::Literal, "N'x'".into()));
         assert_eq!(tokens[2], (TokenKind::Literal, "E'y'".into()));
         assert_eq!(tokens[4], (TokenKind::Literal, "X'FF'".into()));
+    }
+
+    #[test]
+    fn checks_read_a_number_glued_to_a_word_apart() {
+        fn texts(sql: &str) -> Vec<&str> {
+            significant_for_checks(sql, None)
+                .into_iter()
+                .map(|t| t.text)
+                .collect()
+        }
+        assert_eq!(texts("SELECT 1DELETE"), ["SELECT", "1", "DELETE"]);
+        assert_eq!(texts("1.DELETE"), ["1.", "DELETE"]);
+        assert_eq!(texts("1e1DROP"), ["1e1", "DROP"]);
+        assert_eq!(texts("1.5e-3 x"), ["1.5e-3", "x"]);
+        assert_eq!(texts("0xFFDROP"), ["0xFFD", "ROP"]);
+        assert_eq!(texts("$DELETE $1 $1x"), ["$", "DELETE", "$1", "$1", "x"]);
+        assert_eq!(texts("abc1 a1b"), ["abc1", "a1b"]);
+        for t in significant_for_checks("SELECT 12abc", None) {
+            assert_eq!(&"SELECT 12abc"[t.start..t.start + t.text.len()], t.text);
+        }
     }
 
     #[test]

@@ -26,6 +26,13 @@ see [the plugin API](../development/plugin-api.md).
     that is a Windows device name such as `con`, or two commands or export formats with one id)
     is left out and listed with the reason. The enabled state and the consents are saved
     atomically, so a crash while saving never loses them.
+  - The plugin folder is opened in the background the first time a menu or the manager needs it
+    (the manager shows a spinner until then); an install's swap of files and a removal run in
+    the background too. Choices (enabled, consents, refusals, the export limit) are saved on the
+    background writer; a save that fails is reported as "The plugin choices could not be saved."
+    (`GGS-PLG-0001`) with the system's message, so a refusal is never silently forgotten. An
+    answer given while an install holds the store is reported with "The plugin store is busy
+    (loading or installing); try again in a moment."
 
 | Permission | The plugin may |
 |---|---|

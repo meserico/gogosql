@@ -49,12 +49,7 @@ impl RunStatistics {
             R::ResultSet(set) => {
                 self.result_sets += 1;
                 self.rows_read += set.rows.rows.len();
-                self.bytes += set
-                    .rows
-                    .rows
-                    .iter()
-                    .map(|r| r.iter().map(value_size).sum::<usize>())
-                    .sum::<usize>();
+                self.bytes += approximate_bytes(&set.rows.rows);
                 if set.result_set_index == 0 {
                     self.statements += 1;
                     self.round_trips += 1;
@@ -91,6 +86,24 @@ impl Default for RunStatistics {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Rows measured exactly up to this many; past it, a spread sample of them is scaled up. The
+/// result lands on the interface thread, which must not walk millions of cells for a statistic.
+const MEASURED_ROWS: usize = 4096;
+
+/// The approximate bytes of `rows`.
+fn approximate_bytes(rows: &[Vec<gogosql_abstractions::Value>]) -> usize {
+    let row_size = |r: &Vec<gogosql_abstractions::Value>| r.iter().map(value_size).sum::<usize>();
+    if rows.len() <= MEASURED_ROWS {
+        return rows.iter().map(row_size).sum();
+    }
+    let step = rows.len() / MEASURED_ROWS;
+    let (sum, n) = rows
+        .iter()
+        .step_by(step)
+        .fold((0usize, 0usize), |(s, n), r| (s + row_size(r), n + 1));
+    (sum as f64 / n.max(1) as f64 * rows.len() as f64) as usize
 }
 
 fn value_size(v: &gogosql_abstractions::Value) -> usize {
@@ -211,5 +224,20 @@ impl StatisticsView {
                     }
                 });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gogosql_abstractions::Value;
+
+    #[test]
+    fn bytes_are_exact_for_small_results_and_scaled_for_large_ones() {
+        let row = || vec![Value::Int(1), Value::Text("abcd".into())];
+        let small: Vec<_> = (0..10).map(|_| row()).collect();
+        assert_eq!(approximate_bytes(&small), 120);
+        let large: Vec<_> = (0..MEASURED_ROWS * 3 + 7).map(|_| row()).collect();
+        assert_eq!(approximate_bytes(&large), large.len() * 12);
     }
 }

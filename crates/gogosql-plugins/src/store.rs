@@ -61,6 +61,27 @@ struct StateFile {
     plugins: Vec<PluginState>,
 }
 
+/// **Memento** (GoF) of the store's state file: every plugin's state at one moment, written
+/// by [`StateSnapshot::write`] wherever the caller likes (a background writer).
+#[derive(Debug, Clone)]
+pub struct StateSnapshot {
+    dir: PathBuf,
+    path: PathBuf,
+    file: StateFile,
+}
+
+impl StateSnapshot {
+    pub fn write(&self) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        // Atomic: a crash mid-write must not leave invalid JSON, which would read back as every
+        // plugin disabled and every consent lost.
+        gogosql_persistence::write_atomic(
+            &self.path,
+            &serde_json::to_vec_pretty(&self.file).unwrap_or_default(),
+        )
+    }
+}
+
 /// One installed plugin.
 #[derive(Debug, Clone)]
 pub struct Installed {
@@ -217,16 +238,18 @@ impl PluginStore {
     }
 
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.dir)?;
-        let file = StateFile {
-            plugins: self.plugins.iter().map(|p| p.state.clone()).collect(),
-        };
-        // Atomic: a crash mid-write must not leave invalid JSON, which would read back as every
-        // plugin disabled and every consent lost.
-        gogosql_persistence::write_atomic(
-            &self.state_path(),
-            &serde_json::to_vec_pretty(&file).unwrap_or_default(),
-        )
+        self.snapshot().write()
+    }
+
+    /// The user's choices as they are now, to be written later (off the interface thread).
+    pub fn snapshot(&self) -> StateSnapshot {
+        StateSnapshot {
+            dir: self.dir.clone(),
+            path: self.state_path(),
+            file: StateFile {
+                plugins: self.plugins.iter().map(|p| p.state.clone()).collect(),
+            },
+        }
     }
 
     /// Installs (or replaces) a module, validated first; it starts disabled so the user reviews

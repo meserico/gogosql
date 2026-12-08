@@ -226,9 +226,22 @@ impl Dialect for PostgreSqlDialect {
         })
     }
 
-    /// X'…' is a bit string on PostgreSQL, not bytes; bytea is written in its hex form.
+    /// X'…' is a bit string on PostgreSQL, not bytes; bytea is written in its hex form, as an
+    /// escape string so a session with `standard_conforming_strings` off reads it the same.
     fn binary_literal(&self, value: &[u8]) -> String {
-        format!("'\\x{}'::bytea", hex_upper(value))
+        format!("E'\\\\x{}'::bytea", hex_upper(value))
+    }
+
+    /// A value holding a backslash is written as an escape string (`E'…'`, backslashes
+    /// doubled): a plain literal is read with backslash escapes once a session turns
+    /// `standard_conforming_strings` off, and a value ending in a backslash would then swallow
+    /// the closing quote. An escape string reads the same under either setting.
+    fn escape_literal(&self, value: &str) -> String {
+        if value.contains('\\') {
+            format!("E'{}'", value.replace('\\', r"\\").replace('\'', "''"))
+        } else {
+            gogosql_sql::dialect::standard_literal(value)
+        }
     }
 }
 
@@ -236,6 +249,15 @@ impl Dialect for PostgreSqlDialect {
 mod tests {
     use super::*;
     use gogosql_abstractions::Value;
+
+    #[test]
+    fn literals_read_the_same_whatever_standard_conforming_strings_says() {
+        let d = PostgreSqlDialect::instance();
+        assert_eq!(d.escape_literal("it's"), "'it''s'");
+        assert_eq!(d.escape_literal(r"C:\new\"), r"E'C:\\new\\'");
+        assert_eq!(d.escape_literal(r"a\'"), r"E'a\\'''");
+        assert_eq!(d.binary_literal(&[0xab]), r"E'\\xAB'::bytea");
+    }
 
     #[test]
     fn interval_literals_keep_months_and_days() {

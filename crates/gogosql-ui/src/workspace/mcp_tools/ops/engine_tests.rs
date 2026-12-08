@@ -90,7 +90,7 @@ fn host(dir: &std::path::Path, mode: McpMode) -> Host {
 }
 
 fn call(h: &Host, tool: &str, args: Json) -> Result<Json, String> {
-    call_tool(tool, &args, "test", h)
+    call_tool(tool, &args, "test", h, &CancellationToken::new())
 }
 
 #[test]
@@ -416,11 +416,25 @@ fn library_tools_follow_the_allow_list() {
         library,
         offered: vec![json!({"id": dev.to_string(), "name": "Dev"})],
     };
-    let history = call_tool("query_history", &json!({}), "t", &host).unwrap();
+    let history = call_tool(
+        "query_history",
+        &json!({}),
+        "t",
+        &host,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     let text = history.to_string();
     assert!(text.contains("SELECT 1"));
     assert!(!text.contains("secret"), "Prod history leaked: {text}");
-    let work = call_tool("work_sessions", &json!({}), "t", &host).unwrap();
+    let work = call_tool(
+        "work_sessions",
+        &json!({}),
+        "t",
+        &host,
+        &CancellationToken::new(),
+    )
+    .unwrap();
     let ids = &work[0]["connectionIds"];
     assert_eq!(ids, &json!([dev.to_string()]));
 }
@@ -436,6 +450,7 @@ fn export_query_refuses_unsafe_paths_and_asks_before_writing() {
             &json!({"connection": "a", "sql": "SELECT 1", "path": bad}),
             "t",
             &host,
+            &CancellationToken::new(),
         );
         assert!(r.is_err(), "{bad} was accepted");
     }
@@ -446,6 +461,7 @@ fn export_query_refuses_unsafe_paths_and_asks_before_writing() {
             &json!({"connection": "a", "sql": "SELECT 1", "path": hidden}),
             "t",
             &host,
+            &CancellationToken::new(),
         )
         .is_err()
     );
@@ -455,6 +471,7 @@ fn export_query_refuses_unsafe_paths_and_asks_before_writing() {
         &json!({"connection": "a", "sql": "SELECT 1", "path": target}),
         "t",
         &host,
+        &CancellationToken::new(),
     );
     assert!(refused.is_err());
     assert!(!target.exists(), "written without approval");
@@ -464,6 +481,7 @@ fn export_query_refuses_unsafe_paths_and_asks_before_writing() {
         &json!({"connection": "a", "sql": "SELECT 1", "path": target}),
         "t",
         &host,
+        &CancellationToken::new(),
     )
     .unwrap();
     assert!(target.exists());
@@ -516,4 +534,23 @@ fn every_file_tool_refuses_a_private_key_and_asks_before_reading() {
     )
     .unwrap_err();
     assert!(e.contains("did not approve"), "{e}");
+}
+
+#[test]
+fn a_transfer_stops_with_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadWrite);
+    raw(&h.sessions[0], "INSERT INTO t VALUES (1, 'one', 1.0)");
+    let server = CancellationToken::new();
+    server.cancel();
+    let e = call_tool(
+        "transfer_table",
+        &json!({"source": "a", "target": "b", "table": "t", "apply": true}),
+        "t",
+        &h,
+        &server,
+    )
+    .unwrap_err();
+    assert!(e.starts_with("Stopped"), "{e}");
+    assert_eq!(count(&h.sessions[1], "SELECT COUNT(*) FROM t"), "0");
 }

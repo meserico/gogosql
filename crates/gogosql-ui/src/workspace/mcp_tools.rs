@@ -13,7 +13,8 @@ pub mod files;
 mod ops;
 
 use gogosql_abstractions::{
-    ConnectionDescriptor, ConnectionEnvironment, McpPower, McpPowers, McpSettings, Value,
+    CancellationToken, ConnectionDescriptor, ConnectionEnvironment, McpPower, McpPowers,
+    McpSettings, Value,
 };
 use gogosql_data::mcp_exec::{self, McpGrant};
 use gogosql_data::{DriverResult, Session};
@@ -49,6 +50,11 @@ pub trait McpHost: Send + Sync {
     fn approve(&self, connection: &str, sql: &str) -> bool;
     /// One line of the activity log.
     fn record(&self, peer: &str, tool: &str, detail: &str, outcome: &str);
+    /// Whether statements carrying a password are kept out of the activity log (the
+    /// "Don't keep statements with passwords" preference, the history's rule).
+    fn skip_secrets(&self) -> bool {
+        true
+    }
     /// The text sent in `initialize`.
     fn instructions(&self) -> &'static str;
     /// Work sessions, bookmarks and history, where the transport has them.
@@ -529,7 +535,12 @@ pub fn visible_tools(settings: &McpSettings) -> impl Iterator<Item = &'static To
 }
 
 /// One JSON-RPC message; `None` for notifications.
-pub fn rpc(message: &Json, peer: &str, host: &dyn McpHost) -> Option<Json> {
+pub fn rpc(
+    message: &Json,
+    peer: &str,
+    host: &dyn McpHost,
+    cancel: &CancellationToken,
+) -> Option<Json> {
     let id = message.get("id").cloned()?;
     let method = message["method"].as_str().unwrap_or_default();
     let result = match method {
@@ -551,7 +562,7 @@ pub fn rpc(message: &Json, peer: &str, host: &dyn McpHost) -> Option<Json> {
         "tools/call" => {
             let name = message["params"]["name"].as_str().unwrap_or_default();
             let args = &message["params"]["arguments"];
-            let outcome = call_tool(name, args, peer, host);
+            let outcome = call_tool(name, args, peer, host, cancel);
             let (text, is_error) = match outcome {
                 Ok(v) => (serde_json::to_string_pretty(&v).unwrap_or_default(), false),
                 Err(e) => (e, true),
@@ -580,11 +591,104 @@ pub fn power_name(p: McpPower) -> String {
     }
 }
 
-/// What one call works with: the host, the settings read once, the arguments.
+/// What one call works with: the host, the settings read once, the arguments, and the call's
+/// own deadline, whose token every long operation is given.
 pub struct Ctx<'a> {
     pub host: &'a dyn McpHost,
     pub settings: McpSettings,
     pub args: &'a Json,
+    pub deadline: Deadline,
+}
+
+/// How long a tool may run before it is stopped. Every limit holds the session the user's
+/// editor may share for no longer than this; long file and copy work gets more time.
+pub fn time_limit(tool: &str) -> std::time::Duration {
+    let seconds = match tool {
+        "backup" | "restore" => 3600,
+        "transfer_table" | "import_csv" | "export_query" | "data_compare" => 1800,
+        _ => 300,
+    };
+    std::time::Duration::from_secs(seconds)
+}
+
+/// A token cancelled once `limit` has passed, or as soon as its parent is (the server stopped,
+/// the client went away), unless the work ends first: dropping the deadline stops its watcher.
+pub struct Deadline {
+    token: CancellationToken,
+    limit: std::time::Duration,
+    state: Arc<(parking_lot::Mutex<DeadlineState>, parking_lot::Condvar)>,
+}
+
+#[derive(Default, PartialEq)]
+enum DeadlineState {
+    #[default]
+    Running,
+    Done,
+    Expired,
+}
+
+impl Deadline {
+    pub fn start(parent: &CancellationToken, limit: std::time::Duration) -> Self {
+        let token = CancellationToken::child_of(parent);
+        let state = Arc::new((
+            parking_lot::Mutex::new(DeadlineState::Running),
+            parking_lot::Condvar::new(),
+        ));
+        let (t, st) = (token.clone(), state.clone());
+        // One waiter per call that sleeps on a condition variable: no polling, woken at once
+        // when the call ends.
+        let spawned = std::thread::Builder::new()
+            .name("gogosql-mcp-deadline".into())
+            .spawn(move || {
+                let (lock, wake) = &*st;
+                let mut state = lock.lock();
+                let end = std::time::Instant::now() + limit;
+                while *state == DeadlineState::Running {
+                    if wake.wait_until(&mut state, end).timed_out() {
+                        *state = DeadlineState::Expired;
+                        drop(state);
+                        t.cancel();
+                        return;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            // Without a watcher the call still stops with the server.
+            tracing::warn!(target: "gogosql_ui", "MCP: no thread for a call's deadline");
+        }
+        Self {
+            token,
+            limit,
+            state,
+        }
+    }
+
+    /// The token to hand to every operation of the call.
+    pub fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+
+    /// The message for an operation that stopped, when the deadline or the server stopped it.
+    pub fn stopped(&self, error: String) -> String {
+        if *self.state.0.lock() == DeadlineState::Expired {
+            format!("Stopped after {} seconds.", self.limit.as_secs())
+        } else if self.token.is_cancelled() {
+            "Stopped: the MCP server was stopped or the client went away.".into()
+        } else {
+            error
+        }
+    }
+}
+
+impl Drop for Deadline {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.state;
+        let mut state = lock.lock();
+        if *state == DeadlineState::Running {
+            *state = DeadlineState::Done;
+        }
+        wake.notify_all();
+    }
 }
 
 impl Ctx<'_> {
@@ -689,26 +793,36 @@ impl Ctx<'_> {
         if req.writes() {
             self.approve_write(session, sql)?;
         }
-        mcp_exec::run(
-            session,
-            sql,
-            &req,
-            max_rows,
-            &gogosql_abstractions::CancellationToken::new(),
-        )
-        .map_err(|e| e.to_string())
+        mcp_exec::run(session, sql, &req, max_rows, self.cancel())
+            .map_err(|e| self.deadline.stopped(e.to_string()))
     }
     pub fn max_rows(&self) -> usize {
         self.settings.max_rows.max(1)
     }
+    /// The call's token: cancelled by its deadline, by the server stopping or by the client
+    /// going away.
+    pub fn cancel(&self) -> &CancellationToken {
+        self.deadline.token()
+    }
 }
 
-/// Runs one tool and records it in the activity log.
-pub fn call_tool(name: &str, args: &Json, peer: &str, host: &dyn McpHost) -> Result<Json, String> {
+/// What the activity log shows in place of a statement carrying a password.
+const SECRET_DETAIL: &str = "(a statement with a password, not logged)";
+
+/// Runs one tool and records it in the activity log. `cancel` belongs to the transport (the
+/// server's lifetime, the client's connection); the call adds its own deadline under it.
+pub fn call_tool(
+    name: &str,
+    args: &Json,
+    peer: &str,
+    host: &dyn McpHost,
+    cancel: &CancellationToken,
+) -> Result<Json, String> {
     let ctx = Ctx {
         host,
         settings: host.settings(),
         args,
+        deadline: Deadline::start(cancel, time_limit(name)),
     };
     let detail = match name {
         "run_query" | "explain" | "apply_ddl" | "classify_sql" => ctx.arg("sql"),
@@ -741,10 +855,13 @@ pub fn call_tool(name: &str, args: &Json, peer: &str, host: &dyn McpHost) -> Res
             .require(t.powers)
             .and_then(|()| ops::dispatch(name, &ctx)),
     };
+    // The history's rule: a statement with a password never reaches the log, in memory or on disk.
+    let detail =
+        gogosql_persistence::keep_statement(&detail, host.skip_secrets()).unwrap_or(SECRET_DETAIL);
     host.record(
         peer,
         name,
-        &detail,
+        detail,
         match &outcome {
             Ok(_) => "ok",
             Err(e) => e.as_str(),
@@ -832,5 +949,33 @@ mod tests {
             assert!(!t.powers.is_empty(), "{}", t.name);
             assert_eq!(t.schema()["type"], "object");
         }
+    }
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+
+    #[test]
+    fn a_deadline_cancels_its_token_and_names_the_limit() {
+        let server = CancellationToken::new();
+        let d = Deadline::start(&server, std::time::Duration::from_millis(20));
+        let started = std::time::Instant::now();
+        while !d.token().is_cancelled() && started.elapsed().as_secs() < 5 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(d.token().is_cancelled());
+        assert!(d.stopped("x".into()).starts_with("Stopped after"));
+        assert!(!server.is_cancelled(), "the server's token is the parent");
+    }
+
+    #[test]
+    fn a_stopped_server_cancels_the_call_and_a_finished_call_never_expires() {
+        let server = CancellationToken::new();
+        let d = Deadline::start(&server, std::time::Duration::from_secs(60));
+        assert_eq!(d.stopped("x".into()), "x");
+        server.cancel();
+        assert!(d.token().is_cancelled());
+        assert!(d.stopped("x".into()).contains("server was stopped"));
     }
 }

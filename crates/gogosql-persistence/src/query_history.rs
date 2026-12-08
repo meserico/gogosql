@@ -164,6 +164,13 @@ fn inside_literal(sql: &str, at: usize) -> bool {
     sql.as_bytes()[..at].iter().filter(|&&b| b == b'\'').count() % 2 == 1
 }
 
+/// The one secret-skipping rule, shared by the query history and every log that records a
+/// statement: `None` when `skip_secrets` (the "Don't keep statements with passwords" preference)
+/// is on and the text carries a password, else the text unchanged.
+pub fn keep_statement(sql: &str, skip_secrets: bool) -> Option<&str> {
+    (!(skip_secrets && carries_secret(sql))).then_some(sql)
+}
+
 /// Whether a statement carries a password: such statements are left out
 /// of the history entirely when the preference asks for it, not just masked.
 pub fn carries_secret(sql: &str) -> bool {
@@ -505,6 +512,9 @@ mod tests {
         assert!(!masked.contains("secret"), "{masked}");
         let masked = mask_secrets("SELECT * FROM OPENDATASOURCE('x', 'Password={a;b};')");
         assert!(!masked.contains("a;b"), "{masked}");
+        assert_eq!(keep_statement("ALTER USER a PASSWORD 'x'", true), None);
+        assert!(keep_statement("ALTER USER a PASSWORD 'x'", false).is_some());
+        assert_eq!(keep_statement("SELECT 1", true), Some("SELECT 1"));
         assert!(carries_secret(
             "CREATE MASTER KEY ENCRYPTION BY PASSWORD = N'S3cret!'"
         ));

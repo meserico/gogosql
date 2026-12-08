@@ -74,8 +74,8 @@ pub fn panel_anchor(ui: &mut egui::Ui, tab: egui::Id, label: &str) -> egui::Resp
         tab.with("focus_anchor"),
         egui::Sense::focusable_noninteractive(),
     );
-    let label = label.to_string();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label.clone()));
+    // The name is copied only when accessibility asks for it, not every frame.
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
     let wanted = ui
         .ctx()
         .data(|d| d.get_temp::<egui::Id>(egui::Id::unique(PANEL_FOCUS_KEY)));

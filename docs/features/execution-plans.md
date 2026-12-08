@@ -66,7 +66,9 @@ The plan opens in a Plan tab of the results area with several views.
 
 - **Where:** Plan tab > Pin for comparison; a later plan > Compare with.
 - **How:** pin a plan, change the query or indexes, explain again and compare the two side by
-  side. "Forget pinned plans" clears them.
+  side. "Forget pinned plans" clears them (in every result pane: a pane comparing goes back to
+  its table). Up to ten plans stay pinned; each keeps its own identity, so a plan pinned after
+  others were forgotten never shows their totals.
 
 ## Client statistics
 

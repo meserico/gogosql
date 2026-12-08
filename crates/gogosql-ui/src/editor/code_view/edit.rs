@@ -5,40 +5,30 @@
 use super::cursors::{Cursors, Selection};
 use crate::editor::text_ops::is_word_char;
 
-/// Where each line of a buffer starts.
+/// Where each line of a buffer starts, in chars and in bytes. Made once per revision of the
+/// text (the view caches it), so the edits and caret moves below never copy the buffer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lines {
     starts: Vec<usize>,
+    /// The byte offset of each line start.
+    bytes: Vec<usize>,
     len: usize,
 }
 
 impl Lines {
-    pub fn new(chars: &[char]) -> Self {
-        let mut starts = vec![0];
-        starts.extend(
-            chars
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| **c == '\n')
-                .map(|(i, _)| i + 1),
-        );
-        Self {
-            starts,
-            len: chars.len(),
-        }
-    }
-
     /// The lines of `text`, in one pass and without collecting its chars.
     pub fn of(text: &str) -> Self {
         let mut starts = vec![0];
+        let mut bytes = vec![0];
         let mut len = 0;
-        for (i, c) in text.chars().enumerate() {
+        for (i, (b, c)) in text.char_indices().enumerate() {
             if c == '\n' {
                 starts.push(i + 1);
+                bytes.push(b + 1);
             }
             len = i + 1;
         }
-        Self { starts, len }
+        Self { starts, bytes, len }
     }
 
     /// The number of chars of the text.
@@ -73,6 +63,81 @@ impl Lines {
 
     pub fn column(&self, pos: usize) -> usize {
         pos - self.start(self.line_of(pos))
+    }
+}
+
+/// A text with its [`Lines`]: char offsets turned into byte offsets by walking one line at most,
+/// so a caret move or an edit reads only the lines it touches.
+#[derive(Clone, Copy)]
+pub struct Buffer<'a> {
+    text: &'a str,
+    lines: &'a Lines,
+}
+
+impl<'a> Buffer<'a> {
+    /// `lines` must be the lines of `text`.
+    pub fn new(text: &'a str, lines: &'a Lines) -> Self {
+        Self { text, lines }
+    }
+
+    pub fn text(&self) -> &'a str {
+        self.text
+    }
+
+    pub fn lines(&self) -> &'a Lines {
+        self.lines
+    }
+
+    /// The number of chars.
+    pub fn len(&self) -> usize {
+        self.lines.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.len == 0
+    }
+
+    /// The byte offset of a char offset (clamped to the end).
+    pub fn byte(&self, pos: usize) -> usize {
+        let pos = pos.min(self.len());
+        let line = self.lines.line_of(pos);
+        let from = self.lines.bytes.get(line).copied().unwrap_or(0);
+        self.text[from..]
+            .char_indices()
+            .nth(pos - self.lines.start(line))
+            .map_or(self.text.len(), |(i, _)| from + i)
+    }
+
+    /// The char offset of a byte offset on a char boundary.
+    pub fn char_of_byte(&self, byte: usize) -> usize {
+        let line = self
+            .lines
+            .bytes
+            .partition_point(|b| *b <= byte)
+            .saturating_sub(1);
+        let from = self.lines.bytes.get(line).copied().unwrap_or(0);
+        self.lines.start(line) + self.text[from..byte].chars().count()
+    }
+
+    /// The text between two char offsets.
+    pub fn slice(&self, from: usize, to: usize) -> &'a str {
+        let (a, b) = (self.byte(from.min(to)), self.byte(to.max(from)));
+        &self.text[a..b]
+    }
+
+    /// The text of a line, without its `\n`.
+    pub fn line_text(&self, line: usize) -> &'a str {
+        self.slice(self.lines.start(line), self.lines.end(line))
+    }
+
+    /// The chars after a char offset.
+    pub fn after(&self, pos: usize) -> std::str::Chars<'a> {
+        self.text[self.byte(pos)..].chars()
+    }
+
+    /// The chars before a char offset, nearest first.
+    pub fn before(&self, pos: usize) -> std::iter::Rev<std::str::Chars<'a>> {
+        self.text[..self.byte(pos)].chars().rev()
     }
 }
 
@@ -140,22 +205,22 @@ pub fn type_text(text: &str, cursors: &Cursors, typed: &str) -> (String, Cursors
 }
 
 /// Enter: a new line at every caret, indented like the line it was pressed on.
-pub fn newline(text: &str, cursors: &Cursors) -> (String, Cursors) {
-    let chars: Vec<char> = text.chars().collect();
-    let lines = Lines::new(&chars);
-    replace_selections(text, cursors, |_, s| {
+pub fn newline(buf: Buffer<'_>, cursors: &Cursors) -> (String, Cursors) {
+    let lines = buf.lines();
+    replace_selections(buf.text(), cursors, |_, s| {
         let start = lines.start(lines.line_of(s.start()));
-        let indent: String = chars[start..s.start()]
-            .iter()
-            .take_while(|c| **c == ' ' || **c == '\t')
+        let indent: String = buf
+            .slice(start, s.start())
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
             .collect();
         format!("\n{indent}")
     })
 }
 
 /// Tab: spaces up to the next tab column (or a tab character) at every caret.
-pub fn tab(text: &str, cursors: &Cursors, width: usize, spaces: bool) -> (String, Cursors) {
-    let lines = Lines::of(text);
+pub fn tab(buf: Buffer<'_>, cursors: &Cursors, width: usize, spaces: bool) -> (String, Cursors) {
+    let lines = buf.lines();
     let width = width.max(1);
     // A selection over several lines indents those lines, like Shift+Tab outdents them (it
     // used to replace the selection with one indent).
@@ -164,9 +229,9 @@ pub fn tab(text: &str, cursors: &Cursors, width: usize, spaces: bool) -> (String
         .iter()
         .any(|s| lines.line_of(s.start()) != lines.line_of(s.end()))
     {
-        return indent(text, cursors, width, spaces);
+        return indent(buf, cursors, width, spaces);
     }
-    replace_selections(text, cursors, |_, s| {
+    replace_selections(buf.text(), cursors, |_, s| {
         if spaces {
             " ".repeat(width - lines.column(s.start()) % width)
         } else {
@@ -188,17 +253,12 @@ pub fn paste(text: &str, cursors: &Cursors, clip: &str) -> (String, Cursors) {
 }
 
 /// What each non-empty selection holds, one per line (for Copy and Cut).
-pub fn selected_text(text: &str, cursors: &Cursors) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let parts: Vec<String> = cursors
+pub fn selected_text(buf: Buffer<'_>, cursors: &Cursors) -> Option<String> {
+    let parts: Vec<&str> = cursors
         .all()
         .iter()
         .filter(|s| !s.is_empty())
-        .map(|s| {
-            chars[s.start().min(chars.len())..s.end().min(chars.len())]
-                .iter()
-                .collect()
-        })
+        .map(|s| buf.slice(s.start(), s.end()))
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))
 }
@@ -213,12 +273,11 @@ pub enum Unit {
 /// Backspace (`forward == false`) or Delete at every caret: a selection goes as a whole, an
 /// empty one takes a char or a word. `None` when there is nothing to delete.
 pub fn delete(
-    text: &str,
+    buf: Buffer<'_>,
     cursors: &Cursors,
     forward: bool,
     unit: Unit,
 ) -> Option<(String, Cursors)> {
-    let chars: Vec<char> = text.chars().collect();
     let mut ranges: Vec<(usize, usize)> = cursors
         .all()
         .iter()
@@ -227,14 +286,14 @@ pub fn delete(
                 (s.start(), s.end())
             } else if forward {
                 let to = match unit {
-                    Unit::Char => (s.head + 1).min(chars.len()),
-                    Unit::Word => next_word(&chars, s.head),
+                    Unit::Char => (s.head + 1).min(buf.len()),
+                    Unit::Word => next_word(buf, s.head),
                 };
                 (s.head, to)
             } else {
                 let from = match unit {
                     Unit::Char => s.head.saturating_sub(1),
-                    Unit::Word => prev_word(&chars, s.head),
+                    Unit::Word => prev_word(buf, s.head),
                 };
                 (from, s.head)
             }
@@ -262,7 +321,7 @@ pub fn delete(
         .iter()
         .map(|(a, b)| (*a, *b, String::new()))
         .collect();
-    let (text, ends) = apply(text, &edits);
+    let (text, ends) = apply(buf.text(), &edits);
     let list = ends.into_iter().map(Selection::caret).collect();
     Some((text, Cursors::from_list(list, primary)))
 }
@@ -285,17 +344,22 @@ fn class(c: char) -> Class {
 }
 
 /// Where Ctrl+Left lands: the start of the word (or run of punctuation) before `pos`.
-pub fn prev_word(chars: &[char], pos: usize) -> usize {
-    let mut i = pos.min(chars.len());
-    while i > 0 && class(chars[i - 1]) == Class::Space && chars[i - 1] != '\n' {
+pub fn prev_word(buf: Buffer<'_>, pos: usize) -> usize {
+    let pos = pos.min(buf.len());
+    let mut it = buf.before(pos).peekable();
+    let mut i = pos;
+    while it
+        .next_if(|c| class(*c) == Class::Space && *c != '\n')
+        .is_some()
+    {
         i -= 1;
     }
-    if i > 0 && chars[i - 1] == '\n' {
+    if it.peek() == Some(&'\n') {
         return if i == pos { i - 1 } else { i };
     }
-    if i > 0 {
-        let k = class(chars[i - 1]);
-        while i > 0 && class(chars[i - 1]) == k {
+    if let Some(&first) = it.peek() {
+        let k = class(first);
+        while it.next_if(|c| class(*c) == k).is_some() {
             i -= 1;
         }
     }
@@ -303,17 +367,22 @@ pub fn prev_word(chars: &[char], pos: usize) -> usize {
 }
 
 /// Where Ctrl+Right lands: the end of the word (or run of punctuation) after `pos`.
-pub fn next_word(chars: &[char], pos: usize) -> usize {
-    let mut i = pos.min(chars.len());
-    while i < chars.len() && class(chars[i]) == Class::Space && chars[i] != '\n' {
+pub fn next_word(buf: Buffer<'_>, pos: usize) -> usize {
+    let pos = pos.min(buf.len());
+    let mut it = buf.after(pos).peekable();
+    let mut i = pos;
+    while it
+        .next_if(|c| class(*c) == Class::Space && *c != '\n')
+        .is_some()
+    {
         i += 1;
     }
-    if i < chars.len() && chars[i] == '\n' {
+    if it.peek() == Some(&'\n') {
         return if i == pos { i + 1 } else { i };
     }
-    if i < chars.len() {
-        let k = class(chars[i]);
-        while i < chars.len() && class(chars[i]) == k {
+    if let Some(&first) = it.peek() {
+        let k = class(first);
+        while it.next_if(|c| class(*c) == k).is_some() {
             i += 1;
         }
     }
@@ -321,27 +390,24 @@ pub fn next_word(chars: &[char], pos: usize) -> usize {
 }
 
 /// The word around `pos` (for a double click and Ctrl+D), as a char range.
-pub fn word_at(chars: &[char], pos: usize) -> (usize, usize) {
-    let pos = pos.min(chars.len());
-    let mut s = pos;
-    while s > 0 && is_word_char(chars[s - 1]) {
-        s -= 1;
-    }
-    let mut e = pos;
-    while e < chars.len() && is_word_char(chars[e]) {
-        e += 1;
-    }
+pub fn word_at(buf: Buffer<'_>, pos: usize) -> (usize, usize) {
+    let pos = pos.min(buf.len());
+    let s = pos - buf.before(pos).take_while(|c| is_word_char(*c)).count();
+    let e = pos + buf.after(pos).take_while(|c| is_word_char(*c)).count();
     (s, e)
 }
 
 /// Home: the first non-blank char of the line, or the line start when already there.
-pub fn home(chars: &[char], lines: &Lines, pos: usize) -> usize {
+pub fn home(buf: Buffer<'_>, pos: usize) -> usize {
+    let lines = buf.lines();
     let line = lines.line_of(pos);
     let start = lines.start(line);
-    let end = lines.end(line);
-    let first = (start..end)
-        .find(|i| chars[*i] != ' ' && chars[*i] != '\t')
-        .unwrap_or(end);
+    let first = start
+        + buf
+            .line_text(line)
+            .chars()
+            .take_while(|c| *c == ' ' || *c == '\t')
+            .count();
     if pos == first { start } else { first }
 }
 
@@ -357,7 +423,7 @@ pub fn move_heads(cursors: &Cursors, extend: bool, mut to: impl FnMut(usize) -> 
 
 /// Left/Right (by char or word): a selection collapses to its side first, as in every editor.
 pub fn move_horizontal(
-    chars: &[char],
+    buf: Buffer<'_>,
     cursors: &Cursors,
     forward: bool,
     word: bool,
@@ -369,10 +435,10 @@ pub fn move_horizontal(
             return Selection::caret(if forward { s.end() } else { s.start() });
         }
         let head = match (forward, word) {
-            (true, false) => (s.head + 1).min(chars.len()),
+            (true, false) => (s.head + 1).min(buf.len()),
             (false, false) => s.head.saturating_sub(1),
-            (true, true) => next_word(chars, s.head),
-            (false, true) => prev_word(chars, s.head),
+            (true, true) => next_word(buf, s.head),
+            (false, true) => prev_word(buf, s.head),
         };
         Selection::new(if extend { s.anchor } else { head }, head)
     });
@@ -380,12 +446,13 @@ pub fn move_horizontal(
 }
 
 /// The visual column of a char offset: tabs reach the next multiple of `tab`.
-pub fn visual_column(chars: &[char], lines: &Lines, pos: usize, tab: usize) -> usize {
+pub fn visual_column(buf: Buffer<'_>, pos: usize, tab: usize) -> usize {
     let tab = tab.max(1);
-    let pos = pos.min(chars.len());
+    let pos = pos.min(buf.len());
+    let lines = buf.lines();
     let mut col = 0;
-    for c in &chars[lines.start(lines.line_of(pos))..pos] {
-        col = if *c == '\t' {
+    for c in buf.slice(lines.start(lines.line_of(pos)), pos).chars() {
+        col = if c == '\t' {
             (col / tab + 1) * tab
         } else {
             col + 1
@@ -396,18 +463,14 @@ pub fn visual_column(chars: &[char], lines: &Lines, pos: usize, tab: usize) -> u
 
 /// The char offset on `line` nearest to a visual column (inside a tab, the closer side;
 /// past the end, the line end).
-pub fn offset_at_column(
-    chars: &[char],
-    lines: &Lines,
-    line: usize,
-    column: usize,
-    tab: usize,
-) -> usize {
+pub fn offset_at_column(buf: Buffer<'_>, line: usize, column: usize, tab: usize) -> usize {
     let tab = tab.max(1);
+    let lines = buf.lines();
     let (start, end) = (lines.start(line), lines.end(line));
     let mut col = 0;
-    for (i, c) in chars.iter().enumerate().take(end).skip(start) {
-        let next = if *c == '\t' {
+    for (k, c) in buf.line_text(line).chars().enumerate() {
+        let i = start + k;
+        let next = if c == '\t' {
             (col / tab + 1) * tab
         } else {
             col + 1
@@ -452,16 +515,15 @@ pub fn box_selection_with(
 
 /// A column selection between two (line, visual column) points, clipped to each line.
 pub fn box_selection(
-    chars: &[char],
-    lines: &Lines,
+    buf: Buffer<'_>,
     anchor: (usize, usize),
     head: (usize, usize),
     tab: usize,
 ) -> Cursors {
-    box_selection_with(lines, anchor.0, head.0, |line| {
+    box_selection_with(buf.lines(), anchor.0, head.0, |line| {
         (
-            offset_at_column(chars, lines, line, anchor.1, tab),
-            offset_at_column(chars, lines, line, head.1, tab),
+            offset_at_column(buf, line, anchor.1, tab),
+            offset_at_column(buf, line, head.1, tab),
         )
     })
 }
@@ -506,24 +568,23 @@ pub fn add_cursor_vertical_with(
 
 /// Ctrl+Alt+Up/Down at the primary caret's visual column.
 pub fn add_cursor_vertical(
-    chars: &[char],
-    lines: &Lines,
+    buf: Buffer<'_>,
     cursors: &Cursors,
     up: bool,
     tab: usize,
     visible: impl Fn(usize) -> bool,
 ) -> Cursors {
-    let column = visual_column(chars, lines, cursors.primary().head, tab);
-    add_cursor_vertical_with(lines, cursors, up, visible, |line| {
-        offset_at_column(chars, lines, line, column, tab)
+    let column = visual_column(buf, cursors.primary().head, tab);
+    add_cursor_vertical_with(buf.lines(), cursors, up, visible, |line| {
+        offset_at_column(buf, line, column, tab)
     })
 }
 
 /// Tab over a selection of several lines: one indent at the start of every line the
 /// selections touch; the selections grow with their lines.
-pub fn indent(text: &str, cursors: &Cursors, width: usize, spaces: bool) -> (String, Cursors) {
-    let chars: Vec<char> = text.chars().collect();
-    let lines = Lines::new(&chars);
+pub fn indent(buf: Buffer<'_>, cursors: &Cursors, width: usize, spaces: bool) -> (String, Cursors) {
+    let lines = buf.lines();
+    let text = buf.text();
     let unit = if spaces {
         " ".repeat(width.max(1))
     } else {
@@ -574,9 +635,8 @@ pub fn indent(text: &str, cursors: &Cursors, width: usize, spaces: bool) -> (Str
 
 /// Shift+Tab: removes one indentation level (a tab, or up to `width` leading spaces) from
 /// every line touched by a selection. `None` when no line is indented.
-pub fn outdent(text: &str, cursors: &Cursors, width: usize) -> Option<(String, Cursors)> {
-    let chars: Vec<char> = text.chars().collect();
-    let lines = Lines::new(&chars);
+pub fn outdent(buf: Buffer<'_>, cursors: &Cursors, width: usize) -> Option<(String, Cursors)> {
+    let lines = buf.lines();
     let width = width.max(1);
     let mut touched: Vec<usize> = Vec::new();
     for s in cursors.all() {
@@ -595,14 +655,11 @@ pub fn outdent(text: &str, cursors: &Cursors, width: usize) -> Option<(String, C
         .iter()
         .map(|line| {
             let start = lines.start(*line);
-            let end = lines.end(*line);
-            let n = if chars.get(start) == Some(&'\t') {
+            let body = buf.line_text(*line);
+            let n = if body.starts_with('\t') {
                 1
             } else {
-                (start..end)
-                    .take_while(|i| chars[*i] == ' ')
-                    .count()
-                    .min(width)
+                body.chars().take_while(|c| *c == ' ').count().min(width)
             };
             (start, n)
         })
@@ -615,7 +672,7 @@ pub fn outdent(text: &str, cursors: &Cursors, width: usize) -> Option<(String, C
         .iter()
         .map(|(s, n)| (*s, s + n, String::new()))
         .collect();
-    let (out, _) = apply(text, &edits);
+    let (out, _) = apply(buf.text(), &edits);
     let map = |pos: usize| {
         let mut shift = 0;
         for (s, n) in &cuts {
@@ -660,11 +717,11 @@ pub fn clear_ranges(text: &str, ranges: &[(usize, usize)], primary: usize) -> (S
 
 /// Ctrl+D: with an empty primary, selects its word; otherwise adds the next occurrence of the
 /// primary's text (after it, wrapping around) that is not selected yet.
-pub fn add_next_occurrence(chars: &[char], cursors: &Cursors) -> Cursors {
+pub fn add_next_occurrence(buf: Buffer<'_>, cursors: &Cursors) -> Cursors {
     let primary = cursors.primary();
     let mut out = cursors.clone();
     if primary.is_empty() {
-        let (s, e) = word_at(chars, primary.head);
+        let (s, e) = word_at(buf, primary.head);
         if s < e {
             out.map(|sel| {
                 if sel == primary {
@@ -676,24 +733,38 @@ pub fn add_next_occurrence(chars: &[char], cursors: &Cursors) -> Cursors {
         }
         return out;
     }
-    let needle = &chars[primary.start()..primary.end().min(chars.len())];
-    let n = needle.len();
-    if n == 0 || n > chars.len() {
+    let needle = buf.slice(primary.start(), primary.end());
+    if needle.is_empty() {
         return out;
     }
+    let n = needle.chars().count();
     let taken = |at: usize| {
         cursors
             .all()
             .iter()
             .any(|s| s.start() == at && s.end() == at + n)
     };
-    let count = chars.len() - n + 1;
-    let first = primary.end().min(count);
-    for k in 0..count {
-        let at = (first + k) % count;
-        if &chars[at..at + n] == needle && !taken(at) {
-            out.push(Selection::new(at, at + n));
-            return out;
+    // Searched in the text itself, from the primary's end to the end and then from the start
+    // back up to it; matches may overlap, as with a step of one char.
+    let text = buf.text();
+    let first = buf.byte(primary.end());
+    let (mut from, mut wrapped) = (first, false);
+    loop {
+        match text[from..].find(needle) {
+            Some(rel) => {
+                let b = from + rel;
+                if wrapped && b >= first {
+                    break;
+                }
+                let at = buf.char_of_byte(b);
+                if !taken(at) {
+                    out.push(Selection::new(at, at + n));
+                    return out;
+                }
+                from = b + text[b..].chars().next().map_or(1, char::len_utf8);
+            }
+            None if wrapped => break,
+            None => (from, wrapped) = (0, true),
         }
     }
     out
@@ -714,7 +785,9 @@ mod tests {
         ];
         let cursors = Cursors::from_list(list, 1);
         assert_eq!(cursors.primary().head, 2);
-        let (_, after) = super::delete(text, &cursors, false, super::Unit::Word).unwrap();
+        let lines = super::Lines::of(text);
+        let buf = super::Buffer::new(text, &lines);
+        let (_, after) = super::delete(buf, &cursors, false, super::Unit::Word).unwrap();
         assert_eq!(after.all().len(), 2);
         assert_eq!(after.primary_index(), 0);
         assert_eq!(after.primary().head, 0);
@@ -726,8 +799,10 @@ mod tests {
         Cursors::from_list(list.iter().map(|p| Selection::caret(*p)).collect(), 0)
     }
 
-    fn chars(s: &str) -> Vec<char> {
-        s.chars().collect()
+    /// Runs `f` over `text` with its lines.
+    fn with<R>(text: &str, f: impl FnOnce(Buffer<'_>) -> R) -> R {
+        let lines = Lines::of(text);
+        f(Buffer::new(text, &lines))
     }
 
     #[test]
@@ -746,13 +821,15 @@ mod tests {
     fn tab_over_several_lines_indents_them() {
         let text = "a\nb\n\nc";
         let cursors = Cursors::single(Selection::new(0, 6));
-        let (out, moved) = tab(text, &cursors, 2, true);
+        let (out, moved) = with(text, |b| tab(b, &cursors, 2, true));
         assert_eq!(out, "  a\n  b\n\n  c");
         assert_eq!(moved.primary(), Selection::new(0, out.chars().count()));
-        let (back, _) = outdent(&out, &moved, 2).unwrap();
+        let (back, _) = with(&out, |b| outdent(b, &moved, 2)).unwrap();
         assert_eq!(back, text);
         // Within one line Tab still types the indent.
-        let (one, _) = tab("ab", &Cursors::single(Selection::new(1, 2)), 4, true);
+        let (one, _) = with("ab", |b| {
+            tab(b, &Cursors::single(Selection::new(1, 2)), 4, true)
+        });
         assert_eq!(one, "a   ");
     }
 
@@ -783,30 +860,36 @@ mod tests {
 
     #[test]
     fn backspace_and_delete_act_on_every_caret() {
-        let (t, c) = delete("abc\ndef", &carets(&[2, 6]), false, Unit::Char).unwrap();
+        let (t, c) = with("abc\ndef", |b| {
+            delete(b, &carets(&[2, 6]), false, Unit::Char)
+        })
+        .unwrap();
         assert_eq!(t, "ac\ndf");
         assert_eq!(c.all(), &[Selection::caret(1), Selection::caret(4)]);
-        let (t, _) = delete("select from", &carets(&[6]), true, Unit::Word).unwrap();
+        let (t, _) = with("select from", |b| {
+            delete(b, &carets(&[6]), true, Unit::Word)
+        })
+        .unwrap();
         assert_eq!(t, "select");
-        assert!(delete("abc", &carets(&[0]), false, Unit::Char).is_none());
+        assert!(with("abc", |b| delete(b, &carets(&[0]), false, Unit::Char)).is_none());
         // Two carets eating the same char delete it once.
-        let (t, c) = delete("abc", &carets(&[1, 2]), false, Unit::Word).unwrap();
+        let (t, c) = with("abc", |b| delete(b, &carets(&[1, 2]), false, Unit::Word)).unwrap();
         assert_eq!(t, "c");
         assert_eq!(c.len(), 1);
     }
 
     #[test]
     fn newline_keeps_the_indentation() {
-        let (t, c) = newline("  ab", &carets(&[4]));
+        let (t, c) = with("  ab", |b| newline(b, &carets(&[4])));
         assert_eq!(t, "  ab\n  ");
         assert_eq!(c.primary().head, 7);
     }
 
     #[test]
     fn tab_reaches_the_next_column() {
-        let (t, _) = tab("ab", &carets(&[1]), 4, true);
+        let (t, _) = with("ab", |b| tab(b, &carets(&[1]), 4, true));
         assert_eq!(t, "a   b");
-        let (t, _) = tab("ab", &carets(&[0]), 4, false);
+        let (t, _) = with("ab", |b| tab(b, &carets(&[0]), 4, false));
         assert_eq!(t, "\tab");
     }
 
@@ -823,46 +906,64 @@ mod tests {
     #[test]
     fn copies_every_selection() {
         let c = Cursors::from_list(vec![Selection::new(0, 1), Selection::new(2, 4)], 0);
-        assert_eq!(selected_text("abcd", &c).as_deref(), Some("a\ncd"));
-        assert_eq!(selected_text("abcd", &carets(&[1])), None);
+        assert_eq!(
+            with("abcd", |b| selected_text(b, &c)).as_deref(),
+            Some("a\ncd")
+        );
+        assert_eq!(with("abcd", |b| selected_text(b, &carets(&[1]))), None);
+        // Multi-byte text is cut on char offsets.
+        let c = Cursors::single(Selection::new(1, 3));
+        assert_eq!(
+            with("à\né日x", |b| selected_text(b, &c)).as_deref(),
+            Some("\né")
+        );
     }
 
     #[test]
     fn word_moves_and_home() {
-        let c = chars("select  a.b\n  x");
-        assert_eq!(next_word(&c, 0), 6);
-        assert_eq!(next_word(&c, 6), 9);
-        assert_eq!(prev_word(&c, 9), 8);
-        assert_eq!(prev_word(&c, 6), 0);
-        assert_eq!(next_word(&c, 11), 12);
-        assert_eq!(prev_word(&c, 12), 11);
-        let l = Lines::new(&c);
-        assert_eq!(home(&c, &l, 15), 14);
-        assert_eq!(home(&c, &l, 14), 12);
-        assert_eq!(word_at(&c, 3), (0, 6));
+        with("select  a.b\n  x", |c| {
+            assert_eq!(next_word(c, 0), 6);
+            assert_eq!(next_word(c, 6), 9);
+            assert_eq!(prev_word(c, 9), 8);
+            assert_eq!(prev_word(c, 6), 0);
+            assert_eq!(next_word(c, 11), 12);
+            assert_eq!(prev_word(c, 12), 11);
+            assert_eq!(home(c, 15), 14);
+            assert_eq!(home(c, 14), 12);
+            assert_eq!(word_at(c, 3), (0, 6));
+        });
+        // Multi-byte words count in chars.
+        with("àé日 x\nü", |c| {
+            assert_eq!(next_word(c, 0), 3);
+            assert_eq!(prev_word(c, 3), 0);
+            assert_eq!(word_at(c, 7), (6, 7));
+            assert_eq!(c.byte(6), "àé日 x\n".len());
+            assert_eq!(c.char_of_byte("àé日 x\n".len()), 6);
+        });
     }
 
     #[test]
     fn horizontal_moves_collapse_or_extend() {
-        let c = chars("abcd");
         let sel = Cursors::single(Selection::new(1, 3));
-        assert_eq!(
-            move_horizontal(&c, &sel, false, false, false).primary(),
-            Selection::caret(1)
-        );
-        assert_eq!(
-            move_horizontal(&c, &sel, true, false, true).primary(),
-            Selection::new(1, 4)
-        );
+        with("abcd", |c| {
+            assert_eq!(
+                move_horizontal(c, &sel, false, false, false).primary(),
+                Selection::caret(1)
+            );
+            assert_eq!(
+                move_horizontal(c, &sel, true, false, true).primary(),
+                Selection::new(1, 4)
+            );
+        });
         let moved = move_heads(&carets(&[0, 2]), false, |h| h + 1);
         assert_eq!(moved.all(), &[Selection::caret(1), Selection::caret(3)]);
     }
 
     #[test]
     fn box_selection_clips_short_lines() {
-        let t = chars("abcdef\nab\nabcdef");
-        let l = Lines::new(&t);
-        let c = box_selection(&t, &l, (0, 1), (2, 4), 4);
+        let c = with("abcdef\nab\nabcdef", |b| {
+            box_selection(b, (0, 1), (2, 4), 4)
+        });
         assert_eq!(
             c.all(),
             &[
@@ -876,52 +977,53 @@ mod tests {
 
     #[test]
     fn adds_carets_above_and_below_skipping_hidden_lines() {
-        let t = chars("abcd\nab\nabcd\nabcd");
-        let l = Lines::new(&t);
-        let c = Cursors::single(Selection::caret(3));
-        let c = add_cursor_vertical(&t, &l, &c, false, 4, |line| line != 2);
-        assert_eq!(c.all(), &[Selection::caret(3), Selection::caret(7)]);
-        let c = add_cursor_vertical(&t, &l, &c, false, 4, |line| line != 2);
-        // The new caret takes the primary's column (2 on the short line).
-        assert_eq!(c.primary(), Selection::caret(15));
-        let up = add_cursor_vertical(
-            &t,
-            &l,
-            &Cursors::single(Selection::caret(1)),
-            true,
-            4,
-            |_| true,
-        );
-        assert_eq!(up.len(), 1);
+        with("abcd\nab\nabcd\nabcd", |t| {
+            let c = Cursors::single(Selection::caret(3));
+            let c = add_cursor_vertical(t, &c, false, 4, |line| line != 2);
+            assert_eq!(c.all(), &[Selection::caret(3), Selection::caret(7)]);
+            let c = add_cursor_vertical(t, &c, false, 4, |line| line != 2);
+            // The new caret takes the primary's column (2 on the short line).
+            assert_eq!(c.primary(), Selection::caret(15));
+            let up =
+                add_cursor_vertical(t, &Cursors::single(Selection::caret(1)), true, 4, |_| true);
+            assert_eq!(up.len(), 1);
+        });
     }
 
     #[test]
     fn ctrl_d_selects_the_word_then_the_next_occurrences() {
-        let c = chars("id, id, x.id");
-        let s = add_next_occurrence(&c, &Cursors::single(Selection::caret(1)));
-        assert_eq!(s.primary(), Selection::new(0, 2));
-        let s = add_next_occurrence(&c, &s);
-        assert_eq!(s.primary(), Selection::new(4, 6));
-        let s = add_next_occurrence(&c, &s);
-        let s = add_next_occurrence(&c, &s);
-        assert_eq!(s.len(), 3);
-        assert_eq!(s.primary(), Selection::new(10, 12));
+        with("id, id, x.id", |c| {
+            let s = add_next_occurrence(c, &Cursors::single(Selection::caret(1)));
+            assert_eq!(s.primary(), Selection::new(0, 2));
+            let s = add_next_occurrence(c, &s);
+            assert_eq!(s.primary(), Selection::new(4, 6));
+            let s = add_next_occurrence(c, &s);
+            let s = add_next_occurrence(c, &s);
+            assert_eq!(s.len(), 3);
+            assert_eq!(s.primary(), Selection::new(10, 12));
+        });
+        // Wrapping around, in multi-byte text.
+        with("日日 日日", |c| {
+            let s = add_next_occurrence(c, &Cursors::single(Selection::new(3, 5)));
+            assert_eq!(s.primary(), Selection::new(0, 2));
+        });
     }
 
     #[test]
     fn visual_columns_expand_tabs() {
-        let t = chars("\tab\n    ab\na\tb");
-        let l = Lines::new(&t);
-        assert_eq!(visual_column(&t, &l, 1, 4), 4);
-        assert_eq!(visual_column(&t, &l, 2, 2), 3);
-        assert_eq!(visual_column(&t, &l, 13, 4), 4);
-        assert_eq!(offset_at_column(&t, &l, 0, 4, 4), 1);
-        assert_eq!(offset_at_column(&t, &l, 0, 1, 4), 0);
-        assert_eq!(offset_at_column(&t, &l, 0, 3, 4), 1);
-        assert_eq!(offset_at_column(&t, &l, 1, 4, 4), 8);
-        assert_eq!(offset_at_column(&t, &l, 0, 99, 4), 3);
+        let text = "\tab\n    ab\na\tb";
+        let lines = Lines::of(text);
+        let t = Buffer::new(text, &lines);
+        assert_eq!(visual_column(t, 1, 4), 4);
+        assert_eq!(visual_column(t, 2, 2), 3);
+        assert_eq!(visual_column(t, 13, 4), 4);
+        assert_eq!(offset_at_column(t, 0, 4, 4), 1);
+        assert_eq!(offset_at_column(t, 0, 1, 4), 0);
+        assert_eq!(offset_at_column(t, 0, 3, 4), 1);
+        assert_eq!(offset_at_column(t, 1, 4, 4), 8);
+        assert_eq!(offset_at_column(t, 0, 99, 4), 3);
         // Box selection from column 4: after the tab, after four spaces, after "a\t".
-        let c = box_selection(&t, &l, (0, 4), (2, 5), 4);
+        let c = box_selection(t, (0, 4), (2, 5), 4);
         assert_eq!(
             c.all(),
             &[
@@ -931,14 +1033,7 @@ mod tests {
             ]
         );
         // A new caret below a tab-indented one keeps the visual column.
-        let c = add_cursor_vertical(
-            &t,
-            &l,
-            &Cursors::single(Selection::caret(2)),
-            false,
-            4,
-            |_| true,
-        );
+        let c = add_cursor_vertical(t, &Cursors::single(Selection::caret(2)), false, 4, |_| true);
         assert_eq!(c.primary(), Selection::caret(9));
     }
 
@@ -946,15 +1041,22 @@ mod tests {
     fn shift_tab_outdents_every_touched_line() {
         let text = "    a\n\tb\n  c\nd";
         let c = Cursors::from_list(vec![Selection::new(2, 7), Selection::caret(13)], 0);
-        let (out, c) = outdent(text, &c, 4).unwrap();
+        let (out, c) = with(text, |b| outdent(b, &c, 4)).unwrap();
         assert_eq!(out, "a\nb\n  c\nd");
         assert_eq!(c.all()[0], Selection::new(0, 2));
         assert_eq!(c.all()[1], Selection::caret(8));
         let c = Cursors::single(Selection::caret(12));
-        let (out, c) = outdent("    a\n\tb\n  c\nd", &c, 4).unwrap();
+        let (out, c) = with("    a\n\tb\n  c\nd", |b| outdent(b, &c, 4)).unwrap();
         assert_eq!(out, "    a\n\tb\nc\nd");
         assert_eq!(c.primary(), Selection::caret(10));
-        assert!(outdent("a\nb", &Cursors::single(Selection::caret(0)), 4).is_none());
+        assert!(
+            with("a\nb", |b| outdent(
+                b,
+                &Cursors::single(Selection::caret(0)),
+                4
+            ))
+            .is_none()
+        );
     }
 
     #[test]

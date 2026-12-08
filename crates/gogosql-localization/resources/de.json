@@ -313,6 +313,12 @@
   "Agg_Sum": "Summe",
   "Agg_SumShort": "Σ {0}",
   "Agg_Title": "Aggregate der Auswahl",
+  "Agg_Computing": "Die ausgewählten Zellen werden berechnet…",
+  "Compare_KeyNotOnRight": "{0} hat rechts keine gleichnamige Spalte und kann daher keine Zeilen zuordnen.",
+  "Compare_KeysUnmatched": "Rechts fehlt eine Schlüsselspalte: Die Zeilen werden nach Position verglichen.",
+  "Compare_DuplicateLeftKeys": "{0, plural, one {# linke Zeile teilt ihren Schlüssel mit einer anderen} other {# linke Zeilen teilen ihren Schlüssel mit anderen}}",
+  "Grid_ReferenceNull": "Der Fremdschlüssel dieser Zeile ist NULL: Er verweist auf keinen Datensatz.",
+  "Grid_ValueHexCut": "Hexadezimal werden nur die ersten {0} Bytes angezeigt. Kopieren und In Datei speichern übernehmen den ganzen Wert.",
   "App_StartFailed": "GoGoSql konnte sein Fenster nicht öffnen: {0}",
   "App_Tagline": "Multi-Dialekt-SQL-IDE",
   "App_Title": "GoGoSql",
@@ -2669,5 +2675,12 @@
   "Ssh_JumpAuthAgent": "SSH-Agent und Schlüsseldateien",
   "Plugins_Running": "Läuft",
   "Plugins_StopRun": "{0} anhalten",
-  "Plugins_Stopped": "{0} wurde angehalten."
+  "Plugins_Stopped": "{0} wurde angehalten.",
+  "Settings_ImportToolLine": "{0} startet {1}",
+  "Tools_PackHeldTitle": "Das Paket fügt außerdem diese externen Werkzeuge hinzu oder ändert sie (Programme, die die App startet). Sie wurden nicht übernommen:",
+  "Ai_KeyReadFailed": "Der API-Schlüssel konnte nicht aus dem Systemschlüsselbund gelesen werden.",
+  "Plugins_SaveFailed": "Die Plugin-Auswahl konnte nicht gespeichert werden.",
+  "Plugins_StoreBusy": "Der Plugin-Speicher ist beschäftigt (Laden oder Installation); bitte gleich erneut versuchen.",
+  "Settings_ImportInvalid": "Die Datei ist keine gültige GoGoSql-Einstellungsdatei.",
+  "Tools_PackInvalid": "Die Datei ist kein gültiges Erweiterungspaket."
 }

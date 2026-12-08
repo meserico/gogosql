@@ -7,7 +7,7 @@
 //! this file keeps working on buffer offsets.
 
 use super::cursors::{Cursors, Selection};
-use super::edit::{self, Lines, Unit};
+use super::edit::{self, Buffer, Lines, Unit};
 use super::folding::{DisplayMap, Folding, PLACEHOLDER};
 use super::history::History;
 use crate::gestures;
@@ -771,15 +771,15 @@ impl CodeView {
             return;
         };
         let at = |pos: Pos2| map.to_buffer(galley.cursor_from_pos(pos - origin).index.0);
-        let lines = || Lines::of(text);
-        // Only the clicks and drags need the chars: collected on first use, not every hover.
-        let chars_cell = std::cell::OnceCell::new();
-        let chars = || -> &[char] { chars_cell.get_or_init(|| text.chars().collect::<Vec<_>>()) };
+        // The lines cached for this revision: a hover or a drag frame never scans the text.
+        let lines_arc = self.lines(text);
+        let buf = Buffer::new(text, &lines_arc);
+        let lines = || buf.lines();
         let tab = params.tab_width;
         // The visual column under the pointer on `line`: the column of the char there, plus
         // whole spaces past the end of the line.
         let column_of = |line: usize, pos: Pos2| {
-            let lines = Lines::new(chars());
+            let lines = buf.lines();
             let end = lines.end(line);
             let end_x = galley
                 .pos_from_cursor(CCursor::new(map.to_display(end)))
@@ -787,32 +787,25 @@ impl CodeView {
                 .x
                 + origin.x;
             if pos.x > end_x {
-                edit::visual_column(chars(), &lines, end, tab)
-                    + ((pos.x - end_x) / char_width).round() as usize
+                edit::visual_column(buf, end, tab) + ((pos.x - end_x) / char_width).round() as usize
             } else {
-                edit::visual_column(chars(), &lines, at(pos).clamp(lines.start(line), end), tab)
+                edit::visual_column(buf, at(pos).clamp(lines.start(line), end), tab)
             }
         };
         let make_box = |anchor: (usize, f32, usize), head_line: usize, head_pos: Pos2| {
-            let lines = Lines::new(chars());
+            let lines = buf.lines();
             if params.word_wrap {
                 // Wrapped rows: pick by x on each line's first row.
                 let hx = head_pos.x - origin.x;
-                edit::box_selection_with(&lines, anchor.0, head_line, |line| {
+                edit::box_selection_with(lines, anchor.0, head_line, |line| {
                     (
-                        offset_at_x(galley, map, &lines, line, anchor.1),
-                        offset_at_x(galley, map, &lines, line, hx),
+                        offset_at_x(galley, map, lines, line, anchor.1),
+                        offset_at_x(galley, map, lines, line, hx),
                     )
                 })
             } else {
                 let h_col = column_of(head_line, head_pos);
-                edit::box_selection(
-                    chars(),
-                    &lines,
-                    (anchor.0, anchor.2),
-                    (head_line, h_col),
-                    tab,
-                )
+                edit::box_selection(buf, (anchor.0, anchor.2), (head_line, h_col), tab)
             }
         };
         if pressed && response.hovered() {
@@ -841,7 +834,7 @@ impl CodeView {
             } else {
                 let selection = match count {
                     2 => {
-                        let (s, e) = edit::word_at(chars(), buffer);
+                        let (s, e) = edit::word_at(buf, buffer);
                         Selection::new(s, e)
                     }
                     3 => {
@@ -918,8 +911,7 @@ impl CodeView {
                 2 => self.fold_current(text),
                 3 => self.unfold_current(text),
                 4 | 5 => {
-                    let chars: Vec<char> = text.chars().collect();
-                    let lines = Lines::new(&chars);
+                    let lines = self.lines(text);
                     let (galley, map) = relayout(self, ui, text);
                     let visible = |line| !map.is_hidden(lines.start(line));
                     let up = action == 4;
@@ -936,8 +928,7 @@ impl CodeView {
                         })
                     } else {
                         edit::add_cursor_vertical(
-                            &chars,
-                            &lines,
+                            Buffer::new(text, &lines),
                             &self.cursors,
                             up,
                             params.tab_width,
@@ -946,8 +937,9 @@ impl CodeView {
                     };
                 }
                 _ => {
-                    let chars: Vec<char> = text.chars().collect();
-                    self.cursors = edit::add_next_occurrence(&chars, &self.cursors);
+                    let lines = self.lines(text);
+                    self.cursors =
+                        edit::add_next_occurrence(Buffer::new(text, &lines), &self.cursors);
                 }
             }
         }
@@ -981,12 +973,18 @@ impl CodeView {
                     moved = true;
                 }
                 Event::Copy => {
-                    if let Some(copied) = edit::selected_text(text, &self.cursors) {
+                    let lines = self.lines(text);
+                    if let Some(copied) =
+                        edit::selected_text(Buffer::new(text, &lines), &self.cursors)
+                    {
                         ui.ctx().copy_text(copied);
                     }
                 }
                 Event::Cut => {
-                    if let Some(copied) = edit::selected_text(text, &self.cursors) {
+                    let lines = self.lines(text);
+                    if let Some(copied) =
+                        edit::selected_text(Buffer::new(text, &lines), &self.cursors)
+                    {
                         ui.ctx().copy_text(copied);
                         let made = edit::type_text(text, &self.cursors, "");
                         self.edit(text, made, false, time);
@@ -1103,32 +1101,44 @@ impl CodeView {
                 true
             }
             Key::Enter if !command && !m.alt => {
-                let made = edit::newline(text, &self.cursors);
+                let lines = self.lines(text);
+                let made = edit::newline(Buffer::new(text, &lines), &self.cursors);
                 self.edit(text, made, false, time);
                 true
             }
             Key::Tab if m.is_none() => {
-                let made = edit::tab(text, &self.cursors, params.tab_width, params.insert_spaces);
+                let lines = self.lines(text);
+                let made = edit::tab(
+                    Buffer::new(text, &lines),
+                    &self.cursors,
+                    params.tab_width,
+                    params.insert_spaces,
+                );
                 self.edit(text, made, false, time);
                 true
             }
             Key::Tab if m.shift && !command && !m.alt => {
-                if let Some(made) = edit::outdent(text, &self.cursors, params.tab_width) {
+                let lines = self.lines(text);
+                if let Some(made) =
+                    edit::outdent(Buffer::new(text, &lines), &self.cursors, params.tab_width)
+                {
                     self.edit(text, made, false, time);
                 }
                 true
             }
             Key::Backspace | Key::Delete if !m.shift || key == Key::Backspace => {
                 let unit = if word { Unit::Word } else { Unit::Char };
-                if let Some(made) = edit::delete(text, &self.cursors, key == Key::Delete, unit) {
+                let lines = self.lines(text);
+                let buf = Buffer::new(text, &lines);
+                if let Some(made) = edit::delete(buf, &self.cursors, key == Key::Delete, unit) {
                     self.edit(text, made, false, time);
                 }
                 true
             }
             Key::ArrowLeft | Key::ArrowRight => {
-                let chars: Vec<char> = text.chars().collect();
+                let lines = self.lines(text);
                 self.cursors = edit::move_horizontal(
-                    &chars,
+                    Buffer::new(text, &lines),
                     &self.cursors,
                     key == Key::ArrowRight,
                     word,
@@ -1138,14 +1148,14 @@ impl CodeView {
                 true
             }
             Key::Home | Key::End => {
-                let chars: Vec<char> = text.chars().collect();
-                let lines = Lines::new(&chars);
-                let len = chars.len();
+                let lines = self.lines(text);
+                let buf = Buffer::new(text, &lines);
+                let len = buf.len();
                 self.cursors =
                     edit::move_heads(&self.cursors, m.shift, |head| match (key, command) {
                         (Key::Home, true) => 0,
                         (_, true) => len,
-                        (Key::Home, false) => edit::home(&chars, &lines, head),
+                        (Key::Home, false) => edit::home(buf, head),
                         _ => lines.end(lines.line_of(head)),
                     });
                 self.preferred_x = None;

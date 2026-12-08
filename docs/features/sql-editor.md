@@ -108,7 +108,10 @@ A comment tells the editor to show a result as text instead of a grid.
   after SELECT or before the statement; the result opens as text in that format.
 - **Notes:** the text is written in the background; the tab shows at most the first 1,048,576
   characters ("Showing the first … characters; Copy takes the whole text") and Copy takes all of
-  it. A `/*json*/` that cannot be written says "The text could not be written: …". Hints are read
+  it. A `/*json*/` that cannot be written says "The text could not be written: …". Internal
+  columns the engine adds for editing (Oracle's ROWID) are left out, as in the grid, and
+  `/*insert*/` names the table as the grid's "Copy as" does: qualified and quoted by the
+  engine's dialect. Hints are read
   from comments only and never change what the engine runs. A
   `-- chart:` comment draws a chart instead (see Charts and reports).
 
@@ -248,6 +251,12 @@ Change the current database or schema of the editor's connection without leaving
 - In the completion list, Up and Down wrap around the entries shown.
 - Undo keeps up to 500 steps and at most 64 MiB of changed text; past either, the oldest steps
   are dropped.
+- Edit > Paste reads the clipboard in the background, so a slow clipboard owner never freezes
+  the window; the text is pasted at every caret when it arrives.
+- Typing, deleting, caret moves, Copy and Cut read only the lines they touch: a large script is
+  never copied whole per key press or per frame of a box drag.
+- The colours follow the connection: when it changes (or the editor connects), keywords and
+  comments are coloured again with the new engine's rules at once, without waiting for an edit.
 
 ## Formatter options
 
@@ -344,6 +353,10 @@ Per-run measures to compare one version of a query with the previous one.
   - Failures carry a code and a translated message: no API key (`GGS-AI-0001`), assistant not
     reachable (`GGS-AI-0002`), answer unreadable (`GGS-AI-0003`), an error status from the
     service (`GGS-AI-0004`), an answer that is not JSON (`GGS-AI-0005`).
+  - In Preferences > Assistant the **API key** field is filled from the system keychain in the
+    background (a spinner shows meanwhile); a keychain that cannot be read shows "The API key
+    could not be read from the system keychain." (`GGS-AI-0006`) with the keychain's message and
+    a **Retry** button, never an empty key.
   - **Open in a new editor** opens the SQL of the answer; a single read-only statement runs by
     itself when **Run generated reads automatically** is on and a connection is active: the text
     is split with that connection's dialect and must pass the same check a read-only connection

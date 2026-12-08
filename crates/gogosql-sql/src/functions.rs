@@ -63,7 +63,32 @@ pub(crate) fn special(engine: McpEngine, parts: &[String]) -> Option<Effect> {
         "PG_TERMINATE_BACKEND" | "PG_CANCEL_BACKEND" => {
             Needs(&[P::Sessions, P::PgTerminateBackend])
         }
-        "NEXTVAL" | "SETVAL" | "TXID_CURRENT" | "PG_CURRENT_XACT_ID" => Needs(&[P::Update]),
+        // Sequences and transaction ids write; NOTIFY's function form queues a message (the
+        // NOTIFY statement needs UPDATE too); a logical message is written to the WAL.
+        "NEXTVAL"
+        | "SETVAL"
+        | "TXID_CURRENT"
+        | "PG_CURRENT_XACT_ID"
+        | "PG_NOTIFY"
+        | "PG_LOGICAL_EMIT_MESSAGE" => Needs(&[P::Update]),
+        // Statistics resets and index upkeep change server state even in a read-only
+        // transaction.
+        "PG_STAT_RESET"
+        | "PG_STAT_RESET_SHARED"
+        | "PG_STAT_RESET_SINGLE_TABLE_COUNTERS"
+        | "PG_STAT_RESET_SINGLE_FUNCTION_COUNTERS"
+        | "PG_STAT_RESET_SLRU"
+        | "PG_STAT_RESET_REPLICATION_SLOT"
+        | "PG_STAT_RESET_SUBSCRIPTION_STATS"
+        | "PG_STAT_STATEMENTS_RESET"
+        | "BRIN_SUMMARIZE_NEW_VALUES"
+        | "BRIN_SUMMARIZE_RANGE"
+        | "BRIN_DESUMMARIZE_RANGE"
+        | "GIN_CLEAN_PENDING_LIST" => Needs(&[P::Maintenance]),
+        "PG_IMPORT_SYSTEM_COLLATIONS" => Needs(&[P::Create]),
+        "PG_BACKUP_START" | "PG_BACKUP_STOP" | "PG_START_BACKUP" | "PG_STOP_BACKUP" => {
+            Needs(&[P::BackupRestore])
+        }
         "DBLINK"
         | "DBLINK_EXEC"
         | "DBLINK_SEND_QUERY"
@@ -100,7 +125,14 @@ pub(crate) fn special(engine: McpEngine, parts: &[String]) -> Option<Effect> {
         | "PG_REPLICATION_SLOT_ADVANCE"
         | "PG_REPLICATION_ORIGIN_CREATE"
         | "PG_REPLICATION_ORIGIN_DROP"
-        | "PG_REPLICATION_ORIGIN_ADVANCE" => Needs(&[P::ServerConfig]),
+        | "PG_REPLICATION_ORIGIN_ADVANCE"
+        | "PG_REPLICATION_ORIGIN_SESSION_SETUP"
+        | "PG_COPY_LOGICAL_REPLICATION_SLOT"
+        | "PG_COPY_PHYSICAL_REPLICATION_SLOT"
+        | "PG_WAL_REPLAY_PAUSE"
+        | "PG_WAL_REPLAY_RESUME"
+        | "PG_LOG_BACKEND_MEMORY_CONTEXTS"
+        | "PG_LOG_STANDBY_SNAPSHOT" => Needs(&[P::ServerConfig]),
         "PG_READ_FILE"
         | "PG_READ_BINARY_FILE"
         | "PG_LS_DIR"
@@ -204,5 +236,23 @@ mod tests {
         // A DuckDB file reader is an ordinary name elsewhere.
         assert_eq!(special(pg, &parts("READ_TEXT")), None);
         assert_eq!(special(pg, &parts("UPPER")), None);
+        // Session- and server-level functions found by audit cycle 13.
+        for (name, power) in [
+            ("PG_STAT_RESET", P::Maintenance),
+            ("PG_STAT_RESET_SHARED", P::Maintenance),
+            ("PG_STAT_RESET_SINGLE_TABLE_COUNTERS", P::Maintenance),
+            ("BRIN_SUMMARIZE_NEW_VALUES", P::Maintenance),
+            ("GIN_CLEAN_PENDING_LIST", P::Maintenance),
+            ("PG_IMPORT_SYSTEM_COLLATIONS", P::Create),
+            ("PG_LOGICAL_EMIT_MESSAGE", P::Update),
+            ("PG_NOTIFY", P::Update),
+        ] {
+            let effect = special(pg, &parts(name)).expect(name);
+            assert!(effect.writes(), "{name}");
+            assert!(
+                matches!(effect, Effect::Needs(p) if p.contains(&power)),
+                "{name}"
+            );
+        }
     }
 }

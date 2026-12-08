@@ -3105,6 +3105,7 @@ dependencies = [
  "arboard",
  "chrono",
  "crossbeam-channel",
+ "directories",
  "eframe",
  "egui",
  "egui-phosphor",

@@ -120,3 +120,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Interface: documents (cycle 12)](2026-12-08-c12-ui-documents.md) | 1 | 2 | 4 | Fixed |
 | [Interface: overlays, administration and workbench (cycle 12)](2026-12-08-c12-ui-overlays-admin-workbench.md) | 0 | 6 | 14 | Fixed |
 | [Support scripts, packaging and CI (cycle 12)](2026-12-08-c12-scripts-packaging-ci.md) | 0 | 3 | 6 | Fixed |
+
+## Cycle 13 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [SQL: MCP guard and read-only classifier, second pass (cycle 13)](2026-12-08-c13-sql-guard.md) | 5 | 4 | 5 | Fixed |
+| [Interface: results and code editor (cycle 13)](2026-12-08-c13-ui-results-editor.md) | 0 | 6 | 7 | Fixed |
+| [Interface: workspace and MCP server, second pass (cycle 13)](2026-12-08-c13-ui-workspace-mcp.md) | 1 | 5 | 6 | Fixed |

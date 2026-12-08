@@ -2,16 +2,93 @@
 //! distinct, NULLs, and for numbers sum, average, minimum, maximum and median.
 
 use super::copy::display;
-use super::grid::compare_values;
-use gogosql_abstractions::Value;
-use std::collections::HashSet;
+use super::grid::{SortKey, compare_values, sort_key};
+use gogosql_abstractions::{RowStore, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 
-/// One value as the distinct count tells values apart.
+/// One value as the distinct count tells values apart, borrowed: numbers, dates and times by
+/// their sort key, never formatted into a string per cell.
 #[derive(Hash, PartialEq, Eq)]
 enum Distinct<'a> {
     Bytes(&'a [u8]),
     Text(&'a str),
-    Other(String),
+    Other(SortKey<'a>),
+}
+
+/// Selections up to this many cells are summed in the frame; larger ones on a background
+/// thread, so extending a selection over millions of cells never stalls the window.
+pub const INLINE_CELLS: usize = 50_000;
+
+/// The cells of a selection as a background job reads them: the rows shared, the edits of the
+/// selected rows copied (only those), the view rows and columns in selection order.
+pub struct CellSource {
+    pub rows: Arc<RowStore>,
+    pub changes: HashMap<usize, BTreeMap<usize, Value>>,
+    pub view_rows: Vec<usize>,
+    pub columns: Vec<usize>,
+}
+
+impl CellSource {
+    fn value(&self, row: usize, col: usize) -> &Value {
+        static NULL: Value = Value::Null;
+        if let Some(v) = self.changes.get(&row).and_then(|c| c.get(&col)) {
+            return v;
+        }
+        if super::grid::is_new_row(row) {
+            return &NULL;
+        }
+        self.rows
+            .rows
+            .get(row)
+            .and_then(|r| r.get(col))
+            .unwrap_or(&NULL)
+    }
+
+    fn values<'a>(&'a self, cancel: &'a AtomicBool) -> impl Iterator<Item = &'a Value> + 'a {
+        self.view_rows
+            .iter()
+            .take_while(move |_| !cancel.load(Ordering::Relaxed))
+            .flat_map(move |&r| self.columns.iter().map(move |&c| self.value(r, c)))
+    }
+}
+
+/// **Proxy** (GoF): aggregates being computed on a background thread. Dropping it (the selection
+/// changed) cancels the work.
+pub struct RunningAggregates {
+    rx: Receiver<Aggregates>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl RunningAggregates {
+    /// Starts summing `source`; `ctx` repaints when the result lands.
+    pub fn spawn(source: CellSource, ctx: &egui::Context) -> Self {
+        let (tx, rx) = channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let a = compute(source.values(&flag));
+            if !flag.load(Ordering::Relaxed) {
+                let _ = tx.send(a);
+                ctx.request_repaint();
+            }
+        });
+        Self { rx, cancel }
+    }
+
+    /// The aggregates once computed.
+    pub fn poll(&self) -> Option<Aggregates> {
+        self.rx.try_recv().ok()
+    }
+}
+
+impl Drop for RunningAggregates {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -38,17 +115,15 @@ pub fn number(v: &Value) -> Option<f64> {
     }
 }
 
-/// The aggregates of `values`.
-pub fn compute(values: &[&Value]) -> Aggregates {
-    let mut a = Aggregates {
-        count: values.len(),
-        ..Default::default()
-    };
+/// The aggregates of `values`, read once as they stream by.
+pub fn compute<'a>(values: impl IntoIterator<Item = &'a Value>) -> Aggregates {
+    let mut a = Aggregates::default();
     let mut distinct = HashSet::new();
     let mut numbers: Vec<f64> = Vec::new();
     let mut min: Option<&Value> = None;
     let mut max: Option<&Value> = None;
     for v in values {
+        a.count += 1;
         if v.is_null() {
             a.nulls += 1;
             continue;
@@ -57,7 +132,7 @@ pub fn compute(values: &[&Value]) -> Aggregates {
             // Borrowed and whole: blobs compared byte by byte, text never copied.
             Value::Bytes(b) => Distinct::Bytes(b),
             Value::Text(t) => Distinct::Text(t),
-            other => Distinct::Other(display(other)),
+            other => Distinct::Other(sort_key(other)),
         });
         if let Some(n) = number(v).filter(|_| !matches!(v, Value::Bool(_))) {
             numbers.push(n);
@@ -121,7 +196,7 @@ mod tests {
             Value::Int(5),
         ];
         let refs: Vec<&Value> = vals.iter().collect();
-        let a = compute(&refs);
+        let a = compute(refs.iter().copied());
         assert_eq!(a.count, 5);
         assert_eq!(a.nulls, 1);
         assert_eq!(a.distinct, 3);
@@ -132,27 +207,55 @@ mod tests {
     }
 
     #[test]
+    fn a_background_job_sums_the_selected_cells() {
+        let rows = Arc::new(RowStore {
+            rows: (0..10)
+                .map(|i| vec![Value::Int(i), Value::Int(1)])
+                .collect(),
+            is_truncated: false,
+            cursor: None,
+        });
+        let mut changes = HashMap::new();
+        changes.insert(0usize, BTreeMap::from([(0usize, Value::Int(100))]));
+        let source = CellSource {
+            rows,
+            changes,
+            view_rows: (0..10).collect(),
+            columns: vec![0],
+        };
+        let job = RunningAggregates::spawn(source, &egui::Context::default());
+        let a = loop {
+            if let Some(a) = job.poll() {
+                break a;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(a.count, 10);
+        assert_eq!(a.sum, Some(145.0));
+    }
+
+    #[test]
     fn distinct_blobs_count_apart_past_their_prefix() {
         let a = vec![1u8; 100];
         let mut b = a.clone();
         b[99] = 2;
         let vals = [Value::Bytes(a.clone()), Value::Bytes(b), Value::Bytes(a)];
         let refs: Vec<&Value> = vals.iter().collect();
-        assert_eq!(compute(&refs).distinct, 2);
+        assert_eq!(compute(refs.iter().copied()).distinct, 2);
     }
 
     #[test]
     fn median_is_total_with_nan_and_even_counts() {
         let vals = [Value::Int(4), Value::Int(1), Value::Int(3), Value::Int(2)];
         let refs: Vec<&Value> = vals.iter().collect();
-        assert_eq!(compute(&refs).median, Some(2.5));
+        assert_eq!(compute(refs.iter().copied()).median, Some(2.5));
         let vals = [
             Value::Float(f64::NAN),
             Value::Int(1),
             Value::Text("9".into()),
         ];
         let refs: Vec<&Value> = vals.iter().collect();
-        let a = compute(&refs);
+        let a = compute(refs.iter().copied());
         assert_eq!(a.numbers, 2);
         assert!(a.median.is_some_and(f64::is_nan));
     }

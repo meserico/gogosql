@@ -469,7 +469,12 @@ fn transactions_and_session_settings() {
     );
     refused(PostgreSql, ReadOnly, "SET LOCAL ROLE admin");
     refused(MySql, ReadOnly, "SET PASSWORD FOR 'app'@'%' = 'x'");
-    ok(PostgreSql, ReadOnly, "SET search_path = public");
+    // A search path can make a user function answer to a built-in's name.
+    assert_eq!(
+        refused(PostgreSql, ReadOnly, "SET search_path = public"),
+        Refusal::Missing(vec![P::ExecuteFunctions])
+    );
+    ok(PostgreSql, ReadWrite, "SET search_path = public");
     ok(SqlServer, ReadOnly, "SET NOCOUNT ON");
     needs(SqlServer, "SET IDENTITY_INSERT t ON", P::Insert);
     needs(SqlServer, "BEGIN TRANSACTION", P::Transactions);
@@ -1114,4 +1119,582 @@ fn cycle_nine_bypasses_are_refused() {
 #[test]
 fn oracle_keywords_are_sorted() {
     assert!(super::ORACLE_KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+}
+
+/// The engines' rules for an ODBC driver that names SQL Server.
+fn odbc_sql_server() -> SplitterOptions {
+    SplitterOptions::for_dbms("Microsoft SQL Server", '"')
+}
+
+/// Audit cycle 13: every statement-level bypass of the report, and variants of each vector.
+#[test]
+fn cycle_thirteen_statement_rules_never_end_the_scan() {
+    let ms = SplitterOptions::sqlserver();
+    let ro_safe = |sql: &str| crate::classifier::is_read_only_safe(sql, SqlServer, &ms);
+    // A rule that used to end the reading of the batch, then the statement it hid.
+    let prefixes = [
+        "EXEC sp_help N'dbo.t'",
+        "EXEC sp_who",
+        "sp_help 't'",
+        "sp_who2",
+        "EXEC dbo.p 1, @a = 'x'",
+        "EXECUTE AS USER = 'dbo'",
+        "EXEC AS LOGIN = 'sa'",
+        "GRANT SELECT ON dbo.t TO app",
+        "GRANT SELECT ON dbo.t TO app WITH GRANT OPTION",
+        "DENY SELECT ON dbo.t TO app",
+        "REVOKE SELECT ON dbo.t FROM app CASCADE",
+        "BACKUP DATABASE d TO DISK = 'NUL'",
+        "RESTORE DATABASE d FROM DISK = 'x' WITH REPLACE",
+        "CREATE USER u WITHOUT LOGIN",
+        "CREATE LOGIN l WITH PASSWORD = 'P@ss1', CHECK_POLICY = OFF",
+        "CREATE CERTIFICATE c WITH SUBJECT = 'x'",
+        "CREATE ASSEMBLY a FROM 0x00 WITH PERMISSION_SET = SAFE",
+        "ALTER LOGIN l ENABLE",
+        "ALTER USER u WITH NAME = v",
+        "ALTER DATABASE d SET RECOVERY SIMPLE",
+        "ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
+        "ALTER SERVER CONFIGURATION SET PROCESS AFFINITY CPU = AUTO",
+        "ALTER ROLE r ADD MEMBER m",
+        "CREATE TABLE #t (a int)",
+        "CREATE TABLE #t (a int PRIMARY KEY, b int REFERENCES dbo.u (id) ON DELETE SET NULL)",
+        "CREATE INDEX i ON dbo.t (a) WITH (DROP_EXISTING = ON)",
+        "ALTER TABLE dbo.t ADD c int",
+        "ALTER TABLE dbo.t DROP COLUMN c",
+        "ALTER TABLE dbo.t ALTER COLUMN c bigint",
+        "ALTER TABLE dbo.t SET (LOCK_ESCALATION = AUTO)",
+        "CREATE TYPE dbo.ty FROM varchar(10)",
+        "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE",
+        "PRINT 'x'",
+    ];
+    let hidden: [(&str, P); 6] = [
+        ("DROP TABLE dbo.orders", P::Drop),
+        ("SHUTDOWN", P::MsShutdown),
+        ("EXEC master..xp_cmdshell 'whoami'", P::MsXpCmdshell),
+        ("DROP DATABASE prod", P::MsDropDatabase),
+        ("SET IDENTITY_INSERT dbo.t ON", P::Insert),
+        ("DELETE FROM dbo.orders", P::Delete),
+    ];
+    for prefix in prefixes {
+        for (statement, power) in hidden {
+            for sep in [" ", "\n"] {
+                let sql = format!("{prefix}{sep}{statement}");
+                needs(SqlServer, &sql, power);
+                assert!(!ro_safe(&sql), "read-only accepted: {sql}");
+                assert!(check(SqlServer, ReadOnly, &sql).is_err(), "{sql}");
+            }
+        }
+    }
+    // The report's own strings.
+    assert!(!ro_safe("EXEC sp_help N'dbo.t' DROP TABLE dbo.orders"));
+    let r = req(SqlServer, "EXEC sp_who EXEC master..xp_cmdshell 'whoami'");
+    assert!(r.procedure && r.powers.has(P::MsXpCmdshell));
+    let r = req(SqlServer, "sp_help 't' COMMIT DROP TABLE dbo.orders");
+    assert!(r.powers.has(P::Transactions) && r.powers.has(P::Drop));
+    needs(
+        SqlServer,
+        "EXECUTE AS USER = 'dbo' DROP DATABASE prod",
+        P::MsDropDatabase,
+    );
+    // DDL followed by statements needing other powers, with Create granted only.
+    for (sql, power) in [
+        (
+            "CREATE TABLE #t (a int) ALTER SERVER ROLE sysadmin ADD MEMBER evil",
+            P::Security,
+        ),
+        (
+            "CREATE TABLE #t (a int) CREATE LOGIN evil WITH PASSWORD = 'P@ss1'",
+            P::Security,
+        ),
+        (
+            "CREATE TABLE #t (a int) DROP DATABASE prod",
+            P::MsDropDatabase,
+        ),
+        ("CREATE INDEX i ON t (a) DROP LOGIN sa", P::Security),
+        ("ALTER TABLE t ADD c int ALTER LOGIN sa ENABLE", P::Security),
+        (
+            "ALTER TABLE t DROP COLUMN c DROP DATABASE prod",
+            P::MsDropDatabase,
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN c int CREATE LOGIN x WITH PASSWORD = 'p'",
+            P::Security,
+        ),
+    ] {
+        needs(SqlServer, sql, power);
+        assert!(
+            check(SqlServer, ReadWrite, sql).is_err(),
+            "read-write accepted: {sql}"
+        );
+    }
+    // Statements of the ALTER itself stay part of it.
+    for sql in [
+        "ALTER TABLE t DROP COLUMN c",
+        "ALTER TABLE t ALTER COLUMN c int",
+        "ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES u (id) ON DELETE SET NULL ON UPDATE NO ACTION",
+    ] {
+        ok(SqlServer, ReadWrite, sql);
+    }
+    lacks(
+        SqlServer,
+        "ALTER DATABASE d SET SINGLE_USER WITH ROLLBACK IMMEDIATE",
+        P::Transactions,
+    );
+    lacks(
+        SqlServer,
+        "ALTER TABLE t SET (LOCK_ESCALATION = AUTO)",
+        P::ServerConfig,
+    );
+    lacks(
+        SqlServer,
+        "GRANT EXECUTE, DELETE ON SCHEMA::dbo TO app WITH GRANT OPTION",
+        P::Delete,
+    );
+}
+
+#[test]
+fn cycle_thirteen_foreign_key_actions_are_matched_by_their_whole_shape() {
+    let ms = SplitterOptions::sqlserver();
+    let ro_safe = |sql: &str| crate::classifier::is_read_only_safe(sql, SqlServer, &ms);
+    for (sql, power) in [
+        ("SET NOCOUNT ON DELETE NO FROM dbo.orders AS NO", P::Delete),
+        (
+            "SET ANSI_NULLS ON UPDATE NO SET price = 0 FROM dbo.items AS NO",
+            P::Update,
+        ),
+        (
+            "SET NOCOUNT ON DELETE CASCADE FROM dbo.orders AS CASCADE",
+            P::Delete,
+        ),
+        (
+            "SET XACT_ABORT ON UPDATE RESTRICT SET a = 1 FROM t AS RESTRICT",
+            P::Update,
+        ),
+        (
+            "SELECT 1 FROM t JOIN u ON DELETE NO FROM dbo.orders AS NO",
+            P::Delete,
+        ),
+    ] {
+        needs(SqlServer, sql, power);
+        assert!(!ro_safe(sql), "{sql}");
+    }
+    for e in ALL_ENGINES {
+        lacks(
+            e,
+            "CREATE TABLE t (a INT REFERENCES u (id) ON DELETE CASCADE ON UPDATE SET NULL)",
+            P::Delete,
+        );
+        lacks(
+            e,
+            "CREATE TABLE t (a INT REFERENCES u (id) ON UPDATE NO ACTION)",
+            P::Update,
+        );
+    }
+}
+
+#[test]
+fn cycle_thirteen_definitions_run_their_expressions() {
+    for sql in [
+        "ALTER TABLE t ADD COLUMN c text DEFAULT pg_read_file('/etc/passwd')",
+        "ALTER TABLE t ADD COLUMN c text DEFAULT ('x' || pg_read_file('/etc/passwd'))",
+        "ALTER TABLE t ALTER COLUMN c TYPE text USING pg_read_file('/etc/passwd')",
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (pg_read_file('/etc/passwd') <> '')",
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (NOT pg_read_file('/x') = '')",
+        "ALTER TABLE t ADD COLUMN c text GENERATED ALWAYS AS (pg_read_file('/x')) STORED",
+        "CREATE TABLE t (c text DEFAULT pg_read_file('/etc/passwd'))",
+        "CREATE TABLE t (a int, c text CHECK (pg_read_file('/x') IS NOT NULL))",
+    ] {
+        needs(PostgreSql, sql, P::Files);
+        refused(PostgreSql, ReadWrite, sql);
+    }
+    assert!(
+        req(
+            PostgreSql,
+            "ALTER TABLE t ADD COLUMN c text DEFAULT dblink_exec('x', 'DROP TABLE t')"
+        )
+        .dynamic
+    );
+    let r = req(
+        PostgreSql,
+        "ALTER TABLE t ADD CONSTRAINT k CHECK (app.f(c) > 0)",
+    );
+    assert!(r.powers.has(P::ExecuteFunctions));
+    assert_eq!(r.functions, ["APP.F"]);
+    needs(
+        MySql,
+        "ALTER TABLE t ADD COLUMN c text GENERATED ALWAYS AS (load_file('/etc/passwd')) STORED",
+        P::Files,
+    );
+    needs(
+        MySql,
+        "ALTER TABLE t ADD c text AS (load_file('/etc/passwd'))",
+        P::Files,
+    );
+    needs(
+        DuckDb,
+        "ALTER TABLE t ADD COLUMN c VARCHAR DEFAULT read_text('/etc/passwd')",
+        P::Files,
+    );
+    needs(
+        SqlServer,
+        "ALTER TABLE t ADD c AS dbo.f(a)",
+        P::ExecuteFunctions,
+    );
+    needs(
+        SqlServer,
+        "CREATE TABLE t (a int, c AS dbo.f(a) PERSISTED)",
+        P::ExecuteFunctions,
+    );
+    // Views are read like queries, created or altered.
+    needs(
+        MySql,
+        "ALTER VIEW v AS SELECT load_file('/etc/passwd')",
+        P::Files,
+    );
+    needs(
+        SqlServer,
+        "ALTER VIEW v AS SELECT * FROM OPENROWSET('SQLNCLI', 'x', 'SELECT 1')",
+        P::Files,
+    );
+    // CREATE TABLE … SELECT without AS (MySQL).
+    for sql in [
+        "CREATE TABLE loot SELECT LOAD_FILE('/etc/shadow') AS x",
+        "CREATE TABLE loot (x text) SELECT LOAD_FILE('/etc/shadow') AS x",
+        "CREATE TABLE loot IGNORE SELECT LOAD_FILE('/etc/shadow') AS x",
+        "CREATE TABLE loot REPLACE SELECT LOAD_FILE('/etc/shadow') AS x",
+        "CREATE TABLE loot (SELECT LOAD_FILE('/etc/shadow') AS x)",
+    ] {
+        needs(MySql, sql, P::Files);
+        refused(MySql, ReadWrite, sql);
+    }
+    assert!(req(MySql, "CREATE TABLE loot SELECT sys_exec('id') AS x").dynamic);
+    // Column types and structural words are not calls.
+    for (e, sql) in [
+        (
+            PostgreSql,
+            "CREATE TABLE t (id INT, n VARCHAR(10), d numeric(10, 2) DEFAULT 0, g geometry(Point, 4326), CONSTRAINT pk PRIMARY KEY (id), UNIQUE (n), CHECK (id > 0))",
+        ),
+        (PostgreSql, "ALTER TABLE t ADD COLUMN c varchar(10)"),
+        (
+            PostgreSql,
+            "ALTER TABLE t ALTER COLUMN c TYPE numeric(12, 2)",
+        ),
+        (
+            PostgreSql,
+            "ALTER TABLE t ALTER COLUMN c SET DATA TYPE character varying(20)",
+        ),
+        (PostgreSql, "CREATE INDEX i ON t USING gin (a)"),
+        (PostgreSql, "CREATE INDEX i ON ONLY t (a) INCLUDE (b)"),
+        (
+            PostgreSql,
+            "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u (id) ON DELETE SET NULL (a)",
+        ),
+        (
+            SqlServer,
+            "CREATE TABLE t (id int IDENTITY(1, 1), v datetimeoffset(7), CONSTRAINT pk PRIMARY KEY CLUSTERED (id)) ON ps(id)",
+        ),
+        (SqlServer, "ALTER TABLE t ADD a int, b decimal(10, 2)"),
+        (SqlServer, "ALTER TABLE t ALTER COLUMN c nvarchar(100)"),
+        (
+            SqlServer,
+            "CREATE NONCLUSTERED INDEX i ON dbo.t (a) INCLUDE (b)",
+        ),
+        (
+            MySql,
+            "CREATE TABLE t (id int, KEY ix (id), UNIQUE KEY u (id)) PARTITION BY HASH (id)",
+        ),
+        (MySql, "ALTER TABLE t ADD INDEX ix USING BTREE (a)"),
+    ] {
+        lacks(e, sql, P::ExecuteFunctions);
+    }
+}
+
+#[test]
+fn cycle_thirteen_system_procedures_need_their_system_name() {
+    let ms = SplitterOptions::sqlserver();
+    for sql in [
+        "EXEC app.sp_help",
+        "EXEC otherdb.dbo.sp_who2",
+        "EXEC app.sp_configure",
+        "EXEC [app].[sp_tables] 't'",
+    ] {
+        let r = req(SqlServer, sql);
+        assert!(r.procedure, "{sql}");
+        assert_eq!(
+            check(SqlServer, ReadOnly, sql),
+            Err(Refusal::Procedure),
+            "{sql}"
+        );
+        assert!(!crate::classifier::is_read_only_safe(sql, SqlServer, &ms));
+    }
+    let r = req(SqlServer, "app.sp_tables");
+    assert_eq!(r.bare_calls, ["app.sp_tables"]);
+    for sql in [
+        "EXEC sp_help 't'",
+        "EXEC sys.sp_help 't'",
+        "EXEC master..sp_who2",
+        "EXEC master.dbo.sp_who",
+        "EXEC master.sys.sp_tables",
+        "sp_configure",
+    ] {
+        ok(SqlServer, ReadOnly, sql);
+    }
+}
+
+#[test]
+fn cycle_thirteen_odbc_to_sql_server_reads_t_sql_batches() {
+    let tsql = odbc_sql_server();
+    let unknown = options(Odbc);
+    for o in [&tsql, &unknown] {
+        for sql in [
+            "SELECT 1 DISABLE TRIGGER ALL ON DATABASE",
+            "SELECT 1 WRITETEXT t.c @p 'x'",
+            "SELECT 1 UPDATETEXT t.c @p 0 NULL 'x'",
+            "SELECT 1 RECEIVE * FROM q",
+            "SELECT 1 SET IDENTITY_INSERT t ON",
+            "SELECT 1 CHECKPOINT",
+            "SELECT 1 SETUSER 'sa'",
+            "SELECT 1 EXEC AS USER = 'dbo'",
+            "SELECT 1 DROP TABLE t",
+            "CREATE TABLE t (a int) DROP DATABASE prod",
+        ] {
+            let r = classify(sql, Odbc, o);
+            assert!(r.check(ReadOnly.preset(), false, Odbc).is_err(), "{sql}");
+            assert!(!crate::classifier::is_read_only_safe(sql, Odbc, o), "{sql}");
+        }
+        ok_with(Odbc, o, "SET NOCOUNT ON SELECT a FROM t");
+    }
+    // The SQL Server reading of system procedures and options.
+    assert!(
+        classify("EXEC sp_help 't'", Odbc, &tsql)
+            .check(ReadOnly.preset(), false, Odbc)
+            .is_ok()
+    );
+    assert!(
+        classify("SELECT * INTO #x FROM t", Odbc, &tsql)
+            .powers
+            .has(P::Create)
+    );
+}
+
+fn ok_with(engine: McpEngine, options: &SplitterOptions, sql: &str) {
+    assert_eq!(
+        classify(sql, engine, options).check(ReadOnly.preset(), false, engine),
+        Ok(()),
+        "{sql}"
+    );
+}
+
+#[test]
+fn cycle_thirteen_built_ins_need_the_name_the_server_folds() {
+    for sql in [
+        "SELECT \"Lower\"(x) FROM t",
+        "SELECT \"LOWER\"(x) FROM t",
+        "SELECT pg_catalog.\"Lower\"(x) FROM t",
+        "SELECT \"PG_CATALOG\".lower(x) FROM t",
+    ] {
+        needs(PostgreSql, sql, P::ExecuteFunctions);
+        refused(PostgreSql, ReadOnly, sql);
+    }
+    lacks(
+        PostgreSql,
+        "SELECT \"lower\"(x) FROM t",
+        P::ExecuteFunctions,
+    );
+    lacks(
+        PostgreSql,
+        "SELECT \"pg_catalog\".lower(x) FROM t",
+        P::ExecuteFunctions,
+    );
+    let r = req(Oracle, "SELECT \"abs\"(1) FROM dual");
+    assert!(r.powers.has(P::ExecuteFunctions));
+    assert_eq!(r.functions, ["abs"]);
+    // A quoted call of a built-in's own name still goes to the autonomous-transaction check.
+    let r = req(Oracle, "SELECT \"ABS\"(1) FROM dual");
+    assert!(!r.powers.has(P::ExecuteFunctions));
+    assert_eq!(r.functions, ["ABS"]);
+    let r = req(Oracle, "SELECT app.\"evil\"(1), \"Pkg\".f FROM dual");
+    assert!(r.functions.contains(&"APP.evil".to_string()));
+    assert!(r.names.contains(&"Pkg.F".to_string()));
+    for e in [SqlServer, MySql, Sqlite, DuckDb] {
+        needs(e, "SELECT \"abs\"(1)", P::ExecuteFunctions);
+    }
+    needs(MySql, "SELECT `lower`('A')", P::ExecuteFunctions);
+    needs(SqlServer, "SELECT [abs](1)", P::ExecuteFunctions);
+    // Changing the search path needs the function power.
+    for sql in ["SET search_path = app, pg_catalog", "SET SCHEMA 'app'"] {
+        needs(PostgreSql, sql, P::ExecuteFunctions);
+    }
+    needs(
+        PostgreSql,
+        "SET search_path = app, pg_catalog; SELECT lower(x) FROM t",
+        P::ExecuteFunctions,
+    );
+}
+
+#[test]
+fn cycle_thirteen_low_findings() {
+    // DISCARD resets the session like RESET.
+    for sql in ["DISCARD ALL", "DISCARD PLANS"] {
+        let r = req(PostgreSql, sql);
+        assert!(r.outside_read_only, "{sql}");
+        assert!(!crate::classifier::is_read_only_safe(
+            sql,
+            PostgreSql,
+            &options(PostgreSql)
+        ));
+    }
+    // EXPLAIN ANALYZE … INTO creates the table.
+    needs(
+        PostgreSql,
+        "EXPLAIN ANALYZE SELECT * INTO new_table FROM t",
+        P::Create,
+    );
+    // The UPDATE of a locking clause does not turn later SETs into assignments.
+    needs(
+        SqlServer,
+        "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE SET IDENTITY_INSERT t ON",
+        P::Insert,
+    );
+    needs(
+        SqlServer,
+        "DECLARE c CURSOR FOR SELECT a FROM t FOR UPDATE OF a SET IDENTITY_INSERT t ON",
+        P::Insert,
+    );
+    needs(
+        SqlServer,
+        "UPDATE t SET a = 1 SET IDENTITY_INSERT t ON",
+        P::Insert,
+    );
+    lacks(
+        SqlServer,
+        "UPDATE t SET a = 1, b = 2 WHERE c = 3",
+        P::Insert,
+    );
+    // KEY UPDATE is MySQL's upsert only.
+    let r = req(SqlServer, "CLOSE MASTER KEY UPDATE dbo.t SET x = 1");
+    assert!(r.powers.has(P::Update));
+    needs(
+        MySql,
+        "INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE b = 1",
+        P::Merge,
+    );
+    // A locking clause cannot hide an UPDATE statement.
+    needs(SqlServer, "SELECT 1 FOR UPDATE t SET a = 1", P::Update);
+    // The session-level functions.
+    for (sql, power) in [
+        ("SELECT pg_stat_reset()", P::Maintenance),
+        ("SELECT pg_stat_reset_shared('bgwriter')", P::Maintenance),
+        (
+            "SELECT pg_stat_reset_single_table_counters(1)",
+            P::Maintenance,
+        ),
+        (
+            "SELECT pg_import_system_collations('pg_catalog')",
+            P::Create,
+        ),
+        ("SELECT pg_logical_emit_message(true, 'x', 'y')", P::Update),
+        ("SELECT brin_summarize_new_values('i')", P::Maintenance),
+        ("SELECT gin_clean_pending_list('i')", P::Maintenance),
+        ("SELECT pg_notify('c', 'x')", P::Update),
+    ] {
+        needs(PostgreSql, sql, power);
+        assert!(!crate::classifier::is_read_only_safe(
+            sql,
+            PostgreSql,
+            &options(PostgreSql)
+        ));
+    }
+    // DuckDB SHOW is DESCRIBE.
+    needs(DuckDb, "SHOW 'file.csv'", P::Files);
+    needs(DuckDb, "SHOW '/etc/passwd'", P::Files);
+    lacks(DuckDb, "SHOW TABLES", P::Files);
+}
+
+/// A number glued to a keyword: SQL Server and PostgreSQL end the number where its digits end.
+#[test]
+fn cycle_thirteen_numbers_glued_to_keywords_are_read_apart() {
+    let ms = SplitterOptions::sqlserver();
+    for (sql, power) in [
+        ("SELECT 1DELETE FROM dbo.orders", P::Delete),
+        ("SELECT 1.DELETE FROM dbo.orders", P::Delete),
+        ("SELECT 1.5DELETE FROM dbo.orders", P::Delete),
+        ("SELECT 1e1DELETE FROM dbo.orders", P::Delete),
+        ("SELECT $DELETE FROM dbo.orders", P::Delete),
+        ("SELECT $1DELETE FROM dbo.orders", P::Delete),
+        ("SELECT 0x1FDROP TABLE t", P::ReadData),
+        ("SELECT 1SHUTDOWN", P::MsShutdown),
+    ] {
+        needs(SqlServer, sql, power);
+        if power != P::ReadData {
+            assert!(
+                !crate::classifier::is_read_only_safe(sql, SqlServer, &ms),
+                "{sql}"
+            );
+        }
+    }
+    needs(PostgreSql, "SELECT 1DROP TABLE t", P::Drop);
+    ok(SqlServer, ReadOnly, "SELECT 1.5e-3, $1.50, 0xFF FROM t");
+    ok(
+        SqlServer,
+        ReadOnly,
+        "SELECT a FROM t FOR XML PATH('r'), ROOT('rows')",
+    );
+    ok(SqlServer, ReadOnly, "SELECT a FROM t FOR JSON PATH");
+    needs(SqlServer, "SELECT * FROM path(1)", P::ExecuteFunctions);
+}
+
+/// Audit cycle 13, extra: the splitter keeps a routine together by counting BEGIN … END words,
+/// so a routine named `begin` swallows the statements after it into one text the driver sends
+/// as a batch. The guard reads past the routine's real end.
+#[test]
+fn cycle_thirteen_statements_after_a_routine_body_are_checked() {
+    for (engine, sql) in [
+        (MySql, "CREATE PROCEDURE `begin`() SELECT 1; DROP TABLE t"),
+        (
+            MySql,
+            "CREATE PROCEDURE p() begin_x: BEGIN SELECT 1; END begin_x; DROP TABLE t",
+        ),
+        (
+            MySql,
+            "CREATE PROCEDURE p() SQL SECURITY INVOKER BEGIN IF 1 THEN SELECT 1; END IF; END; DROP TABLE t",
+        ),
+        (
+            MySql,
+            "CREATE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1; DROP TABLE t",
+        ),
+        (
+            MySql,
+            "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1; DROP TABLE t",
+        ),
+        (
+            PostgreSql,
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END; DROP TABLE t",
+        ),
+        (
+            Sqlite,
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN SELECT 1; END; DROP TABLE t",
+        ),
+    ] {
+        let r = req(engine, sql);
+        assert!(r.powers.has(P::Drop), "{engine:?}: {sql}");
+    }
+    // The body itself is still not run.
+    for (engine, sql) in [
+        (MySql, "CREATE PROCEDURE p() BEGIN DROP TABLE t; END"),
+        (
+            PostgreSql,
+            "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC DELETE FROM t; SELECT 1; END",
+        ),
+        (
+            Sqlite,
+            "CREATE TRIGGER g AFTER INSERT ON t BEGIN DELETE FROM x; END",
+        ),
+    ] {
+        let r = req(engine, sql);
+        assert!(
+            !r.powers.has(P::Drop) && !r.powers.has(P::Delete),
+            "{engine:?}: {sql}"
+        );
+    }
 }

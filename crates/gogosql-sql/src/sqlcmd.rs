@@ -265,9 +265,20 @@ fn expand_into(
             continue;
         }
         if let Some(rest) = strip_directive(trimmed, ":on") {
-            let rest = rest.trim().to_ascii_lowercase();
-            if let Some(action) = rest.strip_prefix("error") {
-                out.stop_on_error = action.trim() != "ignore";
+            // `:on error exit|ignore`; anything else is refused, never silently skipped.
+            let words: Vec<String> = rest
+                .split_whitespace()
+                .map(str::to_ascii_lowercase)
+                .collect();
+            match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+                ["error", "exit"] => out.stop_on_error = true,
+                ["error", "ignore"] => out.stop_on_error = false,
+                _ => {
+                    return Err(SqlcmdError::Unsupported {
+                        directive: trimmed.to_string(),
+                        line: line_no,
+                    });
+                }
             }
             continue;
         }
@@ -343,7 +354,6 @@ fn strip_directive<'a>(line: &'a str, directive: &str) -> Option<&'a str> {
     (rest.is_empty() || rest.starts_with(char::is_whitespace)).then_some(rest)
 }
 
-/// Replaces every `$(NAME)` with its value.
 /// [`substitute`] outside comments: `$(x)` in a comment is left as written.
 fn substitute_code(
     line: &str,
@@ -371,6 +381,7 @@ fn substitute_code(
     Ok(out)
 }
 
+/// Replaces every `$(NAME)` with its value; an undefined name is an error.
 pub fn substitute(
     line: &str,
     variables: &HashMap<String, String>,
@@ -492,6 +503,22 @@ mod tests {
     #[test]
     fn reads_on_error() {
         let s = expand(":on error ignore\nselect 1", None, &no_files).unwrap();
+        assert!(!s.stop_on_error);
+        assert!(
+            expand(":ON ERROR EXIT\nselect 1", None, &no_files)
+                .unwrap()
+                .stop_on_error
+        );
+        // A misspelt action is refused, never read as the default.
+        for bad in [":on error ignor", ":on erro ignore", ":on"] {
+            assert!(
+                matches!(
+                    expand(bad, None, &no_files),
+                    Err(SqlcmdError::Unsupported { .. })
+                ),
+                "{bad}"
+            );
+        }
         assert!(!s.stop_on_error);
     }
 

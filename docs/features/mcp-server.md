@@ -111,14 +111,35 @@ approval window is shown at a time, the oldest request first; when several wait 
 ### Files
 
 Every tool that reads or writes a file (`import_csv`, its preview included, `export_query`,
-`backup`, `restore`) follows one rule, for reading as for writing: the path must be absolute,
-without `..`, not a hidden file nor inside a hidden folder of the home folder (`~/.ssh`,
-`~/.config`), and end in an extension the tool expects (`import_csv`: `.csv`, `.tsv`, `.txt`;
-`export_query`: `.csv`, `.json`, `.txt`; `backup` and `restore`: the engine's backup extension,
-`.sql`, `.bak` on SQL Server, `.db` on SQLite, none for a DuckDB export folder). The user approves
-the access first: the window starts with "Read <path>" or "Write <path>" (and whether an existing
-file is replaced). The activity log records the path. A `backup` or `restore` is stopped after
-one hour.
+`backup`, `restore`) follows one rule, for reading as for writing, with `--allow-writes` too: the
+path must be absolute, without `..`, and end in an extension the tool expects (`import_csv`:
+`.csv`, `.tsv`, `.txt`; `export_query`: `.csv`, `.json`, `.txt`; `backup` and `restore`: the
+engine's backup extension, `.sql`, `.bak` on SQL Server, `.db` on SQLite, none for a DuckDB
+export folder). A file on this machine is then resolved where it really is (the file for a read,
+which must exist; the folder for a write), so another spelling of the same place
+(`/proc/self/root/…`, another letter case on Windows and macOS, a linked folder) is judged by
+its target, and refused when:
+
+- it is a hidden file, or inside a hidden folder of the home folder (`~/.ssh`, `~/.config`);
+- it is inside the app's own data folder (`GOGOSQL_DATA_DIR` when set), the platform's
+  configuration, data and cache folders (`%APPDATA%` and `%LOCALAPPDATA%` on Windows) or the
+  system configuration (`/etc`, `%ProgramData%`, `%SystemRoot%`);
+- the file itself is a symbolic link, the path is a device or verbatim path (`\\?\…`,
+  `\\.\…`), or it cannot be resolved.
+
+The user approves the access first: the window starts with "Read <path>" or "Write <path>" (the
+resolved path, and whether an existing file is replaced). The activity log records the path.
+
+### Time limits
+
+Every call has a time limit, and stops with "Stopped after N seconds." when it passes: five
+minutes for most tools, 30 minutes for `transfer_table`, `import_csv`, `export_query` and
+`data_compare`, one hour for `backup` and `restore`. The limit also stops a statement waiting on
+a lock in the session the editor shares (the copy's writes included). Turning the MCP server off
+stops every call still running, and so does an HTTP client that closes its connection
+("Stopped: the MCP server was stopped or the client went away."). A stdio server keeps working
+after its input is closed (a client may send its requests and close the pipe at once); each
+call still ends at its limit.
 
 ## Modes and powers
 
@@ -158,10 +179,10 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
 
 | Engine | Refused while the option is off |
 |---|---|
-| SQL Server | `EXEC`, `EXECUTE`, `sp_executesql`, `EXEC('…')`, a procedure named alone at the start of a batch. A bare name is looked up in the catalogue: a procedure is treated as `EXEC`; anything else, or a name that cannot be resolved, is refused even with the option on. Read-only system procedures (`sp_help`, `sp_who`, `sp_columns`…) pass as metadata reads. |
+| SQL Server | `EXEC`, `EXECUTE`, `sp_executesql`, `EXEC('…')`, a procedure named alone at the start of a batch. A bare name is looked up in the catalogue: a procedure is treated as `EXEC`; anything else, or a name that cannot be resolved, is refused even with the option on. Read-only system procedures (`sp_help`, `sp_who`, `sp_columns`…) pass as metadata reads only under their system name: bare, bracketed, or qualified by `sys` or `master` (`app.sp_help` is a user procedure). |
 | PostgreSQL | `CALL`, `DO`, `PREPARE` / `EXECUTE`, `dblink*` |
 | MySQL, MariaDB | `CALL`, `PREPARE` |
-| Oracle | `CALL`, `EXEC`, anonymous `BEGIN … END` / `DECLARE` blocks, `EXECUTE IMMEDIATE`, `DBMS_SQL`, functions declared `PRAGMA AUTONOMOUS_TRANSACTION` |
+| Oracle | `CALL`, `EXEC`, anonymous `BEGIN … END` / `DECLARE` blocks, `EXECUTE IMMEDIATE`, `DBMS_SQL`, functions declared `PRAGMA AUTONOMOUS_TRANSACTION`, and wrapped (obfuscated) user routines, whose pragma cannot be seen |
 | DuckDB | `CALL` |
 | SQLite | `load_extension` |
 | ODBC | `CALL`, `EXEC`, `{call …}` |
@@ -172,7 +193,15 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   connection and reads every word of every statement, so batches without semicolons, CTEs that
   modify data, `EXPLAIN ANALYZE`, `SELECT … INTO`, `INTO OUTFILE`, file-reading functions,
   sequences, comments and string literals are all classified correctly. A statement it does not
-  recognise is refused, and a refusal names the missing power. Input it cannot read at all
+  recognise is refused, and a refusal names the missing power. The powers a text needs are
+  those of all its statements together: no statement ends the reading of the text, a
+  statement's own rule never skips what follows it, and words that only belong to a clause
+  (`ON DELETE CASCADE`, `FOR UPDATE`, `ON DUPLICATE KEY UPDATE`, `WITH ROLLBACK IMMEDIATE`) are
+  exempt only in that clause's complete shape, never because of the word that comes next. A
+  number glued to a word (`1DELETE`, `1.DELETE`, `0x1DELETE`) is read as the number and the
+  word, as SQL Server and PostgreSQL read it. After a routine's body (a MySQL `BEGIN … END`,
+  PostgreSQL `BEGIN ATOMIC … END`, a SQLite trigger), what the text still holds is read as
+  statements of their own. Input it cannot read at all
   (a lone bracket, a statement cut short, an unterminated string, comment or quote) is refused
   as well.
 - **Text is read as the server reads it.** One lexer owns the rules of every engine: on MySQL and
@@ -184,8 +213,9 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   (`$€$…$€$`, `x€$a$`). Where a session setting can change the reading (`ANSI_QUOTES` and
   `NO_BACKSLASH_ESCAPES` on MySQL, `standard_conforming_strings` on PostgreSQL), the text is
   classified under every reading and needs the powers of all of them. An ODBC connection is read
-  with the rules of the engine its driver names; for an engine GoGoSql does not know, the text
-  is classified under the readings of every engine.
+  with the rules of the engine its driver names (a SQL Server driver gets the T-SQL batch
+  rules); for an engine GoGoSql does not know, the text is classified under the readings and
+  statement rules of every engine.
 - **What cannot be read for certain is refused.** A carriage return not followed by a line
   feed (engines disagree on whether it ends a line comment), whitespace outside ASCII, a NUL
   character, `UESCAPE`, and MySQL's versioned or MariaDB-only executable comments
@@ -199,27 +229,38 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
 - **Functions are read by their real name.** A call is classified by its unquoted, schema-aware
   name, so `"pg_read_file"(…)`, `` `load_file`(…) `` and `pg_catalog."pg_read_file"(…)` need the
   same powers as the bare names. A built-in name counts as built-in only unqualified or qualified
-  by the engine's own schema (`pg_catalog`, `sys`, `main`): `app.lower(x)` is a user function and
-  needs *execute functions*.
-- **Queries inside DDL are read.** The query of `CREATE TABLE … AS`, of a view or a materialized
-  view, and the expressions of an index are classified like any query, so the functions they
-  call need their powers.
+  by the engine's own schema (`pg_catalog`, `sys`, `main`), and, when quoted, only written the
+  way the server stores it (lower case on PostgreSQL, upper case on Oracle, never on the other
+  engines): `app.lower(x)`, `"Lower"(x)` and Oracle's `"abs"(1)` are user functions and need
+  *execute functions*. Changing the schema search path (`SET search_path`, `SET SCHEMA`) lets an
+  unqualified name reach a user function, so it needs *execute functions* and is refused in
+  Read-only mode.
+- **Queries inside DDL are read.** The query of `CREATE TABLE … AS` (and MySQL's
+  `CREATE TABLE … SELECT` without `AS`), of a view or a materialized view (`CREATE` or
+  `ALTER VIEW`), and every expression of a definition (column defaults, `CHECK`, generated
+  columns, `ALTER COLUMN … USING`, index expressions) are classified like any query, so the
+  functions they call need their powers. Only column types and the structural words of a
+  definition are not calls.
 - **DuckDB file sources.** A string in a table position (`FROM 'data.parquet'`, `JOIN 'x.csv'`,
   `DESCRIBE 'x.csv'`, `SUMMARIZE 'x.csv'`), or a quoted name that looks like a path
   (`FROM "data.csv"`, `FROM "/home/u/x"`), reads a file and needs the file-access power, like
   `read_csv(…)`, `read_ndjson_auto(…)`, `parquet_metadata(…)`, `sqlite_scan(…)`, `st_read(…)`,
-  `delta_scan(…)` or `iceberg_scan(…)`. MySQL's `TABLE t INTO OUTFILE` needs it too.
+  `delta_scan(…)` or `iceberg_scan(…)`; so does `SHOW 'x.csv'`. MySQL's `TABLE t INTO OUTFILE` needs it too.
 - **One list of special functions.** The guard and the read-only connection check share one
   table of functions that do more than compute a value: SQL from a string or another connection
   (`dblink*`, `query_to_xml`, Oracle's `DBMS_SQL`, `DBMS_XMLGEN`, `UTL_FILE`, `UTL_HTTP`…) is
   dynamic SQL; server files (`pg_read_file`, `pg_ls_logdir`, `pg_file_write`, `lo_export`,
   `LOAD_FILE`, `fn_get_audit_file`, `fn_xe_file_target_read_file`…) need file access; large
-  objects, sequences and advisory locks need the power of what they change. A record-returning
+  objects, sequences and advisory locks need the power of what they change; `pg_notify` and
+  `pg_logical_emit_message` write, `pg_stat_reset*` and index maintenance functions need
+  maintenance, backup control needs backup and restore, and replication slots and WAL control
+  need server configuration. A record-returning
   call with a column list (`dblink(…) AS (x int)`) is a call, not a CTE header.
 - **Every statement of a T-SQL batch.** After a `SELECT`, the statements T-SQL runs without a
   separator (`RESTORE`, `BACKUP`, `KILL`, `CHECKPOINT`, `SETUSER`, `SET …`, `DISABLE TRIGGER`,
   `WRITETEXT`, `SEND`, `RECEIVE`…) are each classified. `EXECUTE AS LOGIN / USER` needs the
-  security power.
+  security power. `DISCARD` resets the session like `RESET`, and `EXPLAIN ANALYZE … INTO`
+  creates its table.
 - **Reads cannot write behind its back.** A statement that only reads runs in a transaction that
   is rolled back, read-only where the engine allows it. It is refused (`GGS-MCP-0001`) while the
   user has a transaction open on the connection, an implicit one included (MySQL after
@@ -250,7 +291,7 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   |---|---|---|
   | PostgreSQL | read-only transaction, rolled back | extensions that open their own connection are blocked by name only (`dblink*`) |
   | MySQL, MariaDB | `SET NAMES utf8mb4`, then a read-only transaction, rolled back; the character set variables are restored | non-transactional and temporary tables can still be written |
-  | Oracle | read-only transaction, rolled back | functions with autonomous transactions are refused beforehand: every name of the statement is checked (a function without parameters is called without brackets), and so is everything a named view depends on |
+  | Oracle | read-only transaction, rolled back | functions with autonomous transactions, and wrapped routines outside `SYS`, are refused beforehand: every name of the statement is checked in the case the server stores it (a function without parameters is called without brackets), and so is everything a named view depends on |
   | SQL Server | transaction, rolled back | extended procedures and OPENQUERY are not covered |
   | SQLite | transaction with `PRAGMA query_only` on, rolled back (and `query_only` back to what it was) | functions cannot write |
   | DuckDB | transaction, rolled back | functions cannot write |
@@ -290,7 +331,10 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   transaction open in the app, instead of running outside the safety transaction.
 - **Rows per query** caps every result.
 - **Every call is logged**: in the activity list of the preferences, and in the log file for
-  stdio.
+  stdio. With "Don't keep statements with passwords in the history" on (the default), a
+  statement carrying a password is logged as "(a statement with a password, not logged)",
+  by the same rule the history uses. In privacy mode the activity list masks the client's
+  address and the names of the open connections.
 
 ## Tools
 
