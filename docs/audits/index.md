@@ -146,3 +146,10 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Transfer, tunnels and plugins (cycle 15)](2026-12-08-c15-transfer-tunnel-plugins.md) | 1 | 9 | 9 | Fixed |
 | [Interface: overlays, coverage pass (cycle 15)](2026-12-08-c15-overlays-coverage.md) | 0 | 2 | 8 | Fixed |
 | [Interface: admin dialogs and demo, coverage pass (cycle 15)](2026-12-08-c15-admin-coverage.md) | 2 | 8 | 11 | Fixed |
+
+## Cycle 16 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Data: sessions, jobs and MCP execution (cycle 16)](2026-12-08-c16-data-session-jobs.md) | 1 | 3 | 4 | Fixed |
+| [Providers and vendored drivers, follow-up (cycle 16)](2026-12-08-c16-providers-followup.md) | 0 | 1 | 4 | Fixed |

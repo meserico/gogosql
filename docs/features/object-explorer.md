@@ -84,7 +84,8 @@ Shows the selected object in tabs.
   - **Statistics:** row count, size and engine statistics of a table or view.
   - **Dependencies:** what the object depends on and what depends on it.
   - **DDL:** the CREATE script with a commented DROP above it; Open in editor copies it to a
-    SQL editor.
+    SQL editor. Every line of the DROP is commented out (as is every line of the ALTER template
+    of Script as), also after a line break inside an object's name, so none of it runs.
   - **References:** a graph of the foreign keys going out of and coming into the table.
 - **Notes:** objects other than tables and views show General and DDL only.
 

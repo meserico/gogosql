@@ -228,8 +228,26 @@ fn an_offset_timestamp_is_written_in_utc_and_moved_to_the_session_zone() {
     let value = offset.from_local_datetime(&local).unwrap();
     assert_eq!(
         dialect().format_literal(&Value::DateTimeTz(value)),
-        "(CAST('1969-12-31 23:00:00' AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND)"
+        // Moved by the session zone's offset on 31 December 1975, whose calendar is 1969's.
+        "(CAST('1969-12-31 23:00:00' AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, CAST('1975-12-31 23:00:00' AS DATETIME), FROM_UNIXTIME(189298800)) SECOND)"
     );
+}
+
+#[test]
+fn a_calendar_twin_year_lies_inside_the_timestamp_range() {
+    use crate::dialect::twin_year;
+    use chrono::{Datelike, NaiveDate};
+    for year in [1, 1600, 1900, 1969, 2000, 2038, 2100, 9999] {
+        let twin = twin_year(year).unwrap();
+        assert!((1971..=2037).contains(&twin), "{year} -> {twin}");
+        let a = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+        let b = NaiveDate::from_ymd_opt(twin, 1, 1).unwrap();
+        assert_eq!(a.weekday(), b.weekday());
+        assert_eq!(
+            NaiveDate::from_ymd_opt(year, 2, 29).is_some(),
+            NaiveDate::from_ymd_opt(twin, 2, 29).is_some()
+        );
+    }
 }
 
 #[test]
@@ -796,6 +814,14 @@ fn a_zoned_value_outside_the_timestamp_range_uses_the_session_zone_rules() {
     );
     // A zone name the database does not hold keeps the server-side fallback.
     assert_eq!(SessionZone::parse("CEST", ""), SessionZone::Unknown);
+    // SYSTEM named by an abbreviation (`EST` is also a tz zone without daylight saving time)
+    // is not trusted: the server converts it with its own rules.
+    assert_eq!(SessionZone::parse("SYSTEM", "EST"), SessionZone::Unknown);
+    assert_eq!(SessionZone::parse("SYSTEM", "CET"), SessionZone::Unknown);
+    assert_eq!(
+        SessionZone::parse("SYSTEM", "Europe/Rome"),
+        SessionZone::Named(chrono_tz::Europe::Rome)
+    );
 }
 
 #[test]

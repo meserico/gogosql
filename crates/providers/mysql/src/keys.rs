@@ -23,11 +23,56 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 type TableKey = (String, String);
 
-/// The side connection: opened once when first needed, and the time of its last refusal.
+/// How long the side connection may stay idle before it is closed, so a session does not hold
+/// a second server connection (one of the account's `max_user_connections`) for its whole life.
+const IDLE_CLOSE: Duration = Duration::from_secs(60);
+
+/// The side connection: opened when first needed and closed after [`IDLE_CLOSE`] without a
+/// lookup; the time of its last use and of its last refusal.
 #[derive(Default)]
 struct Side {
     conn: Option<Conn>,
+    used_at: Option<Instant>,
     refused_at: Option<Instant>,
+}
+
+/// How long until a connection last used at `used_at` has been idle for `idle`; `None` when it
+/// should be closed now (or there is no connection open).
+fn idle_left(open: bool, used_at: Option<Instant>, idle: Duration) -> Option<Duration> {
+    if !open {
+        return None;
+    }
+    idle.checked_sub(used_at?.elapsed())
+        .filter(|d| !d.is_zero())
+}
+
+/// Closes the side connection once it has been idle for [`IDLE_CLOSE`]: a thread that sleeps
+/// until the deadline, started when the connection opens and ending with it (or with the
+/// session, which owns the only strong reference).
+fn spawn_idle_closer(side: std::sync::Weak<Mutex<Side>>) {
+    let spawned = std::thread::Builder::new()
+        .name("gogosql-mysql-keys-idle".into())
+        .spawn(move || {
+            let mut wait = IDLE_CLOSE;
+            loop {
+                std::thread::sleep(wait);
+                let Some(side) = side.upgrade() else {
+                    return;
+                };
+                let mut side = side.lock();
+                match idle_left(side.conn.is_some(), side.used_at, IDLE_CLOSE) {
+                    Some(left) => wait = left,
+                    None => {
+                        // Closed under the lock, so no lookup is using it.
+                        side.conn = None;
+                        return;
+                    }
+                }
+            }
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "MySQL key size idle closer not started");
+    }
 }
 
 /// Key sizes per (schema, table), shared by the connection's commands.
@@ -103,7 +148,9 @@ impl KeySizes {
             match Conn::new(self.opts.clone()) {
                 Ok(conn) => {
                     side.conn = Some(conn);
+                    side.used_at = Some(Instant::now());
                     side.refused_at = None;
+                    spawn_idle_closer(Arc::downgrade(&self.side));
                 }
                 Err(error) => {
                     tracing::warn!(%error, "MySQL key size connection failed");
@@ -138,6 +185,27 @@ impl KeySizes {
             };
             found.push(((schema.clone(), table.clone()), size));
         }
+        side.used_at = Some(Instant::now());
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_side_connection_is_closed_only_after_being_idle() {
+        let now = Some(Instant::now());
+        // Just used: it waits about the whole idle time.
+        let left = idle_left(true, now, IDLE_CLOSE).unwrap();
+        assert!(left > IDLE_CLOSE - Duration::from_secs(5));
+        // Idle for longer than the limit: closed now.
+        let old = Instant::now().checked_sub(Duration::from_secs(61));
+        if old.is_some() {
+            assert_eq!(idle_left(true, old, IDLE_CLOSE), None);
+        }
+        // No connection open: nothing to close.
+        assert_eq!(idle_left(false, now, IDLE_CLOSE), None);
     }
 }

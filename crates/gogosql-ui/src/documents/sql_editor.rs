@@ -387,6 +387,7 @@ impl SqlEditorDocument {
                 commit_every: crate::workbench::prefs::read(|p| p.commit_every),
                 keep_cursor: true,
                 rollback_on_error: false,
+                own_transaction: false,
             },
             repeats,
         };

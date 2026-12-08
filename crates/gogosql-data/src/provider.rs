@@ -26,8 +26,6 @@ pub trait DatabaseProvider: Send + Sync {
     fn executable_parameters(&self, _descriptor: &ConnectionDescriptor) -> Vec<String> {
         Vec::new()
     }
-    /// Opens a new driver connection. The descriptor's `Password` parameter, when the engine has
-    /// one, has already been filled from the secret store.
     /// Whether the descriptor's database lives inside one connection only (SQLite or DuckDB in
     /// memory), so a second connection would open a different, empty database. Work that would
     /// otherwise run on a private connection ([`crate::Session::open_side_connection`]) then
@@ -45,6 +43,8 @@ pub trait DatabaseProvider: Send + Sync {
         false
     }
 
+    /// Opens a new driver connection. The descriptor's `Password` parameter, when the engine has
+    /// one, has already been filled from the secret store.
     fn connect(
         &self,
         descriptor: &ConnectionDescriptor,

@@ -2162,3 +2162,24 @@ fn only_an_in_memory_database_lives_inside_its_connection() {
         !provider.database_is_per_connection(&descriptor(&[("DataSource", "/tmp/a.db")], false))
     );
 }
+
+#[test]
+fn a_private_in_memory_uri_lives_inside_its_connection() {
+    use crate::is_private_memory_source;
+    assert!(is_private_memory_source("file::memory:"));
+    assert!(is_private_memory_source("FILE:data?mode=memory"));
+    assert!(is_private_memory_source(
+        "file:data?cache=private&mode=memory"
+    ));
+    // Shared between the connections of the process, or a real file: not private.
+    assert!(!is_private_memory_source("file::memory:?cache=shared"));
+    assert!(!is_private_memory_source(
+        "file:data?mode=memory&cache=shared"
+    ));
+    assert!(!is_private_memory_source("file:data.db?mode=ro"));
+    assert!(!is_private_memory_source("memory.db"));
+    assert!(
+        SqliteProvider
+            .database_is_per_connection(&descriptor(&[("DataSource", "file::memory:")], false))
+    );
+}

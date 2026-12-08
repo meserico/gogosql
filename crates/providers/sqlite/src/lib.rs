@@ -109,12 +109,12 @@ impl DatabaseProvider for SqliteProvider {
         format!("Data Source={data_source};Mode={}", mode.as_str())
     }
 
-    /// An in-memory database (the Memory mode, `:memory:` or no file at all) lives inside its
-    /// connection: a second one would open another, empty database.
+    /// An in-memory database (the Memory mode, `:memory:`, no file at all, or a private
+    /// in-memory URI) lives inside its connection: a second one would open another, empty
+    /// database.
     fn database_is_per_connection(&self, descriptor: &ConnectionDescriptor) -> bool {
         let (data_source, mode) = Self::open_target(descriptor);
-        let source = data_source.trim();
-        matches!(mode, OpenMode::Memory) || source.is_empty() || source == ":memory:"
+        matches!(mode, OpenMode::Memory) || is_private_memory_source(&data_source)
     }
 
     fn connect(
@@ -146,4 +146,33 @@ impl DatabaseProvider for SqliteProvider {
             .execute("PRAGMA query_only = ON", &[])
             .map(|_| ())
     }
+}
+
+/// Whether a data source names an in-memory database private to its connection: empty,
+/// `:memory:`, or a `file:` URI (connections open with URI names) whose path is `:memory:` or
+/// whose `mode=memory` is not shared with `cache=shared`.
+pub fn is_private_memory_source(source: &str) -> bool {
+    let source = source.trim();
+    if source.is_empty() || source == ":memory:" {
+        return true;
+    }
+    let Some(uri) = source
+        .get(..5)
+        .filter(|head| head.eq_ignore_ascii_case("file:"))
+        .map(|_| &source[5..])
+    else {
+        return false;
+    };
+    let (path, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let query = query.split('#').next().unwrap_or_default();
+    let parameter = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value)
+    };
+    let memory =
+        path == ":memory:" || parameter("mode").is_some_and(|m| m.eq_ignore_ascii_case("memory"));
+    memory && !parameter("cache").is_some_and(|c| c.eq_ignore_ascii_case("shared"))
 }

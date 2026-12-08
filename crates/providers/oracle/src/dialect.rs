@@ -29,8 +29,9 @@ const PLSQL_HEX_PIECE: usize = 32_000;
 
 /// Rewrites a statement whose marked binary literals are too long for SQL into an anonymous
 /// PL/SQL block (ending `END;`) that builds each one as a temporary BLOB; `Err` gives back a
-/// statement with nothing to build. The marks are found only outside quoted strings and quoted
-/// names, so a text value that spells one stays text.
+/// statement with nothing to build. The marks are found only outside quoted strings, quoted
+/// names and comments, so a text value that spells one stays text and an apostrophe in a
+/// comment does not hide the marks after it.
 pub fn large_blobs_in_plsql(statement: String) -> Result<String, String> {
     if !statement.contains(LARGE_BLOB_MARK) {
         return Err(statement);
@@ -59,6 +60,17 @@ pub fn large_blobs_in_plsql(statement: String) -> Result<String, String> {
                     copied = i;
                     continue;
                 }
+            }
+            // Comments are skipped whole, so a quote inside one does not open a string.
+            None if statement[i..].starts_with("--") => {
+                i = statement[i..].find('\n').map_or(bytes.len(), |n| i + n);
+                continue;
+            }
+            None if statement[i..].starts_with("/*") => {
+                i = statement[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |n| i + 2 + n + 2);
+                continue;
             }
             None => {}
         }
@@ -576,6 +588,12 @@ mod tests {
             ),
             "SELECT 1 FROM dual;"
         );
+        // An apostrophe in a comment before the value does not hide its mark.
+        let commented = d.finish_literal_statement(
+            format!("-- the row's key\n/* it's */ INSERT INTO t VALUES ({big})"),
+            gogosql_sql::StatementEnd::Executed,
+        );
+        assert!(commented.contains("VALUES (ggs_blob_1);"), "{commented}");
         // Executed on its own, the block has no slash line.
         let executed = d.finish_literal_statement(
             format!("INSERT INTO t VALUES ({big})"),

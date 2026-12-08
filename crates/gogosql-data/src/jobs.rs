@@ -243,15 +243,19 @@ fn pgagent_job(d: &dyn Dialect, job: &Job) -> String {
 
 /// One SQL Server batch running `statements` in a transaction: when one fails (a step's
 /// database that does not exist, a schedule the Agent refuses), everything before it is rolled
-/// back, so no half-made job is left behind to block the next attempt.
+/// back, so no half-made job is left behind to block the next attempt. Its COMMIT or ROLLBACK
+/// would end a transaction of the user's too, so it runs only on a connection with none open
+/// ([`JobFlavour::own_transaction`]). `XACT_ABORT`, switched on for the batch, is put back as
+/// it was on both ways out: left on, it would change how every later batch of the user's fails.
 fn agent_transaction(statements: &[String]) -> String {
     let body = statements
         .iter()
         .map(|s| format!("  {};", s.trim_end_matches(';')))
         .collect::<Vec<_>>()
         .join("\n");
+    let restore = "IF @ggs_xact_abort = 0 SET XACT_ABORT OFF;";
     format!(
-        "SET XACT_ABORT ON;\nBEGIN TRY\n  BEGIN TRANSACTION;\n{body}\n  COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n  IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n  THROW;\nEND CATCH"
+        "DECLARE @ggs_xact_abort bit = CASE WHEN @@OPTIONS & 16384 = 16384 THEN 1 ELSE 0 END;\nSET XACT_ABORT ON;\nBEGIN TRY\n  BEGIN TRANSACTION;\n{body}\n  COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n  IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n  {restore}\n  THROW;\nEND CATCH;\n{restore}"
     )
 }
 
@@ -572,6 +576,13 @@ impl JobFlavour {
     /// own.
     pub fn atomic(self) -> bool {
         matches!(self, Self::PgAgent | Self::PgCron)
+    }
+
+    /// Whether the editor's statements open and end a transaction of their own (SQL Server
+    /// Agent, see `agent_transaction`): they are then refused while the user has a transaction
+    /// open on the connection (GGS-SES-0010), which their COMMIT or ROLLBACK would end too.
+    pub fn own_transaction(self) -> bool {
+        self == Self::SqlServerAgent
     }
 
     fn check(self, spec: &JobSpec) -> Result<(), &'static str> {
@@ -970,10 +981,10 @@ mod tests {
             .unwrap();
         assert_eq!(sql.len(), 1);
         let lines: Vec<&str> = sql[0].lines().map(str::trim).collect();
-        assert!(lines[3].starts_with("EXEC msdb.dbo.sp_add_job @job_name = N'nightly'"));
-        assert!(lines[4].contains("@database_name = N'shop'"));
-        assert!(lines[5].contains("@freq_subday_type = 4, @freq_subday_interval = 15"));
-        assert!(lines[6].contains("sp_add_jobserver"));
+        assert!(lines[4].starts_with("EXEC msdb.dbo.sp_add_job @job_name = N'nightly'"));
+        assert!(lines[5].contains("@database_name = N'shop'"));
+        assert!(lines[6].contains("@freq_subday_type = 4, @freq_subday_interval = 15"));
+        assert!(lines[7].contains("sp_add_jobserver"));
         let err = JobFlavour::SqlServerAgent
             .create(&d, &spec(Some(Schedule::Native("x".into()))))
             .unwrap_err();
@@ -1192,7 +1203,17 @@ mod tests {
             .create(&d, &spec(Some(Schedule::Every(5, IntervalUnit::Minute))))
             .unwrap();
         assert_eq!(created.len(), 1);
-        assert!(created[0].starts_with("SET XACT_ABORT ON;"));
+        assert!(created[0].contains("\nSET XACT_ABORT ON;\nBEGIN TRY"));
+        // XACT_ABORT is put back as it was, after a failure (before THROW) and after success.
+        assert_eq!(
+            created[0]
+                .matches("IF @ggs_xact_abort = 0 SET XACT_ABORT OFF;")
+                .count(),
+            2
+        );
+        assert!(created[0].ends_with("END CATCH;\nIF @ggs_xact_abort = 0 SET XACT_ABORT OFF;"));
+        assert!(JobFlavour::SqlServerAgent.own_transaction());
+        assert!(!JobFlavour::PgCron.own_transaction());
         assert!(created[0].contains("ROLLBACK TRANSACTION"));
         assert!(
             created[0].find("sp_add_job ").unwrap() < created[0].find("sp_add_jobserver").unwrap()

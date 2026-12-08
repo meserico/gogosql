@@ -744,6 +744,92 @@ fn job_agent_lifecycle() {
     failures.assert_none("SQL Server Agent");
 }
 
+/// Audit cycle 16: an Agent job change brackets itself in a transaction, so it is refused while
+/// the user's own is open; and it puts XACT_ABORT back as it was, after a failure and a success.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn job_agent_keeps_the_users_transaction_and_xact_abort() {
+    use gogosql_abstractions::{
+        CancellationToken, ExecutionOptions, ExecutionRequest, NullTaskContext, StatementResult,
+    };
+    use gogosql_data::jobs::{JobFlavour, JobSpec};
+    let s = session();
+    let flavour = JobFlavour::SqlServerAgent;
+    let d = s.dialect();
+    let run = |statements: Vec<String>| -> Result<Vec<StatementResult>, String> {
+        let mut request = ExecutionRequest::new(
+            // Each statement whole, as the job dialog runs it: an Agent batch is one command.
+            statements
+                .iter()
+                .enumerate()
+                .map(|(index, text)| gogosql_abstractions::StatementInfo {
+                    index,
+                    text: text.clone(),
+                    start_offset: 0,
+                    length: text.len(),
+                    start_line: 1,
+                    kind: gogosql_abstractions::StatementKind::Other,
+                })
+                .collect(),
+            ExecutionOptions::default(),
+        );
+        request.options.own_transaction = flavour.own_transaction();
+        let mut out = Vec::new();
+        s.execute(
+            &request,
+            &NullTaskContext,
+            &CancellationToken::none(),
+            &mut |r| out.push(r),
+        )
+        .map(|()| out)
+        .map_err(|e| e.to_string())
+    };
+    let failed = |out: &[StatementResult]| {
+        out.iter()
+            .any(|r| matches!(r, StatementResult::Error { .. }))
+    };
+    let xact_abort = || rows(&s, "SELECT @@OPTIONS & 16384")[0][0].clone();
+    let spec = |database: &str| JobSpec {
+        name: "it_xact_job".into(),
+        body: "SELECT 1".into(),
+        database: database.into(),
+        ..Default::default()
+    };
+    let _ = exec_result(&s, "EXEC msdb.dbo.sp_delete_job @job_name = N'it_xact_job'");
+
+    // With the user's transaction open, nothing runs.
+    // Opened through the editor's path, which follows the transaction.
+    s.execute(
+        &ExecutionRequest::new(d.split("BEGIN TRANSACTION"), ExecutionOptions::default()),
+        &NullTaskContext,
+        &CancellationToken::none(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert!(s.in_transaction());
+    let refused = run(flavour.create(d.as_ref(), &spec("it")).unwrap()).unwrap_err();
+    assert!(refused.contains("AtomicScriptNeedsCommit"), "{refused}");
+    assert_eq!(rows(&s, "SELECT @@TRANCOUNT")[0][0].as_deref(), Some("1"));
+    s.rollback().unwrap();
+    assert!(!s.in_transaction());
+
+    // A failing change (a step database that does not exist) leaves XACT_ABORT off.
+    assert_eq!(xact_abort().as_deref(), Some("0"));
+    let out = run(flavour
+        .create(d.as_ref(), &spec("no_such_database_it"))
+        .unwrap())
+    .unwrap();
+    assert!(failed(&out), "{out:?}");
+    assert_eq!(xact_abort().as_deref(), Some("0"));
+    assert_eq!(rows(&s, "SELECT @@TRANCOUNT")[0][0].as_deref(), Some("0"));
+
+    // A successful one too.
+    let out = run(flavour.create(d.as_ref(), &spec("it")).unwrap()).unwrap();
+    assert!(!failed(&out), "{out:?}");
+    assert_eq!(xact_abort().as_deref(), Some("0"));
+    exec_raw(&s, "EXEC msdb.dbo.sp_delete_job @job_name = N'it_xact_job'");
+}
+
 #[test]
 #[ignore = "needs SQL Server (scripts/integration-tests.py)"]
 fn admin_monitor_overview() {

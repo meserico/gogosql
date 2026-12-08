@@ -89,7 +89,8 @@ impl ColumnGrant {
         else {
             return Ok(Vec::new());
         };
-        let (_, data) = session.with_connection_cancellable(cancel, |c| c.query(&sql, &[]))?;
+        // A catalogue read: the user's open cursors stay open where they survive it.
+        let (_, data) = session.with_reader_cancellable(cancel, |c| c.query(&sql, &[]))?;
         Ok(Self::group(data.into_iter().filter_map(|row| {
             let mut cells = row.into_iter().map(|v| v.to_invariant_string());
             Some((cells.next()??, cells.next()??, cells.next()??))
@@ -1233,19 +1234,19 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
     let ty = first.map_or("varchar(100)", |c| c.type_name.as_str());
     let new_col = d.quote_identifier("new_column");
     let mut lines: Vec<String> = vec![
-        format!("-- ALTER TABLE template for {t}"),
-        "-- Uncomment and edit the changes you need, then run the script.".into(),
+        format!("ALTER TABLE template for {t}"),
+        "Uncomment and edit the changes you need, then run the script.".into(),
         String::new(),
-        "-- Add a column".into(),
+        "Add a column".into(),
     ];
     let add = match engine {
         Engine::SqlServer => format!("ALTER TABLE {t} ADD {new_col} nvarchar(100) NULL;"),
         Engine::Oracle => format!("ALTER TABLE {t} ADD ({new_col} VARCHAR2(100));"),
         _ => format!("ALTER TABLE {t} ADD COLUMN {new_col} varchar(100);"),
     };
-    lines.push(format!("-- {add}"));
+    lines.push(add);
     lines.push(String::new());
-    lines.push("-- Change a column's type / nullability".into());
+    lines.push("Change a column's type / nullability".into());
     let change: Vec<String> = match engine {
         Engine::PostgreSql => vec![
             format!("ALTER TABLE {t} ALTER COLUMN {col} TYPE {ty};"),
@@ -1266,45 +1267,48 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
             "ALTER TABLE {t} ALTER COLUMN {col} SET DATA TYPE {ty};"
         )],
     };
-    lines.extend(change.into_iter().map(|l| format!("-- {l}")));
+    lines.extend(change);
     lines.push(String::new());
-    lines.push("-- Rename a column".into());
+    lines.push("Rename a column".into());
     let rename = match engine {
         Engine::SqlServer => format!(
-            "EXEC sp_rename '{}.{}', 'new_name', 'COLUMN';",
-            qualified_text_of(table),
-            first.map_or("column_name", |c| c.name.as_str())
+            "EXEC sp_rename {}, 'new_name', 'COLUMN';",
+            standard_literal(&format!(
+                "{}.{}",
+                qualified_text_of(table),
+                first.map_or("column_name", |c| c.name.as_str())
+            ))
         ),
         _ => format!(
             "ALTER TABLE {t} RENAME COLUMN {col} TO {};",
             d.quote_identifier("new_name")
         ),
     };
-    lines.push(format!("-- {rename}"));
+    lines.push(rename);
     lines.push(String::new());
-    lines.push("-- Drop a column".into());
-    lines.push(format!("-- ALTER TABLE {t} DROP COLUMN {new_col};"));
+    lines.push("Drop a column".into());
+    lines.push(format!("ALTER TABLE {t} DROP COLUMN {new_col};"));
     lines.push(String::new());
-    lines.push("-- Constraints".into());
+    lines.push("Constraints".into());
     if engine == Engine::Sqlite {
         lines.push(
-            "-- SQLite cannot add constraints to an existing table; a unique index works:".into(),
+            "SQLite cannot add constraints to an existing table; a unique index works:".into(),
         );
         lines.push(format!(
-            "-- CREATE UNIQUE INDEX {} ON {t} ({col});",
+            "CREATE UNIQUE INDEX {} ON {t} ({col});",
             d.quote_identifier(&format!("ux_{}", table.name))
         ));
     } else {
         lines.push(format!(
-            "-- ALTER TABLE {t} ADD CONSTRAINT {} CHECK ({col} IS NOT NULL);",
+            "ALTER TABLE {t} ADD CONSTRAINT {} CHECK ({col} IS NOT NULL);",
             d.quote_identifier(&format!("ck_{}", table.name))
         ));
         lines.push(format!(
-            "-- ALTER TABLE {t} ADD CONSTRAINT {} UNIQUE ({col});",
+            "ALTER TABLE {t} ADD CONSTRAINT {} UNIQUE ({col});",
             d.quote_identifier(&format!("uq_{}", table.name))
         ));
         lines.push(format!(
-            "-- ALTER TABLE {t} ADD CONSTRAINT {} FOREIGN KEY ({col}) REFERENCES other_table (id);",
+            "ALTER TABLE {t} ADD CONSTRAINT {} FOREIGN KEY ({col}) REFERENCES other_table (id);",
             d.quote_identifier(&format!("fk_{}", table.name))
         ));
         let drop = match engine {
@@ -1317,14 +1321,14 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
                 d.quote_identifier(&format!("ck_{}", table.name))
             ),
         };
-        lines.push(format!("-- {drop}"));
+        lines.push(drop);
     }
     lines.push(String::new());
-    lines.push("-- Rename the table".into());
+    lines.push("Rename the table".into());
     let rename_table = match engine {
         Engine::SqlServer => format!(
-            "EXEC sp_rename '{}', 'new_table_name';",
-            qualified_text_of(table)
+            "EXEC sp_rename {}, 'new_table_name';",
+            standard_literal(&qualified_text_of(table))
         ),
         Engine::MySql => format!(
             "RENAME TABLE {t} TO {};",
@@ -1335,8 +1339,10 @@ pub fn alter_script_template(engine: Engine, d: &dyn Dialect, table: &TableDefin
             d.quote_identifier("new_table_name")
         ),
     };
-    lines.push(format!("-- {rename_table}"));
-    lines.join("\n") + "\n"
+    lines.push(rename_table);
+    // Every line goes through the one commenting rule: a name holding a line break cannot
+    // end the comment and leave live SQL behind it.
+    commented_out(&lines.join("\n")) + "\n"
 }
 
 fn qualified_text_of(table: &TableDefinition) -> String {
@@ -2988,9 +2994,30 @@ pub fn data_script(
 /// A DDL script with each object's DROP first, commented out, ready to re-create.
 pub fn ddl_with_commented_drop(drop: Option<&str>, create: &str) -> String {
     match drop {
-        Some(d) => format!("-- {};\n\n{create}", d.trim_end_matches(';')),
+        Some(d) => format!(
+            "{};\n\n{create}",
+            commented_out(d.trim_end().trim_end_matches(';'))
+        ),
         None => create.to_string(),
     }
+}
+
+/// `sql` commented out line by line: every line, also after a line break inside a quoted name
+/// (a carriage return alone ends a `--` comment on some engines too), starts with `-- `, so
+/// nothing of it runs; empty lines stay empty. The one rule every "commented out, uncomment to use" script follows.
+pub fn commented_out(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    // The marker goes before the first character of each line; empty lines stay empty.
+    let mut line_start = true;
+    for c in sql.chars() {
+        let breaks = matches!(c, '\n' | '\r');
+        if line_start && !breaks {
+            out.push_str("-- ");
+        }
+        out.push(c);
+        line_start = breaks;
+    }
+    out
 }
 
 /// `name` safe as part of a file name on every system: path separators, the characters Windows
@@ -3482,5 +3509,39 @@ mod tests {
         let all = before.join("\n");
         assert!(all.contains("'Orders'") && all.contains("'Sales'"), "{all}");
         assert!(!all.contains("'ORDERS'"), "{all}");
+    }
+
+    /// Audit cycle 16: a name holding a line break cannot end a comment and leave live SQL.
+    #[test]
+    fn commented_out_sql_comments_every_line() {
+        assert_eq!(
+            commented_out("a\nb\r\nc\rd\n\ne"),
+            "-- a\n-- b\r\n-- c\r-- d\n\n-- e"
+        );
+        let evil = "x\nDROP TABLE important; --";
+        let drop = format!("DROP TABLE \"{evil}\"");
+        let script = ddl_with_commented_drop(Some(&drop), "CREATE TABLE t (a int)");
+        for line in script.lines().take_while(|l| !l.starts_with("CREATE")) {
+            assert!(line.is_empty() || line.starts_with("-- "), "{script}");
+        }
+        let mut table = TableDefinition {
+            name: evil.into(),
+            schema_name: Some("O'Brien".into()),
+            ..Default::default()
+        };
+        table
+            .columns
+            .push(gogosql_abstractions::ColumnDefinition::new("id", "int"));
+        for engine in [Engine::SqlServer, Engine::PostgreSql, Engine::Sqlite] {
+            let template = alter_script_template(engine, &TestDialect, &table);
+            for line in template.lines() {
+                assert!(line.is_empty() || line.starts_with("-- "), "{template}");
+            }
+        }
+        let sql_server = alter_script_template(Engine::SqlServer, &TestDialect, &table);
+        assert!(
+            sql_server.contains("EXEC sp_rename 'O''Brien."),
+            "{sql_server}"
+        );
     }
 }

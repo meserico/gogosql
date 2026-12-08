@@ -5,6 +5,7 @@
 //! once the server is known.
 
 use crate::ddl::MySqlDdlGenerator;
+use chrono::Datelike;
 use gogosql_abstractions::{InferredColumnType, ProviderId, RoutineDefinition, SplitterOptions};
 use gogosql_sql::{DdlGenerator, Dialect};
 use std::sync::{Arc, LazyLock};
@@ -42,10 +43,20 @@ pub enum SessionZone {
 
 impl SessionZone {
     /// The zone from the server's two variables.
+    ///
+    /// For `SYSTEM`, `@@system_time_zone` is usually the abbreviation in force when the server
+    /// started (`CET`, `EST`, `EDT`), which names no rules: several abbreviations are old-style
+    /// zones of the time-zone database with other rules (`EST` never observes daylight saving
+    /// time). Only a full zone name (`Area/City`) or `UTC` is trusted there; anything else is
+    /// [`SessionZone::Unknown`], converted on the server.
     pub fn parse(session: &str, system: &str) -> SessionZone {
         let name = session.trim();
         let name = if name.eq_ignore_ascii_case("SYSTEM") {
-            system.trim()
+            let system = system.trim();
+            if !(system.contains('/') || system.eq_ignore_ascii_case("UTC")) {
+                return SessionZone::Unknown;
+            }
+            system
         } else {
             name
         };
@@ -69,6 +80,19 @@ impl SessionZone {
             SessionZone::Named(tz) => Some(value.with_timezone(tz).naive_local()),
         }
     }
+}
+
+/// A year inside the `TIMESTAMP` range (1971 to 2037) whose calendar is the same as `year`'s:
+/// same weekday on 1 January and same leap status, so a rule such as "last Sunday of March"
+/// falls on the same date. `None` only when no such year exists (never, as the calendar repeats
+/// every 28 years within a century).
+pub fn twin_year(year: i32) -> Option<i32> {
+    let first = chrono::NaiveDate::from_ymd_opt(year, 1, 1)?;
+    let leap = chrono::NaiveDate::from_ymd_opt(year, 2, 29).is_some();
+    (1971..=2037).find(|&y| {
+        chrono::NaiveDate::from_ymd_opt(y, 1, 1).is_some_and(|d| d.weekday() == first.weekday())
+            && chrono::NaiveDate::from_ymd_opt(y, 2, 29).is_some() == leap
+    })
 }
 
 /// `+hh:mm` or `-hh:mm`, the form MySQL gives a fixed session zone.
@@ -318,9 +342,11 @@ impl Dialect for MySqlDialect {
     /// - outside it (before 1970 or after 2038), where `FROM_UNIXTIME` and `CONVERT_TZ` cannot
     ///   convert, the local time computed here with the session zone read when the connection
     ///   opened (its own rules at the value's date, from the bundled time-zone database);
-    /// - outside it with the zone unknown (a dialect not bound to a connection, or a zone name
-    ///   the database does not hold), the UTC time moved by the session zone's offset at the
-    ///   moment of execution.
+    /// - outside it with the zone unknown (a dialect not bound to a connection, `SYSTEM` named
+    ///   by an abbreviation, or a zone name the database does not hold), the UTC time moved by
+    ///   the offset the server's own zone rules give the same day and time of a calendar-twin
+    ///   year inside the range (see [`twin_year`]): the server converts it with
+    ///   `FROM_UNIXTIME`, so the daylight-saving rule of the value's season applies.
     fn datetime_tz_literal(&self, value: &chrono::DateTime<chrono::FixedOffset>) -> String {
         let seconds = value.timestamp();
         if (1..=TIMESTAMP_MAX_EPOCH).contains(&seconds) {
@@ -335,13 +361,22 @@ impl Dialect for MySqlDialect {
                 self.escape_literal(&gogosql_sql::dialect::format_timestamp(&local, ' '))
             );
         }
-        format!(
-            "(CAST({} AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND)",
-            self.escape_literal(&gogosql_sql::dialect::format_timestamp(
-                &value.naive_utc(),
-                ' '
-            ))
-        )
+        let utc = value.naive_utc();
+        let utc_text = self.escape_literal(&gogosql_sql::dialect::format_timestamp(&utc, ' '));
+        let twin = twin_year(utc.date().year())
+            .and_then(|year| utc.with_year(year))
+            .filter(|t| (1..=TIMESTAMP_MAX_EPOCH).contains(&t.and_utc().timestamp()));
+        match twin {
+            // The twin instant's local time minus its UTC time is the zone's offset that season.
+            Some(twin) => format!(
+                "(CAST({utc_text} AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, CAST({} AS DATETIME), FROM_UNIXTIME({})) SECOND)",
+                self.escape_literal(&gogosql_sql::dialect::format_timestamp(&twin, ' ')),
+                twin.and_utc().timestamp()
+            ),
+            None => format!(
+                "(CAST({utc_text} AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND)"
+            ),
+        }
     }
 
     /// MySQL changes a view in place, keeping what was granted on it.

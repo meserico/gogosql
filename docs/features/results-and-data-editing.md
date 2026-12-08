@@ -251,7 +251,7 @@ Results of a single table edit in place; changes are held as pending until appli
   read-only ("no key"), on every engine that edits results (PostgreSQL, SQL Server, Oracle, SQLite from its table
   information, MySQL/MariaDB from `information_schema` read once per table on a side
   connection, ODBC from the driver's primary keys). A key column selected twice still counts
-  once. On MySQL/MariaDB the side connection is opened once and kept; when the server refuses it
+  once. On MySQL/MariaDB the side connection is opened when first needed and closed after a minute without a lookup; when the server refuses it
   (an account allowed a single connection), it is not tried again for a minute. On SQL Server
   the table information is asked after the statement with a 10-second lock timeout (or the
   statement's own, when shorter): a schema lock, Stop or an error there only leaves the result

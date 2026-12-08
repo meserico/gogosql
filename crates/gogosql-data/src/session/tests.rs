@@ -1520,3 +1520,120 @@ fn only_the_leading_words_are_read_even_behind_a_long_comment() {
     let cut = format!("{}COMMIT", " ".repeat(253));
     assert_eq!(leading_words(&cut, &dialect, 4), ["COMMIT"]);
 }
+
+/// Audit cycle 16: an atomic script whose last statement (its COMMIT) fails is rolled back too.
+#[test]
+fn an_atomic_script_failing_on_its_last_statement_is_rolled_back() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    provider.server.log.lock().clear();
+    let mut req = request(vec![
+        statement(0, "BEGIN", StatementKind::TransactionControl),
+        statement(1, "UPDATE t SET a = 1", StatementKind::DataModification),
+        statement(2, "COMMIT FAIL", StatementKind::TransactionControl),
+    ]);
+    req.options.rollback_on_error = true;
+    let (outcome, _) = run(&s, &req);
+    outcome.unwrap();
+    assert_eq!(
+        provider.server.log().last().map(String::as_str),
+        Some("ROLLBACK"),
+        "{:?}",
+        provider.server.log()
+    );
+    assert!(!s.has_pending_transaction());
+}
+
+/// Audit cycle 16: work that brackets itself in its own transaction (an Agent job change) is
+/// refused while the user's transaction is open, before anything runs.
+#[test]
+fn a_script_with_its_own_transaction_waits_for_the_users() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    pending_update(&s);
+    provider.server.log.lock().clear();
+    let mut req = request(vec![statement(
+        0,
+        "BEGIN TRY BEGIN TRANSACTION; COMMIT; END TRY",
+        StatementKind::Other,
+    )]);
+    req.options.own_transaction = true;
+    let error = run(&s, &req).0.unwrap_err();
+    assert_eq!(error_code(&error).as_deref(), Some("GGS-SES-0010"));
+    assert!(provider.server.log().is_empty());
+    assert!(s.has_pending_transaction());
+    s.rollback().unwrap();
+    run(&s, &req)
+        .0
+        .expect("runs once the user's transaction is over");
+}
+
+/// Audit cycle 16: a session-variable change reported during any use of the connection (an MCP
+/// statement, a raw use) has the dialect read again when the gate is released.
+#[test]
+fn every_use_of_the_connection_follows_a_reported_dialect_change() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let reads = || provider.server.dialect_reads.load(Ordering::SeqCst);
+    let before = reads();
+    s.with_connection(|_| {
+        provider
+            .server
+            .session_variables_changed
+            .store(true, Ordering::SeqCst);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(reads(), before + 1);
+    // Nothing reported: nothing read.
+    s.with_connection(|_| Ok(())).unwrap();
+    assert_eq!(reads(), before + 1);
+}
+
+/// Audit cycle 16: Explain analyze of a write in manual-commit mode opens the transaction first
+/// and leaves it pending, as running the statement does.
+#[test]
+fn explain_analyze_follows_manual_commit_mode() {
+    let provider = FakeProvider::new();
+    provider.explains.store(true, Ordering::SeqCst);
+    let s = open(&provider, false);
+    s.set_auto_commit(false).unwrap();
+    provider.server.log.lock().clear();
+    let analyze = gogosql_abstractions::PlanOptions {
+        analyze: true,
+        ..Default::default()
+    };
+    s.explain_with("DELETE FROM orders", analyze, &CancellationToken::none(), 0)
+        .unwrap();
+    assert_eq!(
+        provider.server.log(),
+        vec!["BEGIN".to_string(), "DELETE FROM orders".to_string()]
+    );
+    assert!(s.has_pending_transaction());
+    // A plain explain runs nothing and begins nothing.
+    s.rollback().unwrap();
+    provider.server.log.lock().clear();
+    s.explain_with(
+        "DELETE FROM orders",
+        Default::default(),
+        &CancellationToken::none(),
+        0,
+    )
+    .unwrap();
+    assert!(!provider.server.log().contains(&"BEGIN".to_string()));
+}
+
+/// Audit cycle 16: the keep-alive's reopen runs under the lifetime it took before its thread
+/// started; a close since then keeps the session closed.
+#[test]
+fn a_reopen_under_a_closed_lifetime_keeps_the_session_closed() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let lifetime = s.lifetime.lock().clone();
+    s.close();
+    let connects = provider.server.connects.load(Ordering::SeqCst);
+    let outcome = s.open_under(&lifetime, Some(&lifetime));
+    assert!(matches!(outcome, Err(GgsError::Cancelled)));
+    assert_eq!(s.state(), SessionState::Disconnected);
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), connects);
+}

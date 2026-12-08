@@ -210,7 +210,7 @@ pub(crate) fn connect_live(opts: Opts) -> mysql::Result<Conn> {
 
 /// Asks the server to report changes of the session variables the dialect depends on.
 pub(crate) const TRACK_DIALECT_VARIABLES: &str =
-    "SET SESSION session_track_system_variables = 'time_zone,sql_mode,character_set_results'";
+    "SET SESSION session_track_system_variables = 'time_zone,sql_mode'";
 
 /// Whether a server banner or product name is MariaDB's.
 pub fn is_mariadb(server: &ServerInfo) -> bool {
@@ -313,24 +313,21 @@ impl DatabaseProvider for MySqlProvider {
         server: &ServerInfo,
         connection: &mut dyn DriverConnection,
     ) -> Arc<dyn Dialect> {
-        let mode = connection
-            .query_strings("SELECT @@SESSION.sql_mode", &[])
-            .unwrap_or_default();
-        let no_backslash = mode
-            .first()
-            .is_some_and(|m| m.to_ascii_uppercase().contains("NO_BACKSLASH_ESCAPES"));
-        // The session's time zone, for zoned values outside the TIMESTAMP range.
-        let zone = connection
-            .query("SELECT @@session.time_zone, @@system_time_zone", &[])
+        // One round trip: the mode (backslash escapes) and the time zone (zoned values outside
+        // the TIMESTAMP range).
+        let row = connection
+            .query(
+                "SELECT @@SESSION.sql_mode, @@session.time_zone, @@system_time_zone",
+                &[],
+            )
             .ok()
-            .and_then(|(_, rows)| {
-                let row = rows.into_iter().next()?;
-                let text = |i: usize| row.get(i).and_then(|v| v.to_invariant_string());
-                Some(dialect::SessionZone::parse(
-                    &text(0)?,
-                    &text(1).unwrap_or_default(),
-                ))
-            })
+            .and_then(|(_, rows)| rows.into_iter().next())
+            .unwrap_or_default();
+        let text = |i: usize| row.get(i).and_then(|v| v.to_invariant_string());
+        let no_backslash =
+            text(0).is_some_and(|m| m.to_ascii_uppercase().contains("NO_BACKSLASH_ESCAPES"));
+        let zone = text(1)
+            .map(|session| dialect::SessionZone::parse(&session, &text(2).unwrap_or_default()))
             .unwrap_or_default();
         MySqlDialect::for_session(is_mariadb(server), !no_backslash, zone)
     }

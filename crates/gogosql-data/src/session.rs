@@ -37,11 +37,15 @@ type SharedStateListener = Arc<dyn Fn(SessionState, SessionState) + Send + Sync>
 pub type SessionStateListener = Box<dyn Fn(SessionState, SessionState) + Send + Sync>;
 
 type SharedCancel = Arc<dyn Fn() + Send + Sync>;
-/// The held connection. Releasing it stamps the session's last activity, so the time a
-/// session has been idle is measured from the end of its last statement.
+/// The held connection. Releasing it is the one place that closes every use of the connection:
+/// a session-variable change the server reported during the use (MySQL's `SET sql_mode` or
+/// `SET time_zone`, run by the editor, an MCP client, a procedure or a grid write) has the
+/// session's dialect read again, so no later command builds SQL with a stale one; and the
+/// session's last activity is stamped, so the time a session has been idle is measured from the
+/// end of its last statement.
 struct Gate<'a> {
     guard: MutexGuard<'a, Option<Box<dyn DriverConnection>>>,
-    activity: &'a Activity,
+    session: &'a Session,
 }
 
 impl std::ops::Deref for Gate<'_> {
@@ -59,7 +63,10 @@ impl std::ops::DerefMut for Gate<'_> {
 
 impl Drop for Gate<'_> {
     fn drop(&mut self) {
-        self.activity.touch();
+        if let Some(conn) = self.guard.as_mut() {
+            self.session.refresh_dialect(conn.as_mut(), None);
+        }
+        self.session.activity.touch();
     }
 }
 
@@ -455,6 +462,18 @@ impl Session {
     /// session open. A [`Session::close`] while connecting wins: the new connection (and any
     /// tunnel made for it) is dropped and the session stays disconnected.
     pub fn open(&self, cancel: &CancellationToken) -> GgsResult<()> {
+        self.open_under(cancel, None)
+    }
+
+    /// [`Session::open`] under the lifetime `under` when given (the keep-alive's reopen, which
+    /// took the lifetime before its thread started), else the session's current one. A close
+    /// since `under` was taken cancelled it: the reopen then gives up, and the session the user
+    /// closed stays closed.
+    fn open_under(
+        &self,
+        cancel: &CancellationToken,
+        under: Option<&CancellationToken>,
+    ) -> GgsResult<()> {
         if self.state() == SessionState::Open {
             return Ok(());
         }
@@ -467,7 +486,13 @@ impl Session {
         if self.state() == SessionState::Open {
             return Ok(());
         }
-        let lifetime = self.lifetime.lock().clone();
+        let lifetime = match under {
+            Some(token) => token.clone(),
+            None => self.lifetime.lock().clone(),
+        };
+        if lifetime.is_cancelled() {
+            return Err(GgsError::Cancelled);
+        }
         self.set_state(SessionState::Connecting);
 
         let opened = (|| -> GgsResult<OpenedConnection> {
@@ -624,7 +649,7 @@ impl Session {
             if let Some(guard) = self.connection.try_lock_for(Duration::from_millis(50)) {
                 let mut gate = Gate {
                     guard,
-                    activity: &self.activity,
+                    session: self,
                 };
                 self.activity.touch();
                 if self.close_requested.swap(false, Ordering::SeqCst)
@@ -798,11 +823,13 @@ impl Session {
             return;
         }
         let session = Arc::clone(self);
+        // Taken now, not on the thread: a close between this tick and the thread's start
+        // cancels this very token, so the reopen never brings back a session the user closed.
+        let lifetime = self.lifetime.lock().clone();
         let spawned = std::thread::Builder::new()
             .name("gogosql-reconnect".into())
             .spawn(move || {
-                let lifetime = session.lifetime.lock().clone();
-                if session.open(&lifetime).is_ok() {
+                if session.open_under(&lifetime, Some(&lifetime)).is_ok() {
                     session.reopen_on_use.store(false, Ordering::SeqCst);
                     session.reconnected.store(true, Ordering::SeqCst);
                 }
@@ -1007,11 +1034,12 @@ impl Session {
         on_result: &mut dyn FnMut(StatementResult),
     ) -> GgsResult<()> {
         use gogosql_abstractions::connection_options::ReconnectPolicy;
-        // An all-or-nothing script brackets itself in its own transaction (and SQLite's
-        // foreign-key switch, which cannot change inside one, so a savepoint cannot hold it):
-        // its rollback must never end the user's own pending work, so it is refused first.
-        if request.options.rollback_on_error && self.in_transaction() {
-            return Err(crate::errors::atomic_script_needs_commit());
+        // A script that brackets itself in its own transaction (an all-or-nothing rebuild with
+        // SQLite's foreign-key switch, which cannot change inside one, so a savepoint cannot hold
+        // it; an Agent job change ending in COMMIT or ROLLBACK) must never end the user's own
+        // pending work, so it is refused first.
+        if request.options.needs_own_transaction() {
+            self.refuse_inside_user_transaction()?;
         }
         if ReconnectPolicy::of(&self.descriptor) != ReconnectPolicy::ReconnectAndRetry {
             return self.execute_once(request, context, cancel, on_result);
@@ -1149,14 +1177,19 @@ impl Session {
             on_result,
             &mut stopped_early,
         );
-        let failed = stopped_early || outcome.is_err();
-        if failed && request.options.rollback_on_error {
+        // A failure of the last statement counts too: it does not stop the batch early, yet an
+        // atomic script that failed there (its COMMIT refused) must still be rolled back.
+        let failed = stopped_early || !matches!(outcome, Ok(false));
+        let rolled_back = failed && request.options.rollback_on_error;
+        if rolled_back {
             // An atomic script (a table rebuild) never leaves its transaction open; there may
             // be none left to roll back (SQLite's `INSERT OR ROLLBACK` already did).
             let _ = conn.rollback();
             self.transaction.lock().clear_pending();
         }
-        conn.script_finished(failed);
+        // An ordinary script that ran to its end keeps what it set, even when its last statement
+        // failed; a rolled-back one puts its switches back.
+        conn.script_finished(stopped_early || outcome.is_err() || rolled_back);
         outcome
     }
 
@@ -1400,7 +1433,11 @@ impl Session {
             in_transaction: self.transaction.lock().in_transaction(),
             ..options.clone()
         };
-        let (results, _) = conn.run(&statement.text, &[], &options, cancel)?;
+        let outcome = conn.run(&statement.text, &[], &options, cancel);
+        // Whatever its outcome, a statement that set a variable the dialect depends on has the
+        // next one built with the dialect read again.
+        self.refresh_dialect(conn, Some(&statement.text));
+        let (results, _) = outcome?;
         self.track_transaction(dialect, statement);
         Ok(results)
     }
@@ -1850,7 +1887,7 @@ impl Session {
         if closed.native {
             conn.close_row_cursor();
             self.end_cursor_transaction_if_idle(conn, true);
-            self.follow_dialect_after_cursor(conn);
+            self.refresh_dialect(conn, None);
             return;
         }
         let options = CommandOptions {
@@ -1866,15 +1903,17 @@ impl Session {
             )
             .is_ok();
         self.end_cursor_transaction_if_idle(conn, ok);
-        self.follow_dialect_after_cursor(conn);
+        self.refresh_dialect(conn, None);
     }
 
-    /// A result read to its end (or closed) delivers the server's last report, which waited
-    /// while the result was open: a session-variable change it carries is followed now, before
-    /// the next statement, never after it.
-    fn follow_dialect_after_cursor(&self, conn: &mut dyn DriverConnection) {
+    /// Reads the session's dialect again when the server reported a change of the variables it
+    /// depends on, or `sql` (a statement just run) sets one. Called after a cursor is read to its
+    /// end or closed (the server's last report waited while the result was open), after each
+    /// MCP statement, and whenever the gate is released ([`Gate`]'s drop), so every path that
+    /// ran SQL on the connection leaves the dialect current.
+    fn refresh_dialect(&self, conn: &mut dyn DriverConnection, sql: Option<&str>) {
         let mut dialect = self.dialect();
-        self.follow_dialect(conn, &mut dialect, None);
+        self.follow_dialect(conn, &mut dialect, sql);
     }
 
     /// Closes every open cursor: a new run, a write, or the end of a transaction.
@@ -1900,7 +1939,7 @@ impl Session {
                 .is_ok();
         }
         self.end_cursor_transaction_if_idle(conn, ok);
-        self.follow_dialect_after_cursor(conn);
+        self.refresh_dialect(conn, None);
     }
 
     /// Ends the transaction begun only for cursors once none is left: committed (it only read),
@@ -1979,6 +2018,15 @@ impl Session {
     /// not run then: beginning one would commit or nest the user's work.
     pub fn in_transaction(&self) -> bool {
         self.transaction.lock().in_transaction()
+    }
+
+    /// The one rule for work that opens and ends a transaction of its own: refused
+    /// (GGS-SES-0010) while the user has one open on the connection, which it would end too.
+    pub fn refuse_inside_user_transaction(&self) -> GgsResult<()> {
+        if self.in_transaction() {
+            return Err(crate::errors::atomic_script_needs_commit());
+        }
+        Ok(())
     }
 
     pub fn commit(&self) -> GgsResult<()> {
@@ -2516,7 +2564,19 @@ impl Session {
         }
         let limits = crate::provider::PlanLimits::new(cancel, timeout_seconds);
         self.with_connection_cancellable(cancel, |conn| {
-            reader.explain_with(conn, dialect.as_ref(), sql, options, limits)
+            if !options.analyze {
+                return reader.explain_with(conn, dialect.as_ref(), sql, options, limits);
+            }
+            // The analysed statements really run, under the transaction rules running them
+            // follows: in manual-commit mode a write opens the transaction first and stays
+            // pending for the user to commit or roll back, and what the server says about the
+            // transaction afterwards is taken in.
+            for statement in dialect.split(sql) {
+                self.begin_if_manual(conn, dialect.as_ref(), &statement)?;
+            }
+            let plan = reader.explain_with(conn, dialect.as_ref(), sql, options, limits);
+            self.sync_transaction_with_server(conn);
+            plan
         })
     }
 

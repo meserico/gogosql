@@ -244,6 +244,10 @@ pub struct ApplySql {
     /// The script opens its own transaction (a table rebuild): it stops at the first error and
     /// the transaction is rolled back, the foreign-key switch put back.
     rollback_on_error: bool,
+    /// The statements open and end a transaction of their own (a SQL Server Agent job change):
+    /// refused while the user has one open (see
+    /// [`gogosql_abstractions::ExecutionOptions::own_transaction`]).
+    own_transaction: bool,
     /// Set for a script too large to show whole.
     large: Option<LargeScript>,
     /// Set when the shown text is masked: it is read-only, never copied or opened in an
@@ -318,6 +322,7 @@ impl ApplySql {
             prepared: None,
             atomic: false,
             rollback_on_error: false,
+            own_transaction: false,
             large: None,
             mask: None,
             progress: None,
@@ -387,6 +392,13 @@ impl ApplySql {
     /// rolls it back (see [`gogosql_abstractions::ExecutionOptions::rollback_on_error`]).
     pub fn rollback_on_error(mut self, value: bool) -> Self {
         self.rollback_on_error = value;
+        self
+    }
+
+    /// The statements bracket themselves in a transaction of their own, which would end the
+    /// user's open one too: the run is refused while one is open.
+    pub fn own_transaction(mut self, value: bool) -> Self {
+        self.own_transaction = value;
         self
     }
 
@@ -605,6 +617,7 @@ impl ApplySql {
         let mask = self.mask.clone().unwrap_or_default();
         let stop_on_error = !self.continue_on_error || self.rollback_on_error;
         let rollback_on_error = self.rollback_on_error;
+        let own_transaction = self.own_transaction;
         // Only the statements as prepared are atomic: an edited text is an ordinary script.
         let atomic =
             self.atomic && matches!(&self.prepared, Some((shown, _)) if *shown == self.sql);
@@ -621,6 +634,7 @@ impl ApplySql {
                     command_timeout_seconds: 0,
                     stop_on_error,
                     rollback_on_error,
+                    own_transaction,
                     ..Default::default()
                 },
             };

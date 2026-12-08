@@ -205,18 +205,21 @@ impl JobEditor {
 }
 
 /// The preview-and-run dialog for a job's statements; read-only connections refuse them there.
-/// `atomic` runs them in one transaction (the editor's changes, where the scheduler allows it).
+/// `editor` is the scheduler whose job editor made the statements: its changes run in one
+/// transaction where it allows it, and are refused while the user has a transaction open where
+/// they bracket themselves in one (SQL Server Agent). Single actions pass `None`.
 fn apply(
     session: &Arc<Session>,
     title: String,
     statements: Vec<String>,
     drop: bool,
-    atomic: bool,
+    editor: Option<JobFlavour>,
 ) -> AppCommand {
     let shown = statements.join(";\n\n");
     let mut dialog = ApplySql::new(session.clone(), title, shown.clone())
         .statements(shown, statements)
-        .atomic(atomic);
+        .atomic(editor.is_some_and(JobFlavour::atomic))
+        .own_transaction(editor.is_some_and(JobFlavour::own_transaction));
     if drop {
         dialog = dialog.destructive();
     }
@@ -269,7 +272,7 @@ pub fn job_menu(
             t(key).to_string(),
             vec![flavour.set_enabled(d.as_ref(), &job, on)],
             false,
-            false,
+            None,
         ));
     }
     let run = flavour.run_now(d.as_ref(), &job);
@@ -285,7 +288,7 @@ pub fn job_menu(
             tf("Jobs_RunTitle", &[&job.name]),
             vec![sql],
             false,
-            false,
+            None,
         ));
     }
     if entry(ui, icons::DELETE, "Jobs_Delete", None) {
@@ -294,7 +297,7 @@ pub fn job_menu(
             tf("Jobs_DeleteTitle", &[&job.name]),
             vec![flavour.drop(d.as_ref(), &job)],
             true,
-            false,
+            None,
         ));
     }
 }
@@ -554,7 +557,7 @@ impl Overlay for JobEditor {
                         title.to_string(),
                         list,
                         false,
-                        self.flavour.atomic(),
+                        Some(self.flavour),
                     ));
                     result = OverlayResult::Close;
                 }

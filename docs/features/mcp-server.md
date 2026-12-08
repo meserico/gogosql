@@ -285,7 +285,10 @@ Read-only still refuses them all, and Read-write runs procedure calls only.
   pending indicator as the editor's do, so a later MCP read is refused rather than ending that
   transaction, and closing the app rolls it back. When the work of a read wrapper could not be
   closed and the connection is dropped, a transaction pending on it is reported as lost
-  (`GGS-TX-0002`) on the next use, before reconnecting.
+  (`GGS-TX-0002`) on the next use, before reconnecting. A `SET sql_mode` or `SET time_zone` an MCP
+  client runs on MySQL or MariaDB (or a procedure it calls that runs one) has the connection's
+  string and time rules read again before anything else uses the connection, as after the
+  editor's own statements, so grid writes and imports never escape text with stale rules.
 
   | Engine | How a read runs | What is still possible |
   |---|---|---|

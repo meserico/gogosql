@@ -202,7 +202,7 @@ Copies tables from one connection to another, of the same engine or a different 
   - The copy writes through a connection of its own to the target, opened from the same
     connection settings for the whole run and closed at its end: its transactions, switched-off
     checks and `IDENTITY_INSERT` never reach the connection the editor uses, nor a transaction
-    left open there. A database that lives only in its connection (SQLite or DuckDB in memory)
+    left open there. A database that lives only in its connection (DuckDB, or SQLite in memory: the Memory mode, `:memory:`, or a `file:` URI with `mode=memory` not shared with `cache=shared`)
     is written through the editor's connection instead, and refused while a transaction is open
     on it (`GGS-SES-0009`).
   - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
@@ -210,8 +210,11 @@ Copies tables from one connection to another, of the same engine or a different 
     held whole; a time with an offset copied to MySQL is stored as that instant in the session's
     time zone, converted with that zone's rules at the value's own date (daylight saving time
     included): by the server inside the `TIMESTAMP` range, and outside it (before 1970 or after
-    2038) by GoGoSql with the session's zone, read when the connection opens and again, before the next statement, after a `SET time_zone` (or `SET sql_mode`) changes it, a change made inside a stored procedure included (the server reports it through session-state tracking). Only a zone name
-    the bundled time-zone database does not hold falls back to the zone's current offset.
+    2038) by GoGoSql with the session's zone, read when the connection opens and again, before the next statement, after a `SET time_zone` (or `SET sql_mode`) changes it, a change made inside a stored procedure included (the server reports it through session-state tracking). A zone the client
+    cannot name (a name the bundled time-zone database does not hold, or `SYSTEM` on a server
+    whose system zone is only an abbreviation such as `EST`) is converted by the server, with the
+    offset its own zone gives the same day and time of a year inside the range with the same
+    calendar.
   - Disable foreign-key checks switches them off before the target is emptied or dropped (so
     Empty first and Drop and create work on a table other tables refer to, on SQLite, MySQL and
     PostgreSQL; SQL Server's switch belongs to the table and follows its creation), and returns

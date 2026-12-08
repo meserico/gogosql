@@ -22,6 +22,19 @@ pub struct ExecutionOptions {
     /// connection put back a switch the script changed, SQLite's foreign keys): for scripts
     /// that must apply whole or not at all, such as a table rebuild. Implies stopping there.
     pub rollback_on_error: bool,
+    /// The script brackets itself in a transaction of its own and ends it with COMMIT or
+    /// ROLLBACK (a SQL Server Agent job change): with the user's transaction open it would end
+    /// that one too, so it is refused first (see [`ExecutionOptions::needs_own_transaction`]).
+    pub own_transaction: bool,
+}
+
+impl ExecutionOptions {
+    /// Whether the script must not run inside the user's open transaction: it opens and ends a
+    /// transaction of its own ([`Self::own_transaction`]), or rolls back whatever is open when it
+    /// fails ([`Self::rollback_on_error`]). The one rule the session refuses such work by.
+    pub fn needs_own_transaction(&self) -> bool {
+        self.own_transaction || self.rollback_on_error
+    }
 }
 
 impl Default for ExecutionOptions {
@@ -33,6 +46,7 @@ impl Default for ExecutionOptions {
             commit_every: 0,
             keep_cursor: false,
             rollback_on_error: false,
+            own_transaction: false,
         }
     }
 }

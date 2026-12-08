@@ -841,6 +841,38 @@ fn transfer_zoned_value_before_1970_uses_the_session_zone() {
     );
 }
 
+/// With the session zone unknown to the client (`SYSTEM` named by an abbreviation), a zoned
+/// value outside the TIMESTAMP range is converted on the server, with the offset the session
+/// zone gives the same day of a calendar-twin year: summer time for a July date in a named zone.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn transfer_zoned_value_before_1970_with_an_unknown_zone_uses_the_server_rules() {
+    use gogosql_provider_mysql::dialect::MySqlDialect;
+    use gogosql_sql::Dialect;
+    let s = session();
+    let unbound = MySqlDialect::for_server(false, true);
+    let at = chrono::DateTime::parse_from_rfc3339("1969-07-20T20:17:00+00:00").unwrap();
+    let literal = unbound.format_literal(&gogosql_abstractions::Value::DateTimeTz(at));
+    exec_raw(&s, "SET time_zone = '+03:00'");
+    let r = rows(&s, &format!("SELECT CAST({literal} AS CHAR)"));
+    assert_eq!(
+        r[0][0].as_deref(),
+        Some("1969-07-20 23:17:00.000000"),
+        "{literal}"
+    );
+    // A named zone, when the server has the zone tables: Rome was on summer time (+02:00).
+    let named = s.with_connection(|c| c.execute("SET time_zone = 'Europe/Rome'", &[]));
+    if named.is_ok() {
+        let r = rows(&s, &format!("SELECT CAST({literal} AS CHAR)"));
+        assert_eq!(
+            r[0][0].as_deref(),
+            Some("1969-07-20 22:17:00.000000"),
+            "{literal}"
+        );
+    }
+    exec_raw(&s, "SET time_zone = SYSTEM");
+}
+
 /// The dialect follows the session's variables statement by statement, a change made inside a
 /// stored procedure included (session-state tracking): `time_zone` set in a procedure changes
 /// how a zoned value is converted, `sql_mode` with NO_BACKSLASH_ESCAPES set in a batch how a

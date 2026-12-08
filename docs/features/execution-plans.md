@@ -20,7 +20,10 @@ Show the plan the engine would use, or run the statement and show what really ha
 - **Notes:** explain analyze really executes the statement, including its writes, so it meets the
   connection's safety rules as running it does: blocks, the confirmation of writes (whose "Run
   anyway" explains it again) and, on a read-only connection, the refusal of anything not known to
-  only read (`GGS-RO-0001`), on every engine. Cancel
+  only read (`GGS-RO-0001`), on every engine. It follows the transaction rules of running too: in
+  manual-commit mode a write that is analyzed opens the transaction first and stays pending (with
+  the pending indicator) until you commit or roll back, and with a transaction of your own open it
+  runs inside it. Cancel
   Execution (Shift+F5) stops an explain, and the **Statement timeout** of Preferences bounds it as
   it bounds a query. A plan-mode switch (SQL Server's `SHOWPLAN_XML` and `STATISTICS XML`) is
   always turned off afterwards, even after a failure or Stop, within a bounded time. A plain
