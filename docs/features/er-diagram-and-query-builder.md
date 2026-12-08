@@ -157,6 +157,8 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   (`NULL`, `TRUE`, `CURRENT_DATE`…) are never read as columns: `WHERE 1 = 1` or `SELECT 0 AS
   flag` is listed as not representable. A `*` next to other columns is listed too (a lone `*`
   is every column). `ORDER BY n` counts the statement's own select-list items and is read only
-  when item `n` was read as a plain column, otherwise it is listed. A three-part source
+  when item `n` was read as a plain column, otherwise it is listed; so is a sort by the alias of
+  an aggregate (`ORDER BY cnt`). Only `LIMIT n` and `FETCH FIRST|NEXT n ROWS ONLY` become the row
+  limit: `FETCH … PERCENT` and `WITH TIES` are listed. A three-part source
   (`db.dbo.t`) keeps its database; `db..t` is listed. An empty string in an IN list
   (`IN ('', 'x')`) is kept as a value.

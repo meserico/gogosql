@@ -153,3 +153,14 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Data: sessions, jobs and MCP execution (cycle 16)](2026-12-08-c16-data-session-jobs.md) | 1 | 3 | 4 | Fixed |
 | [Providers and vendored drivers, follow-up (cycle 16)](2026-12-08-c16-providers-followup.md) | 0 | 1 | 4 | Fixed |
+
+## Cycle 17 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: workspace, safety and plugins (cycle 17)](2026-12-08-c17-ui-workspace.md) | 0 | 1 | 3 | Fixed |
+| [SQL views, secret store and atomic writes (cycle 17)](2026-12-08-c17-sql-persistence.md) | 0 | 2 | 2 | Fixed |
+| [SQL: guard, classifier, readers, formatter, coverage pass (cycle 17)](2026-12-08-c17-sql-coverage.md) | 1 | 4 | 3 | Fixed |
+| [Interface: MCP server and grid, coverage pass (cycle 17)](2026-12-08-c17-mcp-grid-coverage.md) | 0 | 3 | 1 | Fixed |
+| [Interface: results, workbench, widgets, coverage pass (cycle 17)](2026-12-08-c17-results-workbench-coverage.md) | 1 | 6 | 13 | Fixed |
+| [DDL generation, core and persistence, coverage pass (cycle 17)](2026-12-08-c17-ddl-core-persistence.md) | 0 | 1 | 4 | Fixed |

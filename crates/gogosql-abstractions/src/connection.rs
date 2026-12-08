@@ -104,6 +104,9 @@ pub struct ConnectionStringPair<'a> {
     pub value: std::borrow::Cow<'a, str>,
     /// Byte range of the value as written (braces included, surrounding spaces excluded).
     pub span: std::ops::Range<usize>,
+    /// Byte range of the whole `key=value` segment, from the key to the end of the value (the
+    /// separating `;` excluded).
+    pub segment: std::ops::Range<usize>,
 }
 
 /// Reads a `;`-separated `key=value` connection string with the ODBC rules: a value in braces
@@ -177,10 +180,12 @@ pub fn parse_connection_string(text: &str) -> Result<Vec<ConnectionStringPair<'_
             )
         };
         i += 1; // ';'
+        let segment = start..value.1.end;
         pairs.push(ConnectionStringPair {
             key,
             value: value.0,
             span: value.1,
+            segment,
         });
     }
     Ok(pairs)
@@ -215,6 +220,95 @@ pub fn mask_connection_string(text: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(out)
 }
 
+/// Whether a parameter holds a whole `key=value;` connection string (the ODBC provider's
+/// `ConnectionString`), whose secret pairs are masked in `Debug` and kept out of the
+/// connections file like a password parameter.
+pub fn is_connection_string_name(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("connectionstring")
+}
+
+/// The keys of a connection string whose values are passwords, compared case-insensitively:
+/// they are kept in the secret store, never in the connections file or a password-free export.
+pub const CONNECTION_STRING_SECRET_KEYS: [&str; 2] = ["Pwd", "Password"];
+
+/// A connection string value as written: braced (with `}` doubled) when it would otherwise
+/// end early or lose its edge spaces. The one writer of values, read back by
+/// [`parse_connection_string`].
+pub fn connection_string_value(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.contains([';', '{', '}']) || value.starts_with(' ') || value.ends_with(' ') {
+        std::borrow::Cow::Owned(format!("{{{}}}", value.replace('}', "}}")))
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// Splits the password pairs ([`CONNECTION_STRING_SECRET_KEYS`]) out of a connection string:
+/// the text without them (everything else as the user wrote it) and the pairs taken out, with
+/// their keys as written and their values unbraced. `None` when there is nothing to take out,
+/// or the text does not parse (it is then left as it is).
+pub fn split_connection_string_secrets(text: &str) -> Option<(String, Vec<(String, String)>)> {
+    let pairs = parse_connection_string(text).ok()?;
+    let is_secret = |key: &str| {
+        CONNECTION_STRING_SECRET_KEYS
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(key))
+    };
+    let secrets: Vec<&ConnectionStringPair<'_>> =
+        pairs.iter().filter(|p| is_secret(p.key)).collect();
+    if secrets.is_empty() {
+        return None;
+    }
+    let mut kept = String::with_capacity(text.len());
+    let mut copied = 0;
+    for pair in &secrets {
+        kept.push_str(&text[copied..pair.segment.start]);
+        // The `;` after the pair goes with it.
+        copied = match text[pair.segment.end..].find(';') {
+            Some(at) => pair.segment.end + at + 1,
+            None => text.len(),
+        };
+    }
+    kept.push_str(&text[copied..]);
+    let kept = kept.trim().trim_end_matches(';').to_string();
+    let taken = secrets
+        .into_iter()
+        .map(|p| (p.key.to_string(), p.value.clone().into_owned()))
+        .collect();
+    Some((kept, taken))
+}
+
+/// The key under which a whole connection string is kept in the secret store, for a string
+/// that cannot be parsed but names a password: the pair cannot be cut out, so the whole text
+/// goes, and the connections file keeps nothing of it.
+pub const WHOLE_CONNECTION_STRING: &str = "*";
+
+/// Whether `text` does not parse as a connection string yet names a password (`pwd=` or
+/// `password=`, any case, blanks allowed before the `=`): such a string can only be kept whole
+/// in the secret store.
+pub fn is_unparsed_secret_connection_string(text: &str) -> bool {
+    if parse_connection_string(text).is_ok() {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    ["pwd", "password"].iter().any(|key| {
+        lower
+            .match_indices(key)
+            .any(|(at, _)| lower[at + key.len()..].trim_start().starts_with('='))
+    })
+}
+
+/// Puts a pair taken out by [`split_connection_string_secrets`] back at the end of `text`.
+pub fn append_connection_string_pair(text: &mut String, key: &str, value: &str) {
+    let trimmed = text.trim_end().len();
+    text.truncate(trimmed);
+    if !text.is_empty() && !text.ends_with(';') {
+        text.push(';');
+    }
+    text.push_str(key);
+    text.push('=');
+    text.push_str(&connection_string_value(value));
+}
+
 impl std::fmt::Debug for ConnectionDescriptor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // A connection string (the ODBC provider's) carries its password inside the text.
@@ -224,7 +318,7 @@ impl std::fmt::Debug for ConnectionDescriptor {
             .map(|(k, v)| {
                 let shown = if is_secret_name(k) && !v.is_empty() {
                     std::borrow::Cow::Borrowed(MASKED)
-                } else if k.to_ascii_lowercase().contains("connectionstring") {
+                } else if is_connection_string_name(k) {
                     mask_connection_string(v)
                 } else {
                     std::borrow::Cow::Borrowed(v.as_str())
@@ -495,5 +589,47 @@ mod debug_tests {
         for malformed in ["Driver={unterminated", "JustAWord", "=value", "Driver={x}y"] {
             assert!(parse_connection_string(malformed).is_err(), "{malformed}");
         }
+    }
+}
+
+#[cfg(test)]
+mod connection_string_secret_tests {
+    use super::*;
+
+    #[test]
+    fn password_pairs_are_split_out_and_put_back() {
+        let text = "Driver={X; Y};Pwd={a;b}}c} ;Uid=u; password=p2";
+        let (kept, taken) = split_connection_string_secrets(text).unwrap();
+        assert_eq!(kept, "Driver={X; Y};Uid=u");
+        assert_eq!(
+            taken,
+            [
+                ("Pwd".to_string(), "a;b}c".to_string()),
+                ("password".to_string(), "p2".to_string())
+            ]
+        );
+        let mut back = kept.clone();
+        for (k, v) in &taken {
+            append_connection_string_pair(&mut back, k, v);
+        }
+        let reread: Vec<(String, String)> = parse_connection_string(&back)
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.key.to_string(), p.value.into_owned()))
+            .collect();
+        assert!(reread.contains(&("Pwd".into(), "a;b}c".into())));
+        assert!(reread.contains(&("Driver".into(), "X; Y".into())));
+        assert!(split_connection_string_secrets("Dsn=x;Uid=u").is_none());
+        assert!(split_connection_string_secrets("Pwd={unclosed").is_none());
+        let (kept, _) = split_connection_string_secrets("PWD=x").unwrap();
+        assert_eq!(kept, "");
+    }
+
+    #[test]
+    fn an_unparsable_string_naming_a_password_is_recognised() {
+        assert!(is_unparsed_secret_connection_string("Dsn=x;Pwd ={broken"));
+        assert!(is_unparsed_secret_connection_string("garbage;PASSWORD=s"));
+        assert!(!is_unparsed_secret_connection_string("Dsn=x;Pwd=y"));
+        assert!(!is_unparsed_secret_connection_string("Dsn={broken"));
     }
 }

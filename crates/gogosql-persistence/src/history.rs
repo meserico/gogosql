@@ -11,7 +11,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::json::{JsonFile, to_camel_case, to_pascal_case, to_pretty_bytes};
+use crate::json::{JsonFile, to_camel_case};
 
 /// Properties whose keys are user data and keep their casing in the file.
 const OPAQUE: &[&str] = &["formatSettings"];
@@ -125,10 +125,7 @@ impl<E: HistoryRecord> JsonHistoryStore<E> {
     }
 
     fn write_file(&self, entries: &[E]) -> GgsResult<()> {
-        let value = serde_json::to_value(entries)
-            .map_err(|e| crate::errors::file_failed(self.file.path(), e))?;
-        self.file
-            .write(&to_pretty_bytes(&to_pascal_case(value, OPAQUE)))
+        self.file.save_pascal(entries, OPAQUE)
     }
 }
 

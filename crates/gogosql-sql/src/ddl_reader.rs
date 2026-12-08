@@ -242,9 +242,16 @@ const COLUMN_STOPWORDS: &[&str] = &[
     "COMMENT",
     "AS",
     "ON",
-    "CHARACTER",
     "CHARSET",
 ];
+
+/// Whether the token at `i` starts a column clause: a stopword, or `CHARACTER SET` (a bare
+/// `CHARACTER` is a type: `character varying(100)`, `CHARACTER(3)`).
+fn is_column_clause(item: &[Tok], i: usize) -> bool {
+    let t = &item[i];
+    COLUMN_STOPWORDS.iter().any(|w| t.is(w))
+        || (t.is("CHARACTER") && item.get(i + 1).is_some_and(|n| n.is("SET")))
+}
 
 fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &mut usize) {
     let Some(first) = item.first() else { return };
@@ -258,7 +265,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             depth += 1;
         } else if t.punct(")") {
             depth -= 1;
-        } else if depth == 0 && COLUMN_STOPWORDS.iter().any(|w| t.is(w)) {
+        } else if depth == 0 && is_column_clause(item, i) {
             break;
         }
         i += 1;
@@ -288,7 +295,7 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
                     depth += 1;
                 } else if t.punct(")") {
                     depth -= 1;
-                } else if depth == 0 && end > start && COLUMN_STOPWORDS.iter().any(|w| t.is(w)) {
+                } else if depth == 0 && end > start && is_column_clause(item, end) {
                     break;
                 }
                 end += 1;
@@ -443,10 +450,18 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
             let at = body.iter().position(|t| t.punct("("));
             if let Some((cols, _)) = at.and_then(|at| name_list(&body[at..])) {
                 // MySQL: UNIQUE KEY name (cols) / KEY name (cols).
+                // The name stands right after the keyword: `UNIQUE [KEY|INDEX] name (`,
+                // `KEY|INDEX name (`; any other token before the bracket (`NULLS NOT DISTINCT`)
+                // is no name.
+                let keyword_end =
+                    if unique && body.get(1).is_some_and(|t| t.is("KEY") || t.is("INDEX")) {
+                        2
+                    } else {
+                        1
+                    };
                 let inline_name = at
-                    .filter(|at| *at >= 2)
-                    .map(|at| unquote(&body[at - 1].text).into_owned())
-                    .filter(|n| !n.eq_ignore_ascii_case("KEY") && !n.eq_ignore_ascii_case("INDEX"));
+                    .filter(|at| *at == keyword_end + 1)
+                    .map(|at| unquote(&body[at - 1].text).into_owned());
                 let name = constraint_name.clone().or(inline_name).unwrap_or_else(|| {
                     let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
                     format!(
@@ -889,6 +904,21 @@ fn push_stored_key(keys: &mut Vec<StoredForeignKey>, tokens: &[Tok], columns: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn character_types_keep_their_name() {
+        let read = read(
+            "CREATE TABLE t (a character varying(100) NOT NULL, b CHARACTER(3), \
+             c VARCHAR(10) CHARACTER SET utf8mb4, UNIQUE NULLS NOT DISTINCT (a));",
+            &SplitterOptions::default(),
+        );
+        let t = &read.tables[0];
+        assert_eq!(t.columns[0].type_name, "character varying(100)");
+        assert!(!t.columns[0].is_nullable);
+        assert_eq!(t.columns[1].type_name, "CHARACTER(3)");
+        assert_eq!(t.columns[2].type_name, "VARCHAR(10)");
+        assert_eq!(t.indexes[0].name, "uq_t_a");
+    }
 
     #[test]
     fn clauses_after_an_inline_reference_stay_the_columns() {

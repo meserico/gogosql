@@ -486,7 +486,7 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                 });
             }
             crate::workspace::menus::database_menu(ui, state, ctx.has_session);
-            crate::workbench::menus::database_menu(ui, state, ctx.has_session);
+            crate::workbench::menus::database_menu(ui, state);
         });
 
         ui.menu_button(t("Menu_Tools"), |ui| {

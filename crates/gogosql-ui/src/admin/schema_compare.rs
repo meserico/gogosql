@@ -579,29 +579,8 @@ impl SchemaCompare {
 /// generator). With `objects`, views, materialized views, procedures, functions, sequences and
 /// triggers are compared too, by their CREATE scripts, when both sides are the same engine
 /// (routine code is not translated between engines). A Template Method: the document and the
-/// MCP tool supply only the inputs.
-pub fn compare_live(
-    source: &Session,
-    node: &MetadataNode,
-    target: &Session,
-    container: &str,
-    include_drops: bool,
-    objects: bool,
-) -> GgsResult<Vec<Row>> {
-    compare_live_with(
-        source,
-        node,
-        target,
-        container,
-        include_drops,
-        objects,
-        &CompareOptions::default(),
-        &gogosql_abstractions::CancellationToken::none(),
-    )
-}
-
-/// [`compare_live`] with exclusion options; `cancel` stops it between steps (and between the
-/// objects read by script).
+/// MCP tool supply only the inputs. `options` leaves objects out; `cancel` stops it between
+/// steps (and between the objects read by script).
 #[allow(clippy::too_many_arguments)]
 pub fn compare_live_with(
     source: &Session,

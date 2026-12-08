@@ -1807,6 +1807,7 @@ impl<'a> Statement<'a, '_> {
         let program = self.has_word(i, "PROGRAM");
         let std = self.has_word(i, "STDIN") || self.has_word(i, "STDOUT");
         let any = self.rules.any;
+        let from_database = self.w(i + 1) == "FROM" && self.w(i + 2) == "DATABASE";
         let r = &mut *self.req;
         if self.rules.engine == McpEngine::PostgreSql || any {
             if program {
@@ -1818,7 +1819,11 @@ impl<'a> Statement<'a, '_> {
             r.need(if from { &[P::Insert] } else { &[P::ReadData] });
         }
         if self.rules.engine == McpEngine::DuckDb || any {
-            if to {
+            if from_database {
+                // `COPY FROM DATABASE a TO b` copies every object and row of `a` into the
+                // attached database `b`: it creates and fills, and reads no file.
+                r.need(&[P::ReadData, P::Create, P::Insert]);
+            } else if to {
                 r.need(&[P::DuckCopyTo, P::Files, P::ReadData]);
             } else {
                 r.need(&[P::Insert, P::Files]);

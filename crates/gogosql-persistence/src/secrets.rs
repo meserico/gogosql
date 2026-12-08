@@ -168,14 +168,23 @@ impl SecretStore for KeyringSecretStore {
 ///
 /// Reads fall through to the earlier store when the primary has nothing; writes go to the primary
 /// only; deletes go to both, or a forgotten password would come back from the old place.
+///
+/// Deleting fails closed: a key deleted in this process is never read from the earlier store
+/// again (until it is set anew), and a failure to delete it there is reported, not swallowed.
 pub struct FallbackSecretStore {
     primary: Arc<dyn SecretStore>,
     earlier: Arc<dyn SecretStore>,
+    /// Keys deleted since the process started: the earlier store may still hold them.
+    deleted: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 impl FallbackSecretStore {
     pub fn new(primary: Arc<dyn SecretStore>, earlier: Arc<dyn SecretStore>) -> Self {
-        Self { primary, earlier }
+        Self {
+            primary,
+            earlier,
+            deleted: Default::default(),
+        }
     }
 }
 
@@ -190,6 +199,9 @@ impl SecretStore for FallbackSecretStore {
         if let Some(secret) = self.primary.get(key)? {
             return Ok(Some(secret));
         }
+        if self.deleted.lock().contains(key) {
+            return Ok(None);
+        }
         // The old store is a courtesy: if it cannot be read, the answer is "nothing saved".
         match self.earlier.get(key) {
             Ok(found) => Ok(found),
@@ -200,13 +212,16 @@ impl SecretStore for FallbackSecretStore {
         }
     }
     fn set(&self, key: &str, secret: &str) -> GgsResult<()> {
-        self.primary.set(key, secret)
+        self.primary.set(key, secret)?;
+        self.deleted.lock().remove(key);
+        Ok(())
     }
     fn delete(&self, key: &str) -> GgsResult<()> {
-        if let Err(error) = self.earlier.delete(key) {
+        self.deleted.lock().insert(key.to_owned());
+        self.primary.delete(key)?;
+        self.earlier.delete(key).inspect_err(|error| {
             tracing::warn!(target: "gogosql_persistence", "The earlier secret store kept a deleted secret: {error}");
-        }
-        self.primary.delete(key)
+        })
     }
 }
 
@@ -732,6 +747,41 @@ mod tests {
         assert_eq!(store.get("k").unwrap(), None);
         assert!(earlier.keys().is_empty());
         assert_eq!(store.location_key(), "Primary");
+    }
+
+    /// An earlier store that cannot delete: the fallback must not hand its copy back.
+    struct StubbornStore(MemorySecretStore);
+
+    impl SecretStore for StubbornStore {
+        fn is_available(&self) -> bool {
+            true
+        }
+        fn location_key(&self) -> &str {
+            "Stubborn"
+        }
+        fn get(&self, key: &str) -> GgsResult<Option<String>> {
+            self.0.get(key)
+        }
+        fn set(&self, key: &str, secret: &str) -> GgsResult<()> {
+            self.0.set(key, secret)
+        }
+        fn delete(&self, _key: &str) -> GgsResult<()> {
+            Err(crate::errors::secret_store_failed("locked"))
+        }
+    }
+
+    #[test]
+    fn a_failed_delete_in_the_earlier_store_is_reported_and_never_read_back() {
+        let primary = Arc::new(MemorySecretStore::new("Primary"));
+        let earlier = Arc::new(StubbornStore(MemorySecretStore::new("Earlier")));
+        earlier.set("k", "old").unwrap();
+        let store = FallbackSecretStore::new(primary.clone(), earlier);
+        store.set("k", "new").unwrap();
+        assert!(store.delete("k").is_err());
+        assert_eq!(primary.get("k").unwrap(), None);
+        assert_eq!(store.get("k").unwrap(), None);
+        store.set("k", "again").unwrap();
+        assert_eq!(store.get("k").unwrap().as_deref(), Some("again"));
     }
 
     /// The platform store round trip, as `SecretStoreTests`; skipped where the platform store

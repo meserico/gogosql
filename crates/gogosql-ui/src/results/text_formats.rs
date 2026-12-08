@@ -278,25 +278,56 @@ pub fn fixed_width(columns: &[&ResultColumn], rows: &[Vec<&Value>], null: &str) 
 /// Characters the text tab lays out; Copy still takes the whole text.
 pub const MAX_SHOWN_TEXT: usize = super::value_viewer::MAX_SHOWN_CHARS;
 
+/// The most rows a hinted text holds: the rows still behind the result's cursor are read up to
+/// this many, the rest left out with a note, so a huge result never fills the memory.
+pub const MAX_TEXT_ROWS: usize = 1_000_000;
+
+/// Rows read from the cursor per round trip while a hinted text is written.
+const DRAIN_CHUNK: usize = 50_000;
+
 /// **State** (GoF): the text of a `/*csv*/`-style hint, written on a background thread from the
-/// result (its rows shared, never copied), then shown.
+/// result (its rows shared, never copied unless the cursor adds more), then shown.
 pub enum TextResult {
-    Writing(std::sync::mpsc::Receiver<String>),
+    Writing(std::sync::mpsc::Receiver<Written>, CancelOnDrop),
     Ready {
         text: String,
         /// Byte length of the part shown (all of it unless the text is longer than the cap).
         shown: usize,
+        /// The rows written when the result had more than were read (no cursor left to read
+        /// them, or [`MAX_TEXT_ROWS`] reached).
+        truncated: Option<usize>,
     },
 }
 
+/// What the writer thread hands back.
+pub struct Written {
+    text: String,
+    truncated: Option<usize>,
+}
+
+/// Cancels the writer's cursor read when the tab goes: a tab closed while its rows are read
+/// stops the read (the writer still closes the cursor).
+pub struct CancelOnDrop(gogosql_abstractions::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 impl TextResult {
-    /// Starts writing `set` as `hint` asked.
+    /// Starts writing `set` as `hint` asked. When the result left a cursor open, the writer is
+    /// its one owner: it reads the remaining rows through `session` (up to [`MAX_TEXT_ROWS`])
+    /// and closes the cursor in every case, so a hinted result never leaves one open.
     pub fn spawn(
         hint: FormatHint,
         set: &gogosql_abstractions::ResultSet,
         dialect: Option<std::sync::Arc<dyn Dialect>>,
+        session: Option<std::sync::Arc<gogosql_data::Session>>,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = gogosql_abstractions::CancellationToken::new();
+        let token = cancel.clone();
         let columns = set.columns.clone();
         let rows = set.rows.clone();
         // The INSERT target as the grid's "Copy as" names it: the engine's quoted, qualified
@@ -311,37 +342,86 @@ impl TextResult {
             _ => "result".to_string(),
         };
         std::thread::spawn(move || {
-            let _ = tx.send(by_hint(
+            let (all, truncated) = drain(&rows, session.as_deref(), &token);
+            let text = by_hint(
                 hint,
                 &columns,
-                &rows.rows,
+                all.as_deref().unwrap_or(&rows.rows),
                 &table,
                 dialect.as_deref(),
-            ));
+            );
+            let _ = tx.send(Written { text, truncated });
         });
-        Self::Writing(rx)
+        Self::Writing(rx, CancelOnDrop(cancel))
     }
 
     /// A text already written.
     pub fn ready(text: String) -> Self {
+        Self::ready_cut(text, None)
+    }
+
+    fn ready_cut(text: String, truncated: Option<usize>) -> Self {
         let shown = match text.char_indices().nth(MAX_SHOWN_TEXT) {
             Some((at, _)) => at,
             None => text.len(),
         };
-        Self::Ready { text, shown }
+        Self::Ready {
+            text,
+            shown,
+            truncated,
+        }
     }
 
     /// Takes the text once the thread is done (asking for another frame until then).
     pub fn poll(&mut self, ctx: &egui::Context) {
-        let Self::Writing(rx) = self else { return };
+        let Self::Writing(rx, _) = self else { return };
         match rx.try_recv() {
-            Ok(text) => *self = Self::ready(text),
+            Ok(w) => *self = Self::ready_cut(w.text, w.truncated),
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50))
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => *self = Self::ready(String::new()),
         }
     }
+}
+
+/// The rows of a hinted result: those read, then the ones still behind its cursor (read through
+/// `session`, at most [`MAX_TEXT_ROWS`] in all); `None` when nothing was added. The second value
+/// is the row count written when some rows are left out. The cursor is always closed.
+pub fn drain(
+    rows: &gogosql_abstractions::RowStore,
+    session: Option<&gogosql_data::Session>,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> (Option<Vec<Vec<Value>>>, Option<usize>) {
+    let read = rows.rows.len();
+    let (Some(cursor), Some(session)) = (rows.cursor, session) else {
+        return (None, rows.is_truncated.then_some(read));
+    };
+    let mut all: Option<Vec<Vec<Value>>> = None;
+    let mut more = true;
+    loop {
+        let have = all.as_ref().map_or(read, Vec::len);
+        if !more || have >= MAX_TEXT_ROWS {
+            break;
+        }
+        let want = DRAIN_CHUNK.min(MAX_TEXT_ROWS - have);
+        match session.fetch_cursor(cursor, want, cancel) {
+            Ok(Some(batch)) => {
+                more = batch.more;
+                if !batch.rows.is_empty() {
+                    all.get_or_insert_with(|| rows.rows.clone())
+                        .extend(batch.rows);
+                }
+            }
+            // Closed meanwhile, cancelled or failed: what was read is written, with the note.
+            Ok(None) | Err(_) => break,
+        }
+    }
+    if session.has_cursor(cursor) {
+        session.close_cursor(cursor);
+    }
+    let written = all.as_ref().map_or(read, Vec::len);
+    (all, more.then_some(written))
 }
 
 /// A result written in the format a `/*hint*/` asked for.
@@ -424,11 +504,11 @@ mod tests {
     fn long_text_results_show_a_capped_part() {
         let text = "x".repeat(MAX_SHOWN_TEXT + 5);
         match TextResult::ready(text) {
-            TextResult::Ready { text, shown } => {
+            TextResult::Ready { text, shown, .. } => {
                 assert_eq!(shown, MAX_SHOWN_TEXT);
                 assert_eq!(text.len(), MAX_SHOWN_TEXT + 5);
             }
-            TextResult::Writing(_) => unreachable!(),
+            TextResult::Writing(..) => unreachable!(),
         }
     }
 

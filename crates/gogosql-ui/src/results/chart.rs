@@ -77,9 +77,10 @@ pub struct ChartState {
     data: Option<ChartData>,
     /// The last layout and what it was made from: laid out again only when one of them changes.
     scene: Option<(SceneKey, Scene)>,
-    /// The last layout turned into egui shapes (text laid out), with the origin and scale they
-    /// were made for: a frame only adds them, it never rebuilds them.
-    painted: Option<(Pos2, f32, Vec<egui::Shape>)>,
+    /// The last layout turned into egui shapes, with the origin and scale they were made for:
+    /// the marks tessellated once into one shared mesh, the text kept as laid out (its galleys
+    /// shared). A frame adds the mesh by reference, it never copies or rebuilds the marks.
+    painted: Option<(Pos2, f32, Painted)>,
     /// The SVG or PNG export being written, as a background task (see [`super::file_io`]).
     write: Option<crate::tasks::Pending<std::path::PathBuf>>,
 }
@@ -618,12 +619,16 @@ pub fn layout(
         width: 1.0,
     });
     // The rows drawn: every row while they fit, else a bounded sample (see `layout`).
-    let picks = if scatter {
+    let mut picks = if scatter {
         even_sample(rows.len(), MAX_SCATTER_POINTS)
     } else {
         let buckets = ((plot.width() * SAMPLES_PER_PIXEL / 2.0) as usize).max(8);
         min_max_buckets(rows.len(), buckets, |i| value(&rows[i], state.ys[0]))
     };
+    // A line over a numeric X joins its points from left to right, whatever the rows' order.
+    if !scatter && let Some(xs) = &numeric_x {
+        picks.sort_by(|a, b| xs[*a].total_cmp(&xs[*b]));
+    }
     if picks.len() < rows.len() {
         notice(
             &mut scene,
@@ -780,6 +785,31 @@ pub fn paint(painter: &egui::Painter, origin: Pos2, scene: &Scene) {
 }
 
 /// A scene as egui shapes at `origin`, text laid out: built once per layout by the chart view.
+/// A scene ready to paint: the marks as one mesh, the text shapes apart.
+struct Painted {
+    mesh: std::sync::Arc<egui::Mesh>,
+    text: Vec<egui::Shape>,
+}
+
+impl Painted {
+    fn new(shapes: Vec<egui::Shape>, ppp: f32, options: egui::epaint::TessellationOptions) -> Self {
+        let mut tessellator = egui::epaint::Tessellator::new(ppp, options, [1, 1], Vec::new());
+        let mut mesh = egui::Mesh::default();
+        let mut text = Vec::new();
+        for shape in shapes {
+            if matches!(shape, egui::Shape::Text(_)) {
+                text.push(shape);
+            } else {
+                tessellator.tessellate_shape(shape, &mut mesh);
+            }
+        }
+        Self {
+            mesh: std::sync::Arc::new(mesh),
+            text,
+        }
+    }
+}
+
 fn egui_shapes(painter: &egui::Painter, origin: Pos2, scene: &Scene) -> Vec<egui::Shape> {
     let at = |p: Pos2| origin + p.to_vec2();
     let mut out = Vec::with_capacity(scene.shapes.len());
@@ -1091,10 +1121,13 @@ fn show(
         .is_none_or(|(origin, scale, _)| *origin != rect.min || *scale != ppp)
         && let Some((_, scene)) = &state.scene
     {
-        state.painted = Some((rect.min, ppp, egui_shapes(&painter, rect.min, scene)));
+        let options = ui.ctx().tessellation_options(|o| *o);
+        let shapes = egui_shapes(&painter, rect.min, scene);
+        state.painted = Some((rect.min, ppp, Painted::new(shapes, ppp, options)));
     }
-    if let Some((_, _, shapes)) = &state.painted {
-        painter.extend(shapes.iter().cloned());
+    if let Some((_, _, painted)) = &state.painted {
+        painter.add(egui::Shape::Mesh(painted.mesh.clone()));
+        painter.extend(painted.text.iter().cloned());
     }
 
     // Zoom with the wheel around the pointer, pan by dragging, reset with a double-click.
@@ -1225,6 +1258,40 @@ mod tests {
         let svg = to_svg(&scene, Color32::WHITE);
         assert!(svg.starts_with("<svg"));
         assert!(svg.contains("<rect"));
+    }
+
+    #[test]
+    fn a_line_over_a_numeric_x_runs_left_to_right() {
+        let rows: Vec<Vec<Value>> = [3, 1, 2]
+            .iter()
+            .map(|x| vec![Value::Int(*x), Value::Int(*x * 10)])
+            .collect();
+        let axes = Axes {
+            kind: ChartKind::Line,
+            x: Some(0),
+            ys: vec![1],
+            stacked: false,
+            zoom: (0.0, 1.0),
+        };
+        let scene = layout(
+            &axes,
+            &cols(),
+            &rows,
+            Vec2::new(400.0, 300.0),
+            Color32::BLACK,
+            Color32::GRAY,
+            Color32::LIGHT_GRAY,
+        );
+        let line = scene
+            .shapes
+            .iter()
+            .find_map(|s| match s {
+                Shape::Line { points, width, .. } if *width == 2.0 => Some(points),
+                _ => None,
+            })
+            .expect("the series line");
+        assert_eq!(line.len(), 3);
+        assert!(line.windows(2).all(|w| w[0].x <= w[1].x), "{line:?}");
     }
 
     /// Lays out a line chart of `values` and counts its gridlines (it must return at all).

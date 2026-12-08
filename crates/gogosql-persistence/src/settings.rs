@@ -6,7 +6,7 @@ use gogosql_abstractions::{GgsResult, UserSettings};
 use parking_lot::{Mutex, RwLock};
 
 use crate::connections::strip_bom;
-use crate::json::{JsonFile, to_camel_case, to_pascal_case, to_pretty_bytes};
+use crate::json::{JsonFile, to_camel_case};
 
 pub const FILE_NAME: &str = "settings.json";
 
@@ -25,9 +25,12 @@ pub struct SettingsStore {
     /// could not be read.
     file: JsonFile,
     current: RwLock<UserSettings>,
-    /// Held for a whole [`Self::save`], so the settings made current last are the ones written
-    /// last: two saves at once never leave the file and [`Self::current`] disagreeing.
-    save_gate: Mutex<()>,
+    /// Held for a whole [`Self::load`] or [`Self::save`], subscribers' calls included, and
+    /// counting the changes: the changes are ordered, so the settings made current last are the
+    /// ones written last and the ones subscribers hear last. Two saves at once never leave the
+    /// file, [`Self::current`] and the subscribers disagreeing. A listener must therefore not
+    /// load or save the settings itself.
+    save_gate: Mutex<u64>,
     listeners: Arc<Mutex<Listeners>>,
 }
 
@@ -36,7 +39,7 @@ impl SettingsStore {
         Self {
             file: JsonFile::new(paths.user_data_dir().join(FILE_NAME)),
             current: RwLock::new(UserSettings::default()),
-            save_gate: Mutex::new(()),
+            save_gate: Mutex::new(0),
             listeners: Arc::new(Mutex::new(Listeners::default())),
         }
     }
@@ -45,6 +48,7 @@ impl SettingsStore {
     /// defaults in place instead of stopping the application from starting; a damaged one is set
     /// aside, and one that could not be opened is not saved over (see [`JsonFile`]).
     pub fn load(&self) -> UserSettings {
+        let mut sequence = self.save_gate.lock();
         let loaded = match self.file.read() {
             Some(bytes) => match serde_json::from_slice::<serde_json::Value>(strip_bom(&bytes))
                 .and_then(|value| {
@@ -60,6 +64,7 @@ impl SettingsStore {
             None => UserSettings::default(),
         };
         *self.current.write() = loaded.clone();
+        *sequence += 1;
         self.raise(&loaded);
         loaded
     }
@@ -77,14 +82,11 @@ impl SettingsStore {
     /// Makes `settings` current and writes them. The new settings are current even when the
     /// write fails; subscribers hear only of a save that landed.
     pub fn save(&self, settings: UserSettings) -> GgsResult<()> {
-        {
-            let _gate = self.save_gate.lock();
-            *self.current.write() = settings.clone();
-            let value = serde_json::to_value(&settings)
-                .map_err(|e| crate::errors::file_failed(self.file.path(), e))?;
-            self.file
-                .write(&to_pretty_bytes(&to_pascal_case(value, &[])))?;
-        }
+        let mut sequence = self.save_gate.lock();
+        *self.current.write() = settings.clone();
+        *sequence += 1;
+        self.file.save_pascal(&settings, &[])?;
+        // Still under the gate: a later save cannot be heard before this one.
         self.raise(&settings);
         Ok(())
     }
@@ -184,6 +186,39 @@ mod tests {
             .unwrap();
         let reread = SettingsStore::new(&paths);
         assert_eq!(reread.load().editor_font_size, 29.0);
+    }
+
+    /// Audit cycle 17: with saves racing, the last value subscribers hear is the one current
+    /// and on disk.
+    #[test]
+    fn subscribers_hear_the_last_save_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SettingsStore::new(&AppPaths::with_user_data_dir(
+            dir.path(),
+        )));
+        let heard = Arc::new(Mutex::new(0.0f32));
+        let h = heard.clone();
+        let _subscription = store.subscribe(move |s| *h.lock() = s.editor_font_size);
+        let threads: Vec<_> = (0..16)
+            .map(|index| {
+                let store = store.clone();
+                std::thread::spawn(move || {
+                    store
+                        .save(UserSettings {
+                            editor_font_size: 10.0 + index as f32,
+                            ..UserSettings::default()
+                        })
+                        .unwrap()
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        let current = store.current().editor_font_size;
+        assert_eq!(*heard.lock(), current);
+        let reread = SettingsStore::new(&AppPaths::with_user_data_dir(dir.path()));
+        assert_eq!(reread.load().editor_font_size, current);
     }
 
     #[test]

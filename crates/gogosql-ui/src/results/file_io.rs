@@ -106,13 +106,26 @@ pub fn spawn_write_new(
     let descriptor =
         BackgroundTaskDescriptor::new("Task_WritingFile").category(BackgroundTaskCategory::Export);
     state.spawn(descriptor, move |_, _| {
-        let path = reserve_free_path(&dir, &name, fallback, extension)?;
-        if let Err(e) = write_atomic(&path, &build()?) {
-            let _ = std::fs::remove_file(&path);
-            return Err(e.into());
-        }
-        Ok(path)
+        write_new(&dir, &name, fallback, extension, build)
     })
+}
+
+/// The body of [`spawn_write_new`]: the reserved file is removed whenever no content lands in
+/// it, the content failing to build included, so a failed save never leaves an empty file.
+fn write_new(
+    dir: &std::path::Path,
+    name: &str,
+    fallback: &str,
+    extension: &str,
+    build: impl FnOnce() -> GgsResult<Vec<u8>>,
+) -> GgsResult<PathBuf> {
+    let path = reserve_free_path(dir, name, fallback, extension)?;
+    let written = build().and_then(|bytes| write_atomic(&path, &bytes).map_err(Into::into));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
 }
 
 /// File-name stem made of the letters, digits, `-` and `_` of `name`; `fallback` when nothing
@@ -216,6 +229,19 @@ pub fn decode_image(bytes: &[u8]) -> Option<egui::ColorImage> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_build_leaves_no_reserved_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = super::write_new(dir.path(), "report", "result", "csv", || {
+            Err(gogosql_abstractions::GgsError::other("failed"))
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        let path =
+            super::write_new(dir.path(), "report", "result", "csv", || Ok(b"a".to_vec())).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"a");
+    }
+
     use super::*;
 
     #[test]

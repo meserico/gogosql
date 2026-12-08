@@ -3,14 +3,19 @@
 //!
 //! Which parameters are secret is not a guess: the provider declares each one's kind, and every
 //! parameter it marks as a password is stripped from the file and handed to the
-//! [`SecretStore`] instead. A provider that is not installed keeps its connections in the file
-//! untouched rather than having them silently dropped on the next save.
+//! [`SecretStore`] instead. A parameter holding a whole connection string keeps its password
+//! pairs (`Pwd`, `Password`) in the secret store too: they are split out of the text on save and
+//! put back when the connection is read, and a file written before that rule is rewritten on
+//! the first load. A provider that is not installed keeps its connections in the file untouched
+//! rather than having them silently dropped on the next save.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gogosql_abstractions::{
     ConnectionDescriptor, ConnectionEnvironment, GgsError, GgsResult, ProviderId,
+    WHOLE_CONNECTION_STRING, append_connection_string_pair, is_connection_string_name,
+    is_unparsed_secret_connection_string, split_connection_string_secrets,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -62,10 +67,22 @@ impl ConnectionStore {
             let _gate = self.gate.lock();
             self.read_file()?
         };
-        Ok(stored
-            .into_iter()
-            .map(|entry| self.restore_secrets(entry.into_descriptor()))
-            .collect())
+        let mut loaded = Vec::with_capacity(stored.len());
+        for entry in stored {
+            // A file from before connection-string passwords were kept apart still holds them:
+            // saving the entry again moves them to the secret store.
+            let migrate = entry.parameters.iter().any(|(name, value)| {
+                is_connection_string_name(name)
+                    && (split_connection_string_secrets(value).is_some()
+                        || is_unparsed_secret_connection_string(value))
+            });
+            let descriptor = self.restore_secrets(entry);
+            if migrate && let Err(error) = self.save(&descriptor) {
+                tracing::warn!(target: "gogosql_persistence", "A connection string password could not be moved out of the connections file: {error}");
+            }
+            loaded.push(descriptor);
+        }
+        Ok(loaded)
     }
 
     /// Saves (adds or replaces) a connection.
@@ -76,27 +93,52 @@ impl ConnectionStore {
         let secret_names = (self.secret_parameters)(&descriptor.provider_id);
         let keep = self.settings.current().remember_passwords && self.secrets.is_available();
         let mut secret_failure: Option<GgsError> = None;
-
-        for name in &secret_names {
-            let value = descriptor
-                .parameters
-                .get(name)
-                .map(String::as_str)
-                .unwrap_or("");
-            let key = secret_key(descriptor.id, name);
+        let mut keep_secret = |key: &str, value: Option<&str>| {
             // The keychain can exist and still refuse — locked, denied, no keyring daemon. The
             // connection itself is saved regardless: losing the whole entry over its password
             // would be worse than asking for the password again next time.
-            let outcome = if keep && !value.is_empty() {
-                self.secrets.set(&key, value)
-            } else {
+            let outcome = match value {
+                Some(value) if keep && !value.is_empty() => self.secrets.set(key, value),
                 // Turning the preference off has to take the stored password with it, or it
                 // would stay in the keychain after the user asked for it not to be kept.
-                self.secrets.delete(&key)
+                _ => self.secrets.delete(key),
             };
             if let Err(error) = outcome {
                 tracing::warn!(target: "gogosql_persistence", "The secret store refused the password of {}: {error}", descriptor.display_name);
                 secret_failure.get_or_insert(error);
+            }
+        };
+
+        for name in &secret_names {
+            let value = descriptor.parameters.get(name).map(String::as_str);
+            keep_secret(&secret_key(descriptor.id, name), value);
+        }
+
+        // The password pairs of a connection string, each under `<parameter>#<key>`.
+        let mut parameters = descriptor.parameters.clone();
+        let mut string_secrets = Vec::new();
+        for (name, value) in parameters
+            .iter_mut()
+            .filter(|(name, _)| is_connection_string_name(name))
+        {
+            // A string that cannot be parsed but names a password cannot have the pair cut out:
+            // the whole text goes to the secret store and the file keeps it empty.
+            if is_unparsed_secret_connection_string(value) {
+                let entry = format!("{name}#{WHOLE_CONNECTION_STRING}");
+                keep_secret(&secret_key(descriptor.id, &entry), Some(value));
+                value.clear();
+                if keep {
+                    string_secrets.push(entry);
+                }
+            } else if let Some((kept, taken)) = split_connection_string_secrets(value) {
+                *value = kept;
+                for (key, secret) in taken {
+                    let entry = format!("{name}#{key}");
+                    keep_secret(&secret_key(descriptor.id, &entry), Some(&secret));
+                    if keep {
+                        string_secrets.push(entry);
+                    }
+                }
             }
         }
 
@@ -105,13 +147,32 @@ impl ConnectionStore {
             let mut stored = self.read_file()?;
             // A provider that is not installed names no secrets: the names the entry had are
             // kept, so forgetting the connection later still clears its keychain entries.
-            let names = match stored.iter().find(|entry| entry.id == descriptor.id) {
+            let old = stored.iter().find(|entry| entry.id == descriptor.id);
+            let names = match old {
                 Some(old) if secret_names.is_empty() => old.secret_parameters.clone(),
                 _ => secret_names,
             };
+            // Connection-string passwords the entry no longer has leave the keychain too.
+            let dropped: Vec<String> = old
+                .map(|old| {
+                    old.connection_string_secrets
+                        .iter()
+                        .filter(|e| !string_secrets.contains(e))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
             stored.retain(|entry| entry.id != descriptor.id);
-            stored.push(StoredConnection::from_descriptor(descriptor, &names));
+            stored.push(StoredConnection::from_descriptor(
+                descriptor,
+                parameters,
+                &names,
+                string_secrets,
+            ));
             self.write_file(&stored)?;
+            for entry in dropped {
+                keep_secret(&secret_key(descriptor.id, &entry), None);
+            }
         }
 
         match secret_failure {
@@ -138,7 +199,11 @@ impl ConnectionStore {
         // Forgetting a connection has to forget its password too; a secret nothing refers to
         // would sit in the keychain with no way for the user to find it again.
         for name in removed
-            .map(|entry| entry.secret_parameters)
+            .map(|entry| {
+                let mut names = entry.secret_parameters;
+                names.extend(entry.connection_string_secrets);
+                names
+            })
             .unwrap_or_default()
         {
             if let Err(error) = self.secrets.delete(&secret_key(id, &name)) {
@@ -150,7 +215,28 @@ impl ConnectionStore {
         Ok(())
     }
 
-    fn restore_secrets(&self, mut descriptor: ConnectionDescriptor) -> ConnectionDescriptor {
+    fn restore_secrets(&self, entry: StoredConnection) -> ConnectionDescriptor {
+        let string_secrets = entry.connection_string_secrets.clone();
+        let mut descriptor = entry.into_descriptor();
+        for entry in string_secrets {
+            let Some((name, key)) = entry.split_once('#') else {
+                continue;
+            };
+            match self.secrets.get(&secret_key(descriptor.id, &entry)) {
+                Ok(Some(secret)) if !secret.is_empty() => {
+                    let text = descriptor.parameters.entry(name.to_string()).or_default();
+                    if key == WHOLE_CONNECTION_STRING {
+                        *text = secret;
+                    } else {
+                        append_connection_string_pair(text, key, &secret);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(target: "gogosql_persistence", "A saved password could not be read: {error}")
+                }
+            }
+        }
         for name in (self.secret_parameters)(&descriptor.provider_id) {
             match self.secrets.get(&secret_key(descriptor.id, &name)) {
                 Ok(Some(secret)) if !secret.is_empty() => {
@@ -211,23 +297,31 @@ struct StoredConnection {
     /// The parameters whose values live in the secret store, not in this file.
     #[serde(default)]
     secret_parameters: Vec<String>,
+    /// The password pairs taken out of a connection string, as `<parameter>#<key>`; their
+    /// values live in the secret store.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    connection_string_secrets: Vec<String>,
 }
 
 impl StoredConnection {
-    fn from_descriptor(descriptor: &ConnectionDescriptor, secret_names: &[String]) -> Self {
+    /// `parameters` are the descriptor's with the connection-string passwords already taken
+    /// out; the secret parameters are left out here.
+    fn from_descriptor(
+        descriptor: &ConnectionDescriptor,
+        mut parameters: BTreeMap<String, String>,
+        secret_names: &[String],
+        connection_string_secrets: Vec<String>,
+    ) -> Self {
+        parameters.retain(|name, _| !secret_names.contains(name));
         Self {
             id: descriptor.id,
             display_name: descriptor.display_name.clone(),
             provider_id: descriptor.provider_id.0.clone(),
-            parameters: descriptor
-                .parameters
-                .iter()
-                .filter(|(name, _)| !secret_names.contains(name))
-                .map(|(name, value)| (name.clone(), value.clone()))
-                .collect(),
+            parameters,
             environment: descriptor.environment,
             is_read_only: descriptor.is_read_only,
             secret_parameters: secret_names.to_vec(),
+            connection_string_secrets,
         }
     }
 
@@ -361,6 +455,86 @@ mod tests {
             f.secrets.get(&key).unwrap().is_none(),
             "the password went with it"
         );
+    }
+
+    fn odbc(connection_string: &str) -> ConnectionDescriptor {
+        ConnectionDescriptor {
+            provider_id: ProviderId::new("odbc"),
+            parameters: [(
+                "ConnectionString".to_string(),
+                connection_string.to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            ..descriptor()
+        }
+    }
+
+    /// Audit cycle 17: a password inside a connection string goes to the secret store, comes
+    /// back on load, and leaves the keychain with the connection.
+    #[test]
+    fn a_connection_string_password_never_reaches_the_file() {
+        let f = fixture();
+        let s = store(&f, f.secrets.clone());
+        let d = odbc("Driver={X};Server=s;PWD={p;w}}d};Uid=u");
+        s.save(&d).unwrap();
+        let text = std::fs::read_to_string(file(&f)).unwrap();
+        assert!(!text.contains("p;w"), "{text}");
+        assert!(text.contains("Driver={X};Server=s;Uid=u"), "{text}");
+        let loaded = s.load().unwrap();
+        let back = gogosql_abstractions::parse_connection_string(
+            &loaded[0].parameters["ConnectionString"],
+        )
+        .unwrap();
+        assert!(back.iter().any(|p| p.key == "PWD" && p.value == "p;w}d"));
+        // The password taken out of the string leaves the keychain once the string drops it.
+        s.save(&ConnectionDescriptor {
+            id: d.id,
+            ..odbc("Driver={X};Server=s")
+        })
+        .unwrap();
+        assert!(f.secrets.keys().is_empty(), "{:?}", f.secrets.keys());
+        s.save(&d).unwrap();
+        s.delete(d.id).unwrap();
+        assert!(f.secrets.keys().is_empty());
+    }
+
+    /// An unparsable string that names a password is kept whole in the secret store.
+    #[test]
+    fn an_unparsable_connection_string_with_a_password_is_kept_whole() {
+        let f = fixture();
+        let s = store(&f, f.secrets.clone());
+        let d = odbc("Dsn=x;Pwd={hunter2");
+        s.save(&d).unwrap();
+        let text = std::fs::read_to_string(file(&f)).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert_eq!(
+            s.load().unwrap()[0].parameters["ConnectionString"],
+            "Dsn=x;Pwd={hunter2"
+        );
+        s.delete(d.id).unwrap();
+        assert!(f.secrets.keys().is_empty());
+    }
+
+    /// A file written before the rule is rewritten on the first load.
+    #[test]
+    fn an_earlier_file_with_a_connection_string_password_is_migrated_on_load() {
+        let f = fixture();
+        f.paths.ensure_created().unwrap();
+        let id = uuid::Uuid::new_v4();
+        std::fs::write(
+            file(&f),
+            format!(
+                "[{{\"Id\": \"{id}\", \"ProviderId\": \"odbc\", \"Parameters\": {{ \"ConnectionString\": \"Dsn=d;Pwd=hunter2\" }} }}]"
+            ),
+        )
+        .unwrap();
+        let s = store(&f, f.secrets.clone());
+        let loaded = s.load().unwrap();
+        assert!(loaded[0].parameters["ConnectionString"].contains("hunter2"));
+        let text = std::fs::read_to_string(file(&f)).unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
+        assert!(s.load().unwrap()[0].parameters["ConnectionString"].contains("hunter2"));
     }
 
     #[test]

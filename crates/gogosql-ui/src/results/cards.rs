@@ -148,8 +148,12 @@ pub fn text_result(
 ) {
     let p = Palette::of(ui.ctx());
     let ready = match result {
-        super::text_formats::TextResult::Ready { text, shown } => Some((text, *shown)),
-        super::text_formats::TextResult::Writing(_) => None,
+        super::text_formats::TextResult::Ready {
+            text,
+            shown,
+            truncated,
+        } => Some((text, *shown, *truncated)),
+        super::text_formats::TextResult::Writing(..) => None,
     };
     crate::widgets::toolbar(ui, |ui| {
         // The first line, cut at 200 chars: a minified script can be one line of megabytes.
@@ -159,7 +163,14 @@ pub fn text_result(
             .nth(200)
             .map_or(first.len(), |(i, _)| i)];
         ui.label(RichText::new(first).monospace().size(12.0).color(p.muted));
-        if let Some((text, shown)) = ready
+        if let Some((_, _, Some(rows))) = ready {
+            ui.label(
+                RichText::new(tf("Results_TextTruncated", &[&rows]))
+                    .size(12.0)
+                    .color(p.warning),
+            );
+        }
+        if let Some((text, shown, _)) = ready
             && shown < text.len()
         {
             ui.label(
@@ -172,7 +183,7 @@ pub fn text_result(
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some((text, _)) = ready
+            if let Some((text, _, _)) = ready
                 && ui
                     .add(crate::widgets::IconButton::new(
                         icons::COPY,
@@ -184,7 +195,7 @@ pub fn text_result(
             }
         });
     });
-    let Some((text, shown)) = ready else {
+    let Some((text, shown, _)) = ready else {
         ui.add_space(8.0);
         crate::widgets::indeterminate_bar(ui, 160.0, 4.0);
         return;

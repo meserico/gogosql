@@ -20,7 +20,9 @@ settings different from the defaults.
   Disconnect, Duplicate and Forget (removes the connection and its stored password). Saving,
   moving, renaming and forgetting a connection, and reloading the list, run in the background
   ("Saving the connections" in the Task Center), one batch after another, so a locked system
-  keyring never freezes the window; the list updates when the change has landed.
+  keyring never freezes the window; the list updates when the change has landed. A password
+  is removed from the system keyring and from where earlier versions kept it; when that older
+  place refuses, the failure is reported and the old copy is never read back.
 
 ## Folders and colours
 
@@ -45,7 +47,9 @@ A connection can be filled from a URL and copied back as one.
   `sqlserver://` (`mssql`), `oracle://host:1521/service`, `sqlite:///path/file.db`,
   `duckdb:///path`. The SSH form puts the tunnel first:
   `postgres+ssh://sshuser@sshhost:22/user:pass@dbhost:5432/db`. TLS parameters (`sslmode`,
-  `sslrootcert`, `sslcert`, `sslkey`) are read, and Copy URL writes them back.
+  `sslrootcert`, `sslcert`, `sslkey`) are read, and Copy URL writes them back. In the SSH form,
+  `sshauth` (`password`, `key` or `agent`) and `sshkey` (the key file) keep the tunnel's sign-in
+  across Copy URL and paste; without them the tunnel uses the agent.
 - **Notes:** Copy URL never includes the password. An IPv6 host is written in brackets
   (`[::1]`), and a SQLite or DuckDB path is percent-encoded where needed, so a copied URL reads
   back to the same settings.
@@ -132,7 +136,12 @@ Where the password comes from.
   - **Saved in the keychain**: stored in the system's secure store. A connection remembers
     which of its parameters live there even while its provider is not installed, so deleting it
     still clears them; on Linux a `secret-tool clear` that fails is reported, so a password the
-    user removed does not come back from an older store.
+    user removed does not come back from an older store. A `Pwd=` or `Password=` pair typed
+    inside the **ODBC connection string** is kept the same way: it is taken out of the text in
+    the connections file, stored in the keychain and put back when the connection is read. A
+    file saved by an earlier version with the password in the string is rewritten on the first
+    start. A string that cannot be parsed but names a password (`pwd=` or `password=`) is
+    kept whole in the keychain, and the file keeps it empty.
   - **Ask every time**: asked at each connect; used for that connection only, never saved.
     A password typed in the connection editor is used by **Test** and **Connect** and dropped
     when the connection is saved; with none typed, Connect asks for it. Every other way of
@@ -189,8 +198,9 @@ Moves saved connections between machines.
   failed), shown in the dialog with its code. The passphrase key derivation, the file and the
   saving of imported connections are handled in the background, so the window keeps
   responding; closing the dialog during an export stops it before the file is written.
-- **Notes:** passwords are left out by default; without encryption they are readable by anyone
-  with the file. An export file can come from anyone, so nothing in it runs when you connect:
+- **Notes:** passwords are left out by default, the `Pwd=` and `Password=` pairs of an ODBC
+  connection string included (an unparsable string naming a password is left out whole); without
+  encryption they are readable by anyone with the file. An export file can come from anyone, so nothing in it runs when you connect:
   on import the **Password command** and the **SQL run after connecting** are removed (a
   password taken from a command becomes **Ask every time**), and so is an ODBC connection
   string whose `Driver` or `Setup` names a library by path. The message after the import names
@@ -217,6 +227,9 @@ override them.
     idle.
   - **Block data editing**, **Block structure changes**, **Block scripts**, **Block imports**:
     the action is refused with "Not allowed on this connection".
+  - A typed run follows the same rule as every operation: a statement GoGoSql cannot place
+    (`EXEC`, `CALL`, an anonymous block) counts as a structure change, so Block structure
+    changes refuses it.
   - The same rules gate every operation that is not a typed script: the "Apply directly"
     dialog (drops, renames, empties, the table designer's Apply, maintenance, jobs, sample data,
     a SQL dump import), Transfer data, Restore and the deployment cart's Copy to connection.
@@ -265,7 +278,8 @@ Keeps secrets out of the query history and hides connection details on screen.
     lists and pickers, status bar, tab titles, server properties, messages, history, bookmarks,
     the export and import history, the export wizard, Compare data, Transfer data, Query on
     several servers, scheduled tasks, the deployment cart and its errors, the safety
-    notifications and confirmations, and the Testing / Opening messages of the connection
+    notifications and confirmations, the plugin consent and the plugins' connection list in the
+    preferences, the MCP allowed-connections picker, and the Testing / Opening messages of the connection
     editor)
     with `•••••` followed by a four-character tag from the connection's id, so connections stay
     distinguishable; masks the host, port, user name, server, data source, DSN, service name

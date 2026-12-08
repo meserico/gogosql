@@ -180,7 +180,10 @@ Group the rows by one or more columns with counts and percentages.
   pending changes. Replace checks that the current match still matches the find text and options;
   when it no longer does, it moves to the next match instead of writing, and the next Replace
   writes that one. Find next and previous walk the cells from the current match and stop at the
-  next one.
+  next one. Cells are matched where they lie, never copied or lowercased whole. On a view of
+  more than 50,000 cells, Find, Replace All, "Grouping" and "Top values" run in the background
+  (a progress bar shows meanwhile) and the window stays responsive. A replacement that empties a
+  text writes an empty text, never NULL.
 
 ## Value viewer
 
@@ -202,7 +205,8 @@ A cell in full, for what the grid cannot show.
   written and the grid says so.
 - Images are decoded in the background, up to 8192 pixels per side; a larger or damaged image
   shows "The image cannot be shown: it is damaged or larger than 8192 pixels per side."
-- Geometry draws WKT shapes (POINT, LINESTRING, POLYGON, MULTI- forms and GEOMETRYCOLLECTION,
+- Geometry draws WKT shapes (POINT, LINESTRING, POLYGON, MULTI- forms, MULTIPOINT with or
+  without parentheses around each point, and GEOMETRYCOLLECTION,
   with SRID) and binary geometries: WKB and EWKB (PostGIS `geometry` and `geography`, as hex text
   or bytes, with Z/M coordinates and SRID; DuckDB spatial WKB), the SQL Server `geometry` and
   `geography` native serialization (geography points are read latitude first), MySQL's internal
@@ -282,7 +286,9 @@ columns that identify a row.
   - "Open the referenced row's table" opens the data editor already filtered to it.
   - "Rows referencing this one…" lists the tables that point at the row and opens them filtered.
     Every table of the schema is searched, in the background; closing the window, closing the
-    grid or reading new rows stops the search. A table whose key uses a column the result does
+    grid or reading new rows stops the search, also in the middle of a catalogue read. A
+    foreign key names a table by its exact name; another case matches only when no table has
+    that exact name (`Orders` and `orders` are never mixed). A table whose key uses a column the result does
     not hold is listed greyed out ("The result does not hold every column of this key, so the
     referencing rows cannot be found"): it is never opened with a partial or empty filter. When
     the catalogue cannot be read the window says "The referencing tables could not be read".

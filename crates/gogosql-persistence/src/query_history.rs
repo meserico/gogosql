@@ -136,6 +136,11 @@ pub fn mask_secrets(sql: &str) -> String {
         )
         .expect("the secret pattern is valid")
     });
+    // Whether a match starts inside a single-quoted literal is tracked as the matches go by
+    // (they come in order), counting the quotes once over the whole text: counting from the
+    // start for every match made a long script with many matches quadratic.
+    let mut scanned = 0;
+    let mut quotes = 0usize;
     SECRET
         .replace_all(sql, |c: &regex::Captures<'_>| {
             let value = &c[2];
@@ -145,9 +150,13 @@ pub fn mask_secrets(sql: &str) -> String {
             // bare word after PASSWORD is a column name or a keyword (PASSWORD NULL, SELECT
             // password FROM ...).
             let bare = !value.ends_with(['\'', '"', '}']);
-            let start = c.get(0).map_or(0, |m| m.start());
+            let whole = c.get(0).map_or(0..0, |m| m.range());
+            quotes += count_quotes(&sql.as_bytes()[scanned..whole.start]);
+            let inside_literal = quotes % 2 == 1;
+            quotes += count_quotes(&sql.as_bytes()[whole.clone()]);
+            scanned = whole.end;
             if bare
-                && !inside_literal(sql, start)
+                && !inside_literal
                 && (!c[1].to_ascii_uppercase().starts_with("IDENTIFIED")
                     || is_password_keyword(value))
             {
@@ -158,10 +167,9 @@ pub fn mask_secrets(sql: &str) -> String {
         .into_owned()
 }
 
-/// Whether byte `at` of `sql` falls inside a single-quoted literal (a doubled `''` keeps the
-/// count even, so it reads right).
-fn inside_literal(sql: &str, at: usize) -> bool {
-    sql.as_bytes()[..at].iter().filter(|&&b| b == b'\'').count() % 2 == 1
+/// The single quotes in `bytes` (a doubled `''` keeps the count even, so parity reads right).
+fn count_quotes(bytes: &[u8]) -> usize {
+    bytes.iter().filter(|&&b| b == b'\'').count()
 }
 
 /// The one secret-skipping rule, shared by the query history and every log that records a
@@ -522,6 +530,24 @@ mod tests {
             mask_secrets("SELECT pwd AS p, password FROM t"),
             "SELECT pwd AS p, password FROM t"
         );
+    }
+
+    /// Audit cycle 17: the literal state is tracked across matches, and a long script with many
+    /// matches is masked in linear time.
+    #[test]
+    fn masking_tracks_literals_across_matches_and_stays_linear() {
+        let masked = mask_secrets(
+            "SELECT password FROM t; EXEC x 'Server=s;Pwd=one;'; SELECT pwd FROM u; EXEC y 'Pwd=two;'",
+        );
+        assert!(
+            !masked.contains("one") && !masked.contains("two"),
+            "{masked}"
+        );
+        assert!(masked.contains("SELECT password FROM t") && masked.contains("SELECT pwd FROM u"));
+        let script = "SELECT password FROM t WHERE x = 'a';\n".repeat(200_000);
+        let started = Instant::now();
+        assert_eq!(mask_secrets(&script), script);
+        assert!(started.elapsed() < Duration::from_secs(20));
     }
 
     #[test]

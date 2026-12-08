@@ -46,8 +46,11 @@ pub fn try_parse(statement: &str, options: Option<&SplitterOptions>) -> Option<V
         return None;
     }
 
-    // Anything between the opening word and VIEW belongs to the engine: OR REPLACE, OR ALTER, and
-    // MySQL's ALGORITHM, DEFINER and SQL SECURITY clauses.
+    // Words that say "replace what is there" belong to the statement, not to the view: read as
+    // tokens, so any spacing or comment between them is taken too.
+    let _ = s.take_words(&["OR", "REPLACE"]) || s.take_words(&["OR", "ALTER"]);
+    // Anything between there and VIEW belongs to the engine: MySQL's ALGORITHM, DEFINER and
+    // SQL SECURITY clauses.
     let modifiers_start = s.end_of_taken();
     while !s.is_word("VIEW") {
         if s.is_any_word(OTHER_KINDS) || s.is_word("AS") || s.is_punct("(") {
@@ -55,7 +58,7 @@ pub fn try_parse(statement: &str, options: Option<&SplitterOptions>) -> Option<V
         }
         s.advance()?;
     }
-    let modifiers = strip_replace_words(statement[modifiers_start..s.offset()].trim());
+    let modifiers = statement[modifiers_start..s.offset()].trim();
     s.take_word("VIEW");
 
     let parts = s.take_name()?;
@@ -139,15 +142,6 @@ pub fn unquote(name: &str) -> String {
     crate::lex::unquote_identifier(name.trim()).into_owned()
 }
 
-fn strip_replace_words(modifiers: &str) -> &str {
-    for words in ["OR REPLACE", "OR ALTER"] {
-        if crate::dialect::starts_with_ci(modifiers, words) {
-            return modifiers[words.len()..].trim();
-        }
-    }
-    modifiers
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,6 +167,9 @@ mod tests {
             "CREATE OR ALTER VIEW sales.v AS SELECT 1",
             "ALTER VIEW sales.v AS SELECT 1",
             "create view sales.v as SELECT 1",
+            "CREATE OR  REPLACE VIEW sales.v AS SELECT 1",
+            "CREATE or\n\treplace VIEW sales.v AS SELECT 1",
+            "CREATE /* x */ OR /* y */ ALTER VIEW sales.v AS SELECT 1",
         ] {
             let parts = try_parse(statement, None).unwrap();
             assert_eq!(parts.schema_name.as_deref(), Some("sales"));

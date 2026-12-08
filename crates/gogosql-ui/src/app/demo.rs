@@ -111,7 +111,7 @@ impl Demo {
         app.state.spawn(task, move |_, cancel| {
             let session = connections.connect(&descriptor, cancel)?;
             let tables: std::collections::HashMap<String, MetadataNode> =
-                crate::documents::canvas::collect_tables(&session, None)?
+                crate::documents::canvas::collect_tables(&session, None, cancel)?
                     .into_iter()
                     .map(|n| (n.name.to_lowercase(), n))
                     .collect();

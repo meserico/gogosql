@@ -405,16 +405,10 @@ impl Reader {
                 "GROUP" => group_by = body,
                 "HAVING" => having = body,
                 "ORDER" => order_by = body,
-                "LIMIT" | "FETCH" if allow_tail => {
-                    match body
-                        .iter()
-                        .find_map(|t| t.text.parse::<u32>().ok())
-                        .filter(|_| !body.iter().any(|t| t.punct(",")))
-                    {
-                        Some(n) => query.row_limit = Some(n),
-                        None => self.skip(&body),
-                    }
-                }
+                "LIMIT" | "FETCH" if allow_tail => match row_count(&name, &body) {
+                    Some(n) => query.row_limit = Some(n),
+                    None => self.skip(&body),
+                },
                 other => {
                     let mut all = vec![Tok {
                         text: other.to_string(),
@@ -452,7 +446,19 @@ impl Reader {
             self.read_having(&having, &default_alias, &mut query);
         }
         if !order_by.is_empty() {
-            self.read_order(&order_by, &default_alias, &positions, &mut query);
+            // Every output alias of the select list, read or not: a sort by one is never a
+            // column of the first source.
+            let output_aliases: Vec<String> = split_top(&select_list, |t| t.punct(","))
+                .iter()
+                .filter_map(|item| split_output_alias(item).1)
+                .collect();
+            self.read_order(
+                &order_by,
+                &default_alias,
+                &positions,
+                &output_aliases,
+                &mut query,
+            );
         }
         query
     }
@@ -976,6 +982,7 @@ impl Reader {
         tokens: &[Tok],
         default_alias: &str,
         positions: &[Option<usize>],
+        output_aliases: &[String],
         query: &mut SelectQuery,
     ) {
         for item in split_top(tokens, |t| t.punct(",")) {
@@ -1005,12 +1012,26 @@ impl Reader {
                 }
             } else if body.len() == 1 {
                 let name = unquote(&body[0].text).into_owned();
-                query
+                match query
                     .projections
                     .iter()
                     .find(|p| p.output_alias.as_deref() == Some(name.as_str()))
-                    .filter(|p| p.aggregate == AggregateFunction::None)
-                    .map(|p| (p.alias.clone(), p.column.clone()))
+                {
+                    Some(p) if p.aggregate == AggregateFunction::None => {
+                        Some((p.alias.clone(), p.column.clone()))
+                    }
+                    // A sort by an aggregate's alias cannot be held: reported, never read as a
+                    // column of the first source that happens to share the name.
+                    Some(_) => {
+                        self.skip(&item);
+                        continue;
+                    }
+                    None if output_aliases.contains(&name) => {
+                        self.skip(&item);
+                        continue;
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
@@ -1028,6 +1049,22 @@ impl Reader {
                 None => self.skip(&item),
             }
         }
+    }
+}
+
+/// The row count of `LIMIT n` or `FETCH {FIRST|NEXT} n {ROW|ROWS} ONLY`, exactly: `PERCENT`,
+/// `WITH TIES`, `LIMIT a, b` and anything else are not a plain row count.
+fn row_count(clause: &str, body: &[Tok]) -> Option<u32> {
+    match (clause, body) {
+        ("LIMIT", [n]) => n.text.parse().ok(),
+        ("FETCH", [first, n, rows, only])
+            if (first.is("FIRST") || first.is("NEXT"))
+                && (rows.is("ROW") || rows.is("ROWS"))
+                && only.is("ONLY") =>
+        {
+            n.text.parse().ok()
+        }
+        _ => None,
     }
 }
 
@@ -1124,6 +1161,35 @@ fn is_reserved(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tail_shapes_that_are_not_a_row_count_are_reported() {
+        let d = crate::test_support::TestDialect::ansi();
+        for sql in [
+            "SELECT a FROM t FETCH FIRST 10 PERCENT ROWS ONLY",
+            "SELECT a FROM t FETCH FIRST 5 ROWS WITH TIES",
+        ] {
+            let r = read(sql, &d).unwrap();
+            assert_eq!(r.query.row_limit, None, "{sql}");
+            assert!(!r.unsupported.is_empty(), "{sql}");
+        }
+        let r = read("SELECT a FROM t FETCH NEXT 7 ROWS ONLY", &d).unwrap();
+        assert_eq!(r.query.row_limit, Some(7));
+        let r = read("SELECT a FROM t LIMIT 3", &d).unwrap();
+        assert_eq!(r.query.row_limit, Some(3));
+    }
+
+    #[test]
+    fn a_sort_by_an_aggregate_alias_is_reported() {
+        let d = crate::test_support::TestDialect::ansi();
+        let r = read(
+            "SELECT dept, COUNT(*) AS cnt FROM emp GROUP BY dept ORDER BY cnt DESC",
+            &d,
+        )
+        .unwrap();
+        assert!(r.query.sorts.is_empty());
+        assert!(r.unsupported.iter().any(|u| u.contains("cnt")));
+    }
     use crate::query_writer::write;
     use crate::test_support::TestDialect;
 

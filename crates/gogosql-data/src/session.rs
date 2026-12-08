@@ -154,6 +154,15 @@ impl TransactionState {
 /// until it holds them (a long leading comment) or is the whole text, so a multi-megabyte
 /// INSERT costs a few hundred bytes of tokenizing, not its whole length. A word the prefix cuts
 /// is not taken: the next round reads it whole.
+/// [`classifier::may_change`] with the dialect's engine and lexical rules.
+fn may_change(dialect: &dyn Dialect, text: &str) -> bool {
+    classifier::may_change(
+        text,
+        gogosql_sql::mcp_guard::McpEngine::from_provider(dialect.provider_id().as_str()),
+        dialect.splitter_options(),
+    )
+}
+
 fn leading_words(text: &str, dialect: &dyn Dialect, count: usize) -> Vec<String> {
     let mut size = 256usize;
     loop {
@@ -1459,22 +1468,23 @@ impl Session {
         Ok(())
     }
 
-    fn needs_transaction(&self, _dialect: &dyn Dialect, statement: &StatementInfo) -> bool {
+    /// Whether a statement may change something, so manual-commit mode opens the transaction
+    /// before it. The whole text is read ([`classifier::may_change`]): a T-SQL batch whose
+    /// first statement reads, `EXPLAIN ANALYZE DELETE`, a write behind a comment. Unsure means
+    /// yes.
+    fn needs_transaction(&self, dialect: &dyn Dialect, statement: &StatementInfo) -> bool {
         match statement.kind {
-            StatementKind::DataModification => true,
+            StatementKind::TransactionControl => false,
             // DDL is transactional only on some engines; elsewhere it commits on its own and a
             // transaction around it would only mislead the pending indicator.
-            StatementKind::SchemaChange => self
-                .capabilities()
-                .contains(ProviderCapabilities::TRANSACTIONAL_DDL),
-            // A procedure call may write.
-            StatementKind::Other => {
-                matches!(
-                    classifier::leading_keyword(&statement.text).as_str(),
-                    "CALL" | "EXEC" | "EXECUTE"
-                )
+            StatementKind::SchemaChange
+                if !self
+                    .capabilities()
+                    .contains(ProviderCapabilities::TRANSACTIONAL_DDL) =>
+            {
+                false
             }
-            StatementKind::Query | StatementKind::TransactionControl => false,
+            _ => may_change(dialect, &statement.text),
         }
     }
 
@@ -1507,7 +1517,10 @@ impl Session {
             Some(TxEffect::End) => tx.clear_pending(),
             Some(TxEffect::Implicit(on)) => tx.implicit_transactions = on,
             // In implicit-transaction mode any change stays pending until COMMIT or ROLLBACK.
-            None if tx.implicit_transactions && statement.kind != StatementKind::Query => {
+            None if tx.implicit_transactions
+                && (statement.kind != StatementKind::Query
+                    || may_change(dialect, &statement.text)) =>
+            {
                 tx.implicit_open = true;
             }
             None => {}
@@ -2276,13 +2289,20 @@ impl Session {
     // ---- metadata (cached; ids are hierarchical with '/' separators) --------------------------
 
     pub fn roots(&self) -> GgsResult<Vec<MetadataNode>> {
+        self.roots_cancellable(&CancellationToken::none())
+    }
+
+    /// [`Session::roots`] that `cancel` stops: the wait for the connection and, through the
+    /// driver, the catalogue read itself. A cached answer is returned without waiting.
+    pub fn roots_cancellable(&self, cancel: &CancellationToken) -> GgsResult<Vec<MetadataNode>> {
         if let Some(cached) = self.metadata_cache.lock().get(ROOT_KEY) {
             return Ok(cached.clone());
         }
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
-        let mut roots =
-            self.with_reader(|conn| catalog.roots(conn, dialect.as_ref(), &self.descriptor))?;
+        let mut roots = self.with_reader_cancellable(cancel, |conn| {
+            catalog.roots(conn, dialect.as_ref(), &self.descriptor)
+        })?;
         if let Some(folder) = self.jobs_folder() {
             roots.push(folder);
         }
@@ -2293,6 +2313,15 @@ impl Session {
     }
 
     pub fn children(&self, node: &MetadataNode) -> GgsResult<Vec<MetadataNode>> {
+        self.children_cancellable(node, &CancellationToken::none())
+    }
+
+    /// [`Session::children`] that `cancel` stops (see [`Session::roots_cancellable`]).
+    pub fn children_cancellable(
+        &self,
+        node: &MetadataNode,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Vec<MetadataNode>> {
         if let Some(cached) = self.metadata_cache.lock().get(&node.id) {
             return Ok(cached.clone());
         }
@@ -2301,7 +2330,9 @@ impl Session {
         } else {
             let catalog = self.provider.catalog();
             let dialect = self.dialect();
-            self.with_reader(|conn| catalog.children(conn, dialect.as_ref(), node))?
+            self.with_reader_cancellable(cancel, |conn| {
+                catalog.children(conn, dialect.as_ref(), node)
+            })?
         };
         self.metadata_cache
             .lock()
@@ -2391,9 +2422,20 @@ impl Session {
     }
 
     pub fn table_definition(&self, node: &MetadataNode) -> GgsResult<Option<TableDefinition>> {
+        self.table_definition_cancellable(node, &CancellationToken::none())
+    }
+
+    /// [`Session::table_definition`] that `cancel` stops (see [`Session::roots_cancellable`]).
+    pub fn table_definition_cancellable(
+        &self,
+        node: &MetadataNode,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<TableDefinition>> {
         let catalog = self.provider.catalog();
         let dialect = self.dialect();
-        self.with_reader(|conn| catalog.table_definition(conn, dialect.as_ref(), node))
+        self.with_reader_cancellable(cancel, |conn| {
+            catalog.table_definition(conn, dialect.as_ref(), node)
+        })
     }
 
     /// Asks the server for objects whose name contains `text` and finds each again in the tree,

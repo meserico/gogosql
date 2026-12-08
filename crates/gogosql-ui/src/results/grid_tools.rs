@@ -13,7 +13,7 @@
 use super::aggregates::{self, number};
 use super::chart::ChartState;
 use super::column_filter::{ColumnFilter, Condition, Operator};
-use super::copy::{display, full_text};
+use super::copy::{display, display_prefix, full_text};
 use super::grid::{GridEvent, ResultGrid, Selection};
 use super::text_formats::{self, DelimitedOptions, QuoteMode};
 use crate::file_dialogs::{self, DialogPurpose, PendingDialog};
@@ -194,6 +194,158 @@ impl FindReplace {
         }
         &self.lower.1
     }
+
+    /// The match rule for the current settings (`lower_needle` must be current).
+    fn matcher(&self) -> Matcher<'_> {
+        Matcher {
+            needle: &self.needle,
+            lower: &self.lower.1,
+            match_case: self.match_case,
+            whole_cell: self.whole_cell,
+        }
+    }
+}
+
+/// The one rule saying whether a cell matches the find text, used by the painted marks, Find,
+/// Replace and Replace All, in the frame or on a background thread. Text is matched where it
+/// lies: a cell is never copied or lowercased whole.
+#[derive(Clone, Copy)]
+pub struct Matcher<'a> {
+    needle: &'a str,
+    /// `needle` lowercased.
+    lower: &'a str,
+    match_case: bool,
+    whole_cell: bool,
+}
+
+/// A [`Matcher`] that owns its text, sent to a background job.
+#[derive(Clone)]
+struct OwnedMatcher {
+    needle: String,
+    lower: String,
+    match_case: bool,
+    whole_cell: bool,
+}
+
+impl OwnedMatcher {
+    fn of(m: Matcher<'_>) -> Self {
+        Self {
+            needle: m.needle.to_string(),
+            lower: m.lower.to_string(),
+            match_case: m.match_case,
+            whole_cell: m.whole_cell,
+        }
+    }
+
+    fn get(&self) -> Matcher<'_> {
+        Matcher {
+            needle: &self.needle,
+            lower: &self.lower,
+            match_case: self.match_case,
+            whole_cell: self.whole_cell,
+        }
+    }
+}
+
+impl Matcher<'_> {
+    pub fn matches(&self, value: &Value) -> bool {
+        if self.needle.is_empty() || value.is_null() {
+            return false;
+        }
+        let text: std::borrow::Cow<str> = match value {
+            Value::Text(s) | Value::Decimal(s) => s.as_str().into(),
+            other => match full_text(other) {
+                Some(t) => t.into(),
+                None => return false,
+            },
+        };
+        match (self.whole_cell, self.match_case) {
+            (true, true) => text == self.needle,
+            (true, false) => eq_ci(&text, self.lower),
+            (false, true) => text.contains(self.needle),
+            (false, false) => contains_ci(&text, self.lower),
+        }
+    }
+}
+
+fn lower_chars(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().flat_map(char::to_lowercase)
+}
+
+/// `text` lowercased equals `lower`, without building the lowercased text.
+fn eq_ci(text: &str, lower: &str) -> bool {
+    if text.is_ascii() && lower.is_ascii() {
+        return text.eq_ignore_ascii_case(lower);
+    }
+    lower_chars(text).eq(lower.chars())
+}
+
+/// `text` lowercased contains `lower`, without building the lowercased text.
+fn contains_ci(text: &str, lower: &str) -> bool {
+    if lower.is_empty() {
+        return true;
+    }
+    if text.is_ascii() && lower.is_ascii() {
+        let needle = lower.as_bytes();
+        return text
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle));
+    }
+    text.char_indices().any(|(at, _)| {
+        let mut hay = lower_chars(&text[at..]);
+        lower.chars().all(|c| hay.next() == Some(c))
+    })
+}
+
+/// Top values of a large view being counted.
+type TopValuesJob = aggregates::CellJob<Vec<(Value, usize)>>;
+
+/// A Find or Replace All scanning a large view on a background thread.
+enum FindRun {
+    /// The flat index (view row × visible column) of the next match.
+    Next(aggregates::CellJob<Option<usize>>),
+    /// Every matching cell.
+    ReplaceAll(aggregates::CellJob<Vec<(usize, usize)>>),
+}
+
+/// The flat cell index (view row × visible column) of the first match walking from `start`.
+fn scan_next(
+    cells: &(impl aggregates::Cells + ?Sized),
+    view: &[usize],
+    visible: &[usize],
+    start: usize,
+    forward: bool,
+    matcher: Matcher<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<usize> {
+    let width = visible.len();
+    let total = view.len() * width;
+    (0..total)
+        .take_while(|_| !stop.load(std::sync::atomic::Ordering::Relaxed))
+        .map(|step| {
+            if forward {
+                (start + step) % total
+            } else {
+                (start + total - step) % total
+            }
+        })
+        .find(|&i| matcher.matches(cells.cell(view[i / width], visible[i % width])))
+}
+
+/// Every matching cell of the view, in reading order.
+fn scan_all(
+    cells: &(impl aggregates::Cells + ?Sized),
+    view: &[usize],
+    visible: &[usize],
+    matcher: Matcher<'_>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<(usize, usize)> {
+    view.iter()
+        .take_while(|_| !stop.load(std::sync::atomic::Ordering::Relaxed))
+        .flat_map(|&row| visible.iter().map(move |&c| (row, c)))
+        .filter(|&(r, c)| matcher.matches(cells.cell(r, c)))
+        .collect()
 }
 
 /// A snapshot of the pending edits (never of the rows), with its size in cells so the history
@@ -327,6 +479,10 @@ pub struct GridTools {
     find_matches: std::cell::RefCell<FindCache>,
     /// The "Top values" submenu's values, for the column and view they were counted over.
     top_values: std::cell::RefCell<Option<((usize, u64), TopValues)>>,
+    /// Top values of a large view being counted in the background, and for what.
+    top_values_running: std::cell::RefCell<Option<((usize, u64), TopValuesJob)>>,
+    /// A Find or Replace All over a large view, and the view generation it scans.
+    find_running: Option<(u64, FindRun)>,
     /// The clipboard being read in the background, and what its text is for.
     clipboard_read: Option<(Pending<Option<String>>, ClipboardUse)>,
     pub formats: HashMap<usize, ColumnFormat>,
@@ -337,6 +493,8 @@ pub struct GridTools {
     aggregates_running: Option<(AggregatesKey, aggregates::RunningAggregates)>,
     /// The grouping panel's groups and what they were computed for.
     groups: Option<(GroupsKey, Arc<Vec<Group>>)>,
+    /// Groups of a large view being counted in the background, and for what.
+    groups_running: Option<(GroupsKey, aggregates::CellJob<Vec<Group>>)>,
     history: History,
     pub chart: Option<ChartState>,
     /// Foreign-key description text per column: key value → description.
@@ -463,35 +621,71 @@ impl Group {
     }
 }
 
-/// Groups the view's rows by the values of `columns`.
-pub fn group_rows(grid: &ResultGrid, columns: &[usize]) -> Vec<Group> {
-    let mut counts: HashMap<Vec<Option<String>>, usize> = HashMap::new();
-    for &row in &grid.view {
-        let key: Vec<Option<String>> = columns
+/// The value Replace writes: the cell text after the replacement, read for the column's kind
+/// as typed input is, except that a text emptied by the replacement stays an empty text (typed
+/// input reads an empty field as NULL; a replacement never makes a NULL).
+pub fn parse_replacement(text: &str, kind: ValueKind) -> Value {
+    if text.is_empty() {
+        return Value::Text(String::new());
+    }
+    super::grid::parse_input(text, kind)
+}
+
+/// Groups `rows` by the values of `columns`. Values are told apart borrowed; only one row per
+/// group has its key written out.
+pub fn group_rows(
+    cells: &(impl aggregates::Cells + ?Sized),
+    rows: &[usize],
+    columns: &[usize],
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<Group> {
+    let mut counts: HashMap<Vec<aggregates::Distinct<'_>>, (usize, usize)> = HashMap::new();
+    for &row in rows {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let key = columns
             .iter()
-            .map(|c| full_text(grid.value(row, *c)))
+            .map(|&c| aggregates::Distinct::of(cells.cell(row, c)))
             .collect();
-        *counts.entry(key).or_insert(0) += 1;
+        counts.entry(key).or_insert((row, 0)).1 += 1;
     }
     let mut groups: Vec<Group> = counts
-        .into_iter()
-        .map(|(key, count)| Group { key, count })
+        .into_values()
+        .map(|(row, count)| Group {
+            key: columns
+                .iter()
+                .map(|&c| full_text(cells.cell(row, c)))
+                .collect(),
+            count,
+        })
         .collect();
     groups.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
     groups
 }
 
-/// The 30 most frequent values of a column among the view's rows.
-pub fn top_values(grid: &ResultGrid, column: usize) -> Vec<(Value, usize)> {
-    let mut counts: HashMap<String, (Value, usize)> = HashMap::new();
-    for &row in &grid.view {
-        let v = grid.value(row, column);
-        counts.entry(display(v)).or_insert_with(|| (v.clone(), 0)).1 += 1;
+/// The 30 most frequent values of a column among `rows`.
+pub fn top_values(
+    cells: &(impl aggregates::Cells + ?Sized),
+    rows: &[usize],
+    column: usize,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Vec<(Value, usize)> {
+    let mut counts: HashMap<aggregates::Distinct<'_>, (&Value, usize)> = HashMap::new();
+    for &row in rows {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let v = cells.cell(row, column);
+        counts
+            .entry(aggregates::Distinct::of(v))
+            .or_insert((v, 0))
+            .1 += 1;
     }
-    let mut all: Vec<(Value, usize)> = counts.into_values().collect();
+    let mut all: Vec<(&Value, usize)> = counts.into_values().collect();
     all.sort_by_key(|v| std::cmp::Reverse(v.1));
     all.truncate(30);
-    all
+    all.into_iter().map(|(v, n)| (v.clone(), n)).collect()
 }
 
 /// Parses tab-separated text (what spreadsheets put on the clipboard) into rows of cells. A
@@ -756,17 +950,8 @@ impl ResultGrid {
         self.tools.aggregates_running = None;
         let (view_rows, columns) = self.selected_rows_and_columns();
         let a = if view_rows.len().saturating_mul(columns.len()) > aggregates::INLINE_CELLS {
-            let changes = view_rows
-                .iter()
-                .filter_map(|r| self.changes.get(r).map(|c| (*r, c.clone())))
-                .collect();
-            let source = aggregates::CellSource {
-                rows: self.result.rows.clone(),
-                changes,
-                view_rows,
-                columns,
-            };
-            let job = aggregates::RunningAggregates::spawn(source, ctx);
+            let source = self.cell_source(view_rows, columns);
+            let job = aggregates::spawn_aggregates(source, ctx);
             self.tools.aggregates_running = Some((key, job));
             return None;
         } else {
@@ -817,30 +1002,79 @@ impl ResultGrid {
 
     /// The "Top values" of a column, counted again only when the column or the view changes:
     /// the open submenu is redrawn every frame and must not rescan the rows each time.
-    fn top_values_cached(&self, column: usize) -> TopValues {
+    ///
+    /// A large view is counted on a background thread: `None` until it is done.
+    fn top_values_cached(&self, column: usize, ctx: &egui::Context) -> Option<TopValues> {
         let key = (column, self.view_generation);
         if let Some((cached, values)) = self.tools.top_values.borrow().as_ref()
             && *cached == key
         {
-            return values.clone();
+            return Some(values.clone());
         }
-        let values = Arc::new(top_values(self, column));
+        let mut running = self.tools.top_values_running.borrow_mut();
+        let values = match running.as_ref() {
+            Some((k, job)) if *k == key => job.poll()?,
+            _ if self.view.len() > aggregates::INLINE_CELLS => {
+                let source = self.cell_source(self.view.clone(), vec![column]);
+                let job = aggregates::CellJob::spawn(source, ctx, move |s, stop| {
+                    top_values(s, &s.view_rows, column, stop)
+                });
+                *running = Some((key, job));
+                return None;
+            }
+            _ => top_values(self, &self.view, column, &Default::default()),
+        };
+        *running = None;
+        let values = Arc::new(values);
         *self.tools.top_values.borrow_mut() = Some((key, values.clone()));
-        values
+        Some(values)
     }
 
     /// The grouping panel's groups, computed again only when the grouping columns or the view
-    /// change.
-    fn groups(&mut self) -> Arc<Vec<Group>> {
+    /// change; a large view on a background thread (`None` until it is done).
+    fn groups(&mut self, ctx: &egui::Context) -> Option<Arc<Vec<Group>>> {
         let key = (self.tools.group_columns.clone(), self.view_generation);
         if let Some((cached, groups)) = &self.tools.groups
             && *cached == key
         {
-            return groups.clone();
+            return Some(groups.clone());
         }
-        let groups = Arc::new(group_rows(self, &key.0));
+        let cells = self.view.len().saturating_mul(key.0.len());
+        let groups = match &self.tools.groups_running {
+            Some((k, job)) if *k == key => job.poll()?,
+            _ if cells > aggregates::INLINE_CELLS => {
+                let source = self.cell_source(self.view.clone(), key.0.clone());
+                let job = aggregates::CellJob::spawn(source, ctx, |s, stop| {
+                    group_rows(s, &s.view_rows, &s.columns, stop)
+                });
+                self.tools.groups_running = Some((key, job));
+                return None;
+            }
+            _ => group_rows(self, &self.view, &key.0, &Default::default()),
+        };
+        self.tools.groups_running = None;
+        let groups = Arc::new(groups);
         self.tools.groups = Some((key, groups.clone()));
-        groups
+        Some(groups)
+    }
+
+    /// The cells of `view_rows` × `columns` for a background job: the rows shared, only the
+    /// edits it can read copied.
+    fn cell_source(&self, view_rows: Vec<usize>, columns: Vec<usize>) -> aggregates::CellSource {
+        let changes = if view_rows.len() < self.changes.len() {
+            view_rows
+                .iter()
+                .filter_map(|r| self.changes.get(r).map(|c| (*r, c.clone())))
+                .collect()
+        } else {
+            self.changes.clone()
+        };
+        aggregates::CellSource {
+            rows: self.result.rows.clone(),
+            changes,
+            view_rows,
+            columns,
+        }
     }
 
     // ---- rows ------------------------------------------------------------------------------------
@@ -1169,7 +1403,10 @@ impl ResultGrid {
                     widgets::hint(ui, t("Group_Pick"));
                     return;
                 }
-                let groups = self.groups();
+                let Some(groups) = self.groups(ui.ctx()) else {
+                    crate::widgets::indeterminate_bar(ui, 120.0, 4.0);
+                    return;
+                };
                 let total: usize = groups.iter().map(|g| g.count).sum();
                 let shown: Vec<&Group> = groups
                     .iter()
@@ -1240,10 +1477,8 @@ impl ResultGrid {
                         for pos in 0..self.tools.order.len() {
                             let c = self.tools.order[pos];
                             let column = &self.result.columns[c];
-                            if column.hidden
-                                || (!needle.is_empty()
-                                    && !column.name.to_lowercase().contains(&needle))
-                            {
+                            // Matched in place: no lowercased copy of each name per frame.
+                            if column.hidden || !contains_ci(&column.name, &needle) {
                                 continue;
                             }
                             ui.horizontal(|ui| {
@@ -1282,8 +1517,10 @@ impl ResultGrid {
                                 }
                                 let pinned = self.tools.pinned.contains(&c);
                                 if ui
-                                    .selectable_label(pinned, ph::PUSH_PIN)
-                                    .on_hover_text(t("Columns_Pin"))
+                                    .add(
+                                        IconButton::new(ph::PUSH_PIN, t("Columns_Pin"))
+                                            .selected(pinned),
+                                    )
                                     .clicked()
                                 {
                                     if pinned {
@@ -1424,27 +1661,6 @@ impl ResultGrid {
 
     // ---- find / replace -----------------------------------------------------------------------------
 
-    /// Whether a value matches the find text. `lower_needle` must be current: callers refresh it
-    /// once (`refresh_find`) before testing many cells.
-    fn matches_needle(&self, value: &Value) -> bool {
-        let f = &self.tools.find;
-        if f.needle.is_empty() || value.is_null() {
-            return false;
-        }
-        let text = full_text(value).unwrap_or_default();
-        if f.whole_cell {
-            if f.match_case {
-                text == f.needle
-            } else {
-                text.to_lowercase() == f.lower.1
-            }
-        } else if f.match_case {
-            text.contains(&f.needle)
-        } else {
-            text.to_lowercase().contains(&f.lower.1)
-        }
-    }
-
     /// Brings the lowercased needle up to date with what was typed.
     pub fn refresh_find(&mut self) {
         self.tools.find.lower_needle();
@@ -1453,7 +1669,7 @@ impl ResultGrid {
     /// Whether a cell is a find match (painted by the table).
     ///
     /// Cached per cell for the find settings and view generation (bumped by every edit): the
-    /// visible cells are not formatted and lowercased again on every frame.
+    /// visible cells are not tested again on every frame.
     pub fn is_find_match(&self, row: usize, c: usize) -> bool {
         let f = &self.tools.find;
         if !f.open || f.needle.is_empty() {
@@ -1478,13 +1694,21 @@ impl ResultGrid {
         *cache
             .cells
             .entry((row, c))
-            .or_insert_with(|| self.matches_needle(self.value(row, c)))
+            .or_insert_with(|| f.matcher().matches(self.value(row, c)))
+    }
+
+    /// Whether a Find or Replace All is scanning in the background.
+    pub fn find_running(&self) -> bool {
+        self.tools.find_running.is_some()
     }
 
     /// Moves to the next (or previous) match, walking the cells from the current one and
-    /// stopping at the first match: nothing is collected, whatever the size of the view.
-    fn find_next(&mut self, forward: bool) {
+    /// stopping at the first match: nothing is collected, whatever the size of the view. A view
+    /// larger than [`aggregates::INLINE_CELLS`] is walked on a background thread
+    /// ([`ResultGrid::poll_find`] takes the answer).
+    fn find_next(&mut self, forward: bool, ctx: &egui::Context) {
         self.refresh_find();
+        self.tools.find_running = None;
         let visible = self.visible_columns();
         let width = visible.len();
         let total = self.view.len() * width;
@@ -1504,27 +1728,82 @@ impl ResultGrid {
             (Some(i), true) => (i + 1) % total,
             (Some(i), false) => (i + total - 1) % total,
         };
-        let found = (0..total)
-            .map(|step| {
-                if forward {
-                    (start + step) % total
-                } else {
-                    (start + total - step) % total
-                }
-            })
-            .find(|&i| self.matches_needle(self.value(self.view[i / width], visible[i % width])));
-        let Some(i) = found else {
+        if total > aggregates::INLINE_CELLS {
+            let matcher = OwnedMatcher::of(self.tools.find.matcher());
+            let source = self.cell_source(self.view.clone(), visible.to_vec());
+            let job = aggregates::CellJob::spawn(source, ctx, move |s, stop| {
+                scan_next(
+                    s,
+                    &s.view_rows,
+                    &s.columns,
+                    start,
+                    forward,
+                    matcher.get(),
+                    stop,
+                )
+            });
+            self.tools.find_running = Some((self.view_generation, FindRun::Next(job)));
+            return;
+        }
+        let found = scan_next(
+            self,
+            &self.view,
+            &visible,
+            start,
+            forward,
+            self.tools.find.matcher(),
+            &Default::default(),
+        );
+        self.go_to_match(found, &visible);
+    }
+
+    /// Selects the match at a flat cell index (none: no match).
+    fn go_to_match(&mut self, found: Option<usize>, visible: &[usize]) {
+        let width = visible.len();
+        let Some(i) = found.filter(|_| width > 0) else {
             self.tools.find.current = None;
             return;
         };
         let (vr, dc) = (i / width, i % width);
-        let (row, c) = (self.view[vr], visible[dc]);
+        let (Some(&row), Some(&c)) = (self.view.get(vr), visible.get(dc)) else {
+            self.tools.find.current = None;
+            return;
+        };
         self.tools.find.current = Some((row, c));
         self.selection = Some(Selection {
             anchor: (vr, dc),
             cursor: (vr, dc),
             rows: false,
         });
+    }
+
+    /// Takes the answer of a background Find or Replace All. One that scanned a view that has
+    /// changed since is dropped (the user runs it again).
+    pub fn poll_find(&mut self) {
+        let Some((generation, run)) = &self.tools.find_running else {
+            return;
+        };
+        if *generation != self.view_generation {
+            self.tools.find_running = None;
+            return;
+        }
+        match run {
+            FindRun::Next(job) => {
+                let Some(found) = job.poll() else { return };
+                self.tools.find_running = None;
+                let visible = self.visible_columns();
+                self.go_to_match(found, &visible);
+            }
+            FindRun::ReplaceAll(job) => {
+                let Some(matches) = job.poll() else { return };
+                self.tools.find_running = None;
+                let targets: Vec<(usize, usize)> = matches
+                    .into_iter()
+                    .filter(|&(r, c)| self.can_edit_cell(r, c))
+                    .collect();
+                self.write_replacements(targets);
+            }
+        }
     }
 
     fn replace_text(&self, value: &Value) -> Option<String> {
@@ -1544,19 +1823,34 @@ impl ResultGrid {
         }
     }
 
-    fn replace(&mut self, all: bool) {
+    fn replace(&mut self, all: bool, ctx: &egui::Context) {
         self.refresh_find();
+        self.tools.find_running = None;
         let target = |grid: &Self, r: usize, c: usize| {
-            grid.can_edit_cell(r, c) && grid.matches_needle(grid.value(r, c))
+            grid.can_edit_cell(r, c) && grid.tools.find.matcher().matches(grid.value(r, c))
         };
-        // Only the matching writable cells are kept: no list of every cell is built.
         let targets: Vec<(usize, usize)> = if all {
             let visible = self.visible_columns();
-            self.view
-                .iter()
-                .flat_map(|&row| visible.iter().map(move |&c| (row, c)))
-                .filter(|&(r, c)| target(self, r, c))
-                .collect()
+            if self.view.len() * visible.len() > aggregates::INLINE_CELLS {
+                let matcher = OwnedMatcher::of(self.tools.find.matcher());
+                let source = self.cell_source(self.view.clone(), visible.to_vec());
+                let job = aggregates::CellJob::spawn(source, ctx, move |s, stop| {
+                    scan_all(s, &s.view_rows, &s.columns, matcher.get(), stop)
+                });
+                self.tools.find_running = Some((self.view_generation, FindRun::ReplaceAll(job)));
+                return;
+            }
+            // Only the matching writable cells are kept: no list of every cell is built.
+            scan_all(
+                self,
+                &self.view,
+                &visible,
+                self.tools.find.matcher(),
+                &Default::default(),
+            )
+            .into_iter()
+            .filter(|&(r, c)| self.can_edit_cell(r, c))
+            .collect()
         } else {
             // The match remembered from the last Find may no longer match (the text or the
             // options changed since): it is never written blindly. The next match is shown
@@ -1564,12 +1858,13 @@ impl ResultGrid {
             match self.tools.find.current {
                 Some((r, c)) if target(self, r, c) => vec![(r, c)],
                 _ => {
-                    self.find_next(true);
-                    if self
-                        .tools
-                        .find
-                        .current
-                        .is_some_and(|(r, c)| target(self, r, c))
+                    self.find_next(true, ctx);
+                    if self.find_running()
+                        || self
+                            .tools
+                            .find
+                            .current
+                            .is_some_and(|(r, c)| target(self, r, c))
                     {
                         return;
                     }
@@ -1577,6 +1872,15 @@ impl ResultGrid {
                 }
             }
         };
+        let one = !all;
+        self.write_replacements(targets);
+        if one {
+            self.find_next(true, ctx);
+        }
+    }
+
+    /// Writes the replacement into `targets` as one undo step.
+    fn write_replacements(&mut self, targets: Vec<(usize, usize)>) {
         if targets.is_empty() {
             self.tools.message = Some(t("Grid_NothingToReplace").to_string());
             return;
@@ -1587,18 +1891,17 @@ impl ResultGrid {
         let count = targets.len();
         for (r, c) in targets {
             if let Some(text) = self.replace_text(self.value(r, c)) {
-                let value = super::grid::parse_input(&text, self.result.columns[c].kind);
+                let value = parse_replacement(&text, self.result.columns[c].kind);
                 self.set_value(r, c, value);
             }
         }
         self.tools.message = Some(tf("Grid_Replaced", &[&count]));
-        if !all {
-            self.find_next(true);
-        }
     }
 
     pub fn find_bar(&mut self, ui: &mut Ui) {
         let p = Palette::of(ui.ctx());
+        let ctx = ui.ctx().clone();
+        self.poll_find();
         let editable = self.accepts_edits();
         widgets::toolbar(ui, |ui| {
             let r = widgets::name_field(
@@ -1614,20 +1917,20 @@ impl ResultGrid {
                 r.request_focus();
             }
             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                self.find_next(true);
+                self.find_next(true, &ctx);
                 r.request_focus();
             }
             if ui
                 .add(IconButton::new(icons::ARROW_UP, t("Editor_FindPrevious")))
                 .clicked()
             {
-                self.find_next(false);
+                self.find_next(false, &ctx);
             }
             if ui
                 .add(IconButton::new(icons::ARROW_DOWN, t("Editor_FindNext")))
                 .clicked()
             {
-                self.find_next(true);
+                self.find_next(true, &ctx);
             }
             ui.checkbox(&mut self.tools.find.match_case, t("Editor_MatchCase"));
             ui.checkbox(&mut self.tools.find.whole_cell, t("Grid_WholeCell"));
@@ -1643,14 +1946,16 @@ impl ResultGrid {
                         t("Editor_ReplacePlaceholder"),
                     );
                     if ui.button(t("Editor_Replace")).clicked() {
-                        self.replace(false);
+                        self.replace(false, &ctx);
                     }
                     if ui.button(t("Editor_ReplaceAll")).clicked() {
-                        self.replace(true);
+                        self.replace(true, &ctx);
                     }
                 }
             }
-            if let Some(m) = &self.tools.message {
+            if self.find_running() {
+                crate::widgets::indeterminate_bar(ui, 60.0, 4.0);
+            } else if let Some(m) = &self.tools.message {
                 ui.label(RichText::new(m).size(12.0).color(p.muted));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1740,11 +2045,11 @@ impl ResultGrid {
         let base = self.tools.formats.get(&c).and_then(|f| f.apply(value));
         if let Some(map) = self.tools.descriptions.get(&c)
             && !value.is_null()
-            && let Some(desc) = map.get(&display(value))
+            && let Some(desc) = map.get(display_prefix(value, usize::MAX).as_ref())
         {
             return Some(format!(
                 "{} · {desc}",
-                base.unwrap_or_else(|| display(value))
+                base.unwrap_or_else(|| display_prefix(value, CELL_CHARS).into_owned())
             ));
         }
         base
@@ -1928,7 +2233,11 @@ impl ResultGrid {
                 egui::ScrollArea::vertical()
                     .max_height(360.0)
                     .show(ui, |ui| {
-                        for (v, count) in self.top_values_cached(c).iter() {
+                        let Some(top) = self.top_values_cached(c, ui.ctx()) else {
+                            crate::widgets::indeterminate_bar(ui, 120.0, 4.0);
+                            return;
+                        };
+                        for (v, count) in top.iter() {
                             let (v, count) = (v.clone(), *count);
                             let label = match &v {
                                 Value::Null => "NULL".to_string(),
@@ -3121,7 +3430,12 @@ fn format_date<D: std::fmt::Display>(formatted: D) -> Option<String> {
 }
 
 /// A cell's text under the user's results preferences (date format, thousands separator).
-pub fn display_with(value: &Value, ext: &gogosql_abstractions::ExtendedSettings) -> String {
+/// The cell text of a value under the display preferences, at most [`CELL_CHARS`] characters
+/// of it (a long text is cut before it is copied).
+pub fn display_with<'v>(
+    value: &'v Value,
+    ext: &gogosql_abstractions::ExtendedSettings,
+) -> std::borrow::Cow<'v, str> {
     if !ext.date_format.is_empty()
         && matches!(value, Value::DateTime(_) | Value::DateTimeTz(_))
         && let Some(items) = date_format_items(&ext.date_format)
@@ -3132,7 +3446,7 @@ pub fn display_with(value: &Value, ext: &gogosql_abstractions::ExtendedSettings)
             _ => None,
         };
         if let Some(f) = formatted {
-            return f;
+            return f.into();
         }
     }
     if ext.thousands_separator
@@ -3156,11 +3470,14 @@ pub fn display_with(value: &Value, ext: &gogosql_abstractions::ExtendedSettings)
                 }
                 out.push(*d);
             }
-            return format!("{}{out}{frac}", if neg { "-" } else { "" });
+            return format!("{}{out}{frac}", if neg { "-" } else { "" }).into();
         }
     }
-    display(value)
+    display_prefix(value, CELL_CHARS)
 }
+
+/// The most characters of a value a grid cell draws.
+pub const CELL_CHARS: usize = 400;
 
 /// One column of a key matched to a value, for the filters that follow a foreign key in
 /// either direction: `IS NULL` for NULL (`= NULL` never matches).
@@ -3230,7 +3547,7 @@ fn describe(
         MetadataNodeKind::Table,
     );
     node.schema_name = key.referenced_schema.clone().filter(|s| !s.is_empty());
-    let Some(definition) = session.table_definition(&node)? else {
+    let Some(definition) = session.table_definition_cancellable(&node, cancel)? else {
         return Ok(HashMap::new());
     };
     let key_column = key.referenced_columns.first().cloned().unwrap_or_default();
@@ -3309,12 +3626,13 @@ fn referencing_tables(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<Vec<(MetadataNode, ForeignKeyDefinition)>> {
     let tables = all_tables(session, schema, cancel)?;
+    let names: Vec<&str> = tables.iter().map(|n| n.name.as_str()).collect();
     let mut out = Vec::new();
     // Every table is searched: the walk runs in the background and stops when cancelled (the
     // window closed, the grid closed or got new rows).
-    for node in tables {
+    for node in &tables {
         cancel.check()?;
-        let Ok(Some(definition)) = session.table_definition(&node) else {
+        let Ok(Some(definition)) = session.table_definition_cancellable(node, cancel) else {
             continue;
         };
         for fk in definition.foreign_keys {
@@ -3322,13 +3640,21 @@ fn referencing_tables(
                 .referenced_schema
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .is_none_or(|s| schema.is_none_or(|x| x.eq_ignore_ascii_case(s)));
-            if fk.referenced_table.eq_ignore_ascii_case(table) && same_schema {
+                .is_none_or(|s| schema.is_none_or(|x| names_match(s, x, &[])));
+            if names_match(&fk.referenced_table, table, &names) && same_schema {
                 out.push((node.clone(), fk));
             }
         }
     }
     Ok(out)
+}
+
+/// Whether a name written in a reference (a foreign key's target, a schema) names `name`: the
+/// same text, or the same letters in another case when `known` (the names the reference could
+/// resolve to) holds none with its exact text (the engine folded the case of what was written).
+/// `Orders` and `orders`, two tables of an engine with case-sensitive names, are never mixed.
+fn names_match(reference: &str, name: &str, known: &[&str]) -> bool {
+    reference == name || (reference.eq_ignore_ascii_case(name) && !known.contains(&reference))
 }
 
 /// Every table node below the session's roots (for a schema when one is given), walking the
@@ -3339,23 +3665,29 @@ pub fn all_tables(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<Vec<MetadataNode>> {
     let mut out = Vec::new();
-    let mut frontier = session.roots()?;
+    let mut frontier = session.roots_cancellable(cancel)?;
     for _ in 0..5 {
         let mut next = Vec::new();
+        // The schema by its exact name when there is one, in another case otherwise.
+        let exact_schema = schema.is_some_and(|s| {
+            frontier.iter().any(|n| match n.kind {
+                MetadataNodeKind::Schema => n.name == s,
+                MetadataNodeKind::Table => n.schema_name.as_deref() == Some(s),
+                _ => false,
+            })
+        });
+        let wanted = |name: &str| {
+            schema.is_none_or(|s| name == s || (!exact_schema && name.eq_ignore_ascii_case(s)))
+        };
         for node in frontier {
             cancel.check()?;
             match node.kind {
                 MetadataNodeKind::Table => {
-                    if schema.is_none_or(|s| {
-                        node.schema_name
-                            .as_deref()
-                            .is_none_or(|n| n.eq_ignore_ascii_case(s))
-                    }) {
+                    if node.schema_name.as_deref().is_none_or(wanted) {
                         out.push(node);
                     }
                 }
-                MetadataNodeKind::Schema
-                    if schema.is_some_and(|s| !node.name.eq_ignore_ascii_case(s)) => {}
+                MetadataNodeKind::Schema if !wanted(&node.name) => {}
                 MetadataNodeKind::Folder
                 | MetadataNodeKind::Database
                 | MetadataNodeKind::Schema
@@ -3370,7 +3702,7 @@ pub fn all_tables(
                     if (node.kind != MetadataNodeKind::Folder
                         || key.contains("table")
                         || key.is_empty())
-                        && let Ok(children) = session.children(&node)
+                        && let Ok(children) = session.children_cancellable(&node, cancel)
                     {
                         next.extend(children);
                     }
@@ -3447,7 +3779,7 @@ mod tests {
             vec![Value::Text(long.clone())],
         ]);
         g.view = vec![0, 1, 2];
-        let groups = group_rows(&g, &[0]);
+        let groups = group_rows(&g, &g.view, &[0], &Default::default());
         assert_eq!(groups.len(), 3);
         assert!(groups.iter().any(|g| g.key == vec![None]));
         assert!(
@@ -3500,14 +3832,14 @@ mod tests {
     fn replace_never_writes_a_match_that_no_longer_matches() {
         let mut g = editable();
         g.tools.find.needle = "abc".into();
-        g.find_next(true);
+        g.find_next(true, &egui::Context::default());
         assert_eq!(g.tools.find.current, Some((0, 0)));
         // The needle changes after the Find: the remembered cell is not "abc"-free text any
         // more, it must not be overwritten.
         g.tools.find.needle = "xyz".into();
         g.tools.find.whole_cell = true;
         g.tools.find.replacement = "R".into();
-        g.replace(false);
+        g.replace(false, &egui::Context::default());
         assert_eq!(
             g.value(0, 0),
             &Value::Text("abc".into()),
@@ -3518,8 +3850,98 @@ mod tests {
             Some((1, 0)),
             "moved to the real match"
         );
-        g.replace(false);
+        g.replace(false, &egui::Context::default());
         assert_eq!(g.value(1, 0), &Value::Text("R".into()));
+    }
+
+    #[test]
+    fn find_matches_text_in_place_whatever_the_case() {
+        let m = Matcher {
+            needle: "ÄbC",
+            lower: "äbc",
+            match_case: false,
+            whole_cell: false,
+        };
+        assert!(m.matches(&Value::Text("xxÄBCyy".into())));
+        assert!(m.matches(&Value::Text("äbc".into())));
+        assert!(!m.matches(&Value::Text("ab".into())));
+        let ascii = Matcher {
+            needle: "AbC",
+            lower: "abc",
+            match_case: false,
+            whole_cell: true,
+        };
+        assert!(ascii.matches(&Value::Text("ABC".into())));
+        assert!(!ascii.matches(&Value::Text("ABCD".into())));
+        assert!(!ascii.matches(&Value::Null));
+    }
+
+    #[test]
+    fn a_replacement_that_empties_a_text_writes_an_empty_text() {
+        assert_eq!(
+            parse_replacement("", ValueKind::Text),
+            Value::Text(String::new())
+        );
+        assert_eq!(parse_replacement("7", ValueKind::Int), Value::Int(7));
+        let mut g = editable();
+        g.tools.find.needle = "abc".into();
+        g.tools.find.replacement = String::new();
+        g.replace(true, &egui::Context::default());
+        assert_eq!(g.value(0, 0), &Value::Text(String::new()));
+    }
+
+    #[test]
+    fn find_and_replace_all_over_a_large_view_run_in_the_background() {
+        let rows = (0..aggregates::INLINE_CELLS + 10)
+            .map(|i| {
+                vec![Value::Text(if i == aggregates::INLINE_CELLS + 9 {
+                    "needle".into()
+                } else {
+                    format!("r{i}")
+                })]
+            })
+            .collect();
+        let mut g = super::super::grid::tests_support::grid_of(rows);
+        g.result.identity = gogosql_abstractions::ResultIdentity {
+            reason: gogosql_abstractions::ResultEditability::Editable,
+            key_ordinals: vec![0],
+            writable_ordinals: vec![0],
+            ..Default::default()
+        };
+        g.rebuild_view();
+        let ctx = egui::Context::default();
+        let wait = |g: &mut ResultGrid| {
+            for _ in 0..500 {
+                g.poll_find();
+                if !g.find_running() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the background scan never finished");
+        };
+        g.tools.find.needle = "NEEDLE".into();
+        g.find_next(true, &ctx);
+        assert!(g.find_running(), "a large view is scanned off the frame");
+        wait(&mut g);
+        assert_eq!(
+            g.tools.find.current,
+            Some((aggregates::INLINE_CELLS + 9, 0))
+        );
+        g.tools.find.replacement = "found".into();
+        g.replace(true, &ctx);
+        wait(&mut g);
+        assert_eq!(
+            g.value(aggregates::INLINE_CELLS + 9, 0),
+            &Value::Text("found".into())
+        );
+    }
+
+    #[test]
+    fn a_reference_names_a_table_in_another_case_only_when_none_matches_exactly() {
+        assert!(names_match("orders", "orders", &["orders", "Orders"]));
+        assert!(!names_match("orders", "Orders", &["orders", "Orders"]));
+        assert!(names_match("ORDERS", "orders", &["orders"]));
     }
 
     #[test]
@@ -3530,7 +3952,7 @@ mod tests {
         assert!(!g.can_edit_cell(0, 0));
         g.tools.find.needle = "abc".into();
         g.tools.find.replacement = "R".into();
-        g.replace(true);
+        g.replace(true, &egui::Context::default());
         assert_eq!(
             g.value(0, 0),
             &Value::Text("abc".into()),
@@ -3572,15 +3994,21 @@ mod tests {
     #[test]
     fn heat_ranges_and_top_values_follow_the_view() {
         let mut g = editable();
-        let top = g.top_values_cached(0);
+        let top = g.top_values_cached(0, &egui::Context::default()).unwrap();
         assert_eq!(top[0], (Value::Text("abc".into()), 2));
         assert!(
-            Arc::ptr_eq(&top, &g.top_values_cached(0)),
+            Arc::ptr_eq(
+                &top,
+                &g.top_values_cached(0, &egui::Context::default()).unwrap()
+            ),
             "cached while the view stays"
         );
         g.set_value(1, 0, Value::Text("abc".into()));
         g.rebuild_view();
-        assert_eq!(g.top_values_cached(0)[0], (Value::Text("abc".into()), 3));
+        assert_eq!(
+            g.top_values_cached(0, &egui::Context::default()).unwrap()[0],
+            (Value::Text("abc".into()), 3)
+        );
     }
 
     #[test]

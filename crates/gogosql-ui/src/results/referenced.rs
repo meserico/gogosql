@@ -250,9 +250,17 @@ impl ReferencedRecord {
                                 if value.is_null() {
                                     ui.label(RichText::new("NULL").italics().color(p.null_text));
                                 } else {
+                                    // Cut as the grid cuts a cell: a huge value never
+                                    // lays out whole every frame.
                                     ui.add(
-                                        egui::Label::new(crate::results::copy::display(value))
-                                            .wrap(),
+                                        egui::Label::new(
+                                            crate::results::copy::display_prefix(
+                                                value,
+                                                super::grid_tools::CELL_CHARS,
+                                            )
+                                            .as_ref(),
+                                        )
+                                        .wrap(),
                                     );
                                 }
                                 ui.end_row();

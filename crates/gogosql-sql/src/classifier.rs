@@ -35,7 +35,7 @@ fn contains_ci(set: &[&str], word: &str) -> bool {
 }
 
 pub fn classify(statement: &str, options: Option<&SplitterOptions>) -> StatementKind {
-    let keyword = read_leading_keyword(statement);
+    let keyword = read_leading_keyword(statement, options);
     if keyword.is_empty() {
         return StatementKind::Other;
     }
@@ -70,20 +70,33 @@ pub fn classify(statement: &str, options: Option<&SplitterOptions>) -> Statement
 /// them themselves.
 pub fn is_read_only_safe(statement: &str, engine: McpEngine, options: &SplitterOptions) -> bool {
     let req = crate::mcp_guard::classify(statement, engine, options);
+    !requirement_may_change(&req) && !req.outside_read_only && !lifts_read_only(statement)
+}
+
+/// Whether a statement (or a whole batch) may change anything on `engine`: the rule that decides
+/// when manual-commit mode opens the user's transaction. Every statement of the text is read
+/// with the MCP guard (a T-SQL batch needs no separator, `EXPLAIN ANALYZE` runs its statement,
+/// comments follow the dialect's lexer), never the leading word alone. Fail safe: anything the
+/// guard cannot read for certain counts as a change.
+pub fn may_change(statement: &str, engine: McpEngine, options: &SplitterOptions) -> bool {
+    requirement_may_change(&crate::mcp_guard::classify(statement, engine, options))
+}
+
+/// One rule for [`may_change`] and [`is_read_only_safe`]: a writing power (transaction
+/// statements aside), a procedure, SQL from a string, a row lock, or anything unrecognised.
+fn requirement_may_change(req: &crate::mcp_guard::Requirement) -> bool {
     let mut powers = req.powers;
     powers.set(McpPower::Transactions, false);
-    req.unrecognised.is_none()
-        && !req.procedure
-        && !req.dynamic
-        && req.bare_calls.is_empty()
-        && !req.outside_read_only
-        && !powers.can_write()
-        && !lifts_read_only(statement)
+    req.unrecognised.is_some()
+        || req.procedure
+        || req.dynamic
+        || !req.bare_calls.is_empty()
+        || powers.can_write()
 }
 
 /// The first keyword, upper case.
 pub fn leading_keyword(statement: &str) -> String {
-    read_leading_keyword(statement).to_uppercase()
+    read_leading_keyword(statement, None).to_uppercase()
 }
 
 /// Whether a statement would lift the read-only guard a read-only connection relies on, on any
@@ -158,39 +171,24 @@ fn classify_by_top_level(
     StatementKind::Query
 }
 
-fn read_leading_keyword(text: &str) -> &str {
-    let start = skip_leading_trivia(text);
-    let end = text[start..]
+/// The first word of the statement, past comments and whitespace as the dialect's lexer reads
+/// them (MySQL `#` comments, nested block comments…).
+fn read_leading_keyword<'a>(text: &'a str, options: Option<&SplitterOptions>) -> &'a str {
+    let Some(token) = tokenize(text, options)
+        .into_iter()
+        .find(Token::is_significant)
+    else {
+        return "";
+    };
+    if token.kind != TokenKind::Word {
+        return "";
+    }
+    let word = token.text;
+    let end = word
         .char_indices()
         .find(|&(_, c)| !(c.is_alphabetic() || c == '_'))
-        .map_or(text.len(), |(i, _)| start + i);
-    &text[start..end]
-}
-
-fn skip_leading_trivia(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < text.len() {
-        let c = crate::lex::char_at(text, index).unwrap_or('\0');
-        if c.is_whitespace() {
-            index += c.len_utf8();
-            continue;
-        }
-        if bytes[index] == b'-' && bytes.get(index + 1) == Some(&b'-') {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            index = text[index + 2..]
-                .find("*/")
-                .map_or(text.len(), |p| index + 2 + p + 2);
-            continue;
-        }
-        break;
-    }
-    index
+        .map_or(word.len(), |(i, _)| i);
+    &word[..end]
 }
 
 #[cfg(test)]
@@ -480,6 +478,48 @@ mod tests {
         assert!(safe("SELECT nextval_count FROM t"));
         assert!(!safe("SELECT \"dblink_exec\"('x', 'DELETE FROM t')"));
         assert!(!safe("SELECT pg_catalog.\"setval\"('s', 1)"));
+    }
+
+    #[test]
+    fn a_mysql_hash_comment_does_not_hide_the_statement() {
+        let mysql = SplitterOptions::mysql(true);
+        assert_eq!(
+            classify("# note\nDELETE FROM t", Some(&mysql)),
+            DataModification
+        );
+    }
+
+    #[test]
+    fn may_change_reads_every_statement_of_the_text() {
+        let mssql = SplitterOptions::sqlserver();
+        let pg = SplitterOptions::postgresql();
+        let mysql = SplitterOptions::mysql(true);
+        for sql in [
+            "DECLARE @n int = 5\nUPDATE t SET x = @n",
+            "PRINT 'x'\nDELETE FROM t",
+            "SELECT 1\nDELETE FROM t",
+            "EXEC dbo.p",
+        ] {
+            assert!(may_change(sql, McpEngine::SqlServer, &mssql), "{sql}");
+        }
+        assert!(may_change(
+            "EXPLAIN ANALYZE DELETE FROM t",
+            McpEngine::PostgreSql,
+            &pg
+        ));
+        assert!(may_change(
+            "# note\nDELETE FROM t",
+            McpEngine::MySql,
+            &mysql
+        ));
+        // Fail safe: what cannot be read counts as a change.
+        assert!(may_change("FROBNICATE t", McpEngine::PostgreSql, &pg));
+        assert!(!may_change("SELECT * FROM t", McpEngine::PostgreSql, &pg));
+        assert!(!may_change(
+            "DECLARE @n int = 5\nSELECT @n",
+            McpEngine::SqlServer,
+            &mssql
+        ));
     }
 
     #[test]

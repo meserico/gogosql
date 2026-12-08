@@ -804,6 +804,13 @@ impl Ctx<'_> {
     pub fn cancel(&self) -> &CancellationToken {
         self.deadline.token()
     }
+    /// Fails with the deadline's message once the call was stopped: catalogue walks call it
+    /// between steps, since the catalogue reads themselves take no token.
+    pub fn checkpoint(&self) -> Result<(), String> {
+        self.cancel()
+            .check()
+            .map_err(|e| self.deadline.stopped(e.to_string()))
+    }
 }
 
 /// What the activity log shows in place of a statement carrying a password.

@@ -106,7 +106,12 @@ impl OdbcConnectionString {
     fn render_with(&self, value_of: impl Fn(&str, &str) -> String) -> String {
         self.pairs
             .iter()
-            .map(|(k, v)| format!("{k}={}", escape(&value_of(k, v))))
+            .map(|(k, v)| {
+                format!(
+                    "{k}={}",
+                    gogosql_abstractions::connection_string_value(&value_of(k, v))
+                )
+            })
             .collect::<Vec<_>>()
             .join(";")
     }
@@ -115,15 +120,6 @@ impl OdbcConnectionString {
 /// The parse error of a connection string that breaks the `key=value;` form at `start`.
 fn malformed(start: usize) -> String {
     format!("The connection string is malformed at position {start}: expected key=value.")
-}
-
-/// Braces a value that would otherwise end early or be trimmed.
-fn escape(value: &str) -> String {
-    if value.contains([';', '{', '}']) || value.starts_with(' ') || value.ends_with(' ') {
-        format!("{{{}}}", value.replace('}', "}}"))
-    } else {
-        value.to_string()
-    }
 }
 
 impl OdbcProvider {

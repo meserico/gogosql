@@ -375,6 +375,8 @@ fn engine_specific_powers() {
         P::PgTerminateBackend,
     );
     needs(PostgreSql, "COPY t TO PROGRAM 'rm -rf /'", P::PgCopyProgram);
+    needs(DuckDb, "COPY FROM DATABASE src TO main", P::Create);
+    needs(DuckDb, "COPY FROM DATABASE src TO main", P::Insert);
     needs(PostgreSql, "COPY t FROM '/tmp/x.csv'", P::Files);
     lacks(PostgreSql, "COPY t TO STDOUT", P::Files);
     needs(SqlServer, "DROP DATABASE d", P::MsDropDatabase);

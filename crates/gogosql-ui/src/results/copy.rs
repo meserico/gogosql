@@ -78,6 +78,21 @@ pub fn display(value: &Value) -> String {
     }
 }
 
+/// The start of a value's cell text, at most `max_chars` characters. Text and decimals are
+/// borrowed and cut on a character boundary before anything is copied, so drawing a cell that
+/// holds megabytes costs no more than a short one; the other kinds are short already.
+pub fn display_prefix(value: &Value, max_chars: usize) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    match value {
+        Value::Text(s) | Value::Decimal(s) => Cow::Borrowed(
+            s.char_indices()
+                .nth(max_chars)
+                .map_or(s.as_str(), |(end, _)| &s[..end]),
+        ),
+        other => Cow::Owned(display(other)),
+    }
+}
+
 /// The full text of a value, for copying and the value viewer (binary in full hex).
 pub fn full_text(value: &Value) -> Option<String> {
     match value {
@@ -398,5 +413,22 @@ mod tests {
             full_text(&Value::Bytes(vec![0xAB, 0x01])),
             Some("0xAB01".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod display_prefix_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_text_is_borrowed_and_cut_on_a_char_boundary() {
+        let value = Value::Text("é".repeat(10_000));
+        let cut = display_prefix(&value, 400);
+        assert!(matches!(cut, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(cut.chars().count(), 400);
+        let short = Value::Text("abc".into());
+        assert_eq!(display_prefix(&short, 400), "abc");
+        assert_eq!(display_prefix(&Value::Int(12), 1), "12");
+        assert_eq!(display_prefix(&Value::Text(String::new()), 0), "");
     }
 }

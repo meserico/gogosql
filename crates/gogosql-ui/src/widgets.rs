@@ -763,9 +763,6 @@ pub fn editable_combo(
             name,
         );
         changed |= r.changed();
-        // The text box carries the same name as the list beside it, for screen readers.
-        ui.ctx()
-            .accesskit_node_builder(r.id, |node| node.set_label(name));
         let c = egui::ComboBox::from_id_salt(id)
             .width(0.0)
             .selected_text("")

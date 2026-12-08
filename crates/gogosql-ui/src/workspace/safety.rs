@@ -178,23 +178,11 @@ pub fn approve(
         );
         false
     };
-    // Blocks are never lifted by a confirmation.
-    if rules.block_scripts && statements.len() > 1 {
-        return refuse(state, "Safety_BlockedScripts");
-    }
-    if rules.block_data_edit
-        && statements
-            .iter()
-            .any(|s| s.kind == StatementKind::DataModification)
-    {
-        return refuse(state, "Safety_BlockedData");
-    }
-    if rules.block_structure
-        && statements
-            .iter()
-            .any(|s| s.kind == StatementKind::SchemaChange)
-    {
-        return refuse(state, "Safety_BlockedStructure");
+    // Blocks are never lifted by a confirmation. The one rule of every operation decides
+    // ([`Operation::of_run`], [`Gate`]): an unclassified statement (`EXEC`, `CALL`) counts as a
+    // structure change, as everywhere else.
+    if let Some(key) = Gate::of(Operation::of_run(statements), &rules).refusal {
+        return refuse(state, key);
     }
     if bypass {
         return true;
@@ -293,6 +281,14 @@ impl Operation {
             }
         }
         op
+    }
+
+    /// What a typed run does: its statements' kinds, and several statements count as a script.
+    pub fn of_run(statements: &[StatementInfo]) -> Self {
+        Self {
+            scripts: statements.len() > 1,
+            ..Self::of_kinds(statements.iter().map(|s| s.kind))
+        }
     }
 
     /// Whether it changes anything at all (a read-only maintenance check does not).

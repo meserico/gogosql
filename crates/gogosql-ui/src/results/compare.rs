@@ -2,7 +2,7 @@
 //! columns (or by position), cells that differ are marked, numbers can differ within a
 //! tolerance, and columns can be left out of the comparison.
 
-use super::copy::{display, full_text};
+use super::copy::{display_prefix, full_text};
 use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::tasks::Pending;
@@ -576,11 +576,17 @@ impl CompareView {
                                         .right
                                         .zip(pair.right)
                                         .and_then(|(i, rc)| right_rows[i].get(rc));
-                                    let text = |v: Option<&Value>| match v {
-                                        None => String::new(),
-                                        Some(Value::Null) => "NULL".to_string(),
-                                        Some(v) => display(v),
-                                    };
+                                    // Cut as the grid cuts a cell, borrowed where it can be:
+                                    // visible cells are drawn every frame.
+                                    fn text(v: Option<&Value>) -> std::borrow::Cow<'_, str> {
+                                        match v {
+                                            None => "".into(),
+                                            Some(Value::Null) => "NULL".into(),
+                                            Some(v) => {
+                                                display_prefix(v, super::grid_tools::CELL_CHARS)
+                                            }
+                                        }
+                                    }
                                     if d.changed.contains(&c) {
                                         ui.painter().rect_filled(
                                             ui.max_rect(),
@@ -591,10 +597,16 @@ impl CompareView {
                                             RichText::new(format!("{} → {}", text(l), text(r)))
                                                 .color(p.foreground),
                                         )
-                                        .on_hover_text(format!("{}\n{}", text(l), text(r)));
+                                        // Built only while hovered.
+                                        .on_hover_ui(
+                                            |ui| {
+                                                ui.label(text(l).as_ref());
+                                                ui.label(text(r).as_ref());
+                                            },
+                                        );
                                     } else {
                                         let v = if d.left.is_some() { l } else { r };
-                                        ui.label(text(v));
+                                        ui.label(text(v).as_ref());
                                     }
                                 });
                             }

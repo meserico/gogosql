@@ -412,7 +412,7 @@ fn neighbours(
     schemas.dedup();
     let mut all: Vec<(MetadataNode, TableDefinition)> = Vec::new();
     for schema in schemas {
-        for node in canvas::collect_tables(session, schema.as_deref())?
+        for node in canvas::collect_tables(session, schema.as_deref(), cancel)?
             .into_iter()
             .filter(|n| n.kind == MetadataNodeKind::Table)
             .take(MAX_TABLES * 2)
@@ -1111,10 +1111,12 @@ impl ErDiagramDocument {
             .owner(session.id().to_string());
         self.loading = Some(state.spawn(descriptor, move |ctx, cancel| {
             let nodes: Vec<MetadataNode> = match scope {
-                ErScope::Schema(schema) => canvas::collect_tables(&session, schema.as_deref())?
-                    .into_iter()
-                    .filter(|n| n.kind == MetadataNodeKind::Table)
-                    .collect(),
+                ErScope::Schema(schema) => {
+                    canvas::collect_tables(&session, schema.as_deref(), cancel)?
+                        .into_iter()
+                        .filter(|n| n.kind == MetadataNodeKind::Table)
+                        .collect()
+                }
                 ErScope::Tables(nodes) if depth > 0 && !nodes.is_empty() => {
                     neighbours(&session, &nodes, depth, cancel)?
                 }

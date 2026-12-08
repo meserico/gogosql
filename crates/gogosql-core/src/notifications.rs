@@ -69,8 +69,7 @@ impl NotificationService {
             timestamp: self.clock.utc_now().with_timezone(&chrono::Local),
             is_read: false,
         };
-        {
-            let mut state = self.state.lock();
+        self.edit(|state| {
             state.entries.push_front(entry.clone());
             state.unread += 1;
             // Trim from the oldest end; an unread entry that falls off no longer counts.
@@ -86,8 +85,8 @@ impl NotificationService {
             while state.fresh.len() > self.capacity {
                 state.fresh.pop_front();
             }
-        }
-        self.changed();
+            true
+        });
         entry
     }
 
@@ -119,41 +118,35 @@ impl NotificationService {
 
     /// Marks one entry read; marking it twice counts once.
     pub fn mark_as_read(&self, id: uuid::Uuid) {
-        let changed = {
-            let mut state = self.state.lock();
-            match state.entries.iter_mut().find(|entry| entry.id == id) {
+        self.edit(
+            |state| match state.entries.iter_mut().find(|entry| entry.id == id) {
                 Some(entry) if !entry.is_read => {
                     entry.is_read = true;
                     state.unread = state.unread.saturating_sub(1);
                     true
                 }
                 _ => false,
-            }
-        };
-        if changed {
-            self.changed();
-        }
+            },
+        );
     }
 
     pub fn mark_all_as_read(&self) {
-        {
-            let mut state = self.state.lock();
+        self.edit(|state| {
             for entry in state.entries.iter_mut() {
                 entry.is_read = true;
             }
             state.unread = 0;
-        }
-        self.changed();
+            true
+        });
     }
 
     pub fn clear(&self) {
-        {
-            let mut state = self.state.lock();
+        self.edit(|state| {
             state.entries.clear();
             state.fresh.clear();
             state.unread = 0;
-        }
-        self.changed();
+            true
+        });
     }
 
     /// A counter bumped on every change.
@@ -166,9 +159,18 @@ impl NotificationService {
         self.state.lock().fresh.drain(..).collect()
     }
 
-    fn changed(&self) {
-        self.state.lock().snapshot = None;
-        self.version.fetch_add(1, Ordering::SeqCst);
+    /// Every change goes through here: `edit` (which says whether it changed anything), the
+    /// shared snapshot dropped and the version bumped all under one lock, so no reader can see
+    /// the new version with the old snapshot or the reverse. The waker runs after the lock.
+    fn edit(&self, edit: impl FnOnce(&mut State) -> bool) {
+        {
+            let mut state = self.state.lock();
+            if !edit(&mut state) {
+                return;
+            }
+            state.snapshot = None;
+            self.version.fetch_add(1, Ordering::SeqCst);
+        }
         let waker = self.waker.lock().clone();
         if let Some(waker) = waker {
             waker();
@@ -226,6 +228,21 @@ mod tests {
                 .unwrap()
                 .is_read
         );
+    }
+
+    /// Audit cycle 17: the snapshot and the version change together, and a change that changes
+    /// nothing moves neither.
+    #[test]
+    fn snapshot_and_version_move_together() {
+        let service = service(500);
+        let entry = service.notify(notification("A"));
+        let (version, before) = (service.version(), service.snapshot());
+        service.mark_as_read(uuid::Uuid::new_v4());
+        assert_eq!(service.version(), version);
+        assert!(Arc::ptr_eq(&before, &service.snapshot()));
+        service.mark_as_read(entry.id);
+        assert!(service.version() > version);
+        assert!(service.snapshot()[0].is_read);
     }
 
     #[test]

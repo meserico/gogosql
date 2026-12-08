@@ -79,6 +79,10 @@ Every main command can be rebound, starting from a preset.
   - Each command shows its key; click it and **Press keys…** to record a new one, or **Reset**
     to go back to the default (saved like any other change, and undone by **Cancel**). A command can be left **(none)**. The key pressed while
     recording is only recorded: it does not also run its current command.
+  - A key given to two commands of the same scope (the grid's keys apart from the rest) shows
+    "Same key as …" beside both. No preset gives one key twice: "Alt+X script" moves Reset
+    layout to Ctrl+Alt+Shift+R, "Ctrl+Alt+L format" moves Lock to Ctrl+Alt+Shift+L and New
+    connection to Ctrl+Alt+Shift+N.
   - Menus show the keys in force.
   - When one shortcut contains another (Ctrl+Alt+L and Ctrl+L), the one with more modifiers
     wins: Ctrl+Alt+L locks, it never runs Explain.
@@ -123,7 +127,9 @@ Programs of your own, started from the editor with the connection and the text i
 ## Export and import of settings
 
 - **Where:** Preferences, footer: **Export settings…** and **Import settings…**.
-- **How:** the settings go to a JSON file, written and read in the background. Imported
+- **How:** the settings go to a JSON file, written and read in the background; the file is
+  replaced whole or not at all, and a failure is shown with its code (`GGS-SET-0003` when the
+  settings cannot be written as JSON). Imported
   settings show in the window and are kept only when you save. Security settings that the file
   would change are held back and listed under "The file also changes these security settings.
   They were not applied:": **MCP server (mode, powers, remote access, allowed connections)**,

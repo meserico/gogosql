@@ -113,7 +113,7 @@ pub fn query_menu(ui: &mut Ui, state: &mut AppState, editor: bool) {
 }
 
 /// The Database menu's workbench part.
-pub fn database_menu(ui: &mut Ui, state: &mut AppState, _has_session: bool) {
+pub fn database_menu(ui: &mut Ui, state: &mut AppState) {
     ui.separator();
     if entry(
         ui,

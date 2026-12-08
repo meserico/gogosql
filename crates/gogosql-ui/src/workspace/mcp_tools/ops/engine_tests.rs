@@ -1,7 +1,9 @@
 //! The MCP tools that write or compare go through the app's own engines (grid writer, import
 //! service, database copy, schema and data compare): checked end to end on two SQLite files.
 
+use super::json_value;
 use crate::workspace::mcp_tools::{McpHost, call_tool};
+use gogosql_abstractions::Value;
 use gogosql_abstractions::{
     CancellationToken, ConnectionDescriptor, McpMode, McpSettings, ProviderId,
 };
@@ -161,6 +163,65 @@ fn edit_rows_uses_the_grid_writer() {
     );
     assert!(e.is_err());
     assert_eq!(count(a, "SELECT count(*) FROM t WHERE id = 9"), "0");
+}
+
+#[test]
+fn edit_rows_takes_json_values_literally_and_refuses_non_key_where_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadWrite);
+    let a = &h.sessions[0];
+    raw(a, "INSERT INTO t VALUES (1, 'one', 1.0)");
+    // `""` is an empty text, never NULL.
+    call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "apply": true,
+               "update": [{"where": {"id": 1}, "set": {"name": ""}}]}),
+    )
+    .unwrap();
+    assert_eq!(count(a, "SELECT count(*) FROM t WHERE name = ''"), "1");
+    // A `where` column outside the key is refused with the reason, not ignored.
+    let e = call(
+        &h,
+        "edit_rows",
+        json!({"connection": "a", "table": "t", "apply": true,
+               "update": [{"where": {"id": 1, "name": "zzz"}, "set": {"name": "x"}}]}),
+    )
+    .unwrap_err();
+    assert!(e.contains("not part of the key"), "{e}");
+    assert_eq!(count(a, "SELECT name FROM t WHERE id = 1"), "");
+    // The value rule: only JSON null is NULL; exact spellings take the column's kind.
+    use gogosql_abstractions::ValueKind;
+    assert_eq!(
+        json_value(&json!(""), Some(ValueKind::Int)),
+        Value::Text(String::new())
+    );
+    assert_eq!(json_value(&json!(null), Some(ValueKind::Text)), Value::Null);
+    assert_eq!(json_value(&json!("7"), Some(ValueKind::Int)), Value::Int(7));
+    assert_eq!(
+        json_value(&json!(" 7"), Some(ValueKind::Int)),
+        Value::Text(" 7".into())
+    );
+}
+
+#[test]
+fn a_stopped_call_ends_its_catalogue_walks() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path(), McpMode::ReadOnly);
+    let stopped = CancellationToken::new();
+    stopped.cancel();
+    for (tool, args) in [
+        ("list_objects", json!({"connection": "a"})),
+        ("er_diagram", json!({"connection": "a"})),
+        ("describe_table", json!({"connection": "a", "table": "t"})),
+        (
+            "schema_compare",
+            json!({"source": "a", "target": "b", "schema": "main"}),
+        ),
+    ] {
+        let e = call_tool(tool, &args, "test", &h, &stopped).unwrap_err();
+        assert!(e.starts_with("Stopped"), "{tool}: {e}");
+    }
 }
 
 #[test]

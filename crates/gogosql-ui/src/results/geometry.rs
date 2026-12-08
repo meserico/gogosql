@@ -528,11 +528,28 @@ pub fn parse_wkt(text: &str) -> Option<Vec<Vec<(f64, f64)>>> {
             _ => {}
         }
     }
+    // `MULTIPOINT (1 2, 3 4)` lists its points without inner parentheses: each is a point of
+    // its own, never the vertices of a line.
+    if starts_with(t, "MULTIPOINT") {
+        parts = parts
+            .into_iter()
+            .flatten()
+            .map(|point| vec![point])
+            .collect();
+    }
     keep_finite(parts)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_multipoint_without_inner_parentheses_is_points() {
+        for text in ["MULTIPOINT (1 2, 3 4)", "MULTIPOINT ((1 2), (3 4))"] {
+            let parts = super::parse_wkt(text).expect(text);
+            assert_eq!(parts, vec![vec![(1.0, 2.0)], vec![(3.0, 4.0)]], "{text}");
+        }
+    }
+
     use super::*;
 
     #[test]

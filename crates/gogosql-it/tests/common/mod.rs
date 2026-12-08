@@ -1359,6 +1359,22 @@ pub fn apply_with(
     )
 }
 
+/// Audit cycle 17: in manual-commit mode a write anywhere in the text opens the transaction,
+/// not only a write in the leading word: each statement renames row 1 of `t`, which a rollback
+/// must undo.
+pub fn manual_commit_holds_hidden_writes(s: &Session, t: &str, statements: &[String]) {
+    let name = || rows(s, &format!("SELECT name FROM {t} WHERE id = 1"))[0][0].clone();
+    let before = name();
+    s.set_auto_commit(false).expect("manual commit");
+    for sql in statements {
+        run(s, sql);
+        assert!(s.has_pending_transaction(), "a transaction is open: {sql}");
+        s.rollback().expect("rollback");
+        assert_eq!(name(), before, "the write was rolled back: {sql}");
+    }
+    s.set_auto_commit(true).expect("auto commit");
+}
+
 /// Audit cycle 10: the session owns the transaction state for the MCP path too. On a table
 /// `t` with rows 1..=3 named `one`, `two`, `three`:
 /// - an MCP read while the user's work is pending is refused, and that work survives it;

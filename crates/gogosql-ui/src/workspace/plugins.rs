@@ -894,7 +894,7 @@ pub(crate) fn run_plugin_query(
     if block_scripts && session.dialect().split(sql).len() > 1 {
         return Err(tf_strings(
             "Safety_BlockedScripts",
-            std::slice::from_ref(&session.descriptor().display_name),
+            &[crate::workspace::connection_name(session.descriptor())],
         ));
     }
     let results = gogosql_data::mcp_exec::run_checked(
@@ -930,7 +930,7 @@ fn ask_consent(state: &mut AppState, manifest: &Manifest, session: &Arc<Session>
     let production = d.environment == gogosql_abstractions::ConnectionEnvironment::Production;
     let mut message = tf_strings(
         "Plugins_ConsentMessage",
-        &[manifest.name.clone(), d.display_name.clone()],
+        &[manifest.name.clone(), crate::workspace::connection_name(d)],
     );
     if production {
         message.push_str("\n\n");
@@ -954,7 +954,7 @@ fn ask_consent(state: &mut AppState, manifest: &Manifest, session: &Arc<Session>
     if production {
         confirmation = confirmation.acknowledge(tf_strings(
             "QueryStore_ConfirmProduction",
-            std::slice::from_ref(&d.display_name),
+            &[crate::workspace::connection_name(d)],
         ));
     }
     state.send(AppCommand::ShowConfirmation(Box::new(confirmation)));
@@ -1092,6 +1092,9 @@ pub struct PluginsView {
     /// The store's own file work (an install's swap, a removal), with the message it ends with.
     store_job: Option<super::file_job::FileJob<String>>,
     message: Option<String>,
+    /// The shown name of each saved connection by id, rebuilt only when the saved connections
+    /// or privacy mode change (never per frame).
+    names: Option<(u64, bool, std::collections::HashMap<String, String>)>,
 }
 
 /// The manager in the preferences: install from a file, enable / disable, the permissions
@@ -1099,11 +1102,20 @@ pub struct PluginsView {
 pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsView) {
     use crate::file_dialogs::{self, DialogPurpose};
     crate::widgets::hint(ui, t("Plugins_Hint"));
-    let names: std::collections::HashMap<String, String> = state
-        .saved_connections
-        .iter()
-        .map(|d| (d.id.to_string(), d.display_name.clone()))
-        .collect();
+    let key = (state.saved_connections_rev, super::prefs::privacy());
+    if view
+        .names
+        .as_ref()
+        .is_none_or(|(rev, p, _)| (*rev, *p) != key)
+    {
+        let map = state
+            .saved_connections
+            .iter()
+            .map(|d| (d.id.to_string(), crate::workspace::connection_name(d)))
+            .collect();
+        view.names = Some((key.0, key.1, map));
+    }
+    let names = view.names.as_ref().map(|(_, _, m)| m);
     let mut changed = false;
     let mut remove = None;
     let loaded = with_store(state, |store| {
@@ -1147,7 +1159,10 @@ pub fn preferences_ui(ui: &mut egui::Ui, state: &AppState, view: &mut PluginsVie
                         ui.horizontal(|ui| {
                             ui.label(format!(
                                 "{}  {}",
-                                names.get(c).cloned().unwrap_or_else(|| c.clone()),
+                                names
+                                    .and_then(|n| n.get(c))
+                                    .cloned()
+                                    .unwrap_or_else(|| c.clone()),
                                 if allowed {
                                     t("Plugins_Allowed")
                                 } else {

@@ -9,21 +9,46 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
-/// One value as the distinct count tells values apart, borrowed: numbers, dates and times by
-/// their sort key, never formatted into a string per cell.
+/// One value as the distinct count and the grouping tell values apart, borrowed: numbers, dates
+/// and times by their sort key, never formatted into a string per cell.
 #[derive(Hash, PartialEq, Eq)]
-enum Distinct<'a> {
+pub(crate) enum Distinct<'a> {
+    Null,
     Bytes(&'a [u8]),
     Text(&'a str),
     Other(SortKey<'a>),
+}
+
+impl<'a> Distinct<'a> {
+    pub(crate) fn of(value: &'a Value) -> Self {
+        match value {
+            // Borrowed and whole: blobs compared byte by byte, text never copied.
+            Value::Null => Distinct::Null,
+            Value::Bytes(b) => Distinct::Bytes(b),
+            Value::Text(t) => Distinct::Text(t),
+            other => Distinct::Other(sort_key(other)),
+        }
+    }
+}
+
+/// Cells read by row id and column, edits included: the grid in the frame, a [`CellSource`] on
+/// a background thread. The work over cells is written once against it.
+pub trait Cells {
+    fn cell(&self, row: usize, col: usize) -> &Value;
+}
+
+impl Cells for super::grid::ResultGrid {
+    fn cell(&self, row: usize, col: usize) -> &Value {
+        self.value(row, col)
+    }
 }
 
 /// Selections up to this many cells are summed in the frame; larger ones on a background
 /// thread, so extending a selection over millions of cells never stalls the window.
 pub const INLINE_CELLS: usize = 50_000;
 
-/// The cells of a selection as a background job reads them: the rows shared, the edits of the
-/// selected rows copied (only those), the view rows and columns in selection order.
+/// The cells a background job reads: the rows shared, the edits of the rows it reads copied
+/// (only those), the view rows and columns in order.
 pub struct CellSource {
     pub rows: Arc<RowStore>,
     pub changes: HashMap<usize, BTreeMap<usize, Value>>,
@@ -31,8 +56,8 @@ pub struct CellSource {
     pub columns: Vec<usize>,
 }
 
-impl CellSource {
-    fn value(&self, row: usize, col: usize) -> &Value {
+impl Cells for CellSource {
+    fn cell(&self, row: usize, col: usize) -> &Value {
         static NULL: Value = Value::Null;
         if let Some(v) = self.changes.get(&row).and_then(|c| c.get(&col)) {
             return v;
@@ -46,49 +71,64 @@ impl CellSource {
             .and_then(|r| r.get(col))
             .unwrap_or(&NULL)
     }
+}
 
+impl CellSource {
     fn values<'a>(&'a self, cancel: &'a AtomicBool) -> impl Iterator<Item = &'a Value> + 'a {
         self.view_rows
             .iter()
             .take_while(move |_| !cancel.load(Ordering::Relaxed))
-            .flat_map(move |&r| self.columns.iter().map(move |&c| self.value(r, c)))
+            .flat_map(move |&r| self.columns.iter().map(move |&c| self.cell(r, c)))
     }
 }
 
-/// **Proxy** (GoF): aggregates being computed on a background thread. Dropping it (the selection
-/// changed) cancels the work.
-pub struct RunningAggregates {
-    rx: Receiver<Aggregates>,
+/// **Proxy** (GoF): work over a grid's cells running on a background thread (aggregates of a
+/// large selection, Find, Replace All, grouping, Top values). Dropping it (what it was for
+/// changed) cancels the work through the flag the work reads.
+pub struct CellJob<T> {
+    rx: Receiver<T>,
     cancel: Arc<AtomicBool>,
 }
 
-impl RunningAggregates {
-    /// Starts summing `source`; `ctx` repaints when the result lands.
-    pub fn spawn(source: CellSource, ctx: &egui::Context) -> Self {
+impl<T: Send + 'static> CellJob<T> {
+    /// Starts `work` over `source`; `ctx` repaints when the result lands.
+    pub fn spawn(
+        source: CellSource,
+        ctx: &egui::Context,
+        work: impl FnOnce(&CellSource, &AtomicBool) -> T + Send + 'static,
+    ) -> Self {
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = cancel.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let a = compute(source.values(&flag));
+            let out = work(&source, &flag);
             if !flag.load(Ordering::Relaxed) {
-                let _ = tx.send(a);
+                let _ = tx.send(out);
                 ctx.request_repaint();
             }
         });
         Self { rx, cancel }
     }
 
-    /// The aggregates once computed.
-    pub fn poll(&self) -> Option<Aggregates> {
+    /// The result once computed.
+    pub fn poll(&self) -> Option<T> {
         self.rx.try_recv().ok()
     }
 }
 
-impl Drop for RunningAggregates {
+impl<T> Drop for CellJob<T> {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+}
+
+/// Aggregates of a large selection being computed.
+pub type RunningAggregates = CellJob<Aggregates>;
+
+/// Starts the aggregates of `source` on a background thread.
+pub fn spawn_aggregates(source: CellSource, ctx: &egui::Context) -> RunningAggregates {
+    CellJob::spawn(source, ctx, |s, flag| compute(s.values(flag)))
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -128,12 +168,7 @@ pub fn compute<'a>(values: impl IntoIterator<Item = &'a Value>) -> Aggregates {
             a.nulls += 1;
             continue;
         }
-        distinct.insert(match v {
-            // Borrowed and whole: blobs compared byte by byte, text never copied.
-            Value::Bytes(b) => Distinct::Bytes(b),
-            Value::Text(t) => Distinct::Text(t),
-            other => Distinct::Other(sort_key(other)),
-        });
+        distinct.insert(Distinct::of(v));
         if let Some(n) = number(v).filter(|_| !matches!(v, Value::Bool(_))) {
             numbers.push(n);
         }
@@ -223,7 +258,7 @@ mod tests {
             view_rows: (0..10).collect(),
             columns: vec![0],
         };
-        let job = RunningAggregates::spawn(source, &egui::Context::default());
+        let job = spawn_aggregates(source, &egui::Context::default());
         let a = loop {
             if let Some(a) = job.poll() {
                 break a;

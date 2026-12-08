@@ -49,6 +49,10 @@ Each editor can switch off auto-commit, so changes stay in an open transaction u
 
 - **Where:** "Auto-commit" check box in the editor header, with Commit and Rollback buttons.
 - **How:** clear "Auto-commit"; run your statements; press Commit or Rollback.
+- **When the transaction opens:** before the first statement that may change something, judged
+  on the whole text with the same reading as the MCP guard: a write anywhere in a SQL Server
+  batch (`DECLARE …` then `UPDATE …`), `EXPLAIN ANALYZE DELETE`, a write behind a MySQL `#`
+  comment. A statement that cannot be read for certain opens it too.
 - **Notes:** grid changes cannot be saved while the transaction is pending: commit or roll back
   first. Stop interrupts a Commit or Rollback that waits on the server. When the connection was
   lost with the transaction open, Commit says the server rolled it back (`GGS-TX-0002`) and the
@@ -110,7 +114,10 @@ A comment tells the editor to show a result as text instead of a grid.
   after SELECT or before the statement; the result opens as text in that format.
 - **Notes:** the text is written in the background; the tab shows at most the first 1,048,576
   characters ("Showing the first … characters; Copy takes the whole text") and Copy takes all of
-  it. A `/*json*/` that cannot be written says "The text could not be written: …". Internal
+  it. The text holds every row of the result: rows the grid would fetch with "Load more" are
+  read too, up to 1,000,000, and the server-side cursor is closed once they are read (also when
+  the tab closes first). A result cut short says "Only the first … rows are written: the result
+  has more". A `/*json*/` that cannot be written says "The text could not be written: …". Internal
   columns the engine adds for editing (Oracle's ROWID) are left out, as in the grid, and
   `/*insert*/` names the table as the grid's "Copy as" does: qualified and quoted by the
   engine's dialect. Hints are read
@@ -275,7 +282,8 @@ Format SQL lays a statement out one clause per line; its style is configurable.
   ("The preview shows the first 16 KiB of the sample." when it is longer); Save writes only these
   three options.
 - **Notes:** only whitespace and keyword case change; literals, comments and identifiers stay as
-  typed. Each statement is laid out on its own, split with the engine's own rules; the lines
+  typed (a word right after `FROM`, `JOIN`, `INTO`, `UPDATE` or `TABLE` is a table name and keeps
+  its case even when it is also a keyword). Each statement is laid out on its own, split with the engine's own rules; the lines
   between statements that only work alone (the `GO` batch separator, Oracle's `/` line, MySQL's
   `DELIMITER` directive, SQLCMD lines such as `:setvar` and `:r`) are written back exactly as
   typed, each on its own line. Two string constants written on separate lines stay on separate

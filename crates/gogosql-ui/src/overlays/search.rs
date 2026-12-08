@@ -146,11 +146,12 @@ fn search_data(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<()> {
     let dialect = session.dialect();
-    let tables: Vec<MetadataNode> = crate::documents::canvas::collect_tables(session, schema)?
-        .into_iter()
-        .filter(|n| n.kind == MetadataNodeKind::Table)
-        .filter(|n| filter.is_empty() || n.name.to_lowercase().contains(filter))
-        .collect();
+    let tables: Vec<MetadataNode> =
+        crate::documents::canvas::collect_tables(session, schema, cancel)?
+            .into_iter()
+            .filter(|n| n.kind == MetadataNodeKind::Table)
+            .filter(|n| filter.is_empty() || n.name.to_lowercase().contains(filter))
+            .collect();
     let total = tables.len();
     let pattern = text_search::contains_pattern(dialect.as_ref(), text, match_case);
     for (index, node) in tables.into_iter().enumerate() {

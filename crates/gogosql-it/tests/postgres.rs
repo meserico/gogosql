@@ -995,3 +995,18 @@ fn mcp_cycle_thirteen_bypasses_are_refused() {
     try_raw(&s, "DROP FUNCTION IF EXISTS it.mcp_c13_f()");
     mcp_with(&s, read_only, &format!("SELECT lower(name) FROM {t}")).expect("a built-in");
 }
+
+/// Audit cycle 17: manual commit opens the transaction for a write behind EXPLAIN ANALYZE.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn cursor_manual_commit_sees_writes_past_the_first_word() {
+    let s = session();
+    let t = table(&s, "manual_hidden");
+    manual_commit_holds_hidden_writes(
+        &s,
+        &t,
+        &[format!(
+            "EXPLAIN ANALYZE UPDATE {t} SET name = 'hidden' WHERE id = 1"
+        )],
+    );
+}

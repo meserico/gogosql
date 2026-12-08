@@ -44,6 +44,9 @@ const LINE_BREAK_BEFORE: &[&str] = &[
     "OUTER",
 ];
 
+/// Words after which the next word names a table.
+const NAME_INTRODUCERS: &[&str] = &["FROM", "JOIN", "INTO", "UPDATE", "TABLE"];
+
 const INDENTED_BREAK_BEFORE: &[&str] = &["AND", "OR", "ON"];
 
 /// How keywords are written.
@@ -221,6 +224,14 @@ fn format_statement(
                 .is_some_and(|before| before.kind == TokenKind::Literal);
         had_newline = false;
 
+        // A word right after FROM, JOIN, INTO, UPDATE or TABLE is a name, whatever the keyword
+        // list says: table names are case-sensitive on some engines (MySQL on Linux).
+        let names_a_table = previous.as_ref().is_some_and(|before| {
+            before.kind == TokenKind::Word
+                && NAME_INTRODUCERS
+                    .iter()
+                    .any(|w| w.eq_ignore_ascii_case(before.text))
+        });
         let glued = !had_space
             && previous.as_ref().is_some_and(|before| {
                 token.text == "."
@@ -254,7 +265,7 @@ fn format_statement(
                 }
             }
             (TokenKind::Word, text) => {
-                let keyword = is_keyword(text);
+                let keyword = !names_a_table && is_keyword(text);
                 let upper = text.to_uppercase();
                 // LEFT(x, 3) and RIGHT(x, 3) are functions, not joins: a word followed by its
                 // bracket is a call and never starts a clause.
@@ -376,6 +387,16 @@ fn append_break(
 mod tests {
     use super::*;
     use crate::test_support::TestDialect;
+
+    #[test]
+    fn a_table_named_like_a_keyword_keeps_its_case() {
+        let out = format(
+            "select * from Returning join Fetch on 1 = 1",
+            &TestDialect::mysql(),
+        );
+        assert!(out.contains("FROM Returning"), "{out}");
+        assert!(out.contains("JOIN Fetch"), "{out}");
+    }
 
     fn fmt(sql: &str) -> String {
         format(sql, &TestDialect::ansi())

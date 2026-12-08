@@ -108,7 +108,11 @@ fn allowed_connections_ui(
     let list = &mut mcp.allowed_connections;
     let caption = match list.len() {
         0 => t("Mcp_AllowedConnectionsAll").to_string(),
-        1 => list[0].clone(),
+        1 => state
+            .saved_connections
+            .iter()
+            .find(|c| c.display_name.eq_ignore_ascii_case(&list[0]))
+            .map_or_else(|| list[0].clone(), crate::workspace::connection_name),
         n => crate::i18n::tf("Mcp_AllowedConnectionsCount", &[&n]),
     };
     ui.menu_button(caption, |ui| {
@@ -122,9 +126,10 @@ fn allowed_connections_ui(
             })
             .cloned()
             .collect();
-        let mut toggle = |ui: &mut egui::Ui, name: &str| {
+        // The list stores the real name; the checkbox shows it as privacy mode allows.
+        let mut toggle = |ui: &mut egui::Ui, name: &str, shown: &str| {
             let mut on = list.iter().any(|a| a.eq_ignore_ascii_case(name));
-            if ui.checkbox(&mut on, name).changed() {
+            if ui.checkbox(&mut on, shown).changed() {
                 if on {
                     list.push(name.to_string());
                 } else {
@@ -133,10 +138,10 @@ fn allowed_connections_ui(
             }
         };
         for c in state.saved_connections.iter() {
-            toggle(ui, &c.display_name);
+            toggle(ui, &c.display_name, &crate::workspace::connection_name(c));
         }
         for name in &orphans {
-            toggle(ui, name);
+            toggle(ui, name, name);
         }
     })
     .response

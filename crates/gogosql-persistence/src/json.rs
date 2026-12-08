@@ -125,6 +125,20 @@ impl JsonFile {
         self.write_with(|out| out.write_all(bytes))
     }
 
+    /// Writes `value` with PascalCase property names (except inside `opaque`) and no nulls, the
+    /// shape of the files earlier versions wrote. A value that cannot be serialized is an error
+    /// and the file is left as it was.
+    pub(crate) fn save_pascal<T: Serialize + ?Sized>(
+        &self,
+        value: &T,
+        opaque: &[&str],
+    ) -> GgsResult<()> {
+        let bytes = serde_json::to_value(value)
+            .and_then(|tree| to_pretty_bytes(to_pascal_case(tree, opaque)))
+            .map_err(|e| crate::errors::file_failed(&self.path, e))?;
+        self.write(&bytes)
+    }
+
     pub(crate) fn save<T: Serialize + ?Sized>(&self, value: &T) -> GgsResult<()> {
         self.write_with(|out| {
             serde_json::to_writer_pretty(out, value).map_err(std::io::Error::other)
@@ -158,7 +172,10 @@ pub(crate) fn write_atomic_with(
     temporary_name.push(name);
     temporary_name.push(format!(".{}.tmp", uuid::Uuid::new_v4().simple()));
     let temporary = path.with_file_name(temporary_name);
-    let written = std::fs::File::create(&temporary)
+    // The replaced file's permissions apply from the first byte: a store restricted to its owner
+    // is never readable by others while it is written, nor if a crash leaves the temporary.
+    let permissions = std::fs::metadata(path).ok().map(|meta| meta.permissions());
+    let written = create_restricted(&temporary, permissions.as_ref())
         .and_then(|file| {
             let mut out = std::io::BufWriter::with_capacity(64 * 1024, file);
             write(&mut out)?;
@@ -166,8 +183,9 @@ pub(crate) fn write_atomic_with(
             out.get_ref().sync_all()
         })
         .and_then(|()| {
-            if let Ok(meta) = std::fs::metadata(path) {
-                std::fs::set_permissions(&temporary, meta.permissions())?;
+            if let Some(permissions) = permissions {
+                // The mode was set at creation (minus the umask); this restores the exact bits.
+                std::fs::set_permissions(&temporary, permissions)?;
             }
             // `rename` replaces an existing destination on every platform std supports
             // (MoveFileEx with MOVEFILE_REPLACE_EXISTING on Windows).
@@ -175,8 +193,44 @@ pub(crate) fn write_atomic_with(
         });
     if written.is_err() {
         let _ = std::fs::remove_file(&temporary);
+        return written;
     }
-    written
+    sync_parent(path);
+    Ok(())
+}
+
+/// Creates the temporary file, on Unix with the mode of the file it replaces from the start.
+fn create_restricted(
+    temporary: &Path,
+    permissions: Option<&std::fs::Permissions>,
+) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(permissions) = permissions {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(permissions.mode() & 0o7777);
+    }
+    #[cfg(not(unix))]
+    let _ = permissions;
+    options.open(temporary)
+}
+
+/// Makes the rename durable: on Unix a rename is only on disk once its directory is synced.
+/// Elsewhere (Windows cannot open a directory as a file) there is nothing to do.
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    {
+        let parent = path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        if let Err(error) = std::fs::File::open(parent).and_then(|dir| dir.sync_all()) {
+            tracing::warn!(target: "gogosql_persistence", "{} could not be synced after a save: {error}", parent.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// Moves an unreadable file under a name nothing writes to, so the next save cannot overwrite
@@ -214,9 +268,10 @@ pub(crate) fn set_aside(path: &Path) {
     }
 }
 
-/// Serializes indented, without nulls (`JsonIgnoreCondition.WhenWritingNull`).
-pub(crate) fn to_pretty_bytes(value: &Value) -> Vec<u8> {
-    serde_json::to_vec_pretty(&strip_nulls(value.clone())).unwrap_or_default()
+/// Serializes indented, without nulls (`JsonIgnoreCondition.WhenWritingNull`). Takes the tree by
+/// value, so nothing is copied; a failure is returned, never written as an empty file.
+pub(crate) fn to_pretty_bytes(value: Value) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(&strip_nulls(value))
 }
 
 fn strip_nulls(value: Value) -> Value {
@@ -317,6 +372,30 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_restricted_file_is_never_readable_by_others_while_it_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.json");
+        std::fs::write(&path, "{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let folder = dir.path().to_path_buf();
+        super::write_atomic_with(&path, |out| {
+            let temporary = std::fs::read_dir(&folder)
+                .unwrap()
+                .filter_map(Result::ok)
+                .find(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+                .expect("the temporary file exists while it is written");
+            let mode = temporary.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode & 0o077, 0, "temporary mode {mode:o}");
+            out.write_all(b"{\"a\":1}")
+        })
+        .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -371,7 +450,7 @@ mod tests {
 
     #[test]
     fn nulls_are_not_written() {
-        let bytes = to_pretty_bytes(&json!({ "a": null, "b": { "c": null, "d": 1 } }));
+        let bytes = to_pretty_bytes(json!({ "a": null, "b": { "c": null, "d": 1 } })).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("null"));
         assert!(text.contains("\"d\": 1"));

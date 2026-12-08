@@ -8,8 +8,17 @@ use egui::{Key, KeyboardShortcut, Modifiers};
 use parking_lot::RwLock;
 use std::collections::BTreeMap;
 
-/// `(id, label key, default)` of every bindable action.
-pub fn bindable() -> Vec<(&'static str, &'static str, KeyboardShortcut)> {
+/// `(id, label key, default)` of a bindable action.
+pub type Bindable = (&'static str, &'static str, KeyboardShortcut);
+
+/// Every bindable action, sorted by id: built once, read by the key handling and every frame of
+/// the Keyboard settings.
+pub fn bindable() -> &'static [Bindable] {
+    static LIST: std::sync::OnceLock<Vec<Bindable>> = std::sync::OnceLock::new();
+    LIST.get_or_init(build_bindable)
+}
+
+fn build_bindable() -> Vec<Bindable> {
     let mut list = vec![
         ("newQuery", "Menu_File_NewQuery", g::NEW_QUERY),
         (
@@ -119,9 +128,17 @@ pub fn bindable() -> Vec<(&'static str, &'static str, KeyboardShortcut)> {
     list
 }
 
+/// A ready-made set of bindings, named by its localization key.
+pub type Preset = (&'static str, BTreeMap<String, String>);
+
 /// Ready-made sets of bindings, each named by its localization key (the first is the app's own
-/// set, named after the app).
-pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
+/// set, named after the app). Built once; none binds two actions to one key ([`conflicts`]).
+pub fn presets() -> &'static [Preset] {
+    static LIST: std::sync::OnceLock<Vec<Preset>> = std::sync::OnceLock::new();
+    LIST.get_or_init(build_presets)
+}
+
+fn build_presets() -> Vec<Preset> {
     let map = |pairs: &[(&str, &str)]| {
         pairs
             .iter()
@@ -150,6 +167,8 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
                 ("format", "Ctrl+Shift+F"),
                 ("newQuery", "Ctrl+]"),
                 ("openAnything", "Ctrl+Shift+R"),
+                // Its default is the key this set gives openAnything.
+                ("resetLayout", "Ctrl+Alt+Shift+R"),
             ]),
         ),
         (
@@ -159,6 +178,9 @@ pub fn presets() -> Vec<(&'static str, BTreeMap<String, String>)> {
                 ("format", "Ctrl+Alt+L"),
                 ("openAnything", "Ctrl+Shift+N"),
                 ("explain", "Ctrl+Shift+E"),
+                // Their defaults are the keys this set gives format and openAnything.
+                ("lock", "Ctrl+Alt+Shift+L"),
+                ("newConnection", "Ctrl+Alt+Shift+N"),
             ]),
         ),
     ]
@@ -190,7 +212,7 @@ impl Overrides {
                         None => continue,
                     }
                 };
-                if g::GRID_GESTURES.iter().any(|k| k.id == *bound_id) {
+                if is_grid(bound_id) {
                     out.grid.push((*bound_id, parsed));
                 } else {
                     out.keys.push((*default, parsed));
@@ -218,6 +240,48 @@ impl Overrides {
             None => *default,
         }
     }
+}
+
+/// Whether a bindable action is a key of the result grid: the grid's keys are read only while
+/// the grid has the focus, so they clash only with each other.
+fn is_grid(id: &str) -> bool {
+    g::GRID_GESTURES.iter().any(|k| k.id == id)
+}
+
+/// The one rule for clashing bindings: the actions of `bindings` (over the defaults) that share
+/// their shortcut with another action of the same scope, each with the first action it clashes
+/// with. Unbound actions never clash. Used by the Keyboard settings and the presets' test.
+pub fn conflicts(bindings: &BTreeMap<String, String>) -> BTreeMap<&'static str, &'static str> {
+    let overrides = Overrides::from_bindings(bindings);
+    let gone = unbound();
+    let keys: Vec<(&'static str, bool, KeyboardShortcut)> = bindable()
+        .iter()
+        .map(|(id, _, default)| {
+            let grid = is_grid(id);
+            let key = if grid {
+                g::GRID_GESTURES
+                    .iter()
+                    .find(|k| k.id == *id)
+                    .map_or(*default, |k| overrides.grid(k))
+            } else {
+                overrides.key(default)
+            };
+            (*id, grid, key)
+        })
+        .filter(|(_, _, key)| *key != gone)
+        .collect();
+    let mut out = BTreeMap::new();
+    for (i, (id, grid, key)) in keys.iter().enumerate() {
+        if let Some((other, _, _)) = keys
+            .iter()
+            .enumerate()
+            .find(|(j, (_, g2, k2))| *j != i && g2 == grid && k2 == key)
+            .map(|(_, k)| k)
+        {
+            out.insert(*id, *other);
+        }
+    }
+    out
 }
 
 /// The overrides in force.
@@ -296,6 +360,21 @@ pub fn from_event(modifiers: Modifiers, key: Key) -> KeyboardShortcut {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn neither_the_defaults_nor_a_preset_bind_two_actions_to_one_key() {
+        for (name, map) in super::presets() {
+            assert_eq!(super::conflicts(map), Default::default(), "preset {name}");
+        }
+    }
+
+    #[test]
+    fn a_binding_taking_another_actions_key_is_a_conflict() {
+        let map = std::collections::BTreeMap::from([("format".to_string(), "Ctrl+N".to_string())]);
+        let found = super::conflicts(&map);
+        assert_eq!(found.get("format"), Some(&"newQuery"));
+        assert_eq!(found.get("newQuery"), Some(&"format"));
+    }
+
     #[test]
     fn shortcuts_parse_back() {
         let s = super::parse("Ctrl+Shift+P").unwrap();

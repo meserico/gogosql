@@ -1134,3 +1134,20 @@ fn mcp_cycle_thirteen_bypasses_are_refused() {
     mcp_with(&s, read_only, &format!("EXEC sp_help N'{t}'")).expect("a system read");
     mcp_with(&s, read_only, "SELECT 1e1 AS x, 0x1F AS y").expect("plain numbers");
 }
+
+/// Audit cycle 17: manual commit opens the transaction for a write inside a batch whose first
+/// statement only declares or reads.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn cursor_manual_commit_sees_writes_past_the_first_word() {
+    let s = session();
+    let t = table(&s, "manual_hidden");
+    manual_commit_holds_hidden_writes(
+        &s,
+        &t,
+        &[
+            format!("DECLARE @n nvarchar(20) = N'hidden'\nUPDATE {t} SET name = @n WHERE id = 1"),
+            format!("SELECT 1\nUPDATE {t} SET name = 'hidden' WHERE id = 1"),
+        ],
+    );
+}

@@ -8,7 +8,8 @@
 use gogosql_abstractions::{CancellationToken, ConnectionDescriptor};
 use gogosql_data::{DatabaseProvider, Session};
 use gogosql_ui::admin::schema_compare::{
-    Row, Status, apply_statements, compare_live, find_container, sync_statements,
+    CompareOptions, Row, Status, apply_statements, compare_live_with, find_container,
+    sync_statements,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -60,7 +61,17 @@ fn compare_apply_recompare(s: &Session, check: impl Fn(&[Row])) {
     let source = find_container(s, "cmp_a")
         .unwrap()
         .expect("cmp_a in the tree");
-    let rows = compare_live(s, &source, s, "cmp_b", true, true).expect("compare");
+    let rows = compare_live_with(
+        s,
+        &source,
+        s,
+        "cmp_b",
+        true,
+        true,
+        &CompareOptions::default(),
+        &gogosql_abstractions::CancellationToken::none(),
+    )
+    .expect("compare");
     let summary: Vec<String> = rows
         .iter()
         .map(|r| format!("{:?} {} {:?}", r.kind, r.name, r.status))
@@ -78,7 +89,17 @@ fn compare_apply_recompare(s: &Session, check: impl Fn(&[Row])) {
     );
     apply_statements(s, &statements, &CancellationToken::new()).expect("apply");
     s.invalidate(None);
-    let again = compare_live(s, &source, s, "cmp_b", true, true).expect("compare again");
+    let again = compare_live_with(
+        s,
+        &source,
+        s,
+        "cmp_b",
+        true,
+        true,
+        &CompareOptions::default(),
+        &gogosql_abstractions::CancellationToken::none(),
+    )
+    .expect("compare again");
     let left: Vec<String> = again
         .iter()
         .filter(|r| r.status != Status::Identical)

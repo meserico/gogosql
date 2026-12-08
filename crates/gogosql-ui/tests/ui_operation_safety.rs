@@ -388,3 +388,45 @@ fn apply_directly_tells_its_caller_how_it_ended() {
     drop(dialog);
     assert_eq!(closed.get(), RunState::NotRun);
 }
+
+/// A typed run goes through the same rule as every operation: a statement the classifier cannot
+/// place (`EXEC`, `CALL`) counts as a structure change, so it is refused where structure changes
+/// are blocked, with the notification, and nothing is queued.
+#[test]
+fn a_typed_exec_or_call_is_refused_where_structure_changes_are_blocked() {
+    let mut h = harness(
+        ConnectionEnvironment::Development,
+        Box::new(|r| r.block_structure = true),
+        Box::new(|_, target| Box::new(ApplySql::new(target, "Noop", "SELECT 1"))),
+    );
+    h.run_steps(4);
+    let target = h.state().target.clone().unwrap();
+    for sql in ["EXEC dbo.purge", "CALL purge_rows()"] {
+        let statements = target.dialect().split(sql);
+        let screen = h.state_mut();
+        let app = screen.app.as_mut().unwrap();
+        let before = app.notifications.snapshot().len();
+        let approved = gogosql_ui::workspace::safety::approve(
+            app,
+            &target,
+            &statements,
+            gogosql_ui::commands::ExecuteScope::Default,
+            gogosql_ui::commands::AppCommand::SaveActive,
+        );
+        assert!(
+            !approved,
+            "{sql} ran on a connection that blocks structure changes"
+        );
+        let notes = app.notifications.snapshot();
+        assert_eq!(notes.len(), before + 1, "{sql}: no refusal shown");
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.notification.message_key.as_deref() == Some("Safety_BlockedStructure"))
+        );
+        assert!(
+            app.take_commands().is_empty(),
+            "{sql}: a confirmation was queued"
+        );
+    }
+}

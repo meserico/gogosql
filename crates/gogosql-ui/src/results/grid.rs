@@ -1008,8 +1008,9 @@ impl ResultGrid {
                     gogosql_abstractions::BackgroundTaskDescriptor::new("Metadata_Loading")
                         .category(gogosql_abstractions::BackgroundTaskCategory::Metadata)
                         .owner(session.id().to_string());
-                self.references_read =
-                    Some(state.spawn(descriptor, move |_, _| session.table_definition(&node)));
+                self.references_read = Some(state.spawn(descriptor, move |_, cancel| {
+                    session.table_definition_cancellable(&node, cancel)
+                }));
             }
         }
         // The marks are a convenience on top of the rows: a catalogue that cannot be read leaves
@@ -1719,7 +1720,7 @@ impl ResultGrid {
                                             p.null_text,
                                         ),
                                         (v, None) => (
-                                            super::grid_tools::display_with(v, ext),
+                                            super::grid_tools::display_with(v, ext).into_owned(),
                                             if ext.color_by_type {
                                                 super::grid_tools::type_color(v, p)
                                             } else {
@@ -1729,7 +1730,7 @@ impl ResultGrid {
                                     };
                                     let text: String = text
                                         .chars()
-                                        .take(400)
+                                        .take(super::grid_tools::CELL_CHARS)
                                         .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
                                         .collect();
                                     let numeric = columns[c].kind.is_numeric()
@@ -2196,7 +2197,8 @@ pub fn parse_input(text: &str, kind: ValueKind) -> Value {
             .map(Value::Float)
             .unwrap_or_else(|_| Value::Text(text.to_string())),
         ValueKind::Decimal => {
-            if trimmed.parse::<f64>().is_ok() {
+            // The rule the SQL writer uses: `nan`, `inf` and the like are no decimal.
+            if gogosql_sql::dialect::is_decimal_syntax(trimmed) {
                 Value::Decimal(trimmed.to_string())
             } else {
                 Value::Text(text.to_string())
@@ -2595,6 +2597,17 @@ mod tests {
         assert_eq!(parse_input("", ValueKind::Text), Value::Null);
         assert_eq!(parse_input("42", ValueKind::Int), Value::Int(42));
         assert_eq!(parse_input("x", ValueKind::Int), Value::Text("x".into()));
+        assert_eq!(
+            parse_input("12.50", ValueKind::Decimal),
+            Value::Decimal("12.50".into())
+        );
+        for bad in ["nan", "inf", "-Infinity", "1e"] {
+            assert_eq!(
+                parse_input(bad, ValueKind::Decimal),
+                Value::Text(bad.into()),
+                "{bad}"
+            );
+        }
         assert_eq!(
             parse_input("0xAB", ValueKind::Bytes),
             Value::Bytes(vec![0xAB])

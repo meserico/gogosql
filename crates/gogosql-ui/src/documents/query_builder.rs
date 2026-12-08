@@ -828,8 +828,8 @@ impl QueryBuilderDocument {
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(session.id().to_string());
-        let catalogue = Some(state.spawn(descriptor, move |_, _| {
-            canvas::collect_tables_counted(&worker, None)
+        let catalogue = Some(state.spawn(descriptor, move |_, cancel| {
+            canvas::collect_tables_counted(&worker, None, cancel)
         }));
         let mut document = Self {
             id,

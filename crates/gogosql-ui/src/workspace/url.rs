@@ -227,6 +227,19 @@ pub fn parse(url: &str) -> Option<ParsedUrl> {
             "sslkey" => {
                 p.insert(o::SSL_KEY_FILE.into(), v);
             }
+            // How the tunnel signs in, so a key or a password is not read back as the agent.
+            "sshauth" if ssh => {
+                let auth = match v.to_ascii_lowercase().as_str() {
+                    "key" => "Key",
+                    "password" => "Password",
+                    "agent" => "Agent",
+                    _ => continue,
+                };
+                p.insert(o::SSH_AUTH.into(), auth.into());
+            }
+            "sshkey" if ssh => {
+                p.insert(o::SSH_KEY_FILE.into(), v);
+            }
             _ => {}
         }
     }
@@ -314,6 +327,16 @@ pub fn format(
             query.push((name, encode_keeping(&value, b"/")));
         }
     }
+    if ssh {
+        let auth = get(o::SSH_AUTH);
+        if !auth.is_empty() {
+            query.push(("sshauth", auth.to_ascii_lowercase()));
+        }
+        let key = get(o::SSH_KEY_FILE);
+        if auth.eq_ignore_ascii_case("key") && !key.is_empty() {
+            query.push(("sshkey", encode_keeping(&key, b"/")));
+        }
+    }
     for (i, (k, v)) in query.iter().enumerate() {
         out.push(if i == 0 { '?' } else { '&' });
         out.push_str(k);
@@ -380,5 +403,23 @@ mod tests {
         assert_eq!(p.parameters[o::SSH_USER], "ops");
         assert_eq!(p.parameters["Host"], "10.0.0.5");
         assert_eq!(p.parameters["Database"], "shop");
+    }
+
+    #[test]
+    fn an_ssh_key_survives_the_round_trip() {
+        let mut p = parse("postgres+ssh://ops@bastion/app@db/shop").unwrap();
+        p.parameters
+            .insert(o::SSH_AUTH.to_string(), "Key".to_string());
+        p.parameters.insert(
+            o::SSH_KEY_FILE.to_string(),
+            "/home/ops/.ssh/id_ed25519".to_string(),
+        );
+        let url = format(&p.provider, &p.parameters, false).unwrap();
+        let back = parse(&url).unwrap();
+        assert_eq!(back.parameters[o::SSH_AUTH], "Key", "{url}");
+        assert_eq!(
+            back.parameters[o::SSH_KEY_FILE],
+            "/home/ops/.ssh/id_ed25519"
+        );
     }
 }

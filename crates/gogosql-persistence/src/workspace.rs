@@ -318,8 +318,8 @@ struct ConnectionExport {
     connections: Vec<ConnectionDescriptor>,
 }
 
-/// The export file of some connections. Secrets (`secret_names` of each) are left out unless
-/// `include_secrets`; with a passphrase the whole file is encrypted.
+/// The export file of some connections. Secrets (`secret_names` of each, and the password pairs
+/// of a connection string) are left out unless `include_secrets`; with a passphrase the whole file is encrypted.
 pub fn export_connections(
     connections: &[ConnectionDescriptor],
     secret_names: &dyn Fn(&ConnectionDescriptor) -> Vec<String>,
@@ -333,6 +333,21 @@ pub fn export_connections(
             if !include_secrets {
                 for name in secret_names(&d) {
                     d.parameters.remove(&name);
+                }
+                // A connection string's own password pairs go too.
+                for (_, value) in d
+                    .parameters
+                    .iter_mut()
+                    .filter(|(name, _)| gogosql_abstractions::is_connection_string_name(name))
+                {
+                    if gogosql_abstractions::is_unparsed_secret_connection_string(value) {
+                        // Unparsable: the password cannot be cut out, so nothing of it goes.
+                        value.clear();
+                    } else if let Some((kept, _)) =
+                        gogosql_abstractions::split_connection_string_secrets(value)
+                    {
+                        *value = kept;
+                    }
                 }
             }
             d
@@ -531,6 +546,47 @@ mod tests {
                 ]
             )]
         );
+    }
+
+    /// Audit cycle 17: an export without passwords leaves out a connection string's password.
+    #[test]
+    fn an_export_without_passwords_strips_the_connection_string_password() {
+        let d = ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "odbc".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("odbc"),
+            parameters: [(
+                "ConnectionString".to_string(),
+                "Dsn=x;Pwd=hunter2;Uid=u".to_string(),
+            )]
+            .into_iter()
+            .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let without =
+            export_connections(std::slice::from_ref(&d), &|_| Vec::new(), false, None).unwrap();
+        let text = String::from_utf8(without).unwrap();
+        assert!(
+            !text.contains("hunter2") && text.contains("Dsn=x;Uid=u"),
+            "{text}"
+        );
+        let with = export_connections(&[d], &|_| Vec::new(), true, None).unwrap();
+        assert!(String::from_utf8(with).unwrap().contains("hunter2"));
+        let broken = ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "broken".into(),
+            provider_id: gogosql_abstractions::ProviderId::new("odbc"),
+            parameters: [("ConnectionString".to_string(), "Pwd={hunter2".to_string())]
+                .into_iter()
+                .collect(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        let text =
+            String::from_utf8(export_connections(&[broken], &|_| Vec::new(), false, None).unwrap())
+                .unwrap();
+        assert!(!text.contains("hunter2"), "{text}");
     }
 
     #[test]

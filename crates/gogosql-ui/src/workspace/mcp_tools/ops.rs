@@ -32,7 +32,7 @@ pub(super) fn dispatch(name: &str, c: &Ctx) -> Result<Json, String> {
         "list_objects" => list_objects(c),
         "describe_table" => {
             let s = c.session("connection")?;
-            let def = definition(&s, &c.arg("table"))?;
+            let def = definition(c, &s, &c.arg("table"))?;
             Ok(table_json(&def))
         }
         "object_ddl" => object_ddl(c),
@@ -190,9 +190,10 @@ fn rowset_json(cols: &[gogosql_data::DriverColumn], rows: &[Vec<Value>]) -> Json
 }
 
 /// A node by id: walks down from the roots along the ids that prefix it.
-fn find_node(s: &Session, id: &str) -> Result<MetadataNode, String> {
-    let mut level = s.roots().map_err(|e| e.to_string())?;
+fn find_node(c: &Ctx, s: &Session, id: &str) -> Result<MetadataNode, String> {
+    let mut level = s.roots_cancellable(c.cancel()).map_err(|e| e.to_string())?;
     for _ in 0..16 {
+        c.checkpoint()?;
         if let Some(n) = level.iter().find(|n| n.id == id) {
             return Ok(n.clone());
         }
@@ -204,7 +205,9 @@ fn find_node(s: &Session, id: &str) -> Result<MetadataNode, String> {
         else {
             break;
         };
-        level = s.children(&parent).map_err(|e| e.to_string())?;
+        level = s
+            .children_cancellable(&parent, c.cancel())
+            .map_err(|e| e.to_string())?;
     }
     Err(format!("Node {id} not found. Use browse to get node ids."))
 }
@@ -213,9 +216,9 @@ fn browse(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
     let node = c.arg("node");
     let nodes = if node.is_empty() {
-        s.roots()
+        s.roots_cancellable(c.cancel())
     } else {
-        s.children(&find_node(&s, &node)?)
+        s.children_cancellable(&find_node(c, &s, &node)?, c.cancel())
     }
     .map_err(|e| e.to_string())?;
     Ok(Json::Array(nodes.iter().map(node_json).collect()))
@@ -225,9 +228,12 @@ fn list_objects(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
     let filter = c.arg("filter").to_lowercase();
     let schema = c.arg("schema");
-    let tables =
-        crate::documents::canvas::collect_tables(&s, (!schema.is_empty()).then_some(&*schema))
-            .map_err(|e| e.to_string())?;
+    let tables = crate::documents::canvas::collect_tables(
+        &s,
+        (!schema.is_empty()).then_some(&*schema),
+        c.cancel(),
+    )
+    .map_err(|e| c.deadline.stopped(e.to_string()))?;
     Ok(Json::Array(
         tables
             .iter()
@@ -246,9 +252,10 @@ fn split_name(table: &str) -> (Option<&str>, &str) {
     }
 }
 
-fn table_node(s: &Session, table: &str) -> Result<MetadataNode, String> {
+fn table_node(c: &Ctx, s: &Session, table: &str) -> Result<MetadataNode, String> {
     let (schema, name) = split_name(table);
-    let tables = crate::documents::canvas::collect_tables(s, schema).map_err(|e| e.to_string())?;
+    let tables = crate::documents::canvas::collect_tables(s, schema, c.cancel())
+        .map_err(|e| c.deadline.stopped(e.to_string()))?;
     tables
         .iter()
         .find(|n| n.name == name)
@@ -257,9 +264,10 @@ fn table_node(s: &Session, table: &str) -> Result<MetadataNode, String> {
         .ok_or_else(|| format!("Table {table} not found"))
 }
 
-fn definition(s: &Session, table: &str) -> Result<TableDefinition, String> {
-    let node = table_node(s, table)?;
-    s.table_definition(&node)
+fn definition(c: &Ctx, s: &Session, table: &str) -> Result<TableDefinition, String> {
+    let node = table_node(c, s, table)?;
+    c.checkpoint()?;
+    s.table_definition_cancellable(&node, c.cancel())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("The definition of {table} is not available"))
 }
@@ -295,9 +303,9 @@ fn qualified(s: &Session, def: &TableDefinition) -> String {
 fn object_ddl(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
     let node = if c.arg("node").is_empty() {
-        table_node(&s, &c.arg("table"))?
+        table_node(c, &s, &c.arg("table"))?
     } else {
-        find_node(&s, &c.arg("node"))?
+        find_node(c, &s, &c.arg("node"))?
     };
     let ddl = s
         .script(&node, ScriptKind::Create)
@@ -308,7 +316,7 @@ fn object_ddl(c: &Ctx) -> Result<Json, String> {
 
 fn search_data(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
-    let def = definition(&s, &c.arg("table"))?;
+    let def = definition(c, &s, &c.arg("table"))?;
     let d = s.dialect();
     // The data search's own filter: each column cast to text by the dialect (a uuid or json
     // column has no LIKE of its own), case folded, the wildcards in the text escaped.
@@ -354,7 +362,12 @@ fn preview_or_run(c: &Ctx, s: &Session, sql: &str) -> Result<Json, String> {
     Ok(json!({"applied": true, "sql": sql, "results": results_json(results, 0, c.max_rows())}))
 }
 
-fn json_value(v: &Json) -> Value {
+/// The one rule for a value an MCP client sends: JSON carries its own types, so only JSON
+/// `null` is NULL and a string is taken literally (`""` stays an empty text). With the column's
+/// kind, a string that spells a value of that kind exactly (a date, a uuid, a number) is bound
+/// as that kind; anything else stays text and the engine decides. This is not the grid's rule
+/// for typed input, where an emptied cell means NULL and spaces around a number are dropped.
+pub(super) fn json_value(v: &Json, kind: Option<ValueKind>) -> Value {
     match v {
         Json::Null => Value::Null,
         Json::Bool(b) => Value::Bool(*b),
@@ -363,7 +376,15 @@ fn json_value(v: &Json) -> Value {
             .map(Value::Int)
             .or_else(|| n.as_u64().map(Value::UInt))
             .unwrap_or_else(|| Value::Decimal(n.to_string())),
-        Json::String(s) => Value::Text(s.clone()),
+        Json::String(text) => match kind {
+            Some(kind) if !text.is_empty() && text.trim() == text => {
+                match crate::results::grid::parse_input(text, kind) {
+                    Value::Text(_) => Value::Text(text.clone()),
+                    typed => typed,
+                }
+            }
+            _ => Value::Text(text.clone()),
+        },
         other => Value::Text(other.to_string()),
     }
 }
@@ -380,19 +401,11 @@ fn where_clause(s: &Session, key: &Json) -> Result<String, String> {
             v => format!(
                 "{} = {}",
                 d.quote_identifier(k),
-                d.format_literal(&json_value(v))
+                d.format_literal(&json_value(v, None))
             ),
         })
         .collect::<Vec<_>>()
         .join(" AND "))
-}
-
-/// A JSON cell as the column's kind, the way the grid reads typed text.
-fn cell(v: &Json, kind: ValueKind) -> Value {
-    match v {
-        Json::String(text) => crate::results::grid::parse_input(text, kind),
-        other => json_value(other),
-    }
 }
 
 fn object<'j>(v: &'j Json, what: &str) -> Result<&'j serde_json::Map<String, Json>, String> {
@@ -527,7 +540,19 @@ fn original_row(
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
             .map(|(_, v)| v)
             .ok_or_else(|| format!("The key column {name} is missing from `where`."))?;
-        row[k] = cell(v, result.columns[k].kind);
+        row[k] = json_value(v, Some(result.columns[k].kind));
+    }
+    // A `where` column outside the key would not narrow the write: refused, not ignored.
+    if let Some(extra) = key.keys().find(|n| {
+        !result
+            .identity
+            .key_ordinals
+            .iter()
+            .any(|&k| result.columns[k].name.eq_ignore_ascii_case(n))
+    }) {
+        return Err(format!(
+            "Column {extra} in `where` is not part of the key; give its expected value in `original` instead."
+        ));
     }
     let Some(original) = original else {
         return Ok((row, false));
@@ -554,7 +579,7 @@ fn original_row(
     row = current;
     for (name, v) in original {
         let i = column_index(def, name)?;
-        row[i] = cell(v, result.columns[i].kind);
+        row[i] = json_value(v, Some(result.columns[i].kind));
     }
     Ok((row, true))
 }
@@ -563,7 +588,7 @@ fn original_row(
 /// transaction, each UPDATE/DELETE must touch exactly one row, optional concurrency detection.
 fn edit_rows(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
-    let def = definition(&s, &c.arg("table"))?;
+    let def = definition(c, &s, &c.arg("table"))?;
     let updates: Vec<&Json> = c.args["update"].as_array().into_iter().flatten().collect();
     let deletes: Vec<&Json> = c.args["delete"].as_array().into_iter().flatten().collect();
     let first_key = updates
@@ -608,7 +633,7 @@ fn edit_rows(c: &Ctx) -> Result<Json, String> {
         let mut changed = std::collections::BTreeMap::new();
         for (name, v) in set {
             let i = column_index(&def, name)?;
-            changed.insert(i, cell(v, result.columns[i].kind));
+            changed.insert(i, json_value(v, Some(result.columns[i].kind)));
         }
         changes.push(RowChange {
             kind: RowChangeKind::Update,
@@ -622,7 +647,7 @@ fn edit_rows(c: &Ctx) -> Result<Json, String> {
         let mut changed = std::collections::BTreeMap::new();
         for (name, v) in row {
             let i = column_index(&def, name)?;
-            changed.insert(i, cell(v, result.columns[i].kind));
+            changed.insert(i, json_value(v, Some(result.columns[i].kind)));
         }
         changes.push(RowChange {
             kind: RowChangeKind::Insert,
@@ -771,7 +796,7 @@ fn export_query(c: &Ctx) -> Result<Json, String> {
 fn import_csv(c: &Ctx) -> Result<Json, String> {
     use gogosql_abstractions::{ImportConflictPolicy, NullTaskContext};
     let s = c.session("connection")?;
-    let def = definition(&s, &c.arg("table"))?;
+    let def = definition(c, &s, &c.arg("table"))?;
     let file = FileRequest::check(&c.arg("path"), FileAccess::Read, &["csv", "tsv", "txt"])?;
     let path = file.path.display().to_string();
     let service = gogosql_transfer::TransferService::new(std::sync::Arc::new(
@@ -870,18 +895,28 @@ fn list_arg(c: &Ctx, k: &str) -> Vec<String> {
 /// columns, keys, indexes and constraints through the target's DDL generator, plus views,
 /// routines, sequences and triggers by script on the same engine; with the sync script.
 fn schema_compare(c: &Ctx) -> Result<Json, String> {
-    use crate::admin::schema_compare::{Status, compare_live, find_container};
+    use crate::admin::schema_compare::{CompareOptions, Status, compare_live_with, find_container};
     let (a, b) = (c.session("source")?, c.session("target")?);
     let schema = c.arg("schema");
     let target_schema = match c.arg("targetSchema") {
         t if t.is_empty() => schema.clone(),
         t => t,
     };
+    c.checkpoint()?;
     let node = find_container(&a, &schema)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("Schema {schema} not found on the source"))?;
-    let rows = compare_live(&a, &node, &b, &target_schema, c.flag("includeDrops"), true)
-        .map_err(|e| e.to_string())?;
+    let rows = compare_live_with(
+        &a,
+        &node,
+        &b,
+        &target_schema,
+        c.flag("includeDrops"),
+        true,
+        &CompareOptions::default(),
+        c.cancel(),
+    )
+    .map_err(|e| c.deadline.stopped(e.to_string()))?;
     let script: Vec<&String> = rows
         .iter()
         .filter(|r| {
@@ -929,10 +964,10 @@ fn data_compare(c: &Ctx) -> Result<Json, String> {
     use crate::admin::data_compare::{CompareOptions, compare_rows};
     let (a, b) = (c.session("source")?, c.session("target")?);
     let table = c.arg("table");
-    let def = definition(&a, &table)?;
+    let def = definition(c, &a, &table)?;
     let target_def = match c.arg("targetTable") {
-        t if t.is_empty() => definition(&b, &table)?,
-        t => definition(&b, &t)?,
+        t if t.is_empty() => definition(c, &b, &table)?,
+        t => definition(c, &b, &t)?,
     };
     let target_table = qualified(&b, &target_def);
     // The engine reads both tables without the MCP read wrapper: check those reads as reads.
@@ -1020,9 +1055,9 @@ fn transfer(c: &Ctx) -> Result<Json, String> {
         needs.extend([P::Update, P::Merge]);
     }
     c.require(&needs)?;
-    let node = table_node(&a, &table)?;
+    let node = table_node(c, &a, &table)?;
     let def = a
-        .table_definition(&node)
+        .table_definition_cancellable(&node, c.cancel())
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("The definition of {table} is not available"))?;
     let filter = c.arg("where");
@@ -1046,7 +1081,7 @@ fn transfer(c: &Ctx) -> Result<Json, String> {
     let existing = if mode == TargetMode::Create {
         None
     } else {
-        Some(definition(&b, &target_table)?)
+        Some(definition(c, &b, &target_table)?)
     };
     let mut map = db_copy::plan_table(
         &node,
@@ -1282,14 +1317,19 @@ fn grant(c: &Ctx) -> Result<Json, String> {
 fn er_diagram(c: &Ctx) -> Result<Json, String> {
     let s = c.session("connection")?;
     let schema = c.arg("schema");
-    let nodes =
-        crate::documents::canvas::collect_tables(&s, (!schema.is_empty()).then_some(&*schema))
-            .map_err(|e| e.to_string())?;
-    let defs: Vec<TableDefinition> = nodes
-        .iter()
-        .take(200)
-        .filter_map(|n| s.table_definition(n).ok().flatten())
-        .collect();
+    let nodes = crate::documents::canvas::collect_tables(
+        &s,
+        (!schema.is_empty()).then_some(&*schema),
+        c.cancel(),
+    )
+    .map_err(|e| c.deadline.stopped(e.to_string()))?;
+    let mut defs: Vec<TableDefinition> = Vec::new();
+    for n in nodes.iter().take(200) {
+        c.checkpoint()?;
+        if let Ok(Some(d)) = s.table_definition_cancellable(n, c.cancel()) {
+            defs.push(d);
+        }
+    }
     Ok(json!({"svg": er_svg(&defs), "tables": defs.len()}))
 }
 

@@ -1118,7 +1118,7 @@ impl SqlEditorDocument {
         let options = dialect.as_ref().map(|d| d.splitter_options().clone());
         // The results pane writes the hinted text on a background thread.
         let text = directives::format_hint(&result.statement().text, options.as_ref())
-            .map(|hint| (hint, dialect));
+            .map(|hint| (hint, dialect, state.find_session(source)));
         self.results
             .push_decorated(Some(source), result, title, text, chart);
     }

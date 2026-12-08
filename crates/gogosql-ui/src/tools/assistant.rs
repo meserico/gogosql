@@ -44,7 +44,8 @@ impl AssistantTool {
         cancel: &gogosql_abstractions::CancellationToken,
     ) -> GgsResult<String> {
         use std::fmt::Write;
-        let tables = crate::documents::canvas::collect_tables(session, None).unwrap_or_default();
+        let tables =
+            crate::documents::canvas::collect_tables(session, None, cancel).unwrap_or_default();
         let mut out = String::new();
         for n in tables.iter().take(200) {
             cancel.check()?;

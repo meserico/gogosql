@@ -2,7 +2,7 @@
 
 use gogosql_abstractions::WindowPlacement;
 
-use crate::json::{JsonFile, to_camel_case, to_pascal_case, to_pretty_bytes};
+use crate::json::{JsonFile, to_camel_case};
 
 pub const FILE_NAME: &str = "window.json";
 
@@ -36,13 +36,7 @@ impl WindowPlacementStore {
     /// Keeps the placement. The application is closing: a placement that cannot be kept is
     /// logged, not worth stopping it.
     pub fn save(&self, placement: &WindowPlacement) {
-        let outcome = serde_json::to_value(placement)
-            .map_err(|e| crate::errors::file_failed(self.file.path(), e))
-            .and_then(|value| {
-                self.file
-                    .write(&to_pretty_bytes(&to_pascal_case(value, &[])))
-            });
-        if let Err(error) = outcome {
+        if let Err(error) = self.file.save_pascal(placement, &[]) {
             tracing::warn!(target: "gogosql_persistence", "The window placement could not be written: {error}");
         }
     }

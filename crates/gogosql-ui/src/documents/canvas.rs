@@ -142,8 +142,13 @@ pub fn link(
 /// Every table and view of the catalogue, found by walking only the containers and only so deep
 /// (a catalogue can hold tens of thousands of objects, and none of the deeper levels holds one).
 /// A container the login cannot list is skipped (see [`collect_tables_counted`]).
-pub fn collect_tables(session: &Session, schema: Option<&str>) -> GgsResult<Vec<MetadataNode>> {
-    collect_tables_counted(session, schema).map(|(found, _)| found)
+/// `cancel` stops the walk between containers.
+pub fn collect_tables(
+    session: &Session,
+    schema: Option<&str>,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<Vec<MetadataNode>> {
+    collect_tables_counted(session, schema, cancel).map(|(found, _)| found)
 }
 
 /// [`collect_tables`] with the number of containers that could not be listed. One schema the
@@ -153,9 +158,11 @@ pub fn collect_tables(session: &Session, schema: Option<&str>) -> GgsResult<Vec<
 pub fn collect_tables_counted(
     session: &Session,
     schema: Option<&str>,
+    cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<(Vec<MetadataNode>, usize)> {
     struct Walk<'a> {
         session: &'a Session,
+        cancel: &'a gogosql_abstractions::CancellationToken,
         /// Only this schema's tables are wanted: other schemas are not listed at all.
         schema: Option<&'a str>,
         rules: gogosql_sql::identifiers::IdentifierRules,
@@ -176,7 +183,7 @@ pub fn collect_tables_counted(
                 MetadataNodeKind::Folder
                 | MetadataNodeKind::Database
                 | MetadataNodeKind::Schema
-                    if depth < 3 =>
+                    if depth < 3 && !self.cancel.is_cancelled() =>
                 {
                     match self.session.children(node) {
                         Ok(children) => {
@@ -200,6 +207,7 @@ pub fn collect_tables_counted(
     let rules = session.dialect().identifier_rules();
     let mut walk = Walk {
         session,
+        cancel,
         schema,
         rules,
         found: Vec::new(),
@@ -209,6 +217,7 @@ pub fn collect_tables_counted(
     for root in session.roots()? {
         walk.visit(&root, 0);
     }
+    cancel.check()?;
     if walk.found.is_empty()
         && let Some(error) = walk.first_error
     {

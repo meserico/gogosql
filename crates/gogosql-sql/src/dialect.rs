@@ -329,7 +329,10 @@ pub trait Dialect: Send + Sync {
             Value::UInt(u) => u.to_string(),
             Value::Float(f) if !f.is_finite() => self.escape_literal(&format_float(*f)),
             Value::Float(f) => format_float(*f),
-            Value::Decimal(d) => d.clone(),
+            // Written bare only when it is decimal syntax: `nan` or `inf` pasted in would be read
+            // as a column name.
+            Value::Decimal(d) if is_decimal_syntax(d) => d.clone(),
+            Value::Decimal(d) => self.escape_literal(d),
             Value::Text(s) => self.escape_literal(s),
             Value::Bytes(b) => self.binary_literal(b),
             Value::Date(d) => self.date_literal(d),
@@ -565,6 +568,38 @@ pub fn format_time_of_day(value: &NaiveTime) -> String {
     }
 }
 
+/// `[+-]digits[.digits][e[+-]digits]` with at least one digit in the mantissa: a number every
+/// engine reads as one.
+pub fn is_decimal_syntax(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut k = usize::from(matches!(b.first(), Some(b'+' | b'-')));
+    let digits = |k: &mut usize| {
+        let start = *k;
+        while b.get(*k).is_some_and(u8::is_ascii_digit) {
+            *k += 1;
+        }
+        *k - start
+    };
+    let mut mantissa = digits(&mut k);
+    if b.get(k) == Some(&b'.') {
+        k += 1;
+        mantissa += digits(&mut k);
+    }
+    if mantissa == 0 {
+        return false;
+    }
+    if matches!(b.get(k), Some(b'e' | b'E')) {
+        k += 1;
+        if matches!(b.get(k), Some(b'+' | b'-')) {
+            k += 1;
+        }
+        if digits(&mut k) == 0 {
+            return false;
+        }
+    }
+    k == b.len()
+}
+
 pub fn hex_upper(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -688,6 +723,9 @@ mod tests {
             "'-Infinity'"
         );
         assert_eq!(d.format_literal(&Value::Decimal("12.50".into())), "12.50");
+        assert_eq!(d.format_literal(&Value::Decimal("-1.5e3".into())), "-1.5e3");
+        assert_eq!(d.format_literal(&Value::Decimal("nan".into())), "'nan'");
+        assert_eq!(d.format_literal(&Value::Decimal("inf".into())), "'inf'");
         assert_eq!(
             d.format_literal(&Value::Text("O'Brien".into())),
             "'O''Brien'"

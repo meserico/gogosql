@@ -43,7 +43,15 @@ pub struct PrefView {
     /// The keychain the dialog reads the assistant's key from; the profile's when `None`.
     secrets: Option<crate::stores::AppSecrets>,
     plugins: super::plugins::PluginsView,
+    /// The clashing bindings ([`super::keymap::conflicts`]) and the bindings they were found
+    /// in: worked out again only when the bindings change, not every frame.
+    key_conflicts: Option<KeyConflicts>,
 }
+
+type KeyConflicts = (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<&'static str, &'static str>,
+);
 
 impl PrefView {
     /// Reads the assistant's key from `secrets` instead of the profile's keychain (a headless
@@ -542,13 +550,9 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
     card(ui, None, |ui| {
         f.row(ui, t("Settings_KeymapPreset"), |ui| {
             for (name, map) in super::keymap::presets() {
-                let label = if name == "GoGoSql" {
-                    name.to_string()
-                } else {
-                    t(name).to_string()
-                };
+                let label = if *name == "GoGoSql" { *name } else { t(name) };
                 if ui.button(label).clicked() {
-                    ext.shortcuts = map;
+                    ext.shortcuts = map.clone();
                 }
             }
         });
@@ -585,13 +589,23 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
             view.capturing = None;
         }
     }
+    if view
+        .key_conflicts
+        .as_ref()
+        .is_none_or(|(seen, _)| *seen != ext.shortcuts)
+    {
+        let found = super::keymap::conflicts(&ext.shortcuts);
+        view.key_conflicts = Some((ext.shortcuts.clone(), found));
+    }
+    let conflicts = view.key_conflicts.as_ref().map(|(_, c)| c);
+    let warning = crate::theme::Palette::of(ui.ctx()).warning;
     card(ui, None, |ui| {
         egui::Grid::new("pref_keys_grid")
             .striped(true)
-            .num_columns(3)
+            .num_columns(4)
             .min_col_width(160.0)
             .show(ui, |ui| {
-                for (id, label, default) in super::keymap::bindable() {
+                for &(id, label, default) in super::keymap::bindable() {
                     let label = t(label);
                     f.frame(ui, label, |ui| ui.label(label));
                     let text: std::borrow::Cow<str> = match ext.shortcuts.get(id) {
@@ -607,6 +621,17 @@ fn keyboard(ui: &mut Ui, ext: &mut ExtendedSettings, view: &mut PrefView, f: &mu
                         && ui.small_button(t("Settings_ResetKey")).clicked()
                     {
                         ext.shortcuts.remove(id);
+                    }
+                    if let Some(other) = conflicts.and_then(|c| c.get(id)) {
+                        let other = super::keymap::bindable()
+                            .iter()
+                            .find(|(o, _, _)| o == other)
+                            .map_or(*other, |(_, l, _)| t(l));
+                        ui.label(
+                            RichText::new(crate::i18n::tf("Settings_KeyConflict", &[&other]))
+                                .size(12.0)
+                                .color(warning),
+                        );
                     }
                     ui.end_row();
                 }
@@ -932,11 +957,13 @@ pub fn export_import(ui: &mut Ui, edited: &mut UserSettings, view: &mut PrefView
                 // Serialized with the write, off the UI thread.
                 let settings = edited.clone();
                 view.file_job = Some(super::file_job::FileJob::spawn(ui.ctx(), move || {
+                    // Written whole or not at all, a failure said with its code.
                     SettingsIo::Exported(
                         serde_json::to_vec_pretty(&settings)
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| coded_error("Settings_ExportFailed", "GGS-SET-0003", &e))
                             .and_then(|json| {
-                                std::fs::write(&path, json).map_err(|e| e.to_string())
+                                gogosql_persistence::write_atomic(&path, &json)
+                                    .map_err(|e| crate::results::file_io::error_text(&e.into()))
                             }),
                     )
                 }));

@@ -38,10 +38,12 @@ fn grids(tabs: &[ResultTab]) -> impl Iterator<Item = (u64, String)> + '_ {
         .map(|t| (t.id, t.title()))
 }
 
-/// The text format a `/*csv*/`-style comment asked for, and the dialect its SQL is written in.
+/// The text format a `/*csv*/`-style comment asked for, the dialect its SQL is written in, and
+/// the session that produced the result (the rows still behind its cursor are read through it).
 pub type TextHint = (
     gogosql_sql::directives::FormatHint,
     Option<std::sync::Arc<dyn gogosql_sql::Dialect>>,
+    Option<std::sync::Arc<gogosql_data::Session>>,
 );
 
 /// What one tab shows.
@@ -89,12 +91,23 @@ pub struct ResultTab {
     id: u64,
 }
 
+impl ResultContent {
+    /// The server-side cursor the tab owns, if any: a grid keeps its result's for "Load more".
+    /// A hinted text never owns one: its writer reads the rest and closes it
+    /// ([`text_formats::drain`]). The one place that says which tab holds a cursor.
+    fn cursor(&self) -> Option<u64> {
+        match self {
+            ResultContent::Grid(grid) => grid.result.rows.cursor,
+            _ => None,
+        }
+    }
+}
+
 impl ResultTab {
-    /// Closes the server-side cursor a grid keeps open for "Load more", off the UI thread (it
-    /// waits for the connection).
+    /// Closes the server-side cursor the tab owns, off the UI thread (it waits for the
+    /// connection).
     pub fn close_cursor(&self, state: &AppState) {
-        if let ResultContent::Grid(grid) = &self.content
-            && let Some(cursor) = grid.result.rows.cursor
+        if let Some(cursor) = self.content.cursor()
             && let Some(session) = self.source.and_then(|id| state.find_session(id))
             && session.has_cursor(cursor)
         {
@@ -312,11 +325,11 @@ impl ResultsPane {
     ) {
         let before = self.next_id;
         match (result, hint) {
-            (StatementResult::ResultSet(set), Some((hint, dialect))) => {
+            (StatementResult::ResultSet(set), Some((hint, dialect, session))) => {
                 self.source = source;
                 let first_of_run = self.tabs.iter().all(|t| t.pinned);
                 // Written on a background thread: a large result never stalls the window.
-                let text = text_formats::TextResult::spawn(hint, &set, dialect);
+                let text = text_formats::TextResult::spawn(hint, &set, dialect, session);
                 self.add(
                     ResultContent::Text {
                         statement: set.statement,

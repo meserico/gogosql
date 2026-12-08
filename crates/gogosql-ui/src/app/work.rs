@@ -1396,7 +1396,8 @@ fn attach_sessions(app: &mut GoGoSqlApp) {
 }
 
 /// The "UPDATE/DELETE without WHERE" marks of the editor in front, recomputed only when the
-/// document, its text revision, its connection or the preference changes (never per frame).
+/// document, its text revision, its connection, the connection's dialect or the preference changes
+/// (never per frame).
 fn unbounded_warning(app: &mut GoGoSqlApp) {
     let enabled = app.state.settings.ext.warn_unbounded_writes;
     let front = app.active_document;
@@ -1411,28 +1412,30 @@ fn unbounded_warning(app: &mut GoGoSqlApp) {
         return;
     };
     let own = editor.session_ref().cloned();
+    let revision = editor.editor.revision();
+    let small = editor.text().len() < 2_000_000;
     let session = own.as_ref().map(|s| s.id()).or(fallback_session);
+    // The session's dialect is part of the key: it is replaced at run time (a refresh at the
+    // connection gate, a MySQL `SET sql_mode`), and its lexing decides what a WHERE is.
+    let dialect = own
+        .map(|s| s.dialect())
+        .or_else(|| {
+            session
+                .and_then(|id| app.state.find_session(id))
+                .map(|s| s.dialect())
+        })
+        .or_else(|| app.state.registry.providers().first().map(|p| p.dialect()));
     let key = UnboundedKey {
         document: front,
-        revision: editor.editor.revision(),
+        revision,
         session,
+        dialect: dialect.clone(),
         enabled,
     };
-    let small = editor.text().len() < 2_000_000;
-    if app.work.unbounded_for == Some(key) {
+    if app.work.unbounded_for.as_ref() == Some(&key) {
         return;
     }
-    let dialect = if enabled && small {
-        own.map(|s| s.dialect())
-            .or_else(|| {
-                session
-                    .and_then(|id| app.state.find_session(id))
-                    .map(|s| s.dialect())
-            })
-            .or_else(|| app.state.registry.providers().first().map(|p| p.dialect()))
-    } else {
-        None
-    };
+    let dialect = dialect.filter(|_| enabled && small);
     let lines = match (dialect, app.active_editor()) {
         (Some(dialect), Some(editor)) => {
             crate::workspace::safety::unbounded_lines(dialect.as_ref(), editor.text())
@@ -1446,12 +1449,28 @@ fn unbounded_warning(app: &mut GoGoSqlApp) {
 }
 
 /// What the unbounded-write marks were computed for.
-#[derive(Clone, Copy, PartialEq, Eq)]
 struct UnboundedKey {
     document: Option<DocumentId>,
     revision: (u64, u64),
     session: Option<uuid::Uuid>,
+    /// The dialect the marks were read with, compared by identity (held, so its address is
+    /// never reused by another).
+    dialect: Option<Arc<dyn gogosql_sql::Dialect>>,
     enabled: bool,
+}
+
+impl PartialEq for UnboundedKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.document == other.document
+            && self.revision == other.revision
+            && self.session == other.session
+            && self.enabled == other.enabled
+            && match (&self.dialect, &other.dialect) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 
 /// The lock screen covers the window: nothing of the workspace may show over it.

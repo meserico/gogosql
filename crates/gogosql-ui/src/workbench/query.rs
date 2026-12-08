@@ -25,6 +25,8 @@ pub fn run(
         options: ExecutionOptions {
             max_rows: max_rows.max(1),
             stop_on_error: true,
+            // The statement timeout set in the settings, as every other run takes it.
+            command_timeout_seconds: crate::workspace::safety::timeout_seconds(state),
             ..Default::default()
         },
     };

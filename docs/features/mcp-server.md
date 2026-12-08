@@ -135,7 +135,9 @@ resolved path, and whether an existing file is replaced). The activity log recor
 Every call has a time limit, and stops with "Stopped after N seconds." when it passes: five
 minutes for most tools, 30 minutes for `transfer_table`, `import_csv`, `export_query` and
 `data_compare`, one hour for `backup` and `restore`. The limit also stops a statement waiting on
-a lock in the session the editor shares (the copy's writes included). Turning the MCP server off
+a lock in the session the editor shares (the copy's writes included). Catalogue walks
+(`browse`, `list_objects`, `describe_table`, `object_ddl`, `schema_compare`, `er_diagram` and the
+table lookups of the other tools) stop between catalogue reads. Turning the MCP server off
 stops every call still running, and so does an HTTP client that closes its connection
 ("Stopped: the MCP server was stopped or the client went away."). A stdio server keeps working
 after its input is closed (a client may send its requests and close the pipe at once); each
@@ -165,7 +167,7 @@ The destructive commands of each engine are separate powers, off except in Admin
 | MySQL, MariaDB | DROP DATABASE / SCHEMA, SET GLOBAL / PERSIST, LOAD DATA, FLUSH, KILL |
 | Oracle | DROP USER … CASCADE, PURGE, FLASHBACK, ALTER SYSTEM, SHUTDOWN / STARTUP |
 | SQLite | ATTACH / DETACH, VACUUM INTO, PRAGMA statements that write or act (any PRAGMA not on the known read-only list) |
-| DuckDB | ATTACH / DETACH, COPY … TO, INSTALL / LOAD of extensions, EXPORT DATABASE |
+| DuckDB | ATTACH / DETACH, COPY … TO (`COPY FROM DATABASE a TO b` needs Create and Insert instead), INSTALL / LOAD of extensions, EXPORT DATABASE |
 | ODBC | statements GoGoSql cannot recognise |
 
 ### Stored procedures, anonymous blocks and dynamic SQL
@@ -353,7 +355,7 @@ An agent sees only the tools whose powers are granted, and each call is checked 
 | `explain` | read data | the execution plan, without running the statement, within the MCP command timeout (120 s) |
 | `classify_sql` | metadata | the powers a SQL text needs, and whether it would run |
 | `apply_ddl` | the powers of each statement | the table designer: preview, then apply |
-| `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply; each statement runs within the MCP command timeout (120 s) |
+| `edit_rows` | the powers of each statement | grid edits in one transaction; each UPDATE or DELETE must touch exactly one row; optional detection of rows changed meanwhile; preview, then apply; values are taken as JSON gives them (only `null` is NULL, `""` is an empty text, a string that spells the column's type exactly is bound as that type); a `where` column outside the key is refused (its expected value goes in `original`); each statement runs within the MCP command timeout (120 s) |
 | `export_query` | read data, files | streams a read to a CSV or JSON file through the app's export service, from a read-only connection of its own; statements that write are refused. The path follows the file rule above |
 | `import_csv` | files, INSERT (DELETE to replace, UPDATE to upsert) | import a CSV file, columns matched by name, in one transaction; preview (the first 20 rows, after the user approves reading the file), then apply |
 | `schema_compare` | metadata | compares two schemas and returns the synchronisation script, without running it |
