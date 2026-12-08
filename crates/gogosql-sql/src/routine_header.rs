@@ -3,38 +3,44 @@
 //! Used to tell an edit of a body from a rename: a body whose header names another routine (or
 //! trigger) creates that one, and the editor has to follow it.
 
+use crate::header::{HeaderScanner, schema_and_name};
 use crate::identifiers::IdentifierRules;
 use crate::lex::unquote_identifier as unquote;
-use crate::tokenizer::TokenKind;
-use regex::Regex;
-use std::sync::LazyLock;
+use gogosql_abstractions::SplitterOptions;
 
-// CREATE, CREATE OR REPLACE, CREATE OR ALTER or ALTER; MySQL's DEFINER and Oracle's EDITIONABLE
-// may stand before the kind; SQL Server also spells a procedure PROC.
-static HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b(?:CREATE|ALTER)\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:FUNCTION|PROCEDURE|PROC)\s+(?:(?P<schema>`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$#@]+)\s*\.\s*)?(?P<name>`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$#@]+)"#,
-    )
-    .expect("the routine header pattern is valid")
-});
+/// What a header declares: the kind words that may follow the opening, and whether the
+/// trigger-only words (`CONSTRAINT`, `TEMP`) may stand before them.
+struct HeaderKind {
+    kinds: &'static [&'static str],
+    trigger: bool,
+}
 
-// CREATE [OR REPLACE | OR ALTER] [DEFINER=…] [[NON]EDITIONABLE] [CONSTRAINT] [TEMP] TRIGGER
-// [IF NOT EXISTS] name, as the engines write it.
-static TRIGGER_HEADER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?i)\b(?:CREATE|ALTER)\s+(?:OR\s+(?:REPLACE|ALTER)\s+)?(?:DEFINER\s*=\s*\S+\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:CONSTRAINT\s+)?(?:TEMP(?:ORARY)?\s+)?TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:(?P<schema>`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$#@]+)\s*\.\s*)?(?P<name>`[^`]+`|"[^"]+"|\[[^\]]+\]|[\w$#@]+)"#,
-    )
-    .expect("the trigger header pattern is valid")
-});
+// SQL Server also spells a procedure PROC.
+const ROUTINE: HeaderKind = HeaderKind {
+    kinds: &["FUNCTION", "PROCEDURE", "PROC"],
+    trigger: false,
+};
 
-/// `(schema, name)` of the routine, as written, unquoted.
-pub fn try_read_name(body: &str) -> Option<(Option<String>, String)> {
-    read_header(body, &HEADER, |w| unquote(w).into_owned())
+const TRIGGER: HeaderKind = HeaderKind {
+    kinds: &["TRIGGER"],
+    trigger: true,
+};
+
+/// `(schema, name)` of the routine, as written, unquoted. `options` are the session dialect's
+/// lexical rules.
+pub fn try_read_name(
+    body: &str,
+    options: Option<&SplitterOptions>,
+) -> Option<(Option<String>, String)> {
+    read_header(body, options, &ROUTINE, |w| unquote(w).into_owned())
 }
 
 /// `(schema, name)` of the trigger a CREATE TRIGGER declares, as written, unquoted.
-pub fn try_read_trigger_name(body: &str) -> Option<(Option<String>, String)> {
-    read_header(body, &TRIGGER_HEADER, |w| unquote(w).into_owned())
+pub fn try_read_trigger_name(
+    body: &str,
+    options: Option<&SplitterOptions>,
+) -> Option<(Option<String>, String)> {
+    read_header(body, options, &TRIGGER, |w| unquote(w).into_owned())
 }
 
 /// `(schema, name)` of the routine as the engine stores them: quoted names exact, unquoted ones
@@ -42,43 +48,69 @@ pub fn try_read_trigger_name(body: &str) -> Option<(Option<String>, String)> {
 pub fn try_read_stored_name(
     rules: IdentifierRules,
     body: &str,
+    options: Option<&SplitterOptions>,
 ) -> Option<(Option<String>, String)> {
-    read_header(body, &HEADER, |w| rules.stored(w))
+    read_header(body, options, &ROUTINE, |w| rules.stored(w))
 }
 
 /// [`try_read_stored_name`] for a CREATE TRIGGER.
 pub fn try_read_stored_trigger_name(
     rules: IdentifierRules,
     body: &str,
+    options: Option<&SplitterOptions>,
 ) -> Option<(Option<String>, String)> {
-    read_header(body, &TRIGGER_HEADER, |w| rules.stored(w))
+    read_header(body, options, &TRIGGER, |w| rules.stored(w))
 }
 
-/// **Template Method** (GoF): the masking of comments and literals is shared, the header
-/// pattern is the step that varies.
+/// **Template Method** (GoF): the reading of the opening is shared, the kind words are the step
+/// that varies.
+///
+/// Only the statement's own opening counts, read with the dialect's lexer: a comment such as
+/// "-- copied from CREATE PROCEDURE old_p" (or MySQL's `# …`), a string, or a header further
+/// down the body is never read as the routine's name. A wrong name would turn an edit into a
+/// rename, and a rename drops the old routine; a body that does not open with a header reads as
+/// no name, so it is saved in place.
 fn read_header(
     body: &str,
-    header: &Regex,
+    options: Option<&SplitterOptions>,
+    kind: &HeaderKind,
     name_of: impl Fn(&str) -> String,
 ) -> Option<(Option<String>, String)> {
-    // Only code counts: a comment such as "-- copied from CREATE PROCEDURE old_p" or a string
-    // holding a header must not be read as the routine's name (that would turn an edit into a
-    // rename, and a rename drops the old routine). Comments and literals are blanked out with
-    // spaces of the same byte length, so offsets still point into `body`.
-    let mut masked = String::with_capacity(body.len());
-    for token in crate::tokenizer::tokenize(body, None) {
-        match token.kind {
-            TokenKind::Comment | TokenKind::Literal => {
-                masked.extend(std::iter::repeat_n(' ', token.text.len()))
+    let mut s = HeaderScanner::new(body, options);
+    // CREATE, CREATE OR REPLACE, CREATE OR ALTER or ALTER.
+    if !s.take_word("CREATE") && !s.take_word("ALTER") {
+        return None;
+    }
+    let _ = s.take_words(&["OR", "REPLACE"]) || s.take_words(&["OR", "ALTER"]);
+    // MySQL's DEFINER = user: whatever stands before the next known word, within reason.
+    if s.take_word("DEFINER") {
+        if !s.take_punct("=") {
+            return None;
+        }
+        let mut skipped = 0;
+        while !s.is_any_word(kind.kinds)
+            && !s.is_any_word(&["EDITIONABLE", "NONEDITIONABLE", "CONSTRAINT"])
+        {
+            s.advance()?;
+            skipped += 1;
+            if skipped > 8 {
+                return None;
             }
-            _ => masked.push_str(token.text),
         }
     }
-    let captures = header.captures(&masked)?;
-    let slice = |m: regex::Match<'_>| &body[m.start()..m.end()];
-    let schema = captures.name("schema").map(|m| name_of(slice(m)));
-    let name = name_of(captures.name("name").map_or("", slice));
-    Some((schema, name))
+    // Oracle's EDITIONABLE.
+    let _ = s.take_word("EDITIONABLE") || s.take_word("NONEDITIONABLE");
+    if kind.trigger {
+        s.take_word("CONSTRAINT");
+        let _ = s.take_word("TEMP") || s.take_word("TEMPORARY");
+    }
+    if !kind.kinds.iter().any(|k| s.take_word(k)) {
+        return None;
+    }
+    s.take_words(&["IF", "NOT", "EXISTS"]);
+    let parts = s.take_name()?;
+    let (schema, name) = schema_and_name(&parts);
+    Some((schema.map(&name_of), name_of(name)))
 }
 
 #[cfg(test)]
@@ -88,24 +120,28 @@ mod tests {
     #[test]
     fn reads_trigger_names() {
         assert_eq!(
-            try_read_trigger_name("CREATE TRIGGER IF NOT EXISTS t2 AFTER INSERT ON x BEGIN END"),
+            try_read_trigger_name(
+                "CREATE TRIGGER IF NOT EXISTS t2 AFTER INSERT ON x BEGIN END",
+                None
+            ),
             Some((None, "t2".into()))
         );
         assert_eq!(
             try_read_trigger_name(
-                "-- CREATE TRIGGER old\nCREATE OR ALTER TRIGGER [dbo].[New] ON x"
+                "-- CREATE TRIGGER old\nCREATE OR ALTER TRIGGER [dbo].[New] ON x",
+                None
             ),
             Some((Some("dbo".into()), "New".into()))
         );
         assert_eq!(
-            try_read_trigger_name("CREATE DEFINER=`root`@`%` TRIGGER `shop`.`t` BEFORE"),
+            try_read_trigger_name("CREATE DEFINER=`root`@`%` TRIGGER `shop`.`t` BEFORE", None),
             Some((Some("shop".into()), "t".into()))
         );
-        assert_eq!(try_read_trigger_name("CREATE PROCEDURE p"), None);
+        assert_eq!(try_read_trigger_name("CREATE PROCEDURE p", None), None);
     }
 
     fn read(body: &str) -> Option<(Option<String>, String)> {
-        try_read_name(body)
+        try_read_name(body, None)
     }
 
     #[test]
@@ -157,5 +193,30 @@ mod tests {
             Some((None, "f".into()))
         );
         assert_eq!(read("SELECT 'CREATE PROCEDURE q'"), None);
+    }
+
+    #[test]
+    fn a_header_below_the_opening_is_not_the_routine_name() {
+        assert_eq!(read("SET x = 1;\nCREATE PROCEDURE other() BEGIN END"), None);
+    }
+
+    #[test]
+    fn a_mysql_hash_comment_holding_a_header_is_skipped() {
+        let mysql = SplitterOptions {
+            supports_hash_line_comments: true,
+            supports_backtick_identifiers: true,
+            supports_backslash_escapes: true,
+            ..SplitterOptions::default()
+        };
+        let body =
+            "# was CREATE PROCEDURE old_p\nCREATE PROCEDURE p() SELECT 'it\\'s CREATE PROCEDURE q'";
+        assert_eq!(try_read_name(body, Some(&mysql)), Some((None, "p".into())));
+        assert_eq!(
+            crate::dialect::as_plain_create(
+                "# note\nCREATE OR REPLACE PROCEDURE p() BEGIN END",
+                Some(&mysql)
+            ),
+            "# note\nCREATE PROCEDURE p() BEGIN END"
+        );
     }
 }

@@ -58,10 +58,12 @@ Read more of a result than the row limit allowed.
   on the connection (another statement, a write from the grid, a script), and when a
   transaction is committed or rolled back. On PostgreSQL, SQL Server, Oracle and SQLite browsing
   the explorer and completion leave it open. MySQL, MariaDB, DuckDB and ODBC can do nothing else
-  on the connection while a result is pending, so there those reads close it (a plain read is
+  on the connection while a result is pending, so there those reads close it first, and Load
+  more then runs the statement again (the keep-alive ping skips a connection with an open
+  result) (a plain read is
   stopped on the MySQL server rather than sent to the end, inside a transaction too, where the
   kill ends that read only); on ODBC only reads that reach the
-  driver do, so opening the Tables and Views folders keeps the cursor. The ODBC behaviour is
+  driver do, so opening the Tables and Views folders keeps the cursor. An ODBC driver that reports a single active statement per connection has its cursor closed before any other command, so Load more says the result was run again. The ODBC behaviour is
   checked live through the PostgreSQL ODBC driver.
 - **Limits:** the command timeout and Stop cover opening the result (the server's execution,
   sorts and aggregates included) as well as each read. On the engines that keep the result in
@@ -247,7 +249,13 @@ Results of a single table edit in place; changes are held as pending until appli
   result holds all of it: selecting one column of a two-column primary key leaves the result
   read-only ("no key"), on every engine that edits results (PostgreSQL, SQL Server, Oracle, SQLite from its table
   information, MySQL/MariaDB from `information_schema` read once per table on a side
-  connection, ODBC from the driver's primary keys).
+  connection, ODBC from the driver's primary keys). A key column selected twice still counts
+  once. On MySQL/MariaDB the side connection is opened once and kept; when the server refuses it
+  (an account allowed a single connection), it is not tried again for a minute. On SQL Server
+  the table information is asked after the statement with a 10-second lock timeout (or the
+  statement's own, when shorter): a schema lock, Stop or an error there only leaves the result
+  read-only, and the session (temporary tables, SET options) is kept. On ODBC the primary-key
+  lookups run under the command timeout and Stop, like the statement itself.
   Running again with
   unapplied changes asks "Discard and run".
 

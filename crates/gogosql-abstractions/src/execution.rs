@@ -18,6 +18,10 @@ pub struct ExecutionOptions {
     /// Keep a server-side cursor open over a result cut at `max_rows`, so "Load more" reads the
     /// next rows from it instead of running the statement again (where the engine has one).
     pub keep_cursor: bool,
+    /// On the first failure, roll back whatever transaction the script left open (and let the
+    /// connection put back a switch the script changed, SQLite's foreign keys): for scripts
+    /// that must apply whole or not at all, such as a table rebuild. Implies stopping there.
+    pub rollback_on_error: bool,
 }
 
 impl Default for ExecutionOptions {
@@ -28,6 +32,7 @@ impl Default for ExecutionOptions {
             stop_on_error: true,
             commit_every: 0,
             keep_cursor: false,
+            rollback_on_error: false,
         }
     }
 }

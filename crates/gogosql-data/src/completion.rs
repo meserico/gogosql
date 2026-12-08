@@ -89,7 +89,7 @@ pub fn complete(
 ) -> GgsResult<(CompletionContext, Vec<CompletionItem>)> {
     let caret = caret.min(text.len());
     let context = completion::describe(text, caret);
-    let sources = completion::read_sources(text, caret);
+    let sources = completion::read_sources(text, caret, Some(session.dialect().splitter_options()));
     let prefix = context.prefix.to_lowercase();
 
     // Only the items matching the prefix are copied out of the cached lists.

@@ -4,10 +4,13 @@
 //! the name are rewritten, so engine clauses (MySQL ALGORITHM, DEFINER, SQL SECURITY) and the
 //! column list are carried through untouched.
 
-use crate::lex::char_at;
+use crate::header::{HeaderScanner, schema_and_name};
+use gogosql_abstractions::SplitterOptions;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewStatementParts {
+    /// Comments written above the statement, kept as they are.
+    pub leading: Option<String>,
     /// What stands between CREATE/ALTER and VIEW, without OR REPLACE / OR ALTER.
     pub modifiers: Option<String>,
     /// As written, quotes included.
@@ -16,72 +19,117 @@ pub struct ViewStatementParts {
     pub name: String,
     /// The bracketed column list, brackets included.
     pub column_list: Option<String>,
+    /// The view options between the name and AS, `WITH` included: SQL Server's
+    /// `WITH SCHEMABINDING, VIEW_METADATA`, PostgreSQL's `WITH (security_barrier)`.
+    pub options: Option<String>,
     pub select: String,
 }
 
-pub fn try_parse(statement: &str) -> Option<ViewStatementParts> {
-    if statement.trim().is_empty() {
-        return None;
-    }
-    let text = statement.trim_start();
-    let mut at = 0;
+/// Words that open some other statement: a VIEW after them is not this statement's kind.
+const OTHER_KINDS: &[&str] = &[
+    "TABLE",
+    "INDEX",
+    "FUNCTION",
+    "PROCEDURE",
+    "PROC",
+    "TRIGGER",
+    "SEQUENCE",
+    "SCHEMA",
+];
 
-    if !try_take_word(text, &mut at, "CREATE") && !try_take_word(text, &mut at, "ALTER") {
+/// Takes a view statement apart, reading it with the session dialect's lexical rules
+/// (`options`): comments before the statement and inside its opening are skipped.
+pub fn try_parse(statement: &str, options: Option<&SplitterOptions>) -> Option<ViewStatementParts> {
+    let mut s = HeaderScanner::new(statement, options);
+    let leading = statement[..s.offset()].trim();
+    if !s.take_word("CREATE") && !s.take_word("ALTER") {
         return None;
     }
 
     // Anything between the opening word and VIEW belongs to the engine: OR REPLACE, OR ALTER, and
     // MySQL's ALGORITHM, DEFINER and SQL SECURITY clauses.
-    let modifiers_start = at;
-    let view_at = index_of_word(text, at, "VIEW")?;
-    let modifiers = strip_replace_words(text[modifiers_start..view_at].trim());
-
-    at = view_at + "VIEW".len();
-    let (schema_name, name) = try_take_name(text, &mut at)?;
-
-    skip_space(text, &mut at);
-    let mut column_list = None;
-    if text.as_bytes().get(at) == Some(&b'(') {
-        let mut cursor = at;
-        if let Some(columns) = try_take_bracketed(text, &mut cursor) {
-            column_list = Some(columns.to_string());
-            at = cursor;
+    let modifiers_start = s.end_of_taken();
+    while !s.is_word("VIEW") {
+        if s.is_any_word(OTHER_KINDS) || s.is_word("AS") || s.is_punct("(") {
+            return None;
         }
+        s.advance()?;
+    }
+    let modifiers = strip_replace_words(statement[modifiers_start..s.offset()].trim());
+    s.take_word("VIEW");
+
+    let parts = s.take_name()?;
+    let (schema_name, name) = schema_and_name(&parts);
+
+    let column_list = s.take_bracketed().map(|(a, b)| statement[a..b].to_string());
+
+    let mut view_options = None;
+    if s.is_word("WITH") {
+        let from = s.offset();
+        s.take_word("WITH");
+        if s.take_bracketed().is_none() {
+            // `WITH word[, word…]`
+            loop {
+                match s.advance() {
+                    Some(t) if t.kind == crate::tokenizer::TokenKind::Word => {}
+                    _ => return None,
+                }
+                if !s.take_punct(",") {
+                    break;
+                }
+            }
+        }
+        view_options = Some(statement[from..s.end_of_taken()].to_string());
     }
 
-    if !try_take_word(text, &mut at, "AS") {
+    if !s.take_word("AS") {
         return None;
     }
-    let select = text[at..].trim();
+    let select = statement[s.end_of_taken()..].trim();
     if select.is_empty() {
         return None;
     }
 
+    let some = |t: &str| (!t.is_empty()).then(|| t.to_string());
     Some(ViewStatementParts {
-        modifiers: if modifiers.is_empty() {
-            None
-        } else {
-            Some(modifiers.to_string())
-        },
-        schema_name,
-        name,
+        leading: some(leading),
+        modifiers: some(modifiers),
+        schema_name: schema_name.map(str::to_string),
+        name: name.to_string(),
         column_list,
+        options: view_options,
         select: select.to_string(),
     })
 }
 
 /// Writes the statement back under `qualified_name`, already quoted.
 pub fn write(parts: &ViewStatementParts, qualified_name: &str) -> String {
+    write_as(parts, "CREATE VIEW", qualified_name)
+}
+
+/// Writes the statement with `opening` (`CREATE VIEW`, `CREATE OR REPLACE VIEW`, `ALTER VIEW`…)
+/// under `qualified_name`, already quoted: the one place a view statement is put back together.
+/// The engine's modifiers go just before `VIEW`; the leading comments, the column list and the
+/// view options are kept where they were.
+pub fn write_as(parts: &ViewStatementParts, opening: &str, qualified_name: &str) -> String {
     let opening = match parts.modifiers.as_deref() {
-        Some(m) if !m.is_empty() => format!("CREATE {m} VIEW"),
-        _ => "CREATE VIEW".to_string(),
+        Some(m) if !m.is_empty() => {
+            crate::dialect::replace_ci(opening, " VIEW", &format!(" {m} VIEW"))
+        }
+        _ => opening.to_string(),
     };
-    let columns = match parts.column_list.as_deref() {
-        Some(l) if !l.is_empty() => format!(" {l}"),
+    let leading = match parts.leading.as_deref() {
+        Some(l) if !l.is_empty() => format!("{}\n", l.trim_end()),
+        _ => String::new(),
+    };
+    let tail = |part: &Option<String>| match part.as_deref() {
+        Some(p) if !p.is_empty() => format!(" {p}"),
         _ => String::new(),
     };
     format!(
-        "{opening} {qualified_name}{columns} AS\n{}",
+        "{leading}{opening} {qualified_name}{}{} AS\n{}",
+        tail(&parts.column_list),
+        tail(&parts.options),
         parts.select.trim()
     )
 }
@@ -100,151 +148,17 @@ fn strip_replace_words(modifiers: &str) -> &str {
     modifiers
 }
 
-fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-fn skip_space(text: &str, at: &mut usize) {
-    while let Some(c) = char_at(text, *at) {
-        if !c.is_whitespace() {
-            break;
-        }
-        *at += c.len_utf8();
-    }
-}
-
-fn try_take_word(text: &str, at: &mut usize, word: &str) -> bool {
-    skip_space(text, at);
-    if !crate::lex::matches_ci_at(text, *at, word) {
-        return false;
-    }
-    let after = *at + word.len();
-    if char_at(text, after).is_some_and(is_word_char) {
-        return false;
-    }
-    *at = after;
-    true
-}
-
-fn index_of_word(text: &str, from: usize, word: &str) -> Option<usize> {
-    let mut index = from;
-    while index + word.len() <= text.len() {
-        let c = char_at(text, index)?;
-        if matches!(c, '"' | '`' | '\'' | '[') {
-            let mut at = index;
-            // Words inside quotes are not words; an unterminated quote runs to the end.
-            try_take_quoted(text, &mut at);
-            index = at;
-            continue;
-        }
-        if crate::lex::matches_ci_at(text, index, word) {
-            let before = index == 0 || !is_word_char(crate::lex::prev_char(text, index));
-            let after = !char_at(text, index + word.len()).is_some_and(is_word_char);
-            if before && after {
-                return Some(index);
-            }
-        }
-        index += c.len_utf8();
-    }
-    None
-}
-
-/// Takes a quoted run starting at `at`; on an unterminated quote `at` is moved to the end and
-/// `None` is returned.
-fn try_take_quoted<'a>(text: &'a str, at: &mut usize) -> Option<&'a str> {
-    let opening = *text.as_bytes().get(*at)?;
-    let closing = match opening {
-        b'"' => b'"',
-        b'`' => b'`',
-        b'\'' => b'\'',
-        b'[' => b']',
-        _ => return None,
-    };
-    let bytes = text.as_bytes();
-    let start = *at;
-    *at += 1;
-    while *at < bytes.len() {
-        if bytes[*at] == closing {
-            // A doubled closing quote stands for the character itself and the name goes on.
-            if bytes.get(*at + 1) == Some(&closing) {
-                *at += 2;
-                continue;
-            }
-            *at += 1;
-            return Some(&text[start..*at]);
-        }
-        *at += 1;
-    }
-    None
-}
-
-fn try_take_name_part(text: &str, at: &mut usize) -> Option<String> {
-    skip_space(text, at);
-    let first = *text.as_bytes().get(*at)?;
-    if matches!(first, b'"' | b'`' | b'[') {
-        return try_take_quoted(text, at).map(str::to_string);
-    }
-    let start = *at;
-    while let Some(c) = char_at(text, *at) {
-        if !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')) {
-            break;
-        }
-        *at += c.len_utf8();
-    }
-    let part = &text[start..*at];
-    if part.is_empty() {
-        None
-    } else {
-        Some(part.to_string())
-    }
-}
-
-fn try_take_name(text: &str, at: &mut usize) -> Option<(Option<String>, String)> {
-    let mut name = try_take_name_part(text, at)?;
-    let mut schema = None;
-    // A dotted name is schema and view; a third part, as SQL Server allows, keeps the last two.
-    while text.as_bytes().get(*at) == Some(&b'.') {
-        *at += 1;
-        let next = try_take_name_part(text, at)?;
-        schema = Some(std::mem::replace(&mut name, next));
-    }
-    if name.is_empty() {
-        None
-    } else {
-        Some((schema, name))
-    }
-}
-
-fn try_take_bracketed<'a>(text: &'a str, at: &mut usize) -> Option<&'a str> {
-    let bytes = text.as_bytes();
-    let start = *at;
-    let mut depth = 0i32;
-    while *at < bytes.len() {
-        if matches!(bytes[*at], b'"' | b'`' | b'\'') {
-            try_take_quoted(text, at);
-            continue;
-        }
-        if bytes[*at] == b'(' {
-            depth += 1;
-        } else if bytes[*at] == b')' {
-            depth -= 1;
-            if depth == 0 {
-                *at += 1;
-                return Some(&text[start..*at]);
-            }
-        }
-        *at += 1;
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn a_plain_view_is_taken_apart() {
-        let parts = try_parse("CREATE VIEW adults AS SELECT * FROM people WHERE age > 17").unwrap();
+        let parts = try_parse(
+            "CREATE VIEW adults AS SELECT * FROM people WHERE age > 17",
+            None,
+        )
+        .unwrap();
         assert_eq!(parts.modifiers, None);
         assert_eq!(parts.schema_name, None);
         assert_eq!(parts.name, "adults");
@@ -260,7 +174,7 @@ mod tests {
             "ALTER VIEW sales.v AS SELECT 1",
             "create view sales.v as SELECT 1",
         ] {
-            let parts = try_parse(statement).unwrap();
+            let parts = try_parse(statement, None).unwrap();
             assert_eq!(parts.schema_name.as_deref(), Some("sales"));
             assert_eq!(parts.name, "v");
             assert_eq!(parts.select, "SELECT 1");
@@ -272,7 +186,7 @@ mod tests {
     #[test]
     fn what_mysql_writes_between_create_and_view_is_kept() {
         let statement = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `shop`.`v_order_totals` AS select `o`.`id` AS `id` from `orders` `o`";
-        let parts = try_parse(statement).unwrap();
+        let parts = try_parse(statement, None).unwrap();
         assert_eq!(
             parts.modifiers.as_deref(),
             Some("ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER")
@@ -288,7 +202,7 @@ mod tests {
 
     #[test]
     fn the_column_names_a_view_gives_are_kept() {
-        let parts = try_parse("CREATE VIEW v (a, b) AS SELECT 1, 2").unwrap();
+        let parts = try_parse("CREATE VIEW v (a, b) AS SELECT 1, 2", None).unwrap();
         assert_eq!(parts.column_list.as_deref(), Some("(a, b)"));
         assert_eq!(parts.select, "SELECT 1, 2");
         assert!(write(&parts, "v").contains("(a, b) AS"));
@@ -296,16 +210,77 @@ mod tests {
 
     #[test]
     fn a_view_whose_name_is_a_keyword_is_still_read() {
-        let parts = try_parse("CREATE VIEW \"view\" AS SELECT 1").unwrap();
+        let parts = try_parse("CREATE VIEW \"view\" AS SELECT 1", None).unwrap();
         assert_eq!(parts.name, "\"view\"");
         assert_eq!(parts.select, "SELECT 1");
     }
 
     #[test]
     fn a_three_part_name_keeps_the_last_two() {
-        let parts = try_parse("CREATE VIEW db.dbo.[my view] AS SELECT 1").unwrap();
+        let parts = try_parse("CREATE VIEW db.dbo.[my view] AS SELECT 1", None).unwrap();
         assert_eq!(parts.schema_name.as_deref(), Some("dbo"));
         assert_eq!(parts.name, "[my view]");
+    }
+
+    #[test]
+    fn a_leading_comment_and_view_options_are_read_and_kept() {
+        let mssql = SplitterOptions {
+            supports_bracket_identifiers: true,
+            ..SplitterOptions::default()
+        };
+        let statement = "-- =====\n-- Author: someone\n/* CREATE VIEW old AS x */\nCREATE VIEW [dbo].[v] WITH SCHEMABINDING, VIEW_METADATA AS SELECT a FROM dbo.t";
+        let parts = try_parse(statement, Some(&mssql)).unwrap();
+        assert_eq!(
+            parts.leading.as_deref(),
+            Some("-- =====\n-- Author: someone\n/* CREATE VIEW old AS x */")
+        );
+        assert_eq!(parts.schema_name.as_deref(), Some("[dbo]"));
+        assert_eq!(parts.name, "[v]");
+        assert_eq!(
+            parts.options.as_deref(),
+            Some("WITH SCHEMABINDING, VIEW_METADATA")
+        );
+        assert_eq!(parts.select, "SELECT a FROM dbo.t");
+        let written = write_as(&parts, "CREATE OR ALTER VIEW", "[dbo].[v2]");
+        assert_eq!(
+            written,
+            "-- =====\n-- Author: someone\n/* CREATE VIEW old AS x */\nCREATE OR ALTER VIEW [dbo].[v2] WITH SCHEMABINDING, VIEW_METADATA AS\nSELECT a FROM dbo.t"
+        );
+        assert_eq!(try_parse(&written, Some(&mssql)).unwrap().name, "[v2]");
+    }
+
+    #[test]
+    fn postgres_view_options_are_kept() {
+        let parts = try_parse(
+            "CREATE VIEW v (a) WITH (security_barrier = true) AS SELECT 1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(parts.column_list.as_deref(), Some("(a)"));
+        assert_eq!(
+            parts.options.as_deref(),
+            Some("WITH (security_barrier = true)")
+        );
+        assert_eq!(
+            write(&parts, "v"),
+            "CREATE VIEW v (a) WITH (security_barrier = true) AS\nSELECT 1"
+        );
+    }
+
+    #[test]
+    fn a_mysql_hash_comment_is_a_comment() {
+        let mysql = SplitterOptions {
+            supports_hash_line_comments: true,
+            supports_backtick_identifiers: true,
+            ..SplitterOptions::default()
+        };
+        let parts = try_parse(
+            "# CREATE VIEW old AS\nCREATE VIEW `v` AS SELECT 1",
+            Some(&mysql),
+        )
+        .unwrap();
+        assert_eq!(parts.name, "`v`");
+        assert_eq!(parts.leading.as_deref(), Some("# CREATE VIEW old AS"));
     }
 
     #[test]
@@ -317,8 +292,10 @@ mod tests {
             "",
             "   ",
             "CREATE VIEW v AS   ",
+            "CREATE TABLE view AS SELECT 1",
+            "CREATE VIEW v WITH AS SELECT 1",
         ] {
-            assert_eq!(try_parse(statement), None, "{statement}");
+            assert_eq!(try_parse(statement, None), None, "{statement}");
         }
     }
 

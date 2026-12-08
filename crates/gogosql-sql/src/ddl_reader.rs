@@ -147,8 +147,41 @@ fn action(tokens: &[Tok], at: usize) -> (ForeignKeyAction, usize) {
     }
 }
 
-/// `REFERENCES t (cols) [ON DELETE x] [ON UPDATE y]` starting at REFERENCES.
-fn references(tokens: &[Tok], columns: Vec<String>, name: String) -> Option<ForeignKeyDefinition> {
+/// Where a `REFERENCES t [(cols)] [MATCH x] [ON DELETE x] [ON UPDATE y] [[NOT] DEFERRABLE]
+/// [INITIALLY x]` clause starting at REFERENCES ends: the one rule of how far a reference goes,
+/// so the column clauses written after it (`NOT NULL`, `DEFAULT`) are read as the column's.
+fn reference_clause_end(tokens: &[Tok]) -> Option<usize> {
+    let (_, _, used) = read_name(tokens.get(1..)?)?;
+    let mut i = 1 + used;
+    if let Some((_, used)) = name_list(&tokens[i..]) {
+        i += used;
+    }
+    while let Some(t) = tokens.get(i) {
+        let next = tokens.get(i + 1);
+        if t.is("ON") && next.is_some_and(|n| n.is("DELETE") || n.is("UPDATE")) {
+            i += 2 + action(tokens, i + 2).1;
+        } else if ((t.is("MATCH") || t.is("INITIALLY")) && next.is_some())
+            || (t.is("NOT") && next.is_some_and(|n| n.is("DEFERRABLE")))
+        {
+            i += 2;
+        } else if t.is("DEFERRABLE") {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+/// `REFERENCES t (cols) [ON DELETE x] [ON UPDATE y]` starting at REFERENCES, and the tokens it
+/// used.
+fn references(
+    tokens: &[Tok],
+    columns: Vec<String>,
+    name: String,
+) -> Option<(ForeignKeyDefinition, usize)> {
+    let end = reference_clause_end(tokens)?;
+    let tokens = &tokens[..end];
     let (schema, table, used) = read_name(&tokens[1..])?;
     let mut i = 1 + used;
     let referenced_columns = match name_list(&tokens[i..]) {
@@ -189,7 +222,7 @@ fn references(tokens: &[Tok], columns: Vec<String>, name: String) -> Option<Fore
             i += 1;
         }
     }
-    Some(fk)
+    Some((fk, end))
 }
 
 const COLUMN_STOPWORDS: &[&str] = &[
@@ -302,14 +335,18 @@ fn read_column(item: &[Tok], table: &mut TableDefinition, constraint_counter: &m
             }
         } else if t.is("REFERENCES") {
             *constraint_counter += 1;
-            if let Some(fk) = references(
+            match references(
                 &item[i..],
                 vec![name.clone()],
                 format!("fk_{}_{}", table.name, constraint_counter),
             ) {
-                table.foreign_keys.push(fk);
+                // The clauses after the reference (NOT NULL, DEFAULT…) are still the column's.
+                Some((fk, used)) => {
+                    table.foreign_keys.push(fk);
+                    i += used;
+                }
+                None => i = item.len(),
             }
-            i = item.len();
         } else if t.is("UNIQUE") {
             table.indexes.push(IndexDefinition {
                 owner: Default::default(),
@@ -398,7 +435,7 @@ fn read_create_table(tokens: &[Tok]) -> Option<TableDefinition> {
                     cols.into_iter().map(|c| c.name).collect(),
                     name,
                 ) {
-                    table.foreign_keys.push(fk);
+                    table.foreign_keys.push(fk.0);
                 }
             }
         } else if first.is("UNIQUE") || (first.is("KEY") || first.is("INDEX")) {
@@ -619,8 +656,22 @@ pub fn read_table_constraints(create_sql: &str) -> Vec<TableConstraintDefinition
                 }
                 continue;
             }
-            // Any other constraint keyword ends what a CONSTRAINT name applied to.
-            if t.is("PRIMARY") || t.is("REFERENCES") || t.is("FOREIGN") {
+            // Any other constraint keyword ends what a CONSTRAINT name applied to: the name
+            // never carries over to a later CHECK or UNIQUE.
+            if [
+                "PRIMARY",
+                "REFERENCES",
+                "FOREIGN",
+                "NOT",
+                "NULL",
+                "DEFAULT",
+                "COLLATE",
+                "GENERATED",
+                "AS",
+            ]
+            .iter()
+            .any(|w| t.is(w))
+            {
                 name = None;
             }
             if t.punct("(")
@@ -807,6 +858,8 @@ fn push_stored_key(keys: &mut Vec<StoredForeignKey>, tokens: &[Tok], columns: Ve
         referenced_table,
         ..Default::default()
     };
+    // Only the reference clause itself: a later `NOT` belongs to the column.
+    let tokens = &tokens[..reference_clause_end(tokens).unwrap_or(tokens.len())];
     let mut j = 1;
     while j < tokens.len() {
         let t = &tokens[j];
@@ -836,6 +889,32 @@ fn push_stored_key(keys: &mut Vec<StoredForeignKey>, tokens: &[Tok], columns: Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clauses_after_an_inline_reference_stay_the_columns() {
+        let read = read(
+            "CREATE TABLE c (id INT, p INT REFERENCES parent (id) ON DELETE CASCADE NOT NULL DEFAULT 7 UNIQUE);",
+            &SplitterOptions::default(),
+        );
+        let table = &read.tables[0];
+        let p = table.columns.iter().find(|c| c.name == "p").unwrap();
+        assert!(!p.is_nullable);
+        assert_eq!(p.default_expression.as_deref(), Some("7"));
+        assert_eq!(table.foreign_keys.len(), 1);
+        assert_eq!(table.foreign_keys[0].on_delete, ForeignKeyAction::Cascade);
+        assert!(table.indexes.iter().any(|i| i.is_unique));
+    }
+
+    #[test]
+    fn a_constraint_name_stays_with_its_own_constraint() {
+        let constraints =
+            read_table_constraints("CREATE TABLE t (a INT CONSTRAINT nn NOT NULL CHECK (a > 0))");
+        assert_eq!(constraints.len(), 1);
+        assert_ne!(constraints[0].name, "nn");
+        let constraints =
+            read_table_constraints("CREATE TABLE t (a INT CONSTRAINT ck CHECK (a > 0))");
+        assert_eq!(constraints[0].name, "ck");
+    }
 
     /// What SQLite keeps only in the statement: collations, generated columns, the table
     /// options and the foreign keys' deferral and MATCH.

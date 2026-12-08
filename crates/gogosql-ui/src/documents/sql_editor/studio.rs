@@ -296,8 +296,8 @@ pub fn unknown_diagnostics(found: &[gogosql_data::completion::UnknownName]) -> V
 }
 
 /// The tables a statement reads and their aliases, as (schema, name, alias).
-fn sources(text: &str, caret: usize) -> Vec<(Option<String>, String, String)> {
-    gogosql_sql::completion::read_sources(text, caret)
+fn sources(session: &Session, text: &str, caret: usize) -> Vec<(Option<String>, String, String)> {
+    gogosql_sql::completion::read_sources(text, caret, Some(session.dialect().splitter_options()))
         .into_iter()
         .map(|s| (s.schema_name, s.name, s.alias))
         .collect()
@@ -429,7 +429,7 @@ fn expand_star(
         previous = token.text;
     }
     let Some(at) = star else { return Ok(None) };
-    let tables = sources(text, caret);
+    let tables = sources(session, text, caret);
     let qualify = tables.len() > 1;
     let mut columns = Vec::new();
     for (schema, name, alias) in &tables {
@@ -458,7 +458,7 @@ fn expand_star(
 /// JOIN clauses the foreign keys of the statement's tables suggest.
 fn suggest_joins(session: &Session, text: &str, caret: usize) -> GgsResult<Vec<String>> {
     let dialect = session.dialect();
-    let tables = sources(text, caret);
+    let tables = sources(session, text, caret);
     // Every name a suggested alias could clash with: the statement's tables and aliases, then
     // each alias already suggested (two foreign keys may shorten to the same letters).
     let mut taken: Vec<String> = tables

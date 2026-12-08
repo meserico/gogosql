@@ -187,6 +187,14 @@ impl JobEditor {
     pub fn statements(&self) -> Result<Vec<String>, &'static str> {
         let dialect = self.session.dialect();
         let spec = self.spec();
+        if gogosql_data::jobs::name_taken(
+            self.flavour,
+            &self.session.listed_jobs(),
+            self.original.as_ref(),
+            &spec.name,
+        ) {
+            return Err("Jobs_NameTaken");
+        }
         match &self.original {
             None if self.mode == ScheduleMode::None && !self.flavour.supports_unscheduled() => {
                 Err("Jobs_ScheduleRequired")

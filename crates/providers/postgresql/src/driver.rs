@@ -33,12 +33,16 @@ struct RelationColumn {
     is_generated: bool,
 }
 
+/// Relations whose columns are remembered per connection before the cache starts again.
+const RELATION_CACHE_LIMIT: usize = 1024;
+
 /// One open PostgreSQL connection.
 pub struct PgConnection {
     client: Client,
     notices: Arc<Mutex<Vec<String>>>,
     tls: MakeTlsConnector,
     /// Result identity per relation oid; `None` caches "not a relation we can describe".
+    /// Bounded at [`RELATION_CACHE_LIMIT`] entries.
     relations: HashMap<u32, Option<Arc<Relation>>>,
     /// The connection was opened read-only; statements that would lift that are refused.
     read_only: bool,
@@ -409,6 +413,9 @@ impl PgConnection {
             Some(cached) => cached.clone(),
             None => {
                 let loaded = self.load_relation(oid).map(Arc::new);
+                if self.relations.len() >= RELATION_CACHE_LIMIT {
+                    self.relations.clear();
+                }
                 self.relations.insert(oid, loaded.clone());
                 loaded
             }
@@ -688,6 +695,9 @@ fn remap_position(error: GgsError, replacements: &[params::Replacement]) -> GgsE
 /// *byte* offset the editor works with.
 pub fn map_error(error: &postgres::Error, sql: Option<&str>) -> GgsError {
     match error.as_db_error() {
+        Some(db) if db.hint() == Some(gogosql_data::jobs::PG_CRON_NAME_TAKEN_HINT) => {
+            crate::errors::pg_cron_name_taken(db.detail().unwrap_or_default(), db.message())
+        }
         Some(db) => {
             let position = match db.position() {
                 Some(ErrorPosition::Original(p)) if *p > 0 => {

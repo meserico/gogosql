@@ -1758,3 +1758,14 @@ fn a_streamed_batch_hands_over_only_its_first_row_set() {
     let rows: Vec<_> = batches.into_iter().flat_map(|(_, r)| r).collect();
     assert_eq!(rows, vec![vec![Value::Int(1)]]);
 }
+
+#[test]
+fn every_connection_has_its_own_database_and_drops_its_cursor_on_another_command() {
+    assert!(DuckDbProvider.database_is_per_connection(&descriptor(&[], false)));
+    assert!(
+        DuckDbProvider
+            .database_is_per_connection(&descriptor(&[("DataSource", "/tmp/a.duckdb")], false))
+    );
+    let conn = DuckDbConnection::open_in_memory().unwrap();
+    assert!(!conn.keeps_cursor_across_commands());
+}

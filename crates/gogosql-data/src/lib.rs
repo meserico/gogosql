@@ -37,4 +37,4 @@ pub use plan::{PlanStatement, PlanStep, StatementPlanReader, build_plan_tree};
 pub use provider::*;
 pub use registry::ProviderRegistry;
 pub use scripting::ScripterTemplate;
-pub use session::{CursorBatch, Session, SessionStateListener};
+pub use session::{CursorBatch, Session, SessionStateListener, SideConnection};

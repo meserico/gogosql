@@ -473,16 +473,26 @@ fn comment_changed(before: &ColumnDefinition, after: &ColumnDefinition) -> bool 
 fn comments_in_column_clause<G: DdlGenerator + ?Sized>(
     g: &G,
     dialect: &dyn Dialect,
-    table: &TableDefinition,
+    probe: &mut TableDefinition,
     column: &ColumnDefinition,
 ) -> bool {
-    let mut probe = table.clone();
     let mut commented = column.clone();
     commented.comment = Some("probe".into());
     probe.columns = vec![commented];
     let (mut statements, mut limitations) = (Vec::new(), Vec::new());
-    g.append_comments(dialect, &mut statements, &mut limitations, &probe);
+    g.append_comments(dialect, &mut statements, &mut limitations, probe);
     statements.is_empty() && limitations.is_empty()
+}
+
+/// The table as the comment hooks see it: only its name and schema, with no columns yet. Built
+/// once per [`DdlGenerator::generate_alter`] and given one column at a time, so a comment change
+/// never copies the whole design (indexes, keys, dependents' SQL).
+fn comment_probe(table: &TableDefinition) -> TableDefinition {
+    TableDefinition {
+        name: table.name.clone(),
+        schema_name: table.schema_name.clone(),
+        ..Default::default()
+    }
 }
 
 pub const DEFAULT_COLUMN_TYPES: &[&str] = &[
@@ -569,7 +579,6 @@ pub fn foreign_keys_differ(original: &TableDefinition, modified: &TableDefinitio
         })
 }
 
-/// Whether two indexes would produce the same statement.
 /// Whether two CHECK / UNIQUE constraints are the same (names and columns case-insensitively,
 /// conditions ignoring surrounding blanks).
 pub fn constraints_match(
@@ -691,6 +700,7 @@ pub fn describes_constraint(
     }
 }
 
+/// Whether two indexes would produce the same statement.
 pub fn indexes_match(left: &IndexDefinition, right: &IndexDefinition) -> bool {
     left.name.eq_ignore_ascii_case(&right.name)
         && left.is_unique == right.is_unique
@@ -784,7 +794,6 @@ pub fn describes_foreign_key(
     true
 }
 
-/// Whether the engine can write the key's MATCH and deferral; reports each one it cannot.
 /// Why `kind` cannot be written by an engine accepting `matches`, as a localization key; `None`
 /// when it can. Shared by the generator and the designer, so both apply the same rule.
 pub fn foreign_key_match_unsupported(
@@ -800,6 +809,7 @@ pub fn foreign_key_match_unsupported(
     }
 }
 
+/// Whether the engine can write the key's MATCH and deferral; reports each one it cannot.
 pub fn foreign_key_options_supported<G: DdlGenerator + ?Sized>(
     g: &G,
     foreign_key: &ForeignKeyDefinition,
@@ -865,7 +875,6 @@ fn is_blank(value: Option<&str>) -> bool {
     value.is_none_or(|v| v.trim().is_empty())
 }
 
-/// The default ("base") body of every hook, callable from an override.
 /// The code a SQLite table rebuild fails with when the rebuilt table breaks a foreign key.
 pub const SQLITE_FOREIGN_KEY_VIOLATION: &str = "GGS-SQLITE-0001";
 
@@ -910,6 +919,7 @@ pub fn sqlite_foreign_key_violations(message: &str) -> Option<(usize, &str)> {
     Some((count.trim().parse().ok()?, rows.trim()))
 }
 
+/// The default ("base") body of every hook, callable from an override.
 pub mod ansi {
     use super::*;
     use std::collections::{HashMap, HashSet};
@@ -923,6 +933,7 @@ pub mod ansi {
             return DdlScript {
                 statements: vec![],
                 limitations: vec![DdlLimitation::new("Ddl_TableNeedsAColumn", &[])],
+                atomic: false,
             };
         }
 
@@ -980,6 +991,7 @@ pub mod ansi {
         DdlScript {
             statements,
             limitations,
+            atomic: false,
         }
     }
 
@@ -1043,14 +1055,14 @@ pub mod ansi {
             g.append_drop_column(dialect, &mut statements, &mut limitations, modified, column);
         }
 
+        let mut probe = comment_probe(modified);
         for (column, before) in modified.columns.iter().zip(&sources) {
             let Some(before) = *before else {
                 g.append_add_column(dialect, &mut statements, &mut limitations, modified, column);
                 // A new column's comment goes through the same statements as on creation.
                 if !is_blank(column.comment.as_deref()) {
-                    let mut only = modified.clone();
-                    only.columns = vec![column.clone()];
-                    g.append_comments(dialect, &mut statements, &mut limitations, &only);
+                    probe.columns = vec![column.clone()];
+                    g.append_comments(dialect, &mut statements, &mut limitations, &probe);
                 }
                 continue;
             };
@@ -1099,7 +1111,7 @@ pub mod ansi {
             // change already carries the new comment). Never dropped silently.
             if comment_changed(before, column) {
                 let restated = statements.len() > restated_from;
-                let inline = comments_in_column_clause(g, dialect, modified, column);
+                let inline = comments_in_column_clause(g, dialect, &mut probe, column);
                 if inline {
                     if !restated {
                         g.append_alter_column(
@@ -1121,9 +1133,8 @@ pub mod ansi {
                         column,
                     );
                 } else {
-                    let mut only = modified.clone();
-                    only.columns = vec![column.clone()];
-                    g.append_comments(dialect, &mut statements, &mut limitations, &only);
+                    probe.columns = vec![column.clone()];
+                    g.append_comments(dialect, &mut statements, &mut limitations, &probe);
                 }
             }
 
@@ -1176,6 +1187,7 @@ pub mod ansi {
         DdlScript {
             statements,
             limitations,
+            atomic: false,
         }
     }
 
@@ -1695,7 +1707,12 @@ pub mod ansi {
     /// triggers again, all in one transaction. The views that read the table are dropped first
     /// and created again last. With `sqlite_foreign_keys`, foreign keys are switched off around
     /// it (they must be, outside the transaction) when they were on, then put back, and checked
-    /// before commit.
+    /// before commit; the copy is `INSERT OR ROLLBACK`, so a row the new table refuses rolls the
+    /// whole transaction back at once, and the connection puts the foreign-key switch back once
+    /// no transaction is open.
+    ///
+    /// A new NOT NULL column with no default cannot be filled for the rows already there: that
+    /// is reported and nothing is written, so the rebuild never stops half-way on it.
     pub fn rebuild_table<G: DdlGenerator + ?Sized>(
         g: &G,
         dialect: &dyn Dialect,
@@ -1703,6 +1720,24 @@ pub mod ansi {
         modified: &TableDefinition,
         sqlite_foreign_keys: bool,
     ) -> DdlScript {
+        let unfillable: Vec<DdlLimitation> = modified
+            .columns
+            .iter()
+            .zip(super::column_sources(original, modified))
+            .filter(|(column, before)| {
+                before.is_none()
+                    && needs_default_to_add(column)
+                    && !(sqlite_foreign_keys && is_sqlite_rowid_alias(modified, column))
+            })
+            .map(|(column, _)| DdlLimitation::new("Ddl_NotNullColumnNeedsDefault", &[&column.name]))
+            .collect();
+        if !unfillable.is_empty() {
+            return DdlScript {
+                statements: Vec::new(),
+                limitations: unfillable,
+                atomic: false,
+            };
+        }
         let temporary = TableDefinition {
             name: format!("{}__ggs_rebuild", modified.name),
             indexes: Vec::new(),
@@ -1747,8 +1782,15 @@ pub mod ansi {
         }
         statements.extend(created.statements);
         if !targets.is_empty() {
+            // SQLite: a refused row (NOT NULL, CHECK, UNIQUE, a STRICT type) rolls the
+            // transaction back instead of leaving it open with foreign keys switched off.
+            let verb = if sqlite_foreign_keys {
+                "INSERT OR ROLLBACK INTO"
+            } else {
+                "INSERT INTO"
+            };
             statements.push(format!(
-                "INSERT INTO {} ({})\nSELECT {}\nFROM {};",
+                "{verb} {} ({})\nSELECT {}\nFROM {};",
                 g.qualified_name(dialect, &temporary),
                 targets.join(", "),
                 sources.join(", "),
@@ -1791,6 +1833,7 @@ pub mod ansi {
         DdlScript {
             statements,
             limitations,
+            atomic: true,
         }
     }
 
@@ -1880,6 +1923,24 @@ pub mod ansi {
         )
     }
 
+    /// Whether a column added to a table that already has rows needs a default: NOT NULL, with
+    /// no default, and not filled by the engine (computed, identity). Adding one fails on the
+    /// first row, so the designer is told rather than the engine; the one rule of the ALTER path
+    /// and the rebuild.
+    pub fn needs_default_to_add(column: &ColumnDefinition) -> bool {
+        !column.is_nullable
+            && is_blank(column.default_expression.as_deref())
+            && column.computed_expression.is_none()
+            && column.identity.is_none()
+    }
+
+    /// SQLite's `INTEGER PRIMARY KEY` (the only key column): the row id, filled by the engine.
+    fn is_sqlite_rowid_alias(table: &TableDefinition, column: &ColumnDefinition) -> bool {
+        column.is_primary_key
+            && column.type_name.trim().eq_ignore_ascii_case("INTEGER")
+            && table.columns.iter().filter(|c| c.is_primary_key).count() == 1
+    }
+
     pub fn append_add_column<G: DdlGenerator + ?Sized>(
         g: &G,
         dialect: &dyn Dialect,
@@ -1888,9 +1949,7 @@ pub mod ansi {
         table: &TableDefinition,
         column: &ColumnDefinition,
     ) {
-        // Adding a NOT NULL column to a table that already has rows fails unless a default says
-        // what those rows should hold, so the designer is told rather than the engine.
-        if !column.is_nullable && is_blank(column.default_expression.as_deref()) {
+        if needs_default_to_add(column) {
             limitations.push(DdlLimitation::new(
                 "Ddl_NotNullColumnNeedsDefault",
                 &[&column.name],
@@ -2100,6 +2159,44 @@ mod tests {
             columns,
             ..TableDefinition::default()
         }
+    }
+
+    #[test]
+    fn a_rebuild_refuses_a_new_not_null_column_without_default_before_any_statement() {
+        let original = table(vec![key("id", 1), column("a", "TEXT")]);
+        let mut modified = original.clone();
+        modified.columns.push(ColumnDefinition {
+            is_nullable: false,
+            ..ColumnDefinition::new("b", "TEXT")
+        });
+        let script = ansi::rebuild_table(&generator(), &dialect(), &original, &modified, true);
+        assert!(script.statements.is_empty(), "{:?}", script.statements);
+        assert_eq!(
+            script
+                .limitations
+                .iter()
+                .map(|l| l.message_key.as_str())
+                .collect::<Vec<_>>(),
+            ["Ddl_NotNullColumnNeedsDefault"]
+        );
+        // With a default it is written, and the copy rolls back on a refused row.
+        modified.columns[2].default_expression = Some("'x'".into());
+        let script = ansi::rebuild_table(&generator(), &dialect(), &original, &modified, true);
+        assert!(
+            script
+                .statements
+                .iter()
+                .any(|s| s.starts_with("INSERT OR ROLLBACK INTO")),
+            "{:?}",
+            script.statements
+        );
+        let script = ansi::rebuild_table(&generator(), &dialect(), &original, &modified, false);
+        assert!(
+            script
+                .statements
+                .iter()
+                .any(|s| s.starts_with("INSERT INTO"))
+        );
     }
 
     fn index(name: &str, unique: bool, columns: &[(&str, bool)]) -> IndexDefinition {

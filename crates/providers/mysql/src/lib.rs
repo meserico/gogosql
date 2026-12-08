@@ -300,7 +300,26 @@ impl DatabaseProvider for MySqlProvider {
         let no_backslash = mode
             .first()
             .is_some_and(|m| m.to_ascii_uppercase().contains("NO_BACKSLASH_ESCAPES"));
-        MySqlDialect::for_server(is_mariadb(server), !no_backslash)
+        // The session's time zone, for zoned values outside the TIMESTAMP range.
+        let zone = connection
+            .query("SELECT @@session.time_zone, @@system_time_zone", &[])
+            .ok()
+            .and_then(|(_, rows)| {
+                let row = rows.into_iter().next()?;
+                let text = |i: usize| row.get(i).and_then(|v| v.to_invariant_string());
+                Some(dialect::SessionZone::parse(
+                    &text(0)?,
+                    &text(1).unwrap_or_default(),
+                ))
+            })
+            .unwrap_or_default();
+        MySqlDialect::for_session(is_mariadb(server), !no_backslash, zone)
+    }
+
+    /// `SET sql_mode` and `SET time_zone` (in any of their spellings: `SESSION`, `@@`, several
+    /// assignments in one SET) change what the dialect was read from.
+    fn statement_changes_dialect(&self, sql: &str) -> bool {
+        changes_dialect(sql)
     }
 
     fn catalog(&self) -> Arc<dyn CatalogReader> {
@@ -344,3 +363,21 @@ impl DatabaseProvider for MySqlProvider {
 
 #[cfg(test)]
 mod tests;
+
+/// Whether a statement is a `SET` that assigns `sql_mode` or `time_zone`.
+pub fn changes_dialect(sql: &str) -> bool {
+    let text = sql.trim_start();
+    let Some(head) = text.get(..3) else {
+        return false;
+    };
+    if !head.eq_ignore_ascii_case("SET")
+        || text[3..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("time_zone") || lower.contains("sql_mode")
+}

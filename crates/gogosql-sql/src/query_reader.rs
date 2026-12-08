@@ -83,6 +83,9 @@ fn read_name(tokens: &[Tok]) -> Option<(Vec<String>, usize)> {
         let t = tokens.get(index)?;
         match t.kind {
             TokenKind::Word => {
+                if !is_name_word(&t.text) {
+                    return None;
+                }
                 for piece in t.text.split('.') {
                     parts.push(piece.to_string());
                 }
@@ -105,6 +108,42 @@ fn read_name(tokens: &[Tok]) -> Option<(Vec<String>, usize)> {
         // A word glued to a following quoted name: `a."b"` tokenizes as `a.` + `"b"`.
         return Some((parts, index));
     }
+}
+
+/// Words that are values, not names: a constant or a value keyword is never read as a column.
+const VALUE_WORDS: &[&str] = &[
+    "NULL",
+    "TRUE",
+    "FALSE",
+    "UNKNOWN",
+    "DEFAULT",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "SESSION_USER",
+    "SYSTEM_USER",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "SYSDATE",
+    "SYSTIMESTAMP",
+    "NOT",
+    "CASE",
+    "EXISTS",
+    "DISTINCT",
+];
+
+/// Whether a word token can be (the start of) a name: not a number (`1`, `1.5`), not a
+/// parameter or variable (`:p`, `@v`, `$1`), not a value keyword.
+fn is_name_word(word: &str) -> bool {
+    let Some(first) = word.chars().next() else {
+        return false;
+    };
+    if first.is_ascii_digit() || matches!(first, ':' | '@' | '$' | '.') {
+        return false;
+    }
+    let head = word.split('.').next().unwrap_or(word);
+    !VALUE_WORDS.iter().any(|v| v.eq_ignore_ascii_case(head)) || word.contains('.')
 }
 
 const CLAUSES: &[&str] = &[
@@ -392,7 +431,7 @@ impl Reader {
             .as_ref()
             .map(|f| f.alias.clone())
             .unwrap_or_default();
-        self.read_projections(&select_list, &default_alias, &mut query);
+        let positions = self.read_projections(&select_list, &default_alias, &mut query);
         if !group_by.is_empty() {
             // GROUP BY is regenerated from the non-aggregated projections; anything else in it
             // cannot be expressed.
@@ -413,18 +452,20 @@ impl Reader {
             self.read_having(&having, &default_alias, &mut query);
         }
         if !order_by.is_empty() {
-            self.read_order(&order_by, &default_alias, &mut query);
+            self.read_order(&order_by, &default_alias, &positions, &mut query);
         }
         query
     }
 
     fn read_source(&mut self, tokens: &[Tok]) -> Option<(QuerySource, usize)> {
         let (parts, mut used) = read_name(tokens)?;
-        if parts.iter().any(|p| p == "*") || parts.is_empty() || parts.len() > 3 {
+        if parts.iter().any(|p| p == "*" || p.is_empty()) || parts.is_empty() || parts.len() > 3 {
             return None;
         }
         let name = parts.last()?.clone();
         let schema_name = (parts.len() >= 2).then(|| parts[parts.len() - 2].clone());
+        // The database of a three-part name is kept, so the query still reads that table.
+        let catalog_name = (parts.len() == 3).then(|| parts[0].clone());
         let mut alias = name.clone();
         if tokens.get(used).is_some_and(|t| t.is("AS")) {
             used += 1;
@@ -440,6 +481,7 @@ impl Reader {
             QuerySource {
                 name,
                 schema_name,
+                catalog_name,
                 alias,
             },
             used,
@@ -591,12 +633,29 @@ impl Reader {
         }
     }
 
-    fn read_projections(&mut self, tokens: &[Tok], default_alias: &str, query: &mut SelectQuery) {
-        for item in split_top(tokens, |t| t.punct(",")) {
+    /// Reads the select list; returns, for every item by position, the projection it became
+    /// (`None` when it was not read as one), so `ORDER BY n` maps by the statement's own
+    /// positions.
+    fn read_projections(
+        &mut self,
+        tokens: &[Tok],
+        default_alias: &str,
+        query: &mut SelectQuery,
+    ) -> Vec<Option<usize>> {
+        let items = split_top(tokens, |t| t.punct(","));
+        let mut positions = Vec::with_capacity(items.len());
+        let lone = items.len() == 1;
+        for item in items {
+            positions.push(None);
             if item.is_empty() {
                 continue;
             }
             if item.len() == 1 && item[0].punct("*") {
+                // A lone `*` is the builder's "every column"; beside other items it cannot be
+                // held, so it is reported rather than dropped.
+                if !lone {
+                    self.skip(&item);
+                }
                 continue;
             }
             // `alias.*`: every column of one source, which the builder cannot pick on its own.
@@ -611,6 +670,7 @@ impl Reader {
             let (expr, output_alias) = split_output_alias(&item);
             match self.aggregate_or_column(expr, default_alias) {
                 Some((aggregate, alias, column)) if !column.is_empty() => {
+                    *positions.last_mut().expect("pushed above") = Some(query.projections.len());
                     query.projections.push(QueryProjection {
                         alias,
                         column,
@@ -621,6 +681,7 @@ impl Reader {
                 _ => self.skip(&item),
             }
         }
+        positions
     }
 
     /// `AGG(alias.col)`, `COUNT(DISTINCT x)`, `COUNT(*)` (empty column) or a column.
@@ -910,7 +971,13 @@ impl Reader {
         }
     }
 
-    fn read_order(&mut self, tokens: &[Tok], default_alias: &str, query: &mut SelectQuery) {
+    fn read_order(
+        &mut self,
+        tokens: &[Tok],
+        default_alias: &str,
+        positions: &[Option<usize>],
+        query: &mut SelectQuery,
+    ) {
         for item in split_top(tokens, |t| t.punct(",")) {
             let (descending, body) = match item.last() {
                 Some(t) if t.is("DESC") => (true, &item[..item.len() - 1]),
@@ -918,19 +985,30 @@ impl Reader {
                 _ => (false, &item[..]),
             };
             // A sort by an output alias or by position maps back to its projection.
-            let by_projection = if body.len() == 1 {
+            // A position counts the statement's own select-list items: only one read as a plain
+            // column maps; any other is reported.
+            let by_projection = if let [one] = body
+                && let Ok(n) = one.text.parse::<usize>()
+            {
+                let projection = positions
+                    .get(n.wrapping_sub(1))
+                    .copied()
+                    .flatten()
+                    .and_then(|k| query.projections.get(k))
+                    .filter(|p| p.aggregate == AggregateFunction::None);
+                match projection {
+                    Some(p) => Some((p.alias.clone(), p.column.clone())),
+                    None => {
+                        self.skip(&item);
+                        continue;
+                    }
+                }
+            } else if body.len() == 1 {
                 let name = unquote(&body[0].text).into_owned();
-                body[0]
-                    .text
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|n| query.projections.get(n.wrapping_sub(1)))
-                    .or_else(|| {
-                        query
-                            .projections
-                            .iter()
-                            .find(|p| p.output_alias.as_deref() == Some(name.as_str()))
-                    })
+                query
+                    .projections
+                    .iter()
+                    .find(|p| p.output_alias.as_deref() == Some(name.as_str()))
                     .filter(|p| p.aggregate == AggregateFunction::None)
                     .map(|p| (p.alias.clone(), p.column.clone()))
             } else {
@@ -1209,5 +1287,64 @@ mod tests {
         .unwrap();
         assert_eq!(read.query.joins[0].kind, JoinKind::Exists);
         assert!(read.unsupported.is_empty());
+    }
+
+    #[test]
+    fn constants_and_value_keywords_are_never_columns() {
+        let r = read("SELECT a.x FROM t a WHERE 1 = 1 AND a.y = 2", &ansi()).unwrap();
+        assert_eq!(r.query.filters.len(), 1);
+        assert_eq!(r.query.filters[0].column, "y");
+        assert_eq!(r.unsupported, vec!["1 = 1".to_string()]);
+        for sql in [
+            "SELECT a.x, 0 AS flag FROM t a",
+            "SELECT a.x, 1.5 FROM t a",
+            "SELECT a.x, NULL FROM t a",
+            "SELECT a.x, CURRENT_DATE FROM t a",
+        ] {
+            let r = read(sql, &ansi()).unwrap();
+            assert_eq!(r.query.projections.len(), 1, "{sql}");
+            assert_eq!(r.unsupported.len(), 1, "{sql}");
+            assert!(!write(&ansi(), &r.query).contains("\"1\""), "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_star_beside_other_items_is_reported() {
+        let r = read("SELECT *, a.x FROM t a", &ansi()).unwrap();
+        assert_eq!(r.unsupported, vec!["*".to_string()]);
+        let r = read("SELECT * FROM t a", &ansi()).unwrap();
+        assert!(r.unsupported.is_empty());
+    }
+
+    #[test]
+    fn order_by_position_counts_the_statements_own_items() {
+        let r = read("SELECT upper(a.x), a.y FROM t a ORDER BY 1", &ansi()).unwrap();
+        assert!(r.query.sorts.is_empty());
+        assert_eq!(r.unsupported.len(), 2);
+        let r = read("SELECT upper(a.x), a.y FROM t a ORDER BY 2 DESC", &ansi()).unwrap();
+        assert_eq!(r.query.sorts.len(), 1);
+        assert_eq!(r.query.sorts[0].column, "y");
+        assert!(r.query.sorts[0].descending);
+    }
+
+    #[test]
+    fn a_three_part_source_keeps_its_database() {
+        let r = read("SELECT a.x FROM db.dbo.t a", &ansi()).unwrap();
+        let from = r.query.from.as_ref().unwrap();
+        assert_eq!(from.catalog_name.as_deref(), Some("db"));
+        assert_eq!(from.schema_name.as_deref(), Some("dbo"));
+        assert!(r.unsupported.is_empty());
+        assert!(write(&ansi(), &r.query).contains("\"db\".\"dbo\".\"t\""));
+        // `db..t` (the default schema of another database) is not guessed at.
+        let r = read("SELECT a.x FROM db..t a", &ansi()).unwrap();
+        assert!(r.query.from.is_none());
+    }
+
+    #[test]
+    fn an_empty_string_in_an_in_list_survives_a_round_trip() {
+        let r = read("SELECT a.x FROM t a WHERE a.y IN ('', 'x')", &ansi()).unwrap();
+        assert!(r.unsupported.is_empty());
+        let written = write(&ansi(), &r.query);
+        assert!(written.contains("IN ('', 'x')"), "{written}");
     }
 }

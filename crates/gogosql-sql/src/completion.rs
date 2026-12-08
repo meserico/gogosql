@@ -7,6 +7,7 @@
 use crate::lex::prev_char;
 use crate::lex::unquote_identifier as unquote;
 use crate::tokenizer::{Token, TokenKind, tokenize};
+use gogosql_abstractions::SplitterOptions;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompletionItemKind {
@@ -120,10 +121,16 @@ pub fn describe(text: &str, caret: usize) -> CompletionContext {
     }
 }
 
-/// The tables the statement around `caret` reads, with their aliases.
-pub fn read_sources(text: &str, caret: usize) -> Vec<CompletionSource> {
-    let statement = statement_around(text, clamp_caret(text, caret));
-    let words: Vec<Token<'_>> = tokenize(statement, None)
+/// The tables the statement around `caret` reads, with their aliases. `options` are the
+/// session dialect's lexical rules (MySQL `#` comments, backslash escapes): a `;` inside a
+/// comment or string under those rules does not end the statement.
+pub fn read_sources(
+    text: &str,
+    caret: usize,
+    options: Option<&SplitterOptions>,
+) -> Vec<CompletionSource> {
+    let statement = statement_around(text, clamp_caret(text, caret), options);
+    let words: Vec<Token<'_>> = tokenize(statement, options)
         .into_iter()
         .filter(|t| match t.kind {
             TokenKind::Word | TokenKind::QuotedIdentifier => true,
@@ -232,8 +239,8 @@ fn is_name_char(c: char) -> bool {
 
 /// The statement the caret is in. Only a semicolon outside strings, quoted names and comments
 /// ends one.
-fn statement_around(text: &str, caret: usize) -> &str {
-    let semicolons = semicolons(text);
+fn statement_around<'a>(text: &'a str, caret: usize, options: Option<&SplitterOptions>) -> &'a str {
+    let semicolons = semicolons(text, options);
     // The first semicolon at or after the caret ends the statement; the one before starts it.
     let after = semicolons.partition_point(|&at| at < caret);
     let start = after.checked_sub(1).map_or(0, |k| semicolons[k] + 1);
@@ -247,7 +254,7 @@ fn statement_around(text: &str, caret: usize) -> &str {
 /// The last buffer's hash and length, and its semicolons.
 type SemicolonCache = Option<(u64, usize, std::rc::Rc<[usize]>)>;
 
-fn semicolons(text: &str) -> std::rc::Rc<[usize]> {
+fn semicolons(text: &str, options: Option<&SplitterOptions>) -> std::rc::Rc<[usize]> {
     use std::hash::{Hash, Hasher};
     thread_local! {
         static LAST: std::cell::RefCell<SemicolonCache> =
@@ -255,6 +262,8 @@ fn semicolons(text: &str) -> std::rc::Rc<[usize]> {
     }
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut hasher);
+    // The lexical rules decide which semicolons count, so they are part of the key.
+    options.hash(&mut hasher);
     let key = hasher.finish();
     LAST.with(|last| {
         if let Some((k, len, found)) = &*last.borrow()
@@ -263,7 +272,7 @@ fn semicolons(text: &str) -> std::rc::Rc<[usize]> {
         {
             return found.clone();
         }
-        let found: std::rc::Rc<[usize]> = tokenize(text, None)
+        let found: std::rc::Rc<[usize]> = tokenize(text, options)
             .into_iter()
             .filter(|t| t.kind == TokenKind::Punctuation && t.text == ";")
             .map(|t| t.start)
@@ -280,7 +289,7 @@ mod tests {
     #[test]
     fn a_semicolon_in_a_string_does_not_end_the_statement() {
         let text = "SELECT ';' AS x FROM peo";
-        assert_eq!(statement_around(text, text.len()), text);
+        assert_eq!(statement_around(text, text.len(), None), text);
     }
 
     #[test]
@@ -317,7 +326,7 @@ mod tests {
 
     #[test]
     fn the_scope_reader_ignores_words_that_only_look_like_sources() {
-        let sources = read_sources("SELECT * FROM people WHERE city = 'x'", 37);
+        let sources = read_sources("SELECT * FROM people WHERE city = 'x'", 37, None);
         assert_eq!(
             sources,
             [CompletionSource {
@@ -330,7 +339,7 @@ mod tests {
 
     #[test]
     fn a_schema_qualified_source_keeps_both_parts() {
-        let sources = read_sources("SELECT * FROM main.people p", 27);
+        let sources = read_sources("SELECT * FROM main.people p", 27, None);
         assert_eq!(
             sources,
             [CompletionSource {
@@ -339,7 +348,7 @@ mod tests {
                 alias: "p".into()
             }]
         );
-        let sources = read_sources("SELECT * FROM \"public\".\"orders\" AS o", 10);
+        let sources = read_sources("SELECT * FROM \"public\".\"orders\" AS o", 10, None);
         assert_eq!(
             sources,
             [CompletionSource {
@@ -352,7 +361,7 @@ mod tests {
 
     #[test]
     fn several_sources_in_one_from_clause_are_all_read() {
-        let sources = read_sources("SELECT * FROM people a, pets b WHERE 1 = 1", 42);
+        let sources = read_sources("SELECT * FROM people a, pets b WHERE 1 = 1", 42, None);
         let names: Vec<_> = sources.iter().map(|s| s.name.as_str()).collect();
         let aliases: Vec<_> = sources.iter().map(|s| s.alias.as_str()).collect();
         assert_eq!(names, ["people", "pets"]);
@@ -364,20 +373,35 @@ mod tests {
         let sources = read_sources(
             "SELECT a. FROM people a JOIN pets b ON a.id = b.owner_id",
             9,
+            None,
         );
         let aliases: Vec<_> = sources.iter().map(|s| s.alias.as_str()).collect();
         assert_eq!(aliases, ["a", "b"]);
-        let sources = read_sources("SELECT * FROM people a LEFT JOIN pets b ON 1 = 1", 0);
+        let sources = read_sources("SELECT * FROM people a LEFT JOIN pets b ON 1 = 1", 0, None);
         assert_eq!(sources.len(), 2);
     }
 
     #[test]
     fn only_the_statement_around_the_caret_decides_the_scope() {
         let text = "SELECT * FROM pets; SELECT  FROM people";
-        let sources = read_sources(text, 27);
+        let sources = read_sources(text, 27, None);
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].name, "people");
-        let sources = read_sources(text, 5);
+        let sources = read_sources(text, 5, None);
         assert_eq!(sources[0].name, "pets");
+    }
+
+    #[test]
+    fn mysql_comments_and_escapes_do_not_end_the_statement() {
+        let mysql = SplitterOptions {
+            supports_hash_line_comments: true,
+            supports_backslash_escapes: true,
+            supports_backtick_identifiers: true,
+            ..SplitterOptions::default()
+        };
+        let text = "SELECT * FROM pets # note; here\nJOIN people p ON p.x = 'it\\'s;' WHERE ";
+        let sources = read_sources(text, text.len(), Some(&mysql));
+        let names: Vec<_> = sources.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["pets", "people"]);
     }
 }

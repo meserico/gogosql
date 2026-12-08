@@ -40,7 +40,10 @@ confirm; transfers and comparisons run in the background with a live log.
   several objects never use a name Windows reserves for a device (`CON`, `NUL`, `COM1`…): such a
   name gets a `_` after it; the `{table}` of a template follows the same rule. A SQL INSERT
   script of a table inserts into its schema-qualified name, also when several tables go into one
-  script; a dot inside a table's own name stays part of it. A script with Structure and data on SQL
+  script; a dot inside a table's own name stays part of it. On Oracle a text longer than the
+  4000 bytes a literal may hold is written as a concatenation of `TO_CLOB` pieces, and an
+  INSERT holding a binary value over 2000 bytes becomes a PL/SQL block (ended by a `/` line)
+  that builds the value with `DBMS_LOB.APPEND` and then inserts it. The same holds for Copy as SQL INSERT, the shopping cart's INSERT script, the generated test data and data copies into Oracle. A script with Structure and data on SQL
   Server switches `IDENTITY_INSERT` on and off around the rows of a table with an identity
   column. Its INSERTs leave out the columns the engine computes (computed and generated
   columns, SQL Server `rowversion`); an identity generated `ALWAYS` keeps its values with
@@ -167,10 +170,19 @@ Copies tables from one connection to another, of the same engine or a different 
     table is not there yet, on every engine: through ODBC the table is looked for first).
   - Source filter (WHERE), Commit every N rows, Disable foreign-key checks while loading, and
     Update rows whose key exists (upsert).
+  - The copy writes through a connection of its own to the target, opened from the same
+    connection settings for the whole run and closed at its end: its transactions, switched-off
+    checks and `IDENTITY_INSERT` never reach the connection the editor uses, nor a transaction
+    left open there. A database that lives only in its connection (SQLite or DuckDB in memory)
+    is written through the editor's connection instead, and refused while a transaction is open
+    on it (`GGS-SES-0009`).
   - The copy runs table by table with a live log. Cancelling stops the source query too. Rows
     are read a batch at a time while the previous batch is written, so a large table is never
     held whole; a time with an offset copied to MySQL is stored as that instant in the session's
-    time zone.
+    time zone, converted with that zone's rules at the value's own date (daylight saving time
+    included): by the server inside the `TIMESTAMP` range, and outside it (before 1970 or after
+    2038) by GoGoSql with the session's zone, read when the connection opens and again after a `SET time_zone` (or `SET sql_mode`) runs in it. Only a zone name
+    the bundled time-zone database does not hold falls back to the zone's current offset.
   - Disable foreign-key checks switches them off before the target is emptied or dropped (so
     Empty first and Drop and create work on a table other tables refer to, on SQLite, MySQL and
     PostgreSQL; SQL Server's switch belongs to the table and follows its creation), and returns
@@ -179,7 +191,8 @@ Copies tables from one connection to another, of the same engine or a different 
     a failure is reported instead of leaving them disabled.
   - On SQL Server, rows copied into a table with an identity column keep their values
     (`IDENTITY_INSERT` is switched on for the copy); on PostgreSQL they keep them in an identity
-    generated `ALWAYS` too (`OVERRIDING SYSTEM VALUE`). Computed and generated columns are not
+    generated `ALWAYS` too (`OVERRIDING SYSTEM VALUE`); on Oracle such a column is left out of
+    the copy and numbered anew, as Oracle allows no explicit value in it. Computed and generated columns are not
     copied (the target computes its own), nor is a SQL Server `rowversion` copied into SQL
     Server; into another engine it is copied as binary data.
   - Type translation reads a type as its source engine means it: an Oracle `DATE` holds a time
@@ -243,7 +256,10 @@ Copies tables from one connection to another, of the same engine or a different 
   identifier. Save script… writes the file in the background; Cancel in the Task Center stops a
   comparison between steps. The MCP `schema_compare` tool reports the unreadable objects with
   their error. A DDL file is read for
-  CREATE TABLE and CREATE INDEX only; other statements are ignored and counted.
+  CREATE TABLE and CREATE INDEX only; other statements are ignored and counted. A column clause
+  written after an inline `REFERENCES parent (id) [ON DELETE …]` (`NOT NULL`, `DEFAULT`,
+  `UNIQUE`) is still the column's, and a `CONSTRAINT name` belongs only to the constraint right
+  after it.
 
 ## Compare data
 
@@ -288,7 +304,9 @@ Collects objects from several connections and deploys them together.
     refuse it with "Not allowed on this connection"; a target whose rules confirm writes
     (Production by default) asks first ("Copy the … objects of the cart to …?"). A read-only
     target is refused (`GGS-CART-0002`), and an object whose connection is not open stops the
-    action (`GGS-CART-0001`).
+    action (`GGS-CART-0001`). Script before, the objects, their data and Script after are all
+    written through one connection of the action's own, as in Copy data, so none of it lands in
+    a transaction left open in the editor.
   - Compare compares the cart's tables with a connection's: each table is listed as
     "only in the cart", "identical" or "different", with the script that would align it.
   - Object and connection names written into the script's comments have their line breaks

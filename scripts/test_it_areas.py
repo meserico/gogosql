@@ -166,7 +166,7 @@ class TestNames(unittest.TestCase):
         self.assertEqual(it_areas.ui_tests("mysql", {"data_compare"}),
                          {"it_data_compare": ["mysql_data_compare_apply_recompare"]})
         self.assertEqual(set(it_areas.ui_tests("mssql", None)),
-                         {"it_schema_compare", "it_data_compare"})
+                         {"it_schema_compare", "it_data_compare", "it_object_editor"})
         self.assertEqual(it_areas.ui_tests("postgres", {"cursor"}), {})
 
 

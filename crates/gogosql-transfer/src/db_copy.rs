@@ -10,8 +10,8 @@ use crate::errors::TransferError;
 use gogosql_abstractions::{
     CancellationToken, ColumnDefinition, GgsError, GgsResult, MetadataNode, TableDefinition, Value,
 };
-use gogosql_data::Session;
 use gogosql_data::admin::Engine;
+use gogosql_data::{DriverConnection, Session, SideConnection};
 use gogosql_sql::Dialect;
 
 /// What happens to the target table before rows are written.
@@ -408,6 +408,46 @@ pub fn prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) ->
     }
 }
 
+/// Where a database copy writes: the target session (its dialect, engine and descriptor) and the
+/// connection the writes go through, a private one of the same descriptor
+/// ([`Session::open_side_connection`]). The copy's transactions, constraint switches and
+/// IDENTITY_INSERT therefore never touch the user's connection or a transaction pending on
+/// it; the private connection closes when the target is dropped. Open one per copy run and
+/// pass it to every [`copy_table`] and [`run_prepare_statements`] of that run.
+pub struct CopyTarget<'a> {
+    session: &'a Session,
+    conn: SideConnection<'a>,
+}
+
+impl<'a> CopyTarget<'a> {
+    /// Opens the copy's connection to `session`'s database. A read-only connection is refused,
+    /// and so is a database living in the session's connection only while the user has a
+    /// transaction open there (GGS-SES-0009).
+    pub fn open(session: &'a Session, cancel: &CancellationToken) -> GgsResult<Self> {
+        if session.descriptor().is_read_only {
+            return Err(crate::service::read_only_refusal("A database copy"));
+        }
+        Ok(Self {
+            session,
+            conn: session.open_side_connection(cancel)?,
+        })
+    }
+
+    /// The target session.
+    pub fn session(&self) -> &'a Session {
+        self.session
+    }
+
+    /// Runs `work` on the copy's connection (scripts that belong to the same copy run).
+    pub fn run<R>(
+        &self,
+        cancel: &CancellationToken,
+        work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
+    ) -> GgsResult<R> {
+        self.conn.run(cancel, work)
+    }
+}
+
 /// Runs [`prepare_statements`] on the target. The generic (ODBC) engine has no portable
 /// `DROP TABLE IF EXISTS`: there the drop of "drop and create" runs only when a
 /// `SELECT * … WHERE 1 = 0` probe finds the table, so a target without it is created rather than
@@ -415,16 +455,17 @@ pub fn prepare_statements(target: &Session, map: &TableMap, mode: TargetMode) ->
 /// `cancel` stops the wait for the target's session and, through the driver, a statement that
 /// waits (on a lock, say).
 pub fn run_prepare_statements(
-    target: &Session,
+    target: &CopyTarget<'_>,
     map: &TableMap,
     mode: TargetMode,
     cancel: &CancellationToken,
 ) -> GgsResult<()> {
-    let mut statements = prepare_statements(target, map, mode);
-    if mode == TargetMode::Recreate && Engine::of(&target.provider().id()) == Engine::Generic {
-        let dialect = target.dialect();
+    let session = target.session();
+    let mut statements = prepare_statements(session, map, mode);
+    if mode == TargetMode::Recreate && Engine::of(&session.provider().id()) == Engine::Generic {
+        let dialect = session.dialect();
         let name = dialect.qualified_name(map.target_schema.as_deref(), &map.target_name);
-        let probe = target.with_connection_cancellable(cancel, |c| {
+        let probe = target.run(cancel, |c| {
             c.execute(&format!("SELECT * FROM {name} WHERE 1 = 0"), &[])
         });
         if crate::service::table_probe(probe)?.is_none() && !statements.is_empty() {
@@ -432,7 +473,7 @@ pub fn run_prepare_statements(
         }
     }
     for sql in statements {
-        target.with_connection_cancellable(cancel, |c| c.execute(&sql, &[]))?;
+        target.run(cancel, |c| c.execute(&sql, &[]))?;
     }
     Ok(())
 }
@@ -543,7 +584,7 @@ enum CopyPhase {
 /// those are not refused by the very checks the option is for) and restores them exactly once,
 /// whatever path the copy leaves by.
 struct ConstraintGuard<'a> {
-    target: &'a Session,
+    target: &'a CopyTarget<'a>,
     /// Stops the reads and switches; the restore runs whatever the token says.
     cancel: &'a CancellationToken,
     toggle: Option<ConstraintToggle>,
@@ -553,7 +594,7 @@ struct ConstraintGuard<'a> {
 impl<'a> ConstraintGuard<'a> {
     /// Reads the session's current setting (to restore it later); switches nothing yet.
     fn new(
-        target: &'a Session,
+        target: &'a CopyTarget<'a>,
         cancel: &'a CancellationToken,
         engine: Engine,
         table: &str,
@@ -562,7 +603,7 @@ impl<'a> ConstraintGuard<'a> {
         let toggle = if enabled {
             let previous = match constraint_state_query(engine) {
                 Some(sql) => target
-                    .with_connection_cancellable(cancel, |c| c.query_strings(sql, &[]))?
+                    .run(cancel, |c| c.query_strings(sql, &[]))?
                     .into_iter()
                     .next(),
                 None => None,
@@ -590,7 +631,7 @@ impl<'a> ConstraintGuard<'a> {
         };
         if due && !self.off {
             self.target
-                .with_connection_cancellable(self.cancel, |c| c.execute(&toggle.off, &[]))?;
+                .run(self.cancel, |c| c.execute(&toggle.off, &[]))?;
             self.off = true;
         }
         Ok(())
@@ -602,7 +643,9 @@ impl<'a> ConstraintGuard<'a> {
             Some(toggle) if self.off => {
                 self.off = false;
                 self.target
-                    .with_connection(|c| c.execute(&toggle.restore, &[]))
+                    .run(&CancellationToken::none(), |c| {
+                        c.execute(&toggle.restore, &[])
+                    })
                     .map(|_| ())
             }
             _ => Ok(()),
@@ -614,21 +657,18 @@ impl<'a> ConstraintGuard<'a> {
 /// itself as well as the writes between batches. Returns the number of rows written.
 pub fn copy_table(
     source: &Session,
-    target: &Session,
+    target: &CopyTarget<'_>,
     map: &TableMap,
     options: &CopyOptions,
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(u64),
 ) -> GgsResult<u64> {
-    if target.descriptor().is_read_only {
-        return Err(crate::service::read_only_refusal("A database copy"));
-    }
     let columns: Vec<&ColumnMap> = map.columns.iter().filter(|c| c.include).collect();
     if columns.is_empty() {
         return Ok(0);
     }
-    let td = target.dialect();
-    let target_engine = Engine::of(&target.provider().id());
+    let td = target.session().dialect();
+    let target_engine = Engine::of(&target.session().provider().id());
     let target_name = td.qualified_name(map.target_schema.as_deref(), &map.target_name);
 
     // Switched off before the target is prepared and restored on every way out.
@@ -674,7 +714,7 @@ pub fn copy_table(
 #[allow(clippy::too_many_arguments)]
 fn copy_rows(
     source: &Session,
-    target: &Session,
+    target: &CopyTarget<'_>,
     map: &TableMap,
     columns: &[&ColumnMap],
     target_name: &str,
@@ -684,7 +724,36 @@ fn copy_rows(
     progress: &mut dyn FnMut(u64),
 ) -> GgsResult<u64> {
     let sd = source.dialect();
-    let td = target.dialect();
+    let td = target.session().dialect();
+
+    // "Always" identities of the target: kept with the engine's clause where it has one,
+    // otherwise left out and numbered anew (servers older than identities have none).
+    let always = crate::insertable::always_identity_probe(
+        target_engine,
+        td.as_ref(),
+        map.target_schema.as_deref(),
+        &map.target_name,
+    )
+    .map(|probe| {
+        target
+            .run(cancel, |c| c.query_strings(&probe, &[]))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default();
+    let (keep, overriding) = crate::insertable::split_always_identities(
+        target_engine,
+        columns.iter().map(|c| c.target.as_str()),
+        &always,
+    );
+    let columns: Vec<&ColumnMap> = columns
+        .iter()
+        .zip(&keep)
+        .filter(|(_, keep)| **keep)
+        .map(|(c, _)| *c)
+        .collect();
+    if columns.is_empty() {
+        return Ok(0);
+    }
 
     let source_name = sd.qualified_name(
         map.source_definition.schema_name.as_deref(),
@@ -706,30 +775,19 @@ fn copy_rows(
         .iter()
         .map(|c| td.quote_identifier(&c.target))
         .collect();
-    // The source's own values for an "always" identity of the target, with the engine's clause
-    // for it, only when a copied column is one (servers older than the clause have none).
-    let overriding = match crate::insertable::always_identity_probe(
-        target_engine,
-        &td.format_literal(&Value::Text(target_name.to_string())),
-    ) {
-        Some(probe) => {
-            let always = target
-                .with_connection_cancellable(cancel, |c| c.query_strings(&probe, &[]))
-                .unwrap_or_default();
-            columns
-                .iter()
-                .any(|c| always.contains(&c.target))
-                .then(|| crate::insertable::overriding_clause(target_engine))
-                .flatten()
-        }
-        None => None,
-    };
     let col_list = match overriding {
         Some(clause) => format!("{}) {clause}", target_cols.join(", ")),
         None => format!("{})", target_cols.join(", ")),
     };
-    let admin = target.provider().admin();
-    let upsert_def = target_definition(map);
+    let admin = target.session().provider().admin();
+    // The upsert names the columns written, without those left out above.
+    let upsert_def = {
+        let mut written = map.clone();
+        for c in &mut written.columns {
+            c.include &= columns.iter().any(|k| k.target == c.target);
+        }
+        target_definition(&written)
+    };
     let multi_row = !matches!(target_engine, Engine::Oracle) && !options.upsert;
     let chunk = if target_engine == Engine::SqlServer {
         900
@@ -739,10 +797,10 @@ fn copy_rows(
     let batch = options.batch_size.max(1);
     let mut written = 0u64;
 
-    // One block of rows, in its own transaction on the target. The token also stops a write
-    // that waits on a lock in the target, which may be the session the user's editor shares.
+    // One block of rows, in its own transaction on the copy's connection. The token also stops
+    // a write that waits on a lock in the target.
     let write_block = |block: &[Vec<Value>]| -> GgsResult<()> {
-        target.with_connection_cancellable(cancel, |c| {
+        target.run(cancel, |c| {
             c.begin()?;
             let step = (|| -> GgsResult<()> {
                 if multi_row {
@@ -753,7 +811,10 @@ fn copy_rows(
                             .collect::<Vec<_>>()
                             .join(",\n");
                         c.execute(
-                            &format!("INSERT INTO {target_name} ({col_list} VALUES\n{values}"),
+                            &td.finish_literal_statement(
+                                format!("INSERT INTO {target_name} ({col_list} VALUES\n{values}"),
+                                gogosql_sql::StatementEnd::Executed,
+                            ),
                             &[],
                         )?;
                     }
@@ -775,7 +836,10 @@ fn copy_rows(
                                 literal_row(td.as_ref(), r)
                             )
                         };
-                        c.execute(&sql, &[])?;
+                        c.execute(
+                            &td.finish_literal_statement(sql, gogosql_sql::StatementEnd::Executed),
+                            &[],
+                        )?;
                     }
                 }
                 Ok(())
@@ -793,8 +857,7 @@ fn copy_rows(
     // Explicit values for an identity column, which the engine may refuse without being asked.
     let identity = match admin.identity_insert(td.as_ref(), target_name) {
         Some(identity) => {
-            let identity_columns = target
-                .with_connection_cancellable(cancel, |c| c.query_strings(&identity.probe, &[]))?;
+            let identity_columns = target.run(cancel, |c| c.query_strings(&identity.probe, &[]))?;
             columns
                 .iter()
                 .any(|c| {
@@ -807,7 +870,7 @@ fn copy_rows(
         None => None,
     };
     if let Some(identity) = &identity {
-        target.with_connection_cancellable(cancel, |c| c.execute(&identity.on, &[]))?;
+        target.run(cancel, |c| c.execute(&identity.on, &[]))?;
     }
     // The source is read on a private connection, a batch at a time, so a large table is never
     // held in memory whole and the target (possibly the same session) stays free for the writes.
@@ -855,7 +918,9 @@ fn copy_rows(
         wrote.and(read)
     });
     if let Some(identity) = &identity
-        && let Err(e) = target.with_connection(|c| c.execute(&identity.off, &[]))
+        && let Err(e) = target.run(&CancellationToken::none(), |c| {
+            c.execute(&identity.off, &[])
+        })
     {
         tracing::warn!(target: "gogosql_transfer", "Switching IDENTITY_INSERT off failed: {e}");
     }

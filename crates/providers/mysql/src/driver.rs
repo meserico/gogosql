@@ -482,6 +482,11 @@ fn describe(column: &mysql::Column, shape: &ColumnShape) -> DriverColumn {
 }
 
 impl DriverConnection for MySqlConnection {
+    /// Nothing else can run on the connection while a result is pending.
+    fn keeps_cursor_across_commands(&self) -> bool {
+        false
+    }
+
     fn run(
         &mut self,
         sql: &str,

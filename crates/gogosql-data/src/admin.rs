@@ -786,19 +786,24 @@ pub trait ObjectAdmin: Send + Sync {
     ///   DDL), so a CREATE that fails leaves the old trigger untouched.
     /// - MySQL and MariaDB: DROP and CREATE one after the other; DDL commits on its own there,
     ///   which the editor tells the user before running.
+    ///
+    /// `options` are the session dialect's lexical rules, so the header is read as the engine
+    /// reads it (a MySQL `#` comment holding another header is not a rename).
     fn trigger_replace(
         &self,
         definition: &str,
         current_name: &str,
         drop: Option<&str>,
+        options: Option<&gogosql_abstractions::SplitterOptions>,
     ) -> Option<TriggerReplace> {
         let definition = definition.trim();
         if definition.is_empty() {
             return None;
         }
         let rules = self.engine().identifier_rules();
-        let renamed = gogosql_sql::routine_header::try_read_stored_trigger_name(rules, definition)
-            .is_some_and(|(_, name)| !rules.same(&name, current_name));
+        let renamed =
+            gogosql_sql::routine_header::try_read_stored_trigger_name(rules, definition, options)
+                .is_some_and(|(_, name)| !rules.same(&name, current_name));
         let in_place = |prefix: &str| {
             let mut statements = vec![with_create_prefix(definition, prefix)];
             if renamed && let Some(drop) = drop {
@@ -3263,16 +3268,20 @@ mod tests {
         let ora = EngineAdmin(Engine::Oracle);
         // Oracle: a quoted name differing only in case is another trigger, the old one goes.
         let quoted = "CREATE OR REPLACE TRIGGER \"trg\" BEFORE INSERT ON t BEGIN NULL; END;";
-        let r = ora.trigger_replace(quoted, "TRG", Some(drop)).unwrap();
+        let r = ora
+            .trigger_replace(quoted, "TRG", Some(drop), None)
+            .unwrap();
         assert_eq!(r.statements.last().map(String::as_str), Some(drop));
         // An unquoted one folds to the same name: an edit, nothing dropped after.
         let unquoted = "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t BEGIN NULL; END;";
-        let r = ora.trigger_replace(unquoted, "TRG", Some(drop)).unwrap();
+        let r = ora
+            .trigger_replace(unquoted, "TRG", Some(drop), None)
+            .unwrap();
         assert_ne!(r.statements.last().map(String::as_str), Some(drop));
         // SQL Server matches names whatever their case: altered in place.
         let mss = "CREATE OR ALTER TRIGGER [TRG] ON t AFTER INSERT AS SELECT 1";
         let r = EngineAdmin(Engine::SqlServer)
-            .trigger_replace(mss, "trg", Some("DROP TRIGGER dbo.trg"))
+            .trigger_replace(mss, "trg", Some("DROP TRIGGER dbo.trg"), None)
             .unwrap();
         assert_eq!(r.statements.len(), 1);
     }
@@ -3282,18 +3291,18 @@ mod tests {
         let pg = "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();";
         let drop = "DROP TRIGGER trg ON t;";
         let r = EngineAdmin(Engine::PostgreSql)
-            .trigger_replace(pg, "trg", Some(drop))
+            .trigger_replace(pg, "trg", Some(drop), None)
             .unwrap();
         assert_eq!(r.statements, vec![drop.to_string(), pg.to_string()]);
         assert!(r.atomic);
         let r = EngineAdmin(Engine::MySql)
-            .trigger_replace(pg, "trg", Some(drop))
+            .trigger_replace(pg, "trg", Some(drop), None)
             .unwrap();
         assert!(!r.atomic);
 
         let ora = "CREATE OR REPLACE EDITIONABLE TRIGGER trg BEFORE INSERT ON t BEGIN NULL; END;";
         let r = EngineAdmin(Engine::Oracle)
-            .trigger_replace(ora, "TRG", Some("DROP TRIGGER \"HR\".\"TRG\""))
+            .trigger_replace(ora, "TRG", Some("DROP TRIGGER \"HR\".\"TRG\""), None)
             .unwrap();
         // The CREATE runs guarded: a body that does not compile puts the old trigger back.
         assert_eq!(r.statements.len(), 1);
@@ -3309,7 +3318,7 @@ mod tests {
         // As DBMS_METADATA writes it: the ENABLE runs on its own, after.
         let server = format!("  {ora}\n/\nALTER TRIGGER \"HR\".\"TRG\" ENABLE;");
         let r = EngineAdmin(Engine::Oracle)
-            .trigger_replace(&server, "TRG", Some("DROP TRIGGER trg"))
+            .trigger_replace(&server, "TRG", Some("DROP TRIGGER trg"), None)
             .unwrap();
         assert_eq!(r.statements.len(), 2);
         assert_eq!(r.statements[1], "ALTER TRIGGER \"HR\".\"TRG\" ENABLE");
@@ -3317,7 +3326,7 @@ mod tests {
         // the old one after.
         let renamed = ora.replace("trg", "\"Trg2\"");
         let r = EngineAdmin(Engine::Oracle)
-            .trigger_replace(&renamed, "TRG", Some("DROP TRIGGER \"HR\".\"TRG\""))
+            .trigger_replace(&renamed, "TRG", Some("DROP TRIGGER \"HR\".\"TRG\""), None)
             .unwrap();
         assert!(r.statements[0].contains("v_new_name VARCHAR2(128) := 'Trg2'"));
         assert!(r.statements[0].contains("'DROP TRIGGER \"' || v_new_owner"));
@@ -3336,7 +3345,7 @@ mod tests {
 
         let mss = "create trigger dbo.trg on t after insert as begin set nocount on; end";
         let r = EngineAdmin(Engine::SqlServer)
-            .trigger_replace(mss, "trg", Some("DROP TRIGGER dbo.trg"))
+            .trigger_replace(mss, "trg", Some("DROP TRIGGER dbo.trg"), None)
             .unwrap();
         assert_eq!(
             r.statements,
@@ -3345,7 +3354,7 @@ mod tests {
         // Renamed in the text: created under the new name, the old one dropped after.
         let renamed = mss.replace("dbo.trg", "dbo.trg2");
         let r = EngineAdmin(Engine::SqlServer)
-            .trigger_replace(&renamed, "trg", Some("DROP TRIGGER dbo.trg"))
+            .trigger_replace(&renamed, "trg", Some("DROP TRIGGER dbo.trg"), None)
             .unwrap();
         assert_eq!(r.statements.len(), 2);
         assert_eq!(r.statements[1], "DROP TRIGGER dbo.trg");
@@ -3353,12 +3362,12 @@ mod tests {
 
         assert!(
             EngineAdmin(Engine::DuckDb)
-                .trigger_replace(pg, "trg", Some(drop))
+                .trigger_replace(pg, "trg", Some(drop), None)
                 .is_none()
         );
         assert!(
             EngineAdmin(Engine::Sqlite)
-                .trigger_replace("  ", "trg", Some(drop))
+                .trigger_replace("  ", "trg", Some(drop), None)
                 .is_none()
         );
     }

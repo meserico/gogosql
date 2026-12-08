@@ -12,6 +12,7 @@ pub mod dialect;
 pub mod directives;
 pub mod formatter;
 mod functions;
+mod header;
 pub mod identifiers;
 mod lex;
 pub mod lexer;
@@ -34,5 +35,5 @@ pub mod view_statement;
 mod test_support;
 
 pub use ddl::{AlterPhase, AnsiDdlGenerator, DdlGenerator};
-pub use dialect::{Dialect, format_time_of_day, standard_literal, unicode_literal};
+pub use dialect::{Dialect, StatementEnd, format_time_of_day, standard_literal, unicode_literal};
 pub use tokenizer::{Token, TokenKind};

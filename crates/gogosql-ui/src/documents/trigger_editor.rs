@@ -105,6 +105,7 @@ impl TriggerEditorDocument {
             self.editor.text(),
             &self.node.name,
             self.drop.as_deref(),
+            Some(self.session.dialect().splitter_options()),
         )
     }
 
@@ -192,9 +193,11 @@ impl TriggerEditorDocument {
             // A body that names another trigger renamed it: the tab, the reload and the next
             // DROP follow the new one.
             let rules = self.session.dialect().identifier_rules();
-            if let Some((schema, name)) =
-                gogosql_sql::routine_header::try_read_stored_trigger_name(rules, &self.original)
-            {
+            if let Some((schema, name)) = gogosql_sql::routine_header::try_read_stored_trigger_name(
+                rules,
+                &self.original,
+                Some(self.session.dialect().splitter_options()),
+            ) {
                 super::object_editor::follow_rename(&mut self.node, rules, schema, name);
             }
             // The DROP of the trigger as it now is (a rename changes it).

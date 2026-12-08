@@ -196,12 +196,15 @@ impl SqlInsertSink {
         if self.pending.is_empty() {
             return Ok(());
         }
-        let text = format!(
-            "{}{NEW_LINE}    {}{}{NEW_LINE}{NEW_LINE}",
-            self.prefix,
-            self.pending.join(&format!(",{NEW_LINE}    ")),
-            self.terminator
+        let statement = self.dialect.finish_literal_statement(
+            format!(
+                "{}{NEW_LINE}    {}",
+                self.prefix,
+                self.pending.join(&format!(",{NEW_LINE}    ")),
+            ),
+            gogosql_sql::StatementEnd::Script(self.terminator),
         );
+        let text = format!("{statement}{NEW_LINE}{NEW_LINE}");
         self.pending.clear();
         self.put(&text)
     }

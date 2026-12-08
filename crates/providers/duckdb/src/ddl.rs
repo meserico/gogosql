@@ -183,6 +183,7 @@ impl DdlGenerator for DuckDbDdlGenerator {
                         "Ddl_RebuildReferencedTable",
                         &[&modified.name, &dependents.referencing_tables.join(", ")],
                     )],
+                    atomic: false,
                 });
             }
             return Some(self.rebuild_alone(dialect, original, modified));
@@ -232,6 +233,7 @@ impl DdlGenerator for DuckDbDdlGenerator {
         DdlScript {
             statements,
             limitations,
+            atomic: false,
         }
     }
 
@@ -491,5 +493,6 @@ pub fn cascade_rebuild(
     DdlScript {
         statements,
         limitations,
+        atomic: true,
     }
 }

@@ -571,6 +571,8 @@ pub struct PendingTable {
     pub statements: Vec<String>,
     /// Limitations the generator reported for the changes accepted so far.
     limitations: usize,
+    /// The script rebuilds the table in its own transaction (see `DdlScript::atomic`).
+    pub atomic: bool,
 }
 
 impl PendingTable {
@@ -586,6 +588,7 @@ impl PendingTable {
             changes: 0,
             statements: Vec::new(),
             limitations: 0,
+            atomic: false,
         }
     }
 
@@ -753,6 +756,7 @@ impl PendingTable {
             .map(|s| s.trim_end().trim_end_matches(terminator).to_string())
             .collect();
         self.limitations = script.limitations.len();
+        self.atomic = script.atomic;
         self.modified = modified;
         self.changes += 1;
         Ok(())
@@ -1138,6 +1142,7 @@ impl ErDiagramDocument {
                 t("Er_PendingScript"),
                 pending_script(&self.pending),
             )
+            .rollback_on_error(self.pending.iter().any(|p| p.atomic))
             .then(vec![crate::commands::AppCommand::DocumentAction {
                 id: self.id,
                 action: APPLIED,

@@ -684,6 +684,11 @@ pub fn map_error(error: duckdb::Error) -> GgsError {
 }
 
 impl DriverConnection for DuckDbConnection {
+    /// Nothing else can run on the connection while a result is pending.
+    fn keeps_cursor_across_commands(&self) -> bool {
+        false
+    }
+
     fn run(
         &mut self,
         sql: &str,

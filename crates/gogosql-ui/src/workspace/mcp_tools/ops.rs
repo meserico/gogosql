@@ -1110,7 +1110,10 @@ fn transfer(c: &Ctx) -> Result<Json, String> {
         source_filter: filter,
         ..CopyOptions::default()
     };
-    let rows = db_copy::copy_table(&a, &b, &map, &options, c.cancel(), &mut |_| {})
+    let rows = db_copy::CopyTarget::open(&b, c.cancel())
+        .and_then(|target| {
+            db_copy::copy_table(&a, &target, &map, &options, c.cancel(), &mut |_| {})
+        })
         .map_err(|e| c.deadline.stopped(e.to_string()))?;
     Ok(json!({"applied": true, "rows": rows, "target": target_name}))
 }

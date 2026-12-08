@@ -150,19 +150,19 @@ where
 
     async fn get_done_value(&mut self) -> crate::Result<ReceivedToken> {
         let done = TokenDone::decode(self.conn).await?;
-        event!(Level::TRACE, "{}", done);
+        trace_done(&done);
         Ok(ReceivedToken::Done(done))
     }
 
     async fn get_done_proc_value(&mut self) -> crate::Result<ReceivedToken> {
         let done = TokenDone::decode(self.conn).await?;
-        event!(Level::TRACE, "{}", done);
+        trace_done(&done);
         Ok(ReceivedToken::DoneProc(done))
     }
 
     async fn get_done_in_proc_value(&mut self) -> crate::Result<ReceivedToken> {
         let done = TokenDone::decode(self.conn).await?;
-        event!(Level::TRACE, "{}", done);
+        trace_done(&done);
         Ok(ReceivedToken::DoneInProc(done))
     }
 
@@ -291,4 +291,16 @@ where
 
         Box::pin(stream)
     }
+}
+
+/// DONE, DONEPROC and DONEINPROC tokens go to their own target with structured fields
+/// (`has_count`, `rows`), so a subscriber that wants the row counts listens to this target only
+/// and never pays for the Debug rendering of the ROW and COLMETADATA events of the stream.
+fn trace_done(done: &TokenDone) {
+    event!(
+        target: "tiberius::tds::done",
+        Level::TRACE,
+        has_count = done.has_count(),
+        rows = done.rows()
+    );
 }

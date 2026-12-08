@@ -119,9 +119,11 @@ fn copy(source: &Session, name: &str, target: &Session, target_schema: Option<&s
         batch_size: 2,
         ..CopyOptions::default()
     };
+    let copy_target = db_copy::CopyTarget::open(target, &CancellationToken::none())
+        .unwrap_or_else(|e| panic!("copy target: {e}"));
     let written = db_copy::copy_table(
         source,
-        target,
+        &copy_target,
         &map,
         &options,
         &CancellationToken::none(),

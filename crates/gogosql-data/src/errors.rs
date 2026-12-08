@@ -48,6 +48,18 @@ pub fn cannot_end_sessions() -> GgsError {
     raise(error("DataError_CannotEndSessions", "GGS-SES-0006"))
 }
 
+/// Side work (a database copy) must run on the session's own connection, since its database
+/// lives in that connection only, and the user has a transaction open there.
+pub fn side_work_needs_commit() -> GgsError {
+    raise(error("DataError_SideWorkNeedsCommit", "GGS-SES-0009"))
+}
+
+/// An all-or-nothing script (a table rebuild) opens and ends its own transaction; with the
+/// user's transaction open it would commit or roll back the user's work too, so it is refused.
+pub fn atomic_script_needs_commit() -> GgsError {
+    raise(error("DataError_AtomicScriptNeedsCommit", "GGS-SES-0010"))
+}
+
 /// The system refused the thread that keeps idle connections alive.
 pub fn keep_alive_no_thread(reason: impl std::fmt::Display) -> GgsError {
     let reason = reason.to_string();

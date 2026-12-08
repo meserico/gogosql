@@ -264,6 +264,9 @@ pub struct TableDesign {
     pub indexes: Vec<IndexRow>,
     pub foreign_keys: Vec<ForeignKeyRow>,
     pub script: String,
+    /// The script rebuilds the table in its own transaction: Apply rolls it back on the first
+    /// error (see `DdlScript::atomic`).
+    pub script_atomic: bool,
     pub limitations: Vec<String>,
     /// The user changed something since the design opened: a new table that was only opened
     /// (with its proposed `id` column) is not unsaved work.
@@ -676,6 +679,7 @@ impl TableDesign {
         let problems = self.name_problems();
         if !problems.is_empty() {
             self.script.clear();
+            self.script_atomic = false;
             self.limitations = problems;
             return;
         }
@@ -695,6 +699,7 @@ impl TableDesign {
             result.limitations.extend(unsupported);
         }
         self.script = result.to_script();
+        self.script_atomic = result.atomic;
         self.limitations = result
             .limitations
             .iter()
@@ -1928,6 +1933,7 @@ impl Document for TableDesignerDocument {
                     tf("Editor_ScriptTitle", &[&name]),
                     design.script.clone(),
                 )
+                .rollback_on_error(design.script_atomic)
                 .signal(self.applied.clone())
                 .boxed(),
             );

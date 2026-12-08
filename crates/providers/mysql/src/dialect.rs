@@ -15,11 +15,72 @@ pub const PROVIDER_KEY: &str = "mysql";
 /// Appended to a routine's name to compile its new body under a name nobody uses.
 pub const CHECK_SUFFIX: &str = "__gogosql_check";
 
+/// The last instant of the `TIMESTAMP` range (2038-01-19 03:14:07 UTC) every server version
+/// accepts in `FROM_UNIXTIME`.
+const TIMESTAMP_MAX_EPOCH: i64 = 2_147_483_647;
+
 pub struct MySqlDialect {
     options: SplitterOptions,
     ddl: MySqlDdlGenerator,
     backslash_escapes: bool,
     mariadb: bool,
+    zone: SessionZone,
+}
+
+/// The session's time zone, read once when the connection opens (`@@session.time_zone`, and
+/// `@@system_time_zone` for `SYSTEM`): what a zoned value is converted to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SessionZone {
+    /// Not known (no connection yet, or a name the time-zone database does not hold).
+    #[default]
+    Unknown,
+    /// A fixed offset such as `+02:00`.
+    Fixed(chrono::FixedOffset),
+    /// A named zone with its daylight-saving rules.
+    Named(chrono_tz::Tz),
+}
+
+impl SessionZone {
+    /// The zone from the server's two variables.
+    pub fn parse(session: &str, system: &str) -> SessionZone {
+        let name = session.trim();
+        let name = if name.eq_ignore_ascii_case("SYSTEM") {
+            system.trim()
+        } else {
+            name
+        };
+        if let Some(offset) = parse_offset(name) {
+            return SessionZone::Fixed(offset);
+        }
+        match name.parse::<chrono_tz::Tz>() {
+            Ok(tz) => SessionZone::Named(tz),
+            Err(_) => SessionZone::Unknown,
+        }
+    }
+
+    /// The local time of `value` in this zone; `None` when the zone is unknown.
+    pub fn local(
+        &self,
+        value: &chrono::DateTime<chrono::FixedOffset>,
+    ) -> Option<chrono::NaiveDateTime> {
+        match self {
+            SessionZone::Unknown => None,
+            SessionZone::Fixed(offset) => Some(value.with_timezone(offset).naive_local()),
+            SessionZone::Named(tz) => Some(value.with_timezone(tz).naive_local()),
+        }
+    }
+}
+
+/// `+hh:mm` or `-hh:mm`, the form MySQL gives a fixed session zone.
+fn parse_offset(text: &str) -> Option<chrono::FixedOffset> {
+    let (sign, rest) = match text.as_bytes().first()? {
+        b'+' => (1, &text[1..]),
+        b'-' => (-1, &text[1..]),
+        _ => return None,
+    };
+    let (hours, minutes) = rest.split_once(':')?;
+    let seconds = hours.parse::<i32>().ok()? * 3600 + minutes.parse::<i32>().ok()? * 60;
+    chrono::FixedOffset::east_opt(sign * seconds)
 }
 
 static MYSQL: LazyLock<Arc<MySqlDialect>> =
@@ -38,7 +99,24 @@ impl MySqlDialect {
             ddl: MySqlDdlGenerator::new(),
             backslash_escapes,
             mariadb,
+            zone: SessionZone::Unknown,
         }
+    }
+
+    /// The dialect of one connection: [`MySqlDialect::for_server`] knowing the session's time
+    /// zone, so a zoned value outside the `TIMESTAMP` range is converted with that zone's rules.
+    pub fn for_session(
+        mariadb: bool,
+        backslash_escapes: bool,
+        zone: SessionZone,
+    ) -> Arc<MySqlDialect> {
+        if zone == SessionZone::Unknown {
+            return Self::for_server(mariadb, backslash_escapes);
+        }
+        Arc::new(Self {
+            zone,
+            ..Self::new(backslash_escapes, mariadb)
+        })
     }
 
     /// The MySQL dialect with backslash escapes, the server default.
@@ -231,10 +309,32 @@ impl Dialect for MySqlDialect {
     }
 
     /// MySQL has no type keeping an offset, and refuses a literal carrying one outside the
-    /// `TIMESTAMP` range (before 1970-01-01 00:00:01 UTC). The instant is written in UTC and
-    /// moved to the session's time zone, which is what `DATETIME` and `TIMESTAMP` both read:
-    /// plain arithmetic, so any date works (`CONVERT_TZ` leaves out-of-range values unmoved).
+    /// `TIMESTAMP` range. The value is turned into the session time zone's local time, which is
+    /// what `DATETIME` and `TIMESTAMP` both read:
+    ///
+    /// - inside the `TIMESTAMP` range, `FROM_UNIXTIME` of the instant, which applies the session
+    ///   zone's own rules at the value's date (daylight saving time included, for a named zone
+    ///   or `SYSTEM`, with or without the zone tables loaded);
+    /// - outside it (before 1970 or after 2038), where `FROM_UNIXTIME` and `CONVERT_TZ` cannot
+    ///   convert, the local time computed here with the session zone read when the connection
+    ///   opened (its own rules at the value's date, from the bundled time-zone database);
+    /// - outside it with the zone unknown (a dialect not bound to a connection, or a zone name
+    ///   the database does not hold), the UTC time moved by the session zone's offset at the
+    ///   moment of execution.
     fn datetime_tz_literal(&self, value: &chrono::DateTime<chrono::FixedOffset>) -> String {
+        let seconds = value.timestamp();
+        if (1..=TIMESTAMP_MAX_EPOCH).contains(&seconds) {
+            return format!(
+                "FROM_UNIXTIME({seconds}.{:06})",
+                value.timestamp_subsec_micros()
+            );
+        }
+        if let Some(local) = self.zone.local(value) {
+            return format!(
+                "CAST({} AS DATETIME(6))",
+                self.escape_literal(&gogosql_sql::dialect::format_timestamp(&local, ' '))
+            );
+        }
         format!(
             "(CAST({} AS DATETIME(6)) + INTERVAL TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), NOW()) SECOND)",
             self.escape_literal(&gogosql_sql::dialect::format_timestamp(
@@ -317,7 +417,7 @@ impl Dialect for MySqlDialect {
         let body = body.trim();
 
         if self.mariadb {
-            return or_replace(body);
+            return or_replace(body, self.splitter_options());
         }
 
         let replace = format!("DROP {kind} IF EXISTS {name};\n\n{body}");
@@ -341,8 +441,9 @@ pub fn scratch_name(name: &str) -> String {
 }
 
 /// `CREATE …` becomes `CREATE OR REPLACE …` (MariaDB), keeping any DEFINER after it.
-fn or_replace(body: &str) -> String {
-    let plain = gogosql_sql::dialect::as_plain_create(body);
+fn or_replace(body: &str, options: &SplitterOptions) -> String {
+    // Read with MySQL's own lexical rules, so a `#` comment above the header is a comment.
+    let plain = gogosql_sql::dialect::as_plain_create(body, Some(options));
     // Comments the editor keeps above the statement are skipped the same way the MySQL
     // header rename skips them.
     let mut lexer = HeaderLexer {
@@ -352,8 +453,7 @@ fn or_replace(body: &str) -> String {
     lexer.skip_space();
     let start = lexer.at;
     let created = lexer.expect_word("CREATE").map(|()| {
-        // An `OR REPLACE` already there (behind a `#` comment the shared reading does not
-        // know) is not written twice.
+        // An `OR REPLACE` already there is not written twice.
         let after_create = lexer.at;
         if !(lexer.expect_word("OR").is_some() && lexer.expect_word("REPLACE").is_some()) {
             lexer.at = after_create;

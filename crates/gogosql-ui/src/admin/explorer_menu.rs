@@ -122,7 +122,7 @@ pub fn edit_command(session: &Arc<Session>, node: &MetadataNode) -> Option<AppCo
     let admin = session.provider().admin();
     match node.kind {
         MetadataNodeKind::Trigger => admin
-            .trigger_replace("CREATE TRIGGER x", "x", Some("DROP TRIGGER x"))
+            .trigger_replace("CREATE TRIGGER x", "x", Some("DROP TRIGGER x"), None)
             .map(|_| AppCommand::OpenTriggerEditor {
                 session: session.clone(),
                 node: node.clone(),

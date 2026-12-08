@@ -50,6 +50,10 @@ impl TokenDone {
         })
     }
 
+    pub(crate) fn has_count(&self) -> bool {
+        self.status.contains(DoneStatus::Count)
+    }
+
     pub(crate) fn is_final(&self) -> bool {
         self.status.is_empty()
     }

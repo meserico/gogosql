@@ -9,8 +9,9 @@
 //! reads the events back in order. Observer pattern over tiberius' own instrumentation.
 //!
 //! The vendored tiberius emits ENVCHANGE tokens on their own target with structured fields
-//! (`kind`, `database`) and server messages on another, so the two are never told apart by text;
-//! only the DONE count is still read from its text, fixed by the unit tests below.
+//! (`kind`, `database`), DONE tokens on another with `has_count` and `rows`, and server messages
+//! on a third. The tap listens to those three exact targets only: the ROW and COLMETADATA events
+//! of the token stream are never enabled, so no row is ever rendered for it.
 
 use parking_lot::Mutex;
 use std::fmt::Write as _;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::subscriber::Interest;
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::{Event, Metadata, Subscriber};
 
 /// One thing observed on the wire, in the order it was decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,8 +83,8 @@ impl TdsTap {
 pub const ENVCHANGE_TARGET: &str = "tiberius::tds::envchange";
 /// The target of the server's INFO messages (PRINT, low-severity RAISERROR).
 pub const INFO_TARGET: &str = "tiberius::tds::info";
-/// The target of the DONE tokens.
-pub const STREAM_TARGET: &str = "tiberius::tds::stream";
+/// The target of the DONE, DONEPROC and DONEINPROC tokens (fields `has_count` and `rows`).
+pub const DONE_TARGET: &str = "tiberius::tds::done";
 
 /// Classifies an ENVCHANGE event from its structured fields; the message text is never read,
 /// so a PRINT that looks like an environment change cannot pass for one.
@@ -98,23 +99,9 @@ pub fn classify_env_change(kind: &str, database: &str) -> Option<TapEvent> {
     }
 }
 
-/// Classifies one event of the stream target (DONE tokens). Public for the tests.
-pub fn classify(level: Level, text: &str) -> Option<TapEvent> {
-    if level == Level::TRACE && text.starts_with("Done with status") {
-        // `Done with status BitFlags<DoneStatus>(0b10000, Count) (3 rows left)`; the count is
-        // meaningful only when the Count flag is set.
-        if !text.contains("Count") {
-            return Some(TapEvent::Done(None));
-        }
-        let rows = text
-            .rsplit_once('(')
-            .and_then(|(_, tail)| tail.split_whitespace().next())
-            .and_then(|n| n.parse::<u64>().ok())
-            .filter(|_| text.ends_with("left)"))
-            .unwrap_or(0);
-        return Some(TapEvent::Done(Some(rows)));
-    }
-    None
+/// A DONE token's outcome: its count only when the Count flag is set.
+pub fn classify_done(has_count: bool, rows: u64) -> TapEvent {
+    TapEvent::Done(has_count.then_some(rows))
 }
 
 #[derive(Default)]
@@ -122,6 +109,8 @@ struct MessageVisitor {
     message: String,
     kind: String,
     database: String,
+    has_count: bool,
+    rows: u64,
 }
 
 impl MessageVisitor {
@@ -141,6 +130,16 @@ impl Visit for MessageVisitor {
             slot.push_str(value);
         }
     }
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        if field.name() == "has_count" {
+            self.has_count = value;
+        }
+    }
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "rows" {
+            self.rows = value;
+        }
+    }
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
         if let Some(slot) = self.slot(field) {
             let _ = write!(slot, "{value:?}");
@@ -150,7 +149,10 @@ impl Visit for MessageVisitor {
 
 impl Subscriber for TdsTap {
     fn register_callsite(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if metadata.target().starts_with("tiberius") {
+        if matches!(
+            metadata.target(),
+            ENVCHANGE_TARGET | INFO_TARGET | DONE_TARGET
+        ) {
             Interest::sometimes()
         } else {
             Interest::never()
@@ -160,9 +162,7 @@ impl Subscriber for TdsTap {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         let target = metadata.target();
         metadata.is_event()
-            && (target == ENVCHANGE_TARGET
-                || target == INFO_TARGET
-                || target.starts_with(STREAM_TARGET))
+            && (target == ENVCHANGE_TARGET || target == INFO_TARGET || target == DONE_TARGET)
     }
 
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
@@ -184,7 +184,8 @@ impl Subscriber for TdsTap {
         let found = match metadata.target() {
             ENVCHANGE_TARGET => classify_env_change(&visitor.kind, &visitor.database),
             INFO_TARGET => Some(TapEvent::Info(visitor.message)),
-            _ => classify(*metadata.level(), &visitor.message),
+            DONE_TARGET => Some(classify_done(visitor.has_count, visitor.rows)),
+            _ => None,
         };
         if let Some(found) = found {
             self.log.push(found);
@@ -237,6 +238,7 @@ pub fn interpret(events: &[TapEvent]) -> (Vec<Outcome>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing::Level;
 
     #[test]
     fn environment_changes_come_from_their_fields() {
@@ -259,32 +261,9 @@ mod tests {
 
     #[test]
     fn done_tokens_carry_their_count_only_with_the_count_flag() {
-        assert_eq!(
-            classify(
-                Level::TRACE,
-                "Done with status BitFlags<DoneStatus>(0b10000, Count) (3 rows left)"
-            ),
-            Some(TapEvent::Done(Some(3)))
-        );
-        assert_eq!(
-            classify(
-                Level::TRACE,
-                "Done with status BitFlags<DoneStatus>(0b10000, Count) (1 row left)"
-            ),
-            Some(TapEvent::Done(Some(1)))
-        );
-        assert_eq!(
-            classify(
-                Level::TRACE,
-                "Done with status BitFlags<DoneStatus>(0b10000, Count)"
-            ),
-            Some(TapEvent::Done(Some(0)))
-        );
-        assert_eq!(
-            classify(Level::TRACE, "Done with status BitFlags<DoneStatus>(0b0)"),
-            Some(TapEvent::Done(None))
-        );
-        assert_eq!(classify(Level::TRACE, "something else"), None);
+        assert_eq!(classify_done(true, 3), TapEvent::Done(Some(3)));
+        assert_eq!(classify_done(true, 0), TapEvent::Done(Some(0)));
+        assert_eq!(classify_done(false, 7), TapEvent::Done(None));
     }
 
     #[test]
@@ -322,7 +301,8 @@ mod tests {
             tracing::event!(target: "tiberius::tds::info", Level::INFO, "{}", "Database change from 'a' to 'prod'");
             tracing::event!(target: "tiberius::tds::envchange", Level::INFO, kind = "begin_transaction", database = "", "{}", "Begin transaction");
             tracing::event!(target: "tiberius::tds::envchange", Level::INFO, kind = "other", database = "", "{}", "Packet size change");
-            tracing::event!(target: "tiberius::tds::stream::token", Level::TRACE, "{}", "Done with status BitFlags<DoneStatus>(0b10000, Count) (5 rows left)");
+            tracing::event!(target: "tiberius::tds::done", Level::TRACE, has_count = true, rows = 5u64);
+            tracing::event!(target: "tiberius::tds::done", Level::TRACE, has_count = false, rows = 0u64);
             tracing::event!(target: "somewhere_else", Level::INFO, "ignored");
         });
         assert_eq!(
@@ -332,8 +312,31 @@ mod tests {
                 TapEvent::Info("Commit transaction".into()),
                 TapEvent::Info("Database change from 'a' to 'prod'".into()),
                 TapEvent::Context(ContextChange::TransactionBegun),
-                TapEvent::Done(Some(5))
+                TapEvent::Done(Some(5)),
+                TapEvent::Done(None)
             ]
         );
+    }
+
+    /// A value whose Debug rendering records that it ran.
+    struct Tracked(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl std::fmt::Debug for Tracked {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            f.write_str("row")
+        }
+    }
+
+    #[test]
+    fn a_row_event_of_the_token_stream_is_never_rendered() {
+        let log = TapLog::default();
+        let rendered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dispatch = TdsTap::dispatch(log.clone());
+        tracing::dispatcher::with_default(&dispatch, || {
+            let row = Tracked(rendered.clone());
+            tracing::event!(target: "tiberius::tds::stream::token", Level::TRACE, message = ?row);
+        });
+        assert!(!rendered.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(log.take().is_empty());
     }
 }

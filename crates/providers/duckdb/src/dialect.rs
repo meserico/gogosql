@@ -71,8 +71,17 @@ impl Dialect for DuckDbDialect {
 
     /// DuckDB reads a blob from text in which every byte is written as `\xNN`.
     fn binary_literal(&self, value: &[u8]) -> String {
-        let bytes: String = value.iter().map(|b| format!("\\x{b:02X}")).collect();
-        format!("'{bytes}'::BLOB")
+        // Written into one buffer sized up front: no allocation per byte.
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let mut out = String::with_capacity(value.len() * 4 + 8);
+        out.push('\'');
+        for byte in value {
+            out.push_str("\\x");
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
+        out.push_str("'::BLOB");
+        out
     }
 
     /// A DuckDB named parameter is introduced by a dollar sign.

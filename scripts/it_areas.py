@@ -40,7 +40,7 @@ AREAS: Dict[str, List[str]] = {
     "cursor": ["cursor_*"],
     "metadata": ["metadata_*"],
     "data_edit": ["data_editor_*", "grid_edit_*", "concurrent_change_*"],
-    "ddl": ["table_designer_*", "*view_editor_*"],
+    "ddl": ["table_designer_*", "*view_editor_*", "*routine_editor_*"],
     "admin": ["admin_*", "trigger_*", "sequence_*", "job_*", "privilege_*", "lock_*"],
     "transfer": ["export_import_*", "transfer_*"],
     "debugger": ["*debugger*", "routine_keys_*"],
@@ -145,7 +145,11 @@ RULES: List[Tuple[str, List[str]]] = [
     ("crates/gogosql-sql/src/identifiers.rs", ["ddl", "admin"]),
     ("crates/gogosql-sql/src/ddl_reader.rs", ["ddl", "schema_compare"]),
     ("crates/gogosql-sql/src/name_resolver.rs", ["schema_compare"]),
-    ("crates/gogosql-sql/src/routine_header.rs", ["debugger", "admin"]),
+    ("crates/gogosql-sql/src/routine_header.rs", ["debugger", "admin", "ddl"]),
+    # The statement-opening reader behind the view, routine and trigger header readers.
+    ("crates/gogosql-sql/src/header.rs", ["ddl", "admin", "debugger"]),
+    # The view statement the view editor saves.
+    ("crates/gogosql-sql/src/view_statement.rs", ["ddl"]),
     ("crates/gogosql-sql/src/package_sync.rs", ["admin"]),
     ("crates/gogosql-sql/src/mcp_guard.rs", ["mcp"]),
     ("crates/gogosql-sql/src/settings.rs", ["mcp", "connect"]),
@@ -196,7 +200,6 @@ SERVER_NEUTRAL: List[str] = [
     "crates/gogosql-sql/src/references.rs",
     "crates/gogosql-sql/src/sqlcmd.rs",
     "crates/gogosql-sql/src/test_support.rs",
-    "crates/gogosql-sql/src/view_statement.rs",
 ]
 
 # Inside a provider folder: file name -> areas ("*": everything of that engine).

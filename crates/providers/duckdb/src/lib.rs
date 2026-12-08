@@ -124,6 +124,12 @@ impl DatabaseProvider for DuckDbProvider {
         text
     }
 
+    /// Every connection opens its own database instance: an in-memory one is private to it, and
+    /// a file is held by one instance at a time, so a second connection could not share it.
+    fn database_is_per_connection(&self, _descriptor: &ConnectionDescriptor) -> bool {
+        true
+    }
+
     fn connect(
         &self,
         descriptor: &ConnectionDescriptor,

@@ -257,10 +257,18 @@ pub fn format_rows(
                         None => ansi_literal(v),
                     })
                     .collect();
-                out.push_str(&format!(
-                    "INSERT INTO {target} ({names}) VALUES ({});\n",
+                let statement = format!(
+                    "INSERT INTO {target} ({names}) VALUES ({})",
                     values.join(", ")
-                ));
+                );
+                out.push_str(&match dialect {
+                    Some(d) => d.finish_literal_statement(
+                        statement,
+                        gogosql_sql::StatementEnd::Script(";"),
+                    ),
+                    None => statement + ";",
+                });
+                out.push('\n');
             }
         }
     }

@@ -109,6 +109,14 @@ impl DatabaseProvider for SqliteProvider {
         format!("Data Source={data_source};Mode={}", mode.as_str())
     }
 
+    /// An in-memory database (the Memory mode, `:memory:` or no file at all) lives inside its
+    /// connection: a second one would open another, empty database.
+    fn database_is_per_connection(&self, descriptor: &ConnectionDescriptor) -> bool {
+        let (data_source, mode) = Self::open_target(descriptor);
+        let source = data_source.trim();
+        matches!(mode, OpenMode::Memory) || source.is_empty() || source == ":memory:"
+    }
+
     fn connect(
         &self,
         descriptor: &ConnectionDescriptor,

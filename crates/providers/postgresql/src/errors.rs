@@ -5,9 +5,21 @@
 //! Chain of Responsibility: the engine's link ([`translator`]) stamps `GGS-PG-0001` and the
 //! remediation below, ahead of the generic database translator.
 
-use gogosql_abstractions::ExceptionTranslator;
+use gogosql_abstractions::{ErrorDetail, ExceptionTranslator, GgsError};
 use gogosql_data::diagnostics::DbExceptionTranslator;
 use std::sync::Arc;
+
+/// The refusal of the pg_cron guard (creating or renaming a job onto a name another job has),
+/// recognised by the driver from the guard's HINT
+/// ([`gogosql_data::jobs::PG_CRON_NAME_TAKEN_HINT`]) with the job name in its DETAIL.
+pub fn pg_cron_name_taken(name: &str, message: &str) -> GgsError {
+    GgsError::detailed(
+        ErrorDetail::new("Error_PgCronJobNameTaken")
+            .arg(name)
+            .code("GGS-PG-0003")
+            .technical(message.to_string()),
+    )
+}
 
 /// The engine's link of the error-translation chain.
 pub fn translator() -> Arc<dyn ExceptionTranslator> {
@@ -29,6 +41,18 @@ pub fn remediation(sql_state: Option<&str>, _engine_code: Option<&str>) -> Vec<&
 mod tests {
     use super::*;
     use gogosql_abstractions::{CorrelationId, GgsError};
+
+    #[test]
+    fn the_pg_cron_guard_becomes_a_coded_message() {
+        let GgsError::Detailed(detail) =
+            pg_cron_name_taken("nightly", "a pg_cron job named nightly already exists")
+        else {
+            panic!("not a detailed error");
+        };
+        assert_eq!(detail.message_key, "Error_PgCronJobNameTaken");
+        assert_eq!(detail.code.as_deref(), Some("GGS-PG-0003"));
+        assert_eq!(detail.message_arguments, vec!["nightly".to_string()]);
+    }
 
     #[test]
     fn a_missing_table_points_at_the_name() {

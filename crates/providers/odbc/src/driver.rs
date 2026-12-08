@@ -37,6 +37,9 @@ pub struct OdbcConnection {
     /// Boxed so its address is stable while the open cursor's statement refers to it.
     connection: Box<Connection<'static>>,
     running: RunningStatement,
+    /// The driver runs one active statement per connection (`SQL_MAX_CONCURRENT_ACTIVITIES` is
+    /// 1), so an open cursor does not survive another command.
+    single_statement: bool,
 }
 
 /// A statement's cursor left open and read a batch at a time: **Iterator** (GoF) for "Load
@@ -80,6 +83,9 @@ impl OdbcCursor {
     }
 }
 
+/// The login timeout asked of the driver (`SQL_ATTR_LOGIN_TIMEOUT`), in seconds.
+pub const LOGIN_TIMEOUT_SECONDS: u32 = 15;
+
 /// `SQLCancel` on the statement published in `running`, if any; ODBC allows it from another
 /// thread. Stop and the command's deadline both go through here.
 fn cancel_running(running: &RunningStatement) {
@@ -107,9 +113,14 @@ impl Drop for RunningGuard {
 /// the handle is withdrawn under the lock before it is freed (however the execution ends, even
 /// inside odbc-api when it fails). Both paths that execute (a plain command and a kept cursor)
 /// allocate their statement through [`OdbcConnection::published_statement`].
+///
+/// Publishing nests: a catalogue call made while a result set is still open (the key lookups of
+/// its origins) publishes its own statement and, when it ends, gives the published slot back to
+/// the statement that held it before.
 struct PublishedStatement {
     statement: odbc_api::handles::StatementImpl<'static>,
     running: RunningStatement,
+    previous: Option<usize>,
 }
 
 impl PublishedStatement {
@@ -122,7 +133,7 @@ impl Drop for PublishedStatement {
     fn drop(&mut self) {
         let mut running = self.running.lock();
         if *running == Some(self.address()) {
-            *running = None;
+            *running = self.previous;
         }
         // `statement` is freed after this, no longer reachable by a cancel.
     }
@@ -153,14 +164,26 @@ impl Statement for PublishedStatement {
 impl OdbcConnection {
     /// Connects with a complete ODBC connection string.
     pub fn open(connection_string: &str) -> GgsResult<Self> {
+        // Bounded like every other engine's login, so an unreachable server ends the attempt
+        // instead of leaving it to the driver's default (which may be no limit at all).
+        let options = ConnectionOptions {
+            login_timeout_sec: Some(LOGIN_TIMEOUT_SECONDS),
+            ..ConnectionOptions::default()
+        };
         let connection = environment()?
-            .connect_with_connection_string(connection_string, ConnectionOptions::default())
+            .connect_with_connection_string(connection_string, options)
             .map_err(map_error)?;
-        Ok(Self {
+        let mut opened = Self {
             cursor: None,
             connection: Box::new(connection),
             running: Arc::default(),
-        })
+            single_statement: false,
+        };
+        opened.single_statement = crate::ffi::text::info_u16(
+            opened.hdbc(),
+            odbc_api::sys::InfoType::MaxConcurrentActivities,
+        ) == Some(1);
+        Ok(opened)
     }
 
     /// The raw connection handle, for attributes odbc-api does not wrap (`SQL_ATTR_ACCESS_MODE`).
@@ -253,11 +276,15 @@ impl OdbcConnection {
         // and a command's statement ends with the command.
         let connection: &'static Connection<'static> =
             unsafe { &*(&*self.connection as *const Connection<'static>) };
-        let statement = PublishedStatement {
+        let mut statement = PublishedStatement {
             statement: connection.preallocate().map_err(map_error)?.into_handle(),
             running: self.running.clone(),
+            previous: None,
         };
-        *self.running.lock() = Some(statement.address());
+        {
+            let mut running = self.running.lock();
+            statement.previous = running.replace(statement.address());
+        }
         // SAFETY: a freshly allocated handle, nothing bound and nothing prepared.
         let mut statement = unsafe { odbc_api::Preallocated::new(statement) };
         if options.timeout_seconds > 0 {
@@ -343,24 +370,25 @@ impl OdbcConnection {
             // Not a query after all: it ran, and changed nothing that needs reporting twice.
             return Ok(Some(DriverResult::Affected(-1)));
         };
-        *self.running.lock() = None;
+        // The statement stays published (Stop and the deadline reach it) until the origins are
+        // attached; the kept cursor is published again by `read_cursor` whenever it reads.
         let (mut columns, types) = describe_result(&mut cursor)?;
         if columns.is_empty() {
             return Ok(Some(DriverResult::Affected(-1)));
         }
-        let connection: &Connection<'static> = &self.connection;
         let describes_source = match before {
             Some((sources, keys)) if sources.len() == columns.len() => {
-                apply_origins(connection, &mut columns, &sources, keys.as_deref())
+                apply_origins(&self.connection, &mut columns, &sources, keys.as_deref())
             }
             // The driver could not describe the statement before it ran: the lookup is tried
             // with the cursor open, which a driver with one active statement refuses (the
             // result is then of unknown source).
             _ => {
                 let sources = column_sources(&mut cursor, types.len() as u16);
-                attach_origins(connection, &mut columns, &sources)
+                self.attach_origins(&mut columns, &sources, options, cancel)?
             }
         };
+        *self.running.lock() = None;
         self.cursor = Some(OdbcCursor { cursor, types });
         let Some((rows, exhausted)) = self.read_cursor(options.max_rows, cancel)? else {
             return Ok(None);
@@ -371,6 +399,86 @@ impl OdbcConnection {
             truncated: !exhausted,
             describes_source,
         }))
+    }
+
+    /// Reads one result set, stopping one row past the cap so truncation is known rather than
+    /// guessed.
+    fn read_result_set(
+        &self,
+        cursor: &mut impl Cursor,
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<DriverResult> {
+        let (mut columns, types) = describe_result(cursor)?;
+        let sources = column_sources(cursor, types.len() as u16);
+
+        let mut rows = Vec::new();
+        let truncated = read_rows(cursor, &types, options.max_rows, cancel, &mut |values| {
+            rows.push(values);
+            Ok(())
+        })?;
+        // The keys are asked once the rows are read: a driver with one active statement per
+        // connection may refuse a catalogue call while rows are pending.
+        let describes_source = self.attach_origins(&mut columns, &sources, options, cancel)?;
+        Ok(DriverResult::Rows {
+            columns,
+            rows,
+            truncated,
+            describes_source,
+        })
+    }
+
+    /// The primary keys of the base tables `sources` name, one `SQLPrimaryKeys` each, every one
+    /// on a published statement bounded by the command timeout (Stop and the deadline reach
+    /// it); `None` when no column has a base table or a key could not be read. Stop between
+    /// the lookups is the command's error.
+    fn read_table_keys(
+        &self,
+        sources: &[ColumnSourceAttributes],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Option<Vec<TableKey>>> {
+        let mut keys: Vec<TableKey> = Vec::new();
+        for source in sources.iter().filter(|s| !s.base_table.is_empty()) {
+            let table = (
+                source.catalog.clone(),
+                source.schema.clone(),
+                source.base_table.clone(),
+            );
+            if keys.iter().any(|(t, _)| *t == table) {
+                continue;
+            }
+            cancel.check()?;
+            let Ok(statement) = self.published_statement(options) else {
+                return Ok(None);
+            };
+            let key = primary_key_columns(statement, &table.0, &table.1, &table.2);
+            cancel.check()?;
+            match key {
+                Ok(key) => keys.push((table, key)),
+                Err(_) => return Ok(None),
+            }
+        }
+        Ok((!keys.is_empty()).then_some(keys))
+    }
+
+    /// Gives each column the origin the driver reported, its key flag from `SQLPrimaryKeys` of
+    /// its base table; whether the result is described at all (some column has a base table
+    /// and every base table's key could be read).
+    fn attach_origins(
+        &self,
+        columns: &mut [DriverColumn],
+        sources: &[ColumnSourceAttributes],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+    ) -> GgsResult<bool> {
+        let keys = self.read_table_keys(sources, options, cancel)?;
+        Ok(apply_origins(
+            &self.connection,
+            columns,
+            sources,
+            keys.as_deref(),
+        ))
     }
 
     /// Runs one command, handing over each result set as soon as it is read: a later result
@@ -396,12 +504,7 @@ impl OdbcConnection {
         {
             // A procedure or a driver that accepts batches can answer with several result sets.
             loop {
-                on_result(read_result_set(
-                    &self.connection,
-                    &mut cursor,
-                    options,
-                    cancel,
-                )?);
+                on_result(self.read_result_set(&mut cursor, options, cancel)?);
                 match cursor.more_results().map_err(map_error)? {
                     Some(next) => cursor = next,
                     None => break,
@@ -416,33 +519,6 @@ impl OdbcConnection {
         ));
         Ok(())
     }
-}
-
-/// Reads one result set, stopping one row past the cap so truncation is known rather than
-/// guessed.
-fn read_result_set(
-    connection: &Connection<'_>,
-    cursor: &mut impl Cursor,
-    options: &CommandOptions,
-    cancel: &CancellationToken,
-) -> GgsResult<DriverResult> {
-    let (mut columns, types) = describe_result(cursor)?;
-    let sources = column_sources(cursor, types.len() as u16);
-
-    let mut rows = Vec::new();
-    let truncated = read_rows(cursor, &types, options.max_rows, cancel, &mut |values| {
-        rows.push(values);
-        Ok(())
-    })?;
-    // The keys are asked once the rows are read: a driver with one active statement per
-    // connection may refuse a catalogue call while rows are pending.
-    let describes_source = attach_origins(connection, &mut columns, &sources);
-    Ok(DriverResult::Rows {
-        columns,
-        rows,
-        truncated,
-        describes_source,
-    })
 }
 
 /// Reads a result set's rows into `push`, stopping one row past `max_rows` (zero: no cap) so
@@ -480,31 +556,6 @@ fn read_rows(
 /// A base table (catalogue, schema, name) and its primary key's columns.
 type TableKey = ((String, String, String), Vec<String>);
 
-/// The primary keys of the base tables `sources` name, one `SQLPrimaryKeys` each; `None` when no
-/// column has a base table or a key could not be read.
-fn read_table_keys(
-    connection: &Connection<'_>,
-    sources: &[ColumnSourceAttributes],
-) -> Option<Vec<TableKey>> {
-    let mut keys: Vec<TableKey> = Vec::new();
-    for source in sources.iter().filter(|s| !s.base_table.is_empty()) {
-        let table = (
-            source.catalog.clone(),
-            source.schema.clone(),
-            source.base_table.clone(),
-        );
-        if keys.iter().any(|(t, _)| *t == table) {
-            continue;
-        }
-        keys.push((
-            table.clone(),
-            primary_key_columns(connection.preallocate().ok()?, &table.0, &table.1, &table.2)
-                .ok()?,
-        ));
-    }
-    (!keys.is_empty()).then_some(keys)
-}
-
 /// Gives each column the origin the driver reported and its key flag from the base table's
 /// key; whether the result is described at all.
 fn apply_origins(
@@ -523,18 +574,6 @@ fn apply_origins(
         column.origin = origin_of(source, keys, &current);
     }
     true
-}
-
-/// Gives each column the origin the driver reported, its key flag from `SQLPrimaryKeys` of its
-/// base table; whether the result is described at all (some column has a base table and every
-/// base table's key could be read).
-fn attach_origins(
-    connection: &Connection<'_>,
-    columns: &mut [DriverColumn],
-    sources: &[ColumnSourceAttributes],
-) -> bool {
-    let keys = read_table_keys(connection, sources);
-    apply_origins(connection, columns, sources, keys.as_deref())
 }
 
 /// Where each result column comes from, and its base tables' keys (`None` when one could not
@@ -808,6 +847,11 @@ pub(crate) fn stopped(
 }
 
 impl DriverConnection for OdbcConnection {
+    /// A driver with one active statement per connection closes the cursor on the next command.
+    fn keeps_cursor_across_commands(&self) -> bool {
+        !self.single_statement
+    }
+
     fn run(
         &mut self,
         sql: &str,

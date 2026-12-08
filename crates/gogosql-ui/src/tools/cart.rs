@@ -26,6 +26,7 @@ use gogosql_abstractions::{
 use gogosql_data::Session;
 use gogosql_data::admin::Engine;
 use gogosql_persistence::scheduler::{Cart, CartItem};
+use gogosql_transfer::db_copy::CopyTarget;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -309,7 +310,7 @@ fn deployment_script(
                         });
                         for row in rows {
                             line.clear();
-                            line.push_str("\nINSERT INTO ");
+                            line.push_str("INSERT INTO ");
                             line.push_str(&table);
                             line.push_str(" (");
                             line.push_str(list);
@@ -320,8 +321,14 @@ fn deployment_script(
                                 }
                                 line.push_str(&dialect.format_literal(v));
                             }
-                            line.push_str(");");
-                            out.write_all(line.as_bytes())?;
+                            line.push(')');
+                            let statement = dialect.finish_literal_statement(
+                                std::mem::take(&mut line),
+                                gogosql_sql::StatementEnd::Script(";"),
+                            );
+                            out.write_all(b"\n")?;
+                            out.write_all(statement.as_bytes())?;
+                            line = statement;
                         }
                         Ok(())
                     },
@@ -361,9 +368,14 @@ fn script_file(
     }
 }
 
-fn run_script(target: &Session, sql: &str, log: &mut Vec<String>) -> GgsResult<()> {
-    for statement in target.dialect().split(sql) {
-        target.with_connection(|c| c.execute(&statement.text, &[]))?;
+fn run_script(
+    writer: &CopyTarget<'_>,
+    sql: &str,
+    cancel: &CancellationToken,
+    log: &mut Vec<String>,
+) -> GgsResult<()> {
+    for statement in writer.session().dialect().split(sql) {
+        writer.run(cancel, |c| c.execute(&statement.text, &[]))?;
         log.push(format!("✓ {}", statement.text.lines().next().unwrap_or("")));
     }
     Ok(())
@@ -393,8 +405,12 @@ fn copy_to(
         return Err(read_only(target));
     }
     let mut log = Vec::new();
+    // Scripts, DDL and copies all write through one connection of their own, opened once for
+    // the whole cart and closed at its end: they see each other's work, and none of it lands in
+    // a transaction the user has pending on the target.
+    let writer = CopyTarget::open(target, cancel)?;
     if !cart.pre_script.trim().is_empty() {
-        run_script(target, &cart.pre_script, &mut log)?;
+        run_script(&writer, &cart.pre_script, cancel, &mut log)?;
     }
     let te = Engine::of(&target.provider().id());
     for item in &cart.items {
@@ -420,7 +436,7 @@ fn copy_to(
                 };
                 let rows = gogosql_transfer::db_copy::copy_table(
                     &source,
-                    target,
+                    &writer,
                     &map,
                     &options,
                     cancel,
@@ -428,7 +444,7 @@ fn copy_to(
                 )?;
                 log.push(tf("Cart_LogRows", &[&item.node.name, &rows]));
             } else if item.include_ddl {
-                gogosql_transfer::db_copy::run_prepare_statements(target, &map, mode, cancel)?;
+                gogosql_transfer::db_copy::run_prepare_statements(&writer, &map, mode, cancel)?;
                 log.push(tf("Cart_LogCreated", &[&item.node.name]));
             }
         } else if item.include_ddl {
@@ -438,13 +454,13 @@ fn copy_to(
             }
             if let Some(ddl) = source.script(&item.node, ScriptKind::Create)? {
                 // Routines are sent whole: their bodies hold semicolons.
-                target.with_connection(|c| c.execute(&ddl, &[]))?;
+                writer.run(cancel, |c| c.execute(&ddl, &[]))?;
                 log.push(format!("✓ {}", item.node.name));
             }
         }
     }
     if !cart.post_script.trim().is_empty() {
-        run_script(target, &cart.post_script, &mut log)?;
+        run_script(&writer, &cart.post_script, cancel, &mut log)?;
     }
     Ok(Outcome::Log(log.join("\n")))
 }

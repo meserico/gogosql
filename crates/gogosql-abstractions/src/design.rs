@@ -423,6 +423,9 @@ impl DdlLimitation {
 pub struct DdlScript {
     pub statements: Vec<String>,
     pub limitations: Vec<DdlLimitation>,
+    /// The script opens its own transaction and must apply whole or not at all (a table
+    /// rebuild): the runner stops at the first error and rolls back.
+    pub atomic: bool,
 }
 
 impl DdlScript {

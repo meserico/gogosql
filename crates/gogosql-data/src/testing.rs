@@ -65,6 +65,8 @@ pub struct FakeServer {
     /// Streaming yields one result set and a message, then fails.
     pub partial_then_fail: AtomicBool,
     pub savepoints: AtomicBool,
+    /// What [`DriverConnection::keeps_cursor_across_commands`] answers.
+    pub keeps_cursors: AtomicBool,
     /// What [`DriverConnection::transaction_status`] answers; `None` for an engine that is not asked.
     pub transaction_status: Mutex<Option<crate::driver::ServerTransaction>>,
     /// Run in the middle of every connect, as another thread acting while a connection is made.
@@ -83,6 +85,7 @@ impl FakeServer {
             handler: Mutex::new(Arc::new(default_handler)),
             partial_then_fail: AtomicBool::new(false),
             savepoints: AtomicBool::new(true),
+            keeps_cursors: AtomicBool::new(true),
             transaction_status: Mutex::new(None),
             during_connect: Mutex::new(None),
         })
@@ -221,6 +224,9 @@ impl DriverConnection for FakeConnection {
     fn supports_savepoints(&self) -> bool {
         self.server.savepoints.load(Ordering::SeqCst)
     }
+    fn keeps_cursor_across_commands(&self) -> bool {
+        self.server.keeps_cursors.load(Ordering::SeqCst)
+    }
 }
 
 /// Catalogue: one schema `main` with tables `people` and `pets`; counts its loads.
@@ -347,6 +353,8 @@ pub struct FakeProvider {
     pub fail_connect: AtomicBool,
     /// Offers a plan reader whose EXPLAIN ANALYZE runs the statement (logged), as real engines do.
     pub explains: AtomicBool,
+    /// Its database lives in one connection only (an in-memory database).
+    pub per_connection: AtomicBool,
     /// The provider id it answers: `fake`, or a real engine's id so engine-specific paths (the
     /// MCP wrappers) run over the fake driver.
     pub id: &'static str,
@@ -381,6 +389,7 @@ impl FakeProvider {
             capabilities: ProviderCapabilities::TRANSACTIONS | ProviderCapabilities::CANCEL_QUERY,
             fail_connect: AtomicBool::new(false),
             explains: AtomicBool::new(false),
+            per_connection: AtomicBool::new(false),
             id: "fake",
         })
     }
@@ -394,6 +403,7 @@ impl FakeProvider {
             capabilities: fake.capabilities,
             fail_connect: AtomicBool::new(false),
             explains: AtomicBool::new(false),
+            per_connection: AtomicBool::new(false),
             id,
         })
     }
@@ -417,6 +427,9 @@ impl DatabaseProvider for FakeProvider {
     }
     fn describe_connection(&self, _descriptor: &ConnectionDescriptor) -> String {
         "fake".into()
+    }
+    fn database_is_per_connection(&self, _descriptor: &ConnectionDescriptor) -> bool {
+        self.per_connection.load(Ordering::SeqCst)
     }
     fn connect(
         &self,

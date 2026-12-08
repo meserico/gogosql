@@ -169,7 +169,7 @@ impl SqlServerConnection {
         cancel: &CancellationToken,
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>)> {
         let (results, messages, failure) =
-            self.execute_partial(sql, params, options, cancel, None)?;
+            self.execute_partial(sql, params, options, cancel, None, Bound::Interruptible)?;
         match failure {
             Some(error) => Err(error),
             None => Ok((results, messages)),
@@ -180,7 +180,7 @@ impl SqlServerConnection {
     /// whose second statement fails still shows the first statement's result. The outer `Err` is
     /// for failures before anything could be read (no connection, cancelled up front, timeout).
     /// With a `sink`, the first result set's rows go to it batch by batch as they arrive
-    /// instead of being kept.
+    /// instead of being kept. `bound` says how the batch may be cut off (see [`Bound`]).
     fn execute_partial(
         &mut self,
         sql: &str,
@@ -188,6 +188,7 @@ impl SqlServerConnection {
         options: &CommandOptions,
         cancel: &CancellationToken,
         mut sink: Option<&mut StreamSink<'_>>,
+        bound: Bound,
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
         cancel.check()?;
         // A Stop that landed after the previous batch had finished (or while the session was
@@ -206,14 +207,17 @@ impl SqlServerConnection {
         let reset_notice = std::mem::take(&mut self.session_reset).then(session_reset_notice);
         let (text, binds) = rewrite_parameters(sql, params);
 
-        // Cancelling shuts the socket down from whichever thread cancels.
-        let socket = self.socket.clone();
-        let cancelled = self.cancelled.clone();
-        let registration = cancel.on_cancel(move || {
-            cancelled.store(true, Ordering::SeqCst);
-            if let Some(s) = socket.lock().as_ref() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
-            }
+        // Cancelling the user's command shuts the socket down from whichever thread cancels. An
+        // optional step is never interrupted on the wire: its bound lives on the server.
+        let registration = (bound == Bound::Interruptible).then(|| {
+            let socket = self.socket.clone();
+            let cancelled = self.cancelled.clone();
+            cancel.on_cancel(move || {
+                cancelled.store(true, Ordering::SeqCst);
+                if let Some(s) = socket.lock().as_ref() {
+                    let _ = s.shutdown(std::net::Shutdown::Both);
+                }
+            })
         });
 
         self.tap.clear();
@@ -240,7 +244,9 @@ impl SqlServerConnection {
                 })
             })
         }));
-        cancel.unregister(registration);
+        if let Some(registration) = registration {
+            cancel.unregister(registration);
+        }
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(panic) => {
@@ -283,16 +289,17 @@ impl SqlServerConnection {
                 return Err(gogosql_data::cancel::timeout_error(options.timeout_seconds));
             }
             Some((sets, Some(error))) => {
-                let failure = if self.cancelled.load(Ordering::SeqCst) || cancel.is_cancelled() {
+                let stopped = self.cancelled.load(Ordering::SeqCst) || cancel.is_cancelled();
+                let wire_broken = matches!(
+                    error,
+                    tiberius::error::Error::Io { .. } | tiberius::error::Error::Protocol(_)
+                );
+                if drops_wire(bound, stopped, wire_broken) {
                     self.drop_client();
+                }
+                let failure = if stopped && bound == Bound::Interruptible {
                     GgsError::Cancelled
                 } else {
-                    if matches!(
-                        error,
-                        tiberius::error::Error::Io { .. } | tiberius::error::Error::Protocol(_)
-                    ) {
-                        self.drop_client();
-                    }
                     translate_in(error, sql)
                 };
                 (sets, Some(failure))
@@ -343,7 +350,7 @@ impl SqlServerConnection {
     ) -> GgsResult<(Vec<DriverResult>, Vec<String>, Option<GgsError>)> {
         let mode_change = plan_mode_change(sql);
         let (mut results, messages, failure) =
-            self.execute_partial(sql, params, options, cancel, None)?;
+            self.execute_partial(sql, params, options, cancel, None, Bound::Interruptible)?;
         if let Some(on) = mode_change
             && failure.is_none()
         {
@@ -386,8 +393,11 @@ impl SqlServerConnection {
     /// Asks the engine where the first result's columns come from. Errors mean "it cannot say"
     /// (a temporary table, a dynamic statement), never a failure of the user's statement.
     ///
-    /// It runs under the statement's Stop token and a short timeout (the statement's own when
-    /// shorter), since it is optional work that a schema lock could otherwise hold forever.
+    /// It is optional work, so it is bounded on the server and never by cutting the wire: a
+    /// `SET LOCK_TIMEOUT` makes a schema lock end it with error 1222 while the session (its
+    /// temporary tables and SET options) survives. Stop is checked before and after it; the
+    /// client-side timeout is only a much longer hard bound against a server that stops
+    /// answering.
     fn describe(
         &mut self,
         sql: &str,
@@ -397,7 +407,7 @@ impl SqlServerConnection {
         if let Some(cached) = self.describe_cache.get(sql) {
             return cached.clone();
         }
-        let described = self.describe_uncached(sql, describe_timeout(options), cancel);
+        let described = self.describe_uncached(sql, describe_lock_timeout_ms(options), cancel);
         if cancel.is_cancelled() {
             // A Stop is not an answer: try again next time.
             return described;
@@ -413,22 +423,27 @@ impl SqlServerConnection {
     fn describe_uncached(
         &mut self,
         sql: &str,
-        timeout_seconds: u32,
+        lock_timeout_ms: u32,
         cancel: &CancellationToken,
     ) -> Option<Vec<Option<ColumnOrigin>>> {
         let options = CommandOptions {
-            timeout_seconds,
+            timeout_seconds: DESCRIBE_HARD_LIMIT_SECONDS,
             ..CommandOptions::default()
         };
         let params: Vec<Parameter> = vec![("@describe_sql".into(), Value::Text(sql.to_string()))];
-        let (results, _) = self
-            .execute(
-                "EXEC sp_describe_first_result_set @tsql = @describe_sql, @params = NULL, @browse_information_mode = 1",
+        let (results, _, failure) = self
+            .execute_partial(
+                &describe_batch(lock_timeout_ms),
                 &params,
                 &options,
                 cancel,
+                None,
+                Bound::ServerSide,
             )
             .ok()?;
+        if failure.is_some() || cancel.is_cancelled() {
+            return None;
+        }
         let DriverResult::Rows { columns, rows, .. } = results
             .into_iter()
             .find(|r| matches!(r, DriverResult::Rows { .. }))?
@@ -439,15 +454,54 @@ impl SqlServerConnection {
     }
 }
 
-/// The longest the optional result description may take, in seconds.
+/// How a batch may be cut off before it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// The user's own command: Stop and the timeout shut the socket down, and the session is
+    /// reopened (and reported as reset) on the next command.
+    Interruptible,
+    /// An optional step the driver adds after the user's statement: bounded on the server, so
+    /// neither Stop nor a server error ever costs the session. Only the hard client limit, which
+    /// fires when the server stops answering, still drops the wire.
+    ServerSide,
+}
+
+/// Whether a batch that ended in an error leaves a wire that must be dropped: a broken one
+/// always, a stopped one only when Stop had shut it down (an interruptible batch).
+pub fn drops_wire(bound: Bound, stopped: bool, wire_broken: bool) -> bool {
+    wire_broken || (stopped && bound == Bound::Interruptible)
+}
+
+/// The longest the optional result description may wait on a lock, in seconds.
 pub const DESCRIBE_TIMEOUT_SECONDS: u32 = 10;
 
-/// The description's timeout: the fixed bound, or the statement's own when that is shorter.
-pub fn describe_timeout(options: &CommandOptions) -> u32 {
-    match options.timeout_seconds {
+/// The client-side hard bound of the description, for a server that stops answering.
+pub const DESCRIBE_HARD_LIMIT_SECONDS: u32 = 120;
+
+/// The description's lock timeout in milliseconds: the fixed bound, or the statement's own
+/// timeout when that is shorter.
+pub fn describe_lock_timeout_ms(options: &CommandOptions) -> u32 {
+    let seconds = match options.timeout_seconds {
         0 => DESCRIBE_TIMEOUT_SECONDS,
         own => own.min(DESCRIBE_TIMEOUT_SECONDS),
-    }
+    };
+    seconds * 1000
+}
+
+/// The description batch: `sp_describe_first_result_set` under a lock timeout, inside TRY so a
+/// failure never aborts the batch. It runs with a parameter, so through `sp_executesql`, whose
+/// scope the `SET LOCK_TIMEOUT` does not outlive: the session's own lock timeout is back once
+/// the batch ends (`SET LOCK_TIMEOUT` takes no variable, so it could not be restored by hand).
+pub fn describe_batch(lock_timeout_ms: u32) -> String {
+    format!(
+        "SET LOCK_TIMEOUT {lock_timeout_ms}; \
+         BEGIN TRY \
+         EXEC sp_describe_first_result_set @tsql = @describe_sql, @params = NULL, \
+         @browse_information_mode = 1; \
+         END TRY BEGIN CATCH \
+         RETURN; \
+         END CATCH;"
+    )
 }
 
 /// Reads `sp_describe_first_result_set` rows into one origin per visible column, in order.
@@ -487,15 +541,22 @@ pub fn origins_from_description(
     // Browse mode lists every column of the key it uses, adding the ones the query left out as
     // hidden rows: the key's size per table, so a result holding only part of it is not
     // taken for keyed.
-    let mut key_sizes: std::collections::HashMap<(Option<String>, Option<String>, String), usize> =
+    // A key column selected twice is still one column of the key: count distinct sources.
+    type TableKey = (Option<String>, Option<String>, String);
+    let mut key_columns: std::collections::HashMap<TableKey, std::collections::HashSet<String>> =
         Default::default();
     for row in rows.iter().filter(|row| flag(row, unique)) {
-        if let Some(table) = text(row, table) {
-            *key_sizes
+        if let (Some(table), Some(source)) = (text(row, table), text(row, column)) {
+            key_columns
                 .entry((text(row, database), text(row, schema), table))
-                .or_default() += 1;
+                .or_default()
+                .insert(source);
         }
     }
+    let key_sizes: std::collections::HashMap<TableKey, usize> = key_columns
+        .into_iter()
+        .map(|(table, columns)| (table, columns.len()))
+        .collect();
     let mut visible: Vec<(i64, Option<ColumnOrigin>)> = rows
         .iter()
         // Browse mode adds the key columns the query left out as hidden ones; they are not part
@@ -928,8 +989,14 @@ impl DriverConnection for SqlServerConnection {
             failure: None,
             cancel,
         };
-        let (_, _, failure) =
-            self.execute_partial(sql, params, options, cancel, Some(&mut sink))?;
+        let (_, _, failure) = self.execute_partial(
+            sql,
+            params,
+            options,
+            cancel,
+            Some(&mut sink),
+            Bound::Interruptible,
+        )?;
         if let Some(error) = sink.failure.take().or(failure) {
             return Err(error);
         }
@@ -1134,11 +1201,32 @@ mod tests {
     #[test]
     fn the_description_is_always_bounded() {
         let mut options = CommandOptions::default();
-        assert_eq!(describe_timeout(&options), DESCRIBE_TIMEOUT_SECONDS);
+        assert_eq!(
+            describe_lock_timeout_ms(&options),
+            DESCRIBE_TIMEOUT_SECONDS * 1000
+        );
         options.timeout_seconds = 3;
-        assert_eq!(describe_timeout(&options), 3);
+        assert_eq!(describe_lock_timeout_ms(&options), 3000);
         options.timeout_seconds = 600;
-        assert_eq!(describe_timeout(&options), DESCRIBE_TIMEOUT_SECONDS);
+        assert_eq!(
+            describe_lock_timeout_ms(&options),
+            DESCRIBE_TIMEOUT_SECONDS * 1000
+        );
+        let batch = describe_batch(3000);
+        assert!(batch.contains("SET LOCK_TIMEOUT 3000;"));
+        assert!(batch.contains("BEGIN TRY"));
+    }
+
+    #[test]
+    fn a_failed_or_stopped_description_keeps_the_session() {
+        // Stop, a lock timeout or any server error during the description never drops the wire
+        // (and so never marks the session as reset); only a broken wire does.
+        assert!(!drops_wire(Bound::ServerSide, true, false));
+        assert!(!drops_wire(Bound::ServerSide, false, false));
+        assert!(drops_wire(Bound::ServerSide, false, true));
+        // The user's own command still drops the wire Stop shut down.
+        assert!(drops_wire(Bound::Interruptible, true, false));
+        assert!(!drops_wire(Bound::Interruptible, false, false));
     }
 
     #[test]
@@ -1276,6 +1364,17 @@ mod tests {
         // The hidden `k` is the rest of the key: the visible `id` alone is only part of it.
         assert_eq!(id.key_columns, Some(2));
         assert!(origins[1].is_none());
+
+        // The key column selected twice (`SELECT id, id AS copy, label`) is still one key column.
+        let mut twice = rows.clone();
+        let mut copy = rows[1].clone();
+        copy[1] = Value::Int(4);
+        copy[2] = t("copy");
+        twice.push(copy);
+        let origins = origins_from_description(&columns, &twice);
+        assert_eq!(origins.len(), 3);
+        assert_eq!(origins[0].as_ref().unwrap().key_columns, Some(2));
+        assert_eq!(origins[2].as_ref().unwrap().key_columns, Some(2));
     }
 
     #[test]

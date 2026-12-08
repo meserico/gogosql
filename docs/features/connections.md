@@ -80,7 +80,7 @@ Reaches a database server through an SSH host.
     is always refused.
 - **Engines:** network engines (PostgreSQL, MySQL/MariaDB, SQL Server, Oracle).
 - **Notes:** a SQL Server named instance (`host\instance`) cannot be tunnelled; use `host,port`.
-- **Connect timeout:** MySQL/MariaDB and Oracle give up on a server that does not answer after
+- **Connect timeout:** ODBC asks the driver for a 15-second login timeout. MySQL/MariaDB and Oracle give up on a server that does not answer after
   15 seconds, rather than waiting for the system's TCP timeout. On MySQL/MariaDB the bound also
   covers the handshake (a port that accepts the connection but never greets, such as an HTTPS
   port or a tunnel whose far end is down) and is lifted once connected, so queries are bounded
@@ -156,7 +156,9 @@ Options applied to every new connection to the server.
   - **SQL run after connecting**: any statements, run in order after connecting.
   - **Keep-alive (s)**: pings the idle connection at that interval. A ping that gets no answer
     within 5 seconds counts as a dropped connection, so a connection a firewall dropped silently
-    is noticed instead of blocking the session.
+    is noticed instead of blocking the session; reconnecting it runs on its own thread, so the
+    other connections keep being pinged meanwhile. A connection holding a result kept open for
+    "Load more" is not pinged (it is in use).
   - **When the connection drops**: Never reconnect, Reconnect, or Reconnect and retry the
     statement.
 - **Notes:** if the connection drops with a transaction open, GoGoSql says the server rolled it

@@ -57,7 +57,9 @@ Each editor can switch off auto-commit, so changes stay in an open transaction u
   `SET IMPLICIT_TRANSACTIONS ON`. After each run the server is asked (`@@autocommit`;
   `@@TRANCOUNT` and `@@OPTIONS`), so a mode set by a procedure or by the SQL run after
   connecting is seen as well; any change then enables Commit and Rollback, the quit warning
-  lists it and idle disconnect leaves the connection alone.
+  lists it and idle disconnect leaves the connection alone. A grid save made in such a mode
+  while nothing is pending runs as the engine's own transaction (no savepoint, which SQL Server
+  refuses outside a transaction) and stays pending until Commit.
 
 ## Run options: stop on error, commit every N
 
@@ -121,7 +123,9 @@ Suggestions for keywords, schemas, tables, views and columns while typing.
 
 - **Where:** automatic while typing; Ctrl+Space on demand.
 - **How:**
-  - Columns of a table are offered after its alias (`o.` lists the columns of `orders o`).
+  - Columns of a table are offered after its alias (`o.` lists the columns of `orders o`). The
+    statement around the caret is found with the engine's own comment and string rules, so a
+    `;` inside a MySQL `#` comment or a `'it\'s;'` string does not end it.
   - Saved queries with a `-- keyword: name` line expand when you type the name and Tab. The
     expansion is the query without that header line (a line of the same shape further down is
     kept); the folder is scanned in the background without following links.

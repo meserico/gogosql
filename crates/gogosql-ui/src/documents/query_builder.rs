@@ -114,6 +114,7 @@ impl QueryTable {
         QuerySource {
             name: self.node.name.clone(),
             schema_name: self.node.schema_name.clone(),
+            catalog_name: None,
             alias: self.alias.clone(),
         }
     }

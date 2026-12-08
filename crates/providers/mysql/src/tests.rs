@@ -233,6 +233,17 @@ fn an_offset_timestamp_is_written_in_utc_and_moved_to_the_session_zone() {
 }
 
 #[test]
+fn an_offset_timestamp_in_range_uses_the_session_zone_rules_at_its_own_date() {
+    // 2024-01-15T10:00:00.25+01:00 is 09:00:00.25 UTC: the server applies the zone's offset of
+    // 15 January, whatever the offset on the day the statement runs.
+    let value = chrono::DateTime::parse_from_rfc3339("2024-01-15T10:00:00.25+01:00").unwrap();
+    assert_eq!(
+        dialect().format_literal(&Value::DateTimeTz(value)),
+        "FROM_UNIXTIME(1705309200.250000)"
+    );
+}
+
+#[test]
 fn a_procedure_is_called_with_call() {
     let procedure = RoutineDefinition {
         name: "purge".into(),
@@ -761,4 +772,43 @@ fn a_server_that_never_greets_fails_the_handshake_instead_of_hanging() {
     assert!(connect_live(short).is_err());
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     drop(holder.join());
+}
+
+#[test]
+fn a_zoned_value_outside_the_timestamp_range_uses_the_session_zone_rules() {
+    use crate::dialect::SessionZone;
+    // 1969-07-20T20:17:00Z: Rome was on summer time (+02:00) that day.
+    let value = chrono::DateTime::parse_from_rfc3339("1969-07-20T20:17:00+00:00").unwrap();
+    let rome = MySqlDialect::for_session(false, true, SessionZone::parse("Europe/Rome", ""));
+    assert_eq!(
+        rome.format_literal(&Value::DateTimeTz(value)),
+        "CAST('1969-07-20 22:17:00' AS DATETIME(6))"
+    );
+    // SYSTEM reads the server's own zone; a fixed offset is used as it is.
+    assert_eq!(
+        SessionZone::parse("SYSTEM", "UTC"),
+        SessionZone::Named(chrono_tz::UTC)
+    );
+    let fixed = MySqlDialect::for_session(false, true, SessionZone::parse("-05:30", ""));
+    assert_eq!(
+        fixed.format_literal(&Value::DateTimeTz(value)),
+        "CAST('1969-07-20 14:47:00' AS DATETIME(6))"
+    );
+    // A zone name the database does not hold keeps the server-side fallback.
+    assert_eq!(SessionZone::parse("CEST", ""), SessionZone::Unknown);
+}
+
+#[test]
+fn a_set_of_the_zone_or_mode_refreshes_the_dialect() {
+    use crate::changes_dialect;
+    assert!(changes_dialect("SET time_zone = 'Europe/Rome'"));
+    assert!(changes_dialect(
+        "set @@session.sql_mode = 'NO_BACKSLASH_ESCAPES'"
+    ));
+    assert!(changes_dialect(
+        "SET SESSION TIME_ZONE='+02:00', autocommit = 1"
+    ));
+    assert!(!changes_dialect("SET autocommit = 1"));
+    assert!(!changes_dialect("SETTINGS time_zone"));
+    assert!(!changes_dialect("SELECT @@time_zone"));
 }

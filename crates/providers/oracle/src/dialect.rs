@@ -15,6 +15,87 @@ use std::sync::{Arc, LazyLock};
 /// The identifier of the Oracle engine, persisted in saved connections.
 pub const PROVIDER_KEY: &str = "oracle";
 
+/// The longest string literal Oracle's SQL accepts, in bytes.
+const LITERAL_MAX_BYTES: usize = 4000;
+
+/// The longest RAW literal (`HEXTORAW`) Oracle's SQL accepts, in bytes.
+const RAW_LITERAL_MAX_BYTES: usize = 2000;
+
+/// Marks a binary literal too long for SQL, for [`large_blobs_in_plsql`].
+const LARGE_BLOB_MARK: &str = "/*ggs:blob*/";
+
+/// Hex digits per `DBMS_LOB.APPEND` piece: a PL/SQL literal holds up to 32767 bytes.
+const PLSQL_HEX_PIECE: usize = 32_000;
+
+/// Rewrites a statement whose marked binary literals are too long for SQL into an anonymous
+/// PL/SQL block (ending `END;`) that builds each one as a temporary BLOB; `Err` gives back a
+/// statement with nothing to build. The marks are found only outside quoted strings and quoted
+/// names, so a text value that spells one stays text.
+pub fn large_blobs_in_plsql(statement: String) -> Result<String, String> {
+    if !statement.contains(LARGE_BLOB_MARK) {
+        return Err(statement);
+    }
+    let mut body = String::with_capacity(statement.len());
+    let mut blobs: Vec<&str> = Vec::new();
+    let mut quote: Option<u8> = None;
+    let bytes = statement.as_bytes();
+    let mut i = 0;
+    let mut copied = 0;
+    let opening = format!("{LARGE_BLOB_MARK}HEXTORAW('");
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'\'' || b == b'"' => quote = Some(b),
+            None if statement[i..].starts_with(&opening) => {
+                let start = i + opening.len();
+                if let Some(len) = statement[start..].find('\'') {
+                    body.push_str(&statement[copied..i]);
+                    blobs.push(&statement[start..start + len]);
+                    body.push_str(&format!("ggs_blob_{}", blobs.len()));
+                    // Past the closing quote and parenthesis.
+                    i = start + len + 2;
+                    copied = i;
+                    continue;
+                }
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    if blobs.is_empty() {
+        return Err(statement);
+    }
+    body.push_str(&statement[copied..]);
+    let mut block = String::with_capacity(statement.len() + 256 * (blobs.len() + 1));
+    block.push_str("DECLARE\n");
+    for n in 1..=blobs.len() {
+        block.push_str(&format!("    ggs_blob_{n} BLOB;\n"));
+    }
+    block.push_str("BEGIN\n");
+    for (n, hex) in blobs.iter().enumerate() {
+        let n = n + 1;
+        block.push_str(&format!(
+            "    DBMS_LOB.CREATETEMPORARY(ggs_blob_{n}, TRUE);\n"
+        ));
+        for piece in hex.as_bytes().chunks(PLSQL_HEX_PIECE) {
+            block.push_str(&format!("    DBMS_LOB.APPEND(ggs_blob_{n}, HEXTORAW('"));
+            // Hex digits are ASCII: every chunk is valid text.
+            block.push_str(std::str::from_utf8(piece).unwrap_or_default());
+            block.push_str("'));\n");
+        }
+    }
+    block.push_str("    ");
+    block.push_str(&body);
+    block.push_str(";\n");
+    for n in 1..=blobs.len() {
+        block.push_str(&format!("    DBMS_LOB.FREETEMPORARY(ggs_blob_{n});\n"));
+    }
+    block.push_str("END;");
+    Ok(block)
+}
+
 /// SQL rules of Oracle. Stateless, so one shared instance serves every session.
 pub struct OracleDialect {
     options: SplitterOptions,
@@ -162,8 +243,61 @@ impl Dialect for OracleDialect {
         if value { "1" } else { "0" }.to_string()
     }
 
+    /// A value over the 2000 bytes a RAW literal may hold has no SQL form at all (SQL cannot
+    /// join BLOBs): it is marked here, and [`Dialect::finish_literal_statement`] builds it in a
+    /// PL/SQL block around the statement.
     fn binary_literal(&self, value: &[u8]) -> String {
+        if value.len() > RAW_LITERAL_MAX_BYTES {
+            return format!("{LARGE_BLOB_MARK}HEXTORAW('{}')", hex_upper(value));
+        }
         format!("HEXTORAW('{}')", hex_upper(value))
+    }
+
+    /// A statement holding marked large binary values becomes an anonymous block: each value
+    /// is a temporary BLOB built with `DBMS_LOB.APPEND` of RAW pieces, and the statement uses
+    /// the variable. The block ends with the slash line every Oracle script ends PL/SQL with.
+    fn finish_literal_statement(
+        &self,
+        statement: String,
+        end: gogosql_sql::StatementEnd<'_>,
+    ) -> String {
+        match large_blobs_in_plsql(statement) {
+            Ok(block) => match end {
+                gogosql_sql::StatementEnd::Script(_) => block + "\n/",
+                gogosql_sql::StatementEnd::Executed => block,
+            },
+            Err(mut statement) => {
+                if let gogosql_sql::StatementEnd::Script(terminator) = end {
+                    statement.push_str(terminator);
+                }
+                statement
+            }
+        }
+    }
+
+    /// Oracle refuses a string literal over 4000 bytes (ORA-01704). A longer value is written as
+    /// a concatenation of CLOB pieces, each a literal within the limit, so a generated INSERT
+    /// of a long text reads back the same value.
+    fn escape_literal(&self, value: &str) -> String {
+        if value.len() <= LITERAL_MAX_BYTES {
+            return gogosql_sql::dialect::standard_literal(value);
+        }
+        let mut out = String::with_capacity(value.len() + value.len() / 256 + 16);
+        let mut start = 0;
+        while start < value.len() {
+            let mut end = (start + LITERAL_MAX_BYTES).min(value.len());
+            while !value.is_char_boundary(end) {
+                end -= 1;
+            }
+            if start > 0 {
+                out.push_str(" || ");
+            }
+            out.push_str("TO_CLOB(");
+            out.push_str(&gogosql_sql::dialect::standard_literal(&value[start..end]));
+            out.push(')');
+            start = end;
+        }
+        out
     }
 
     /// A typed literal, because a plain string is converted through the session's NLS date
@@ -406,6 +540,51 @@ mod tests {
     }
 
     #[test]
+    fn a_text_over_the_literal_limit_is_written_in_clob_pieces() {
+        let d = OracleDialect::instance();
+        assert_eq!(d.escape_literal("it's"), "'it''s'");
+        // 4001 bytes, with a two-byte character across the 4000-byte boundary.
+        let value = format!("{}é{}", "a".repeat(3999), "b");
+        let literal = d.escape_literal(&value);
+        assert_eq!(
+            literal,
+            format!("TO_CLOB('{}') || TO_CLOB('éb')", "a".repeat(3999))
+        );
+    }
+
+    #[test]
+    fn a_long_binary_value_is_built_in_a_plsql_block() {
+        let d = OracleDialect::instance();
+        assert_eq!(d.binary_literal(&[0xAB; 2]), "HEXTORAW('ABAB')");
+        let big = d.binary_literal(&[0x01; 20_000]);
+        let statement = format!(
+            "INSERT INTO \"T\" (\"A\", \"B\") VALUES ('/*ggs:blob*/HEXTORAW(''00'')', {big})"
+        );
+        let block = d.finish_literal_statement(statement, gogosql_sql::StatementEnd::Script(""));
+        assert!(
+            block.starts_with("DECLARE\n    ggs_blob_1 BLOB;\nBEGIN\n"),
+            "{block}"
+        );
+        assert_eq!(block.matches("DBMS_LOB.APPEND(ggs_blob_1").count(), 2);
+        assert!(block.contains("VALUES ('/*ggs:blob*/HEXTORAW(''00'')', ggs_blob_1);\n"));
+        assert!(block.ends_with("END;\n/"));
+        // Nothing to build: the statement is left alone.
+        assert_eq!(
+            d.finish_literal_statement(
+                "SELECT 1 FROM dual".into(),
+                gogosql_sql::StatementEnd::Script(";")
+            ),
+            "SELECT 1 FROM dual;"
+        );
+        // Executed on its own, the block has no slash line.
+        let executed = d.finish_literal_statement(
+            format!("INSERT INTO t VALUES ({big})"),
+            gogosql_sql::StatementEnd::Executed,
+        );
+        assert!(executed.ends_with("END;"), "{executed}");
+    }
+
+    #[test]
     fn binds_parameters_without_their_colon() {
         let d = OracleDialect::instance();
         assert_eq!(d.parameter_reference("p0"), ":p0");
@@ -498,6 +677,7 @@ mod tests {
             from: Some(QuerySource {
                 name: "T".into(),
                 schema_name: None,
+                catalog_name: None,
                 alias: "t".into(),
             }),
             row_limit: Some(10),

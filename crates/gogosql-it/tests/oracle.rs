@@ -1001,3 +1001,43 @@ fn mcp_cycle_thirteen_wrapped_and_quoted_routines_are_refused() {
     try_raw(&s, "DROP FUNCTION mcp_c13_wrapped");
     try_raw(&s, "DROP FUNCTION \"mcp_c13_q\"");
 }
+
+/// A binary value over the 2000 bytes a RAW literal may hold is written by the dialect as a
+/// PL/SQL block that builds the BLOB, and the script runs and stores every byte.
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn transfer_long_blob_literal_runs_as_plsql() {
+    let s = session();
+    let _ = s.with_connection(|c| c.execute("DROP TABLE long_blob PURGE", &[]));
+    exec_raw(&s, "CREATE TABLE long_blob (id NUMBER PRIMARY KEY, b BLOB)");
+    let bytes: Vec<u8> = (0..70_000u32).map(|i| (i % 251) as u8).collect();
+    let d = s.dialect();
+    let statement = d.finish_literal_statement(
+        format!(
+            "INSERT INTO long_blob (id, b) VALUES (1, {})",
+            d.format_literal(&Value::Bytes(bytes.clone()))
+        ),
+        gogosql_sql::StatementEnd::Script(""),
+    );
+    assert!(statement.starts_with("DECLARE"), "{}", &statement[..80]);
+    run(&s, &statement);
+    // The same value through a data copy: the block is executed on its own.
+    exec_raw(&s, "DELETE FROM long_blob");
+    exec_raw(
+        &s,
+        &d.finish_literal_statement(
+            format!(
+                "INSERT INTO long_blob (id, b) VALUES (1, {})",
+                d.format_literal(&Value::Bytes(bytes.clone()))
+            ),
+            gogosql_sql::StatementEnd::Executed,
+        ),
+    );
+    let r = rows(
+        &s,
+        "SELECT DBMS_LOB.GETLENGTH(b), RAWTOHEX(DBMS_LOB.SUBSTR(b, 4, 69997)) FROM long_blob",
+    );
+    assert_eq!(r[0][0].as_deref(), Some("70000"));
+    let tail: String = bytes[69_996..].iter().map(|b| format!("{b:02X}")).collect();
+    assert_eq!(r[0][1].as_deref(), Some(tail.as_str()));
+}

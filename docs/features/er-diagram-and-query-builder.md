@@ -146,4 +146,10 @@ Sketch relationships and new tables from the diagram; nothing changes until you 
   PostgreSQL `E'…'`), so values survive the round trip. A LIKE pattern holding an unescaped
   wildcard of the engine (`%`, `_`, and `[` on SQL Server) or a backslash without `ESCAPE` is
   listed as not representable, as are `TOP n PERCENT`, `WITH TIES` and a `TOP` in the first part
-  of a combined query (it limits that part only).
+  of a combined query (it limits that part only). Numbers, parameters and value keywords
+  (`NULL`, `TRUE`, `CURRENT_DATE`…) are never read as columns: `WHERE 1 = 1` or `SELECT 0 AS
+  flag` is listed as not representable. A `*` next to other columns is listed too (a lone `*`
+  is every column). `ORDER BY n` counts the statement's own select-list items and is read only
+  when item `n` was read as a plain column, otherwise it is listed. A three-part source
+  (`db.dbo.t`) keeps its database; `db..t` is listed. An empty string in an IN list
+  (`IN ('', 'x')`) is kept as a value.

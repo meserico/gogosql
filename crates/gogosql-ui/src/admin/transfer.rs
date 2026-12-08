@@ -228,6 +228,13 @@ impl TransferData {
             .owner(target.id().to_string());
         self.running = Some(state.spawn(descriptor, move |_, cancel| {
             let mut total = 0u64;
+            // One connection of the copy's own for the whole run, closed at its end.
+            let copy_target = db_copy::CopyTarget::open(&target, cancel).inspect_err(|e| {
+                log.lock().push(
+                    false,
+                    &format!("✗ {}", crate::results::file_io::error_text(e)),
+                );
+            })?;
             for map in &maps {
                 log.lock().push(
                     true,
@@ -237,11 +244,12 @@ impl TransferData {
                 let log2 = log.clone();
                 let ctx2 = ctx.clone();
                 let name = map.target_name.clone();
-                let n = db_copy::copy_table(&source, &target, map, &options, cancel, &mut |w| {
-                    log2.lock()
-                        .push_progress(&format!("   {name}: "), format!("   {name}: {w}"));
-                    ctx2.request_repaint();
-                });
+                let n =
+                    db_copy::copy_table(&source, &copy_target, map, &options, cancel, &mut |w| {
+                        log2.lock()
+                            .push_progress(&format!("   {name}: "), format!("   {name}: {w}"));
+                        ctx2.request_repaint();
+                    });
                 match n {
                     Ok(n) => {
                         total += n;

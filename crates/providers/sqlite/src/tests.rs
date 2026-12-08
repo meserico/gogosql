@@ -1217,6 +1217,61 @@ fn the_table_definition_reads_check_and_unique_constraints_from_the_ddl() {
 }
 
 #[test]
+fn a_rebuild_whose_copy_refuses_a_row_rolls_back_and_restores_foreign_keys() {
+    use gogosql_data::DriverConnection;
+    let mut conn = SqliteConnection::open_in_memory().unwrap();
+    run(
+        &mut conn,
+        "PRAGMA foreign_keys = ON;
+         CREATE TABLE t (id INTEGER PRIMARY KEY, qty INT CONSTRAINT ck_qty CHECK (qty > 0));
+         INSERT INTO t (qty) VALUES (1), (5);",
+    );
+    let dialect = SqliteDialect::instance();
+    let node = find(&mut conn, "t", MetadataNodeKind::Table);
+    let original = SqliteCatalogReader
+        .table_definition(&mut conn, dialect.as_ref(), &node)
+        .unwrap()
+        .unwrap();
+    let mut modified = original.clone();
+    // Row 1 breaks the new rule: the copy fails.
+    modified.constraints[0].expression = "qty > 2".into();
+    let script = dialect
+        .ddl()
+        .generate_alter(dialect.as_ref(), &original, &modified);
+    conn.script_started();
+    let mut stopped = false;
+    for statement in &script.statements {
+        if conn.execute(statement, &[]).is_err() {
+            stopped = true;
+            break;
+        }
+    }
+    conn.script_finished(stopped);
+    assert!(stopped);
+    // No transaction left open, foreign keys back on, the table as it was.
+    // BEGIN fails inside an open transaction.
+    assert!(conn.execute("BEGIN", &[]).is_ok());
+    assert!(conn.execute("ROLLBACK", &[]).is_ok());
+    assert_eq!(
+        conn.query_strings("PRAGMA foreign_keys", &[]).unwrap(),
+        ["1"]
+    );
+    assert_eq!(
+        conn.query_strings("SELECT qty FROM t ORDER BY id", &[])
+            .unwrap(),
+        ["1", "5"]
+    );
+    assert!(
+        conn.query_strings(
+            "SELECT name FROM sqlite_master WHERE name LIKE '%ggs_rebuild%'",
+            &[]
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
 fn a_constraint_change_rebuilds_the_table_keeping_rows_indexes_and_triggers() {
     use gogosql_abstractions::{TableConstraintDefinition, TableConstraintKind};
     use gogosql_data::DriverConnection;
@@ -1257,7 +1312,7 @@ fn a_constraint_change_rebuilds_the_table_keeping_rows_indexes_and_triggers() {
         "{text}"
     );
     assert!(
-        text.contains("INSERT INTO \"child__ggs_rebuild\""),
+        text.contains("INSERT OR ROLLBACK INTO \"child__ggs_rebuild\""),
         "{text}"
     );
     assert!(
@@ -2095,4 +2150,15 @@ fn a_partial_composite_key_is_not_editable() {
     assert!(!gogosql_data::identity::incomplete_keys(&partial).is_empty());
     let whole = columns_of(&mut conn, "SELECT a, b, v FROM lines");
     assert!(gogosql_data::identity::incomplete_keys(&whole).is_empty());
+}
+
+#[test]
+fn only_an_in_memory_database_lives_inside_its_connection() {
+    let provider = SqliteProvider;
+    assert!(provider.database_is_per_connection(&descriptor(&[("Mode", "Memory")], false)));
+    assert!(provider.database_is_per_connection(&descriptor(&[("DataSource", ":memory:")], false)));
+    assert!(provider.database_is_per_connection(&descriptor(&[], false)));
+    assert!(
+        !provider.database_is_per_connection(&descriptor(&[("DataSource", "/tmp/a.db")], false))
+    );
 }

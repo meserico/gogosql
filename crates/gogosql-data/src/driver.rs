@@ -224,6 +224,15 @@ pub trait DriverConnection: Send {
     /// Closes the native cursor, if one is open.
     fn close_row_cursor(&mut self) {}
 
+    /// Whether an open native cursor survives another command on the same connection (a
+    /// catalogue read, a keep-alive ping). `false` for drivers whose protocol cannot run
+    /// anything while a result is pending (MySQL, DuckDB's streaming result): the session then
+    /// closes its cursors before such a command, so "Load more" says the result was re-run
+    /// instead of finding the cursor silently gone.
+    fn keeps_cursor_across_commands(&self) -> bool {
+        true
+    }
+
     /// Called before a script (a batch of statements run one after another) starts: the driver
     /// takes a **Memento** (GoF) of the connection settings a script may switch off for a
     /// while and put back at its end (SQLite's `PRAGMA foreign_keys` around a table rebuild).

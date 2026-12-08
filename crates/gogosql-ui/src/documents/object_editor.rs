@@ -266,7 +266,10 @@ impl ViewEditorDocument {
     fn load(&mut self, definition: String) {
         // Only the query is edited. A statement the reader cannot make sense of is shown whole
         // rather than hidden, so nothing is ever lost behind a parser.
-        match view_statement::try_parse(&definition) {
+        match view_statement::try_parse(
+            &definition,
+            Some(self.session.dialect().splitter_options()),
+        ) {
             Some(parts) => {
                 self.editor.set_text(parts.select.clone());
                 self.name = self
@@ -769,9 +772,11 @@ impl RoutineEditorDocument {
         );
         // A body saved under another name renamed the routine: this tab follows it.
         let rules = self.session.dialect().identifier_rules();
-        if let Some((schema, new_name)) =
-            gogosql_sql::routine_header::try_read_stored_name(rules, &body)
-        {
+        if let Some((schema, new_name)) = gogosql_sql::routine_header::try_read_stored_name(
+            rules,
+            &body,
+            Some(self.session.dialect().splitter_options()),
+        ) {
             follow_rename(&mut self.node, rules, schema, new_name);
         }
         // The signature may have changed with the body.
@@ -1144,7 +1149,8 @@ mod tests {
     #[test]
     fn a_view_statement_keeps_what_the_engine_wrote_around_the_query() {
         let dialect = gogosql_providers::all()[1].dialect();
-        let parts = view_statement::try_parse("CREATE VIEW v (a) AS SELECT 1").expect("parsed");
+        let parts =
+            view_statement::try_parse("CREATE VIEW v (a) AS SELECT 1", None).expect("parsed");
         let written = view_save_script(
             dialect.as_ref(),
             Some(&parts),
@@ -1184,7 +1190,8 @@ mod tests {
         let body = "CREATE TRIGGER t_new AFTER INSERT ON x BEGIN SELECT 1; END";
         let sqlite = IdentifierRules::CASE_INSENSITIVE;
         let (schema, name) =
-            gogosql_sql::routine_header::try_read_stored_trigger_name(sqlite, body).expect("named");
+            gogosql_sql::routine_header::try_read_stored_trigger_name(sqlite, body, None)
+                .expect("named");
         follow_rename(&mut node, sqlite, schema, name);
         assert_eq!(node.name, "t_new");
         assert_eq!(node.id, "main/triggers/t_new");
@@ -1246,7 +1253,8 @@ mod tests {
 
     #[test]
     fn a_case_only_view_rename_is_one_rule_for_the_script_and_the_tab() {
-        let parts = view_statement::try_parse("CREATE VIEW orders AS SELECT 1").expect("parsed");
+        let parts =
+            view_statement::try_parse("CREATE VIEW orders AS SELECT 1", None).expect("parsed");
         let pg = gogosql_providers::all()[1].dialect();
         let script = view_save_script(
             pg.as_ref(),
@@ -1284,7 +1292,7 @@ mod tests {
                 r.get(0)
             })
             .expect("definition");
-        let parts = view_statement::try_parse(&definition).expect("parsed");
+        let parts = view_statement::try_parse(&definition, None).expect("parsed");
         let script = view_save_script(
             dialect.as_ref(),
             Some(&parts),

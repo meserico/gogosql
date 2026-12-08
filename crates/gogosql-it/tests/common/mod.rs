@@ -769,7 +769,12 @@ pub fn save_trigger(
     let replace = session
         .provider()
         .admin()
-        .trigger_replace(definition, &node.name, drop.as_deref())
+        .trigger_replace(
+            definition,
+            &node.name,
+            drop.as_deref(),
+            Some(session.dialect().splitter_options()),
+        )
         .ok_or("no replace strategy")?;
     if replace.atomic {
         let terminator = session.dialect().statement_terminator().to_string();

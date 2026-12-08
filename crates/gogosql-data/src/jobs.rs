@@ -201,6 +201,37 @@ fn pg_cron_job(d: &dyn Dialect, name: &str) -> String {
     )
 }
 
+/// The HINT the pg_cron guard raises with: the PostgreSQL driver recognises its refusal by it
+/// (and finds the job name in the DETAIL), never by the message text.
+pub const PG_CRON_NAME_TAKEN_HINT: &str = "gogosql:pg_cron_name_taken";
+
+/// A statement that fails when a pg_cron job of the user already has `name`, so creating or
+/// renaming a job never replaces another one (`cron.schedule` updates a job of the same name).
+fn pg_cron_name_free(d: &dyn Dialect, name: &str) -> String {
+    let n = d.escape_literal(name);
+    let hint = d.escape_literal(PG_CRON_NAME_TAKEN_HINT);
+    format!(
+        "DO {PG_DO}\nBEGIN\n  IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = {n}) THEN\n    RAISE EXCEPTION USING ERRCODE = 'unique_violation', MESSAGE = format('a pg_cron job named %s already exists', {n}), DETAIL = {n}, HINT = {hint};\n  END IF;\nEND\n{PG_DO}"
+    )
+}
+
+/// Whether `name` is taken by another job of `flavour` among `listed` (the jobs the explorer
+/// read), where creating or renaming onto it would replace that job rather than fail (pg_cron).
+/// `current` is the job being changed, which may keep its own name.
+pub fn name_taken(
+    flavour: JobFlavour,
+    listed: &[(JobFlavour, Job)],
+    current: Option<&Job>,
+    name: &str,
+) -> bool {
+    let name = name.trim();
+    flavour == JobFlavour::PgCron
+        && current.is_none_or(|c| c.name.trim() != name)
+        && listed
+            .iter()
+            .any(|(f, j)| *f == flavour && j.name.trim() == name)
+}
+
 /// The pgAgent job a listed job stands for: by `jobid`, since pgAgent lets two jobs share a
 /// name; by name only for a job listed without its id.
 fn pgagent_job(d: &dyn Dialect, job: &Job) -> String {
@@ -553,13 +584,14 @@ impl JobFlavour {
         if matches!(spec.schedule.set(), Some(Schedule::Native(_))) && !self.supports_native() {
             return Err("Jobs_NativeUnsupported");
         }
-        // pgAgent jobs are written inside a `DO $gogosql_job$ … $gogosql_job$` block: no text
-        // placed in it may close the quote.
-        if self == Self::PgAgent
-            && [&spec.body, &spec.name, &spec.description]
-                .iter()
-                .any(|t| t.contains(PG_DO))
-        {
+        // pgAgent jobs, and pg_cron's name guard, are written inside a
+        // `DO $gogosql_job$ … $gogosql_job$` block: no text placed in it may close the quote.
+        let quoted: &[&String] = match self {
+            Self::PgAgent => &[&spec.body, &spec.name, &spec.description],
+            Self::PgCron => &[&spec.name],
+            _ => &[],
+        };
+        if quoted.iter().any(|t| t.contains(PG_DO)) {
             return Err("Jobs_BodyQuote");
         }
         Ok(())
@@ -615,12 +647,17 @@ impl JobFlavour {
             }
             Self::PgCron => {
                 let line = cron(spec.schedule.set().ok_or("Jobs_ScheduleRequired")?)?;
-                let mut out = vec![format!(
-                    "SELECT cron.schedule({}, {}, {})",
-                    d.escape_literal(name),
-                    d.escape_literal(&line),
-                    d.escape_literal(&spec.body)
-                )];
+                // `cron.schedule` with a name already taken replaces that job silently: the
+                // guard refuses it first (the editor checks the listed jobs too).
+                let mut out = vec![
+                    pg_cron_name_free(d, name),
+                    format!(
+                        "SELECT cron.schedule({}, {}, {})",
+                        d.escape_literal(name),
+                        d.escape_literal(&line),
+                        d.escape_literal(&spec.body)
+                    ),
+                ];
                 if !spec.enabled {
                     out.push(format!(
                         "SELECT cron.alter_job(jobid, active := false) FROM cron.job WHERE {}",
@@ -949,8 +986,11 @@ mod tests {
         let sql = JobFlavour::PgCron
             .create(&d, &spec(Some(Schedule::Every(2, IntervalUnit::Hour))))
             .unwrap();
+        // A name already taken is refused before cron.schedule could replace that job.
+        assert!(sql[0].contains("IF EXISTS (SELECT 1 FROM cron.job WHERE jobname = 'nightly')"));
+        assert!(sql[0].contains("RAISE EXCEPTION"));
         assert_eq!(
-            sql[0],
+            sql[1],
             "SELECT cron.schedule('nightly', '0 */2 * * *', 'DELETE FROM log WHERE at < now() - interval ''1 day''')"
         );
         assert_eq!(
@@ -1184,8 +1224,38 @@ mod tests {
         let sql = JobFlavour::PgCron
             .alter(&d, &named("nightly"), &renamed)
             .unwrap();
-        assert!(sql[0].starts_with("SELECT cron.schedule('fresh'"));
+        assert!(sql[0].contains("WHERE jobname = 'fresh')"));
+        assert!(sql[1].starts_with("SELECT cron.schedule('fresh'"));
         assert!(sql.last().unwrap().starts_with("SELECT cron.unschedule"));
+    }
+
+    #[test]
+    fn a_pg_cron_name_taken_by_another_listed_job_is_refused() {
+        let listed = vec![
+            (JobFlavour::PgCron, named("nightly")),
+            (JobFlavour::PgCron, named("cleanup")),
+            (JobFlavour::PgAgent, named("weekly")),
+        ];
+        let cleanup = named("cleanup");
+        // Renaming onto another job, or creating one with its name.
+        assert!(name_taken(
+            JobFlavour::PgCron,
+            &listed,
+            Some(&cleanup),
+            "nightly"
+        ));
+        assert!(name_taken(JobFlavour::PgCron, &listed, None, " nightly "));
+        // Keeping its own name, a free name, another scheduler's job.
+        assert!(!name_taken(
+            JobFlavour::PgCron,
+            &listed,
+            Some(&cleanup),
+            "cleanup"
+        ));
+        assert!(!name_taken(JobFlavour::PgCron, &listed, None, "fresh"));
+        assert!(!name_taken(JobFlavour::PgCron, &listed, None, "weekly"));
+        // Schedulers that refuse a duplicate name on their own are not second-guessed.
+        assert!(!name_taken(JobFlavour::PgAgent, &listed, None, "weekly"));
     }
 
     #[test]

@@ -474,13 +474,15 @@ fn generate(
     let mut picked = vec![0usize; parents.len()];
     let head = format!("INSERT INTO {table} ({list}) VALUES (");
     let mut script = String::with_capacity(count * (head.len() + 16 * cols.len() + 4));
+    let mut statement = String::with_capacity(head.len() + 16 * cols.len() + 4);
     for row in 0..count {
         for (k, p) in parents.iter().enumerate() {
             if !p.tuples.is_empty() {
                 picked[k] = rng.below(p.tuples.len() as u64) as usize;
             }
         }
-        script.push_str(&head);
+        statement.clear();
+        statement.push_str(&head);
         for (n, (((c, source), base), unique)) in cols
             .iter()
             .zip(&sources)
@@ -489,21 +491,25 @@ fn generate(
             .enumerate()
         {
             if n > 0 {
-                script.push_str(", ");
+                statement.push_str(", ");
             }
             match source {
                 Some((k, i)) => {
-                    script.push_str(&d.format_literal(&parents[*k].tuples[picked[*k]][*i]))
+                    statement.push_str(&d.format_literal(&parents[*k].tuples[picked[*k]][*i]))
                 }
                 None if c.is_nullable && unique.is_none() && rng.below(20) == 0 => {
-                    script.push_str("NULL")
+                    statement.push_str("NULL")
                 }
-                None => {
-                    script.push_str(&d.format_literal(&value_for(c, row, *base, *unique, &mut rng)))
-                }
+                None => statement
+                    .push_str(&d.format_literal(&value_for(c, row, *base, *unique, &mut rng))),
             }
         }
-        script.push_str(");\n");
+        statement.push(')');
+        script.push_str(&d.finish_literal_statement(
+            std::mem::take(&mut statement),
+            gogosql_sql::StatementEnd::Script(";"),
+        ));
+        script.push('\n');
     }
     Ok(script)
 }

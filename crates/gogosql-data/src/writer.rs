@@ -389,22 +389,26 @@ fn build_where(
         // Every other column traced to the table, once per table column, compared with what was
         // read: a row changed since then no longer matches. A null is matched with IS NULL, so
         // the comparison is null-safe on every engine without a dialect-specific operator.
+        // Base names are matched by the engine's identifier rules: `"Name"` and `name` are two
+        // columns where case matters (PostgreSQL), so both are compared.
+        let rules = dialect.identifier_rules();
         let mut seen: Vec<String> = checked
             .iter()
             .filter_map(|o| identity.base_column_name(*o))
-            .map(str::to_lowercase)
+            .map(|b| rules.match_key(b).into_owned())
             .collect();
         for (ordinal, column) in result.columns.iter().enumerate() {
             let Some(base) = identity.base_column_name(ordinal) else {
                 continue;
             };
+            let key = rules.match_key(base);
             if checked.contains(&ordinal)
-                || seen.contains(&base.to_lowercase())
+                || seen.iter().any(|s| *s == *key)
                 || !comparable(dialect, column)
             {
                 continue;
             }
-            seen.push(base.to_lowercase());
+            seen.push(key.into_owned());
             checked.push(ordinal);
         }
     }
@@ -720,6 +724,51 @@ mod tests {
         };
         let p = try_preview_with(&TestDialect, &result, &[partial], DETECT).unwrap();
         assert!(p[0].ends_with("WHERE \"id\" = 1;"));
+    }
+
+    /// The test dialect, matching identifiers exactly as PostgreSQL does.
+    struct CaseSensitive;
+
+    impl Dialect for CaseSensitive {
+        fn provider_id(&self) -> gogosql_abstractions::ProviderId {
+            TestDialect.provider_id()
+        }
+        fn splitter_options(&self) -> &gogosql_abstractions::SplitterOptions {
+            TestDialect.splitter_options()
+        }
+        fn keywords(&self) -> &[&'static str] {
+            TestDialect.keywords()
+        }
+        fn ddl(&self) -> &dyn gogosql_sql::DdlGenerator {
+            TestDialect.ddl()
+        }
+        fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
+            gogosql_sql::identifiers::IdentifierRules::FOLD_LOWER
+        }
+    }
+
+    #[test]
+    fn concurrency_compares_columns_differing_only_in_case_where_case_matters() {
+        let mut result = people();
+        result.columns[2].name = "Name".into();
+        result.identity.base_column_names[2] = Some("Name".into());
+        let delete = RowChange {
+            kind: RowChangeKind::Delete,
+            original_values: Some(result.rows.rows[0].clone()),
+            changed_values: BTreeMap::new(),
+            original_is_complete: true,
+        };
+        let exact = try_preview_with(
+            &CaseSensitive,
+            &result,
+            std::slice::from_ref(&delete),
+            DETECT,
+        )
+        .unwrap();
+        assert!(exact[0].contains("\"name\" = 'Ada'") && exact[0].contains("\"Name\" = 'London'"));
+        // Where names match whatever their case, they are one column, compared once.
+        let folded = try_preview_with(&TestDialect, &result, &[delete], DETECT).unwrap();
+        assert!(!folded[0].contains("\"Name\""));
     }
 
     #[test]

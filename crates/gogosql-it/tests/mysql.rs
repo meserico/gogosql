@@ -816,3 +816,27 @@ fn mcp_cycle_thirteen_bypasses_are_refused() {
     try_raw(&s, "DROP PROCEDURE IF EXISTS it.mcp_c13_p");
     mcp_with(&s, read_only, &format!("SELECT name FROM {t} WHERE id = 1")).expect("a plain read");
 }
+
+/// A zoned value outside the TIMESTAMP range is converted with the session zone read when the
+/// connection opened, by its own rules at the value's date.
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn transfer_zoned_value_before_1970_uses_the_session_zone() {
+    let s = session();
+    let at = chrono::DateTime::parse_from_rfc3339("1969-07-20T20:17:00+00:00").unwrap();
+    let literal = s
+        .dialect()
+        .format_literal(&gogosql_abstractions::Value::DateTimeTz(at));
+    let zone = rows(&s, "SELECT @@session.time_zone, @@system_time_zone");
+    let r = rows(&s, &format!("SELECT CAST({literal} AS CHAR)"));
+    // The container runs in UTC: the instant reads back unchanged.
+    assert_eq!(
+        r[0][0].as_deref(),
+        Some("1969-07-20 20:17:00.000000"),
+        "{zone:?} {literal}"
+    );
+    assert!(
+        literal.starts_with("CAST('1969-07-20 20:17:00'"),
+        "{literal}"
+    );
+}

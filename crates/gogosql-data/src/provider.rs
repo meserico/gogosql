@@ -28,6 +28,22 @@ pub trait DatabaseProvider: Send + Sync {
     }
     /// Opens a new driver connection. The descriptor's `Password` parameter, when the engine has
     /// one, has already been filled from the secret store.
+    /// Whether the descriptor's database lives inside one connection only (SQLite or DuckDB in
+    /// memory), so a second connection would open a different, empty database. Work that would
+    /// otherwise run on a private connection ([`crate::Session::open_side_connection`]) then
+    /// runs on the session's own. `false` by default.
+    fn database_is_per_connection(&self, _descriptor: &ConnectionDescriptor) -> bool {
+        false
+    }
+
+    /// Whether running `sql` may change what [`DatabaseProvider::dialect_for_connection`]
+    /// read from the connection (MySQL: `SET sql_mode`, `SET time_zone`). After a batch that
+    /// holds such a statement the session asks for the connection's dialect again. `false` by
+    /// default.
+    fn statement_changes_dialect(&self, _sql: &str) -> bool {
+        false
+    }
+
     fn connect(
         &self,
         descriptor: &ConnectionDescriptor,

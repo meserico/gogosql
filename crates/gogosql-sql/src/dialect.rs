@@ -31,6 +31,15 @@ pub fn unicode_literal(dialect: &dyn Dialect, value: &str) -> String {
     }
 }
 
+/// How a statement of literal values ends ([`Dialect::finish_literal_statement`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementEnd<'a> {
+    /// Written into a script, followed by this terminator (`;`, or nothing).
+    Script(&'a str),
+    /// Sent to the engine on its own, with no terminator.
+    Executed,
+}
+
 pub trait Dialect: Send + Sync {
     // ---- identity and lexical rules (required) -------------------------------------------------
 
@@ -150,6 +159,22 @@ pub trait Dialect: Send + Sync {
         format!("X'{}'", hex_upper(value))
     }
 
+    /// A finished statement written with [`Dialect::format_literal`] values, made runnable
+    /// where one of its literals is longer than the engine's SQL accepts, and ended as `end`
+    /// says. Every writer of such statements (scripts, Copy as, data copies) goes through here.
+    /// Most engines return the statement with the script's terminator; Oracle builds a binary
+    /// value over 2000 bytes in a PL/SQL block, which ends itself.
+    fn finish_literal_statement(&self, statement: String, end: StatementEnd<'_>) -> String {
+        match end {
+            StatementEnd::Script(terminator) => {
+                let mut statement = statement;
+                statement.push_str(terminator);
+                statement
+            }
+            StatementEnd::Executed => statement,
+        }
+    }
+
     fn datetime_literal(&self, value: &NaiveDateTime) -> String {
         self.escape_literal(&format_timestamp(value, ' '))
     }
@@ -183,7 +208,7 @@ pub trait Dialect: Send + Sync {
 
     /// Replaces a routine whose name is unchanged.
     fn write_routine_replace_in_place(&self, _routine: &RoutineDefinition, body: &str) -> String {
-        match routine_opening(body) {
+        match routine_opening(body, Some(self.splitter_options())) {
             // T-SQL's CREATE OR ALTER is this engine's CREATE OR REPLACE, not a word to keep
             // after it.
             Some((RoutineOpening::Create | RoutineOpening::CreateOrAlter, start, end)) => {
@@ -195,7 +220,9 @@ pub trait Dialect: Send + Sync {
 
     /// Creates the routine under its new name, then drops the old one.
     fn write_routine_rename(&self, routine: &RoutineDefinition, body: &str) -> String {
-        let mut created = as_plain_create(body).trim_end().to_string();
+        let mut created = as_plain_create(body, Some(self.splitter_options()))
+            .trim_end()
+            .to_string();
         let terminator = self.statement_terminator();
         if !terminator.is_empty() && !created.ends_with(terminator) {
             created.push_str(terminator);
@@ -343,7 +370,9 @@ pub trait Dialect: Send + Sync {
     /// [`Dialect::identifier_rules`]) is a rename.
     fn write_routine_replace(&self, routine: &RoutineDefinition, body: &str) -> String {
         let rules = self.identifier_rules();
-        if let Some((schema, name)) = routine_header::try_read_stored_name(rules, body) {
+        if let Some((schema, name)) =
+            routine_header::try_read_stored_name(rules, body, Some(self.splitter_options()))
+        {
             let renamed = !rules.same(&name, &routine.name)
                 || schema.as_deref().is_some_and(|s| {
                     !routine
@@ -367,31 +396,24 @@ pub trait Dialect: Send + Sync {
         definition: &str,
     ) -> String {
         let body = definition.trim();
-        let statement = if let Some(parts) = view_statement::try_parse(body) {
-            let opening = match parts.modifiers.as_deref() {
-                Some(m) if !m.is_empty() => replace_ci(prefix, " VIEW", &format!(" {m} VIEW")),
-                _ => prefix.to_string(),
+        let statement =
+            if let Some(parts) = view_statement::try_parse(body, Some(self.splitter_options())) {
+                // An unqualified name in the statement still belongs to the view's schema: left bare
+                // it would land in whatever schema the session defaults to.
+                let name = match (parts.schema_name.as_deref(), schema) {
+                    (Some(s), _) if !s.is_empty() => format!("{s}.{}", parts.name),
+                    (_, Some(s)) if !s.is_empty() => {
+                        format!("{}.{}", self.quote_identifier(s), parts.name)
+                    }
+                    _ => parts.name.clone(),
+                };
+                view_statement::write_as(&parts, prefix, &name)
+            } else {
+                format!(
+                    "{prefix} {} AS\n{body}",
+                    self.qualified_name(schema, view_name)
+                )
             };
-            // An unqualified name in the statement still belongs to the view's schema: left bare
-            // it would land in whatever schema the session defaults to.
-            let name = match (parts.schema_name.as_deref(), schema) {
-                (Some(s), _) if !s.is_empty() => format!("{s}.{}", parts.name),
-                (_, Some(s)) if !s.is_empty() => {
-                    format!("{}.{}", self.quote_identifier(s), parts.name)
-                }
-                _ => parts.name.clone(),
-            };
-            let columns = match parts.column_list.as_deref() {
-                Some(l) if !l.is_empty() => format!(" {l}"),
-                _ => String::new(),
-            };
-            format!("{opening} {name}{columns} AS\n{}", parts.select)
-        } else {
-            format!(
-                "{prefix} {} AS\n{body}",
-                self.qualified_name(schema, view_name)
-            )
-        };
         let terminator = self.statement_terminator();
         if terminator.is_empty() {
             return statement.trim_end().to_string();
@@ -487,41 +509,35 @@ enum RoutineOpening {
     Alter,
 }
 
-/// The opening words of a routine's text, read as tokens so any spacing, comments or line
-/// breaks between them count the same: the opening, and the byte range the words cover. The one
-/// reader for the in-place replace and the rename.
-fn routine_opening(body: &str) -> Option<(RoutineOpening, usize, usize)> {
-    use crate::tokenizer::{Token, TokenKind, tokenize};
-    let head: Vec<Token> = tokenize(body, None)
-        .into_iter()
-        .filter(Token::is_significant)
-        .take(3)
-        .collect();
-    let is = |k: usize, w: &str| {
-        head.get(k)
-            .is_some_and(|t| t.kind == TokenKind::Word && t.text.eq_ignore_ascii_case(w))
-    };
-    let end = |k: usize| head[k].start + head[k].text.len();
-    let start = head.first()?.start;
-    if is(0, "ALTER") {
-        return Some((RoutineOpening::Alter, start, end(0)));
+/// The opening words of a routine's text, read with the dialect's lexer (`options`) so any
+/// spacing, comments or line breaks between them count the same: the opening, and the byte
+/// range the words cover. The one reader for the in-place replace and the rename.
+fn routine_opening(
+    body: &str,
+    options: Option<&SplitterOptions>,
+) -> Option<(RoutineOpening, usize, usize)> {
+    let mut s = crate::header::HeaderScanner::new(body, options);
+    let start = s.offset();
+    if s.take_word("ALTER") {
+        return Some((RoutineOpening::Alter, start, s.end_of_taken()));
     }
-    if !is(0, "CREATE") {
+    if !s.take_word("CREATE") {
         return None;
     }
-    Some(if is(1, "OR") && is(2, "REPLACE") {
-        (RoutineOpening::CreateOrReplace, start, end(2))
-    } else if is(1, "OR") && is(2, "ALTER") {
-        (RoutineOpening::CreateOrAlter, start, end(2))
+    let opening = if s.take_words(&["OR", "REPLACE"]) {
+        RoutineOpening::CreateOrReplace
+    } else if s.take_words(&["OR", "ALTER"]) {
+        RoutineOpening::CreateOrAlter
     } else {
-        (RoutineOpening::Create, start, end(0))
-    })
+        RoutineOpening::Create
+    };
+    Some((opening, start, s.end_of_taken()))
 }
 
 /// `CREATE OR REPLACE`, `CREATE OR ALTER` and `ALTER` become plain `CREATE`, whatever spacing or
-/// comments stand between or before the words.
-pub fn as_plain_create(body: &str) -> String {
-    match routine_opening(body) {
+/// comments (under the dialect's lexical rules, `options`) stand between or before the words.
+pub fn as_plain_create(body: &str, options: Option<&SplitterOptions>) -> String {
+    match routine_opening(body, options) {
         Some((RoutineOpening::Create, ..)) | None => body.trim_start().to_string(),
         Some((_, start, end)) => format!("{}CREATE{}", &body[..start], &body[end..])
             .trim_start()
@@ -767,20 +783,41 @@ mod tests {
     #[test]
     fn as_plain_create_rewrites_every_opening() {
         assert_eq!(
-            as_plain_create("  create or replace function f"),
+            as_plain_create("  create or replace function f", None),
             "CREATE function f"
         );
-        assert_eq!(as_plain_create("CREATE OR ALTER PROC p"), "CREATE PROC p");
-        assert_eq!(as_plain_create("ALTER PROCEDURE p"), "CREATE PROCEDURE p");
-        assert_eq!(as_plain_create("CREATE VIEW v"), "CREATE VIEW v");
         assert_eq!(
-            as_plain_create("-- note\nALTER  PROCEDURE q AS"),
+            as_plain_create("CREATE OR ALTER PROC p", None),
+            "CREATE PROC p"
+        );
+        assert_eq!(
+            as_plain_create("ALTER PROCEDURE p", None),
+            "CREATE PROCEDURE p"
+        );
+        assert_eq!(as_plain_create("CREATE VIEW v", None), "CREATE VIEW v");
+        assert_eq!(
+            as_plain_create("-- note\nALTER  PROCEDURE q AS", None),
             "-- note\nCREATE  PROCEDURE q AS"
         );
         assert_eq!(
-            as_plain_create("CREATE  OR\n ALTER /* x */ PROC q"),
+            as_plain_create("CREATE  OR\n ALTER /* x */ PROC q", None),
             "CREATE /* x */ PROC q"
         );
+    }
+
+    #[test]
+    fn a_mysql_comment_holding_another_header_is_not_a_rename() {
+        let routine = RoutineDefinition {
+            name: "p".into(),
+            ..Default::default()
+        };
+        let body = "# was CREATE PROCEDURE old_p\nCREATE PROCEDURE p() BEGIN END";
+        let script = TestDialect::mysql().write_routine_replace(&routine, body);
+        assert!(!script.to_ascii_uppercase().contains("DROP"), "{script}");
+        // A body that does not open with a header is never a rename either.
+        let script = TestDialect::mysql()
+            .write_routine_replace(&routine, "SET @a = 1;\nCREATE PROCEDURE q() BEGIN END");
+        assert!(!script.to_ascii_uppercase().contains("DROP"), "{script}");
     }
 
     #[test]

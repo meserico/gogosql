@@ -514,6 +514,7 @@ fn manual_commit_is_refused_without_transactions() {
         capabilities: ProviderCapabilities::empty(),
         fail_connect: Default::default(),
         explains: Default::default(),
+        per_connection: Default::default(),
         id: "fake",
     });
     let s = open(&provider, false);
@@ -1134,4 +1135,354 @@ fn the_last_activity_moves_when_a_statement_releases_the_connection() {
         "running a statement did not count as activity"
     );
     assert!(session.last_activity().elapsed() < std::time::Duration::from_secs(5));
+}
+
+fn with_parameters(provider: &Arc<FakeProvider>, parameters: &[(&str, &str)]) -> Arc<Session> {
+    let mut d = descriptor(false);
+    for (k, v) in parameters {
+        d.parameters.insert((*k).to_string(), (*v).to_string());
+    }
+    let s = Arc::new(Session::new(provider.clone(), d));
+    s.open(&CancellationToken::none()).unwrap();
+    s
+}
+
+fn pending_update(s: &Session) {
+    s.set_auto_commit(false).unwrap();
+    exec(
+        s,
+        &request(vec![statement(
+            0,
+            "UPDATE people SET name = 'x'",
+            StatementKind::DataModification,
+        )]),
+    );
+    assert!(s.has_pending_transaction());
+}
+
+fn error_code(error: &GgsError) -> Option<String> {
+    match error {
+        GgsError::Detailed(d) => d.code.clone(),
+        _ => None,
+    }
+}
+
+#[test]
+fn side_work_runs_on_a_private_connection_and_leaves_the_users_transaction_alone() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    pending_update(&s);
+    let side = s.open_side_connection(&CancellationToken::none()).unwrap();
+    assert!(side.is_private());
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), 2);
+    side.run(&CancellationToken::none(), |c| {
+        c.begin()?;
+        c.execute("INSERT INTO t VALUES (1)", &[])?;
+        c.commit()
+    })
+    .unwrap();
+    // The user's transaction is still pending, untouched by the side work's COMMIT.
+    assert!(s.has_pending_transaction());
+    assert!(!s.is_busy());
+}
+
+#[test]
+fn side_work_on_a_per_connection_database_waits_for_the_users_transaction() {
+    let provider = FakeProvider::new();
+    provider.per_connection.store(true, Ordering::SeqCst);
+    let s = open(&provider, false);
+    let side = s.open_side_connection(&CancellationToken::none()).unwrap();
+    assert!(!side.is_private());
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), 1);
+    drop(side);
+    pending_update(&s);
+    let refused = s
+        .open_side_connection(&CancellationToken::none())
+        .err()
+        .unwrap();
+    assert_eq!(error_code(&refused).as_deref(), Some("GGS-SES-0009"));
+}
+
+fn keep_cursor(s: &Session, native: bool) {
+    s.cursors.lock().push(OpenCursor {
+        id: 9,
+        handle: "c9".into(),
+        native,
+        ahead: Vec::new(),
+    });
+}
+
+#[test]
+fn reads_close_the_cursors_a_driver_cannot_keep() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    keep_cursor(&s, true);
+    // A driver that keeps them: a catalogue read leaves the cursor open.
+    s.roots().unwrap();
+    assert!(s.has_cursor(9));
+    // One that drops them on any other command: the session forgets it first, so "Load more"
+    // re-runs the statement instead of reading from a cursor that is gone.
+    provider.server.keeps_cursors.store(false, Ordering::SeqCst);
+    s.invalidate(None);
+    s.roots().unwrap();
+    assert!(!s.has_cursor(9));
+    keep_cursor(&s, true);
+    s.with_read_connection(&CancellationToken::none(), |_| Ok(()))
+        .unwrap();
+    assert!(!s.has_cursor(9));
+}
+
+fn pings(provider: &FakeProvider) -> usize {
+    provider
+        .server
+        .log()
+        .iter()
+        .filter(|l| l.as_str() == "SELECT 1")
+        .count()
+}
+
+fn ping_due(s: &Session) {
+    *s.last_ping.lock() = Instant::now() - Duration::from_secs(60);
+}
+
+#[test]
+fn keep_alive_skips_a_connection_with_open_cursors() {
+    let provider = FakeProvider::new();
+    let s = with_parameters(
+        &provider,
+        &[(
+            gogosql_abstractions::connection_options::KEEP_ALIVE_SECONDS,
+            "1",
+        )],
+    );
+    keep_cursor(&s, true);
+    ping_due(&s);
+    s.keep_alive_tick();
+    assert_eq!(pings(&provider), 0);
+    assert!(s.has_cursor(9));
+    s.cursors.lock().clear();
+    ping_due(&s);
+    s.keep_alive_tick();
+    assert_eq!(pings(&provider), 1);
+}
+
+#[test]
+fn keep_alive_reconnects_a_dead_connection_in_the_background() {
+    let provider = FakeProvider::new();
+    let s = with_parameters(
+        &provider,
+        &[(
+            gogosql_abstractions::connection_options::KEEP_ALIVE_SECONDS,
+            "1",
+        )],
+    );
+    provider.server.alive.store(false, Ordering::SeqCst);
+    // Holding the single-flight lock keeps the reconnect thread waiting, so the tick itself
+    // never blocks on it.
+    let flight = s.opening.lock();
+    ping_due(&s);
+    s.keep_alive_tick();
+    assert_eq!(s.state(), SessionState::Broken);
+    provider.server.alive.store(true, Ordering::SeqCst);
+    drop(flight);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !s.take_reconnected() {
+        assert!(Instant::now() < deadline, "the session did not reconnect");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.state(), SessionState::Open);
+}
+
+#[test]
+fn keep_alive_never_reconnects_over_a_lost_transaction() {
+    let provider = FakeProvider::new();
+    let s = with_parameters(
+        &provider,
+        &[(
+            gogosql_abstractions::connection_options::KEEP_ALIVE_SECONDS,
+            "1",
+        )],
+    );
+    pending_update(&s);
+    let connects = provider.server.connects.load(Ordering::SeqCst);
+    provider.server.alive.store(false, Ordering::SeqCst);
+    ping_due(&s);
+    s.keep_alive_tick();
+    assert_eq!(s.state(), SessionState::Broken);
+    thread::sleep(Duration::from_millis(50));
+    assert_eq!(provider.server.connects.load(Ordering::SeqCst), connects);
+    // The next use reports the loss.
+    provider.server.alive.store(true, Ordering::SeqCst);
+    let error = s.with_connection(|_| Ok(())).unwrap_err();
+    assert_eq!(error_code(&error).as_deref(), Some("GGS-TX-0002"));
+}
+
+#[test]
+fn commit_every_commits_the_batch_in_parts() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    s.set_auto_commit(false).unwrap();
+    let mut req = request(vec![
+        statement(0, "UPDATE a SET x = 1", StatementKind::DataModification),
+        statement(1, "UPDATE b SET x = 1", StatementKind::DataModification),
+        statement(2, "UPDATE c SET x = 1", StatementKind::DataModification),
+    ]);
+    req.options.commit_every = 2;
+    exec(&s, &req);
+    let log = provider.server.log();
+    assert_eq!(log.iter().filter(|l| l.as_str() == "COMMIT").count(), 1);
+    // The third statement is pending after the commit of the first two.
+    assert!(s.has_pending_transaction());
+}
+
+/// A handler under which `UPDATE die` kills the connection once; connecting revives it.
+fn dies_once(provider: &Arc<FakeProvider>) {
+    let server = provider.server.clone();
+    let died = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    provider.server.respond(move |sql, params| {
+        if sql.contains("die") && !died.swap(true, Ordering::SeqCst) {
+            server.alive.store(false, Ordering::SeqCst);
+            return Err(GgsError::database("connection reset"));
+        }
+        crate::testing::default_handler(sql, params)
+    });
+    let server = provider.server.clone();
+    *provider.server.during_connect.lock() = Some(Box::new(move || {
+        server.alive.store(true, Ordering::SeqCst);
+    }));
+}
+
+fn retrying(provider: &Arc<FakeProvider>) -> Arc<Session> {
+    with_parameters(
+        provider,
+        &[(
+            gogosql_abstractions::connection_options::RECONNECT_POLICY,
+            "ReconnectAndRetry",
+        )],
+    )
+}
+
+#[test]
+fn reconnect_and_retry_runs_a_batch_that_did_nothing_again() {
+    let provider = FakeProvider::new();
+    let s = retrying(&provider);
+    dies_once(&provider);
+    let (outcome, results) = run(
+        &s,
+        &request(vec![statement(
+            0,
+            "UPDATE die SET x = 1",
+            StatementKind::DataModification,
+        )]),
+    );
+    outcome.unwrap();
+    // The failure met before anything ran is held back; only the successful run is shown.
+    assert_eq!(results.len(), 1);
+    assert!(!results[0].is_error());
+    assert_eq!(s.state(), SessionState::Open);
+}
+
+#[test]
+fn reconnect_and_retry_never_repeats_what_already_ran() {
+    let provider = FakeProvider::new();
+    let s = retrying(&provider);
+    dies_once(&provider);
+    let mut req = request(vec![
+        statement(0, "UPDATE ok SET x = 1", StatementKind::DataModification),
+        statement(1, "UPDATE die SET x = 1", StatementKind::DataModification),
+    ]);
+    req.options.stop_on_error = false;
+    let (_, results) = run(&s, &req);
+    assert_eq!(results.len(), 2);
+    assert!(results[1].is_error());
+    let log = provider.server.log();
+    assert_eq!(log.iter().filter(|l| l.contains("UPDATE ok")).count(), 1);
+}
+
+#[test]
+fn reconnect_and_retry_never_repeats_over_a_lost_transaction() {
+    let provider = FakeProvider::new();
+    let s = retrying(&provider);
+    pending_update(&s);
+    dies_once(&provider);
+    let (_, results) = run(
+        &s,
+        &request(vec![statement(
+            0,
+            "UPDATE die SET x = 1",
+            StatementKind::DataModification,
+        )]),
+    );
+    assert_eq!(results.len(), 1);
+    assert!(results[0].is_error());
+    let log = provider.server.log();
+    assert_eq!(log.iter().filter(|l| l.contains("UPDATE die")).count(), 1);
+}
+
+#[test]
+fn a_failed_cursor_fetch_closes_the_cursor_and_breaks_a_dead_session() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    keep_cursor(&s, true);
+    provider.server.alive.store(false, Ordering::SeqCst);
+    let batch = s.fetch_cursor(9, 10, &CancellationToken::none()).unwrap();
+    assert!(batch.is_none());
+    assert!(!s.has_cursor(9));
+    assert_eq!(s.state(), SessionState::Broken);
+}
+
+#[test]
+fn a_write_in_an_implicit_mode_with_nothing_pending_uses_no_savepoint() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    exec(
+        &s,
+        &request(vec![statement(
+            0,
+            "SET autocommit = 0",
+            StatementKind::SchemaChange,
+        )]),
+    );
+    assert!(s.in_transaction());
+    assert!(!s.has_pending_transaction());
+    s.run_in_transaction(&CancellationToken::none(), |c| {
+        c.execute("UPDATE people SET name = 'y'", &[])
+    })
+    .unwrap();
+    let log = provider.server.log();
+    assert!(!log.iter().any(|l| l.contains("SAVEPOINT")));
+    assert!(!log.iter().any(|l| l == "COMMIT"));
+    // The engine holds the write in its implicit transaction, pending until the user commits.
+    assert!(s.has_pending_transaction());
+    // Once pending, the next write joins it through a savepoint.
+    s.run_in_transaction(&CancellationToken::none(), |c| {
+        c.execute("UPDATE people SET name = 'z'", &[])
+    })
+    .unwrap();
+    assert!(
+        provider
+            .server
+            .log()
+            .iter()
+            .any(|l| l == "SAVEPOINT ggs_write")
+    );
+}
+
+#[test]
+fn only_the_leading_words_are_read_even_behind_a_long_comment() {
+    let dialect = crate::testing::TestDialect;
+    let comment = format!("/* {} */ ", "x".repeat(1000));
+    let long = format!("{comment}BEGIN TRANSACTION ISOLATION LEVEL SERIALIZABLE");
+    assert_eq!(
+        leading_words(&long, &dialect, 4),
+        ["BEGIN", "TRANSACTION", "ISOLATION", "LEVEL"]
+    );
+    let insert = format!("INSERT INTO t VALUES {}", "(1),".repeat(100_000));
+    assert_eq!(
+        leading_words(&insert, &dialect, 4),
+        ["INSERT", "INTO", "T", "VALUES"]
+    );
+    // A word the prefix would cut is read whole.
+    let cut = format!("{}COMMIT", " ".repeat(253));
+    assert_eq!(leading_words(&cut, &dialect, 4), ["COMMIT"]);
 }

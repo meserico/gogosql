@@ -70,6 +70,35 @@ pub(crate) mod text {
         }
     }
 
+    /// `SQLGetInfo` for a `SQLUSMALLINT` item; `None` when the driver does not answer.
+    pub fn info_u16(connection: odbc_api::sys::HDbc, item: odbc_api::sys::InfoType) -> Option<u16> {
+        let mut value: u16 = 0;
+        // SAFETY: a valid connection handle and a buffer of the item's documented size.
+        let ret = unsafe {
+            #[cfg(not(target_os = "macos"))]
+            {
+                odbc_api::sys::SQLGetInfoW(
+                    connection,
+                    item,
+                    (&mut value as *mut u16).cast(),
+                    2,
+                    std::ptr::null_mut(),
+                )
+            }
+            #[cfg(target_os = "macos")]
+            {
+                odbc_api::sys::SQLGetInfo(
+                    connection,
+                    item,
+                    (&mut value as *mut u16).cast(),
+                    2,
+                    std::ptr::null_mut(),
+                )
+            }
+        };
+        matches!(ret, SqlReturn::SUCCESS | SqlReturn::SUCCESS_WITH_INFO).then_some(value)
+    }
+
     /// `SQLGetInfo` for a text item, in this system's encoding; `None` when the driver does not
     /// answer.
     pub fn info_text(

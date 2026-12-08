@@ -164,6 +164,8 @@ impl AggregateFunction {
 pub struct QuerySource {
     pub name: String,
     pub schema_name: Option<String>,
+    /// The database of a three-part name (`db.dbo.t`), kept so the query reads the same table.
+    pub catalog_name: Option<String>,
     pub alias: String,
 }
 

@@ -341,16 +341,14 @@ impl Writer<'_> {
     }
 
     fn source(&self, source: &QuerySource) -> String {
-        let qualified = match source.schema_name.as_deref() {
-            Some(s) if !s.trim().is_empty() => {
-                format!(
-                    "{}.{}",
-                    self.dialect.quote_identifier(s),
-                    self.dialect.quote_identifier(&source.name)
-                )
-            }
-            _ => self.dialect.quote_identifier(&source.name),
-        };
+        fn present(p: &Option<String>) -> Option<&str> {
+            p.as_deref().filter(|s| !s.trim().is_empty())
+        }
+        let qualified = self.dialect.qualified_name_in(
+            present(&source.catalog_name),
+            present(&source.schema_name),
+            &source.name,
+        );
         // Oracle rejects AS in front of a table alias, so the keyword is the dialect's to decide.
         let keyword = if self.dialect.supports_as_for_table_alias() {
             " AS "
@@ -421,11 +419,11 @@ impl Writer<'_> {
     }
 
     fn in_list(&self, raw: &str, kind: QueryValueKind) -> String {
+        // Only a blank between commas is dropped: a quoted `''` is the empty string, a value.
         let values: Vec<String> = split_list(raw)
             .iter()
-            .map(|v| v.as_str())
-            .filter(|v| !v.is_empty())
-            .map(|v| self.value(v, kind))
+            .filter(|(v, quoted)| *quoted || !v.is_empty())
+            .map(|(v, _)| self.value(v, kind))
             .collect();
         // An empty list is not valid SQL anywhere, and NULL is the value that matches nothing,
         // which is what an empty list means.
@@ -484,19 +482,20 @@ impl Writer<'_> {
 /// Splits an IN list on commas, except commas inside a quoted value: `'a,b', c` is two values,
 /// `a,b` and `c`. A value wrapped in single or double quotes is unwrapped (a doubled quote inside
 /// stands for one); anything else is trimmed and kept as written.
-pub(crate) fn split_list(raw: &str) -> Vec<String> {
+/// Splits a comma-separated list of values: each item, and whether it was quoted.
+pub(crate) fn split_list(raw: &str) -> Vec<(String, bool)> {
     let mut items = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
     let mut quote = None::<char>;
     let mut chars = raw.chars().peekable();
-    let push = |items: &mut Vec<String>, current: &mut String, quoted: &mut bool| {
+    let push = |items: &mut Vec<(String, bool)>, current: &mut String, quoted: &mut bool| {
         let item = if *quoted {
             std::mem::take(current)
         } else {
             std::mem::take(current).trim().to_string()
         };
-        items.push(item);
+        items.push((item, *quoted));
         *quoted = false;
     };
     while let Some(c) = chars.next() {
@@ -605,6 +604,7 @@ mod tests {
         QuerySource {
             name: name.into(),
             schema_name: schema.map(Into::into),
+            catalog_name: None,
             alias: alias.into(),
         }
     }
@@ -710,8 +710,18 @@ mod tests {
 
     #[test]
     fn in_lists_keep_commas_inside_quotes() {
-        assert_eq!(split_list("'a,b', c ,\"d\"\"e\""), vec!["a,b", "c", "d\"e"]);
-        assert_eq!(split_list("x, y"), vec!["x", "y"]);
+        let values =
+            |raw: &str| -> Vec<String> { split_list(raw).into_iter().map(|(v, _)| v).collect() };
+        assert_eq!(values("'a,b', c ,\"d\"\"e\""), vec!["a,b", "c", "d\"e"]);
+        assert_eq!(values("x, y"), vec!["x", "y"]);
+        assert_eq!(
+            split_list("'', x,"),
+            vec![
+                (String::new(), true),
+                ("x".to_string(), false),
+                (String::new(), false)
+            ]
+        );
     }
 
     #[test]

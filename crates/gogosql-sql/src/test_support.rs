@@ -270,12 +270,17 @@ fn no_input_makes_a_scanner_panic() {
         let dialect = TestDialect::ansi();
         let _ = crate::formatter::format(&text, &dialect);
         let _ = crate::classifier::leading_keyword(&text);
-        let _ = crate::view_statement::try_parse(&text);
-        let _ = crate::routine_header::try_read_name(&text);
         let _ = crate::query_writer::normalize_number(&text);
+        for options in option_sets.iter().map(Some).chain([None]) {
+            let _ = crate::view_statement::try_parse(&text, options);
+            let _ = crate::routine_header::try_read_name(&text, options);
+            let _ = crate::dialect::as_plain_create(&text, options);
+            for caret in [0, text.len() / 2, text.len(), text.len() + 3] {
+                let _ = crate::completion::read_sources(&text, caret, options);
+            }
+        }
         for caret in [0, text.len() / 2, text.len(), text.len() + 3] {
             let _ = crate::completion::describe(&text, caret);
-            let _ = crate::completion::read_sources(&text, caret);
         }
     }
 }

@@ -85,6 +85,7 @@ pub fn lookup_sql(
         from: Some(QuerySource {
             name: key.referenced_table.clone(),
             schema_name: key.referenced_schema.clone().filter(|s| !s.is_empty()),
+            catalog_name: None,
             alias: "r".into(),
         }),
         filters: key

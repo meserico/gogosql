@@ -128,3 +128,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [SQL: MCP guard and read-only classifier, second pass (cycle 13)](2026-12-08-c13-sql-guard.md) | 5 | 4 | 5 | Fixed |
 | [Interface: results and code editor (cycle 13)](2026-12-08-c13-ui-results-editor.md) | 0 | 6 | 7 | Fixed |
 | [Interface: workspace and MCP server, second pass (cycle 13)](2026-12-08-c13-ui-workspace-mcp.md) | 1 | 5 | 6 | Fixed |
+
+## Cycle 14 (2026-12-08)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [SQL: DDL generation, query reader and writer, dialects (cycle 14)](2026-12-08-c14-sql-ddl-query.md) | 0 | 7 | 4 | Fixed |
+| [Data: sessions, database copy and jobs (cycle 14)](2026-12-08-c14-data-session-copy-jobs.md) | 1 | 4 | 5 | Fixed |
+| [Providers: drivers and dialects (cycle 14)](2026-12-08-c14-providers-drivers.md) | 0 | 4 | 3 | Fixed |
