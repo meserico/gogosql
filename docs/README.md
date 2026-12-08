@@ -31,6 +31,8 @@ What GoGoSql does today, area by area.
 |---|---|
 | [Architecture](development/architecture.md) | Crates, design patterns, rules the code keeps |
 | [Plugin API](development/plugin-api.md) | Manifest, ABI, dialogs and limits for plugin authors |
+| [Testing](development/testing.md) | Live-test areas, engines, containers and the change map |
+| [Packaging and releases](development/releasing.md) | Packages, signing, versions, release workflow, screenshots |
 | [Interface crate](../crates/gogosql-ui/ARCHITECTURE.md) | Modules of `gogosql-ui` |
 
 Building, testing and releasing are in the [README](../README.md) at the root.

@@ -9,7 +9,7 @@ egui_dock, with an interface in English, Italian, Spanish, French and German.
 
 | File | What it holds |
 |---|---|
-| [README.md](README.md) | Build, run, tests, development databases, packaging and release |
+| [README.md](README.md) | Build, run, the main commands; details in `docs/development/testing.md` and `releasing.md` |
 | [docs/README.md](docs/README.md) | Index of every document |
 | [docs/features/](docs/features/) | What the app does today, one file per area |
 | [docs/development/architecture.md](docs/development/architecture.md) | Crates, design patterns, code rules |
@@ -79,8 +79,9 @@ a subagent.
    argument lists (never a shell string), `shutil.which`, podman or docker chosen at run time. A
    step that only makes sense on one system fails elsewhere with a clear message. No new `.sh`,
    `.ps1` or `.bat` files.
-7. **Keep README.md current.** Any change to commands, scripts, requirements, folders, packages or
-   release steps updates the README in the same change.
+7. **Keep README.md current, and short.** Any change to commands, scripts, requirements, folders,
+   packages or release steps updates the README in the same change; details go to
+   `docs/development/testing.md` or `releasing.md`, not the README.
 8. **Keep the feature documents and the roadmap current, always.** Every change, small fixes
    included, updates them in the same change. A feature added or changed updates its file in
    `docs/features/`; a gap you close leaves `docs/roadmap.md`. Describe only what the code

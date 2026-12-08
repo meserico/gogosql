@@ -1,0 +1,51 @@
+# Packaging and releases
+
+The commands are listed in the [README](../../README.md#versions-packages-and-releases); this page has the details.
+
+## Screenshots
+
+The screenshots come from `scripts/screenshots.py` (also usable on its own; `--list` shows them):
+it builds the app with the `demo` feature, opens a sample SQLite database and lets each scripted
+scenario photograph its own window, in a throwaway profile. It needs a desktop session; on Linux
+a virtual display works too (`DISPLAY=:99` with Xvfb running).
+
+## Versions
+
+`bump --push` (and the menu's **Release through the CI**) lists the changes to tracked files and
+asks before committing them with the version (`bump` also adds the version to the AppStream
+release list in `installer/linux/com.meserico.gogosql.metainfo.xml`); untracked files are never added. It refuses a
+version whose tag already exists, since pushing an old tag again starts no release.
+
+## Packages
+
+Packaging downloads the prebuilt `libduckdb` matching `Cargo.lock` into `target/duckdb/` and, on
+Linux, a pinned `appimagetool`; both are checked against the SHA-256 kept in the scripts
+(`DuckDb.SHA256` in `gogosql-cmd.py`, `TOOL_SHA256` in `installer/linux/build-appimage.py`), so
+updating the `duckdb` crate needs the new release's digests there. The AppImage ships unixODBC:
+building it needs `libodbc.so.2` and `libltdl.so.7` installed (`unixodbc-dev` on Debian/Ubuntu,
+`unixODBC-devel` on Fedora) and `patchelf`, which gives the bundled libraries the rpath `$ORIGIN`:
+the AppImage sets no `LD_LIBRARY_PATH`, so the programs the app starts load the host's libraries. A pre-release version (`1.2.0-rc.1`) keeps its suffix in file names;
+the Windows version resource and the macOS bundle version get `1.2.0`.
+
+## Release workflow
+
+Pushing a version tag (`v1.2.3`) starts the release workflow, which builds and publishes:
+
+| System | Package |
+|---|---|
+| Windows x64 | Inno Setup installer |
+| Linux x86_64 and aarch64 | AppImage |
+| macOS Apple Silicon and Intel | signed and notarized dmg, one per architecture |
+
+The application id is `com.meserico.gogosql` (macOS bundle, Linux desktop entry and window).
+The macOS signing needs four organization secrets: `APPLE_CERTIFICATE_P12` (base64),
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID` and `APPLE_GOGOSQL_PASSWORD` (an app-specific
+password); the signing identity and team id are read from the certificate.
+
+Each build job runs `gogosql-cmd.py ci-env <platform>` first: it takes the version from
+`Cargo.toml` and fails when the pushed tag names another one, and fetches the verified
+`libduckdb`. The workflow's actions are pinned to commit SHAs, and only the job that publishes
+the release may write to the repository. A tag with a pre-release suffix (`v1.2.0-rc.1`) is
+published as a pre-release and never becomes the Latest release.
+
+It never runs on ordinary commits.
