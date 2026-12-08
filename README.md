@@ -134,9 +134,3 @@ rules and screenshots are in [docs/development/releasing.md](docs/development/re
 | `assets`, `installer` | Icons, installer and AppImage files |
 | `dev`, `scripts` | Development databases and integration tests (Python scripts) |
 | `docs` | Feature descriptions, roadmap, architecture and plugin API ([index](docs/README.md)) |
-
-## Project rules
-
-- Every colour comes from `crates/gogosql-ui/src/theme.rs`.
-- Documents and code comments never name other SQL tools: they describe the behaviour itself.
-- Gang-of-Four patterns where they fit, and speed and memory first.
