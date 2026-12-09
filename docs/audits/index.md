@@ -297,3 +297,11 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Providers: SQL Server TLS fallback (cycle 35)](2026-12-09-c35-sqlserver-tls-fallback.md) | 0 | 1 | 1 | Fixed |
 | [Providers: MySQL and Oracle (cycle 35)](2026-12-09-c35-mysql-oracle.md) | 0 | 2 | 5 | Fixed |
+| [Providers: PostgreSQL (cycle 35)](2026-12-09-c35-postgresql.md) | 1 | 3 | 2 | Fixed |
+
+## Cycle 36 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Providers: SQL Server (cycle 36)](2026-12-09-c36-sqlserver.md) | 0 | 3 | 3 | Fixed |
+| [Providers: SQLite, DuckDB and ODBC (cycle 36)](2026-12-09-c36-sqlite-duckdb-odbc.md) | 0 | 1 | 4 | Fixed |

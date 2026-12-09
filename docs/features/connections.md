@@ -143,7 +143,16 @@ Client certificates and a custom certificate authority for encrypted connections
   (`GGS-MSSQL-0009`). The credentials never go to an endpoint whose identity was not checked.
 - **Notes:** on PostgreSQL the client key may be PKCS#8, PKCS#1 (`BEGIN RSA PRIVATE KEY`) or
   SEC1 (`BEGIN EC PRIVATE KEY`), in **Key file** or in the **Client certificate** file itself
-  (leave **Key file** empty).
+  (leave **Key file** empty). With the TLS mode **Require** or **Prefer** and a **CA
+  certificate** set, the server's certificate chain must lead to that CA (the host name is not
+  checked), as the engine's own client does once a root certificate is given; without a CA file
+  those modes encrypt without judging the certificate. A TLS file that cannot be used stops the
+  connection with its own message and code: "The TLS file … could not be read." (`GGS-PG-0007`),
+  "The CA certificate … is not valid PEM." (`GGS-PG-0008`), "The client certificate or key … was
+  refused." (`GGS-PG-0009`), "TLS could not be initialized." (`GGS-PG-0010`), "A TLS file is not
+  valid PEM." (`GGS-PG-0011`), "No certificate was found in the client certificate file."
+  (`GGS-PG-0012`), "No unencrypted private key was found in the key file or in the certificate
+  file." (`GGS-PG-0013`), "The EC private key is not valid (it names no curve)." (`GGS-PG-0014`).
 - **Notes:** a field the other choices hide (the Entra ID fields after switching back to a SQL
   login) is not saved, exported or passed to the driver.
 - **Notes:** with **Authentication** set to **Entra ID service principal (certificate)**

@@ -33,8 +33,13 @@ pub fn rewrite_named_mapped(sql: &str, names: &[String]) -> (String, Vec<Replace
 }
 
 /// Writes every bound `@name` as the literal of its value (`NULL`, or the text PostgreSQL's input
-/// function reads back), for the simple protocol, which takes no parameters.
-pub fn inline_named(sql: &str, names: &[String], values: &[crate::value::PgParam]) -> String {
+/// function reads back), for the simple protocol, which takes no parameters. The replacements
+/// carry the server's error positions back to the original text.
+pub fn inline_named(
+    sql: &str,
+    names: &[String],
+    values: &[crate::value::PgParam],
+) -> (String, Vec<Replacement>) {
     use gogosql_sql::Dialect;
     let dialect = crate::dialect::PostgreSqlDialect::instance();
     rewrite_named_with(sql, names, |index| {
@@ -46,7 +51,36 @@ pub fn inline_named(sql: &str, names: &[String], values: &[crate::value::PgParam
             None => "NULL".to_string(),
         }
     })
-    .0
+}
+
+/// Whether the tokenizer reads `sql` as more than one statement: a `;` followed by anything
+/// significant.
+pub fn has_several_statements(sql: &str) -> bool {
+    let mut ended = false;
+    for token in tokens(sql) {
+        if !token.is_significant() {
+            continue;
+        }
+        if ended {
+            return true;
+        }
+        ended = token.text == ";";
+    }
+    false
+}
+
+/// Whether a statement starting with WITH holds a data-modifying common table expression, which
+/// PostgreSQL accepts only at the top level and so never inside another WITH.
+fn has_data_modifying_cte(significant: &[gogosql_sql::Token<'_>]) -> bool {
+    significant
+        .first()
+        .is_some_and(|t| t.text.eq_ignore_ascii_case("WITH"))
+        && significant.iter().any(|t| {
+            t.kind == TokenKind::Word
+                && ["INSERT", "UPDATE", "DELETE", "MERGE"]
+                    .iter()
+                    .any(|w| t.text.eq_ignore_ascii_case(w))
+        })
 }
 
 /// The one scan both rewrites share: every `@name` naming a bound parameter (outside strings,
@@ -109,7 +143,8 @@ const TEXT_RENDERING_CTE: &str = "ggs_text";
 /// renders those columns as text: `WITH ggs_text(c1, …) AS (<statement>) SELECT c1 AS "a",
 /// c2::text AS "b" … FROM ggs_text`. The other columns keep their type (and where they come
 /// from). `columns` gives each column's name and whether it must become text. `None` when the
-/// statement cannot stand inside a WITH (a FETCH, SHOW, CALL, MERGE…): the caller reads it
+/// statement cannot stand inside a WITH (a FETCH, SHOW, CALL, MERGE…, or a WITH holding an
+/// INSERT, UPDATE, DELETE or MERGE, which must stay at the top level): the caller reads it
 /// through the simple protocol instead.
 pub fn text_rendering(sql: &str, columns: &[(&str, bool)]) -> Option<String> {
     let significant: Vec<gogosql_sql::Token<'_>> = tokens(sql)
@@ -122,7 +157,7 @@ pub fn text_rendering(sql: &str, columns: &[(&str, bool)]) -> Option<String> {
     ]
     .iter()
     .any(|w| first.text.eq_ignore_ascii_case(w));
-    if !wrappable || columns.is_empty() {
+    if !wrappable || columns.is_empty() || has_data_modifying_cte(&significant) {
         return None;
     }
     // A trailing semicolon would end the statement inside the parentheses.
@@ -392,23 +427,39 @@ mod tests {
         assert!(text_rendering("FETCH FORWARD 10 FROM c", &[("a", true)]).is_none());
         assert!(text_rendering("SHOW search_path", &[("a", true)]).is_none());
         assert!(text_rendering("INSERT INTO t VALUES (1) RETURNING p", &[("p", true)]).is_some());
+        // A data-modifying WITH must stay at the top level: never wrapped.
+        assert!(
+            text_rendering(
+                "WITH d AS (DELETE FROM t RETURNING ctid) SELECT * FROM d",
+                &[("ctid", true)]
+            )
+            .is_none()
+        );
     }
 
     #[test]
     fn parameters_are_inlined_as_literals_for_the_simple_protocol() {
         use gogosql_abstractions::Value;
         let names = vec!["@a".to_string(), "@b".to_string()];
-        assert_eq!(
-            inline_named(
-                "SELECT @a, '@a', @b",
-                &names,
-                &[
-                    crate::value::PgParam(Value::Text("it's".into())),
-                    crate::value::PgParam(Value::Null)
-                ]
-            ),
-            "SELECT 'it''s', '@a', NULL"
+        let (inlined, replacements) = inline_named(
+            "SELECT @a, '@a', @b, x",
+            &names,
+            &[
+                crate::value::PgParam(Value::Text("it's".into())),
+                crate::value::PgParam(Value::Null),
+            ],
         );
+        assert_eq!(inlined, "SELECT 'it''s', '@a', NULL, x");
+        // An error the server reports at `x` points at `x` in what the user wrote.
+        let at_x = inlined.find(", x").unwrap() + 2;
+        assert_eq!(original_offset(at_x, &replacements), 21);
+    }
+
+    #[test]
+    fn several_statements_are_told_apart_from_a_trailing_semicolon() {
+        assert!(has_several_statements("SELECT 1; SELECT 2"));
+        assert!(!has_several_statements("SELECT 1; -- done"));
+        assert!(!has_several_statements("SELECT ';' || $$;$$"));
     }
 
     #[test]

@@ -184,6 +184,8 @@ VENDOR_ENGINES: Dict[str, List[str]] = {
     "tiberius": ["mssql"],
     "mysql": ["mysql", "mariadb"],
     "oracle": ["oracle"],
+    "postgres": ["postgres", "postgres96"],
+    "tokio-postgres": ["postgres", "postgres96"],
     # A local engine and the interface's docking: no server is involved, their own unit and
     # interface tests cover them.
     "duckdb": [],

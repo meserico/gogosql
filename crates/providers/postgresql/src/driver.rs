@@ -37,9 +37,26 @@ struct RelationColumn {
 /// How one statement's result is read (see [`PgConnection::prepare_reading`]).
 enum Reading {
     Prepared(Prepared),
-    /// Through the simple protocol, as text, with the parameters written in as literals.
-    Simple(String),
+    /// Through the simple protocol, as text, with the parameters written in as literals; the
+    /// replacements carry the server's error positions back to what the user wrote.
+    Simple(String, Vec<params::Replacement>),
 }
+
+/// One step of a simple-protocol response, as [`PgConnection::read_simple`] reads it.
+enum SimpleEvent {
+    /// A result set starts.
+    Columns(Vec<DriverColumn>),
+    /// A row kept (within `max_rows`).
+    Row(Vec<Value>),
+    /// Rows beyond `max_rows` arrived for the current result and were not kept.
+    Truncated,
+    /// A statement ended, with its row count.
+    Complete(u64),
+}
+
+/// The savepoint a trial prepare runs under inside a transaction, so its failure does not abort
+/// the user's transaction.
+const PROBE_SAVEPOINT: &str = "ggs_probe";
 
 /// A prepared statement and the result columns as the user's statement describes them (a column
 /// the server renders as text keeps its own type name).
@@ -157,6 +174,11 @@ impl PgConnection {
     /// `regclass`, `point`…) is wrapped so the server renders those columns as text, or, when
     /// the statement cannot be wrapped, read whole through the simple protocol as text. Raw
     /// binary bytes are never shown as a value.
+    ///
+    /// Inside a transaction block (as the server last reported it), every prepare that is only a trial (the text-rendering
+    /// wrap, and a text the tokenizer reads as several statements, which the server will refuse
+    /// to prepare) runs under a savepoint: a failed Parse would otherwise abort the transaction
+    /// and lose the user's earlier work.
     fn prepare_reading(
         &mut self,
         sql: &str,
@@ -164,7 +186,9 @@ impl PgConnection {
         names: &[String],
         values: &[PgParam],
     ) -> Result<Reading, postgres::Error> {
-        let statement = self.client.prepare(text)?;
+        let guarded = self.in_transaction_block();
+        let statement =
+            self.trial_prepare(text, guarded && params::has_several_statements(text))?;
         let columns: Vec<DriverColumn> = statement
             .columns()
             .iter()
@@ -188,7 +212,7 @@ impl PgConnection {
             .map(|c| (c.name(), !has_binary_decoder(c.type_())))
             .collect();
         if let Some(wrapped) = params::text_rendering(text, &shape) {
-            match self.client.prepare(&wrapped) {
+            match self.trial_prepare(&wrapped, guarded) {
                 Ok(statement) => {
                     return Ok(Reading::Prepared(Prepared {
                         statement,
@@ -202,7 +226,39 @@ impl PgConnection {
                 }
             }
         }
-        Ok(Reading::Simple(params::inline_named(sql, names, values)))
+        let (inlined, replacements) = params::inline_named(sql, names, values);
+        Ok(Reading::Simple(inlined, replacements))
+    }
+
+    /// Whether the server, at the end of the last request, was inside a transaction block that
+    /// is still usable. The server's own ReadyForQuery status says so, whatever opened the block
+    /// (an editor statement, a catalogue read, a raw call), so no caller's bookkeeping is trusted.
+    fn in_transaction_block(&self) -> bool {
+        self.client.transaction_status() == postgres::TransactionStatus::InTransaction
+    }
+
+    /// Whether the session is idle (no transaction block, failed or not): only then may a read
+    /// be cancelled once it has enough rows, since a cancel inside a block would abort it.
+    fn outside_transaction(&self) -> bool {
+        self.client.transaction_status() == postgres::TransactionStatus::Idle
+    }
+
+    /// Prepares `text`; with `guarded`, under [`PROBE_SAVEPOINT`], rolled back to when the
+    /// prepare fails, so the transaction stays usable.
+    fn trial_prepare(&mut self, text: &str, guarded: bool) -> Result<Statement, postgres::Error> {
+        if !guarded {
+            return self.client.prepare(text);
+        }
+        self.client
+            .batch_execute(&format!("SAVEPOINT {PROBE_SAVEPOINT}"))?;
+        let outcome = self.client.prepare(text);
+        let close = if outcome.is_ok() {
+            format!("RELEASE SAVEPOINT {PROBE_SAVEPOINT}")
+        } else {
+            format!("ROLLBACK TO SAVEPOINT {PROBE_SAVEPOINT}; RELEASE SAVEPOINT {PROBE_SAVEPOINT}")
+        };
+        self.client.batch_execute(&close)?;
+        outcome
     }
 
     fn run_inner(
@@ -226,7 +282,9 @@ impl PgConnection {
                 );
                 Ok(())
             }
-            Ok(Reading::Simple(inlined)) => self.run_simple(&inlined, options, cancel, on_result),
+            Ok(Reading::Simple(inlined, inlined_at)) => {
+                self.run_simple(&inlined, &inlined_at, options, cancel, on_result)
+            }
             // A batch of several statements cannot be prepared; the simple protocol runs it whole
             // and returns one outcome per statement, at the price of untyped (text) values.
             //
@@ -237,7 +295,7 @@ impl PgConnection {
                 if is_explain(sql) {
                     return Err(explain_one_statement_error());
                 }
-                self.run_simple(sql, options, cancel, on_result)
+                self.run_simple(sql, &[], options, cancel, on_result)
             }
             Err(error) => Err(remap(map_error(&error, Some(&text)))),
         }
@@ -265,29 +323,34 @@ impl PgConnection {
         columns
     }
 
-    /// Runs a text through the simple protocol and hands its first result over in batches.
+    /// Runs a text through the simple protocol and hands its first result over in batches as
+    /// its rows arrive; the rest of the response is read and dropped.
     fn stream_simple(
         &mut self,
         sql: &str,
+        replacements: &[params::Replacement],
         options: &CommandOptions,
         batch_size: usize,
         cancel: &CancellationToken,
         on_batch: &mut gogosql_data::RowBatchSink<'_>,
     ) -> GgsResult<()> {
-        let mut first = None;
-        self.run_simple(sql, options, cancel, &mut |r| {
-            if first.is_none()
-                && let DriverResult::Rows { columns, rows, .. } = r
-            {
-                first = Some((columns, rows));
+        let mut columns: Option<Vec<DriverColumn>> = None;
+        let mut first_done = false;
+        let mut batcher = gogosql_data::RowBatcher::new(batch_size, on_batch);
+        self.read_simple(sql, replacements, options, cancel, &mut |event| {
+            match event {
+                SimpleEvent::Columns(c) if columns.is_none() => columns = Some(c),
+                SimpleEvent::Row(row) if !first_done => {
+                    if let Some(c) = &columns {
+                        batcher.push(c, row)?;
+                    }
+                }
+                SimpleEvent::Complete(_) if columns.is_some() => first_done = true,
+                _ => {}
             }
+            Ok(())
         })?;
-        match first {
-            Some((columns, rows)) => {
-                gogosql_data::hand_over_in_batches(&columns, rows, batch_size, cancel, on_batch)
-            }
-            None => on_batch(&[], Vec::new()),
-        }
+        batcher.finish(columns.as_deref().unwrap_or_default())
     }
 
     /// [`DriverConnection::stream_rows`]: a single statement is read row by row through the
@@ -310,11 +373,18 @@ impl PgConnection {
         let remap = |error: GgsError| remap_position(error, &replacements);
         let prepared = match self.prepare_reading(sql, &text, &names, &values) {
             Ok(Reading::Prepared(prepared)) => prepared,
-            Ok(Reading::Simple(inlined)) => {
-                return self.stream_simple(&inlined, options, batch_size, cancel, on_batch);
+            Ok(Reading::Simple(inlined, inlined_at)) => {
+                return self.stream_simple(
+                    &inlined,
+                    &inlined_at,
+                    options,
+                    batch_size,
+                    cancel,
+                    on_batch,
+                );
             }
             Err(error) if parameters.is_empty() && is_multiple_commands(&error) => {
-                return self.stream_simple(sql, options, batch_size, cancel, on_batch);
+                return self.stream_simple(sql, &[], options, batch_size, cancel, on_batch);
             }
             Err(error) => return Err(remap(map_error(&error, Some(&text)))),
         };
@@ -332,6 +402,7 @@ impl PgConnection {
             .collect();
         let money_scale = self.money_scale(&types).map_err(remap)?;
         let token = self.client.cancel_token();
+        let may_cancel = self.outside_transaction() && params::is_plain_read(sql);
         let mut iter = self
             .client
             .query_raw(&prepared.statement, values.iter())
@@ -341,10 +412,7 @@ impl PgConnection {
         while let Some(row) = iter.next().map_err(|e| remap(prepared.error(&e)))? {
             if options.max_rows > 0 && read >= options.max_rows {
                 // As in `run_prepared`: stop the server sending rows nobody will write.
-                if !options.in_transaction
-                    && params::is_plain_read(sql)
-                    && token.cancel_query(self.tls.clone()).is_ok()
-                {
+                if may_cancel && token.cancel_query(self.tls.clone()).is_ok() {
                     while let Ok(Some(_)) = iter.next() {}
                 }
                 break;
@@ -396,6 +464,7 @@ impl PgConnection {
         let money_scale = self.money_scale(&types)?;
 
         let token = self.client.cancel_token();
+        let may_cancel = self.outside_transaction() && params::is_plain_read(&prepared.text);
         let mut iter = self
             .client
             .query_raw(statement, values.iter())
@@ -408,10 +477,7 @@ impl PgConnection {
                 // A plain read outside a transaction is also cancelled, so the server stops
                 // sending what nobody will look at; inside a transaction a cancel would abort it.
                 truncated = true;
-                if !options.in_transaction
-                    && params::is_plain_read(&prepared.text)
-                    && token.cancel_query(self.tls.clone()).is_ok()
-                {
+                if may_cancel && token.cancel_query(self.tls.clone()).is_ok() {
                     // Read on until the statement ends (normally with the cancel's 57014, which
                     // belongs to this statement and is swallowed), so the cancel cannot outlive
                     // it and land on whatever runs next.
@@ -439,69 +505,124 @@ impl PgConnection {
         })
     }
 
-    /// The simple protocol. The synchronous client reads the whole batch before returning and
-    /// returns only the error when any statement in it fails; a batch reaches here only when the
-    /// splitter left several statements in one text, and the server rolls such a batch back as
-    /// one implicit transaction anyway.
+    /// The simple protocol, for a batch the splitter left in one text or a statement that cannot
+    /// be read through the extended protocol. Every result is kept until the whole text has run:
+    /// when any statement fails the server rolls the batch back as one implicit transaction, so
+    /// only the error is reported. Each result keeps at most `max_rows` rows.
     fn run_simple(
         &mut self,
         sql: &str,
+        replacements: &[params::Replacement],
         options: &CommandOptions,
         cancel: &CancellationToken,
         on_result: &mut dyn FnMut(DriverResult),
     ) -> GgsResult<()> {
-        let messages = self
-            .client
-            .simple_query(sql)
-            .map_err(|e| map_error(&e, Some(sql)))?;
-        cancel.check()?;
+        let mut results = Vec::new();
         let mut current: Option<(Vec<DriverColumn>, Vec<Vec<Value>>, bool)> = None;
-        for message in messages {
-            match message {
-                SimpleQueryMessage::RowDescription(columns) => {
-                    let columns = columns
-                        .iter()
-                        .map(|c| {
-                            DriverColumn::new(
-                                c.name(),
-                                "text",
-                                gogosql_abstractions::ValueKind::Text,
-                            )
-                        })
-                        .collect();
-                    current = Some((columns, Vec::new(), false));
-                }
-                SimpleQueryMessage::Row(row) => {
-                    if let Some((_, rows, truncated)) = current.as_mut() {
-                        if options.max_rows > 0 && rows.len() >= options.max_rows {
-                            *truncated = true;
-                            continue;
-                        }
-                        rows.push((0..row.len()).map(|i| simple_text(row.get(i))).collect());
+        let rows_of = |(columns, rows, truncated)| DriverResult::Rows {
+            columns,
+            rows,
+            truncated,
+            describes_source: false,
+        };
+        self.read_simple(sql, replacements, options, cancel, &mut |event| {
+            match event {
+                SimpleEvent::Columns(columns) => current = Some((columns, Vec::new(), false)),
+                SimpleEvent::Row(row) => {
+                    if let Some((_, rows, _)) = current.as_mut() {
+                        rows.push(row);
                     }
                 }
-                SimpleQueryMessage::CommandComplete(count) => match current.take() {
-                    Some((columns, rows, truncated)) => on_result(DriverResult::Rows {
-                        columns,
-                        rows,
-                        truncated,
-                        describes_source: false,
-                    }),
-                    None => on_result(DriverResult::Affected(
-                        i64::try_from(count).unwrap_or(i64::MAX),
-                    )),
-                },
+                SimpleEvent::Truncated => {
+                    if let Some((_, _, truncated)) = current.as_mut() {
+                        *truncated = true;
+                    }
+                }
+                SimpleEvent::Complete(count) => results.push(match current.take() {
+                    Some(set) => rows_of(set),
+                    None => DriverResult::Affected(i64::try_from(count).unwrap_or(i64::MAX)),
+                }),
+            }
+            Ok(())
+        })?;
+        results.extend(current.map(rows_of));
+        results.into_iter().for_each(on_result);
+        Ok(())
+    }
+
+    /// Reads a simple-protocol response as it arrives, keeping at most `max_rows` rows per
+    /// result. Once a single plain read outside a transaction has enough, the server is asked to
+    /// stop; otherwise the remaining rows are read and dropped, so memory stays bounded either way.
+    fn read_simple(
+        &mut self,
+        sql: &str,
+        replacements: &[params::Replacement],
+        options: &CommandOptions,
+        cancel: &CancellationToken,
+        on_event: &mut dyn FnMut(SimpleEvent) -> GgsResult<()>,
+    ) -> GgsResult<()> {
+        let error = |e: &postgres::Error| remap_position(map_error(e, Some(sql)), replacements);
+        let may_stop = options.max_rows > 0
+            && self.outside_transaction()
+            && params::is_plain_read(sql)
+            && !params::has_several_statements(sql);
+        let token = self.client.cancel_token();
+        let tls = self.tls.clone();
+        let mut stopped = false;
+        let mut kept = 0usize;
+        let mut truncated = false;
+        let mut iter = self.client.simple_query_iter(sql).map_err(|e| error(&e))?;
+        loop {
+            let message = match iter.next() {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                // The cancel this reader asked for ends the response with an error.
+                Err(_) if stopped => break,
+                Err(e) => return Err(error(&e)),
+            };
+            match message {
+                SimpleQueryMessage::RowDescription(columns) => {
+                    kept = 0;
+                    truncated = false;
+                    on_event(SimpleEvent::Columns(
+                        columns
+                            .iter()
+                            .map(|c| {
+                                DriverColumn::new(
+                                    c.name(),
+                                    "text",
+                                    gogosql_abstractions::ValueKind::Text,
+                                )
+                            })
+                            .collect(),
+                    ))?;
+                }
+                SimpleQueryMessage::Row(row) => {
+                    if options.max_rows > 0 && kept >= options.max_rows {
+                        if !truncated {
+                            truncated = true;
+                            on_event(SimpleEvent::Truncated)?;
+                            stopped = may_stop && token.cancel_query(tls.clone()).is_ok();
+                        }
+                        continue;
+                    }
+                    kept += 1;
+                    if kept.is_multiple_of(512) {
+                        cancel.check()?;
+                    }
+                    on_event(SimpleEvent::Row(
+                        (0..row.len()).map(|i| simple_text(row.get(i))).collect(),
+                    ))?;
+                }
+                SimpleQueryMessage::CommandComplete(count) => {
+                    on_event(SimpleEvent::Complete(count))?
+                }
                 _ => {}
             }
         }
-        if let Some((columns, rows, truncated)) = current {
-            on_result(DriverResult::Rows {
-                columns,
-                rows,
-                truncated,
-                describes_source: false,
-            });
-        }
+        drop(iter);
+        cancel.check()?;
+        // The text may have changed a table's shape; what was learnt about it is stale.
         self.relations.clear();
         Ok(())
     }

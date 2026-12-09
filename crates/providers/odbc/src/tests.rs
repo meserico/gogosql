@@ -864,4 +864,33 @@ fn hy000_ends_only_its_statement_and_values_go_one_row_at_a_time() {
         ErrorScope::Session
     );
     assert!(!d.multi_row_values());
+    // A dead connection's HY000 is restated as a lost connection and ends the session.
+    let lost = driver::connection_lost(general);
+    assert_eq!(d.error_scope(&lost), ErrorScope::Session);
+    assert!(lost.to_string().contains("no such table"));
+    assert!(matches!(
+        driver::connection_lost(GgsError::Cancelled),
+        GgsError::Cancelled
+    ));
+}
+
+#[test]
+fn several_rows_per_insert_only_on_known_engines() {
+    use gogosql_sql::Dialect;
+    for (name, version, expected) in [
+        ("Microsoft SQL Server", "16.00.1000", true),
+        ("PostgreSQL", "16.2", true),
+        ("MySQL", "8.0.36", true),
+        ("Oracle", "19.0.0.0.0", false),
+        ("Oracle", "23.4.0.24.05", true),
+        ("Oracle", "", false),
+        ("ACCESS", "04.00.0000", false),
+        ("", "", false),
+    ] {
+        assert_eq!(
+            OdbcDialect::for_dbms_version(name, version, None).multi_row_values(),
+            expected,
+            "{name} {version}"
+        );
+    }
 }

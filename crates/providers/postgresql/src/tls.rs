@@ -4,8 +4,9 @@
 //! may also sit in the certificate file itself.
 
 use crate::SslMode;
+use crate::errors::{TlsFailure, tls_failure};
 use gogosql_abstractions::connection_options::{SSL_CA_FILE, SSL_CERT_FILE, SSL_KEY_FILE};
-use gogosql_abstractions::{ConnectionDescriptor, GgsError, GgsResult};
+use gogosql_abstractions::{ConnectionDescriptor, GgsResult};
 use postgres_native_tls::MakeTlsConnector;
 
 /// The TLS files of a connection, as paths; empty when not set.
@@ -30,26 +31,44 @@ impl TlsFiles {
     }
 }
 
-/// Builds the TLS connector a mode needs. Prefer and Require encrypt without judging the
-/// certificate, exactly as libpq's `sslmode=require` does: they protect against eavesdropping,
-/// not against a man in the middle. VerifyCa checks the chain against the system roots (and the
-/// CA file) and VerifyFull also the host name; only those two authenticate the server.
+/// What the certificate check covers: the chain, and the host name it was issued for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CertificateChecks {
+    pub chain: bool,
+    pub host_name: bool,
+}
+
+/// The checks a mode makes. Prefer and Require encrypt without judging the certificate, as
+/// libpq's `sslmode=require` does, unless a CA file is set: then, as libpq does once a root
+/// certificate is given, the chain must lead to it (the host name is not checked). VerifyCa always
+/// checks the chain against the system roots and the CA file, and VerifyFull also the host name.
+pub fn certificate_checks(mode: SslMode, has_ca_file: bool) -> CertificateChecks {
+    match mode {
+        SslMode::Prefer | SslMode::Require | SslMode::Disable => CertificateChecks {
+            chain: has_ca_file,
+            host_name: false,
+        },
+        SslMode::VerifyCa => CertificateChecks {
+            chain: true,
+            host_name: false,
+        },
+        SslMode::VerifyFull => CertificateChecks {
+            chain: true,
+            host_name: true,
+        },
+    }
+}
+
+/// Builds the TLS connector a mode needs (see [`certificate_checks`]).
 pub fn tls_connector(mode: SslMode, files: &TlsFiles) -> GgsResult<MakeTlsConnector> {
     let mut builder = native_tls::TlsConnector::builder();
-    match mode {
-        SslMode::Prefer | SslMode::Require | SslMode::Disable => {
-            builder
-                .danger_accept_invalid_certs(true)
-                .danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyCa => {
-            builder.danger_accept_invalid_hostnames(true);
-        }
-        SslMode::VerifyFull => {}
-    }
+    let checks = certificate_checks(mode, !files.ca.is_empty());
+    builder
+        .danger_accept_invalid_certs(!checks.chain)
+        .danger_accept_invalid_hostnames(!checks.host_name);
     if !files.ca.is_empty() {
         let certificate = native_tls::Certificate::from_pem(&read(&files.ca)?)
-            .map_err(|e| GgsError::other(format!("The CA certificate is not valid PEM: {e}")))?;
+            .map_err(|e| tls_failure(TlsFailure::CaInvalid, &files.ca, e.to_string()))?;
         builder.add_root_certificate(certificate);
     }
     if !files.cert.is_empty() {
@@ -60,21 +79,18 @@ pub fn tls_connector(mode: SslMode, files: &TlsFiles) -> GgsResult<MakeTlsConnec
             Some(read(&files.key)?)
         };
         let (chain, key) = client_identity_pem(&cert_pem, key_pem.as_deref())?;
-        let identity =
-            native_tls::Identity::from_pkcs8(chain.as_bytes(), key.as_bytes()).map_err(|e| {
-                GgsError::other(format!("The client certificate or key was refused: {e}"))
-            })?;
+        let identity = native_tls::Identity::from_pkcs8(chain.as_bytes(), key.as_bytes())
+            .map_err(|e| tls_failure(TlsFailure::IdentityRefused, &files.cert, e.to_string()))?;
         builder.identity(identity);
     }
     let connector = builder
         .build()
-        .map_err(|e| GgsError::other(format!("TLS could not be initialized: {e}")))?;
+        .map_err(|e| tls_failure(TlsFailure::InitFailed, "", e.to_string()))?;
     Ok(MakeTlsConnector::new(connector))
 }
 
 fn read(path: &str) -> GgsResult<Vec<u8>> {
-    std::fs::read(path)
-        .map_err(|e| GgsError::other(format!("The TLS file {path} could not be read: {e}")))
+    std::fs::read(path).map_err(|e| tls_failure(TlsFailure::FileUnreadable, path, e.to_string()))
 }
 
 /// The certificate chain and the key as PEM native-tls accepts (certificates, then a PKCS#8
@@ -82,7 +98,7 @@ fn read(path: &str) -> GgsResult<Vec<u8>> {
 pub fn client_identity_pem(cert_pem: &[u8], key_pem: Option<&[u8]>) -> GgsResult<(String, String)> {
     let parse = |pem: &[u8]| {
         rustls_pemfile::read_all(&mut &pem[..])
-            .map_err(|e| GgsError::other(format!("The PEM data cannot be read: {e}")))
+            .map_err(|e| tls_failure(TlsFailure::PemUnreadable, "", e.to_string()))
     };
     let mut chain = String::new();
     let mut key = None;
@@ -103,13 +119,17 @@ pub fn client_identity_pem(cert_pem: &[u8], key_pem: Option<&[u8]>) -> GgsResult
         }
     }
     if chain.is_empty() {
-        return Err(GgsError::other(
-            "No certificate was found in the client certificate file.",
+        return Err(tls_failure(
+            TlsFailure::NoCertificate,
+            "",
+            "no certificate in the client certificate file",
         ));
     }
     let key = key.ok_or_else(|| {
-        GgsError::other(
-            "No unencrypted private key was found in the key file or in the certificate file.",
+        tls_failure(
+            TlsFailure::NoKey,
+            "",
+            "no unencrypted private key in the key or certificate file",
         )
     })?;
     Ok((chain, pem_block("PRIVATE KEY", &key)))
@@ -168,7 +188,13 @@ pub fn pkcs8_from_pkcs1(pkcs1: &[u8]) -> Vec<u8> {
 
 /// A SEC1 key names its curve in its `[0] parameters`, which PKCS#8 carries in the algorithm.
 pub fn pkcs8_from_sec1(sec1: &[u8]) -> GgsResult<Vec<u8>> {
-    let refused = || GgsError::other("The EC private key is not valid (no named curve).");
+    let refused = || {
+        tls_failure(
+            TlsFailure::EcKeyInvalid,
+            "",
+            "EC private key without a named curve",
+        )
+    };
     let (tag, body, _) = read_tlv(sec1).ok_or_else(refused)?;
     if tag != 0x30 {
         return Err(refused());
@@ -211,6 +237,32 @@ fn read_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ca_file_makes_require_and_prefer_check_the_chain() {
+        let none = CertificateChecks {
+            chain: false,
+            host_name: false,
+        };
+        let chain = CertificateChecks {
+            chain: true,
+            host_name: false,
+        };
+        assert_eq!(certificate_checks(SslMode::Require, false), none);
+        assert_eq!(certificate_checks(SslMode::Prefer, false), none);
+        assert_eq!(certificate_checks(SslMode::Require, true), chain);
+        assert_eq!(certificate_checks(SslMode::Prefer, true), chain);
+        assert_eq!(certificate_checks(SslMode::VerifyCa, false), chain);
+        assert!(certificate_checks(SslMode::VerifyFull, false).host_name);
+    }
+
+    #[test]
+    fn tls_failures_carry_a_code() {
+        let error = read("/nonexistent/ca.pem").unwrap_err();
+        assert!(format!("{error:?}").contains("GGS-PG-0007"));
+        let error = client_identity_pem(b"", None).unwrap_err();
+        assert!(format!("{error:?}").contains("GGS-PG-0012"));
+    }
 
     #[test]
     fn der_lengths_use_the_long_form_past_127() {

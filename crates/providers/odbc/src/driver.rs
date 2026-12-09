@@ -308,6 +308,19 @@ impl OdbcConnection {
         handle.as_sys()
     }
 
+    /// Ends the manual transaction with `finish` (commit or rollback) and always puts autocommit
+    /// back, even when `finish` fails: a failed COMMIT must not leave the connection opening
+    /// implicit transactions nobody commits. The first error is the one reported.
+    fn end_transaction(
+        &mut self,
+        finish: impl FnOnce(&Connection<'static>) -> Result<(), odbc_api::Error>,
+    ) -> GgsResult<()> {
+        self.cursor = None;
+        let ended = finish(&self.connection).map_err(map_error);
+        let restored = self.connection.set_autocommit(true).map_err(map_error);
+        ended.and(restored)
+    }
+
     /// The DBMS version the driver reports (`SQL_DBMS_VER`, such as `11.02.0040`), which
     /// odbc-api does not wrap; empty when the driver does not say.
     pub fn dbms_version(&self) -> String {
@@ -439,7 +452,15 @@ impl OdbcConnection {
         let watch = CancelWatch::start(cancel, timeout_seconds, move || cancel_running(&running));
         let outcome = call(self);
         let timed_out = watch.finish(cancel);
-        outcome.map_err(|error| stopped(error, cancel, timed_out, timeout_seconds))
+        outcome.map_err(|error| {
+            let error = stopped(error, cancel, timed_out, timeout_seconds);
+            // Many drivers report a dropped server as a general `HY000`: the driver manager's
+            // own verdict (`SQL_ATTR_CONNECTION_DEAD`) decides, so the failure ends the session
+            // rather than passing for one statement's error.
+            let dead = matches!(error, GgsError::Database { .. })
+                && self.connection.is_dead().unwrap_or(false);
+            if dead { connection_lost(error) } else { error }
+        })
     }
 
     /// A fresh statement on this connection, published for `cancel_handle` from now on, with the
@@ -1013,6 +1034,29 @@ pub(crate) fn map_error(error: odbc_api::Error) -> GgsError {
     }
 }
 
+/// SQLSTATE of a communication link failure: the class every reader of errors takes as a lost
+/// connection.
+pub(crate) const CONNECTION_LOST_SQLSTATE: &str = "08S01";
+
+/// A database failure on a connection the driver reports dead, restated as a lost connection
+/// (SQLSTATE [`CONNECTION_LOST_SQLSTATE`]); the driver's message and native code are kept.
+pub(crate) fn connection_lost(error: GgsError) -> GgsError {
+    match error {
+        GgsError::Database {
+            message,
+            engine_code,
+            position,
+            ..
+        } => GgsError::Database {
+            message,
+            sql_state: Some(CONNECTION_LOST_SQLSTATE.to_string()),
+            engine_code,
+            position,
+        },
+        other => other,
+    }
+}
+
 /// SQLSTATE of an operation `SQLCancel` interrupted.
 const CANCELLED_SQLSTATE: &str = "HY008";
 /// SQLSTATE of a driver's own query timeout.
@@ -1181,15 +1225,11 @@ impl DriverConnection for OdbcConnection {
     }
 
     fn commit(&mut self) -> GgsResult<()> {
-        self.cursor = None;
-        self.connection.commit().map_err(map_error)?;
-        self.connection.set_autocommit(true).map_err(map_error)
+        self.end_transaction(|c| c.commit())
     }
 
     fn rollback(&mut self) -> GgsResult<()> {
-        self.cursor = None;
-        self.connection.rollback().map_err(map_error)?;
-        self.connection.set_autocommit(true).map_err(map_error)
+        self.end_transaction(|c| c.rollback())
     }
 
     /// `SQLCancel` on the statement in flight, which ODBC allows from another thread.

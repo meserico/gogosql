@@ -42,7 +42,9 @@ impl StatementPlanReader for PlanStatements {
         };
         vec![
             PlanStatement::command(format!("SET {mode} ON")),
-            PlanStatement::rows(sql),
+            // Under STATISTICS XML the statement runs and returns its own rows before each plan:
+            // one row of each result is kept (a plan is one row), the rest is drained.
+            PlanStatement::rows(sql).rows_per_result(1),
             PlanStatement::command(format!("SET {mode} OFF")),
         ]
     }
@@ -130,6 +132,52 @@ fn number(element: &BytesStart<'_>, name: &str) -> Option<f64> {
     attribute(element, name).and_then(|v| v.parse::<f64>().ok())
 }
 
+/// One open statement of a plan and its open operators, innermost last, each with whether it
+/// has already named the object it reads.
+struct Frame {
+    node: ExecutionPlanNode,
+    operators: Vec<(ExecutionPlanNode, bool)>,
+}
+
+impl Frame {
+    /// Closes the innermost operator into its parent operator, or into the statement.
+    fn close_operator(&mut self) {
+        if let Some((done, _)) = self.operators.pop() {
+            match self.operators.last_mut() {
+                Some((parent, _)) => parent.children.push(done),
+                None => self.node.children.push(done),
+            }
+        }
+    }
+
+    /// The statement with every operator still open closed into it.
+    fn finish(mut self) -> ExecutionPlanNode {
+        while !self.operators.is_empty() {
+            self.close_operator();
+        }
+        self.node
+    }
+}
+
+fn is_statement(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"StmtSimple" | b"StmtCond" | b"StmtCursor" | b"StmtReceive" | b"StmtUseDb"
+    )
+}
+
+/// A finished statement goes under the statement it is nested in (inside its open operator,
+/// if any), or becomes a root.
+fn attach(frames: &mut [Frame], roots: &mut Vec<ExecutionPlanNode>, node: ExecutionPlanNode) {
+    match frames.last_mut() {
+        Some(parent) => match parent.operators.last_mut() {
+            Some((operator, _)) => operator.children.push(node),
+            None => parent.node.children.push(node),
+        },
+        None => roots.push(node),
+    }
+}
+
 /// Parses one SHOWPLAN_XML document: a root per statement, its operators nested as SQL Server
 /// nested them.
 pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
@@ -137,27 +185,9 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
     reader.config_mut().trim_text(true);
 
     let mut roots: Vec<ExecutionPlanNode> = Vec::new();
-    // The open statement and the operators open inside it, innermost last.
-    let mut statement: Option<ExecutionPlanNode> = None;
-    let mut operators: Vec<ExecutionPlanNode> = Vec::new();
-    // Whether the innermost open operator has already named the object it reads.
-    let mut named: Vec<bool> = Vec::new();
-
-    let close_operator = |operators: &mut Vec<ExecutionPlanNode>,
-                          named: &mut Vec<bool>,
-                          statement: &mut Option<ExecutionPlanNode>| {
-        if let Some(done) = operators.pop() {
-            named.pop();
-            match operators.last_mut() {
-                Some(parent) => parent.children.push(done),
-                None => {
-                    if let Some(s) = statement.as_mut() {
-                        s.children.push(done);
-                    }
-                }
-            }
-        }
-    };
+    // The open statements, innermost last: a statement nests inside another (the branches of
+    // an IF, a procedure's body), and each holds its own open operators.
+    let mut frames: Vec<Frame> = Vec::new();
 
     loop {
         let event = reader
@@ -167,26 +197,28 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
             Event::Start(ref e) | Event::Empty(ref e) => {
                 let is_empty = matches!(event, Event::Empty(_));
                 match e.local_name().as_ref() {
-                    b"StmtSimple" | b"StmtCond" | b"StmtCursor" | b"StmtReceive" | b"StmtUseDb" => {
+                    name if is_statement(name) => {
                         let node = ExecutionPlanNode {
                             operation: attribute(e, "StatementType")
                                 .unwrap_or_else(|| "STATEMENT".into()),
                             detail: attribute(e, "StatementText").map(|t| t.trim().to_string()),
                             estimated_rows: number(e, "StatementEstRows"),
                             estimated_cost: number(e, "StatementSubTreeCost"),
-                            children: Vec::new(),
                             ..Default::default()
                         };
                         if is_empty {
-                            roots.push(node);
+                            attach(&mut frames, &mut roots, node);
                         } else {
-                            if let Some(previous) = statement.take() {
-                                roots.push(previous);
-                            }
-                            statement = Some(node);
+                            frames.push(Frame {
+                                node,
+                                operators: Vec::new(),
+                            });
                         }
                     }
                     b"RelOp" => {
+                        let Some(frame) = frames.last_mut() else {
+                            continue;
+                        };
                         let physical = attribute(e, "PhysicalOp").unwrap_or_default();
                         let logical = attribute(e, "LogicalOp").unwrap_or_default();
                         let operation = if logical.is_empty() || logical == physical {
@@ -194,23 +226,25 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
                         } else {
                             format!("{physical} ({logical})")
                         };
-                        operators.push(ExecutionPlanNode {
-                            operation,
-                            detail: None,
-                            estimated_rows: number(e, "EstimateRows"),
-                            estimated_cost: number(e, "EstimatedTotalSubtreeCost"),
-                            children: Vec::new(),
-                            ..Default::default()
-                        });
-                        named.push(false);
+                        frame.operators.push((
+                            ExecutionPlanNode {
+                                operation,
+                                estimated_rows: number(e, "EstimateRows"),
+                                estimated_cost: number(e, "EstimatedTotalSubtreeCost"),
+                                ..Default::default()
+                            },
+                            false,
+                        ));
                         if is_empty {
-                            close_operator(&mut operators, &mut named, &mut statement);
+                            frame.close_operator();
                         }
                     }
                     b"RunTimeCountersPerThread" => {
                         // One element per thread: rows and executions add up, time is the
                         // slowest thread's.
-                        if let Some(op) = operators.last_mut() {
+                        if let Some((op, _)) =
+                            frames.last_mut().and_then(|f| f.operators.last_mut())
+                        {
                             if let Some(rows) = number(e, "ActualRows") {
                                 op.actual_rows = Some(op.actual_rows.unwrap_or(0.0) + rows);
                             }
@@ -224,8 +258,9 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
                     }
                     b"Object" => {
                         // The first object inside an operator is the one it reads or writes.
-                        if let (Some(op), Some(done)) = (operators.last_mut(), named.last_mut())
-                            && !*done
+                        if let Some((op, named)) =
+                            frames.last_mut().and_then(|f| f.operators.last_mut())
+                            && !*named
                         {
                             let parts: Vec<String> = ["Database", "Schema", "Table", "Index"]
                                 .iter()
@@ -233,7 +268,7 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
                                 .collect();
                             if !parts.is_empty() {
                                 op.detail = Some(parts.join("."));
-                                *done = true;
+                                *named = true;
                             }
                         }
                     }
@@ -241,13 +276,14 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
                 }
             }
             Event::End(ref e) => match e.local_name().as_ref() {
-                b"RelOp" => close_operator(&mut operators, &mut named, &mut statement),
-                b"StmtSimple" | b"StmtCond" | b"StmtCursor" | b"StmtReceive" | b"StmtUseDb" => {
-                    while !operators.is_empty() {
-                        close_operator(&mut operators, &mut named, &mut statement);
+                b"RelOp" => {
+                    if let Some(frame) = frames.last_mut() {
+                        frame.close_operator();
                     }
-                    if let Some(done) = statement.take() {
-                        roots.push(done);
+                }
+                name if is_statement(name) => {
+                    if let Some(frame) = frames.pop() {
+                        attach(&mut frames, &mut roots, frame.finish());
                     }
                 }
                 _ => {}
@@ -256,8 +292,8 @@ pub fn parse_showplan(xml: &str) -> GgsResult<Vec<ExecutionPlanNode>> {
             _ => {}
         }
     }
-    if let Some(done) = statement.take() {
-        roots.push(done);
+    while let Some(frame) = frames.pop() {
+        attach(&mut frames, &mut roots, frame.finish());
     }
     Ok(roots)
 }
@@ -371,5 +407,40 @@ mod tests {
     #[test]
     fn a_broken_document_is_an_error_not_a_panic() {
         assert!(parse_showplan("<ShowPlanXML><StmtSimple></Wrong>").is_err());
+    }
+
+    #[test]
+    fn the_branches_of_an_if_stay_under_it() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+            <StmtCond StatementType="COND" StatementText="IF @a = 1">
+              <Condition/>
+              <Then><Statements>
+                <StmtSimple StatementType="SELECT" StatementText="SELECT 1">
+                  <QueryPlan><RelOp PhysicalOp="Constant Scan" LogicalOp="Constant Scan"></RelOp></QueryPlan>
+                </StmtSimple>
+              </Statements></Then>
+              <Else><Statements><StmtSimple StatementType="SELECT WITHOUT QUERY"/></Statements></Else>
+            </StmtCond>
+            <StmtSimple StatementType="SELECT" StatementText="SELECT 2"/>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let roots = parse_showplan(xml).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert_eq!(roots[0].operation, "COND");
+        assert_eq!(roots[0].children.len(), 2);
+        assert_eq!(roots[0].children[0].children[0].operation, "Constant Scan");
+        assert_eq!(roots[0].children[1].operation, "SELECT WITHOUT QUERY");
+    }
+
+    #[test]
+    fn an_analysed_plan_keeps_one_row_per_result() {
+        let statements = PlanStatements.prepare_statements_with(
+            crate::SqlServerDialect::instance().as_ref(),
+            "SELECT * FROM big",
+            PlanOptions {
+                analyze: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(statements[1].rows_per_result, 1);
     }
 }

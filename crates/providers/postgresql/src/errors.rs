@@ -50,6 +50,55 @@ pub fn invalid_port(text: &str) -> GgsError {
     )
 }
 
+/// What went wrong while setting up TLS from the connection's files, each with its own code and
+/// localization key; the library's text stays as the technical detail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsFailure {
+    /// A TLS file (the argument is its path) cannot be read.
+    FileUnreadable,
+    /// The CA certificate is not valid PEM.
+    CaInvalid,
+    /// The client certificate or key was refused.
+    IdentityRefused,
+    /// The TLS library could not be initialized.
+    InitFailed,
+    /// A PEM file cannot be parsed.
+    PemUnreadable,
+    /// The client certificate file holds no certificate.
+    NoCertificate,
+    /// No unencrypted private key was found.
+    NoKey,
+    /// An EC private key names no curve.
+    EcKeyInvalid,
+}
+
+impl TlsFailure {
+    fn key_and_code(self) -> (&'static str, &'static str) {
+        match self {
+            Self::FileUnreadable => ("Error_PgTlsFileUnreadable", "GGS-PG-0007"),
+            Self::CaInvalid => ("Error_PgTlsCaInvalid", "GGS-PG-0008"),
+            Self::IdentityRefused => ("Error_PgTlsIdentityRefused", "GGS-PG-0009"),
+            Self::InitFailed => ("Error_PgTlsInitFailed", "GGS-PG-0010"),
+            Self::PemUnreadable => ("Error_PgTlsPemUnreadable", "GGS-PG-0011"),
+            Self::NoCertificate => ("Error_PgTlsNoCertificate", "GGS-PG-0012"),
+            Self::NoKey => ("Error_PgTlsNoKey", "GGS-PG-0013"),
+            Self::EcKeyInvalid => ("Error_PgTlsEcKeyInvalid", "GGS-PG-0014"),
+        }
+    }
+}
+
+/// A TLS setup failure: `arg` fills the message's `{0}` (a path, or empty), `technical` is the
+/// library's own text.
+pub fn tls_failure(failure: TlsFailure, arg: &str, technical: impl Into<String>) -> GgsError {
+    let (key, code) = failure.key_and_code();
+    GgsError::detailed(
+        ErrorDetail::new(key)
+            .arg(arg)
+            .code(code)
+            .technical(technical.into()),
+    )
+}
+
 /// The note that ends a command's messages when some were only counted.
 pub fn more_messages_note(dropped: u64) -> String {
     gogosql_localization::trf("Messages_MoreNotKept", &[dropped.to_string()])

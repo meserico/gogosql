@@ -2262,3 +2262,40 @@ fn a_stream_waits_for_a_lock_no_longer_than_the_command_timeout() {
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
     holder.rollback().unwrap();
 }
+
+#[test]
+fn object_search_folds_non_ascii_capitals() {
+    use gogosql_data::CatalogReader;
+    let mut conn = open();
+    conn.execute("CREATE TABLE \"ÜRÜN\" (a INTEGER)", &[])
+        .unwrap();
+    let dialect = SqliteDialect::instance();
+    for text in ["ürün", "ÜRÜN", "Ürü"] {
+        let found = SqliteCatalogReader
+            .find_objects(&mut conn, dialect.as_ref(), text, 10)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.len(), 1, "{text}");
+    }
+}
+
+#[test]
+fn kept_cursor_is_refused_for_a_statement_with_parameters() {
+    let mut conn = open();
+    conn.execute("CREATE TABLE p (a INTEGER)", &[]).unwrap();
+    conn.execute("INSERT INTO p VALUES (1)", &[]).unwrap();
+    let options = CommandOptions {
+        max_rows: 10,
+        ..CommandOptions::default()
+    };
+    let opened = conn
+        .open_row_cursor(
+            "SELECT a FROM p WHERE a = :x",
+            &options,
+            &gogosql_abstractions::CancellationToken::none(),
+        )
+        .unwrap();
+    assert!(opened.is_none());
+    // The ordinary run reports the missing parameter rather than reading it as NULL.
+    assert!(conn.query("SELECT a FROM p WHERE a = :x", &[]).is_err());
+}

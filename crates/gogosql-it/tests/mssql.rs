@@ -1471,3 +1471,112 @@ fn admin_copy_user_grants_the_source_roles() {
     clean(&s);
     failures.assert_none("SQL Server copy user");
 }
+
+/// Audit cycle 36: a query with a comment before it is described, a key changed by a batch that
+/// starts with a comment is not taken from the cached description, and text in a string never
+/// switches describing off as a `SET NOEXEC ON` would.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn grid_edit_described_after_comments() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.rekeyed");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.rekeyed (id int NOT NULL CONSTRAINT rekeyed_pk PRIMARY KEY, code int NOT NULL)",
+    );
+    let descriptor = gogosql_abstractions::ConnectionDescriptor {
+        id: uuid::Uuid::new_v4(),
+        display_name: "it".into(),
+        provider_id: provider().id(),
+        parameters: parameters("it")
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        environment: Default::default(),
+        is_read_only: false,
+    };
+    let none = gogosql_abstractions::CancellationToken::none();
+    let mut conn = provider().connect(&descriptor, &none).expect("connect");
+    let grid = gogosql_data::CommandOptions {
+        describe_source: true,
+        ..Default::default()
+    };
+    let query = "-- report\nSELECT id, code FROM dbo.rekeyed";
+    let keys = |conn: &mut Box<dyn gogosql_data::DriverConnection>| {
+        let (results, _) = conn.run(query, &[], &grid, &none).expect("run");
+        match &results[0] {
+            gogosql_data::DriverResult::Rows { columns, .. } => columns
+                .iter()
+                .map(|c| c.origin.as_ref().map(|o| o.is_key))
+                .collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(keys(&mut conn), vec![Some(true), Some(false)]);
+    conn.run(
+        "-- move the key\nALTER TABLE dbo.rekeyed DROP CONSTRAINT rekeyed_pk; \
+         ALTER TABLE dbo.rekeyed ADD CONSTRAINT rekeyed_pk2 PRIMARY KEY (code)",
+        &[],
+        &gogosql_data::CommandOptions::default(),
+        &none,
+    )
+    .expect("rekey");
+    assert_eq!(keys(&mut conn), vec![Some(false), Some(true)]);
+    conn.run(
+        "PRINT 'SET NOEXEC ON'",
+        &[],
+        &gogosql_data::CommandOptions::default(),
+        &none,
+    )
+    .expect("print");
+    assert_eq!(keys(&mut conn), vec![Some(false), Some(true)]);
+}
+
+/// Audit cycle 36: the Users and Roles folders list the database's principals, and a foreign
+/// key's detail names the referenced table with its schema.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn metadata_users_roles_and_foreign_key_schema() {
+    let s = session();
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.fk_child");
+    exec_raw(&s, "DROP TABLE IF EXISTS dbo.fk_parent");
+    exec_raw(&s, "CREATE TABLE dbo.fk_parent (id int PRIMARY KEY)");
+    exec_raw(
+        &s,
+        "CREATE TABLE dbo.fk_child (id int PRIMARY KEY, parent int REFERENCES dbo.fk_parent(id))",
+    );
+    s.invalidate(None);
+    assert!(find(&s, "dbo", MetadataNodeKind::User, &opener).is_some());
+    assert!(find(&s, "db_owner", MetadataNodeKind::Role, &opener).is_some());
+    assert!(find(&s, "sys", MetadataNodeKind::User, &opener).is_none());
+    let detail = s
+        .detail(&node(&s, "fk_child"))
+        .expect("detail")
+        .expect("a detail");
+    let keys = detail
+        .tables
+        .iter()
+        .find(|t| t.title_key == "Detail_ForeignKeys")
+        .expect("foreign keys");
+    assert_eq!(keys.rows[0][1], "dbo.fk_parent");
+}
+
+/// Audit cycle 36: an analyzed plan of a query returning many rows still reads its plan.
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn explain_analyze_of_a_large_result() {
+    let s = session();
+    let plan = s
+        .explain_with(
+            "SELECT TOP 20000 a.name FROM sys.all_objects a CROSS JOIN sys.all_objects b",
+            gogosql_abstractions::PlanOptions {
+                analyze: true,
+                ..Default::default()
+            },
+            &gogosql_abstractions::CancellationToken::none(),
+            60,
+        )
+        .expect("plan");
+    assert!(!plan.roots.is_empty(), "{plan:?}");
+    assert!(plan.roots[0].children[0].actual_rows.is_some(), "{plan:?}");
+}

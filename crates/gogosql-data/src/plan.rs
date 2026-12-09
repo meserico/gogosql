@@ -21,6 +21,10 @@ pub struct PlanStatement {
     /// Whether its result is the plan. Some engines need a statement run first that returns
     /// nothing: SQL Server's SHOWPLAN switch, Oracle's EXPLAIN PLAN FOR.
     pub returns_rows: bool,
+    /// The most rows kept of each of its results, zero for all. An engine whose plan arrives
+    /// beside the statement's own rows (SQL Server's STATISTICS XML runs the statement) caps
+    /// them, so a plan of a large query does not hold its whole result.
+    pub rows_per_result: usize,
 }
 
 impl PlanStatement {
@@ -28,12 +32,19 @@ impl PlanStatement {
         Self {
             sql: sql.into(),
             returns_rows: true,
+            rows_per_result: 0,
         }
+    }
+    /// Keeps at most `rows` rows of each result of the statement.
+    pub fn rows_per_result(mut self, rows: usize) -> Self {
+        self.rows_per_result = rows;
+        self
     }
     pub fn command(sql: impl Into<String>) -> Self {
         Self {
             sql: sql.into(),
             returns_rows: false,
+            rows_per_result: 0,
         }
     }
 }
@@ -140,7 +151,8 @@ pub fn run_plan_statements_with<R: StatementPlanReader + ?Sized>(
         .rposition(|s| s.returns_rows)
         .map_or(statements.len(), |i| i + 1);
     for (index, statement) in statements.iter().enumerate() {
-        let (results, _) = match limits.run(conn, &statement.sql) {
+        let (results, _) = match limits.run_capped(conn, &statement.sql, statement.rows_per_result)
+        {
             Ok(answer) => answer,
             Err(error) => {
                 // The cleanup runs with the plan's timeout (never unbounded on a hung server)
@@ -311,6 +323,33 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(server.log(), vec!["PLAN OFF"]);
+    }
+
+    #[test]
+    fn a_capped_statement_keeps_only_its_first_rows() {
+        struct Capped;
+        impl StatementPlanReader for Capped {
+            fn prepare_statements(&self, _: &dyn Dialect, sql: &str) -> Vec<PlanStatement> {
+                vec![PlanStatement::rows(sql.to_string()).rows_per_result(1)]
+            }
+        }
+        let server = crate::testing::FakeServer::new();
+        let mut conn = crate::testing::FakeConnection {
+            server: server.clone(),
+        };
+        let _ = run_plan_statements(
+            &Capped,
+            &mut conn,
+            &crate::testing::TestDialect,
+            "SELECT 1",
+            PlanLimits::new(&CancellationToken::none(), 0),
+        );
+        let options = server
+            .last_options
+            .lock()
+            .clone()
+            .expect("the statement ran");
+        assert_eq!(options.max_rows, 1);
     }
 
     #[test]

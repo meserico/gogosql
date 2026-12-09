@@ -1182,3 +1182,111 @@ fn admin_copy_user_keeps_a_mixed_case_account_apart() {
     clean(&s);
     failures.assert_none("PostgreSQL mixed-case copy user");
 }
+
+/// Runs one text straight on the driver, telling it nothing about transactions: the driver must
+/// learn from the server itself that a `BEGIN` sent earlier opened one.
+fn run_in_transaction(s: &Session, sql: &str, max_rows: usize) -> Vec<gogosql_data::DriverResult> {
+    let options = gogosql_data::CommandOptions {
+        max_rows,
+        ..Default::default()
+    };
+    s.with_connection(|c| c.run(sql, &[], &options, &CancellationToken::none()))
+        .unwrap_or_else(|e| panic!("{sql}\n=> {e}"))
+        .0
+}
+
+/// A result holding a type read through text (`tid`) from a data-modifying WITH is never wrapped
+/// (the server refuses such a wrap, which would abort the transaction): the work done earlier in
+/// the transaction survives and commits.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn connect_transaction_survives_a_text_read_result() {
+    let s = session();
+    let t = table(&s, "wrap_keep");
+    exec_raw(&s, "BEGIN");
+    exec_raw(&s, &format!("INSERT INTO {t} VALUES (10, 'ten', 10, 'z')"));
+    let results = run_in_transaction(
+        &s,
+        &format!("WITH d AS (DELETE FROM {t} WHERE id = 1 RETURNING ctid, id) SELECT * FROM d"),
+        0,
+    );
+    assert!(
+        matches!(&results[0], gogosql_data::DriverResult::Rows { rows, .. } if rows.len() == 1),
+        "{results:?}"
+    );
+    // A trial prepare the server refuses (several statements) leaves the transaction usable.
+    let batch = run_in_transaction(&s, "SELECT 1; SELECT 2", 0);
+    assert_eq!(batch.len(), 2, "{batch:?}");
+    exec_raw(&s, "COMMIT");
+    let ids = rows(&s, &format!("SELECT id FROM {t} ORDER BY id"));
+    let ids: Vec<_> = ids
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect();
+    assert_eq!(ids, ["2", "3", "10"]);
+}
+
+/// A text read through the simple protocol keeps at most `max_rows` rows and says it was cut.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn connect_simple_protocol_result_stops_at_max_rows() {
+    let s = session();
+    exec_raw(&s, "BEGIN");
+    let results = run_in_transaction(
+        &s,
+        "SELECT g, point(g, g) FROM generate_series(1, 100000) g; SELECT 2",
+        50,
+    );
+    exec_raw(&s, "ROLLBACK");
+    match &results[0] {
+        gogosql_data::DriverResult::Rows {
+            rows, truncated, ..
+        } => {
+            assert_eq!(rows.len(), 50);
+            assert!(truncated);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(results.len(), 2, "{results:?}");
+}
+
+/// Index shapes the designer cannot write back are kept as they are; expressions and INCLUDE are
+/// read.
+#[test]
+#[ignore = "needs PostgreSQL (scripts/integration-tests.py)"]
+fn table_designer_reads_index_shapes() {
+    let s = session();
+    let t = table(&s, "ix_shapes");
+    for sql in [
+        format!("CREATE INDEX ix_shapes_expr ON {t} (lower(name)) INCLUDE (qty)"),
+        format!("CREATE INDEX ix_shapes_hash ON {t} USING hash (name)"),
+        format!("CREATE INDEX ix_shapes_part ON {t} (qty) WHERE qty > 1"),
+        format!("CREATE INDEX ix_shapes_nulls ON {t} (qty NULLS FIRST)"),
+    ] {
+        exec_raw(&s, &sql);
+    }
+    let definition = s
+        .with_connection(|c| pg::catalog::read_table_definition(c, "it", "ix_shapes"))
+        .expect("definition")
+        .expect("table");
+    let index = |name: &str| {
+        definition
+            .indexes
+            .iter()
+            .find(|i| i.name == name)
+            .unwrap_or_else(|| panic!("{name} missing: {:?}", definition.indexes))
+    };
+    let expr = index("ix_shapes_expr");
+    assert_eq!(
+        expr.columns[0].expression.as_deref(),
+        Some("lower(name::text)")
+    );
+    assert_eq!(expr.included_columns, ["qty"]);
+    assert!(expr.read_only_reason.is_none());
+    for kept in ["ix_shapes_hash", "ix_shapes_part", "ix_shapes_nulls"] {
+        assert_eq!(
+            index(kept).read_only_reason.as_deref(),
+            Some(pg::catalog::INDEX_KEPT_AS_IS)
+        );
+    }
+}

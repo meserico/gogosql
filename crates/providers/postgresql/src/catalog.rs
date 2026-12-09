@@ -10,8 +10,7 @@ use gogosql_abstractions::{
     MetadataNodeKind, ObjectDetail, RoutineDefinition, RoutineParameter, TableDefinition,
 };
 use gogosql_data::information_schema::{
-    ForeignKeyRow, IndexRow, TypeSource, direction_of, group_foreign_keys, group_indexes,
-    postgresql_type_expression,
+    ForeignKeyRow, TypeSource, direction_of, group_foreign_keys, postgresql_type_expression,
 };
 use gogosql_data::{CatalogReader, DriverConnection};
 use gogosql_sql::Dialect;
@@ -802,47 +801,154 @@ fn read_foreign_keys(
     })))
 }
 
-/// The index behind a constraint is left out (it goes with the constraint, and DROP INDEX on it
-/// is refused), and so is an index over an expression or part of the table, so the designer
-/// cannot offer to recreate it as something narrower than it is.
+/// The table's indexes as the designer edits them. The index behind a constraint is left out (it
+/// goes with the constraint, and DROP INDEX on it is refused). Expression parts are read with the
+/// text `pg_get_indexdef` gives them, and columns past the key as `INCLUDE`. An index the
+/// designer cannot write back exactly (another access method than btree, a WHERE condition, a
+/// NULLS ordering other than the default, a non-default operator class or collation) is kept
+/// with a `read_only_reason`: shown, never recreated as something narrower than it is.
 fn read_indexes(
     conn: &mut dyn DriverConnection,
     schema: &str,
     name: &str,
 ) -> GgsResult<Vec<IndexDefinition>> {
-    // An index with INCLUDE columns (PostgreSQL 11) is left out too: they follow the key
-    // columns in indkey, and the designer would recreate them as key columns.
-    let key_only = if server_version(conn)? >= 110_000 {
-        "AND i.indnkeyatts = i.indnatts "
+    // indnkeyatts (the key part, before INCLUDE) arrived in PostgreSQL 11.
+    let key_count = if server_version(conn)? >= 110_000 {
+        "i.indnkeyatts"
     } else {
-        ""
+        "i.indnatts"
     };
     let sql = format!(
-        "SELECT ic.relname, i.indisunique, a.attname, (i.indoption[k.ord - 1] & 1) = 1 \
+        "SELECT ic.relname, i.indisunique, k.ord, a.attname, \
+                pg_catalog.pg_get_indexdef(i.indexrelid, k.ord::int, true), \
+                i.indoption[k.ord - 1], am.amname, {key_count}, i.indpred IS NOT NULL, \
+                COALESCE((SELECT oc.opcdefault FROM pg_catalog.pg_opclass oc \
+                          WHERE oc.oid = i.indclass[k.ord - 1]), true) \
+                AND COALESCE(i.indcollation[k.ord - 1] IN (0, a.attcollation), true) \
          FROM pg_catalog.pg_index i \
          JOIN pg_catalog.pg_class c ON c.oid = i.indrelid \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
          JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid \
+         JOIN pg_catalog.pg_am am ON am.oid = ic.relam \
          CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) \
-         JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
-         WHERE n.nspname = @p0 AND c.relname = @p1 \
-           AND NOT i.indisprimary AND i.indexprs IS NULL AND i.indpred IS NULL \
+         LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum \
+         WHERE n.nspname = @p0 AND c.relname = @p1 AND NOT i.indisprimary \
            AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint con WHERE con.conindid = i.indexrelid) \
-         {key_only}ORDER BY ic.relname, k.ord"
+         ORDER BY ic.relname, k.ord"
     );
     let rows = query(conn, &sql, &[schema, name])?;
-    Ok(group_indexes(rows.iter().map(|r| IndexRow {
-        index: r.text(0),
-        is_unique: r.flag(1),
-        column: r.text(2),
-        is_descending: r.flag(3),
-    })))
+    Ok(indexes_from_rows(&rows))
+}
+
+/// The reason an index read from the catalogue is kept as it is.
+pub const INDEX_KEPT_AS_IS: &str = "Ddl_IndexKeptAsIs";
+
+/// Builds the indexes from [`read_indexes`]' rows (one per index part, in order): name, unique,
+/// position, column name (NULL for an expression), the part's text, `indoption`, access method,
+/// key part count, partial, default operator class and collation.
+pub fn indexes_from_rows(rows: &[Row]) -> Vec<IndexDefinition> {
+    let mut indexes: Vec<IndexDefinition> = Vec::new();
+    for row in rows {
+        let index_name = row.text(0);
+        let position = row.int(2).unwrap_or(0);
+        let option = row.int(5).unwrap_or(0);
+        let (descending, nulls_first) = (option & 1 != 0, option & 2 != 0);
+        let is_key = position <= row.int(7).unwrap_or(i64::MAX);
+        let exact = row.text(6) == "btree"
+            && !row.flag(8)
+            && (!is_key || (descending == nulls_first && row.flag(9)));
+        let index = match indexes.iter_mut().position(|i| i.name == index_name) {
+            Some(at) => &mut indexes[at],
+            None => {
+                indexes.push(IndexDefinition {
+                    // Loaded from the table, so editing the name is a rename.
+                    original_name: Some(index_name.clone()),
+                    name: index_name,
+                    is_unique: row.flag(1),
+                    ..Default::default()
+                });
+                let last = indexes.len() - 1;
+                &mut indexes[last]
+            }
+        };
+        if !exact {
+            index.read_only_reason = Some(INDEX_KEPT_AS_IS.into());
+        }
+        let column = row.opt_text(3);
+        if !is_key {
+            index
+                .included_columns
+                .push(column.unwrap_or_else(|| row.text(4)));
+            continue;
+        }
+        index.columns.push(match column {
+            Some(name) => gogosql_abstractions::IndexColumn {
+                name,
+                is_descending: descending,
+                ..Default::default()
+            },
+            None => {
+                let expression = row.text(4);
+                gogosql_abstractions::IndexColumn {
+                    name: expression.clone(),
+                    is_descending: descending,
+                    expression: Some(expression),
+                    ..Default::default()
+                }
+            }
+        });
+    }
+    indexes
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gogosql_abstractions::{RoutineParameterDirection, Value};
+
+    fn index_row(parts: (&str, i64, Option<&str>, &str, i64, &str, i64, bool, bool)) -> Row {
+        let (name, ord, column, text, option, method, keys, partial, plain) = parts;
+        Row(vec![
+            Value::Text(name.into()),
+            Value::Bool(false),
+            Value::Int(ord),
+            column.map_or(Value::Null, |c| Value::Text(c.into())),
+            Value::Text(text.into()),
+            Value::Int(option),
+            Value::Text(method.into()),
+            Value::Int(keys),
+            Value::Bool(partial),
+            Value::Bool(plain),
+        ])
+    }
+
+    #[test]
+    fn indexes_keep_expressions_include_and_what_cannot_be_written() {
+        let rows = [
+            index_row(("ix_a", 1, None, "lower(email)", 0, "btree", 1, false, true)),
+            index_row(("ix_a", 2, Some("id"), "id", 0, "btree", 1, false, true)),
+            index_row(("ix_desc", 1, Some("a"), "a", 3, "btree", 1, false, true)),
+            index_row(("ix_gin", 1, Some("doc"), "doc", 0, "gin", 1, false, true)),
+            index_row(("ix_part", 1, Some("a"), "a", 0, "btree", 1, true, true)),
+            index_row(("ix_nulls", 1, Some("a"), "a", 2, "btree", 1, false, true)),
+            index_row(("ix_ops", 1, Some("a"), "a", 0, "btree", 1, false, false)),
+        ];
+        let indexes = indexes_from_rows(&rows);
+        let a = &indexes[0];
+        assert_eq!(a.columns[0].expression.as_deref(), Some("lower(email)"));
+        assert_eq!(a.included_columns, vec!["id".to_string()]);
+        assert!(a.read_only_reason.is_none());
+        // DESC NULLS FIRST is DESC's default.
+        assert!(indexes[1].columns[0].is_descending && indexes[1].read_only_reason.is_none());
+        for kept in &indexes[2..] {
+            assert_eq!(
+                kept.read_only_reason.as_deref(),
+                Some(INDEX_KEPT_AS_IS),
+                "{}",
+                kept.name
+            );
+        }
+    }
 
     #[test]
     fn a_serial_column_is_scripted_as_serial_without_its_default() {

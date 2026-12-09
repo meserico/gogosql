@@ -25,6 +25,10 @@ pub const VIEWS_SUFFIX: &str = "/views";
 pub const ROUTINES_SUFFIX: &str = "/routines";
 pub const SEQUENCES_SUFFIX: &str = "/sequences";
 pub const TRIGGERS_SUFFIX: &str = "/triggers";
+/// The database's users, a root folder beside the schemas.
+pub const USERS_FOLDER: &str = "security:users";
+/// The database's roles, a root folder beside the schemas.
+pub const ROLES_FOLDER: &str = "security:roles";
 
 /// The schemas that hold engine internals and are hidden from the tree.
 pub const SYSTEM_SCHEMAS: &[&str] = &[
@@ -194,6 +198,40 @@ impl SqlServerCatalog {
                 node.parent_id = Some(parent.id.clone());
                 node.schema_name = Some(schema.clone());
                 node.qualified_name = Some(qualify(dialect, &schema, &name));
+                node
+            })
+            .collect())
+    }
+
+    /// The database's users (`kind` User) or roles (`kind` Role) from
+    /// `sys.database_principals`, annotated with the principal's type. Users without a security
+    /// id (`sys`, `INFORMATION_SCHEMA`) are the engine's own and left out.
+    fn principals(
+        &self,
+        conn: &mut dyn DriverConnection,
+        dialect: &dyn Dialect,
+        parent: &MetadataNode,
+        kind: MetadataNodeKind,
+    ) -> GgsResult<Vec<MetadataNode>> {
+        let sql = if kind == MetadataNodeKind::Role {
+            "SELECT name, type_desc FROM sys.database_principals WHERE type = 'R' ORDER BY name"
+        } else {
+            "SELECT name, type_desc FROM sys.database_principals \
+             WHERE type IN ('S', 'U', 'G', 'E', 'X', 'C', 'K') AND sid IS NOT NULL ORDER BY name"
+        };
+        let (_, rows) = conn.query(sql, &[])?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let name = col(row, 0);
+                let mut node = MetadataNode::new(
+                    MetadataNode::child_id(&parent.id, &name),
+                    name.clone(),
+                    kind,
+                );
+                node.parent_id = Some(parent.id.clone());
+                node.qualified_name = Some(dialect.quote_identifier(&name));
+                node.annotation = text(row.get(1));
                 node
             })
             .collect())
@@ -411,11 +449,12 @@ impl SqlServerCatalog {
         // sys.foreign_key_columns records each referencing column together with the one it
         // points at; the information schema has no position_in_unique_constraint here.
         let (_, rows) = conn.query(
-            "SELECT pc.name, rt.name, rc.name FROM sys.foreign_key_columns fkc \
+            "SELECT pc.name, rs.name + '.' + rt.name, rc.name FROM sys.foreign_key_columns fkc \
              JOIN sys.tables t ON t.object_id = fkc.parent_object_id \
              JOIN sys.schemas sch ON sch.schema_id = t.schema_id \
              JOIN sys.columns pc ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
              JOIN sys.tables rt ON rt.object_id = fkc.referenced_object_id \
+             JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
              JOIN sys.columns rc ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
              WHERE sch.name = @p0 AND t.name = @p1 \
              ORDER BY fkc.constraint_object_id, fkc.constraint_column_id",
@@ -547,7 +586,7 @@ impl CatalogReader for SqlServerCatalog {
             "SELECT schema_name FROM information_schema.schemata ORDER BY schema_name",
             &[],
         )?;
-        Ok(schemas
+        let mut roots: Vec<MetadataNode> = schemas
             .into_iter()
             .filter(|schema| {
                 !SYSTEM_SCHEMAS
@@ -565,7 +604,10 @@ impl CatalogReader for SqlServerCatalog {
                 node.has_children = true;
                 node
             })
-            .collect())
+            .collect();
+        roots.push(MetadataNode::folder(USERS_FOLDER, "Metadata_Users", None));
+        roots.push(MetadataNode::folder(ROLES_FOLDER, "Metadata_Roles", None));
+        Ok(roots)
     }
 
     fn children(
@@ -582,6 +624,12 @@ impl CatalogReader for SqlServerCatalog {
                 folder(node, SEQUENCES_SUFFIX, "Metadata_Sequences"),
                 folder(node, TRIGGERS_SUFFIX, "Metadata_Triggers"),
             ]),
+            MetadataNodeKind::Folder if node.id == USERS_FOLDER => {
+                self.principals(conn, dialect, node, MetadataNodeKind::User)
+            }
+            MetadataNodeKind::Folder if node.id == ROLES_FOLDER => {
+                self.principals(conn, dialect, node, MetadataNodeKind::Role)
+            }
             MetadataNodeKind::Folder if node.id.ends_with(TABLES_SUFFIX) => {
                 self.relations(conn, dialect, node, "BASE TABLE", MetadataNodeKind::Table)
             }

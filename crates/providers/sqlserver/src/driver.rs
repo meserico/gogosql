@@ -348,12 +348,15 @@ impl SqlServerConnection {
         let mode_change = plan_mode_change(sql);
         let (mut results, messages, failure) =
             self.execute_partial(sql, params, options, cancel, None, Bound::Interruptible)?;
+        // A batch that failed after switching a mode on may have left it on: describing is
+        // given up until a later batch switches it off, rather than describing a plan.
         if let Some(on) = mode_change
-            && failure.is_none()
+            && (failure.is_none() || on)
         {
             self.statements_not_executed = on;
         }
-        if is_context_change(sql) {
+        // Only lexed when there is something to forget, so a large script is not read twice.
+        if !self.describe_cache.is_empty() && is_context_change(sql) {
             // A changed table may have a different key now.
             self.describe_cache.clear();
         }
@@ -882,27 +885,48 @@ pub fn rewrite_parameters(sql: &str, params: &[Parameter]) -> (String, Vec<value
     )
 }
 
-/// Whether a statement turns on a mode in which statements are described instead of run.
+/// **Iterator** (GoF): the words of a batch as SQL Server lexes them. Comments, strings and
+/// quoted names are skipped, so text inside them never passes for a keyword, and a leading
+/// comment does not hide the first keyword.
+fn words(sql: &str) -> impl Iterator<Item = &str> {
+    use gogosql_sql::Dialect;
+    let dialect = crate::dialect::SqlServerDialect::instance();
+    gogosql_sql::tokenizer::Tokens::new(sql, Some(dialect.splitter_options()))
+        .filter(|t| t.kind == gogosql_sql::TokenKind::Word)
+        .map(|t| t.text)
+}
+
+/// Whether a statement turns on a mode in which statements are described instead of run: the
+/// last `SET <options> ON|OFF` of the batch whose option list names one of those modes.
 pub fn plan_mode_change(sql: &str) -> Option<bool> {
-    let upper = sql.to_ascii_uppercase();
-    let words: Vec<&str> = upper
-        .split(|c: char| c.is_whitespace() || c == ';' || c == ',')
-        .filter(|w| !w.is_empty())
-        .collect();
+    const MODES: &[&str] = &[
+        "SHOWPLAN_XML",
+        "SHOWPLAN_ALL",
+        "SHOWPLAN_TEXT",
+        "FMTONLY",
+        "NOEXEC",
+        "PARSEONLY",
+    ];
+    let mut words = words(sql).peekable();
     let mut found = None;
-    for window in words.windows(2) {
-        if window[0] == "SET" {
+    while let Some(word) = words.next() {
+        if !word.eq_ignore_ascii_case("SET") {
             continue;
         }
-        if matches!(
-            window[0],
-            "SHOWPLAN_XML" | "SHOWPLAN_ALL" | "SHOWPLAN_TEXT" | "FMTONLY" | "NOEXEC" | "PARSEONLY"
-        ) {
-            match window[1] {
-                "ON" => found = Some(true),
-                "OFF" => found = Some(false),
-                _ => {}
+        let mut names_mode = false;
+        while let Some(option) = words.peek().copied() {
+            if option.eq_ignore_ascii_case("SET") {
+                break;
             }
+            words.next();
+            let on = option.eq_ignore_ascii_case("ON");
+            if on || option.eq_ignore_ascii_case("OFF") {
+                if names_mode {
+                    found = Some(on);
+                }
+                break;
+            }
+            names_mode |= MODES.iter().any(|m| m.eq_ignore_ascii_case(option));
         }
     }
     found
@@ -910,13 +934,9 @@ pub fn plan_mode_change(sql: &str) -> Option<bool> {
 
 /// Whether the description of a statement's first result is worth asking for.
 fn wants_description(sql: &str) -> bool {
-    let first = sql
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || c == '(')
+    words(sql)
         .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    matches!(first.as_str(), "SELECT" | "WITH")
+        .is_some_and(|w| w.eq_ignore_ascii_case("SELECT") || w.eq_ignore_ascii_case("WITH"))
 }
 
 /// [`translate`] for an error raised by `sql`: SQL Server reports the line of the batch, which
@@ -1222,19 +1242,17 @@ impl Drop for SqlServerConnection {
     }
 }
 
-/// Whether a statement may change what a cached description says: DDL changes a table's key,
-/// USE changes which tables the same text names. EXEC is not one: a procedure call is far more
-/// often a read, and a USE inside it is still seen through its ENVCHANGE token.
+/// Whether a batch may change what a cached description says: DDL anywhere in it changes a
+/// table's key, `sp_rename` its names, USE which tables the same text names. Any other EXEC is
+/// not one: a procedure call is far more often a read, and a USE inside it is still seen through
+/// its ENVCHANGE token.
 fn is_context_change(sql: &str) -> bool {
-    let first = sql
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    matches!(
-        first.as_str(),
-        "CREATE" | "ALTER" | "DROP" | "SP_RENAME" | "USE"
-    )
+    words(sql).any(|word| {
+        let name = word.rsplit('.').next().unwrap_or(word);
+        ["CREATE", "ALTER", "DROP", "USE", "SP_RENAME"]
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(name))
+    })
 }
 
 /// A savepoint name as a bracketed identifier.
@@ -1477,6 +1495,13 @@ mod tests {
         assert!(is_context_change("alter table t add c int"));
         assert!(!is_context_change("EXEC dbo.p"));
         assert!(!is_context_change("SELECT 1"));
+        assert!(is_context_change(
+            "-- new key\nALTER TABLE t DROP CONSTRAINT pk"
+        ));
+        assert!(is_context_change("SELECT 1; DROP INDEX i ON t"));
+        assert!(is_context_change("EXEC sp_rename N'dbo.t', N'u'"));
+        assert!(is_context_change("EXEC sys.sp_rename N'dbo.t', N'u'"));
+        assert!(!is_context_change("SELECT 'DROP' AS [alter] -- create"));
     }
 
     #[test]
@@ -1485,6 +1510,13 @@ mod tests {
         assert_eq!(plan_mode_change("set showplan_xml off;"), Some(false));
         assert_eq!(plan_mode_change("SET NOCOUNT ON"), None);
         assert_eq!(plan_mode_change("SELECT 1"), None);
+        assert_eq!(plan_mode_change("SET NOCOUNT, NOEXEC ON"), Some(true));
+        assert_eq!(plan_mode_change("PRINT 'SET NOEXEC ON'"), None);
+        assert_eq!(plan_mode_change("-- SET FMTONLY ON\nSELECT 1"), None);
+        assert_eq!(
+            plan_mode_change("SET NOEXEC ON; SELECT 1; SET NOEXEC OFF"),
+            Some(false)
+        );
     }
 
     #[test]
@@ -1494,6 +1526,8 @@ mod tests {
             "WITH c AS (SELECT 1 AS n) SELECT n FROM c"
         ));
         assert!(!wants_description("EXEC dbo.p"));
+        assert!(wants_description("-- report\n/* v2 */ SELECT * FROM t"));
+        assert!(wants_description("(SELECT 1) UNION (SELECT 2)"));
         assert!(!wants_description(
             "INSERT INTO t OUTPUT inserted.* VALUES (1)"
         ));

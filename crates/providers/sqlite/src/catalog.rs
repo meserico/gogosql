@@ -390,17 +390,16 @@ impl CatalogReader for SqliteCatalogReader {
         text: &str,
         limit: usize,
     ) -> GgsResult<Option<Vec<gogosql_data::FoundObject>>> {
-        gogosql_data::run_find_query(
-            conn,
-            dialect,
+        // The name is folded the dialect's way (Unicode-aware), as the pattern is: SQLite's own
+        // `lower` folds ASCII letters only.
+        let template = format!(
             "SELECT NULL, name, CASE type WHEN 'view' THEN 'V' ELSE 'T' END\n\
              FROM sqlite_master\n\
-             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND lower(name) LIKE {p0} ESCAPE '!'\n\
-             ORDER BY name LIMIT {limit}",
-            text,
-            limit,
-        )
-        .map(Some)
+             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite!_%' ESCAPE '!' AND {} LIKE {{p0}} ESCAPE '!'\n\
+             ORDER BY name LIMIT {{limit}}",
+            dialect.case_fold("name")
+        );
+        gogosql_data::run_find_query(conn, dialect, &template, text, limit).map(Some)
     }
 
     fn roots(

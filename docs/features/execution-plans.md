@@ -26,7 +26,10 @@ Show the plan the engine would use, or run the statement and show what really ha
   runs inside it. Cancel
   Execution (Shift+F5) stops an explain, and the **Statement timeout** of Preferences bounds it as
   it bounds a query. A plan-mode switch (SQL Server's `SHOWPLAN_XML` and `STATISTICS XML`) is
-  always turned off afterwards, even after a failure or Stop, within a bounded time. A plain
+  always turned off afterwards, even after a failure or Stop, within a bounded time. On SQL Server an
+  analyzed query keeps only the first row of each of its own results (the rest is read and
+  dropped), so analyzing a large query does not hold its rows in memory; statements nested in an
+  IF or a procedure are drawn under the statement that holds them. A plain
   Explain never runs anything: on PostgreSQL a text the server reads as several statements (for
   example under `standard_conforming_strings = off`) is refused with "Only one statement can be
   explained: the server reads this text as several statements." (`GGS-PG-0002`) rather than run.

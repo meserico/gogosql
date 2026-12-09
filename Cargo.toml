@@ -80,3 +80,8 @@ mysql = { path = "crates/vendor/mysql" }
 oracle = { path = "crates/vendor/oracle" }
 # duckdb reading TIME_NS columns: see crates/vendor/duckdb/README.md.
 duckdb = { path = "crates/vendor/duckdb" }
+# postgres streaming simple-protocol results: see crates/vendor/postgres/README-GOGOSQL.md.
+postgres = { path = "crates/vendor/postgres" }
+# tokio-postgres keeping the transaction status of ReadyForQuery: see
+# crates/vendor/tokio-postgres/README-GOGOSQL.md.
+tokio-postgres = { path = "crates/vendor/tokio-postgres" }

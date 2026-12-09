@@ -266,8 +266,23 @@ impl<'a> PlanLimits<'a> {
         conn: &mut dyn DriverConnection,
         sql: &str,
     ) -> GgsResult<(Vec<crate::driver::DriverResult>, Vec<String>)> {
+        self.run_capped(conn, sql, 0)
+    }
+
+    /// [`Self::run`] keeping at most `max_rows` rows of each result (zero for all); the rest is
+    /// read off the wire and dropped.
+    pub fn run_capped(
+        &self,
+        conn: &mut dyn DriverConnection,
+        sql: &str,
+        max_rows: usize,
+    ) -> GgsResult<(Vec<crate::driver::DriverResult>, Vec<String>)> {
         self.cancel.check()?;
-        conn.run(sql, &[], &self.options(), self.cancel)
+        let options = crate::driver::CommandOptions {
+            max_rows,
+            ..self.options()
+        };
+        conn.run(sql, &[], &options, self.cancel)
     }
 
     /// The first result set of one plan statement, within the limits.

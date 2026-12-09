@@ -24,6 +24,8 @@ pub struct OdbcDialect {
     /// What ends a statement written for this engine: nothing for Oracle, which rejects a
     /// semicolon on a plain query, `;` elsewhere.
     terminator: &'static str,
+    /// Whether one INSERT may carry several rows: only for an engine known to accept it.
+    multi_row_values: bool,
 }
 
 static INSTANCE: LazyLock<Arc<OdbcDialect>> =
@@ -66,6 +68,7 @@ impl OdbcDialect {
             } else {
                 ";"
             },
+            multi_row_values: multi_row_values_for(dbms_name, dbms_version),
         }
     }
 
@@ -107,10 +110,41 @@ pub fn row_limit_for(dbms_name: &str, dbms_version: &str) -> Option<RowLimitPlac
     }
 }
 
+/// Whether the DBMS the driver names takes a VALUES list of several rows. Oracle does from 23ai
+/// on; the engines below always have; anything unknown (Access, file drivers, ...) gets one row
+/// per INSERT, which works on all.
+pub fn multi_row_values_for(dbms_name: &str, dbms_version: &str) -> bool {
+    let name = dbms_name.to_ascii_lowercase();
+    if name.contains("oracle") {
+        let major = dbms_version
+            .trim()
+            .split(['.', ' '])
+            .next()
+            .and_then(|m| m.parse::<u32>().ok());
+        return major.is_some_and(|m| m >= 23);
+    }
+    [
+        "sql server",
+        "postgres",
+        "mysql",
+        "mariadb",
+        "db2",
+        "sqlite",
+        "duckdb",
+        "snowflake",
+        "clickhouse",
+        "redshift",
+        "vertica",
+    ]
+    .iter()
+    .any(|n| name.contains(n))
+}
+
 impl Dialect for OdbcDialect {
-    /// Not every ODBC back end accepts a VALUES list of several rows: one row per INSERT works on all.
+    /// Several rows per INSERT only where the engine is known to accept them
+    /// ([`multi_row_values_for`]).
     fn multi_row_values(&self) -> bool {
-        false
+        self.multi_row_values
     }
 
     /// Many ODBC drivers report every server error, a missing table or a refused value alike,

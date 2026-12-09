@@ -215,6 +215,9 @@ class EveryServerFileIsMapped(unittest.TestCase):
     def test_vendored_drivers_select_their_engines(self):
         self.assertEqual(set(select("crates/vendor/mysql/src/io/mod.rs")), {"mysql", "mariadb"})
         self.assertEqual(set(select("crates/vendor/tiberius/src/lib.rs")), {"mssql"})
+        self.assertEqual(
+            set(select("crates/vendor/postgres/src/client.rs")), {"postgres", "postgres96"}
+        )
         self.assertEqual(select("crates/vendor/egui_dock/src/lib.rs"), {})
 
     def test_mcp_callee_reader_and_registry_are_mapped(self):

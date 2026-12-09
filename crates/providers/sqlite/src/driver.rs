@@ -736,7 +736,9 @@ impl DriverConnection for SqliteConnection {
             let Ok(stmt) = self.connection.prepare_cached(sql) else {
                 return Ok(None);
             };
-            if stmt.column_count() == 0 || !stmt.readonly() {
+            // Pages bind nothing: a statement with parameters goes the ordinary way, which
+            // reports the missing ones instead of reading them as NULL.
+            if stmt.column_count() == 0 || !stmt.readonly() || stmt.parameter_count() > 0 {
                 return Ok(None);
             }
             describe_columns(&self.connection, &stmt)

@@ -263,7 +263,11 @@ Results of a single table edit in place; changes are held as pending until appli
   shown in the grid, never for an export, a catalogue read or another internal query. On SQL
   Server a description the engine could not give (a lock wait, say) is asked again on the next
   run, and the description is never skipped because of a transaction that is not really open:
-  the driver follows the transaction the server reports. On PostgreSQL a value of a type read
+  the driver follows the transaction the server reports. A query is described whatever comments
+  stand before it, and a batch that changes a table anywhere in it (CREATE, ALTER, DROP,
+  `sp_rename`, USE) makes the next run ask again, so a changed key is never taken from an older
+  description. Text inside strings and comments never counts as a `SET NOEXEC ON` or a
+  `SHOWPLAN` switch. On PostgreSQL a value of a type read
   through its text form (`record`, `regclass` and the other `reg*` types, `point` and the other
   geometric types, `tsvector`, `pg_lsn`, an extension's type) is shown as PostgreSQL writes it,
   never as raw bytes. On Oracle a native `JSON` (21c) or `VECTOR` (23ai) column is read as its
