@@ -176,8 +176,7 @@ impl MySqlDialect {
     }
 }
 
-/// The [`Dialect::server_flavour`] of a MariaDB session.
-pub const MARIADB_FLAVOUR: &str = "mariadb";
+pub use gogosql_sql::MARIADB_FLAVOUR;
 
 /// Whether a session's dialect is one of MariaDB's, as the dialect itself says: every instance,
 /// shared or bound to a session's time zone, carries its flavour.

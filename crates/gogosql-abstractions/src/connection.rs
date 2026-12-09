@@ -345,6 +345,79 @@ impl ConnectionDescriptor {
             _ => fallback.to_string(),
         }
     }
+
+    /// Whether two connections may reach the same database: the same profile, or the same
+    /// engine with matching endpoint parameters (host, port, database, service, file, data
+    /// source name, connection string). Conservative: a parameter set on one side only matches
+    /// anything, since the engine fills it with its default; a private in-memory database is
+    /// never shared between two profiles.
+    pub fn may_share_database(&self, other: &Self) -> bool {
+        if self.id == other.id {
+            return true;
+        }
+        if !self
+            .provider_id
+            .as_str()
+            .eq_ignore_ascii_case(other.provider_id.as_str())
+            || self.is_private_memory()
+            || other.is_private_memory()
+        {
+            return false;
+        }
+        let mut any = false;
+        for key in ENDPOINT_PARAMETERS {
+            let (a, b) = (self.parameter(key, ""), other.parameter(key, ""));
+            let (a, b) = (a.trim(), b.trim());
+            if a.is_empty() || b.is_empty() {
+                continue;
+            }
+            any = true;
+            let same = match *key {
+                "Host" => normal_host(a) == normal_host(b),
+                "DataSource" => normal_path(a) == normal_path(b),
+                _ => a.eq_ignore_ascii_case(b),
+            };
+            if !same {
+                return false;
+            }
+        }
+        any
+    }
+
+    fn is_private_memory(&self) -> bool {
+        self.parameter("Mode", "").eq_ignore_ascii_case("memory")
+            || self.parameter("DataSource", "").contains(":memory:")
+    }
+}
+
+/// The parameters naming where a connection's database is, as the providers spell them.
+const ENDPOINT_PARAMETERS: &[&str] = &[
+    "Host",
+    "Port",
+    "Database",
+    "ServiceName",
+    "TnsAlias",
+    "DataSource",
+    "Dsn",
+    "ConnectionString",
+];
+
+/// A host name compared by what it reaches: case-insensitive, the loopback names as one.
+fn normal_host(host: &str) -> String {
+    let host = host.to_ascii_lowercase();
+    match host.as_str() {
+        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "." | "(local)" => "localhost".into(),
+        _ => host,
+    }
+}
+
+/// A file path compared lexically (no file system access: this runs on the interface thread):
+/// `.` parts and repeated separators dropped.
+fn normal_path(path: &str) -> std::path::PathBuf {
+    std::path::Path::new(path)
+        .components()
+        .filter(|c| !matches!(c, std::path::Component::CurDir))
+        .collect()
 }
 
 /// The editor a connection parameter is rendered with.
@@ -631,5 +704,51 @@ mod connection_string_secret_tests {
         assert!(is_unparsed_secret_connection_string("garbage;PASSWORD=s"));
         assert!(!is_unparsed_secret_connection_string("Dsn=x;Pwd=y"));
         assert!(!is_unparsed_secret_connection_string("Dsn={broken"));
+    }
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    fn descriptor(provider: &str, params: &[(&str, &str)]) -> ConnectionDescriptor {
+        ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "x".into(),
+            provider_id: ProviderId::new(provider),
+            parameters: params
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            environment: ConnectionEnvironment::default(),
+            is_read_only: false,
+        }
+    }
+
+    #[test]
+    fn two_profiles_of_one_database_are_recognised() {
+        let a = descriptor("postgresql", &[("Host", "localhost"), ("Database", "shop")]);
+        assert!(a.may_share_database(&a.clone()));
+        let b = descriptor(
+            "postgresql",
+            &[
+                ("Host", "127.0.0.1"),
+                ("Port", "5432"),
+                ("Database", "shop"),
+            ],
+        );
+        assert!(a.may_share_database(&b));
+        let other_db = descriptor("postgresql", &[("Host", "localhost"), ("Database", "crm")]);
+        assert!(!a.may_share_database(&other_db));
+        let other_engine = descriptor("mysql", &[("Host", "localhost"), ("Database", "shop")]);
+        assert!(!a.may_share_database(&other_engine));
+        let f1 = descriptor("sqlite", &[("DataSource", "/data/./a.db")]);
+        let f2 = descriptor("sqlite", &[("DataSource", "/data/a.db")]);
+        assert!(f1.may_share_database(&f2));
+        let m1 = descriptor("sqlite", &[("DataSource", ":memory:")]);
+        let m2 = descriptor("sqlite", &[("DataSource", ":memory:")]);
+        assert!(!m1.may_share_database(&m2));
+        // Nothing to compare: not taken for the same database.
+        assert!(!descriptor("odbc", &[]).may_share_database(&descriptor("odbc", &[])));
     }
 }

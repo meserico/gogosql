@@ -240,14 +240,18 @@ pub fn private_text(state: &crate::state::AppState, text: &str) -> String {
 }
 
 /// A bookmark's label and connection name as the interface may show them (both masked in
-/// privacy mode): the one rule the bookmarks panel and Open Anything share.
+/// privacy mode, the connection with its id tag like [`connection_name`]): the one rule the bookmarks panel and Open Anything share.
 pub fn bookmark_names(
     state: &crate::state::AppState,
     bookmark: &gogosql_persistence::Bookmark,
 ) -> (String, String) {
     (
         private_text(state, &bookmark.label),
-        private_text(state, &bookmark.connection_name),
+        // The mask with the connection's id tag, as every other list shows it.
+        match bookmark.connection_id {
+            Some(id) => masked_name(&bookmark.connection_name, &id, privacy(state)),
+            None => private_text(state, &bookmark.connection_name),
+        },
     )
 }
 
@@ -379,6 +383,28 @@ mod privacy_tests {
             masked_name("prod", &id, true),
             format!("{PRIVACY_MASK} 0000")
         );
+    }
+
+    #[test]
+    fn bookmark_connections_keep_their_tag_in_privacy_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::documents::test_support::state(dir.path());
+        state.settings.ext.privacy_mode = true;
+        let id = uuid::Uuid::nil();
+        let bookmark = gogosql_persistence::Bookmark {
+            label: "orders".into(),
+            connection_id: Some(id),
+            connection_name: "prod".into(),
+            ..Default::default()
+        };
+        let (label, connection) = bookmark_names(&state, &bookmark);
+        assert_eq!(label, PRIVACY_MASK);
+        assert_eq!(connection, masked_name("prod", &id, true));
+        let without_id = gogosql_persistence::Bookmark {
+            connection_id: None,
+            ..bookmark
+        };
+        assert_eq!(bookmark_names(&state, &without_id).1, PRIVACY_MASK);
     }
 
     #[test]

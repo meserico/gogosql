@@ -17,7 +17,8 @@ One fuzzy search over everything you can open.
   the background ("Searching the servers…"), and those searches stop when the palette closes.
   Enter opens the selected entry; a saved query opens in a new editor on the active
   connection, or brings the editor that already holds it to the front. With privacy mode on,
-  a bookmark's label and connection name show masked, as in the Bookmarks panel.
+  a bookmark's label and connection name show masked, as in the Bookmarks panel; the
+  connection keeps the short tag of its id, as in every other list.
 
 ## Search in data
 

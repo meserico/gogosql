@@ -4,7 +4,7 @@
 //! the preference to run reads automatically is on.
 
 use crate::commands::{AppCommand, EditorRequest};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::state::AppState;
 use crate::tasks::Pending;
 use crate::theme::Palette;
@@ -15,6 +15,12 @@ use gogosql_abstractions::{BackgroundTaskCategory, BackgroundTaskDescriptor, Ggs
 use gogosql_data::Session;
 use std::sync::Arc;
 
+/// A question's outcome: the answer, and why it was asked without the schema when it was.
+struct Reply {
+    text: String,
+    note: Option<String>,
+}
+
 #[derive(Default)]
 pub struct AssistantTool {
     prompt: String,
@@ -24,7 +30,9 @@ pub struct AssistantTool {
     answer: String,
     sql: Option<String>,
     /// The question in flight, on the task service (shown in the Task Center, cancellable).
-    waiting: Option<Pending<String>>,
+    waiting: Option<Pending<Reply>>,
+    /// Why the answer came without the schema (its read failed), shown above it.
+    note: Option<String>,
     task: Option<Task>,
     /// The session the question was asked on: its answer runs or opens there only, never on
     /// whichever connection is active when it arrives.
@@ -67,6 +75,23 @@ impl AssistantTool {
         Ok(out)
     }
 
+    /// Adds the schema read to the question. A read that failed leaves the question without
+    /// it and returns the note the answer is headed by; only a cancellation stops the question.
+    fn add_schema(user: &mut String, read: GgsResult<String>) -> GgsResult<Option<String>> {
+        match read {
+            Ok(summary) => {
+                user.push_str("\n\nSchema:\n");
+                user.push_str(&summary);
+                Ok(None)
+            }
+            Err(e) if e.is_cancelled() => Err(e),
+            Err(e) => Ok(Some(tf(
+                "Assistant_NoSchema",
+                &[&crate::results::file_io::error_text(&e)],
+            ))),
+        }
+    }
+
     /// Starts a question. The schema read, the keychain read and the HTTP call all run in one
     /// background task, so the window never waits on the catalogue, the keychain or the network.
     fn ask(&mut self, state: &AppState, task: Task) {
@@ -91,19 +116,24 @@ impl AssistantTool {
         let descriptor = BackgroundTaskDescriptor::new("Assistant_Asking")
             .category(BackgroundTaskCategory::General);
         self.waiting = Some(state.spawn(descriptor, move |_, cancel| {
-            if let Some(session) = schema {
-                user.push_str("\n\nSchema:\n");
-                user.push_str(&Self::schema_summary(&session, cancel)?);
-            }
+            // A schema that cannot be read leaves the question without it, as if it were not
+            // sent, and says so; only a cancellation stops the question.
+            let note = match schema {
+                Some(session) => {
+                    Self::add_schema(&mut user, Self::schema_summary(&session, cancel))?
+                }
+                None => None,
+            };
             cancel.check()?;
             let key = secrets.read(ai::KEY_SECRET)?.unwrap_or_default();
             let answer = ai::ask(&settings, &key, &system, &user)?;
             // A question cancelled while the server answered is dropped, not shown.
             cancel.check()?;
-            Ok(answer)
+            Ok(Reply { text: answer, note })
         }));
         self.task = Some(task);
         self.answer.clear();
+        self.note = None;
         self.sql = None;
     }
 
@@ -119,7 +149,8 @@ impl AssistantTool {
         if let Some(outcome) = self.waiting.as_ref().and_then(Pending::poll) {
             self.waiting = None;
             match outcome {
-                Ok(text) => {
+                Ok(Reply { text, note }) => {
+                    self.note = note;
                     self.sql = ai::extract_sql(&text);
                     self.answer = text;
                     if self.task == Some(Task::WriteSql)
@@ -198,6 +229,9 @@ impl AssistantTool {
         }
         if !self.answer.is_empty() {
             ui.separator();
+            if let Some(note) = &self.note {
+                ui.label(RichText::new(note).size(12.0).color(p.warning));
+            }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.add(egui::Label::new(&self.answer).wrap().selectable(true));
                 if let Some(sql) = &self.sql
@@ -233,4 +267,34 @@ fn is_read(session: &gogosql_data::Session, sql: &str) -> bool {
             engine,
             dialect.splitter_options(),
         )
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::AssistantTool;
+    use gogosql_abstractions::GgsError;
+
+    #[test]
+    fn a_failed_schema_read_asks_without_it_and_a_cancellation_stops() {
+        let mut user = "orders by month".to_string();
+        let note = AssistantTool::add_schema(&mut user, Ok("t(a)".into())).unwrap();
+        assert!(note.is_none());
+        assert!(user.ends_with("Schema:\nt(a)"), "{user}");
+
+        let mut user = "orders by month".to_string();
+        let note = AssistantTool::add_schema(&mut user, Err(GgsError::connection_lost("denied")))
+            .expect("the question is still sent");
+        assert_eq!(user, "orders by month", "no schema in the question");
+        let expected = crate::i18n::tf(
+            "Assistant_NoSchema",
+            &[&crate::results::file_io::error_text(
+                &GgsError::connection_lost("denied"),
+            )],
+        );
+        assert_eq!(note.as_deref(), Some(expected.as_str()));
+
+        let mut user = "orders by month".to_string();
+        let stopped = AssistantTool::add_schema(&mut user, Err(GgsError::Cancelled));
+        assert!(stopped.is_err_and(|e| e.is_cancelled()));
+    }
 }

@@ -35,5 +35,7 @@ pub mod view_statement;
 mod test_support;
 
 pub use ddl::{AlterPhase, AnsiDdlGenerator, DdlGenerator};
-pub use dialect::{Dialect, StatementEnd, format_time_of_day, standard_literal, unicode_literal};
+pub use dialect::{
+    Dialect, MARIADB_FLAVOUR, StatementEnd, format_time_of_day, standard_literal, unicode_literal,
+};
 pub use tokenizer::{Token, TokenKind};

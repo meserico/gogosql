@@ -681,31 +681,58 @@ impl<'a> ConstraintGuard<'a> {
     }
 }
 
-/// Whether `map` would write into the very table it reads: the target is the source's own
-/// connection and the target name (in the target schema, or with none typed the schema the
-/// unqualified name falls back to, taken to be the source's) names the source table. The one
-/// rule of every copy path ([`copy_table`] refuses it; the dialog disables Run with the
-/// reason): emptying, dropping or appending to the table being read loses or loops its rows.
+/// Whether `map` would write into the very table it reads: the two sessions may reach the same
+/// database ([`gogosql_abstractions::ConnectionDescriptor::may_share_database`]: the same
+/// profile, or two profiles with the same endpoint) and the target names the source table under
+/// the target dialect's identifier rules. An unqualified target lands in the target
+/// connection's default schema when its profile sets one, and is otherwise taken to be the
+/// source's (refusing rather than guessing). The one rule of every copy path ([`copy_table`]
+/// refuses it; the dialog disables Run with the reason): emptying, dropping or appending to the
+/// table being read loses or loops its rows.
 pub fn copies_into_source(source: &Session, target: &Session, map: &TableMap) -> bool {
-    map.names_source(source.descriptor().id == target.descriptor().id)
+    let target_descriptor = target.descriptor();
+    if !source.descriptor().may_share_database(target_descriptor) {
+        return false;
+    }
+    map.names_source(
+        target.dialect().identifier_rules(),
+        session_default_schema(target_descriptor).as_deref(),
+    )
+}
+
+/// The schema an unqualified name falls into on a connection whose profile sets one. SQL
+/// Server's option names the default database instead, so it gives no schema.
+fn session_default_schema(d: &gogosql_abstractions::ConnectionDescriptor) -> Option<String> {
+    if d.provider_id.as_str().eq_ignore_ascii_case("sqlserver") {
+        return None;
+    }
+    let schema = d.parameter(gogosql_abstractions::connection_options::DEFAULT_SCHEMA, "");
+    let schema = schema.trim();
+    (!schema.is_empty()).then(|| schema.to_string())
 }
 
 impl TableMap {
-    /// Whether the target names the source table itself, when both sides are the same
-    /// connection (`same_connection`); see [`copies_into_source`].
-    pub fn names_source(&self, same_connection: bool) -> bool {
-        if !same_connection {
-            return false;
-        }
+    /// Whether the target names the source table itself on a connection reaching the source's
+    /// database; see [`copies_into_source`]. Names are matched under `rules`; the target is
+    /// written quoted, so its name is stored as typed. `default_schema` is where an
+    /// unqualified target lands, when known.
+    pub fn names_source(
+        &self,
+        rules: gogosql_sql::identifiers::IdentifierRules,
+        default_schema: Option<&str>,
+    ) -> bool {
         let source = &self.source_definition;
-        let same_schema = match self.target_schema.as_deref().map(str::trim) {
-            None | Some("") => true,
-            Some(schema) => source
-                .schema_name
-                .as_deref()
-                .is_none_or(|s| s.eq_ignore_ascii_case(schema)),
+        let typed = self
+            .target_schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let same_schema = match (typed.or(default_schema), source.schema_name.as_deref()) {
+            (Some(target), Some(source)) => rules.same(target, source),
+            // Unknown on either side: taken to be the same (refuse rather than guess).
+            _ => true,
         };
-        same_schema && self.target_name.trim().eq_ignore_ascii_case(&source.name)
+        same_schema && rules.same(self.target_name.trim(), &source.name)
     }
 }
 
@@ -1048,18 +1075,27 @@ mod tests {
             Engine::PostgreSql,
             None,
         );
-        // Same connection, no schema typed, same name: the source itself.
-        assert!(map.names_source(true));
-        assert!(!map.names_source(false));
+        use gogosql_sql::identifiers::IdentifierRules as R;
+        // No schema typed, same name: the source itself.
+        assert!(map.names_source(R::FOLD_LOWER, None));
+        // Case-insensitive engines match any case; case-sensitive ones only the same case.
         map.target_schema = Some("PUBLIC".into());
         map.target_name = "orders ".into();
-        assert!(map.names_source(true));
+        assert!(map.names_source(R::CASE_INSENSITIVE, None));
+        assert!(!map.names_source(R::FOLD_LOWER, None));
+        map.target_schema = Some("public".into());
+        map.target_name = "Orders".into();
+        assert!(map.names_source(R::FOLD_LOWER, None));
         // Another schema or another name is a real copy.
         map.target_schema = Some("archive".into());
-        assert!(!map.names_source(true));
+        assert!(!map.names_source(R::CASE_INSENSITIVE, None));
         map.target_schema = None;
         map.target_name = "orders_copy".into();
-        assert!(!map.names_source(true));
+        assert!(!map.names_source(R::CASE_INSENSITIVE, None));
+        // Unqualified: the connection's default schema decides when it is known.
+        map.target_name = "Orders".into();
+        assert!(!map.names_source(R::FOLD_LOWER, Some("archive")));
+        assert!(map.names_source(R::FOLD_LOWER, Some("public")));
     }
 
     #[test]

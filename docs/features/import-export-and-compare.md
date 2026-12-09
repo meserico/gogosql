@@ -268,8 +268,10 @@ Copies tables from one connection to another, of the same engine or a different 
   dialog with the connection they were dropped on as the target (and the schema, when dropped on
   a schema); a saved connection that is not open is connected first. Read-only connections and
   the tables' own connection take no drop. A table that would be copied into itself (the
-  target is its own connection and, with no schema typed or the source's schema, the same
-  name) disables Run with the reason ("… would be copied into itself: choose another
+  target reaches the source's database, through the same connection or another one with the
+  same engine, host, port, database, service or file, and names the same table in the same
+  schema, matched by the target engine's identifier rules; with no schema typed, the target
+  connection's default schema when it sets one, otherwise the source's) disables Run with the reason ("… would be copied into itself: choose another
   connection, schema or table name."), and the copy refuses it too (`GGS-TRF-0038`), so Empty
   first or Drop and create never empty the table being read.
 
@@ -323,7 +325,9 @@ Copies tables from one connection to another, of the same engine or a different 
     that could not be read never drops the target's object.
   - Selecting an object shows source and target DDL side by side, differences highlighted, and the
     statements that bring the target in line. The line diff is worked out in the background (a
-    spinner shows meanwhile) and kept while the object stays selected.
+    spinner shows meanwhile) and kept while the object stays selected; it stops when cancelled in
+    the Task Center, and a diff that fails or is cancelled says "The definitions could not be
+    compared line by line: …". Only tables are said to differ in column order alone.
   - Tick the objects to include in the Migration script; "Drop what is only in the target" adds
     the drops. Apply to target, Open in editor or Save script… (a notification says "The
     migration script was saved"). These always use the target the list was compared against:

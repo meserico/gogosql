@@ -411,11 +411,7 @@ impl UsersAndRoles {
 
     /// Whether the engine can list an account's roles, which "Copy user" needs.
     fn can_copy(&self) -> bool {
-        self.session
-            .provider()
-            .admin()
-            .role_memberships_query("x")
-            .is_some()
+        self.session.provider().admin().can_read_role_memberships()
     }
 
     /// Reads the roles of the "Copy user" source in the background when it changed.
@@ -446,20 +442,19 @@ impl UsersAndRoles {
         {
             return;
         }
-        let Some(sql) = self
-            .session
-            .provider()
-            .admin()
-            .role_memberships_query(source)
-        else {
+        if !self.can_copy() {
             return;
-        };
+        }
+        let account = source.to_string();
         let s = self.session.clone();
         let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
             .category(BackgroundTaskCategory::Metadata)
             .owner(s.id().to_string());
         let pending = state.spawn(descriptor, move |_, cancel| {
-            s.with_connection_cancellable(cancel, |c| c.query_strings(&sql, &[]))
+            let (admin, dialect) = (s.provider().admin(), s.dialect());
+            s.with_connection_cancellable(cancel, |c| {
+                admin.read_role_memberships(c, dialect.as_ref(), &account)
+            })
         });
         self.roles_loading = Some((source.to_string(), pending));
     }

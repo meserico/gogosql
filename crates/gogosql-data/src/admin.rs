@@ -6,6 +6,7 @@
 //! substitute a strategy of its own. Every method answers `None` (or an empty list) where the
 //! engine cannot do the thing, so the UI shows the action disabled instead of emitting broken SQL.
 
+use gogosql_abstractions::GgsResult;
 use gogosql_abstractions::{
     ConnectionDescriptor, MetadataNode, MetadataNodeKind, ProviderId, TableDefinition,
 };
@@ -551,10 +552,19 @@ pub trait ObjectAdmin: Send + Sync {
         grantee: &str,
     ) -> Option<String>;
     fn grant_role(&self, dialect: &dyn Dialect, role: &str, grantee: &str) -> Option<String>;
-    /// A query listing, in one column, the roles `account` is a direct member of (spelled as
-    /// [`ObjectAdmin::grant_role`] takes them): what "Copy user" grants the new account. `None`
-    /// where the engine has no roles to copy.
-    fn role_memberships_query(&self, account: &str) -> Option<String>;
+    /// Whether the engine can list an account's roles, which "Copy user" needs.
+    fn can_read_role_memberships(&self) -> bool;
+    /// The roles `account` (as typed: folded through the dialect's
+    /// [`gogosql_sql::identifiers::IdentifierRules`]) is a direct member of, spelled as
+    /// [`ObjectAdmin::grant_role`] takes them: what "Copy user" grants the new account. Reads
+    /// from the widest catalogue view the connected user can see and fails with
+    /// `GGS-ADM-0201` when none shows the account's roles. Runs on a background thread.
+    fn read_role_memberships(
+        &self,
+        connection: &mut dyn crate::driver::DriverConnection,
+        dialect: &dyn Dialect,
+        account: &str,
+    ) -> GgsResult<Vec<String>>;
 
     // ---- backup, restore, terminal ---------------------------------------------------------
     //
@@ -2393,7 +2403,12 @@ impl ObjectAdmin for EngineAdmin {
             Engine::PostgreSql | Engine::Oracle => {
                 Some(format!("GRANT {} TO {who}", d.quote_identifier(role)))
             }
-            // A role is an account (`role@host`, any host by default).
+            // MariaDB roles have no host: the bare name.
+            Engine::MySql if is_mariadb(d) => Some(format!(
+                "GRANT {} TO {who}",
+                d.escape_literal(role.trim().trim_matches('\''))
+            )),
+            // A MySQL role is an account (`role@host`, any host by default).
             Engine::MySql => Some(format!("GRANT {} TO {who}", mysql_account(d, role))),
             Engine::SqlServer => Some(format!(
                 "ALTER ROLE {} ADD MEMBER {who}",
@@ -2403,36 +2418,39 @@ impl ObjectAdmin for EngineAdmin {
         }
     }
 
-    fn role_memberships_query(&self, account: &str) -> Option<String> {
-        let account = account.trim();
-        if account.is_empty() {
-            return None;
-        }
-        let lit = standard_literal;
-        Some(match self.0 {
-            Engine::PostgreSql => format!(
-                "SELECT r.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid = m.roleid JOIN pg_catalog.pg_roles u ON u.oid = m.member WHERE u.rolname = {} ORDER BY 1",
-                lit(account)
-            ),
-            Engine::MySql => {
-                let account = account.trim_matches('\'');
-                let (user, host) = account.rsplit_once('@').unwrap_or((account, "%"));
-                format!(
-                    "SELECT CONCAT(FROM_USER, '@', FROM_HOST) FROM mysql.role_edges WHERE TO_USER = {} AND TO_HOST = {} ORDER BY 1",
-                    mysql_text_literal(user.trim_matches('\'')),
-                    mysql_text_literal(host.trim_matches('\''))
-                )
+    fn can_read_role_memberships(&self) -> bool {
+        matches!(
+            self.0,
+            Engine::PostgreSql | Engine::MySql | Engine::SqlServer | Engine::Oracle
+        )
+    }
+
+    fn read_role_memberships(
+        &self,
+        c: &mut dyn crate::driver::DriverConnection,
+        d: &dyn Dialect,
+        account: &str,
+    ) -> GgsResult<Vec<String>> {
+        let Some(query) = role_memberships_query(self.0, d, account) else {
+            return Err(crate::errors::role_memberships_unreadable(
+                account,
+                "no account or roles on this engine",
+            ));
+        };
+        let first = match c.query_strings(&query.primary, &[]) {
+            Ok(roles) => return Ok(roles),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) => e,
+        };
+        // The wide view is not visible to this user: the own-roles view answers only for the
+        // connected account itself, so it is used just when that is the account asked for.
+        if let Some(own) = &query.own_fallback {
+            let current = c.query_strings(own.current_user, &[])?;
+            if current.first().is_some_and(|u| u == &query.stored) {
+                return c.query_strings(&own.query, &[]);
             }
-            Engine::SqlServer => format!(
-                "SELECT r.name FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = N{} ORDER BY 1",
-                lit(account)
-            ),
-            Engine::Oracle => format!(
-                "SELECT granted_role FROM dba_role_privs WHERE grantee = {} ORDER BY 1",
-                lit(account)
-            ),
-            _ => return None,
-        })
+        }
+        Err(crate::errors::role_memberships_unreadable(account, first))
     }
 
     fn backup(&self, desc: &ConnectionDescriptor, o: &BackupOptions) -> Option<BackupPlan> {
@@ -2812,6 +2830,102 @@ fn engine_literal(engine: Engine, value: &str) -> String {
 
 /// A MySQL text literal that reads the same with or without `NO_BACKSLASH_ESCAPES`: text
 /// holding a backslash becomes a hex string, any other the standard quoted literal.
+/// Whether the dialect is a MariaDB session's (MySQL provider, MariaDB server).
+fn is_mariadb(d: &dyn Dialect) -> bool {
+    d.server_flavour() == Some(gogosql_sql::MARIADB_FLAVOUR)
+}
+
+/// The statements reading an account's role memberships: the catalogue-wide one, and where the
+/// engine has a narrower view of the connected user's own roles, that one as a fallback.
+#[derive(Debug)]
+struct RoleMembershipsQuery {
+    /// The account as the engine stores it.
+    stored: String,
+    primary: String,
+    own_fallback: Option<OwnRolesQuery>,
+}
+
+#[derive(Debug)]
+struct OwnRolesQuery {
+    /// Reads the connected user's stored name.
+    current_user: &'static str,
+    query: String,
+}
+
+/// **Template Method** (GoF): one shape per engine for "the roles of an account", the account
+/// folded through the dialect's identifier rules first.
+fn role_memberships_query(
+    engine: Engine,
+    d: &dyn Dialect,
+    account: &str,
+) -> Option<RoleMembershipsQuery> {
+    let account = account.trim();
+    if account.is_empty() {
+        return None;
+    }
+    let lit = standard_literal;
+    let folded = |a: &str| d.identifier_rules().stored(a);
+    let (stored, primary, own_fallback) = match engine {
+        Engine::PostgreSql => {
+            let stored = folded(account);
+            let q = format!(
+                "SELECT r.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid = m.roleid JOIN pg_catalog.pg_roles u ON u.oid = m.member WHERE u.rolname = {} ORDER BY 1",
+                lit(&stored)
+            );
+            (stored, q, None)
+        }
+        Engine::MySql => {
+            let account = account.trim_matches('\'');
+            let (user, host) = account.rsplit_once('@').unwrap_or((account, "%"));
+            let (user, host) = (user.trim_matches('\''), host.trim_matches('\''));
+            let q = if is_mariadb(d) {
+                // MariaDB keeps memberships in `roles_mapping`; its roles have no host.
+                format!(
+                    "SELECT Role FROM mysql.roles_mapping WHERE User = {} AND Host = {} ORDER BY 1",
+                    mysql_text_literal(user),
+                    mysql_text_literal(host)
+                )
+            } else {
+                format!(
+                    "SELECT CONCAT(FROM_USER, '@', FROM_HOST) FROM mysql.role_edges WHERE TO_USER = {} AND TO_HOST = {} ORDER BY 1",
+                    mysql_text_literal(user),
+                    mysql_text_literal(host)
+                )
+            };
+            (user.to_string(), q, None)
+        }
+        Engine::SqlServer => {
+            let stored = account.to_string();
+            let q = format!(
+                "SELECT r.name FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = N{} ORDER BY 1",
+                lit(&stored)
+            );
+            (stored, q, None)
+        }
+        Engine::Oracle => {
+            let stored = folded(account);
+            let q = format!(
+                "SELECT granted_role FROM dba_role_privs WHERE grantee = {} ORDER BY 1",
+                lit(&stored)
+            );
+            let own = OwnRolesQuery {
+                current_user: "SELECT USER FROM dual",
+                query: format!(
+                    "SELECT granted_role FROM user_role_privs WHERE username = {} ORDER BY 1",
+                    lit(&stored)
+                ),
+            };
+            (stored, q, Some(own))
+        }
+        _ => return None,
+    };
+    Some(RoleMembershipsQuery {
+        stored,
+        primary,
+        own_fallback,
+    })
+}
+
 pub(crate) fn mysql_text_literal(value: &str) -> String {
     if value.contains('\\') {
         let hex: String = value.bytes().map(|b| format!("{b:02X}")).collect();
@@ -3082,48 +3196,143 @@ mod tests {
     use super::*;
     use crate::testing::TestDialect;
 
+    /// The test dialect with an engine's identifier rules and server flavour.
+    struct Flavoured(
+        gogosql_sql::identifiers::IdentifierRules,
+        Option<&'static str>,
+    );
+
+    impl Dialect for Flavoured {
+        fn provider_id(&self) -> ProviderId {
+            TestDialect.provider_id()
+        }
+        fn splitter_options(&self) -> &gogosql_abstractions::SplitterOptions {
+            TestDialect.splitter_options()
+        }
+        fn keywords(&self) -> &[&'static str] {
+            TestDialect.keywords()
+        }
+        fn ddl(&self) -> &dyn gogosql_sql::DdlGenerator {
+            TestDialect.ddl()
+        }
+        fn server_flavour(&self) -> Option<&'static str> {
+            self.1
+        }
+        fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
+            self.0
+        }
+    }
+
+    fn primary(engine: Engine, d: &dyn Dialect, account: &str) -> String {
+        role_memberships_query(engine, d, account)
+            .expect("roles query")
+            .primary
+    }
+
     #[test]
-    fn role_memberships_are_read_per_engine_and_quoted() {
-        let pg = EngineAdmin(Engine::PostgreSql);
-        let q = pg
-            .role_memberships_query("o'neil")
-            .expect("postgres reads roles");
+    fn role_memberships_are_read_per_engine_folded_and_quoted() {
+        use gogosql_sql::identifiers::IdentifierRules as R;
+        let pg = Flavoured(R::FOLD_LOWER, None);
+        let q = primary(Engine::PostgreSql, &pg, "o'neil");
         assert!(q.contains("u.rolname = 'o''neil'"), "{q}");
-        let my = EngineAdmin(Engine::MySql);
-        let q = my
-            .role_memberships_query("bob@localhost")
-            .expect("mysql reads roles");
+        // Unquoted names fold as the engine stores them; quoted ones keep their case.
+        assert!(primary(Engine::PostgreSql, &pg, "Bob").contains("= 'bob'"));
+        assert!(primary(Engine::PostgreSql, &pg, "\"Bob\"").contains("= 'Bob'"));
+        let ora = Flavoured(R::FOLD_UPPER, None);
+        let q = role_memberships_query(Engine::Oracle, &ora, "scott").unwrap();
         assert!(
-            q.contains("TO_USER = 'bob' AND TO_HOST = 'localhost'"),
+            q.primary.contains("dba_role_privs WHERE grantee = 'SCOTT'"),
+            "{q:?}"
+        );
+        let own = q.own_fallback.expect("own-roles fallback");
+        assert!(
+            own.query
+                .contains("user_role_privs WHERE username = 'SCOTT'")
+        );
+        let my = Flavoured(R::EXACT, None);
+        let q = primary(Engine::MySql, &my, "bob@localhost");
+        assert!(
+            q.contains("role_edges WHERE TO_USER = 'bob' AND TO_HOST = 'localhost'"),
             "{q}"
         );
+        assert!(primary(Engine::MySql, &my, "bob").contains("TO_HOST = '%'"));
+        let maria = Flavoured(R::EXACT, Some(gogosql_sql::MARIADB_FLAVOUR));
+        let q = primary(Engine::MySql, &maria, "bob");
         assert!(
-            my.role_memberships_query("bob")
-                .unwrap()
-                .contains("TO_HOST = '%'")
+            q.contains("mysql.roles_mapping WHERE User = 'bob' AND Host = '%'"),
+            "{q}"
         );
-        assert!(
-            EngineAdmin(Engine::SqlServer)
-                .role_memberships_query("x")
-                .is_some()
-        );
-        assert!(
-            EngineAdmin(Engine::Oracle)
-                .role_memberships_query("X")
-                .is_some()
-        );
-        assert!(
-            EngineAdmin(Engine::Generic)
-                .role_memberships_query("x")
-                .is_none()
-        );
-        assert!(pg.role_memberships_query("  ").is_none());
+        assert!(role_memberships_query(Engine::SqlServer, &my, "x").is_some());
+        assert!(role_memberships_query(Engine::Generic, &my, "x").is_none());
+        assert!(role_memberships_query(Engine::PostgreSql, &pg, "  ").is_none());
+        assert!(!EngineAdmin(Engine::Sqlite).can_read_role_memberships());
+        assert!(EngineAdmin(Engine::Oracle).can_read_role_memberships());
+    }
+
+    #[test]
+    fn a_role_is_granted_as_each_server_spells_it() {
+        let admin = EngineAdmin(Engine::MySql);
         // A MySQL role read back as `role@host` is granted as that account.
-        let d = TestDialect;
         assert_eq!(
-            my.grant_role(&d, "reader@%", "bob").as_deref(),
+            admin.grant_role(&TestDialect, "reader@%", "bob").as_deref(),
             Some("GRANT 'reader'@'%' TO 'bob'@'%'")
         );
+        // MariaDB roles have no host.
+        let maria = Flavoured(
+            gogosql_sql::identifiers::IdentifierRules::EXACT,
+            Some(gogosql_sql::MARIADB_FLAVOUR),
+        );
+        assert_eq!(
+            admin.grant_role(&maria, "reader", "bob").as_deref(),
+            Some("GRANT 'reader' TO 'bob'@'%'")
+        );
+    }
+
+    fn oracle_server(current_user: &'static str) -> std::sync::Arc<crate::testing::FakeServer> {
+        use gogosql_abstractions::{GgsError, Value};
+        let server = crate::testing::FakeServer::new();
+        server.respond(move |sql, _| {
+            let row = |v: &str| {
+                Ok((
+                    vec![crate::testing::people_rows(
+                        vec![vec![Value::Text(v.into())]],
+                        false,
+                    )],
+                    vec![],
+                ))
+            };
+            if sql.contains("dba_role_privs") {
+                Err(GgsError::database(
+                    "ORA-00942: table or view does not exist",
+                ))
+            } else if sql.contains("FROM dual") {
+                row(current_user)
+            } else {
+                row("CONNECT")
+            }
+        });
+        server
+    }
+
+    #[test]
+    fn oracle_falls_back_to_the_own_roles_view_only_for_the_connected_user() {
+        let ora = Flavoured(gogosql_sql::identifiers::IdentifierRules::FOLD_UPPER, None);
+        let admin = EngineAdmin(Engine::Oracle);
+        let server = oracle_server("SCOTT");
+        let mut c = crate::testing::FakeConnection {
+            server: server.clone(),
+        };
+        let roles = admin.read_role_memberships(&mut c, &ora, "scott").unwrap();
+        assert_eq!(roles, ["CONNECT"]);
+        assert!(server.log().iter().any(|s| s.contains("user_role_privs")));
+        // Another account: no view shows its roles, and the error says so.
+        let e = admin
+            .read_role_memberships(&mut c, &ora, "hr")
+            .expect_err("unreadable");
+        let gogosql_abstractions::GgsError::Detailed(detail) = e else {
+            panic!("{e}");
+        };
+        assert_eq!(detail.code.as_deref(), Some("GGS-ADM-0201"));
     }
 
     #[test]

@@ -106,7 +106,13 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 - **How:** pick an action: Create user, Create role, Change password, Drop user, Grant
   privileges, Revoke privileges, Grant role, Copy user (the new account is granted the roles another account is a member of: they are read
   from the server and listed as "Roles granted to the new account: …" before the preview; the
-  source account itself is never granted. On PostgreSQL, MySQL and MariaDB, SQL Server and
+  source account itself is never granted. The account name is matched as the engine stores it
+  (an unquoted name is folded to lower case on PostgreSQL and upper case on Oracle); MariaDB
+  reads its roles from `mysql.roles_mapping` and grants a role by its bare name, MySQL from
+  `mysql.role_edges` as `role@host`. On Oracle the roles come from `dba_role_privs`, or, for a
+  user who cannot read it copying their own account, from `user_role_privs`; otherwise the
+  dialog shows "The source account's roles could not be read: …" with the reason
+  (`GGS-ADM-0201`). On PostgreSQL, MySQL and MariaDB, SQL Server and
   Oracle; elsewhere Copy user is disabled with "This engine cannot list an account's roles, so a
   user cannot be copied."). Object lists are split on commas outside quotes, so a table named
   `"a,b"` stays one object. The

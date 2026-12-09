@@ -58,9 +58,17 @@ pub fn review(
     runs: &[UserRun],
     document: crate::documents::DocumentId,
 ) -> crate::workspace::safety::Verdict {
+    review_pairs(state, &pairs(runs), document)
+}
+
+fn review_pairs(
+    state: &mut AppState,
+    runs: &[(&Arc<Session>, &[StatementInfo])],
+    document: crate::documents::DocumentId,
+) -> crate::workspace::safety::Verdict {
     crate::workspace::safety::review(
         state,
-        &pairs(runs),
+        runs,
         ExecuteScope::Script,
         AppCommand::ExecuteForced {
             document,
@@ -82,16 +90,22 @@ pub enum Hold {
 
 /// **State** (GoF): the timer of a page that runs the user's SQL on its own (a monitor, a
 /// dashboard), and the one place its runs meet the safety rules. A run that asks or is refused
-/// holds the timer, so no tick asks again; accepting the confirmation starts it again, and the
-/// run accepted is let through on the following ticks without asking, as long as it is the same
-/// run (same connections, same statements), until the timer is paused or its interval changes.
-/// A refusal is never lifted.
+/// holds the timer, so no tick asks again; accepting the confirmation starts it again. What the
+/// user accepted is remembered per run (one tile's or lane's session and statements), until the
+/// timer is paused or its interval changes: a tick made of accepted runs passes without asking,
+/// whichever of them are idle (a slow tile still running leaves the others' tick unchanged), and
+/// a run not accepted yet is asked about alone. A refusal is never lifted.
 #[derive(Debug, Default)]
 pub struct AutoRefresh {
     hold: Option<Hold>,
-    /// The run the user accepted for this start of the timer ([`crate::workspace::safety::approval_key`]).
-    approved: Option<u64>,
+    /// The runs the user accepted for this start of the timer, each by its own
+    /// [`crate::workspace::safety::approval_key`].
+    approved: std::collections::HashSet<u64>,
 }
+
+/// At most this many accepted runs are remembered (variables edited on a dashboard make new
+/// ones); past it the set starts again, so a run is asked about once more.
+const MAX_APPROVED: usize = 1024;
 
 impl AutoRefresh {
     /// Whether ticks run.
@@ -110,15 +124,16 @@ impl AutoRefresh {
         } else {
             Some(Hold::User)
         };
-        self.approved = None;
+        self.approved.clear();
     }
 
     /// The interval changed: a new start of the timer, asked about again.
     pub fn restart(&mut self) {
-        self.approved = None;
+        self.approved.clear();
     }
 
-    /// Reviews `runs` (see [`review`]); `tick` is a run the timer started.
+    /// Reviews `runs` (see [`review`]); `tick` is a run the timer started. A tick, or the run
+    /// that follows an accepted confirmation, asks only about the runs not accepted yet.
     pub fn review(
         &mut self,
         state: &mut AppState,
@@ -127,24 +142,54 @@ impl AutoRefresh {
         tick: bool,
     ) -> crate::workspace::safety::Verdict {
         use crate::workspace::safety::{self, Verdict};
-        let key = safety::approval_key(&pairs(runs), ExecuteScope::Script);
-        if tick && self.approved == Some(key) {
-            safety::approve_next_run(&state.ctx, key);
-        }
-        let verdict = review(state, runs, document);
+        let all = pairs(runs);
+        let keys: Vec<u64> = all
+            .iter()
+            .map(|run| safety::approval_key(std::slice::from_ref(run), ExecuteScope::Script))
+            .collect();
+        let trusted = tick || self.hold == Some(Hold::Confirming);
+        let fresh: Vec<_> = all
+            .iter()
+            .zip(&keys)
+            .filter(|(_, key)| !trusted || !self.approved.contains(*key))
+            .map(|(run, _)| *run)
+            .collect();
+        let verdict = if fresh.len() < all.len() {
+            // Some runs were accepted: the others are asked about alone, then the whole run
+            // goes through the rules once more (a block still refuses) without asking.
+            let verdict = if fresh.is_empty() {
+                Verdict::Run
+            } else {
+                review_pairs(state, &fresh, document)
+            };
+            if verdict == Verdict::Run {
+                safety::approve_next_run(
+                    &state.ctx,
+                    safety::approval_key(&all, ExecuteScope::Script),
+                );
+                review_pairs(state, &all, document)
+            } else {
+                verdict
+            }
+        } else {
+            review_pairs(state, &all, document)
+        };
         match verdict {
             Verdict::Run => {
                 if self.hold == Some(Hold::Confirming) {
-                    // The confirmation was accepted: the timer runs again, this run with it.
+                    // The confirmation was accepted: the timer runs again, these runs with it.
                     self.hold = None;
-                    self.approved = Some(key);
+                    if self.approved.len() + keys.len() > MAX_APPROVED {
+                        self.approved.clear();
+                    }
+                    self.approved.extend(keys);
                 }
             }
             // A timer the user paused stays paused: only the timer's own stop is lifted.
             Verdict::Asked if self.hold != Some(Hold::User) => self.hold = Some(Hold::Confirming),
             Verdict::Refused if self.hold != Some(Hold::User) => {
                 self.hold = Some(Hold::Refused);
-                self.approved = None;
+                self.approved.clear();
             }
             Verdict::Asked | Verdict::Refused => {}
         }
@@ -252,5 +297,75 @@ mod read_options_tests {
             assert_eq!(options.max_rows, 1);
             assert!(options.stop_on_error);
         }
+    }
+}
+
+#[cfg(test)]
+mod auto_refresh_tests {
+    use super::*;
+    use crate::workspace::safety::{self, Verdict};
+
+    fn session(name: &str) -> Arc<Session> {
+        let provider = gogosql_providers::all()
+            .into_iter()
+            .find(|p| p.id() == gogosql_abstractions::ProviderId::new("sqlite"))
+            .expect("sqlite provider");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: name.into(),
+            provider_id: provider.id(),
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        Arc::new(Session::new(provider, descriptor))
+    }
+
+    /// The user accepts the confirmation `runs` raised: the command it queued, then the rerun.
+    fn accept(state: &mut AppState, auto: &mut AutoRefresh, runs: &[UserRun], asked: &[&UserRun]) {
+        let asked: Vec<_> = asked
+            .iter()
+            .map(|r| (&r.session, r.statements.as_slice()))
+            .collect();
+        safety::approve_next_run(
+            &state.ctx,
+            safety::approval_key(&asked, ExecuteScope::Script),
+        );
+        let id = crate::documents::DocumentId::default();
+        assert_eq!(auto.review(state, runs, id, false), Verdict::Run);
+    }
+
+    #[test]
+    fn a_slow_tile_keeps_the_others_approved_and_a_new_one_asks_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::documents::test_support::state(dir.path());
+        state.settings.ext.environments.development.confirm =
+            gogosql_abstractions::ConfirmStatements::All;
+        let id = crate::documents::DocumentId::default();
+        let (a, b, c) = (session("a"), session("b"), session("c"));
+        let run = |s: &Arc<Session>| UserRun::new(s.clone(), "SELECT 1");
+        let (ra, rb, rc) = (run(&a), run(&b), run(&c));
+        let mut auto = AutoRefresh::default();
+
+        let both = [run(&a), run(&b)];
+        assert_eq!(auto.review(&mut state, &both, id, true), Verdict::Asked);
+        assert_eq!(auto.hold(), Some(Hold::Confirming));
+        accept(&mut state, &mut auto, &both, &[&ra, &rb]);
+        assert!(auto.is_running());
+
+        // Tile `a` is still running at the tick: `b` alone passes without asking.
+        assert_eq!(auto.review(&mut state, &[run(&b)], id, true), Verdict::Run);
+        assert_eq!(auto.review(&mut state, &both, id, true), Verdict::Run);
+
+        // A new tile asks, about itself only: accepting it lets the three through.
+        let three = [run(&a), run(&b), run(&c)];
+        assert_eq!(auto.review(&mut state, &three, id, true), Verdict::Asked);
+        accept(&mut state, &mut auto, &three, &[&rc]);
+        assert_eq!(auto.review(&mut state, &three, id, true), Verdict::Run);
+
+        // Paused and resumed, the timer asks again.
+        auto.toggle();
+        auto.toggle();
+        assert_eq!(auto.review(&mut state, &both, id, true), Verdict::Asked);
     }
 }

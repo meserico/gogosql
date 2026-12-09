@@ -164,3 +164,37 @@ fn explain_analyze_with_a_session_zone() {
     assert!(plan.has_tree(), "{}", plan.text);
     assert_eq!(plan.roots[0].operation, "query_block");
 }
+
+#[test]
+#[ignore = "needs MariaDB (scripts/integration-tests.py)"]
+fn admin_copy_user_grants_the_source_roles() {
+    let s = session();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    let clean = |s: &Session| {
+        try_raw(
+            s,
+            "DROP USER IF EXISTS 'it_copy_src'@'%', 'it_copy_dst'@'%'",
+        );
+        // MariaDB roles have no host.
+        try_raw(s, "DROP ROLE IF EXISTS it_copy_role");
+    };
+    clean(&s);
+    exec_raw(&s, &admin.create_role(d.as_ref(), "it_copy_role").unwrap());
+    for user in ["it_copy_src", "it_copy_dst"] {
+        exec_raw(
+            &s,
+            &admin.create_user(d.as_ref(), user, "Secret_2026").unwrap(),
+        );
+    }
+    let mut failures = Failures::default();
+    role_copy_scenario(
+        &s,
+        "it_copy_role",
+        "it_copy_src",
+        "it_copy_dst",
+        &mut failures,
+    );
+    clean(&s);
+    failures.assert_none("MariaDB copy user");
+}

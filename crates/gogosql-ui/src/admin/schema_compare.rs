@@ -108,10 +108,14 @@ impl Row {
         !matches!(self.status, Status::Identical | Status::Error) && !self.order_only()
     }
 
-    /// A row that differs only in the order of its columns: the target keeps its order, so
-    /// there is nothing to run.
+    /// A table that differs only in the order of its columns: the target keeps its order, so
+    /// there is nothing to run. Only tables are compared column by column; another object
+    /// with no statement is not called reordered.
     pub fn order_only(&self) -> bool {
-        self.status == Status::Different && self.script.is_empty() && self.deferred.is_empty()
+        self.kind == MetadataNodeKind::Table
+            && self.status == Status::Different
+            && self.script.is_empty()
+            && self.deferred.is_empty()
     }
 }
 
@@ -418,7 +422,8 @@ struct SelectedView {
     engine: Engine,
     /// The aligned lines, worked out on a background task (an LCS over two long routine
     /// bodies is too heavy for a frame) and kept while the row stays selected.
-    lines: Option<Arc<Vec<DiffLine>>>,
+    /// [`Err`] holds why the lines could not be worked out (the task failed or was cancelled).
+    lines: Option<Result<Arc<Vec<DiffLine>>, String>>,
     computing: Option<Pending<Arc<Vec<DiffLine>>>>,
     script: String,
 }
@@ -1405,7 +1410,13 @@ type DiffLine = (Option<String>, Option<String>, bool);
 /// A line diff of two scripts (longest common subsequence on lines compared without case,
 /// layout or the given schema qualifiers), aligned for display side by side; a changed line
 /// shows on both sides of the same row. Very long scripts fall back to pairing lines in order.
-fn line_diff(left: &str, right: &str, schemas: &[&str]) -> Vec<DiffLine> {
+/// Stops when `cancel` is (checked once per source line of the LCS table).
+fn line_diff(
+    left: &str,
+    right: &str,
+    schemas: &[&str],
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> gogosql_abstractions::GgsResult<Vec<DiffLine>> {
     let a: Vec<&str> = left.lines().collect();
     let b: Vec<&str> = right.lines().collect();
     let ka: Vec<String> = a.iter().map(|l| normalized(l, schemas)).collect();
@@ -1413,17 +1424,18 @@ fn line_diff(left: &str, right: &str, schemas: &[&str]) -> Vec<DiffLine> {
     let (n, m) = (a.len(), b.len());
     let owned = |l: &&str| Some((*l).to_string());
     if n.saturating_mul(m) > 4_000_000 {
-        return (0..n.max(m))
+        return Ok((0..n.max(m))
             .map(|i| {
                 let same = ka.get(i).is_some() && ka.get(i) == kb.get(i);
                 (a.get(i).and_then(owned), b.get(i).and_then(owned), same)
             })
-            .collect();
+            .collect());
     }
     // lcs[i][j]: common lines of a[i..] and b[j..].
     let width = m + 1;
     let mut lcs = vec![0u32; (n + 1) * width];
     for i in (0..n).rev() {
+        cancel.check()?;
         for j in (0..m).rev() {
             lcs[i * width + j] = if ka[i] == kb[j] {
                 lcs[(i + 1) * width + j + 1] + 1
@@ -1461,7 +1473,7 @@ fn line_diff(left: &str, right: &str, schemas: &[&str]) -> Vec<DiffLine> {
         }
     }
     flush(&mut out, &mut removed, &mut added);
-    out
+    Ok(out)
 }
 
 /// The tables of one side as read, and the ones that could not be read.
@@ -2027,9 +2039,9 @@ impl Overlay for SchemaCompare {
                     let schemas = self.schemas.clone();
                     let descriptor = BackgroundTaskDescriptor::new("Admin_CompareSchemas")
                         .category(BackgroundTaskCategory::Metadata);
-                    let computing = state.spawn(descriptor, move |_, _| {
+                    let computing = state.spawn(descriptor, move |_, cancel| {
                         let schemas = [schemas[0].as_str(), schemas[1].as_str()];
-                        Ok(Arc::new(line_diff(&left, &right, &schemas)))
+                        line_diff(&left, &right, &schemas, cancel).map(Arc::new)
                     });
                     self.diff = Some(SelectedView {
                         row: i,
@@ -2053,10 +2065,18 @@ impl Overlay for SchemaCompare {
                 if let Some(v) = &mut self.diff
                     && let Some(done) = take_finished(&mut v.computing)
                 {
-                    v.lines = Some(done.unwrap_or_default());
+                    v.lines = Some(done.map_err(|e| {
+                        tf(
+                            "Compare_DiffFailed",
+                            &[&crate::results::file_io::error_text(&e)],
+                        )
+                    }));
                 }
                 match self.diff.as_ref().and_then(|v| v.lines.as_ref()) {
-                    Some(lines) => ddl_diff(ui, p, lines),
+                    Some(Ok(lines)) => ddl_diff(ui, p, lines),
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(e).color(p.danger));
+                    }
                     None => {
                         ui.spinner();
                         ui.ctx()
@@ -2753,7 +2773,14 @@ mod tests {
 
     #[test]
     fn line_diff_aligns_changes() {
-        let lines = line_diff("a\nb\nc", "a\nB2\nc\nd", &[]);
+        let none = gogosql_abstractions::CancellationToken::none();
+        let lines = line_diff("a\nb\nc", "a\nB2\nc\nd", &[], &none).unwrap();
+        let stopped = gogosql_abstractions::CancellationToken::new();
+        stopped.cancel();
+        assert!(
+            line_diff("a\nb", "a\nc", &[], &stopped).is_err(),
+            "a cancelled diff stops"
+        );
         let same: Vec<bool> = lines.iter().map(|l| l.2).collect();
         assert_eq!(same, [true, false, true, false]);
         assert_eq!(lines[1].0.as_deref(), Some("b"));
@@ -2796,6 +2823,11 @@ mod tests {
         assert!(row.order_only() && !row.syncable());
         row.script.push("ALTER TABLE t ADD c int".into());
         assert!(!row.order_only() && row.syncable());
+        // Only tables are compared by column order.
+        let mut view = Row::unreadable(MetadataNodeKind::View, "v".into(), String::new());
+        view.status = Status::Different;
+        view.error = None;
+        assert!(!view.order_only());
     }
 
     #[test]

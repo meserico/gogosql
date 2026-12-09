@@ -393,7 +393,9 @@ Per-run measures to compare one version of a query with the previous one.
     text as context when there is one) to the chosen assistant.
   - The table list is read, the API key is taken from the system keychain and the request is
     sent in one background task, "Asking the assistant" in the Task Center: the window never
-    waits, and **Cancel** (in the panel or the Task Center) drops the question.
+    waits, and **Cancel** (in the panel or the Task Center) drops the question. When the
+    schema cannot be read, the question is sent without it and the answer is headed by
+    "Asked without the schema: it could not be read (…)."
   - Failures carry a code and a translated message: no API key (`GGS-AI-0001`), assistant not
     reachable (`GGS-AI-0002`), answer unreadable (`GGS-AI-0003`), an error status from the
     service (`GGS-AI-0004`), an answer that is not JSON (`GGS-AI-0005`).

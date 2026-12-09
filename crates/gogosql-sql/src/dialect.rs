@@ -40,6 +40,10 @@ pub enum StatementEnd<'a> {
     Executed,
 }
 
+/// The [`Dialect::server_flavour`] of a MariaDB session (served by the MySQL provider). Shared
+/// here so collaborators without the provider (the admin statements) tell the two apart.
+pub const MARIADB_FLAVOUR: &str = "mariadb";
+
 pub trait Dialect: Send + Sync {
     // ---- identity and lexical rules (required) -------------------------------------------------
 

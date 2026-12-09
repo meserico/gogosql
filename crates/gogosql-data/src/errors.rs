@@ -357,3 +357,14 @@ pub fn debugger_detail(error: &GgsError) -> ErrorDetail {
         }
     }
 }
+
+// ---- administration ------------------------------------------------------------------------
+
+/// No catalogue view the connected user can see lists `account`'s roles ("Copy user").
+pub fn role_memberships_unreadable(account: &str, cause: impl std::fmt::Display) -> GgsError {
+    raise(
+        error("DataError_RoleMembershipsUnreadable", "GGS-ADM-0201")
+            .arg(account)
+            .technical(format!("The roles of {account} cannot be read: {cause}")),
+    )
+}

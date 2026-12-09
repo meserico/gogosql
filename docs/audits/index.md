@@ -229,3 +229,10 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | [Administration: data compare, apply SQL, fake data, transfer, coverage pass (cycle 25)](2026-12-09-c25-admin-coverage.md) | 1 | 3 | 2 | Fixed |
 | [Interface tools: cart, assistant, connections, history, coverage pass (cycle 25)](2026-12-09-c25-tools-coverage.md) | 0 | 3 | 12 | Fixed |
 | [Interface shell and explorer menu, coverage pass (cycle 25)](2026-12-09-c25-shell-coverage.md) | 0 | 1 | 3 | Fixed |
+
+## Cycle 26 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: regressions from cycles 23 to 25 (cycle 26)](2026-12-09-c26-ui-regressions.md) | 0 | 1 | 4 | Fixed |
+| [Data and transfer: regressions from cycles 23 to 25 (cycle 26)](2026-12-09-c26-backend-regressions.md) | 1 | 2 | 2 | Fixed |

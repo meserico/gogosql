@@ -87,9 +87,10 @@ A canvas of tiles, each running a query and showing a chart, a small table or on
     once, so it asks once; a variable change runs every tile that names it as one refresh (a variable edited with
     choices from a query runs them once its choices are in, not on OK as well). A
     refresh that is asked about holds the timer with "Auto refresh paused: the run waits for
-    your confirmation." and Resume; accepting the confirmation starts the timer again, and its
-    ticks run that same refresh without asking until the timer is paused or its interval
-    changes (a changed query or value asks again). A refused refresh shows "Auto refresh
+    your confirmation." and Resume; accepting the confirmation starts the timer again. What was
+    accepted is remembered per tile or lane (its connection and statements) until the timer is
+    paused or its interval changes: a tick of accepted runs passes without asking, also when a
+    slow tile is still running, and a new or changed query asks about itself alone. A refused refresh shows "Auto refresh
     paused: the connection's safety rules refused the run." A report's SQL is checked the same
     way and runs once the confirmation is accepted; a refused report clears the earlier result
     and says "The connection's safety rules do not allow this report's SQL."

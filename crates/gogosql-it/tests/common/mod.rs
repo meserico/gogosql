@@ -1533,10 +1533,9 @@ pub fn role_copy_scenario(
     let admin = session.provider().admin();
     let d = session.dialect();
     let read = |account: &str| -> Vec<String> {
-        let sql = admin.role_memberships_query(account).expect("roles query");
         session
-            .with_connection(|c| c.query_strings(&sql, &[]))
-            .unwrap_or_else(|e| panic!("{sql}\n=> {e}"))
+            .with_connection(|c| admin.read_role_memberships(c, d.as_ref(), account))
+            .unwrap_or_else(|e| panic!("roles of {account}\n=> {e}"))
     };
     exec_raw(
         session,
