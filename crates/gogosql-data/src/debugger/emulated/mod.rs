@@ -189,16 +189,19 @@ impl Compiler<'_> {
     }
 
     /// The SQL of a piece of source: MySQL local variables replaced by their session names.
+    /// A word is replaced only where MySQL reads a variable: not where it reads a column or an
+    /// alias ([`column_positions`]), so `UPDATE t SET qty = qty` keeps its column on the left.
     fn sql(&self, t: &Text) -> String {
         if self.flavor == Flavor::SqlServer || t.from >= t.to {
             return t.text.clone();
         }
         let toks = self.parser.tokens();
+        let columns = column_positions(toks, self.src, t.from, t.to);
         let mut out = String::new();
         let mut pos = toks[t.from].start;
         for i in t.from..t.to {
             let tok = &toks[i];
-            if tok.kind != TokKind::Word {
+            if tok.kind != TokKind::Word || columns.contains(&i) {
                 continue;
             }
             let word = self.src[tok.start..tok.end].to_ascii_lowercase();
@@ -552,6 +555,70 @@ impl Compiler<'_> {
         }
         Ok(())
     }
+}
+
+/// The tokens of `from..to` that MySQL reads as a column or an alias name, never as a local
+/// variable: the word after `AS`, the column list of `INSERT`/`REPLACE … tbl (…)`, and the
+/// targets of an `UPDATE … SET` or `ON DUPLICATE KEY UPDATE` list. One rule for every statement
+/// the emulator rewrites.
+pub fn column_positions(toks: &[parse::Tok], src: &str, from: usize, to: usize) -> HashSet<usize> {
+    let text = |i: usize| toks.get(i).map_or("", |t| &src[t.start..t.end]);
+    let kind = |i: usize| toks.get(i).map(|t| t.kind);
+    let word =
+        |i: usize, w: &str| kind(i) == Some(TokKind::Word) && text(i).eq_ignore_ascii_case(w);
+    let punct = |i: usize, p: &str| kind(i) == Some(TokKind::Punct) && text(i) == p;
+    let is_update = word(from, "UPDATE");
+    let mut out = HashSet::new();
+    let (mut depth, mut list_depth, mut in_set) = (0i32, None::<i32>, false);
+    for i in from..to {
+        if punct(i, "(") {
+            // `INTO tbl (` / `INSERT tbl (` / `REPLACE tbl (`: a column list opens.
+            let mut k = i;
+            while k > from && matches!(kind(k - 1), Some(TokKind::Word | TokKind::Quoted)) {
+                k -= 1;
+                if k > from && punct(k - 1, ".") {
+                    k -= 1;
+                } else {
+                    break;
+                }
+            }
+            if k < i && k > from && ["INTO", "INSERT", "REPLACE"].iter().any(|w| word(k - 1, w)) {
+                list_depth = Some(depth + 1);
+            }
+            depth += 1;
+            continue;
+        }
+        if punct(i, ")") {
+            if list_depth == Some(depth) {
+                list_depth = None;
+            }
+            depth -= 1;
+            continue;
+        }
+        if depth == 0 {
+            if (is_update && word(i, "SET"))
+                || (word(i, "UPDATE") && word(i.wrapping_sub(1), "KEY"))
+            {
+                in_set = true;
+            } else if ["WHERE", "ORDER", "LIMIT"].iter().any(|w| word(i, w)) {
+                in_set = false;
+            }
+        }
+        if kind(i) != Some(TokKind::Word) {
+            continue;
+        }
+        let after_as = i > from && word(i - 1, "AS");
+        let in_list = list_depth == Some(depth);
+        let set_target = in_set
+            && depth == 0
+            && (punct(i + 1, "=") || punct(i + 1, ":="))
+            && i > from
+            && (punct(i - 1, ",") || word(i - 1, "SET") || word(i - 1, "UPDATE"));
+        if after_as || in_list || set_target {
+            out.insert(i);
+        }
+    }
+    out
 }
 
 fn sanitize(name: &str) -> String {

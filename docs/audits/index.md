@@ -276,3 +276,10 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 | Audit | High | Medium | Low | Status |
 |---|---|---|---|---|
 | [SQL: lexing, DDL, readers, formatter and completion (cycle 32)](2026-12-09-c32-sql-files.md) | 0 | 7 | 14 | Fixed |
+
+## Cycle 33 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Data: administration, debugger, jobs, plans (cycle 33)](2026-12-09-c33-data-admin-debugger.md) | 0 | 3 | 2 | Fixed |
+| [Data: sessions, drivers, catalogue and MCP execution (cycle 33)](2026-12-09-c33-data-session.md) | 0 | 1 | 2 | Fixed |

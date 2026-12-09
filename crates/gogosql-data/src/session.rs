@@ -97,9 +97,10 @@ const ROOT_KEY: &str = "\0root";
 
 /// How long closing waits for a running command to let go of the connection.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
-/// How long work that has no cancellation token of its own (catalogue reads, plans, commit and
-/// rollback, grid writes, opening over an old connection) waits for a busy connection before
-/// giving up with an error instead of hanging the caller for ever.
+/// How long work that is not the user's own statement (every catalogue read, with or without a
+/// token, plans, commit and rollback, grid writes, opening over an old connection) waits for a
+/// busy connection before giving up with "busy" (GGS-SES-0001) instead of hanging its caller
+/// for as long as a query runs. Only statements the user runs, which Stop ends, wait unbounded.
 const GATE_WAIT: Duration = Duration::from_secs(30);
 
 /// The longest a re-read of the session's dialect may take, so a hung connection never holds
@@ -154,10 +155,6 @@ impl TransactionState {
     }
 }
 
-/// The first `count` words of a statement, upper-cased. Only a prefix is tokenized, doubled
-/// until it holds them (a long leading comment) or is the whole text, so a multi-megabyte
-/// INSERT costs a few hundred bytes of tokenizing, not its whole length. A word the prefix cuts
-/// is not taken: the next round reads it whole.
 /// [`classifier::may_change`] with the dialect's engine and lexical rules.
 fn may_change(dialect: &dyn Dialect, text: &str) -> bool {
     classifier::may_change(
@@ -167,6 +164,10 @@ fn may_change(dialect: &dyn Dialect, text: &str) -> bool {
     )
 }
 
+/// The first `count` words of a statement, upper-cased. Only a prefix is tokenized, doubled
+/// until it holds them (a long leading comment) or is the whole text, so a multi-megabyte
+/// INSERT costs a few hundred bytes of tokenizing, not its whole length. A word the prefix cuts
+/// is not taken: the next round reads it whole.
 fn leading_words(text: &str, dialect: &dyn Dialect, count: usize) -> Vec<String> {
     let mut size = 256usize;
     loop {
@@ -259,6 +260,15 @@ fn transaction_effect(first: &str, second: &str, third: &str, text: &str) -> Opt
         }
         _ => None,
     }
+}
+
+/// Whether a use of a broken session hands the user the report of a lost transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LostReport {
+    /// The user's own work: the report is delivered, and the next use reconnects.
+    Deliver,
+    /// Anything else: the same error, the report kept for the user.
+    Keep,
 }
 
 /// A node found on the server, with the ids of the nodes above it (root first).
@@ -761,11 +771,21 @@ impl Session {
     /// a call timeout), transparently, on the next use. Never while a transaction was pending: the
     /// first use after such a loss reports that the transaction was rolled back, and only the
     /// one after it reopens.
-    fn reopen_if_lost(&self, cancel: &CancellationToken) -> GgsResult<()> {
+    ///
+    /// The loss is session state ([`Session::has_lost_transaction`]), not a token any caller
+    /// can take: only the user's own work ([`LostReport::Deliver`]: a batch, Commit or Rollback,
+    /// a grid write, "Load more") clears it with the report. Every other use (catalogue reads,
+    /// monitors, MCP, tools) gets the same error and leaves the state for the user to see, so a
+    /// background read that drops its error can never make the next run reconnect silently.
+    fn reopen_if_lost(&self, cancel: &CancellationToken, report: LostReport) -> GgsResult<()> {
         if self.state() != SessionState::Broken || !self.reopen_on_use.load(Ordering::SeqCst) {
             return Ok(());
         }
-        if self.lost_transaction.swap(false, Ordering::SeqCst) {
+        let lost = match report {
+            LostReport::Deliver => self.lost_transaction.swap(false, Ordering::SeqCst),
+            LostReport::Keep => self.lost_transaction.load(Ordering::SeqCst),
+        };
+        if lost {
             return Err(GgsError::detailed(transaction_lost()));
         }
         if gogosql_abstractions::connection_options::ReconnectPolicy::of(&self.descriptor)
@@ -778,6 +798,12 @@ impl Session {
         self.reconnected.store(true, Ordering::SeqCst);
         tracing::info!(session = %self.id, "the connection was lost and has been reopened");
         Ok(())
+    }
+
+    /// Whether a transaction was lost with the connection and the user has not been told yet
+    /// (GGS-TX-0002): the next batch, Commit or Rollback reports it, then reconnects.
+    pub fn has_lost_transaction(&self) -> bool {
+        self.lost_transaction.load(Ordering::SeqCst)
     }
 
     /// When the session last finished (or started) using its connection for the user.
@@ -890,7 +916,7 @@ impl Session {
         &self,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        self.reopen_if_lost(&CancellationToken::none())?;
+        self.reopen_if_lost(&CancellationToken::none(), LostReport::Keep)?;
         let mut gate = self.enter_bounded()?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         // Raw access may write or change the schema: open cursors close first.
@@ -907,24 +933,19 @@ impl Session {
         &self,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        self.reopen_if_lost(&CancellationToken::none())?;
-        let mut gate = self.enter_bounded()?;
-        let conn = gate.as_mut().ok_or_else(Self::not_open)?;
-        self.close_cursors_a_read_would_end(conn.as_mut(), false);
-        let outcome = work(conn.as_mut());
-        self.after_work(&mut gate, &outcome);
-        outcome
+        self.with_reader_cancellable(&CancellationToken::none(), work)
     }
 
     /// [`Session::with_reader`] with a token that cancels the wait for the gate and, through
-    /// the driver, the read itself; open cursors are treated the same way.
+    /// the driver, the read itself; open cursors are treated the same way. The wait is bounded
+    /// by [`GATE_WAIT`] like every catalogue read, whatever the token.
     pub(crate) fn with_reader_cancellable<R>(
         &self,
         cancel: &CancellationToken,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        self.reopen_if_lost(cancel)?;
-        let mut gate = self.enter(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Keep)?;
+        let mut gate = self.enter_within(cancel, Some(GATE_WAIT))?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_a_read_would_end(conn.as_mut(), false);
         let registration = self.register_cancel(cancel);
@@ -943,7 +964,7 @@ impl Session {
         cancel: &CancellationToken,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        self.reopen_if_lost(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Keep)?;
         let mut gate = self.enter(cancel)?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_before(conn.as_mut());
@@ -965,7 +986,7 @@ impl Session {
         cancel: &CancellationToken,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        self.reopen_if_lost(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Keep)?;
         let mut gate = self.enter(cancel)?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_a_read_would_end(conn.as_mut(), true);
@@ -1113,7 +1134,7 @@ impl Session {
         cancel: &CancellationToken,
         on_result: &mut dyn FnMut(StatementResult),
     ) -> GgsResult<()> {
-        self.reopen_if_lost(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Deliver)?;
         // The gate is held for the whole batch, so nothing else can start a command while it runs.
         let mut gate = self.enter(cancel)?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
@@ -1801,7 +1822,7 @@ impl Session {
         rows: usize,
         cancel: &CancellationToken,
     ) -> GgsResult<Option<CursorBatch>> {
-        self.reopen_if_lost(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Deliver)?;
         let mut gate = self.enter(cancel)?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         let dialect = self.dialect();
@@ -1910,7 +1931,11 @@ impl Session {
 
     /// Closes a cursor (a result tab closed); quietly does nothing when it is gone already.
     pub fn close_cursor(&self, cursor: u64) {
-        if !self.has_cursor(cursor) || self.reopen_if_lost(&CancellationToken::none()).is_err() {
+        if !self.has_cursor(cursor)
+            || self
+                .reopen_if_lost(&CancellationToken::none(), LostReport::Keep)
+                .is_err()
+        {
             return;
         }
         if let Ok(mut gate) = self.enter_bounded()
@@ -2045,7 +2070,7 @@ impl Session {
     }
 
     /// Switches manual-commit mode. Turning auto-commit back on commits what is pending, as
-    /// as is customary; an engine without transactions refuses manual mode.
+    /// is customary; an engine without transactions refuses manual mode.
     pub fn set_auto_commit(&self, auto_commit: bool) -> GgsResult<()> {
         if !auto_commit {
             if !self
@@ -2124,7 +2149,7 @@ impl Session {
     fn end_transaction(&self, commit: bool, cancel: &CancellationToken) -> GgsResult<()> {
         // A transaction lost with its connection is reported here (GGS-TX-0002), not as
         // "session not open".
-        self.reopen_if_lost(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Deliver)?;
         let mut gate = self.enter_within(cancel, Some(GATE_WAIT))?;
         let conn = gate.as_mut().ok_or_else(Self::not_open)?;
         self.close_cursors_before(conn.as_mut());
@@ -2188,7 +2213,7 @@ impl Session {
         cancel: &CancellationToken,
         work: impl FnOnce(&mut dyn DriverConnection) -> GgsResult<R>,
     ) -> GgsResult<R> {
-        self.reopen_if_lost(cancel)?;
+        self.reopen_if_lost(cancel, LostReport::Deliver)?;
         let mut gate = self.enter_within(cancel, Some(GATE_WAIT))?;
         let registration = self.register_cancel(cancel);
         let outcome = self.run_in_transaction_held(&mut gate, work);
@@ -2348,7 +2373,7 @@ impl Session {
         let mut roots = self.with_reader_cancellable(cancel, |conn| {
             catalog.roots(conn, dialect.as_ref(), &self.descriptor)
         })?;
-        if let Some(folder) = self.jobs_folder() {
+        if let Some(folder) = self.jobs_folder(cancel)? {
             roots.push(folder);
         }
         self.metadata_cache
@@ -2371,7 +2396,7 @@ impl Session {
             return Ok(cached.clone());
         }
         let children = if node.id == crate::jobs::JOBS_FOLDER_ID {
-            self.job_nodes(node)?
+            self.job_nodes(node, cancel)?
         } else {
             let catalog = self.provider.catalog();
             let dialect = self.dialect();
@@ -2388,20 +2413,32 @@ impl Session {
     /// The schedulers installed on the server ([`crate::jobs::detect_query`]); empty where the
     /// engine has none or the login cannot see them.
     pub fn job_flavours(&self) -> Vec<crate::jobs::JobFlavour> {
-        let engine = crate::admin::Engine::of(&self.provider.id());
-        let Some(sql) = crate::jobs::detect_query(engine) else {
-            return Vec::new();
-        };
-        self.with_reader(|conn| conn.query_strings(sql, &[]))
-            .map(|tokens| crate::jobs::flavours_from(&tokens))
+        self.job_flavours_cancellable(&CancellationToken::none())
             .unwrap_or_default()
     }
 
+    /// [`Session::job_flavours`] that `cancel` stops; a cancel is an error, a login that cannot
+    /// see the schedulers reads none.
+    fn job_flavours_cancellable(
+        &self,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Vec<crate::jobs::JobFlavour>> {
+        let engine = crate::admin::Engine::of(&self.provider.id());
+        let Some(sql) = crate::jobs::detect_query(engine) else {
+            return Ok(Vec::new());
+        };
+        match self.with_reader_cancellable(cancel, |conn| conn.query_strings(sql, &[])) {
+            Ok(tokens) => Ok(crate::jobs::flavours_from(&tokens)),
+            Err(error) if error.is_cancelled() || cancel.is_cancelled() => Err(GgsError::Cancelled),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
     /// The explorer's Jobs folder, where a scheduler is installed.
-    fn jobs_folder(&self) -> Option<MetadataNode> {
-        let flavours = self.job_flavours();
+    fn jobs_folder(&self, cancel: &CancellationToken) -> GgsResult<Option<MetadataNode>> {
+        let flavours = self.job_flavours_cancellable(cancel)?;
         if flavours.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut folder = MetadataNode::folder(
             crate::jobs::JOBS_FOLDER_ID,
@@ -2416,12 +2453,9 @@ impl Session {
                 .collect::<Vec<_>>()
                 .join(","),
         );
-        Some(folder)
+        Ok(Some(folder))
     }
 
-    /// The jobs of every scheduler named by the Jobs folder, as explorer nodes: the name, the
-    /// schedule as annotation, and the job's fields as attributes (`enabled`, `schedule`,
-    /// `description`, `body`, and the flavour).
     /// The jobs the explorer has read (the Jobs folder's cached children), without reading the
     /// server: empty when the folder was never expanded.
     pub fn listed_jobs(&self) -> Vec<(crate::jobs::JobFlavour, crate::jobs::Job)> {
@@ -2432,7 +2466,14 @@ impl Session {
             .unwrap_or_default()
     }
 
-    fn job_nodes(&self, folder: &MetadataNode) -> GgsResult<Vec<MetadataNode>> {
+    /// The jobs of every scheduler named by the Jobs folder, as explorer nodes: the name, the
+    /// schedule as annotation, and the job's fields as attributes (`enabled`, `schedule`,
+    /// `description`, `body`, and the flavour). `cancel` stops the reads.
+    fn job_nodes(
+        &self,
+        folder: &MetadataNode,
+        cancel: &CancellationToken,
+    ) -> GgsResult<Vec<MetadataNode>> {
         let tokens: Vec<String> = folder
             .attributes
             .get(crate::jobs::FLAVOUR_ATTRIBUTE)
@@ -2440,7 +2481,8 @@ impl Session {
             .unwrap_or_default();
         let mut out = Vec::new();
         for flavour in crate::jobs::flavours_from(&tokens) {
-            let (_, rows) = self.with_reader(|conn| conn.query(flavour.list_query(), &[]))?;
+            let (_, rows) =
+                self.with_reader_cancellable(cancel, |conn| conn.query(flavour.list_query(), &[]))?;
             for row in rows {
                 let texts: Vec<Option<String>> =
                     row.iter().map(|v| v.to_invariant_string()).collect();
@@ -2513,7 +2555,7 @@ impl Session {
             if cancel.is_cancelled() {
                 return Err(GgsError::Cancelled);
             }
-            if let Some(hit) = self.locate(&object)?
+            if let Some(hit) = self.locate(&object, cancel)?
                 && !out.iter().any(|(n, _)| n.id == hit.0.id)
             {
                 out.push(hit);
@@ -2527,6 +2569,7 @@ impl Session {
     fn locate(
         &self,
         object: &crate::provider::FoundObject,
+        cancel: &CancellationToken,
     ) -> GgsResult<Option<(MetadataNode, Vec<String>)>> {
         use gogosql_abstractions::MetadataNodeKind as K;
         let family = |kind: K| match kind {
@@ -2538,7 +2581,7 @@ impl Session {
         let is_it =
             |n: &MetadataNode| n.name == object.name && family(n.kind) == family(object.kind);
         let mut path = Vec::new();
-        let mut level = self.roots()?;
+        let mut level = self.roots_cancellable(cancel)?;
         if let Some(schema) = &object.schema {
             let container = level
                 .iter()
@@ -2554,7 +2597,7 @@ impl Session {
                 return Ok(None);
             };
             path.push(container.id.clone());
-            level = self.children(&container)?;
+            level = self.children_cancellable(&container, cancel)?;
         }
         if let Some(node) = level.iter().find(|n| is_it(n)) {
             return Ok(Some((node.clone(), path)));
@@ -2576,7 +2619,11 @@ impl Session {
         let mut folders: Vec<&MetadataNode> = level.iter().filter(holds).collect();
         folders.sort_by_key(|f| f.display_name_key.as_deref() != Some(folder_key));
         for folder in folders {
-            if let Some(node) = self.children(folder)?.into_iter().find(|n| is_it(n)) {
+            if let Some(node) = self
+                .children_cancellable(folder, cancel)?
+                .into_iter()
+                .find(|n| is_it(n))
+            {
                 path.push(folder.id.clone());
                 return Ok(Some((node, path)));
             }

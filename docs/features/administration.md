@@ -233,7 +233,8 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 - **Where:** the Jobs folder at the end of a connection's tree in the explorer, shown where the
   server has a scheduler.
-- **How:** the folder lists the jobs with their schedule. New job… (folder context menu) and
+- **How:** the folder lists the jobs with their schedule (an Agent schedule the editor cannot write,
+  weekly or monthly, reads as "custom"). New job… (folder context menu) and
   Edit job (job context menu, or double-click) open the job editor: Scheduler (when the server
   has more than one), Name, Enabled, Schedule (No schedule, Every N minutes/hours/days, a
   Scheduler expression, or Keep the current schedule when editing; No schedule on an existing

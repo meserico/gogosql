@@ -834,8 +834,13 @@ pub trait ObjectAdmin: Send + Sync {
                 let create = with_create_prefix(&create, "CREATE OR REPLACE");
                 // Oracle keeps a trigger that does not compile, replacing the working one: the
                 // CREATE runs inside a block that puts the old trigger back when it fails.
-                let mut statements =
-                    vec![oracle_guarded_trigger(&create, current_name, drop, renamed)];
+                let mut statements = vec![oracle_guarded_trigger(
+                    &create,
+                    current_name,
+                    drop,
+                    renamed,
+                    options,
+                )];
                 statements.extend(after);
                 if renamed && let Some(drop) = drop {
                     statements.push(drop.trim().to_string());
@@ -980,25 +985,24 @@ pub struct TriggerReplace {
     pub atomic: bool,
 }
 
-/// The first word after TRIGGER in `text` (`"OWNER"."NAME"`, `owner.name`, `name`) as an Oracle
-/// owner and name, each in the dictionary's case (unquoted names fold to upper case).
-fn oracle_trigger_target(text: &str) -> Option<(Option<String>, String)> {
-    let mut words = text.split_whitespace();
-    words.by_ref().find(|w| w.eq_ignore_ascii_case("TRIGGER"))?;
-    let word = words.next()?;
-    let fold = |part: &str| {
-        if part.starts_with('"') {
-            part.trim_matches('"').to_string()
-        } else {
-            part.to_uppercase()
-        }
-    };
-    let mut parts = word.trim_end_matches(';').splitn(2, '.');
-    let first = parts.next()?;
-    Some(match parts.next() {
-        Some(name) => (Some(fold(first)), fold(name)),
-        None => (None, fold(first)),
-    })
+/// `(owner, name)` of the Oracle trigger a CREATE TRIGGER or a DROP TRIGGER names, each in the
+/// dictionary's case, read by the one trigger-header reader
+/// ([`gogosql_sql::routine_header::try_read_stored_trigger_name`]): comments, strings and quoted
+/// names holding blanks or dots are read as Oracle reads them.
+fn oracle_trigger_target(
+    text: &str,
+    options: Option<&gogosql_abstractions::SplitterOptions>,
+) -> Option<(Option<String>, String)> {
+    let rules = Engine::Oracle.identifier_rules();
+    let read =
+        |t: &str| gogosql_sql::routine_header::try_read_stored_trigger_name(rules, t, options);
+    let body = skip_sql_trivia(text);
+    let (word, rest) = next_word(body);
+    if word.eq_ignore_ascii_case("DROP") {
+        // The same header after DROP as after CREATE: read through the one reader.
+        return read(&format!("CREATE{rest}"));
+    }
+    read(text)
 }
 
 /// `text` as a PL/SQL CLOB expression: alternative-quoted literals (`q'[…]'`), each short enough
@@ -1048,14 +1052,15 @@ fn oracle_guarded_trigger(
     current_name: &str,
     drop: Option<&str>,
     renamed: bool,
+    options: Option<&gogosql_abstractions::SplitterOptions>,
 ) -> String {
     let owner = drop
-        .and_then(oracle_trigger_target)
+        .and_then(|d| oracle_trigger_target(d, options))
         .and_then(|(owner, _)| owner)
         .map(|o| standard_literal(&o))
         .unwrap_or_else(|| "USER".into());
-    let (new_owner, new_name) =
-        oracle_trigger_target(create).unwrap_or_else(|| (None, current_name.to_uppercase()));
+    let (new_owner, new_name) = oracle_trigger_target(create, options)
+        .unwrap_or_else(|| (None, current_name.to_uppercase()));
     let new_owner = new_owner
         .map(|o| standard_literal(&o))
         .unwrap_or_else(|| owner.clone());
@@ -1422,6 +1427,22 @@ fn object_text(d: &dyn Dialect, node: &MetadataNode) -> String {
     )
 }
 
+/// Oracle's `RENAME`, which takes no owner and renames only the connected user's own object
+/// (ORA-01765 for a qualified name). The object is named bare; when the node has an owner, the
+/// statement runs only when that owner is the session's user, and otherwise fails with its
+/// reason instead of renaming an object of the same name in the user's own schema.
+fn oracle_rename(d: &dyn Dialect, node: &MetadataNode, new_q: &str) -> String {
+    let rename = format!("RENAME {} TO {new_q}", d.quote_identifier(&node.name));
+    match node.schema_name.as_deref().filter(|s| !s.is_empty()) {
+        None => rename,
+        Some(owner) => format!(
+            "BEGIN\n  IF SYS_CONTEXT('USERENV', 'SESSION_USER') <> {} THEN\n    RAISE_APPLICATION_ERROR(-20001, 'Oracle renames only objects of the connected user''s own schema');\n  END IF;\n  EXECUTE IMMEDIATE {};\nEND;",
+            standard_literal(owner),
+            standard_literal(&rename)
+        ),
+    }
+}
+
 fn param(d: &ConnectionDescriptor, name: &str) -> String {
     d.parameter(name, "")
 }
@@ -1452,7 +1473,7 @@ impl ObjectAdmin for EngineAdmin {
                 Some(format!("RENAME TABLE {old} TO {target}"))
             }
             (Engine::Oracle, K::Table) => Some(format!("ALTER TABLE {old} RENAME TO {new_q}")),
-            (Engine::Oracle, K::View | K::Sequence) => Some(format!("RENAME {old} TO {new_q}")),
+            (Engine::Oracle, K::View | K::Sequence) => Some(oracle_rename(d, node, &new_q)),
             (Engine::PostgreSql, K::Table) => Some(format!("ALTER TABLE {old} RENAME TO {new_q}")),
             (Engine::PostgreSql, K::View) => Some(format!("ALTER VIEW {old} RENAME TO {new_q}")),
             (Engine::PostgreSql, K::MaterializedView) => {
@@ -2170,10 +2191,13 @@ impl ObjectAdmin for EngineAdmin {
                  UNION SELECT 'dependent', name, type FROM sqlite_master WHERE type IN ('trigger', 'view') AND tbl_name <> name AND (tbl_name = {name} OR sql LIKE '%' || {name} || '%') AND name <> {name} \
                  ORDER BY 1, 2"
             ),
+            // A DuckDB foreign key references a table of its own schema: both sides are read
+            // in the node's schema, so a table of the same name elsewhere is not mixed in.
             Engine::DuckDb => format!(
-                "SELECT 'dependency' AS direction, referenced_table AS object_name, 'foreign key' AS kind FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND table_name = {name} \
-                 UNION SELECT 'dependent', table_name, 'foreign key' FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND referenced_table = {name} \
-                 ORDER BY 1, 2"
+                "SELECT 'dependency' AS direction, schema_name || '.' || referenced_table AS object_name, 'foreign key' AS kind FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND schema_name = {s} AND table_name = {name} \
+                 UNION SELECT 'dependent', schema_name || '.' || table_name, 'foreign key' FROM duckdb_constraints() WHERE constraint_type = 'FOREIGN KEY' AND schema_name = {s} AND referenced_table = {name} \
+                 ORDER BY 1, 2",
+                s = d.escape_literal(schema.unwrap_or("main"))
             ),
             Engine::Generic => return None,
         })
@@ -3913,5 +3937,72 @@ mod tests {
             sql_server.contains("EXEC sp_rename N'") && sql_server.contains("O''Brien"),
             "{sql_server}"
         );
+    }
+
+    #[test]
+    fn the_oracle_trigger_target_ignores_comments_and_keeps_quoted_names_whole() {
+        let create = "-- audit trigger for orders\nCREATE OR REPLACE TRIGGER \"HR\".\"My Trg.2\" BEFORE INSERT ON t BEGIN NULL; END;";
+        assert_eq!(
+            oracle_trigger_target(create, None),
+            Some((Some("HR".into()), "My Trg.2".into()))
+        );
+        assert_eq!(
+            oracle_trigger_target("DROP TRIGGER hr.trg", None),
+            Some((Some("HR".into()), "TRG".into()))
+        );
+        let r = EngineAdmin(Engine::Oracle)
+            .trigger_replace(create, "TRG", Some("DROP TRIGGER \"HR\".\"TRG\""), None)
+            .unwrap();
+        assert!(
+            r.statements[0].contains("v_new_name VARCHAR2(128) := 'My Trg.2'"),
+            "{}",
+            r.statements[0]
+        );
+        assert!(!r.statements[0].contains("'FOR'"));
+    }
+
+    #[test]
+    fn oracle_renames_name_the_object_bare_and_only_in_the_users_own_schema() {
+        let d = TestDialect;
+        let mut node = MetadataNode::new("v", "V", MetadataNodeKind::View);
+        node.schema_name = Some("HR".into());
+        node.qualified_name = Some("\"HR\".\"V\"".into());
+        let sql = EngineAdmin(Engine::Oracle).rename(&d, &node, "V2").unwrap();
+        assert!(
+            sql.contains("SYS_CONTEXT('USERENV', 'SESSION_USER') <> 'HR'"),
+            "{sql}"
+        );
+        assert!(
+            sql.contains(&format!(
+                "EXECUTE IMMEDIATE {}",
+                standard_literal(&format!(
+                    "RENAME {} TO {}",
+                    d.quote_identifier("V"),
+                    d.quote_identifier("V2")
+                ))
+            )),
+            "{sql}"
+        );
+        assert!(!sql.contains("\"HR\".\"V\""), "{sql}");
+        node.schema_name = None;
+        assert_eq!(
+            EngineAdmin(Engine::Oracle).rename(&d, &node, "V2").unwrap(),
+            format!(
+                "RENAME {} TO {}",
+                d.quote_identifier("V"),
+                d.quote_identifier("V2")
+            )
+        );
+    }
+
+    #[test]
+    fn duckdb_dependencies_stay_in_the_tables_schema() {
+        let d = TestDialect;
+        let mut node = MetadataNode::new("t", "orders", MetadataNodeKind::Table);
+        node.schema_name = Some("staging".into());
+        let sql = EngineAdmin(Engine::DuckDb)
+            .dependencies_query(&d, &node)
+            .unwrap();
+        assert_eq!(sql.matches("schema_name = 'staging'").count(), 2, "{sql}");
     }
 }

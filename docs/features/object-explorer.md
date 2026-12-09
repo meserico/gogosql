@@ -266,7 +266,8 @@ Steps through a stored routine line by line.
     attaching.
   - MySQL / MariaDB and SQL Server: an emulated debugger that runs the body statement by statement
     on one session; calls to other routines run whole, and unsupported constructs are reported
-    with their line. The statements really run: their changes are real, and Stop leaves them
+    with their line. On MySQL a local variable named like a column stays a column where MySQL
+    reads one (an `UPDATE … SET` target, an INSERT column list, an alias after `AS`). The statements really run: their changes are real, and Stop leaves them
     half done. Stop ends a run that is continuing toward a breakpoint at the next statement,
     also in a loop that never reaches one. A cursor is read whole when it is opened; one returning more than 100,000 rows
     stops the run with an error rather than ending its loop early. On SQL Server each statement
@@ -336,7 +337,9 @@ Steps through a stored routine line by line.
 - **Notes:** destructive actions are labelled "Run — cannot be undone"; where the connection's
   safety rules confirm writes (Production by default) you must tick "I understand this changes …
   (…)"; a rule that blocks structure or data changes disables the run with the reason; a
-  read-only connection cannot run them. Renaming is not available for every object on every engine (the entry says so on hover).
+  read-only connection cannot run them. Renaming is not available for every object on every engine (the entry says so on hover). On Oracle a view or sequence is renamed with `RENAME`, which works only on
+  the connected user's own objects: one in another schema fails with that reason, never renaming
+  an object of the same name in your own schema.
 
 ## Constraints and table options
 
@@ -413,3 +416,6 @@ Steps through a stored routine line by line.
   on any object > Add to deployment cart.
 - **How:** see [Administration](administration.md) for permissions and
   [Import, export and compare](import-export-and-compare.md) for the cart.
+- **Busy connection:** while a statement holds the connection, reading the catalogue (expanding a
+  node, the search, completion, properties) waits at most 30 seconds, then reports the connection
+  as busy (`GGS-SES-0001`) instead of waiting for the statement to end.

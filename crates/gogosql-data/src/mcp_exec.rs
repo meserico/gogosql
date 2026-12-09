@@ -622,7 +622,14 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let error = s.with_connection(|_| Ok(())).unwrap_err();
+        // Any use is refused with the report, and none takes it from the user...
+        for _ in 0..2 {
+            let error = s.with_connection(|_| Ok(())).unwrap_err();
+            assert!(error.to_string().contains("TransactionLost"), "{error}");
+        }
+        assert!(s.has_lost_transaction());
+        // ...whose own Rollback delivers it; the next use reconnects.
+        let error = s.rollback().unwrap_err();
         assert!(error.to_string().contains("TransactionLost"), "{error}");
         s.with_connection(|_| Ok(()))
             .expect("reopened after the report");

@@ -632,3 +632,34 @@ fn mysql_double_dash_needs_a_blank_to_start_a_comment() {
         ]
     );
 }
+
+#[test]
+fn a_variable_named_like_a_column_stays_a_column_where_mysql_reads_one() {
+    let src = "CREATE PROCEDURE p(IN qty INT)
+BEGIN
+  UPDATE stock SET qty = qty, note = 'x' WHERE qty > 0;
+  INSERT INTO stock (qty) VALUES (qty);
+  SELECT qty + 1 AS qty FROM dual;
+  INSERT INTO t2 (a) VALUES (1) ON DUPLICATE KEY UPDATE qty = qty;
+END";
+    let program = compile(src, Flavor::MySql).unwrap();
+    let sqls: Vec<&str> = program
+        .ops
+        .iter()
+        .filter_map(|o| match o {
+            Op::Exec { sql, .. } => Some(sql.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sqls[0],
+        "UPDATE stock SET qty = @ggs_1_qty, note = 'x' WHERE @ggs_1_qty > 0"
+    );
+    assert_eq!(sqls[1], "INSERT INTO stock (qty) VALUES (@ggs_1_qty)");
+    assert_eq!(sqls[2], "SELECT @ggs_1_qty + 1 AS qty FROM dual");
+    assert!(
+        sqls[3].ends_with("ON DUPLICATE KEY UPDATE qty = @ggs_1_qty"),
+        "{}",
+        sqls[3]
+    );
+}

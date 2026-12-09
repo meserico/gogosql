@@ -552,7 +552,7 @@ impl JobFlavour {
     pub fn list_query(self) -> &'static str {
         match self {
             Self::SqlServerAgent => {
-                "SELECT j.name, j.enabled, ISNULL((SELECT TOP (1) CASE s.freq_subday_type WHEN 4 THEN CONCAT('every ', s.freq_subday_interval, ' minutes') WHEN 8 THEN CONCAT('every ', s.freq_subday_interval, ' hours') ELSE CONCAT('every ', s.freq_interval, ' days') END FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id WHERE js.job_id = j.job_id ORDER BY js.schedule_id), '') AS schedule, ISNULL(j.description, '') AS description, ISNULL((SELECT TOP (1) st.command FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS body, ISNULL((SELECT TOP (1) st.database_name FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS step_database FROM msdb.dbo.sysjobs j ORDER BY j.name"
+                "SELECT j.name, j.enabled, ISNULL((SELECT TOP (1) CASE WHEN s.freq_type = 4 AND s.freq_subday_type = 4 THEN CONCAT('every ', s.freq_subday_interval, ' minutes') WHEN s.freq_type = 4 AND s.freq_subday_type = 8 THEN CONCAT('every ', s.freq_subday_interval, ' hours') WHEN s.freq_type = 4 AND s.freq_subday_type = 1 THEN CONCAT('every ', s.freq_interval, ' days') WHEN s.freq_type = 1 THEN 'once' WHEN s.freq_type = 64 THEN 'when the Agent starts' WHEN s.freq_type = 128 THEN 'when the computer is idle' ELSE 'custom' END FROM msdb.dbo.sysjobschedules js JOIN msdb.dbo.sysschedules s ON s.schedule_id = js.schedule_id WHERE js.job_id = j.job_id ORDER BY js.schedule_id), '') AS schedule, ISNULL(j.description, '') AS description, ISNULL((SELECT TOP (1) st.command FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS body, ISNULL((SELECT TOP (1) st.database_name FROM msdb.dbo.sysjobsteps st WHERE st.job_id = j.job_id ORDER BY st.step_id), '') AS step_database FROM msdb.dbo.sysjobs j ORDER BY j.name"
             }
             Self::PgAgent => {
                 "SELECT j.jobname AS name, j.jobenabled AS enabled, COALESCE((SELECT string_agg(s.jscname, ', ') FROM pgagent.pga_schedule s WHERE s.jscjobid = j.jobid), '') AS schedule, COALESCE(j.jobdesc, '') AS description, COALESCE((SELECT st.jstcode FROM pgagent.pga_jobstep st WHERE st.jstjobid = j.jobid ORDER BY st.jstid LIMIT 1), '') AS body, '' AS step_database, j.jobid::text AS job_id FROM pgagent.pga_job j ORDER BY j.jobname, j.jobid"
@@ -1310,5 +1310,12 @@ mod tests {
             .map(|s| Some(s.to_string()))
             .collect();
         assert_eq!(Job::from_row(&row).id, "7");
+    }
+
+    #[test]
+    fn agent_schedules_are_described_by_their_frequency_type() {
+        let q = JobFlavour::SqlServerAgent.list_query();
+        assert!(q.contains("WHEN s.freq_type = 4 AND s.freq_subday_type = 1 THEN CONCAT('every ', s.freq_interval, ' days')"));
+        assert!(q.contains("ELSE 'custom' END"));
     }
 }

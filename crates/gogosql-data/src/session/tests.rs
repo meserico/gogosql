@@ -1680,3 +1680,91 @@ fn a_reopen_under_a_closed_lifetime_keeps_the_session_closed() {
     assert_eq!(s.state(), SessionState::Disconnected);
     assert_eq!(provider.server.connects.load(Ordering::SeqCst), connects);
 }
+
+/// Audit cycle 33: a background read that drops its error never takes the lost-transaction
+/// report from the user.
+#[test]
+fn a_background_read_never_swallows_a_lost_transaction() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    pending_update(&s);
+    provider.server.alive.store(false, Ordering::SeqCst);
+    let _ = run(
+        &s,
+        &request(vec![statement(0, "SELECT 1", StatementKind::Query)]),
+    );
+    provider.server.alive.store(true, Ordering::SeqCst);
+    // Completion, the explorer and monitors read the catalogue and ignore what fails.
+    for _ in 0..3 {
+        let _ = s.roots();
+        let _ = s.with_connection(|_| Ok(()));
+        let _ = s.job_flavours();
+    }
+    assert!(s.has_lost_transaction());
+    assert_eq!(s.state(), SessionState::Broken);
+    let (outcome, _) = run(
+        &s,
+        &request(vec![statement(0, "SELECT 2", StatementKind::Query)]),
+    );
+    let error = outcome.unwrap_err();
+    assert_eq!(error_code(&error).as_deref(), Some("GGS-TX-0002"));
+    assert!(!s.has_lost_transaction());
+    exec(
+        &s,
+        &request(vec![statement(0, "SELECT 3", StatementKind::Query)]),
+    );
+    assert_eq!(s.state(), SessionState::Open);
+}
+
+/// Audit cycle 33: a catalogue read, with or without a token, gives up on a busy connection
+/// instead of waiting for as long as a query runs.
+#[test]
+fn catalogue_reads_give_up_on_a_busy_connection() {
+    let provider = FakeProvider::new();
+    let s = Arc::new(open(&provider, false));
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = {
+        let s = s.clone();
+        thread::spawn(move || {
+            s.with_connection(|_| {
+                held_tx.send(()).unwrap();
+                let _ = release_rx.recv();
+                Ok(())
+            })
+        })
+    };
+    held_rx.recv().unwrap();
+    let started = Instant::now();
+    let error = s.roots().unwrap_err();
+    assert_eq!(error_code(&error).as_deref(), Some("GGS-SES-0001"));
+    assert!(started.elapsed() >= GATE_WAIT);
+    release_tx.send(()).unwrap();
+    holder.join().unwrap().unwrap();
+}
+
+/// Audit cycle 33: a cancelled object search stops its walk through the tree as well.
+#[test]
+fn a_cancelled_search_stops_the_walk() {
+    let provider = FakeProvider::new();
+    let s = open(&provider, false);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(
+        s.find_objects_cancellable("pets", 10, &cancel)
+            .unwrap_err()
+            .is_cancelled()
+    );
+    assert!(
+        s.locate(
+            &crate::provider::FoundObject {
+                schema: Some("main".into()),
+                name: "pets".into(),
+                kind: gogosql_abstractions::MetadataNodeKind::Table,
+            },
+            &cancel,
+        )
+        .unwrap_err()
+        .is_cancelled()
+    );
+}
