@@ -52,6 +52,12 @@ The connections and their objects can be arranged in six ways; switching keeps e
 read or opened.
 
 - **Where:** View > Explorer layout; also in Preferences.
+- **Welcome:** a "Welcome to GoGoSql" dialog lists the six layouts, each with a drawn miniature
+  of the window and a one-line explanation; "Use this layout" (or Enter, or a double click)
+  applies the chosen one, "Not now" or Escape keeps the current one, which is preselected. Arrow
+  keys, Home and End move the choice. It opens by itself once per profile, after the first work
+  session is loaded (profiles from before it existed see it once too; the `welcomeShown` setting
+  records it), and again from Help > Welcome… or View > Explorer layout > Choose with preview….
 - **How:**
 
 | Layout | What you see |

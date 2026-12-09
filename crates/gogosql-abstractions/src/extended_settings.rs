@@ -229,6 +229,9 @@ pub struct ExtendedSettings {
     pub editor_font_file: String,
     /// How the explorer panel arranges connections and objects.
     pub explorer_layout: ExplorerLayout,
+    /// The Welcome dialog (choosing the explorer layout) was shown once. Absent from settings
+    /// saved before it existed, so existing profiles see it once too.
+    pub welcome_shown: bool,
     // ---- editor
     pub tab_width: usize,
     pub insert_spaces: bool,
@@ -285,6 +288,7 @@ impl Default for ExtendedSettings {
             ui_scale: 1.0,
             editor_font_file: String::new(),
             explorer_layout: ExplorerLayout::Default,
+            welcome_shown: false,
             tab_width: 4,
             insert_spaces: true,
             word_wrap: false,

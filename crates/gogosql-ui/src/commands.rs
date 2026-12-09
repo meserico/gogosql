@@ -204,6 +204,8 @@ pub enum AppCommand {
     ResetLayout,
     ShowPreferences,
     ShowAbout,
+    /// The Welcome dialog: choose the explorer layout with a drawn preview of each.
+    ShowWelcome,
     OpenLogFolder,
     SetCulture(String),
     ShowConfirmation(Box<crate::overlays::confirmation::Confirmation>),
@@ -330,6 +332,7 @@ impl AppCommand {
             Self::ResetLayout => "ResetLayout",
             Self::ShowPreferences => "ShowPreferences",
             Self::ShowAbout => "ShowAbout",
+            Self::ShowWelcome => "ShowWelcome",
             Self::OpenLogFolder => "OpenLogFolder",
             Self::SetCulture(_) => "SetCulture",
             Self::ShowConfirmation(_) => "ShowConfirmation",

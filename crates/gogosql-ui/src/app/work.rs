@@ -211,6 +211,22 @@ pub fn startup(app: &mut GoGoSqlApp) {
 }
 
 /// Scripted screenshots of anything but the sessions page start inside the last session.
+/// Opens the Welcome dialog once per profile, as soon as a work session is loaded and no other
+/// dialog is up (so it never covers the start page). The flag is saved at once: closing the
+/// dialog any way, or quitting, does not bring it back. Demo runs (screenshots) never show it.
+pub fn first_run_welcome(app: &mut GoGoSqlApp) {
+    if app.state.settings.ext.welcome_shown || !app.work.loaded || app.overlays.is_open() {
+        return;
+    }
+    #[cfg(feature = "demo")]
+    if app.demo.is_some() {
+        return;
+    }
+    app.state.settings.ext.welcome_shown = true;
+    app.state.save_settings();
+    app.state.send(AppCommand::ShowWelcome);
+}
+
 fn demo_skips_page(app: &GoGoSqlApp) -> bool {
     #[cfg(feature = "demo")]
     {

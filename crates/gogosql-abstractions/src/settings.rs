@@ -191,6 +191,7 @@ mod tests {
         "ext.uiScale",
         "ext.editorFontFile",
         "ext.explorerLayout",
+        "ext.welcomeShown",
         "ext.tabWidth",
         "ext.insertSpaces",
         "ext.wordWrap",

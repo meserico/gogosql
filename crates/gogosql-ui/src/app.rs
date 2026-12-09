@@ -902,6 +902,11 @@ impl GoGoSqlApp {
                 self.overlays
                     .push(Box::new(crate::overlays::about::About), now);
             }
+            AppCommand::ShowWelcome => {
+                let welcome =
+                    crate::overlays::welcome::Welcome::new(self.state.settings.ext.explorer_layout);
+                self.overlays.push(Box::new(welcome), now);
+            }
             AppCommand::OpenLogFolder => open_folder(self.state.paths.log_dir()),
             AppCommand::SetCulture(code) => {
                 gogosql_localization::set_culture(&code);
@@ -1216,6 +1221,7 @@ impl eframe::App for GoGoSqlApp {
         crate::tools::cart::tick(&self.state);
         crate::admin::scheduler::tick(&mut self.state);
         work::frame(self, &ctx);
+        work::first_run_welcome(self);
         self.shortcuts(&ctx);
         self.track_active_document();
         self.sync_connections_panel();

@@ -26,6 +26,7 @@ pub mod search;
 pub mod server_properties;
 pub mod sql_preview;
 pub mod transfer_history;
+pub mod welcome;
 pub mod wizard;
 pub mod work_sessions;
 

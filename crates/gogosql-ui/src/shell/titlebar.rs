@@ -318,6 +318,10 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                         ui.close();
                     }
                 }
+                ui.separator();
+                if item(ui, t("Menu_View_ExplorerLayout_Choose"), None, true) {
+                    state.send(AppCommand::ShowWelcome);
+                }
             });
             ui.separator();
             if item(
@@ -545,6 +549,9 @@ fn menus(ui: &mut Ui, state: &mut AppState, ctx: &MenuContext) {
                 state.send(AppCommand::OpenLogFolder);
             }
             ui.separator();
+            if item(ui, t("Menu_Help_Welcome"), None, true) {
+                state.send(AppCommand::ShowWelcome);
+            }
             if item(ui, t("Menu_Help_About"), None, true) {
                 state.send(AppCommand::ShowAbout);
             }
