@@ -213,6 +213,9 @@ class DuckDb:
         ("v2.0.1", "windows-amd64"): "d51f23831423b82418ee1d5bae324484f9fbe4a2c2424fa5b6be3392453c62ce",
     }
 
+    # The library file the linker needs, whichever system the archive is for.
+    LIBRARY_FILES = ("libduckdb.so", "libduckdb.dylib", "duckdb.lib")
+
     def __init__(self, console):
         self.console = console
 
@@ -233,8 +236,12 @@ class DuckDb:
             self.console.fail(f"no checksum for libduckdb {version} ({platform_name}): add it to DuckDb.SHA256 "
                               "(the 'digest' of the asset on the DuckDB release page)")
         target = DUCKDB_CACHE / version / platform_name
-        if target.is_dir():
+        # A build cache may restore the folder without the library inside (it keeps only what
+        # cargo produced): the folder counts only when the library itself is there.
+        if any((target / name).is_file() for name in self.LIBRARY_FILES):
             return target
+        if target.exists():
+            shutil.rmtree(target)
         self.console.step(f"Downloading libduckdb {version} ({platform_name})")
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent) as temporary:

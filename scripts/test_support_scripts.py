@@ -63,3 +63,35 @@ class MetainfoReleases(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DuckDbCache(unittest.TestCase):
+    """A restored build cache can hold libduckdb's folder without the library in it."""
+
+    def fetch(self, cache, files):
+        folder = cache / "v9.9.9" / "linux-amd64"
+        folder.mkdir(parents=True)
+        for name in files:
+            (folder / name).write_text("")
+        duck = cmd.DuckDb(console=mock.Mock())
+        with (
+            mock.patch.object(cmd, "DUCKDB_CACHE", cache),
+            mock.patch.object(cmd.DuckDb, "version", lambda self: "v9.9.9"),
+            mock.patch.dict(cmd.DuckDb.SHA256, {("v9.9.9", "linux-amd64"): "0" * 64}),
+            mock.patch.object(cmd, "download", side_effect=RuntimeError("downloading")),
+        ):
+            return duck.fetch("linux-amd64")
+
+    def test_a_folder_with_the_library_is_used(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            got = self.fetch(Path(tmp), ["libduckdb.so"])
+            self.assertEqual(got, Path(tmp) / "v9.9.9" / "linux-amd64")
+
+    def test_a_folder_without_the_library_is_downloaded_again(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "downloading"):
+                self.fetch(Path(tmp), ["duckdb.h"])
