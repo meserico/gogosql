@@ -153,7 +153,9 @@ confirm; transfers and comparisons run in the background with a live log.
   - Numbers are kept exact: a JSON number of any length (up to 1000 digits on each side of the
     point) is read as a decimal, never rounded through a double; a JSON escape that is a lone
     surrogate stops the read with `GGS-TRF-0031`.
-  - If a row is rejected: stop at the first failing row, or skip failing rows and report them,
+  - If a row is rejected: stop at the first failing row, or skip failing rows and report them
+    (a row's own error is told from one that ends the session by the engine's rule: on MySQL
+    and MariaDB by the error number as well, on ODBC every general `HY000` error is a row's),
     optionally writing them with the reason to a rejected rows CSV (row number, reason, then the
     mapped file columns, in mapping order). Choosing to skip proposes a name next to the source
     that no file holds yet (`orders_rejected.csv`, then `orders_rejected_2.csv`…), and the Summary
@@ -212,7 +214,10 @@ Copies tables from one connection to another, of the same engine or a different 
   - Choose the target connection and schema. Leaving the schema box reads the mapping again
     only when the schema really changed, so edits to names and types are kept.
   - Mapping of tables and columns, with names and types translated for the target engine (all
-    editable); the DDL to run on the target is shown.
+    editable); the DDL to run on the target is shown. Types are recognised by whole words of
+    their name (an `interval` or a `point` is not taken for a number; an unknown type becomes
+    text), and a time of day keeps its microseconds on MySQL (`TIME(6)`). Rows go in several to
+    an INSERT, or one per INSERT on engines that refuse a list of rows (Oracle, ODBC).
   - Target table: Create, Append, Empty first, or Drop and create (which also works when the
     table is not there yet, on every engine: through ODBC the table is looked for first).
   - Source filter (WHERE), Commit every N rows, Disable foreign-key checks while loading, and

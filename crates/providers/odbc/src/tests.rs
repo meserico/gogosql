@@ -847,3 +847,21 @@ fn expression_and_filtered_indexes_are_kept() {
     );
     assert!(by("ix_plain").read_only_reason.is_none());
 }
+
+#[test]
+fn hy000_ends_only_its_statement_and_values_go_one_row_at_a_time() {
+    use gogosql_sql::{Dialect, ErrorScope};
+    let d = OdbcDialect::instance();
+    let general = GgsError::Database {
+        message: "no such table: t".into(),
+        sql_state: Some("HY000".into()),
+        engine_code: None,
+        position: None,
+    };
+    assert_eq!(d.error_scope(&general), ErrorScope::Statement);
+    assert_eq!(
+        d.error_scope(&GgsError::connection_lost("gone")),
+        ErrorScope::Session
+    );
+    assert!(!d.multi_row_values());
+}

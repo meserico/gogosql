@@ -156,6 +156,11 @@ impl OracleDialect {
 }
 
 impl Dialect for OracleDialect {
+    /// Oracle before 23ai refuses a VALUES list of several rows (ORA-00933).
+    fn multi_row_values(&self) -> bool {
+        false
+    }
+
     /// Quoted names are exact, unquoted ones folded to upper case.
     fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
         gogosql_sql::identifiers::IdentifierRules::FOLD_UPPER

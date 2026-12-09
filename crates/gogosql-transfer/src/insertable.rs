@@ -14,6 +14,7 @@ use gogosql_abstractions::{
 use gogosql_data::DriverConnection;
 use gogosql_data::admin::Engine;
 use gogosql_sql::Dialect;
+use gogosql_sql::identifiers::IdentifierRules;
 
 /// Whether the engine computes the column's value itself, so that no script on that engine may
 /// write it.
@@ -155,10 +156,23 @@ fn derived_columns_probe(engine: Engine, d: &dyn Dialect, target: &TargetTable) 
 /// engine computes itself and the identities it always generates. The one rule an import and a
 /// database copy follow for a table that is already there (scripts use [`insertable_columns`] on
 /// a definition instead).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetColumns {
     derived: Vec<String>,
     always: Vec<String>,
+    /// How the target engine compares names: the one rule every match against the catalogue's
+    /// names goes through ([`Self::same_name`]).
+    rules: IdentifierRules,
+}
+
+impl Default for TargetColumns {
+    fn default() -> Self {
+        Self {
+            derived: Vec::new(),
+            always: Vec::new(),
+            rules: IdentifierRules::EXACT,
+        }
+    }
 }
 
 impl TargetColumns {
@@ -186,7 +200,14 @@ impl TargetColumns {
         Ok(Self {
             derived: read(derived_columns_probe(engine, d, target))?,
             always: read(always_identity_probe(engine, d, target))?,
+            rules: d.column_rules(),
         })
+    }
+
+    /// Whether a name the catalogue answered and a name an INSERT writes are the same column,
+    /// under the target engine's column-name rules ([`Dialect::column_rules`]).
+    pub fn same_name(&self, catalogue: &str, written: &str) -> bool {
+        self.rules.same(catalogue, written)
     }
 
     /// Which of the columns an INSERT names (by their target names) it may write, and the clause
@@ -202,10 +223,10 @@ impl TargetColumns {
         let keep = names
             .into_iter()
             .map(|n| {
-                if self.derived.iter().any(|d| d == n) {
+                if self.derived.iter().any(|d| self.same_name(d, n)) {
                     return false;
                 }
-                let is_always = self.always.iter().any(|a| a == n);
+                let is_always = self.always.iter().any(|a| self.same_name(a, n));
                 any |= is_always;
                 !is_always || clause.is_some()
             })
@@ -307,6 +328,7 @@ mod tests {
         let target = TargetColumns {
             derived: vec!["TOTAL".into()],
             always: vec!["ID".into()],
+            rules: IdentifierRules::CASE_INSENSITIVE,
         };
         let (keep, clause) = target.split(Engine::Oracle, ["ID", "NAME", "TOTAL"]);
         assert_eq!(keep, [false, true, false]);
@@ -314,6 +336,14 @@ mod tests {
         let (keep, clause) = target.split(Engine::PostgreSql, ["ID", "NAME", "TOTAL"]);
         assert_eq!(keep, [true, true, false]);
         assert_eq!(clause, Some("OVERRIDING SYSTEM VALUE"));
+        // Matched under the engine's rules: a case-insensitive engine finds `total`.
+        let (keep, _) = target.split(Engine::SqlServer, ["total", "name"]);
+        assert_eq!(keep, [false, true]);
+        let exact = TargetColumns {
+            rules: IdentifierRules::EXACT,
+            ..target.clone()
+        };
+        assert_eq!(exact.split(Engine::MySql, ["total"]).0, [true]);
         let (_, clause) = target.split(Engine::PostgreSql, ["NAME"]);
         assert_eq!(clause, None);
         // An upsert keyed on a column left out is refused with its own reason.

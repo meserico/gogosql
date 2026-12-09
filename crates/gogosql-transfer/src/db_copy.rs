@@ -153,7 +153,12 @@ pub fn family_of_engine(type_name: &str, source: Engine) -> TypeFamily {
     let lower = type_name.trim().to_ascii_lowercase();
     let base = lower.split('(').next().unwrap_or("").trim().to_string();
     let args = args_of(&lower);
-    let has = |w: &str| base.contains(w);
+    // The words of the name: a type is told by whole words, never by a piece of one
+    // (`interval` and `point` hold "int" without being numbers).
+    let has = |w: &str| {
+        base.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|token| token == w)
+    };
     match (source, base.as_str()) {
         (Engine::Oracle, "date") => return TypeFamily::Timestamp,
         // A MySQL `BIT(n)` wider than one bit is a bit field its driver reads as an unsigned
@@ -234,13 +239,53 @@ pub fn family_of_engine(type_name: &str, source: Engine) -> TypeFamily {
         "json" | "jsonb" => TypeFamily::Json,
         "bytea" | "blob" | "longblob" | "mediumblob" | "tinyblob" | "varbinary" | "binary"
         | "image" | "raw" | "long raw" | "rowversion" => TypeFamily::Binary,
-        _ if has("char") || has("text") || has("string") || has("clob") || has("varchar") => {
+        _ if TEXT_WORDS.iter().any(|w| has(w)) => {
             TypeFamily::Text(args.first().copied().filter(|n| *n > 0))
         }
-        _ if has("int") => TypeFamily::BigInt,
+        _ if WHOLE_NUMBER_WORDS.iter().any(|w| has(w)) => TypeFamily::BigInt,
         _ => TypeFamily::Text(None),
     }
 }
+
+/// The words naming a character type, across the engines.
+const TEXT_WORDS: &[&str] = &[
+    "char",
+    "nchar",
+    "character",
+    "varchar",
+    "nvarchar",
+    "varchar2",
+    "nvarchar2",
+    "bpchar",
+    "text",
+    "ntext",
+    "tinytext",
+    "mediumtext",
+    "longtext",
+    "citext",
+    "string",
+    "clob",
+    "nclob",
+];
+
+/// The words naming a whole-number type not matched by name above (unsigned and engine-specific
+/// spellings), all held by a BIGINT.
+const WHOLE_NUMBER_WORDS: &[&str] = &[
+    "int1",
+    "int3",
+    "int16",
+    "int32",
+    "int64",
+    "utinyint",
+    "usmallint",
+    "uinteger",
+    "byteint",
+    "integer",
+    "int",
+    "tinyint",
+    "smallint",
+    "mediumint",
+];
 
 /// How a family is written on an engine.
 pub fn render_family(family: TypeFamily, engine: Engine) -> String {
@@ -303,6 +348,8 @@ pub fn render_family(family: TypeFamily, engine: Engine) -> String {
         (F::Date, _) => "DATE".into(),
         (F::Time, E::Oracle) => "VARCHAR2(20)".into(),
         (F::Time, E::Sqlite) => "TEXT".into(),
+        // MySQL keeps no fraction of a second unless asked for one.
+        (F::Time, E::MySql) => "TIME(6)".into(),
         (F::Time, _) => "TIME".into(),
         (F::Timestamp, E::MySql) => "DATETIME(6)".into(),
         (F::Timestamp, E::SqlServer) => "DATETIME2".into(),
@@ -496,7 +543,8 @@ pub fn run_prepare_statements(
         let probe = target.run(cancel, |c| {
             c.execute(&format!("SELECT * FROM {name} WHERE 1 = 0"), &[])
         });
-        if crate::service::table_probe(probe)?.is_none() && !statements.is_empty() {
+        if crate::service::table_probe(dialect.as_ref(), probe)?.is_none() && !statements.is_empty()
+        {
             statements.remove(0);
         }
     }
@@ -872,7 +920,7 @@ fn copy_rows(
     // The upsert names the columns written, without those left out above, keyed by the
     // target's primary key.
     let upsert_columns: Vec<String> = columns.iter().map(|c| c.target.clone()).collect();
-    let multi_row = !matches!(target_engine, Engine::Oracle) && !options.upsert;
+    let multi_row = td.multi_row_values() && !options.upsert;
     let chunk = if target_engine == Engine::SqlServer {
         900
     } else {
@@ -954,7 +1002,7 @@ fn copy_rows(
                 .any(|c| {
                     identity_columns
                         .iter()
-                        .any(|i| i.eq_ignore_ascii_case(&c.target))
+                        .any(|i| target_columns.same_name(i, &c.target))
                 })
                 .then_some(identity)
         }
@@ -1306,7 +1354,7 @@ mod tests {
         );
         assert_eq!(
             map_type("time with time zone", Engine::PostgreSql, Engine::MySql),
-            "TIME"
+            "TIME(6)"
         );
         assert_eq!(
             map_type("bit(8)", Engine::MySql, Engine::PostgreSql),
@@ -1347,6 +1395,19 @@ mod tests {
         assert_eq!(
             render_family(TypeFamily::Text(Some(255)), Engine::MySql),
             "VARCHAR(255)"
+        );
+        // Whole words only: these hold "int" without being numbers.
+        for name in ["interval", "point", "int4range", "interval day to second"] {
+            assert_eq!(family_of(name), TypeFamily::Text(None), "{name}");
+        }
+        assert_eq!(family_of("uinteger"), TypeFamily::BigInt);
+        assert_eq!(
+            family_of("character varying(20)"),
+            TypeFamily::Text(Some(20))
+        );
+        assert_eq!(
+            map_type("time(6)", Engine::PostgreSql, Engine::MySql),
+            "TIME(6)"
         );
         assert_eq!(
             map_type("text", Engine::PostgreSql, Engine::PostgreSql),

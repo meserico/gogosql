@@ -10,7 +10,7 @@ use crate::identifiers::IdentifierRules;
 use crate::{routine_header, splitter, view_statement};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use gogosql_abstractions::{
-    InferredColumnType, Interval, ProviderId, RoutineArgument, RoutineDefinition,
+    GgsError, InferredColumnType, Interval, ProviderId, RoutineArgument, RoutineDefinition,
     RowLimitPlacement, SplitterOptions, StatementInfo, Value, format_float,
 };
 
@@ -44,8 +44,58 @@ pub enum StatementEnd<'a> {
 /// here so collaborators without the provider (the admin statements) tell the two apart.
 pub const MARIADB_FLAVOUR: &str = "mariadb";
 
+/// How far a failed statement reaches: the statement alone (a bad value, a constraint, a missing
+/// table), so later statements on the connection still run, or the whole session (a lost
+/// connection, an aborted transaction, a cancel), which no later statement survives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorScope {
+    Statement,
+    Session,
+}
+
+/// The standard reading of [`ErrorScope`] from the SQLSTATE: class 25 (invalid transaction
+/// state), 40 (rollback), 53 (resources), 57 (operator intervention), 58 (system error) and IM
+/// (driver manager) end the session, as do the timeouts HYT00/HYT01 and the unspecified HY000;
+/// a lost connection, a cancel or an I/O failure always do. Engines whose HY000 also carries
+/// ordinary statement errors override [`Dialect::error_scope`].
+pub fn standard_error_scope(error: &GgsError) -> ErrorScope {
+    if error.is_connection_lost() {
+        return ErrorScope::Session;
+    }
+    let statement = match error {
+        GgsError::Cancelled | GgsError::Io { .. } => false,
+        GgsError::Database {
+            sql_state: Some(state),
+            ..
+        } => {
+            let class = state.get(..2).unwrap_or("");
+            !matches!(class, "25" | "40" | "53" | "57" | "58" | "IM")
+                && !matches!(state.as_str(), "HYT00" | "HYT01" | "HY000")
+        }
+        GgsError::Database { .. } | GgsError::Detailed(_) | GgsError::Other(_) => true,
+    };
+    if statement {
+        ErrorScope::Statement
+    } else {
+        ErrorScope::Session
+    }
+}
+
 pub trait Dialect: Send + Sync {
     // ---- identity and lexical rules (required) -------------------------------------------------
+
+    /// **Chain of Responsibility** (GoF) step for errors: whether a failure ends only its own
+    /// statement or the whole session ([`standard_error_scope`] unless the engine knows better).
+    /// The one rule for skipping a bad row and for reading a "does the table exist" probe.
+    fn error_scope(&self, error: &GgsError) -> ErrorScope {
+        standard_error_scope(error)
+    }
+
+    /// Whether one INSERT may carry several rows (`VALUES (..), (..)`). Oracle before 23ai
+    /// refuses it (ORA-00933), as do several ODBC back ends.
+    fn multi_row_values(&self) -> bool {
+        true
+    }
 
     /// The engine this dialect belongs to.
     fn provider_id(&self) -> ProviderId;
@@ -378,6 +428,12 @@ pub trait Dialect: Send + Sync {
 
     /// How the engine matches identifiers: the one rule for "is this the same name" that the
     /// rename checks and the editors following a renamed object share.
+    /// How column names compare: as every other identifier unless the engine says otherwise
+    /// (MySQL and MariaDB match column names regardless of case, whatever their table names do).
+    fn column_rules(&self) -> IdentifierRules {
+        self.identifier_rules()
+    }
+
     fn identifier_rules(&self) -> IdentifierRules {
         IdentifierRules::CASE_INSENSITIVE
     }
@@ -661,6 +717,25 @@ mod tests {
     use super::*;
     use crate::test_support::TestDialect;
     use chrono::{FixedOffset, TimeZone};
+
+    #[test]
+    fn the_standard_scope_keeps_hy000_and_lost_connections_fatal() {
+        let db = |state: &str| GgsError::Database {
+            message: "x".into(),
+            sql_state: Some(state.into()),
+            engine_code: None,
+            position: None,
+        };
+        assert_eq!(standard_error_scope(&db("23505")), ErrorScope::Statement);
+        assert_eq!(standard_error_scope(&db("42P01")), ErrorScope::Statement);
+        assert_eq!(standard_error_scope(&db("HY000")), ErrorScope::Session);
+        assert_eq!(standard_error_scope(&db("40001")), ErrorScope::Session);
+        assert_eq!(
+            standard_error_scope(&GgsError::Cancelled),
+            ErrorScope::Session
+        );
+        assert!(ansi().multi_row_values());
+    }
 
     fn ansi() -> TestDialect {
         TestDialect::ansi()

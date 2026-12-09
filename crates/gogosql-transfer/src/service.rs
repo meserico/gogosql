@@ -489,17 +489,20 @@ impl TransferService {
         // the catalogue views that would answer the same question differ per engine.
         // The target's own names, exactly: renaming one that only differs by case — "ID" next
         // to "id" on PostgreSQL — made the import write to a column that does not exist.
-        let Some((columns, _)) = table_probe(query(
-            conn.as_mut(),
-            &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
-            0,
-            cancel,
-        ))?
+        let dialect = endpoint.dialect();
+        let Some((columns, _)) = table_probe(
+            dialect.as_ref(),
+            query(
+                conn.as_mut(),
+                &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
+                0,
+                cancel,
+            ),
+        )?
         else {
             return Ok(None);
         };
         // Columns no import may write are not offered as targets.
-        let dialect = endpoint.dialect();
         let engine = gogosql_data::admin::Engine::of(&dialect.provider_id());
         let target = target_columns(
             conn.as_mut(),
@@ -665,8 +668,8 @@ impl TransferService {
                 request.overwrite_rejected_rows_file,
             )?;
         }
-        let created =
-            request.create_target_if_missing && !target_exists(conn.as_mut(), target, cancel)?;
+        let created = request.create_target_if_missing
+            && !target_exists(conn.as_mut(), dialect.as_ref(), target, cancel)?;
         if created {
             let columns = if request.target_columns.is_empty() {
                 let (columns, sample) = infer_columns(request, &schema, source.as_mut(), cancel)?;
@@ -765,7 +768,11 @@ impl TransferService {
                         // fails outright.
                         // Only errors about the row itself are skipped; a lost connection or an
                         // aborted transaction fails the import.
-                        Err(e) if skip_rows && is_row_error(&e) => {
+                        Err(e)
+                            if skip_rows
+                                && dialect.error_scope(&e)
+                                    == gogosql_sql::ErrorScope::Statement =>
+                        {
                             if skip_with_savepoints {
                                 conn.rollback_to_savepoint(ROW_SAVEPOINT)?;
                                 conn.release_savepoint(ROW_SAVEPOINT)?;
@@ -1588,15 +1595,19 @@ fn resolve_mappings(request: &ImportRequest, schema: &DataSchema) -> Vec<ColumnM
 /// Asks the engine whether a table exists, the portable way.
 fn target_exists(
     conn: &mut dyn DriverConnection,
+    dialect: &dyn Dialect,
     qualified_name: &str,
     cancel: &CancellationToken,
 ) -> GgsResult<bool> {
-    Ok(table_probe(execute(
-        conn,
-        &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
-        &[],
-        cancel,
-    ))?
+    Ok(table_probe(
+        dialect,
+        execute(
+            conn,
+            &format!("SELECT * FROM {qualified_name} WHERE 1 = 0"),
+            &[],
+            cancel,
+        ),
+    )?
     .is_some())
 }
 
@@ -1604,34 +1615,12 @@ fn target_exists(
 /// the statement's target means the table is not there (`None`), an ordinary answer the import
 /// uses to decide whether to create it; a cancel or a lost connection is a failure, never a
 /// missing table, so the import does not propose creating a table that exists.
-pub(crate) fn table_probe<T>(result: GgsResult<T>) -> GgsResult<Option<T>> {
+/// Whether the failure ends only its statement is the engine's rule ([`Dialect::error_scope`]).
+pub(crate) fn table_probe<T>(dialect: &dyn Dialect, result: GgsResult<T>) -> GgsResult<Option<T>> {
     match result {
         Ok(v) => Ok(Some(v)),
-        Err(e) if !is_row_error(&e) => Err(e),
+        Err(e) if dialect.error_scope(&e) == gogosql_sql::ErrorScope::Session => Err(e),
         Err(_) => Ok(None),
-    }
-}
-
-/// Whether an error is about one statement's data or target (a bad value, a constraint, a missing
-/// table) rather than the connection or the transaction, which no later statement survives.
-fn is_row_error(error: &GgsError) -> bool {
-    if error.is_connection_lost() {
-        return false;
-    }
-    match error {
-        GgsError::Cancelled | GgsError::Io { .. } => false,
-        GgsError::Database {
-            sql_state: Some(state),
-            ..
-        } => {
-            let class = state.get(..2).unwrap_or("");
-            // 25 invalid transaction state, 40 rollback, 53 resources, 57 operator intervention
-            // (shutdown), 58 system error, HY/IM driver-manager failures. Class 08 (connection)
-            // is the providers' structured connection-lost kind, handled above.
-            !matches!(class, "25" | "40" | "53" | "57" | "58" | "IM")
-                && !matches!(state.as_str(), "HYT00" | "HYT01" | "HY000")
-        }
-        GgsError::Database { .. } | GgsError::Detailed(_) | GgsError::Other(_) => true,
     }
 }
 
@@ -2479,7 +2468,7 @@ impl TableData {
                         let identities = identity_columns(conn, &identity.probe, cancel)?;
                         columns
                             .iter()
-                            .any(|c| identities.iter().any(|i| i.eq_ignore_ascii_case(c)))
+                            .any(|c| identities.iter().any(|i| target_columns.same_name(i, c)))
                     }
                     None => false,
                 };

@@ -859,3 +859,43 @@ fn mariadb_flavour_survives_a_session_zone() {
     assert!(!is_mariadb_dialect(mysql.as_ref()));
     assert!(!is_mariadb_dialect(MySqlDialect::instance().as_ref()));
 }
+
+#[test]
+fn row_errors_under_hy000_end_only_their_statement() {
+    use gogosql_sql::{Dialect, ErrorScope};
+    let error = |state: &str, code: &str| GgsError::Database {
+        message: "x".into(),
+        sql_state: Some(state.into()),
+        engine_code: Some(code.into()),
+        position: None,
+    };
+    let d = MySqlDialect::instance();
+    // 1366: a value the column refuses; 1364: no default.
+    assert_eq!(
+        d.error_scope(&error("HY000", "1366")),
+        ErrorScope::Statement
+    );
+    assert_eq!(
+        d.error_scope(&error("HY000", "1364")),
+        ErrorScope::Statement
+    );
+    // Any other HY000 still ends the session, and so does a lost connection.
+    assert_eq!(d.error_scope(&error("HY000", "1205")), ErrorScope::Session);
+    assert_eq!(
+        d.error_scope(&GgsError::connection_lost("gone")),
+        ErrorScope::Session
+    );
+    // A missing table (42S02) is the statement's own.
+    assert_eq!(
+        d.error_scope(&error("42S02", "1146")),
+        ErrorScope::Statement
+    );
+}
+
+#[test]
+fn column_names_match_in_any_case_while_table_names_stay_exact() {
+    use gogosql_sql::Dialect;
+    let d = MySqlDialect::instance();
+    assert!(d.column_rules().same("Total", "TOTAL"));
+    assert!(!d.identifier_rules().same("Orders", "orders"));
+}

@@ -283,3 +283,9 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Data: administration, debugger, jobs, plans (cycle 33)](2026-12-09-c33-data-admin-debugger.md) | 0 | 3 | 2 | Fixed |
 | [Data: sessions, drivers, catalogue and MCP execution (cycle 33)](2026-12-09-c33-data-session.md) | 0 | 1 | 2 | Fixed |
+
+## Cycle 34 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Transfer: service and database copy (cycle 34)](2026-12-09-c34-transfer-service-copy.md) | 0 | 3 | 2 | Fixed |

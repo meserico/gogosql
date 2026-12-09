@@ -158,13 +158,8 @@ impl SqlInsertSink {
             .ok()
             .filter(|n| *n > 0)
             .unwrap_or(100) as usize;
-        // Oracle before 23ai refuses a VALUES list of several rows (ORA-00933), so each row gets
-        // a statement of its own there.
-        if dialect
-            .provider_id()
-            .as_str()
-            .eq_ignore_ascii_case("oracle")
-        {
+        // An engine that refuses a VALUES list of several rows gets a statement per row.
+        if !dialect.multi_row_values() {
             rows_per_statement = 1;
         }
         // The script runs statement by statement; an engine whose plain queries reject a

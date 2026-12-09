@@ -108,6 +108,26 @@ pub fn row_limit_for(dbms_name: &str, dbms_version: &str) -> Option<RowLimitPlac
 }
 
 impl Dialect for OdbcDialect {
+    /// Not every ODBC back end accepts a VALUES list of several rows: one row per INSERT works on all.
+    fn multi_row_values(&self) -> bool {
+        false
+    }
+
+    /// Many ODBC drivers report every server error, a missing table or a refused value alike,
+    /// as `HY000`; a lost connection is reported apart (class 08), so here `HY000` ends only
+    /// its statement.
+    fn error_scope(&self, error: &gogosql_abstractions::GgsError) -> gogosql_sql::ErrorScope {
+        match error {
+            gogosql_abstractions::GgsError::Database {
+                sql_state: Some(state),
+                ..
+            } if state == "HY000" && !error.is_connection_lost() => {
+                gogosql_sql::ErrorScope::Statement
+            }
+            _ => gogosql_sql::standard_error_scope(error),
+        }
+    }
+
     fn provider_id(&self) -> ProviderId {
         ProviderId::new(PROVIDER_KEY)
     }

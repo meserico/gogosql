@@ -304,11 +304,36 @@ pub const KEYWORDS: &[&str] = &[
     "WITH",
 ];
 
+/// Server errors about one row's values that the server reports under the unspecified SQLSTATE
+/// `HY000`: 1364 a column without a default left out, 1366 a value the column's type refuses,
+/// 1411 a value a function refuses, 3819 a CHECK constraint violated.
+const ROW_ERRNOS_UNDER_HY000: &[&str] = &["1364", "1366", "1411", "3819"];
+
 impl Dialect for MySqlDialect {
+    /// The server sends `HY000` with several ordinary row errors as well as with fatal ones: its
+    /// error number tells them apart.
+    fn error_scope(&self, error: &gogosql_abstractions::GgsError) -> gogosql_sql::ErrorScope {
+        match error {
+            gogosql_abstractions::GgsError::Database {
+                sql_state: Some(state),
+                engine_code: Some(code),
+                ..
+            } if state == "HY000" && ROW_ERRNOS_UNDER_HY000.contains(&code.as_str()) => {
+                gogosql_sql::ErrorScope::Statement
+            }
+            _ => gogosql_sql::standard_error_scope(error),
+        }
+    }
+
     /// View, table and trigger names are case-sensitive on the usual (Linux) server: matched
     /// exactly, so a case-only rename is written as one rather than lost.
     fn identifier_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
         gogosql_sql::identifiers::IdentifierRules::EXACT
+    }
+
+    /// Column names are case-insensitive on every server and file system.
+    fn column_rules(&self) -> gogosql_sql::identifiers::IdentifierRules {
+        gogosql_sql::identifiers::IdentifierRules::CASE_INSENSITIVE
     }
 
     fn provider_id(&self) -> ProviderId {
