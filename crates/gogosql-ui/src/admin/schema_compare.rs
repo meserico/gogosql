@@ -102,9 +102,16 @@ impl Row {
         }
     }
 
-    /// Whether the row may be part of the migration script.
+    /// Whether the row may be part of the migration script: it differs and has a statement to
+    /// run (a table whose columns differ only in order has none, see [`Row::order_only`]).
     pub fn syncable(&self) -> bool {
-        !matches!(self.status, Status::Identical | Status::Error)
+        !matches!(self.status, Status::Identical | Status::Error) && !self.order_only()
+    }
+
+    /// A row that differs only in the order of its columns: the target keeps its order, so
+    /// there is nothing to run.
+    pub fn order_only(&self) -> bool {
+        self.status == Status::Different && self.script.is_empty() && self.deferred.is_empty()
     }
 }
 
@@ -192,19 +199,43 @@ fn strip_collation(text: &str) -> String {
             .map_or(rest.len(), |i| blank + i);
         let word = &rest[blank..word_end];
         if word.eq_ignore_ascii_case("collate") {
-            // The keyword, the blanks after it and the collation's name go.
+            // The keyword, the blanks after it and the collation's name go; what follows the
+            // name (a comma, a parenthesis) stays.
             let after = &rest[word_end..];
             let name_start = after.len() - after.trim_start().len();
-            let name_end = after[name_start..]
-                .find(char::is_whitespace)
-                .map_or(after.len(), |i| name_start + i);
-            rest = &after[name_end..];
+            rest = &after[name_start + collation_name_len(&after[name_start..])..];
             continue;
         }
         out.push_str(&rest[..word_end]);
         rest = &rest[word_end..];
     }
     out
+}
+
+/// The length of the collation name `text` starts with: bare or quoted (`"C"`, `[x]`, `` `y` ``)
+/// parts joined by dots (`pg_catalog."C"`); it ends where neither goes on.
+fn collation_name_len(text: &str) -> usize {
+    let mut end = 0;
+    loop {
+        let rest = &text[end..];
+        let close = match rest.chars().next() {
+            Some('"') => Some('"'),
+            Some('`') => Some('`'),
+            Some('[') => Some(']'),
+            _ => None,
+        };
+        let part = match close {
+            Some(c) => rest[1..].find(c).map_or(rest.len(), |i| i + 2),
+            None => rest
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+                .unwrap_or(rest.len()),
+        };
+        end += part;
+        if part == 0 || !text[end..].starts_with('.') {
+            return end;
+        }
+        end += 1;
+    }
 }
 
 /// Whether a statement grants, revokes or hands over ownership.
@@ -385,7 +416,10 @@ pub struct SchemaCompare {
 struct SelectedView {
     row: usize,
     engine: Engine,
-    lines: Vec<DiffLine>,
+    /// The aligned lines, worked out on a background task (an LCS over two long routine
+    /// bodies is too heavy for a frame) and kept while the row stays selected.
+    lines: Option<Arc<Vec<DiffLine>>>,
+    computing: Option<Pending<Arc<Vec<DiffLine>>>>,
     script: String,
 }
 
@@ -498,7 +532,7 @@ impl SchemaCompare {
                 Some(n) => definitions(
                     &target,
                     Side::Target,
-                    &collect_tables(&target, &n, cancel)?,
+                    &compared_tables(&target, &n, &options, cancel)?,
                     cancel,
                 )?,
                 None => Definitions::default(),
@@ -599,17 +633,10 @@ pub fn compare_live_with(
             Ok(())
         }
     };
-    let excluded = options.exclusions();
-    let kept = |nodes: Vec<MetadataNode>| -> Vec<MetadataNode> {
-        nodes
-            .into_iter()
-            .filter(|n| !excluded.excludes(&n.name))
-            .collect()
-    };
     let source_defs = definitions(
         source,
         Side::Source,
-        &kept(collect_tables(source, node, cancel)?),
+        &compared_tables(source, node, options, cancel)?,
         cancel,
     )?;
     check()?;
@@ -618,7 +645,7 @@ pub fn compare_live_with(
         Some(n) => definitions(
             target,
             Side::Target,
-            &kept(collect_tables(target, n, cancel)?),
+            &compared_tables(target, n, options, cancel)?,
             cancel,
         )?,
         None => Definitions::default(),
@@ -650,6 +677,20 @@ pub fn compare_live_with(
         rows.sort_by_key(|a| (a.kind, a.name.to_lowercase()));
     }
     Ok(rows)
+}
+
+/// The tables under `node` a comparison reads: those "Exclude" leaves out are never read, so
+/// they cannot show up as unreadable either. Every comparison (connection or file) goes here.
+fn compared_tables(
+    session: &Session,
+    node: &MetadataNode,
+    options: &CompareOptions,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<Vec<MetadataNode>> {
+    let excluded = options.exclusions();
+    let mut tables = collect_tables(session, node, cancel)?;
+    tables.retain(|n| !excluded.excludes(&n.name));
+    Ok(tables)
 }
 
 /// The kinds compared by script beside tables.
@@ -1934,10 +1975,13 @@ impl Overlay for SchemaCompare {
                         };
                         ui.horizontal(|ui| {
                             ui.set_min_height(row_height);
-                            let check = ui.add_enabled(
+                            let mut check = ui.add_enabled(
                                 r.syncable(),
                                 egui::Checkbox::without_text(&mut r.include),
                             );
+                            if r.order_only() {
+                                check = check.on_disabled_hover_text(t("Compare_OrderOnly"));
+                            }
                             crate::widgets::accessible_name(&check, || {
                                 tf("Compare_IncludeObject", &[&r.name])
                             });
@@ -1979,11 +2023,19 @@ impl Overlay for SchemaCompare {
                     .as_ref()
                     .is_none_or(|v| v.row != i || v.engine != engine)
                 {
-                    let schemas = [self.schemas[0].as_str(), self.schemas[1].as_str()];
+                    let (left, right) = (r.source_ddl.clone(), r.target_ddl.clone());
+                    let schemas = self.schemas.clone();
+                    let descriptor = BackgroundTaskDescriptor::new("Admin_CompareSchemas")
+                        .category(BackgroundTaskCategory::Metadata);
+                    let computing = state.spawn(descriptor, move |_, _| {
+                        let schemas = [schemas[0].as_str(), schemas[1].as_str()];
+                        Ok(Arc::new(line_diff(&left, &right, &schemas)))
+                    });
                     self.diff = Some(SelectedView {
                         row: i,
                         engine,
-                        lines: line_diff(&r.source_ddl, &r.target_ddl, &schemas),
+                        lines: None,
+                        computing: Some(computing),
                         script: render_script(
                             engine,
                             &r.script
@@ -1998,10 +2050,20 @@ impl Overlay for SchemaCompare {
                 if let Some(e) = &r.error {
                     ui.label(RichText::new(e).color(p.danger));
                 }
-                let script = self.diff.as_ref().map_or("", |v| v.script.as_str());
-                if let Some(v) = &self.diff {
-                    ddl_diff(ui, p, &v.lines);
+                if let Some(v) = &mut self.diff
+                    && let Some(done) = take_finished(&mut v.computing)
+                {
+                    v.lines = Some(done.unwrap_or_default());
                 }
+                match self.diff.as_ref().and_then(|v| v.lines.as_ref()) {
+                    Some(lines) => ddl_diff(ui, p, lines),
+                    None => {
+                        ui.spinner();
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+                let script = self.diff.as_ref().map_or("", |v| v.script.as_str());
                 ui.label(RichText::new(t("Compare_Script")).size(12.0).color(p.muted));
                 egui::ScrollArea::both()
                     .id_salt("compare_pane_script")
@@ -2023,6 +2085,11 @@ impl Overlay for SchemaCompare {
             && let Some(answer) = dialog.poll()
         {
             self.save_dialog = None;
+            // The target changed (or closed) while the dialog was open: nothing is written,
+            // and the reason is shown rather than the choice dropped in silence.
+            if answer.is_some() && target.is_none() {
+                self.error = Some(t("Compare_TargetChanged").to_string());
+            }
             if let Some(path) = answer
                 && let Some(target) = &target
             {
@@ -2701,6 +2768,34 @@ mod tests {
             "a varchar(10)\n  NOT NULL"
         );
         assert_eq!(strip_collation("x collate"), "x");
+    }
+
+    #[test]
+    fn collation_keeps_the_punctuation_after_its_name() {
+        assert_eq!(
+            strip_collation("(a text COLLATE \"C\", b int COLLATE pg_catalog.\"default\")"),
+            "(a text, b int)"
+        );
+        assert_eq!(strip_collation("x COLLATE [a,b];"), "x;");
+        assert_eq!(strip_collation("x collate utf8mb4_bin,y"), "x,y");
+        let o = CompareOptions {
+            ignore_collation: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            o.normalize("CREATE VIEW v AS SELECT (a COLLATE \"C\"), b FROM t", &[]),
+            o.normalize("create view v as select (a), b from t", &[])
+        );
+    }
+
+    #[test]
+    fn a_column_order_only_row_cannot_be_checked() {
+        let mut row = Row::unreadable(MetadataNodeKind::Table, "t".into(), String::new());
+        row.status = Status::Different;
+        row.error = None;
+        assert!(row.order_only() && !row.syncable());
+        row.script.push("ALTER TABLE t ADD c int".into());
+        assert!(!row.order_only() && row.syncable());
     }
 
     #[test]

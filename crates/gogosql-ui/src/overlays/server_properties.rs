@@ -341,6 +341,9 @@ pub struct ServerProperties {
     value: String,
     /// The General tab's rows, built once when the dialog opens.
     facts: Vec<(String, String)>,
+    /// The capability lines, each with whether the engine has it, written once when the dialog
+    /// opens rather than formatted every frame.
+    capabilities: Vec<(String, bool)>,
     /// Whether the engine can change a variable, asked once when the dialog opens.
     can_set: bool,
     /// The variable and value last checked, and whether the engine accepts them: checked again
@@ -354,6 +357,17 @@ impl ServerProperties {
     pub fn new(session: Arc<Session>) -> Self {
         Self {
             facts: facts(&session),
+            capabilities: {
+                let have = session.capabilities();
+                CAPABILITIES
+                    .iter()
+                    .map(|(flag, key)| {
+                        let on = have.contains(*flag);
+                        let glyph = if on { icons::CHECK } else { icons::CLOSE };
+                        (format!("{glyph}  {}", t(key)), on)
+                    })
+                    .collect()
+            },
             can_set: session.provider().admin().set_variable("x", "1").is_some(),
             checked: None,
             set_done: None,
@@ -594,22 +608,15 @@ impl Overlay for ServerProperties {
             });
             ui.add_space(10.0);
             ui.label(RichText::new(t("Server_Capabilities")).family(theme::semibold_family()));
-            let capabilities = self.session.capabilities();
             egui::Grid::new("server_capabilities")
                 .num_columns(2)
                 .spacing([18.0, 4.0])
                 .show(ui, |ui| {
-                    for (i, (flag, key)) in CAPABILITIES.iter().enumerate() {
-                        let on = capabilities.contains(*flag);
-                        let (glyph, color) = if on {
-                            (icons::CHECK, p.success)
-                        } else {
-                            (icons::CLOSE, p.muted)
-                        };
-                        ui.label(RichText::new(format!("{glyph}  {}", t(key))).color(if on {
+                    for (i, (text, on)) in self.capabilities.iter().enumerate() {
+                        ui.label(RichText::new(text).color(if *on {
                             p.foreground
                         } else {
-                            color
+                            p.muted
                         }));
                         if i % 2 == 1 {
                             ui.end_row();

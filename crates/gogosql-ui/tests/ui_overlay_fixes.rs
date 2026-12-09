@@ -268,3 +268,40 @@ fn a_revision_that_cannot_be_read_cannot_be_restored() {
     let copy = h.get_by_label(&copy_label);
     assert!(copy.accesskit_node().is_disabled());
 }
+
+/// The section entries of Preferences and the connection editor, and the environment segments,
+/// carry their names (and roles) for assistive technology.
+#[test]
+fn dialog_sidebars_and_environment_segments_are_named() {
+    use egui::accesskit::Role;
+    fn has(h: &Harness<'static, Screen>, label: &str, role: Role) -> bool {
+        h.query_all_by_label(label)
+            .any(|n| n.accesskit_node().role() == role)
+    }
+    let mut h = harness(
+        Box::new(|_| {}),
+        Box::new(|app| Box::new(gogosql_ui::overlays::preferences::Preferences::new(app))),
+    );
+    h.run_steps(3);
+    assert!(has(&h, t("Settings_General"), Role::Tab));
+    let mut h = harness(
+        Box::new(|_| {}),
+        Box::new(|app| {
+            Box::new(gogosql_ui::overlays::connection_editor::ConnectionEditor::new_connection(app))
+        }),
+    );
+    h.run_steps(3);
+    // The Safety tab holds the environment picker.
+    let safety = t(gogosql_ui::workspace::connection_form::Tab::Safety.title_key());
+    h.query_all_by_label(safety)
+        .find(|n| n.accesskit_node().role() == Role::Tab)
+        .expect("the Safety tab is named")
+        .click();
+    h.run_steps(3);
+    for env in gogosql_abstractions::ConnectionEnvironment::ALL {
+        assert!(
+            has(&h, t(env.key()), Role::RadioButton),
+            "{env:?} segment is named"
+        );
+    }
+}

@@ -13,7 +13,8 @@ use gogosql_abstractions::ConnectionDescriptor;
 /// "Reconnect the connections of this work session?" — all, a choice, or none.
 pub struct ReconnectPrompt {
     session_name: String,
-    connections: Vec<(ConnectionDescriptor, bool)>,
+    /// Each connection, whether it is chosen, and its name as shown (written once).
+    connections: Vec<(ConnectionDescriptor, bool, String)>,
     remember: bool,
 }
 
@@ -21,7 +22,13 @@ impl ReconnectPrompt {
     pub fn new(session_name: String, connections: Vec<ConnectionDescriptor>) -> Self {
         Self {
             session_name,
-            connections: connections.into_iter().map(|c| (c, true)).collect(),
+            connections: connections
+                .into_iter()
+                .map(|c| {
+                    let name = crate::workspace::connection_name(&c);
+                    (c, true, name)
+                })
+                .collect(),
             remember: false,
         }
     }
@@ -43,11 +50,10 @@ impl Overlay for ReconnectPrompt {
         ui.add_space(6.0);
         ui.label(tf("WorkSession_ReconnectMessage", &[&self.session_name]));
         ui.add_space(8.0);
-        for (descriptor, chosen) in &mut self.connections {
+        for (descriptor, chosen, name) in &mut self.connections {
             ui.horizontal(|ui| {
-                let name = crate::workspace::connection_name(descriptor);
-                widgets::name_checkbox(ui, chosen, &name);
-                ui.label(RichText::new(name).family(theme::semibold_family()));
+                widgets::name_checkbox(ui, chosen, name.as_str());
+                ui.label(RichText::new(name.as_str()).family(theme::semibold_family()));
                 widgets::soft_badge(
                     ui,
                     t(descriptor.environment.key()),
@@ -64,8 +70,8 @@ impl Overlay for ReconnectPrompt {
         let pick = |only_chosen: bool| -> Vec<ConnectionDescriptor> {
             connections
                 .iter()
-                .filter(|(_, c)| !only_chosen || *c)
-                .map(|(d, _)| d.clone())
+                .filter(|(_, c, _)| !only_chosen || *c)
+                .map(|(d, ..)| d.clone())
                 .collect()
         };
         let remember = self.remember;

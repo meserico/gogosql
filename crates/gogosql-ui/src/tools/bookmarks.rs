@@ -50,10 +50,13 @@ impl BookmarksTool {
                 .load()
                 .into_iter()
                 .filter(|b| filter.is_empty() || b.label.to_lowercase().contains(&filter))
-                .map(|b| Row {
-                    label: crate::workspace::private_text(state, &b.label),
-                    connection: crate::workspace::private_text(state, &b.connection_name),
-                    bookmark: b,
+                .map(|b| {
+                    let (label, connection) = crate::workspace::bookmark_names(state, &b);
+                    Row {
+                        label,
+                        connection,
+                        bookmark: b,
+                    }
                 })
                 .collect();
             self.view = Some(View {

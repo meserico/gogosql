@@ -277,19 +277,22 @@ impl Palette {
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, state: &AppState) {
         if let Some(rx) = &self.saved {
             match rx.try_recv() {
                 Ok(found) => {
                     self.saved = None;
                     self.stale = true;
-                    self.fixed
-                        .extend(found.bookmarks.into_iter().map(|b| Entry {
+                    self.fixed.extend(found.bookmarks.into_iter().map(|b| {
+                        // Masked in privacy mode, as the bookmarks panel shows them.
+                        let (text, detail) = crate::workspace::bookmark_names(state, &b);
+                        Entry {
                             icon: ph::BOOKMARK_SIMPLE,
-                            text: b.label.clone(),
-                            detail: b.connection_name.clone(),
+                            text,
+                            detail,
                             target: Target::Bookmark(b),
-                        }));
+                        }
+                    }));
                     self.fixed
                         .extend(found.saved_queries.into_iter().map(|(name, path)| Entry {
                             icon: ph::FLOPPY_DISK,
@@ -384,7 +387,7 @@ impl Overlay for Palette {
 
     fn ui(&mut self, ui: &mut Ui, state: &mut AppState) -> OverlayResult {
         let p = Colors::of(ui.ctx());
-        self.poll();
+        self.poll(state);
         let now = ui.input(|i| i.time);
         let response = crate::workspace::keyboard::named(
             ui.add(

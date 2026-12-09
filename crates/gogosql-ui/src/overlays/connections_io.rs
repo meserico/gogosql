@@ -14,26 +14,10 @@ use gogosql_abstractions::{
     BackgroundTaskCategory, BackgroundTaskDescriptor, ConnectionDescriptor, GgsResult,
     NotificationSeverity,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// The shortest passphrase accepted, in characters (not bytes).
 const MIN_PASSPHRASE_CHARS: usize = 6;
-
-/// A passphrase whose bytes are overwritten when it is dropped.
-struct Passphrase(String);
-
-impl Drop for Passphrase {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
-
-/// Overwrites a secret's bytes, then empties it.
-fn wipe(text: &mut String) {
-    let mut bytes = std::mem::take(text).into_bytes();
-    bytes.fill(0);
-    // Kept observable, so the fill is not dropped as a dead store.
-    std::hint::black_box(&bytes);
-}
 
 /// Why an export passphrase cannot be used yet (the reason key), or `None` when it can.
 fn passphrase_problem(passphrase: &str, again: &str) -> Option<&'static str> {
@@ -96,8 +80,8 @@ impl ConnectionsIo {
     fn start(&mut self, state: &AppState, path: std::path::PathBuf) {
         self.message = None;
         // Moved into the task, not copied: the dialog keeps no passphrase once the work starts.
-        let passphrase = Passphrase(std::mem::take(&mut self.passphrase));
-        wipe(&mut self.passphrase_again);
+        let passphrase = Zeroizing::new(std::mem::take(&mut self.passphrase));
+        self.passphrase_again.zeroize();
         if self.export {
             let registry = state.registry.clone();
             let chosen: Vec<(ConnectionDescriptor, Vec<String>)> = self
@@ -124,7 +108,7 @@ impl ConnectionsIo {
                     &descriptors,
                     &names,
                     include_secrets,
-                    encrypt.then_some(passphrase.0.as_str()),
+                    encrypt.then_some(passphrase.as_str()),
                 )?;
                 // Closing the dialog during the key derivation leaves no file behind.
                 cancel.check()?;
@@ -147,7 +131,7 @@ impl ConnectionsIo {
                 let bytes = std::fs::read(&path)?;
                 let import = gogosql_persistence::import_connections(
                     &bytes,
-                    Some(passphrase.0.as_str()),
+                    Some(passphrase.as_str()),
                     &executable,
                 )?;
                 // Saved here, off the UI thread: a large file never stalls the window.
@@ -216,6 +200,8 @@ impl ConnectionsIo {
 /// An export or import still running ends with the dialog.
 impl Drop for ConnectionsIo {
     fn drop(&mut self) {
+        self.passphrase.zeroize();
+        self.passphrase_again.zeroize();
         if let Some(working) = &self.working {
             working.cancel();
         }
@@ -360,7 +346,8 @@ impl Overlay for ConnectionsIo {
 
 #[cfg(test)]
 mod tests {
-    use super::{passphrase_problem, wipe};
+    use super::passphrase_problem;
+    use zeroize::Zeroize;
 
     #[test]
     fn the_passphrase_counts_characters_and_must_be_typed_twice() {
@@ -372,7 +359,7 @@ mod tests {
         );
         assert_eq!(passphrase_problem("sécrèt", "sécrèt"), None);
         let mut s = String::from("secret");
-        wipe(&mut s);
+        s.zeroize();
         assert!(s.is_empty());
     }
 }

@@ -104,7 +104,12 @@ Ready-made queries over the engine's own views, opened in a SQL editor and run.
 
 - **Where:** context menu on a schema or database > Server > Users and roles….
 - **How:** pick an action: Create user, Create role, Change password, Drop user, Grant
-  privileges, Revoke privileges, Grant role, Copy user (copies roles from another account). The
+  privileges, Revoke privileges, Grant role, Copy user (the new account is granted the roles another account is a member of: they are read
+  from the server and listed as "Roles granted to the new account: …" before the preview; the
+  source account itself is never granted. On PostgreSQL, MySQL and MariaDB, SQL Server and
+  Oracle; elsewhere Copy user is disabled with "This engine cannot list an account's roles, so a
+  user cannot be copied."). Object lists are split on commas outside quotes, so a table named
+  `"a,b"` stays one object. The
   account is chosen from the server's list; privileges are ticked; objects are left empty for
   global privileges or listed by name; With grant option is available. Grant and Revoke can be
   narrowed to Columns of one table (`GRANT SELECT (a, b) ON t`): started on a table, its

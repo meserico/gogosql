@@ -60,14 +60,14 @@ struct Scheduler {
     /// Counts the changes to `tasks`, `saved` and `running`: the Task Center's rows are built
     /// again only when it moves (**Observer** (GoF) by version counter).
     version: u64,
-    /// The Task Center's rows and the version, privacy mode and connection count they were
+    /// The Task Center's rows and the version, privacy mode and connections revision they were
     /// built for.
     view: Option<(ViewKey, Arc<Vec<TaskRow>>)>,
 }
 
 /// What the Task Center's rows were built for: the scheduler's version, privacy mode and the
-/// number of saved connections.
-type ViewKey = (u64, bool, usize);
+/// saved connections' revision (a rename changes the names the rows show).
+type ViewKey = (u64, bool, u64);
 
 /// One task as the Task Center draws it, its texts written once per change.
 struct TaskRow {
@@ -118,16 +118,13 @@ pub fn add_saved_export(state: &AppState, export: SavedExport) {
     {
         let mut s = SCHEDULER.lock();
         ensure_loaded(&mut s, state);
-        s.saved.push(export.clone());
+        put_saved_export(&mut s.saved, export.clone());
         s.version += 1;
     }
     let store = state.stores.saved_exports();
     let notifications = state.notifications.clone();
     state.stores.write_file("saved exports", move || {
-        store.update(|list| {
-            list.retain(|e| e.id != export.id);
-            list.push(export);
-        })?;
+        store.update(|list| put_saved_export(list, export))?;
         notifications.notify(crate::state::simple_notification(
             NotificationSeverity::Success,
             "Export_TaskSaved",
@@ -136,6 +133,13 @@ pub fn add_saved_export(state: &AppState, export: SavedExport) {
         ));
         Ok(())
     });
+}
+
+/// Puts `export` in `list`: one saved again under the same id replaces the old entry, never
+/// listed twice. The one rule for the list in memory and in its file.
+fn put_saved_export(list: &mut Vec<SavedExport>, export: SavedExport) {
+    list.retain(|e| e.id != export.id);
+    list.push(export);
 }
 
 /// Deletes a saved export, in memory and (read-modify-write, ordered) in its file.
@@ -707,7 +711,7 @@ fn task_rows(state: &AppState) -> Option<Arc<Vec<TaskRow>>> {
     let key = (
         s.version,
         crate::workspace::prefs::privacy(),
-        state.saved_connections.len(),
+        state.saved_connections_rev,
     );
     if let Some((built, rows)) = &s.view
         && *built == key
@@ -881,9 +885,9 @@ pub struct ScheduleEditor {
     sql: String,
     script_path: String,
     saved: Vec<SavedExport>,
-    /// The saved connections as the combo box lists them, and the privacy mode they were
-    /// named for: built when that changes, not every frame.
-    connections: (bool, Vec<(uuid::Uuid, String)>),
+    /// The saved connections as the combo box lists them, with the privacy mode and the
+    /// connections revision they were named for: built when either changes, not every frame.
+    connections: (bool, u64, Vec<(uuid::Uuid, String)>),
     /// The saved export whose delete waits for a second click.
     confirm_delete: Option<uuid::Uuid>,
     error: Option<String>,
@@ -914,12 +918,13 @@ impl ScheduleEditor {
             sql: String::new(),
             script_path: String::new(),
             saved,
-            connections: (false, Vec::new()),
+            connections: (false, 0, Vec::new()),
             confirm_delete: None,
             error: None,
         };
         editor.connections = (
             crate::workspace::prefs::privacy(),
+            state.saved_connections_rev,
             Self::connection_names(state),
         );
         if let Some(task) = task {
@@ -1061,12 +1066,14 @@ impl Overlay for ScheduleEditor {
         });
         if self.kind != ActionKind::Export {
             let privacy = crate::workspace::prefs::privacy();
-            if self.connections.0 != privacy
-                || self.connections.1.len() != state.saved_connections.len()
-            {
-                self.connections = (privacy, Self::connection_names(state));
+            if (self.connections.0, self.connections.1) != (privacy, state.saved_connections_rev) {
+                self.connections = (
+                    privacy,
+                    state.saved_connections_rev,
+                    Self::connection_names(state),
+                );
             }
-            let connections = &self.connections.1;
+            let connections = &self.connections.2;
             widgets::field(ui, t("Wizard_Connection"), None, |ui| {
                 let selected = connections
                     .iter()
@@ -1235,6 +1242,38 @@ mod tests {
             Err(GgsError::Detailed(d)) => d.code.clone(),
             _ => None,
         }
+    }
+
+    #[test]
+    fn a_saved_export_saved_again_replaces_itself() {
+        let export = |id, name: &str| SavedExport {
+            id,
+            name: name.into(),
+            entry: Default::default(),
+        };
+        let id = uuid::Uuid::new_v4();
+        let mut list = vec![export(uuid::Uuid::new_v4(), "other")];
+        put_saved_export(&mut list, export(id, "first"));
+        put_saved_export(&mut list, export(id, "second"));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list.iter().filter(|e| e.id == id).count(), 1);
+        assert_eq!(list.last().map(|e| e.name.as_str()), Some("second"));
+    }
+
+    #[test]
+    fn a_renamed_connection_is_named_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = state(dir.path());
+        let d = descriptor(ConnectionEnvironment::Development);
+        let id = d.id;
+        app.set_saved_connections(vec![d]);
+        let editor = ScheduleEditor::new(&app, None);
+        let before = editor.connections.1;
+        app.saved_connections_mut()[0].display_name = "renamed".into();
+        // Same count, new revision: the cached names are stale.
+        assert_ne!(before, app.saved_connections_rev);
+        let names = ScheduleEditor::connection_names(&app);
+        assert_eq!(names, [(id, "renamed".to_string())]);
     }
 
     #[test]

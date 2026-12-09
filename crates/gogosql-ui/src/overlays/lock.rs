@@ -32,11 +32,19 @@ impl LockScreen {
 
     fn check(&mut self, state: &AppState) {
         let hash = state.settings.ext.lock_pin_hash.clone();
-        let pin = std::mem::take(&mut self.pin);
+        // Overwritten once checked: the PIN never lingers in freed memory.
+        let pin = zeroize::Zeroizing::new(std::mem::take(&mut self.pin));
         let task = BackgroundTaskDescriptor::new("Lock_Unlock").not_cancellable();
         self.checking = Some(state.spawn(task, move |_, _| {
             Ok(gogosql_persistence::verify_salted_hash(&hash, &pin))
         }));
+    }
+}
+
+/// A PIN typed but never checked is overwritten with the dialog.
+impl Drop for LockScreen {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.pin);
     }
 }
 

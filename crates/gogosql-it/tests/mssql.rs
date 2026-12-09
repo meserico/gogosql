@@ -1424,3 +1424,39 @@ fn table_designer_wide_identity_seed_round_trip() {
     let got = rows(&s, "SELECT CAST(id AS nvarchar(40)) FROM dbo.wide_identity");
     assert_eq!(got[0][0].as_deref(), Some("10000000000000000000"));
 }
+
+#[test]
+#[ignore = "needs SQL Server (scripts/integration-tests.py)"]
+fn admin_copy_user_grants_the_source_roles() {
+    let s = session();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    let clean = |s: &Session| {
+        try_raw(s, "DROP USER IF EXISTS it_copy_src");
+        try_raw(s, "DROP USER IF EXISTS it_copy_dst");
+        try_raw(s, "DROP LOGIN it_copy_src");
+        try_raw(s, "DROP LOGIN it_copy_dst");
+        try_raw(s, "DROP ROLE IF EXISTS it_copy_role");
+    };
+    clean(&s);
+    exec_raw(&s, &admin.create_role(d.as_ref(), "it_copy_role").unwrap());
+    for user in ["it_copy_src", "it_copy_dst"] {
+        for sql in d.split(
+            &admin
+                .create_user(d.as_ref(), user, "Secret_2026!x")
+                .unwrap(),
+        ) {
+            exec_raw(&s, &sql.text);
+        }
+    }
+    let mut failures = Failures::default();
+    role_copy_scenario(
+        &s,
+        "it_copy_role",
+        "it_copy_src",
+        "it_copy_dst",
+        &mut failures,
+    );
+    clean(&s);
+    failures.assert_none("SQL Server copy user");
+}

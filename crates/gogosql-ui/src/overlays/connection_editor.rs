@@ -845,6 +845,11 @@ fn environment_picker(ui: &mut Ui, current: &mut ConnectionEnvironment) {
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let color = p.environment(env);
         let selected = *current == env;
+        let label = t(env.key());
+        // The segments are one radio group: each is named after its environment.
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, label)
+        });
         let (fill, fg) = if selected {
             // Dark themes use light environment colours: dark text keeps the contrast.
             (color, if p.dark { p.surface } else { p.on_accent })
@@ -855,7 +860,6 @@ fn environment_picker(ui: &mut Ui, current: &mut ConnectionEnvironment) {
         };
         ui.painter()
             .rect_filled(r, egui::CornerRadius::same(6), fill);
-        let label = t(env.key());
         let font = egui::FontId::new(13.0, theme::semibold_family());
         let galley = ui.painter().layout_no_wrap(label.to_string(), font, fg);
         let dot = 8.0;

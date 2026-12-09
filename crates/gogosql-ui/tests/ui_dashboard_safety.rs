@@ -143,6 +143,18 @@ fn settle(h: &mut Harness<'_, Screen>, frames: usize) {
     }
 }
 
+/// Steps until `count` questions were asked, or fails after about 10 seconds.
+fn asked(h: &mut Harness<'_, Screen>, count: usize) {
+    for _ in 0..1000 {
+        if h.state().count >= count {
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("question {count} was never asked");
+}
+
 fn wait(h: &mut Harness<'_, Screen>, label: &str) {
     for _ in 0..300 {
         h.step();
@@ -176,6 +188,7 @@ fn a_confirming_dashboard_asks_once_per_run_and_its_timer_resumes() {
     h.run_steps(2);
     h.get_by_role_and_label(egui::accesskit::Role::Button, "3")
         .click();
+    asked(&mut h, 2);
     settle(&mut h, 30);
     assert_eq!(h.state().count, 2, "a variable change asks once");
     h.state_mut().accept = true;
@@ -186,6 +199,8 @@ fn a_confirming_dashboard_asks_once_per_run_and_its_timer_resumes() {
     // The window fades in over a few frames.
     h.run_steps(6);
     h.get_by_label("OK").click();
+    // The choices load in the background: wait for the question, then make sure no second one follows.
+    asked(&mut h, 3);
     settle(&mut h, 60);
     assert_eq!(h.state().count, 3, "editing a variable asks once");
 }

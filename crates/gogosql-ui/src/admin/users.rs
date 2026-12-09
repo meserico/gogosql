@@ -96,6 +96,10 @@ pub struct UsersAndRoles {
     checked: Option<(u64, Option<&'static str>, bool)>,
     /// Why the account list or the table's columns could not be read.
     read_failure: Option<String>,
+    /// "Copy user": the source account (trimmed) and the roles it is a member of, once read.
+    source_roles: Option<(String, Result<Vec<String>, String>)>,
+    /// The source account whose roles are being read.
+    roles_loading: Option<(String, Pending<Vec<String>>)>,
 }
 
 /// What the preview shows in place of a password.
@@ -104,6 +108,35 @@ const PASSWORD_MASK: &str = "********";
 /// Splits `a.b."c.d"` into its parts with the quotes removed: the import wizard's reader, the
 /// one place that owns the rule (a doubled closing quote inside quotes stands for one).
 use crate::overlays::import_wizard::split_name as split_qualified;
+
+/// The objects of a comma-separated list, trimmed, empty ones left out. A comma inside a quoted
+/// name (`"a,b"`, `[a,b]`, `` `a,b` ``) belongs to the name, so a table called `a,b` stays one
+/// object.
+fn object_list(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut close: Option<char> = None;
+    let mut start = 0;
+    for (i, c) in text.char_indices() {
+        match close {
+            // A doubled closing quote closes and reopens at once: no special case needed.
+            Some(q) if c == q => close = None,
+            Some(_) => {}
+            None => match c {
+                '"' => close = Some('"'),
+                '`' => close = Some('`'),
+                '[' => close = Some(']'),
+                ',' => {
+                    out.push(text[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    out.push(text[start..].trim());
+    out.retain(|o| !o.is_empty());
+    out
+}
 
 impl UsersAndRoles {
     pub fn new(session: Arc<Session>) -> Self {
@@ -131,6 +164,8 @@ impl UsersAndRoles {
             objects_editing: false,
             checked: None,
             read_failure: None,
+            source_roles: None,
+            roles_loading: None,
         }
     }
 
@@ -146,8 +181,8 @@ impl UsersAndRoles {
         {
             return None;
         }
-        let mut objects = self.objects.split(',').filter(|o| !o.trim().is_empty());
-        let (Some(object), None) = (objects.next(), objects.next()) else {
+        let objects = object_list(&self.objects);
+        let [object] = objects.as_slice() else {
             return None;
         };
         let mut parts = split_qualified(object);
@@ -353,12 +388,7 @@ impl UsersAndRoles {
         if self.action == Action::Revoke && !admin.revokes_columns() {
             return Some("Admin_User_NoColumnRevoke");
         }
-        let objects = self
-            .objects
-            .split(',')
-            .filter(|o| !o.trim().is_empty())
-            .count();
-        if objects != 1 {
+        if object_list(&self.objects).len() != 1 {
             return Some("Admin_User_ColumnsOneTable");
         }
         if self
@@ -369,6 +399,90 @@ impl UsersAndRoles {
             return Some("Admin_User_ColumnPrivilegeOnly");
         }
         None
+    }
+
+    /// The roles read for `source`, when they are (not while they are read, nor after a failure).
+    fn roles_of(&self, source: &str) -> Option<&[String]> {
+        match &self.source_roles {
+            Some((of, Ok(roles))) if of == source => Some(roles),
+            _ => None,
+        }
+    }
+
+    /// Whether the engine can list an account's roles, which "Copy user" needs.
+    fn can_copy(&self) -> bool {
+        self.session
+            .provider()
+            .admin()
+            .role_memberships_query("x")
+            .is_some()
+    }
+
+    /// Reads the roles of the "Copy user" source in the background when it changed.
+    fn load_source_roles(&mut self, state: &AppState) {
+        if let Some((of, pending)) = &self.roles_loading
+            && let Some(read) = pending.poll()
+        {
+            let of = of.clone();
+            self.roles_loading = None;
+            match read {
+                Err(e) if e.is_cancelled() => {}
+                read => {
+                    self.source_roles = Some((
+                        of,
+                        read.map_err(|e| crate::results::file_io::error_text(&e)),
+                    ));
+                }
+            }
+        }
+        let source = self.role.trim();
+        if self.action != Action::CopyUser
+            || source.is_empty()
+            || self.roles_loading.is_some()
+            || self
+                .source_roles
+                .as_ref()
+                .is_some_and(|(of, _)| of == source)
+        {
+            return;
+        }
+        let Some(sql) = self
+            .session
+            .provider()
+            .admin()
+            .role_memberships_query(source)
+        else {
+            return;
+        };
+        let s = self.session.clone();
+        let descriptor = BackgroundTaskDescriptor::new("Metadata_Loading")
+            .category(BackgroundTaskCategory::Metadata)
+            .owner(s.id().to_string());
+        let pending = state.spawn(descriptor, move |_, cancel| {
+            s.with_connection_cancellable(cancel, |c| c.query_strings(&sql, &[]))
+        });
+        self.roles_loading = Some((source.to_string(), pending));
+    }
+
+    /// What "Copy user" will grant: the source's roles, or why they are not known yet.
+    fn copy_roles_ui(&self, ui: &mut Ui, p: &Palette) {
+        let source = self.role.trim();
+        if source.is_empty() {
+            return;
+        }
+        let (text, color) = match &self.source_roles {
+            Some((of, Ok(roles))) if of == source && roles.is_empty() => {
+                (t("Admin_User_CopyNoRoles").to_string(), p.muted)
+            }
+            Some((of, Ok(roles))) if of == source => {
+                (tf("Admin_User_CopyRoles", &[&roles.join(", ")]), p.muted)
+            }
+            Some((of, Err(e))) if of == source => {
+                (tf("Admin_User_CopyRolesFailed", &[e]), p.danger)
+            }
+            _ => (t("Admin_User_CopyRolesLoading").to_string(), p.muted),
+        };
+        ui.label(RichText::new(text).size(12.0).color(color));
     }
 
     /// The grant wizard on objects chosen in the explorer.
@@ -404,6 +518,7 @@ impl UsersAndRoles {
             &self.columns,
             &self.columns_text,
             self.table_columns.len(),
+            &self.source_roles,
         )
             .hash(&mut h);
         h.finish()
@@ -475,12 +590,7 @@ impl UsersAndRoles {
         let columns = self.chosen_columns();
         let column_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
         let privileges = gogosql_data::admin::on_columns(d, &privileges, &column_refs);
-        let objects: Vec<&str> = self
-            .objects
-            .split(',')
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
+        let objects = object_list(&self.objects);
         let per_object = |f: &dyn Fn(Option<&str>) -> Option<String>| -> Option<String> {
             let parts: Vec<String> = if objects.is_empty() {
                 f(None).into_iter().collect()
@@ -498,15 +608,21 @@ impl UsersAndRoles {
             Action::Revoke => per_object(&|o| admin.revoke(d, &privileges, o, name)),
             Action::GrantRole => admin.grant_role(d, self.role.trim(), name),
             Action::CopyUser => {
-                // A copy is a new login with the source's role memberships: the role field
-                // names the source account, whose roles the new one is granted.
+                // A copy is a new login granted the roles the source account is a member of
+                // (read in the background): never the source account itself.
                 let create = admin.create_user(d, name, password)?;
                 let source = self.role.trim();
                 if source.is_empty() {
                     return Some(create);
                 }
-                let grant = admin.grant_role(d, source, name)?;
-                Some(format!("{create};\n{grant};"))
+                let roles = self.roles_of(source)?;
+                let mut sql = create + ";";
+                for role in roles {
+                    sql.push('\n');
+                    sql.push_str(&admin.grant_role(d, role, name)?);
+                    sql.push(';');
+                }
+                Some(sql)
             }
         }
     }
@@ -570,6 +686,7 @@ impl Overlay for UsersAndRoles {
             self.prefilled_for = None;
         }
         self.load_grants(state);
+        self.load_source_roles(state);
         if self.grants_loading.is_none() {
             self.prefill();
         }
@@ -584,8 +701,18 @@ impl Overlay for UsersAndRoles {
         }
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
+            let can_copy = self.can_copy();
             for a in Action::ALL {
-                ui.selectable_value(&mut self.action, a, t(a.key()));
+                let enabled = a != Action::CopyUser || can_copy;
+                let r = ui.add_enabled(
+                    enabled,
+                    egui::Button::selectable(self.action == a, t(a.key())),
+                );
+                if r.on_disabled_hover_text(t("Admin_User_CopyUnsupported"))
+                    .clicked()
+                {
+                    self.action = a;
+                }
             }
         });
         ui.add_space(8.0);
@@ -722,6 +849,9 @@ impl Overlay for UsersAndRoles {
             }
             self.grants_ui(ui, state, p);
         }
+        if self.action == Action::CopyUser {
+            self.copy_roles_ui(ui, p);
+        }
         let (problem, ready) = self.check();
         if let Some(problem) = problem {
             ui.label(RichText::new(t(problem)).color(p.warning));
@@ -823,5 +953,66 @@ mod password_tests {
             assert!(!line.contains("Sup3r-secret!"), "{line}");
         }
         assert!(log.contains(PASSWORD_MASK), "{log}");
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    fn form(provider: &str) -> UsersAndRoles {
+        let id = gogosql_abstractions::ProviderId::new(provider);
+        let p = gogosql_providers::registry()
+            .get_required(&id)
+            .expect("provider");
+        let descriptor = gogosql_abstractions::ConnectionDescriptor {
+            id: uuid::Uuid::new_v4(),
+            display_name: "db".into(),
+            provider_id: id,
+            parameters: Default::default(),
+            environment: Default::default(),
+            is_read_only: false,
+        };
+        UsersAndRoles::new(Arc::new(Session::new(p, descriptor)))
+    }
+
+    #[test]
+    fn a_copy_grants_the_source_roles_never_the_source_itself() {
+        let mut f = form("postgresql");
+        f.action = Action::CopyUser;
+        f.name = "bob".into();
+        f.password = "Secret-123!".into();
+        f.role = "alice".into();
+        // Not read yet: no statement.
+        assert!(f.sql_with("x").is_none());
+        f.source_roles = Some(("alice".into(), Ok(vec!["reader".into(), "writer".into()])));
+        let sql = f.sql_with("x").expect("a statement");
+        assert!(sql.contains("GRANT \"reader\" TO \"bob\""), "{sql}");
+        assert!(sql.contains("GRANT \"writer\" TO \"bob\""), "{sql}");
+        assert!(!sql.contains("\"alice\""), "{sql}");
+        // Roles read for another account do not count.
+        f.role = "carol".into();
+        assert!(f.sql_with("x").is_none());
+        // A failed read builds nothing.
+        f.source_roles = Some(("carol".into(), Err("denied".into())));
+        assert!(f.sql_with("x").is_none());
+    }
+
+    #[test]
+    fn an_engine_without_roles_cannot_copy() {
+        assert!(form("postgresql").can_copy());
+        assert!(!form("sqlite").can_copy());
+    }
+
+    #[test]
+    fn quoted_names_keep_their_commas() {
+        assert_eq!(
+            object_list(r#" "s"."a,b" , [x,y].t,`p,q`, plain ,"#),
+            [r#""s"."a,b""#, "[x,y].t", "`p,q`", "plain"]
+        );
+        assert_eq!(object_list(r#""a"",b", c"#), [r#""a"",b""#, "c"]);
+        let mut f = form("postgresql");
+        f.objects = r#""s"."a,b""#.into();
+        assert_eq!(f.grants_target(), Some((Some("s".into()), "a,b".into())));
     }
 }

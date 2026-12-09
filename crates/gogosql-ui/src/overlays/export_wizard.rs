@@ -385,6 +385,19 @@ impl ExportModel {
         missing
     }
 
+    /// Ticks the objects of a restored export. Returns true when objects that are gone turned
+    /// an export of several files into one: the folder or archive path no longer fits, so it is
+    /// cleared for the destination step to propose a file.
+    pub fn restore_exported(&mut self, entry: &ExportHistoryEntry) -> bool {
+        self.missing = self.select_exported(&entry.objects);
+        let shrank = !self.is_script() && entry.objects.len() > 1 && self.is_single();
+        if shrank {
+            self.destination.clear();
+            self.proposed = None;
+        }
+        shrank
+    }
+
     pub fn source_errors(&self, has_session: bool) -> Vec<&'static str> {
         let mut errors = Vec::new();
         if !has_session {
@@ -631,6 +644,8 @@ pub struct ExportWizard {
     /// The summary's line about objects that are gone, written with the summary.
     summary_missing: Option<String>,
     done: bool,
+    /// The scheduled task this wizard saved: saving again updates it instead of adding another.
+    saved_task: Option<uuid::Uuid>,
 }
 
 impl ExportWizard {
@@ -665,6 +680,7 @@ impl ExportWizard {
             summary: None,
             summary_missing: None,
             done: false,
+            saved_task: None,
         };
         wizard.set_session(state, session);
         wizard
@@ -840,8 +856,12 @@ impl ExportWizard {
                     }
                     self.model.show_objects(nodes);
                     if let Some(entry) = self.restore.take() {
-                        self.model.missing = self.model.select_exported(&entry.objects);
-                        self.nav.current = STEP_SUMMARY;
+                        if self.model.restore_exported(&entry) {
+                            // One file now: its path is chosen on the destination step.
+                            self.enter(STEP_DESTINATION);
+                        } else {
+                            self.nav.current = STEP_SUMMARY;
+                        }
                     }
                 }
                 Err(error) => {
@@ -1779,22 +1799,37 @@ impl Overlay for ExportWizard {
         let is_last = self.nav.is_last(|i| skipped(self, i));
         let busy = self.running.is_some();
         let mut save_task = false;
+        // A task is saved under the rules a run follows: what Export would refuse is not
+        // scheduled to fail later.
+        let task_problem = if is_last && self.session.is_some() {
+            self.step_errors(STEP_SUMMARY).first().copied()
+        } else {
+            None
+        };
+        let task_label = if self.saved_task.is_some() {
+            "Export_UpdateTask"
+        } else {
+            "Export_SaveAsTask"
+        };
         let action = wizard::footer(ui, can_back, is_last, busy, "Wizard_Export_Run", |ui| {
-            if is_last
-                && self.session.is_some()
-                && ui
-                    .button(format!(
-                        "{}  {}",
-                        crate::icons::SAVE,
-                        t("Export_SaveAsTask")
-                    ))
-                    .on_hover_text(t("Export_SaveAsTaskHint"))
-                    .clicked()
-            {
-                save_task = true;
+            if is_last && self.session.is_some() {
+                let response = widgets::button_enabled(
+                    ui,
+                    task_problem.is_none() && !busy,
+                    Some(crate::icons::SAVE),
+                    t(task_label),
+                );
+                let response = match task_problem {
+                    Some(key) => response.on_disabled_hover_text(t(key)),
+                    None => response.on_hover_text(t("Export_SaveAsTaskHint")),
+                };
+                save_task = response.clicked();
             }
         });
-        if save_task && let Some(session) = &self.session {
+        if save_task
+            && task_problem.is_none()
+            && let Some(session) = &self.session
+        {
             let mut entry = self.model.history_entry(session.descriptor(), 0);
             entry.exported_at = None;
             let name = entry
@@ -1802,9 +1837,10 @@ impl Overlay for ExportWizard {
                 .first()
                 .map(|o| o.name.clone())
                 .unwrap_or_else(|| t("Export_SavedQuery").to_string());
+            let id = *self.saved_task.get_or_insert_with(uuid::Uuid::new_v4);
             state.send(crate::commands::AppCommand::SaveExportAsTask(Box::new(
                 gogosql_persistence::scheduler::SavedExport {
-                    id: uuid::Uuid::new_v4(),
+                    id,
                     name: format!(
                         "{name} ({})",
                         crate::workspace::connection_name(session.descriptor())
@@ -2033,6 +2069,39 @@ mod tests {
         ]);
         assert_eq!(missing, vec!["x.gone".to_string()]);
         assert!(m.objects[0].selected);
+    }
+
+    #[test]
+    fn a_restored_folder_export_left_with_one_object_asks_for_a_file() {
+        let object = |name: &str| ExportedObject {
+            name: name.into(),
+            schema_name: Some("sales".into()),
+            kind: "Table".into(),
+            qualified_name: format!("\"sales\".\"{name}\""),
+        };
+        let entry = ExportHistoryEntry {
+            objects: vec![object("orders"), object("gone")],
+            destination_path: "/home/u/export".into(),
+            ..Default::default()
+        };
+        let mut m = model();
+        m.destination = entry.destination_path.clone();
+        assert!(m.restore_exported(&entry), "two files became one");
+        assert!(
+            m.destination.is_empty(),
+            "the folder path is not reused as a file"
+        );
+        assert_eq!(m.missing, vec!["sales.gone".to_string()]);
+        // Both still there: the folder export is kept as it was.
+        let entry = ExportHistoryEntry {
+            objects: vec![object("orders"), object("customers")],
+            destination_path: "/home/u/export".into(),
+            ..Default::default()
+        };
+        let mut m = model();
+        m.destination = entry.destination_path.clone();
+        assert!(!m.restore_exported(&entry));
+        assert_eq!(m.destination, "/home/u/export");
     }
 
     #[test]

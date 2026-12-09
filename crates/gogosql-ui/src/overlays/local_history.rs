@@ -18,6 +18,8 @@ use std::path::PathBuf;
 pub struct LocalHistory {
     document: DocumentId,
     path: PathBuf,
+    /// `path` as shown, written once.
+    path_label: String,
     /// The editor's text, shared with each revision read (never cloned per read).
     current: std::sync::Arc<str>,
     revisions: Vec<Revision>,
@@ -50,6 +52,7 @@ impl LocalHistory {
         let listing = state.spawn(task, move |_, _| store.try_revisions(&file));
         Self {
             document,
+            path_label: path.display().to_string(),
             path,
             current: std::sync::Arc::from(current),
             revisions: Vec::new(),
@@ -220,7 +223,7 @@ impl Overlay for LocalHistory {
                 .family(theme::semibold_family()),
         );
         ui.label(
-            RichText::new(self.path.display().to_string())
+            RichText::new(self.path_label.as_str())
                 .size(11.5)
                 .color(p.muted),
         );

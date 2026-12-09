@@ -551,6 +551,10 @@ pub trait ObjectAdmin: Send + Sync {
         grantee: &str,
     ) -> Option<String>;
     fn grant_role(&self, dialect: &dyn Dialect, role: &str, grantee: &str) -> Option<String>;
+    /// A query listing, in one column, the roles `account` is a direct member of (spelled as
+    /// [`ObjectAdmin::grant_role`] takes them): what "Copy user" grants the new account. `None`
+    /// where the engine has no roles to copy.
+    fn role_memberships_query(&self, account: &str) -> Option<String>;
 
     // ---- backup, restore, terminal ---------------------------------------------------------
     //
@@ -2389,13 +2393,46 @@ impl ObjectAdmin for EngineAdmin {
             Engine::PostgreSql | Engine::Oracle => {
                 Some(format!("GRANT {} TO {who}", d.quote_identifier(role)))
             }
-            Engine::MySql => Some(format!("GRANT {} TO {who}", d.escape_literal(role))),
+            // A role is an account (`role@host`, any host by default).
+            Engine::MySql => Some(format!("GRANT {} TO {who}", mysql_account(d, role))),
             Engine::SqlServer => Some(format!(
                 "ALTER ROLE {} ADD MEMBER {who}",
                 d.quote_identifier(role)
             )),
             _ => None,
         }
+    }
+
+    fn role_memberships_query(&self, account: &str) -> Option<String> {
+        let account = account.trim();
+        if account.is_empty() {
+            return None;
+        }
+        let lit = standard_literal;
+        Some(match self.0 {
+            Engine::PostgreSql => format!(
+                "SELECT r.rolname FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles r ON r.oid = m.roleid JOIN pg_catalog.pg_roles u ON u.oid = m.member WHERE u.rolname = {} ORDER BY 1",
+                lit(account)
+            ),
+            Engine::MySql => {
+                let account = account.trim_matches('\'');
+                let (user, host) = account.rsplit_once('@').unwrap_or((account, "%"));
+                format!(
+                    "SELECT CONCAT(FROM_USER, '@', FROM_HOST) FROM mysql.role_edges WHERE TO_USER = {} AND TO_HOST = {} ORDER BY 1",
+                    mysql_text_literal(user.trim_matches('\'')),
+                    mysql_text_literal(host.trim_matches('\''))
+                )
+            }
+            Engine::SqlServer => format!(
+                "SELECT r.name FROM sys.database_role_members m JOIN sys.database_principals r ON r.principal_id = m.role_principal_id JOIN sys.database_principals u ON u.principal_id = m.member_principal_id WHERE u.name = N{} ORDER BY 1",
+                lit(account)
+            ),
+            Engine::Oracle => format!(
+                "SELECT granted_role FROM dba_role_privs WHERE grantee = {} ORDER BY 1",
+                lit(account)
+            ),
+            _ => return None,
+        })
     }
 
     fn backup(&self, desc: &ConnectionDescriptor, o: &BackupOptions) -> Option<BackupPlan> {
@@ -3044,6 +3081,50 @@ pub fn default_backup_path(folder: &Path, database: &str, extension: &str) -> Pa
 mod tests {
     use super::*;
     use crate::testing::TestDialect;
+
+    #[test]
+    fn role_memberships_are_read_per_engine_and_quoted() {
+        let pg = EngineAdmin(Engine::PostgreSql);
+        let q = pg
+            .role_memberships_query("o'neil")
+            .expect("postgres reads roles");
+        assert!(q.contains("u.rolname = 'o''neil'"), "{q}");
+        let my = EngineAdmin(Engine::MySql);
+        let q = my
+            .role_memberships_query("bob@localhost")
+            .expect("mysql reads roles");
+        assert!(
+            q.contains("TO_USER = 'bob' AND TO_HOST = 'localhost'"),
+            "{q}"
+        );
+        assert!(
+            my.role_memberships_query("bob")
+                .unwrap()
+                .contains("TO_HOST = '%'")
+        );
+        assert!(
+            EngineAdmin(Engine::SqlServer)
+                .role_memberships_query("x")
+                .is_some()
+        );
+        assert!(
+            EngineAdmin(Engine::Oracle)
+                .role_memberships_query("X")
+                .is_some()
+        );
+        assert!(
+            EngineAdmin(Engine::Generic)
+                .role_memberships_query("x")
+                .is_none()
+        );
+        assert!(pg.role_memberships_query("  ").is_none());
+        // A MySQL role read back as `role@host` is granted as that account.
+        let d = TestDialect;
+        assert_eq!(
+            my.grant_role(&d, "reader@%", "bob").as_deref(),
+            Some("GRANT 'reader'@'%' TO 'bob'@'%'")
+        );
+    }
 
     #[test]
     fn the_create_prefix_skips_comments_and_spread_keywords() {

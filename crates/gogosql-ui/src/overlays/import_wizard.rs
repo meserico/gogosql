@@ -615,6 +615,28 @@ impl ImportModel {
         }
     }
 
+    /// A CREATE TABLE preview finished for the mapping whose fingerprint was `written_for`: kept
+    /// only when the mapping is still that one (a preview started before a Back and an edit is
+    /// dropped). Returns whether it was kept.
+    pub fn accept_create_preview(&mut self, sql: String, written_for: u64) -> bool {
+        if written_for != self.shape_fingerprint() {
+            return false;
+        }
+        self.create_statement = Some(sql);
+        self.create_for = Some(written_for);
+        true
+    }
+
+    /// The edited CREATE TABLE the import runs: only one written for the current mapping and
+    /// holding a statement; otherwise the service writes it from the mapping.
+    pub fn create_statement_to_run(&self) -> Option<String> {
+        self.create_statement
+            .as_deref()
+            .filter(|s| has_statement(s))
+            .filter(|_| self.create_for == Some(self.shape_fingerprint()))
+            .map(str::to_string)
+    }
+
     pub fn included_mappings(&self) -> Vec<ColumnMapping> {
         self.mappings
             .iter()
@@ -856,7 +878,8 @@ pub struct ImportWizard {
     file_probe: FileProbe,
     done: bool,
     /// The CREATE TABLE being written for the summary's preview.
-    ddl_preview: Option<Pending<String>>,
+    /// With the [`ImportModel::shape_fingerprint`] it was started for.
+    ddl_preview: Option<(Pending<String>, u64)>,
     /// The summary's lines, written once while the summary step is shown.
     summary: Option<Vec<(String, String)>>,
 }
@@ -971,14 +994,15 @@ impl ImportWizard {
         request.options = m.options.clone();
         request.mappings = m.included_mappings();
         request.target_columns = m.target_columns();
-        self.model.create_for = Some(self.model.shape_fingerprint());
+        let written_for = self.model.shape_fingerprint();
         let transfer = state.transfer.clone();
         let descriptor = BackgroundTaskDescriptor::new("Wizard_Import_DdlPreview")
             .category(BackgroundTaskCategory::Import)
             .owner(session.id().to_string());
-        self.ddl_preview = Some(state.spawn(descriptor, move |_, cancel| {
+        let pending = state.spawn(descriptor, move |_, cancel| {
             transfer.preview_create_statement(session.dialect(), &request, cancel)
-        }));
+        });
+        self.ddl_preview = Some((pending, written_for));
     }
 
     /// Opens with every choice of an earlier import (history or definition file).
@@ -1321,14 +1345,21 @@ impl ImportWizard {
         {
             self.finished(state, result);
         }
-        if let Some(result) = take_finished(&mut self.ddl_preview) {
+        if let Some((pending, written_for)) = &self.ddl_preview
+            && let Some(result) = pending.poll()
+        {
+            let written_for = *written_for;
+            self.ddl_preview = None;
+            // A preview written for a mapping edited since is dropped by the model.
             match result {
-                Ok(sql) => self.model.create_statement = Some(sql),
+                Ok(sql) => {
+                    self.model.accept_create_preview(sql, written_for);
+                }
                 Err(error) if !error.is_cancelled() => {
-                    self.model.create_statement = Some(format!(
-                        "-- {}",
-                        crate::results::file_io::error_text(&error)
-                    ));
+                    self.model.accept_create_preview(
+                        format!("-- {}", crate::results::file_io::error_text(&error)),
+                        written_for,
+                    );
                 }
                 Err(_) => {}
             }
@@ -1440,7 +1471,7 @@ impl ImportWizard {
             request.overwrite_rejected_rows_file = m.rejected_overwrite;
         }
         if request.create_target_if_missing {
-            request.create_statement = m.create_statement.clone().filter(|s| has_statement(s));
+            request.create_statement = m.create_statement_to_run();
         }
         let (before, after) = self.relax_statements();
         request.before_statements = before;
@@ -1935,7 +1966,11 @@ impl ImportWizard {
             }),
         );
         ui.add_space(6.0);
-        let duplicates = self.model.mapping_check().duplicates.clone();
+        // The verdict is brought up to date, then lent to the grid for the frame (no copy):
+        // the rows are borrowed mutably meanwhile, and the next frame checks its key again.
+        drop(self.model.mapping_check());
+        let check = self.model.check.take();
+        let duplicates: &[String] = check.as_ref().map_or(&[], |c| c.duplicates.as_slice());
         // Lent to the grid for the frame and put back: the rows are borrowed mutably meanwhile.
         let choices = std::mem::take(&mut self.model.target_choices);
         let target_exists = self.model.target_exists;
@@ -1957,12 +1992,12 @@ impl ImportWizard {
                 .header(header_height, |mut header| {
                     header.col(|_| {});
                     for caption in [
-                        t("Wizard_Import_File").to_string(),
-                        t("Wizard_Import_TargetTable").to_string(),
+                        t("Wizard_Import_File"),
+                        t("Wizard_Import_TargetTable"),
                         if target_exists {
-                            String::new()
+                            ""
                         } else {
-                            t("Wizard_Import_Mapping_Type").to_string()
+                            t("Wizard_Import_Mapping_Type")
                         },
                     ] {
                         header.col(|ui| {
@@ -2067,6 +2102,7 @@ impl ImportWizard {
                 });
         });
         self.model.target_choices = choices;
+        *self.model.check.borrow_mut() = check;
         if self.revealed {
             for &e in self.model.mapping_check().errors.iter() {
                 if e != "Wizard_Import_Mapping_Duplicate" {
@@ -2132,6 +2168,14 @@ impl ImportWizard {
     }
 
     fn summary_step(&mut self, ui: &mut Ui, state: &AppState) {
+        // A preview started for a mapping edited since (Back, edit, Next) is cancelled on drop.
+        if self
+            .ddl_preview
+            .as_ref()
+            .is_some_and(|(_, written_for)| *written_for != self.model.shape_fingerprint())
+        {
+            self.ddl_preview = None;
+        }
         if self.model.is_new_table
             && !self.model.target_exists
             && self.model.create_statement.is_none()
@@ -2748,5 +2792,30 @@ mod tests {
         m.new_table_name = "persons".into();
         m.forget_stale_create();
         assert!(m.create_statement.is_none(), "a changed mapping drops it");
+    }
+
+    #[test]
+    fn late_preview_for_an_edited_mapping_is_never_run() {
+        let mut m = ImportModel {
+            is_new_table: true,
+            new_table_name: "people".into(),
+            ..Default::default()
+        };
+        // The preview starts on the summary, then the user goes Back and edits the mapping.
+        let started_for = m.shape_fingerprint();
+        m.new_table_name = "persons".into();
+        assert!(!m.accept_create_preview("CREATE TABLE people (n TEXT)".into(), started_for));
+        assert!(m.create_statement.is_none());
+        assert!(m.create_statement_to_run().is_none());
+        // A preview for the current mapping is kept and run.
+        let now = m.shape_fingerprint();
+        assert!(m.accept_create_preview("CREATE TABLE persons (n TEXT)".into(), now));
+        assert_eq!(
+            m.create_statement_to_run().as_deref(),
+            Some("CREATE TABLE persons (n TEXT)")
+        );
+        // A statement whose mapping changed afterwards is not run either.
+        m.new_table_name = "folk".into();
+        assert!(m.create_statement_to_run().is_none());
     }
 }

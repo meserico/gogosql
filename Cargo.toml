@@ -52,6 +52,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 bitflags = { version = "2", features = ["serde"] }
 regex = "1"
 parking_lot = "0.12"
+zeroize = "1"
 crossbeam-channel = "0.5"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

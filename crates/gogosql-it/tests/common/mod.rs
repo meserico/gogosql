@@ -1519,3 +1519,49 @@ pub fn mcp_refuses_all(
         assert_eq!(rows(s, probe), before, "the table survives: {sql}");
     }
 }
+
+/// "Copy user": `source` is made a member of `role`; the roles read for it through the provider
+/// are granted to `copy` (already created), whose memberships must then read the same. The
+/// caller creates the accounts and the role and removes them.
+pub fn role_copy_scenario(
+    session: &Session,
+    role: &str,
+    source: &str,
+    copy: &str,
+    failures: &mut Failures,
+) {
+    let admin = session.provider().admin();
+    let d = session.dialect();
+    let read = |account: &str| -> Vec<String> {
+        let sql = admin.role_memberships_query(account).expect("roles query");
+        session
+            .with_connection(|c| c.query_strings(&sql, &[]))
+            .unwrap_or_else(|e| panic!("{sql}\n=> {e}"))
+    };
+    exec_raw(
+        session,
+        &admin.grant_role(d.as_ref(), role, source).unwrap(),
+    );
+    let roles = read(source);
+    failures.check(
+        "the source's role is read",
+        roles
+            .iter()
+            .any(|r| r.to_lowercase().starts_with(&role.to_lowercase())),
+        &roles,
+    );
+    for r in &roles {
+        exec_raw(session, &admin.grant_role(d.as_ref(), r, copy).unwrap());
+    }
+    let copied = read(copy);
+    failures.check(
+        "the copy has the same roles",
+        copied == roles,
+        (&copied, &roles),
+    );
+    failures.check(
+        "the source account itself is not granted",
+        !copied.iter().any(|r| r.eq_ignore_ascii_case(source)),
+        &copied,
+    );
+}

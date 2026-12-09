@@ -127,6 +127,8 @@ pub fn sidebar_item(
     let p = Palette::of(ui.ctx());
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    // Named for assistive technology as a tab, with its selection.
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     let fill = crate::widgets::row_fill(ui, &response, selected);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(theme::CONTROL_RADIUS), fill);
@@ -210,7 +212,7 @@ pub struct Filter {
 impl Filter {
     /// Whether a label matches a non-empty query.
     pub fn hit(&self, label: &str) -> bool {
-        !self.query.is_empty() && label.to_lowercase().contains(&self.query)
+        !self.query.is_empty() && contains_folded(label, &self.query)
     }
 
     /// Marks a row matching the query: an accent tint, and the first one scrolled into view.
@@ -253,5 +255,42 @@ impl Filter {
     /// A check box row.
     pub fn check(&mut self, ui: &mut Ui, value: &mut bool, label: &str) -> egui::Response {
         self.frame(ui, label, |ui| ui.checkbox(value, label))
+    }
+}
+
+/// Whether `text`, lower-cased, contains `needle` (already lower-case), compared character by
+/// character without building a lower-cased copy: it runs for every setting row while a search
+/// is typed.
+pub fn contains_folded(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    text.char_indices().any(|(start, _)| {
+        let mut folded = text[start..].chars().flat_map(char::to_lowercase);
+        needle.chars().all(|n| folded.next() == Some(n))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_folded;
+
+    #[test]
+    fn folded_search_matches_like_lowercase_contains() {
+        for (text, needle) in [
+            ("Font Size", "size"),
+            ("Ärger", "ärg"),
+            ("Line numbers", "nUm"),
+            ("", "a"),
+            ("abc", ""),
+            ("İstanbul", "i̇st"),
+        ] {
+            let needle = needle.to_lowercase();
+            assert_eq!(
+                contains_folded(text, &needle),
+                text.to_lowercase().contains(&needle),
+                "{text} / {needle}"
+            );
+        }
     }
 }

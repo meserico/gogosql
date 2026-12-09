@@ -981,3 +981,42 @@ fn table_designer_index_kinds_round_trip() {
         assert_eq!(&got, index);
     }
 }
+
+#[test]
+#[ignore = "needs MySQL (scripts/integration-tests.py)"]
+fn admin_copy_user_grants_the_source_roles() {
+    let s = session();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    let clean = |s: &Session| {
+        try_raw(
+            s,
+            "DROP USER IF EXISTS 'it_copy_src'@'%', 'it_copy_dst'@'%'",
+        );
+        try_raw(s, "DROP ROLE IF EXISTS 'it_copy_role'@'%'");
+    };
+    clean(&s);
+    exec_raw(&s, &admin.create_role(d.as_ref(), "it_copy_role").unwrap());
+    exec_raw(
+        &s,
+        &admin
+            .create_user(d.as_ref(), "it_copy_src", "Secret_2026")
+            .unwrap(),
+    );
+    exec_raw(
+        &s,
+        &admin
+            .create_user(d.as_ref(), "it_copy_dst", "Secret_2026")
+            .unwrap(),
+    );
+    let mut failures = Failures::default();
+    role_copy_scenario(
+        &s,
+        "it_copy_role",
+        "it_copy_src",
+        "it_copy_dst",
+        &mut failures,
+    );
+    clean(&s);
+    failures.assert_none("MySQL copy user");
+}

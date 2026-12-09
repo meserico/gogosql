@@ -31,6 +31,14 @@ impl PasswordPrompt {
     }
 }
 
+/// A password typed and then abandoned is overwritten with the dialog (one sent to the connect
+/// was moved out of the buffer).
+impl Drop for PasswordPrompt {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.password);
+    }
+}
+
 impl Overlay for PasswordPrompt {
     fn width(&self) -> f32 {
         400.0

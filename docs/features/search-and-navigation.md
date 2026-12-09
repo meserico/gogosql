@@ -16,7 +16,8 @@ One fuzzy search over everything you can open.
   disk in the background; the objects of every open connection are searched on the servers in
   the background ("Searching the servers…"), and those searches stop when the palette closes.
   Enter opens the selected entry; a saved query opens in a new editor on the active
-  connection, or brings the editor that already holds it to the front.
+  connection, or brings the editor that already holds it to the front. With privacy mode on,
+  a bookmark's label and connection name show masked, as in the Bookmarks panel.
 
 ## Search in data
 
@@ -47,7 +48,11 @@ Looks for a text in every text-like column of many tables at once.
 Looks for a text in the source of views, routines and triggers.
 
 - **Where:** Database > Search in definitions…; also in Open anything.
-- **How:** same filters as Search in data; a result opens the object's definition.
+- **How:** same filters as Search in data; a result opens the object's definition. The
+  objects are collected from the catalogue, at most 5000 of them; a typed schema is applied
+  while collecting, so only that schema's objects count. A search that reached the limit says
+  so under the results ("Only the first 5000 objects were searched: narrow the search with a
+  schema.").
 - **Engines:** engines that expose view, routine and trigger definitions.
 
 ## Bookmarks

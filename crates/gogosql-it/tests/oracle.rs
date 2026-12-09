@@ -1091,3 +1091,41 @@ fn connect_failed_locking_read_releases_its_locks() {
     );
     assert!(locked.is_ok(), "row 1 is still locked: {locked:?}");
 }
+
+#[test]
+#[ignore = "needs Oracle (scripts/integration-tests.py)"]
+fn admin_copy_user_grants_the_source_roles() {
+    let s = system();
+    let admin = s.provider().admin();
+    let d = s.dialect();
+    let clean = |s: &Session| {
+        try_raw(s, "DROP USER it_copy_src CASCADE");
+        try_raw(s, "DROP USER it_copy_dst CASCADE");
+        try_raw(s, "DROP ROLE it_copy_role");
+    };
+    clean(&s);
+    exec_raw(&s, &admin.create_role(d.as_ref(), "IT_COPY_ROLE").unwrap());
+    exec_raw(
+        &s,
+        &admin
+            .create_user(d.as_ref(), "IT_COPY_SRC", "Secret_2026")
+            .unwrap(),
+    );
+    exec_raw(
+        &s,
+        &admin
+            .create_user(d.as_ref(), "IT_COPY_DST", "Secret_2026")
+            .unwrap(),
+    );
+    let mut failures = Failures::default();
+    role_copy_scenario(
+        &s,
+        "IT_COPY_ROLE",
+        "IT_COPY_SRC",
+        "IT_COPY_DST",
+        &mut failures,
+    );
+    clean(&s);
+    s.close();
+    failures.assert_none("Oracle copy user");
+}

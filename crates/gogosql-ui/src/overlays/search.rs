@@ -37,7 +37,13 @@ struct Found {
     /// Tables whose count query failed (a type that cannot be cast, no permission): they were
     /// not searched, and the dialog says so.
     failed: usize,
+    /// The source search stopped collecting at [`SOURCE_OBJECT_CAP`] objects: the rest were not
+    /// searched, and the dialog says so.
+    cut: bool,
 }
+
+/// The most objects a search in source reads definitions of.
+pub const SOURCE_OBJECT_CAP: usize = 5000;
 
 /// **State** (GoF): the session picked in the combo is only where the next search runs; the
 /// results belong to `searched`, the session they were found on, and open there.
@@ -205,6 +211,67 @@ fn search_data(
     Ok(())
 }
 
+/// Collects the objects a search in source reads, depth first, under `node`: a schema other
+/// than `schema` is not entered, and past [`SOURCE_OBJECT_CAP`] objects `cut` is raised and the
+/// walk stops. `children` reads a node's children (the session's catalogue; a test's tree).
+pub fn walk_source(
+    children: &mut dyn FnMut(&MetadataNode) -> GgsResult<Vec<MetadataNode>>,
+    node: &MetadataNode,
+    schema: Option<&str>,
+    found: &mut Vec<MetadataNode>,
+    cut: &mut bool,
+    depth: usize,
+    cancel: &gogosql_abstractions::CancellationToken,
+) -> GgsResult<()> {
+    cancel.check()?;
+    if found.len() >= SOURCE_OBJECT_CAP {
+        *cut = true;
+        return Ok(());
+    }
+    match node.kind {
+        MetadataNodeKind::View
+        | MetadataNodeKind::MaterializedView
+        | MetadataNodeKind::Procedure
+        | MetadataNodeKind::Function
+        | MetadataNodeKind::Trigger => {
+            found.push(node.clone());
+            if node.has_children && depth < 5 {
+                for child in children(node).unwrap_or_default() {
+                    if child.kind == MetadataNodeKind::Trigger
+                        || child.kind == MetadataNodeKind::Folder
+                    {
+                        walk_source(children, &child, schema, found, cut, depth + 1, cancel)?;
+                    }
+                }
+            }
+            Ok(())
+        }
+        MetadataNodeKind::Schema if schema.is_some_and(|s| !node.name.eq_ignore_ascii_case(s)) => {
+            Ok(())
+        }
+        MetadataNodeKind::Folder
+        | MetadataNodeKind::Database
+        | MetadataNodeKind::Schema
+        | MetadataNodeKind::Table
+            if depth < 5 && node.has_children =>
+        {
+            for child in children(node).unwrap_or_default() {
+                if matches!(
+                    child.kind,
+                    MetadataNodeKind::Column
+                        | MetadataNodeKind::Index
+                        | MetadataNodeKind::Constraint
+                ) {
+                    continue;
+                }
+                walk_source(children, &child, schema, found, cut, depth + 1, cancel)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_source(
     session: &Session,
@@ -217,61 +284,20 @@ fn search_source(
     cancel: &gogosql_abstractions::CancellationToken,
 ) -> GgsResult<()> {
     // Views, routines and triggers, found by walking containers and tables (triggers hang
-    // under their table on some engines), bounded so a huge catalogue stays quick.
-    fn walk(
-        session: &Session,
-        node: &MetadataNode,
-        found: &mut Vec<MetadataNode>,
-        depth: usize,
-        cancel: &gogosql_abstractions::CancellationToken,
-    ) -> GgsResult<()> {
-        cancel.check()?;
-        if found.len() > 5000 {
-            return Ok(());
-        }
-        match node.kind {
-            MetadataNodeKind::View
-            | MetadataNodeKind::MaterializedView
-            | MetadataNodeKind::Procedure
-            | MetadataNodeKind::Function
-            | MetadataNodeKind::Trigger => {
-                found.push(node.clone());
-                if node.has_children && depth < 5 {
-                    for child in session.children(node).unwrap_or_default() {
-                        if child.kind == MetadataNodeKind::Trigger
-                            || child.kind == MetadataNodeKind::Folder
-                        {
-                            walk(session, &child, found, depth + 1, cancel)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
-            MetadataNodeKind::Folder
-            | MetadataNodeKind::Database
-            | MetadataNodeKind::Schema
-            | MetadataNodeKind::Table
-                if depth < 5 && node.has_children =>
-            {
-                for child in session.children(node).unwrap_or_default() {
-                    if matches!(
-                        child.kind,
-                        MetadataNodeKind::Column
-                            | MetadataNodeKind::Index
-                            | MetadataNodeKind::Constraint
-                    ) {
-                        continue;
-                    }
-                    walk(session, &child, found, depth + 1, cancel)?;
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
-    }
+    // under their table on some engines), bounded so a huge catalogue stays quick. The schema
+    // is applied while walking, so the bound counts only objects the search may keep.
     let mut objects = Vec::new();
+    let mut cut = false;
     for root in session.roots()? {
-        walk(session, &root, &mut objects, 0, cancel)?;
+        walk_source(
+            &mut |node| session.children(node),
+            &root,
+            schema,
+            &mut objects,
+            &mut cut,
+            0,
+            cancel,
+        )?;
     }
     if let Some(schema) = schema {
         objects.retain(|n| {
@@ -280,6 +306,7 @@ fn search_source(
                 .is_none_or(|s| s.eq_ignore_ascii_case(schema))
         });
     }
+    found.lock().cut = cut;
     let needle = if match_case {
         text.to_string()
     } else {
@@ -470,6 +497,9 @@ impl Overlay for SearchOverlay {
         if found.failed > 0 {
             widgets::field_error(ui, tf("Search_TablesFailed", &[&found.failed]));
         }
+        if found.cut {
+            widgets::hint(ui, tf("Search_ResultsCut", &[&SOURCE_OBJECT_CAP]));
+        }
         egui::ScrollArea::vertical()
             .max_height(320.0)
             .show(ui, |ui| {
@@ -596,5 +626,50 @@ mod tests {
             contains_pattern(plain.as_ref(), "50%_A!", false),
             "'%50!%!_a!!%' ESCAPE '!'"
         );
+    }
+
+    /// The schema typed is applied while walking: a view in it is found even when other
+    /// schemas hold more objects than the cap, and the cap is reported.
+    #[test]
+    fn the_source_walk_skips_other_schemas_before_the_cap() {
+        use gogosql_abstractions::{CancellationToken, MetadataNode, MetadataNodeKind as K};
+        let node = |id: &str, kind: K, schema: Option<&str>| {
+            let mut n = MetadataNode::new(id, id, kind);
+            n.has_children = matches!(kind, K::Database | K::Schema);
+            n.schema_name = schema.map(str::to_string);
+            n
+        };
+        let big = super::SOURCE_OBJECT_CAP + 10;
+        let mut children =
+            |n: &MetadataNode| -> gogosql_abstractions::GgsResult<Vec<MetadataNode>> {
+                Ok(match n.id.as_str() {
+                    "db" => vec![node("aaa", K::Schema, None), node("sales", K::Schema, None)],
+                    "aaa" => (0..big)
+                        .map(|i| node(&format!("v{i}"), K::View, Some("aaa")))
+                        .collect(),
+                    "sales" => vec![node("report", K::View, Some("sales"))],
+                    _ => Vec::new(),
+                })
+            };
+        let cancel = CancellationToken::new();
+        let root = node("db", K::Database, None);
+        let (mut found, mut cut) = (Vec::new(), false);
+        super::walk_source(
+            &mut children,
+            &root,
+            Some("SALES"),
+            &mut found,
+            &mut cut,
+            0,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "report");
+        assert!(!cut);
+        let (mut found, mut cut) = (Vec::new(), false);
+        super::walk_source(&mut children, &root, None, &mut found, &mut cut, 0, &cancel).unwrap();
+        assert_eq!(found.len(), super::SOURCE_OBJECT_CAP);
+        assert!(cut, "a cut search says so");
     }
 }

@@ -214,3 +214,10 @@ Each audit covers one area of the code; findings are graded ALTA (high), MEDIA (
 |---|---|---|---|---|
 | [Interface: regressions from cycle 22 (cycle 23)](2026-12-09-c23-cycle22-regressions.md) | 0 | 1 | 2 | Fixed |
 | [Interface: workspace, MCP and administration (cycle 23)](2026-12-09-c23-workspace-admin.md) | 0 | 1 | 10 | Fixed |
+
+## Cycle 24 (2026-12-09)
+
+| Audit | High | Medium | Low | Status |
+|---|---|---|---|---|
+| [Interface: dialogs and wizards, coverage pass (cycle 24)](2026-12-09-c24-overlays-coverage.md) | 0 | 5 | 3 | Fixed |
+| [Administration: users, schema compare, scheduler, coverage pass (cycle 24)](2026-12-09-c24-admin-coverage.md) | 0 | 2 | 6 | Fixed |

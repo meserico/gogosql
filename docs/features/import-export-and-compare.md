@@ -90,8 +90,13 @@ confirm; transfers and comparisons run in the background with a live log.
 
 - **Where:** last step of the export wizard > Save as repeatable task; Tools > Recent exports….
 - **How:** a saved export keeps its choices under a name (written in the background), to run
-  again by hand or from a scheduled task (see [Administration](administration.md)). Recent exports lists the exports that
-  ran, newest first; Repeat opens the wizard on its summary with the same choices. When the
+  again by hand or from a scheduled task. The button is enabled only when the export could
+  run (its tooltip names what is missing: a format, a destination, objects, a whole-number row
+  limit); saving again from the same wizard updates the task ("Update repeatable task")
+  instead of adding another (see [Administration](administration.md)). Recent exports lists the exports that
+  ran, newest first; Repeat opens the wizard on its summary with the same choices (on the destination step
+  instead when objects that are gone leave one file where there were several, so the old
+  folder or archive path is not used as a file). When the
   export's connection is saved but not open, Repeat opens it the usual way (asking for the
   password of an **Ask every time** connection, without opening an editor) and the wizard
   follows once it is open; the list itself is read in the background, and **Remove from the history**
@@ -129,7 +134,9 @@ confirm; transfers and comparisons run in the background with a live log.
     a file with hundreds of columns maps as quickly as a small one. Going Back from the Summary
     and changing the mapping or the table name writes the CREATE TABLE again; going Back and
     Next without a change keeps the edited one, and an edited CREATE that starts with a comment
-    is still the one run.
+    is still the one run. A CREATE TABLE preview still being written when the mapping changes
+    is dropped when it arrives, and the import never runs a statement written for another
+    mapping.
   - Existing rows: add the rows, or replace every row in the table (asks first; stronger warning
     on production).
   - Update if exists (upsert): choose key columns; rows whose key exists are updated.
@@ -296,9 +303,13 @@ Copies tables from one connection to another, of the same engine or a different 
     and ownership). Whitespace, Case and Column order are on by default. Case never applies to
     string literals: a view filtering on `'Active'` and one on `'active'` are Different. What is ignored makes
     no difference in the status and writes no statement in the script; a different column order,
-    when not ignored, marks a table Different without a statement (the target keeps its order).
+    when not ignored, marks a table Different without a statement (the target keeps its order):
+    its check box is disabled, with "Only the column order differs: the target keeps its order,
+    so there is nothing to run." on hover. Ignoring collation removes each `COLLATE name`
+    (bare, quoted or schema-qualified) and keeps the comma or parenthesis after it.
   - Exclude objects: name patterns separated by commas, with `*` and `?` (`tmp_*, audit_log`),
-    left out of the comparison and of the script.
+    left out of the comparison and of the script, from a connection or a DDL file alike: an
+    excluded table is never read, so it never shows as Unreadable either.
   - Choose the object kinds: tables, views, materialized views, procedures, functions, sequences
     and triggers.
   - Each object is Identical, Different, Only in source or Only in target; Hide identical keeps
@@ -307,12 +318,15 @@ Copies tables from one connection to another, of the same engine or a different 
     and in the detail pane: it is never checked and never written in the script, so a definition
     that could not be read never drops the target's object.
   - Selecting an object shows source and target DDL side by side, differences highlighted, and the
-    statements that bring the target in line.
+    statements that bring the target in line. The line diff is worked out in the background (a
+    spinner shows meanwhile) and kept while the object stays selected.
   - Tick the objects to include in the Migration script; "Drop what is only in the target" adds
     the drops. Apply to target, Open in editor or Save script… (a notification says "The
     migration script was saved"). These always use the target the list was compared against:
     once the Target box or schema shows another one, they are disabled and "The target changed
-    since this comparison: compare again to apply, open or save its script." is shown.
+    since this comparison: compare again to apply, open or save its script." is shown. A file
+    chosen in the save dialog after the target changed is not written, and the same message says
+    why.
   - A table only in the source is created without its foreign keys; the keys are added with
     `ALTER TABLE … ADD` after every table of the script is created, so a key to another new
     table finds it (a key to the source's own schema points at the target schema). The object list and the side-by-side DDL lay out only the
