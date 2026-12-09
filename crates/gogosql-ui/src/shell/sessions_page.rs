@@ -195,12 +195,7 @@ impl SessionsPage {
             card.scroll_to_me(None);
         }
         if self.keyboard && card.has_focus() {
-            painter.rect_stroke(
-                rect.expand(3.0),
-                CornerRadius::same(theme::CARD_RADIUS + 3),
-                Stroke::new(2.0, p.accent),
-                egui::StrokeKind::Outside,
-            );
+            focus_ring(&painter, rect, p);
         }
         if card.clicked() && !editing && !confirming {
             state.send(wb(W::SwitchWorkSession(s.id)));
@@ -365,12 +360,7 @@ impl SessionsPage {
                 egui::StrokeKind::Inside,
             );
             if self.keyboard && r.has_focus() {
-                painter.rect_stroke(
-                    rect.expand(2.0),
-                    radius,
-                    Stroke::new(2.0, p.accent),
-                    egui::StrokeKind::Outside,
-                );
+                focus_ring(&painter, rect, p);
             }
             painter.text(
                 rect.center() - Vec2::new(0.0, 12.0),
@@ -479,4 +469,15 @@ pub fn color_items(ui: &mut Ui, p: &Palette, current: Option<u8>, mut pick: impl
             ui.close();
         }
     }
+}
+
+/// The keyboard focus ring of a card (a session's or the New session one): concentric with the
+/// card's rounded corners, one rule for every card.
+fn focus_ring(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
+    painter.rect_stroke(
+        rect.expand(3.0),
+        CornerRadius::same(theme::CARD_RADIUS + 3),
+        Stroke::new(2.0, p.accent),
+        egui::StrokeKind::Outside,
+    );
 }

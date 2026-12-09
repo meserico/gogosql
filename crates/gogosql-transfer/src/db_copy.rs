@@ -703,10 +703,7 @@ pub fn copies_into_source(source: &Session, target: &Session, map: &TableMap) ->
         return false;
     }
     let rules = target.dialect().identifier_rules();
-    // The profile spells its default schema as the engine reads it unquoted: fold it.
-    let default_schema = target_descriptor
-        .default_schema()
-        .map(|schema| rules.stored(&schema));
+    let default_schema = target_descriptor.default_schema(|name| rules.stored(name));
     map.names_source(rules, default_schema.as_deref())
 }
 

@@ -72,3 +72,23 @@ fn a_narrow_explorer_keeps_its_buttons_inside_and_centres_the_empty_state() {
         "the empty state's button is not centred: {centre} in {WIDTH}"
     );
 }
+
+#[test]
+fn tab_reaches_the_connection_picker_before_the_toolbar_buttons() {
+    let mut h = harness();
+    h.run_steps(8);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert!(
+        h.get_by_label("Connection").is_focused(),
+        "the picker is first in Tab order"
+    );
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    // Refresh is disabled with no connection: the next stop is New Connection.
+    assert!(
+        h.get_all_by_label("New Connection…")
+            .any(|n| n.is_focused()),
+        "the toolbar's New Connection comes next"
+    );
+}

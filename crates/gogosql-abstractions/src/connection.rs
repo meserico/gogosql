@@ -389,11 +389,13 @@ impl ConnectionDescriptor {
         self.provider_id.as_str().eq_ignore_ascii_case("mysql")
     }
 
-    /// The schema an unqualified name falls into on this connection, as the profile spells it
-    /// (unfolded), when the profile says: the session's default schema option; else, on MySQL
-    /// and MariaDB, the default database; on Oracle, the user's own schema. SQL Server's option
-    /// names the default database, so it gives none there.
-    pub fn default_schema(&self) -> Option<String> {
+    /// The schema an unqualified name falls into on this connection, as the engine stores it,
+    /// when the profile says: the session's default schema option (the session applies it
+    /// quoted, so it is exact); else, on MySQL and MariaDB, the default database (exact); on
+    /// Oracle, the user's own schema (the user name is read unquoted, so it goes through
+    /// `fold_unquoted`, the engine's folding). SQL Server's option names the default database,
+    /// so it gives none there.
+    pub fn default_schema(&self, fold_unquoted: impl Fn(&str) -> String) -> Option<String> {
         let provider = self.provider_id.as_str();
         if provider.eq_ignore_ascii_case("sqlserver") {
             return None;
@@ -407,7 +409,7 @@ impl ConnectionDescriptor {
             if self.database_is_schema() {
                 set("Database")
             } else if provider.eq_ignore_ascii_case("oracle") {
-                set("Username")
+                set("Username").map(|user| fold_unquoted(&user))
             } else {
                 None
             }
@@ -442,7 +444,8 @@ fn normal_host(host: &str) -> String {
 /// same file under both spellings: refusing beats guessing).
 fn normal_path(path: &str) -> String {
     use std::path::{Component, Path, PathBuf};
-    let path = Path::new(path);
+    let decoded = uri_file_path(path);
+    let path = Path::new(decoded.as_deref().unwrap_or(path));
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut out = PathBuf::new();
     for part in absolute.components() {
@@ -455,6 +458,52 @@ fn normal_path(path: &str) -> String {
         }
     }
     out.to_string_lossy().to_lowercase()
+}
+
+/// The file path of a `file:` URI (SQLite opens its data source with URI names): the scheme,
+/// an empty or `localhost` authority, the query and the fragment dropped, `%XX` escapes
+/// decoded. `None` when `source` is not a `file:` URI.
+fn uri_file_path(source: &str) -> Option<String> {
+    let rest = source
+        .get(..5)
+        .filter(|head| head.eq_ignore_ascii_case("file:"))
+        .map(|_| &source[5..])?;
+    let rest = rest.split(['?', '#']).next().unwrap_or("");
+    let rest = match rest.strip_prefix("//") {
+        Some(after) => {
+            let slash = after.find('/').unwrap_or(after.len());
+            &after[slash..]
+        }
+        None => rest,
+    };
+    // `file:///C:/x.db`: the drive letter follows the authority's slash.
+    let bytes = rest.as_bytes();
+    let rest = if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[2] == b':'
+        && bytes[1].is_ascii_alphabetic()
+    {
+        &rest[1..]
+    } else {
+        rest
+    };
+    let bytes = rest.as_bytes();
+    let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
+            (b'%', Some(h), Some(l)) => {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The editor a connection parameter is rendered with.
@@ -746,6 +795,11 @@ mod connection_string_secret_tests {
 
 #[cfg(test)]
 mod endpoint_tests {
+    /// Oracle's folding of an unquoted name.
+    fn upper(name: &str) -> String {
+        name.to_uppercase()
+    }
+
     use super::*;
 
     fn descriptor(provider: &str, params: &[(&str, &str)]) -> ConnectionDescriptor {
@@ -791,20 +845,20 @@ mod endpoint_tests {
         let shop = descriptor("mysql", &[("Host", "db"), ("Database", "shop")]);
         let crm = descriptor("mysql", &[("Host", "db"), ("Database", "crm")]);
         assert!(shop.may_share_database(&crm, false));
-        assert_eq!(crm.default_schema().as_deref(), Some("crm"));
+        assert_eq!(crm.default_schema(upper).as_deref(), Some("crm"));
         let other_server = descriptor("mysql", &[("Host", "db2"), ("Database", "shop")]);
         assert!(!shop.may_share_database(&other_server, false));
         // SQL Server databases are separate, and its option names no schema.
         let s1 = descriptor("sqlserver", &[("Host", "db"), ("Database", "shop")]);
         let s2 = descriptor("sqlserver", &[("Host", "db"), ("Database", "crm")]);
         assert!(!s1.may_share_database(&s2, false));
-        assert_eq!(s1.default_schema(), None);
+        assert_eq!(s1.default_schema(upper), None);
     }
 
     #[test]
     fn oracle_unqualified_names_land_in_the_users_schema() {
         let scott = descriptor("oracle", &[("Username", "scott")]);
-        assert_eq!(scott.default_schema().as_deref(), Some("scott"));
+        assert_eq!(scott.default_schema(upper).as_deref(), Some("SCOTT"));
         let set = descriptor(
             "oracle",
             &[
@@ -812,8 +866,14 @@ mod endpoint_tests {
                 (crate::connection_options::DEFAULT_SCHEMA, "hr"),
             ],
         );
-        assert_eq!(set.default_schema().as_deref(), Some("hr"));
-        assert_eq!(descriptor("postgresql", &[]).default_schema(), None);
+        // The option is applied quoted: exact, never folded.
+        assert_eq!(set.default_schema(upper).as_deref(), Some("hr"));
+        let pg = descriptor(
+            "postgresql",
+            &[(crate::connection_options::DEFAULT_SCHEMA, "Archive")],
+        );
+        assert_eq!(pg.default_schema(upper).as_deref(), Some("Archive"));
+        assert_eq!(descriptor("postgresql", &[]).default_schema(upper), None);
     }
 
     #[test]
@@ -835,6 +895,39 @@ mod endpoint_tests {
         assert!(f1.may_share_database(&f2, false));
         let f3 = descriptor("sqlite", &[("DataSource", "./data/b.db")]);
         assert!(!f1.may_share_database(&f3, false));
+        // A `file:` URI names the same file as its plain path.
+        let plain = cwd.join("x").join("a b.db");
+        let plain = plain.to_string_lossy().replace('\\', "/");
+        let uri = descriptor(
+            "sqlite",
+            &[(
+                "DataSource",
+                &format!(
+                    "file://{}?mode=rw",
+                    if plain.starts_with('/') {
+                        plain.clone()
+                    } else {
+                        format!("/{plain}")
+                    }
+                )
+                .replace(' ', "%20"),
+            )],
+        );
+        let path = descriptor("sqlite", &[("DataSource", &plain)]);
+        assert!(uri.may_share_database(&path, false));
+        let relative = descriptor("sqlite", &[("DataSource", "file:data/a.db?cache=private")]);
+        assert!(relative.may_share_database(&f1, false));
+        assert!(!relative.may_share_database(&f3, false));
+        assert_eq!(
+            super::uri_file_path("file:///C:/x.db").as_deref(),
+            Some("C:/x.db")
+        );
+        assert_eq!(
+            super::uri_file_path("file://localhost/x%2Fy.db#f").as_deref(),
+            Some("/x/y.db")
+        );
+        assert_eq!(super::uri_file_path("/plain.db"), None);
+        assert_eq!(super::uri_file_path("file:%E2%82"), Some("\u{FFFD}".into()));
         // A shared-cache in-memory database is one per process.
         let m1 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);
         let m2 = descriptor("sqlite", &[("DataSource", "file::memory:?cache=shared")]);

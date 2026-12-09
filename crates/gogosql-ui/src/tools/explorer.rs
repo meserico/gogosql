@@ -129,6 +129,9 @@ impl Tree {
 
 #[derive(Default)]
 pub struct ExplorerTool {
+    /// The toolbar width not taken by the connection picker's text (its frame and arrow, the
+    /// buttons), measured last frame: reserved beside the picker.
+    toolbar_reserve: f32,
     trees: HashMap<uuid::Uuid, Tree>,
     filter: String,
     /// The filter as typed and its trimmed lower-case form, recomputed only when it changes.
@@ -574,64 +577,80 @@ impl ExplorerTool {
                 .explorer_session
                 .and_then(|id| sessions.iter().find(|s| s.id() == id))
                 .cloned();
-            // The buttons are laid out first, from the right edge, so the picker takes only the
-            // width they leave and the toolbar never runs past the panel.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        IconButton::new(icons::MONITOR, t("Admin_MultiQuery"))
-                            .enabled(!sessions.is_empty()),
-                    )
-                    .clicked()
-                {
-                    state.send(AppCommand::ShowOverlay(Box::new(
-                        crate::admin::multi_query::MultiQuery::new(current.clone()),
-                    )));
-                }
-                let conn_key = current.as_ref().map(|s| s.descriptor().id.to_string());
-                self.view_menu(ui, state, conn_key);
-                if ui
-                    .add(IconButton::new(
-                        icons::DATABASE_ADD,
-                        t("Menu_Database_NewConnection"),
-                    ))
-                    .clicked()
-                {
-                    state.send(AppCommand::NewConnection);
-                }
-                if ui
-                    .add(
-                        IconButton::new(icons::REFRESH, t("Menu_Database_Refresh"))
-                            .enabled(current.is_some()),
-                    )
-                    .clicked()
-                {
-                    refresh = true;
-                }
-                let label = current
-                    .as_ref()
-                    .map(|s| crate::workspace::connection_name(s.descriptor()))
-                    .unwrap_or_else(|| t("Connection_None").to_string());
-                let combo = egui::ComboBox::from_id_salt("explorer_session")
-                    .selected_text(format!("{}  {label}", icons::DATABASE))
-                    .width(ui.available_width().max(40.0))
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        for s in sessions {
-                            let selected = Some(s.id()) == state.explorer_session;
-                            if ui
-                                .selectable_label(
-                                    selected,
-                                    crate::workspace::connection_name(s.descriptor()),
-                                )
-                                .clicked()
-                            {
-                                state.explorer_session = Some(s.id());
+            // The picker comes first (left, and first in Tab order) and takes only the width the
+            // rest leaves: everything beside the picker's text width (its frame, arrow and the
+            // button strip) is measured each frame and reserved, so the toolbar never runs past
+            // the panel.
+            let left = ui.cursor().left();
+            let reserve = if self.toolbar_reserve > 0.0 {
+                self.toolbar_reserve
+            } else {
+                6.0 * (ui.spacing().interact_size.y + ui.spacing().item_spacing.x)
+            };
+            let picker_width = (ui.available_width() - reserve).max(40.0);
+            let label = current
+                .as_ref()
+                .map(|s| crate::workspace::connection_name(s.descriptor()))
+                .unwrap_or_else(|| t("Connection_None").to_string());
+            // A picker sized to its share: its text is cut (`truncate`) at the width given.
+            let picker_size = egui::vec2(picker_width, ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(
+                picker_size,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let combo = egui::ComboBox::from_id_salt("explorer_session")
+                        .selected_text(format!("{}  {label}", icons::DATABASE))
+                        .width(picker_width)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for s in sessions {
+                                let selected = Some(s.id()) == state.explorer_session;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        crate::workspace::connection_name(s.descriptor()),
+                                    )
+                                    .clicked()
+                                {
+                                    state.explorer_session = Some(s.id());
+                                }
                             }
-                        }
-                    });
-                crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
-            });
+                        });
+                    crate::widgets::name_combo(&combo.response, t("Explorer_ConnectionPicker"));
+                },
+            );
+            if ui
+                .add(
+                    IconButton::new(icons::REFRESH, t("Menu_Database_Refresh"))
+                        .enabled(current.is_some()),
+                )
+                .clicked()
+            {
+                refresh = true;
+            }
+            if ui
+                .add(IconButton::new(
+                    icons::DATABASE_ADD,
+                    t("Menu_Database_NewConnection"),
+                ))
+                .clicked()
+            {
+                state.send(AppCommand::NewConnection);
+            }
+            let conn_key = current.as_ref().map(|s| s.descriptor().id.to_string());
+            self.view_menu(ui, state, conn_key);
+            if ui
+                .add(
+                    IconButton::new(icons::MONITOR, t("Admin_MultiQuery"))
+                        .enabled(!sessions.is_empty()),
+                )
+                .clicked()
+            {
+                state.send(AppCommand::ShowOverlay(Box::new(
+                    crate::admin::multi_query::MultiQuery::new(current.clone()),
+                )));
+            }
+            self.toolbar_reserve = ui.min_rect().right() - left - picker_width;
         });
         let Some(session) = state
             .explorer_session
